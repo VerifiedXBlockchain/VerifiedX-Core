@@ -2569,17 +2569,17 @@ namespace VerifiedXCore.Tests
         // ── A copy of an election's first block passed on without its record ─────────────────────
 
         /// <summary>
-        /// This node's peers hold <paramref name="record"/>. Their answer reaches it through its minute pull while it is still
-        /// five blocks below the record, so the record cannot be adopted yet; then the download brings the tip to the block
-        /// before it.
+        /// This node's peers hold <paramref name="record"/>. Their answer reaches it through its minute pull while its tip is
+        /// at <paramref name="behind"/> (five blocks below the record unless given), so the record cannot be adopted yet;
+        /// then the download brings the tip to the block before it.
         /// </summary>
-        private Task PeersHoldWhileBehind(CasterMembershipRecord record) => PeersAnswerWhileBehind(_ => new List<CasterMembershipRecord> { record });
+        private Task PeersHoldWhileBehind(CasterMembershipRecord record, long behind = H - 5) => PeersAnswerWhileBehind(_ => new List<CasterMembershipRecord> { record }, behind);
 
         /// <summary>As <see cref="PeersHoldWhileBehind"/>, each peer answering with what <paramref name="answer"/> gives for its address.</summary>
-        private async Task PeersAnswerWhileBehind(Func<string, List<CasterMembershipRecord>> answer)
+        private async Task PeersAnswerWhileBehind(Func<string, List<CasterMembershipRecord>> answer, long behind = H - 5)
         {
             var tip = Globals.LastBlock;
-            StallAt(H - 5, 400);
+            StallAt(behind, 400);
             CasterDiscoveryService.FetchMembershipResponse = (ip, _) => Task.FromResult<MembershipRecordResponse?>(
                 new MembershipRecordResponse { HeadSeq = HeadSeq + 1, Records = answer(ip) });
             ValidatorMembershipPull.ResetForTests();
@@ -2781,7 +2781,7 @@ namespace VerifiedXCore.Tests
                 copy.Signatures = Enumerable.Range(0, signers).Select(i => new RecordSignature { SignerAddress = $"xMadeUp{i:D6}", Signature = $"30{i:x8}" }).ToList();
                 return copy;
             }
-            Assert.True(BoundedJson.ValidatorItems < 5_000 && CarriedRecordCompletion.MaxVerificationsPerPull > 900);
+            Assert.True(BoundedJson.ValidatorItems < 5_000 && CarriedRecordCompletion.VerificationsPerPull > 900);
             var verified = 0;
             CarriedRecordCompletion.VerifyingForTests = r => { if (r.RecordHash == record.RecordHash) Interlocked.Add(ref verified, r.Signatures!.Count); };
             try
@@ -2795,6 +2795,90 @@ namespace VerifiedXCore.Tests
             finally { CarriedRecordCompletion.VerifyingForTests = null; }
             var block = Served(Members(record).Take(3), record);
 
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// An elector that was active at the election's anchor and has stopped heartbeating since signs the record. It is
+        /// not active at this node's tip, and the record is still taken in: its signers are read from the set at the anchor,
+        /// as the election's own electorate is.
+        /// </summary>
+        [Fact]
+        public async Task AnElectorNoLongerActiveAtTheTip_StillSignsARecordThatIsTakenIn()
+        {
+            var anchor = VrfSeed.AnchorHeight(H);
+            var record = Ratified(0);
+            var gone = record.Signatures!.Select(s => s.SignerAddress).First(a => a != _electors[10].Address);
+            VrfSeed.ActiveAt = h => Validators().Where(v => h <= anchor || v.ValidatorAddress != gone).ToList();
+            VreeElection.ClearCachesForTests();
+            Assert.DoesNotContain(VrfSeed.ActiveAt(H - 5), v => v.ValidatorAddress == gone);
+
+            await PeersHoldWhileBehind(record);
+            var block = Served(Members(record).Take(3), record);
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// A record carrying more signatures than a pull spends on ordinary copies (an electorate large enough that two
+        /// thirds of it is more than that) is verified whole in one pull, and completes the block.
+        /// </summary>
+        [Fact]
+        public async Task ARecordLargerThanAPullsOrdinaryBudget_IsVerifiedInOnePull()
+        {
+            var record = Ratified(0);
+            var priorPerPull = CarriedRecordCompletion.VerificationsPerPull;
+            var priorCeiling = CarriedRecordCompletion.Ceiling;
+            try
+            {
+                CarriedRecordCompletion.VerificationsPerPull = record.Signatures!.Count / 2;
+                CarriedRecordCompletion.Ceiling = () => record.Signatures.Count + 4;
+                await PeersHoldWhileBehind(record);
+            }
+            finally
+            {
+                CarriedRecordCompletion.VerificationsPerPull = priorPerPull;
+                CarriedRecordCompletion.Ceiling = priorCeiling;
+            }
+            var block = Served(Members(record).Take(3), record);
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// While this node's chain is below the election's anchor its electorate cannot be read yet, and a signer that has
+        /// no validator bond here is not taken. Nothing of that is remembered: the pull after the node passes the anchor
+        /// takes the record in.
+        /// </summary>
+        [Fact]
+        public async Task ARecordRefusedBelowItsAnchor_IsTakenInByALaterPull()
+        {
+            var anchor = VrfSeed.AnchorHeight(H);
+            var record = Ratified(0);
+            var priorBonded = CarriedRecordCompletion.EverBonded;
+            var verified = 0;
+            CarriedRecordCompletion.VerifyingForTests = r => { if (r.RecordHash == record.RecordHash) Interlocked.Increment(ref verified); };
+            try
+            {
+                CarriedRecordCompletion.EverBonded = _ => false; // no bonds read here
+                await PeersHoldWhileBehind(record, behind: anchor - 10);
+                Assert.Equal(0, verified);                      // refused on its signers, before any signature
+                await PeersHoldWhileBehind(record);
+                Assert.Equal(1, verified);
+            }
+            finally
+            {
+                CarriedRecordCompletion.EverBonded = priorBonded;
+                CarriedRecordCompletion.VerifyingForTests = null;
+            }
+            var block = Served(Members(record).Take(3), record);
             await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
 
             Assert.Equal(H + 1, Globals.LastBlock.Height);

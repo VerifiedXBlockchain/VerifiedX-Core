@@ -35,11 +35,18 @@ namespace VerifiedXCore.Services
         public const int MaxCheckedPerSource = 4;
 
         /// <summary>
-        /// The most signature verifications one pull spends on the records it keeps, across all responders. An honest
-        /// record carries as many signatures as ratify it (two thirds of the electorate) and every honest responder serves
-        /// the same copy, which is checked once.
+        /// The signature verifications one pull spends on ordinary copies, across all responders. An honest record carries as
+        /// many signatures as ratify it (two thirds of the electorate) and every honest responder serves the same copy,
+        /// which is checked once. One copy larger than this is checked a pull, and the pull's whole budget is never less
+        /// than <see cref="Ceiling"/>, so every copy the ceiling lets in fits in one pull. Test seam.
         /// </summary>
-        public const int MaxVerificationsPerPull = 1_024;
+        internal static int VerificationsPerPull = 1_024;
+
+        /// <summary>The most signatures a copy may carry: more than any validator set signs. Test seam.</summary>
+        internal static Func<int> Ceiling = () => BoundedJson.ValidatorItems;
+
+        /// <summary>Whether an address has ever held a validator bond (it may have exited since). Test seam.</summary>
+        internal static Func<string, bool> EverBonded = address => ValidatorBond.Row(address) != null;
 
         /// <summary>The copies without their record refused at one height before the block is taken as it is.</summary>
         public const int MaxIncompleteCopies = 5;
@@ -58,17 +65,17 @@ namespace VerifiedXCore.Services
         /// Keeps the carried records among <paramref name="answers"/> (each responder's answer to one membership sync) that
         /// take effect above this node's tip, whose fields hash to their record hash and whose every signature is its
         /// signer's over the record. Whether the signers ratify it needs the chain up to the block that carries it, and is
-        /// judged there. Before any signature is verified, a copy is refused when it carries more signatures than the
-        /// validator set could give, or names a signer this node does not know as an active validator at its tip (a seed
-        /// reset: one of the hard-coded seeds). The copies served by the most responders are checked first, within
-        /// <see cref="MaxVerificationsPerPull"/>. A responder's copies take at most <see cref="MaxPerSourcePerHeight"/>
-        /// places at a height, and a copy judged not valid on its block gives its place up.
+        /// judged there. Before any signature is verified, a copy is refused when it carries more signatures than
+        /// <see cref="Ceiling"/>, or names a signer that could not have signed it (<see cref="SignerRefusal"/>). Nothing is
+        /// remembered of a refusal: the next pull judges the copy again, from a later tip. The copies served by the most
+        /// responders are checked first, within <see cref="VerificationsPerPull"/>. A responder's copies take at most
+        /// <see cref="MaxPerSourcePerHeight"/> places at a height, and a copy judged not valid on its block gives its place up.
         /// </summary>
         public static void NotePeerRecords(IEnumerable<(string? Source, List<CasterMembershipRecord>? Records)>? answers)
         {
             if (answers == null) return;
             var tip = Globals.LastBlock?.Height ?? -1;
-            var ceiling = BoundedJson.ValidatorItems;
+            var ceiling = Ceiling();
             var candidates = new Dictionary<string, (CasterMembershipRecord Record, List<string> Sources)>(StringComparer.Ordinal);
             lock (_lock)
             {
@@ -95,16 +102,18 @@ namespace VerifiedXCore.Services
             if (candidates.Count == 0) return;
 
             // Outside the lock, cheapest first: who signed is a lookup; only then is any signature verified.
-            HashSet<string>? validators = null;
-            HashSet<string> Validators() => validators ??= KnownValidators(tip);
-            var budget = MaxVerificationsPerPull;
+            var signerSets = new SignerSets(tip);
+            var budget = Math.Max(VerificationsPerPull, ceiling);
+            var largeChecked = false;
             var signed = new List<(CasterMembershipRecord Record, List<string> Sources)>();
             foreach (var c in candidates.Values.OrderByDescending(c => c.Sources.Count))
             {
-                if (SignerRefusal(c.Record, Validators) != null) continue;
+                if (SignerRefusal(c.Record, signerSets) != null) continue;
                 var cost = c.Record.Signatures!.Count;
-                if (cost > budget) continue;
+                var large = cost > VerificationsPerPull;
+                if (cost > budget || (large && largeChecked)) continue;
                 budget -= cost;
+                largeChecked |= large;
                 if (SignatureRefusal(c.Record) == null) signed.Add(c);
             }
 
@@ -129,9 +138,32 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>The validators this node knows as active at <paramref name="tip"/>, from committed blocks.</summary>
-        private static HashSet<string> KnownValidators(long tip) =>
-            new(VrfSeed.ActiveAt(tip).Select(v => v.ValidatorAddress).Where(a => !string.IsNullOrEmpty(a)), StringComparer.Ordinal);
+        /// <summary>
+        /// Who may sign a copy, read once per pull. An emergency election's electors are drawn from the validators active at
+        /// its anchor and registered before it (VreeElection.ElectorSupersetAt): that set, once this node's chain reaches
+        /// the anchor, whatever is active at its tip. Before then, and for a rotation (whose anchor needs the term it ends),
+        /// any address that has ever held a validator bond: every elector is bonded.
+        /// </summary>
+        internal sealed class SignerSets
+        {
+            private readonly long _tip;
+            private readonly Dictionary<long, HashSet<string>?> _atAnchor = new();
+            private readonly Dictionary<string, bool> _bonded = new(StringComparer.Ordinal);
+
+            public SignerSets(long tip) => _tip = tip;
+
+            public Func<string, bool> For(CasterMembershipRecord r)
+            {
+                if (r.ChangeType == VreeElection.EmergencyElectionChangeType && VrfSeed.Active(r.EffectiveFromHeight - 1))
+                {
+                    var anchor = VrfSeed.AnchorHeight(r.EffectiveFromHeight - 1);
+                    if (!_atAnchor.TryGetValue(anchor, out var electors))
+                        _atAnchor[anchor] = electors = _tip >= anchor ? VreeElection.ElectorSupersetAt(anchor) : null;
+                    if (electors != null) return electors.Contains;
+                }
+                return address => _bonded.TryGetValue(address, out var known) ? known : _bonded[address] = EverBonded(address);
+            }
+        }
 
         /// <summary>Whether the copy is new at its height and both the height and the responder have a place left for it.</summary>
         private static bool HasRoomLocked(CasterMembershipRecord r, string source)
@@ -143,19 +175,20 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Why a copy's signers are not ones that could have signed it, read with no signature verified, or null: every
-        /// signer named once, and each a validator this node knows as active at its tip (an election's electors are
-        /// registered and bonded well before it), or for a seed reset one of the hard-coded seeds.
+        /// signer named once, and each one <see cref="SignerSets"/> allows for the record (for a seed reset, one of the
+        /// hard-coded seeds). Stops at the first that is not.
         /// </summary>
-        internal static string? SignerRefusal(CasterMembershipRecord r, Func<HashSet<string>> validators)
+        internal static string? SignerRefusal(CasterMembershipRecord r, SignerSets sets)
         {
-            var isReset = r.ChangeType == CasterMembershipStore.BootstrapResetChangeType;
+            Func<string, bool> mayHaveSigned = r.ChangeType == CasterMembershipStore.BootstrapResetChangeType
+                ? Globals.BootstrapCasterAddresses.Contains
+                : sets.For(r);
             var signers = new HashSet<string>(StringComparer.Ordinal);
             foreach (var sig in r.Signatures ?? new List<RecordSignature>())
             {
                 if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature)) return "an empty signature";
                 if (!signers.Add(sig.SignerAddress)) return $"two signatures from {sig.SignerAddress}";
-                if (isReset ? !Globals.BootstrapCasterAddresses.Contains(sig.SignerAddress) : !validators().Contains(sig.SignerAddress))
-                    return $"a signature from {sig.SignerAddress}, which is not a validator here";
+                if (!mayHaveSigned(sig.SignerAddress)) return $"a signature from {sig.SignerAddress}, which could not have signed it";
             }
             return null;
         }
