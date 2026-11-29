@@ -2416,16 +2416,50 @@ namespace VerifiedXCore.Services
         /// <summary>The last time a peer's records above our head were all refused: who, and why. Diagnostics.</summary>
         internal static string? LastAdoptionRefusal { get; private set; }
 
-        /// <summary>One peer's membership records after a seq (GetMembershipRecord), or null when it does not answer. Replaceable for tests.</summary>
+        /// <summary>
+        /// The longest answer to GetMembershipRecord that is read. The longest honest one is a whole history from its genesis
+        /// record (a node with no record asks for it): a few hundred bytes a record, and two thirds of the electorate's
+        /// signatures on an election. The answer used to be read whole, whatever its length, and turned into objects with no
+        /// bound, by a pull that asks every connected peer once a minute. Test seam.
+        /// </summary>
+        internal static int MaxMembershipReplyBytes = 16 * 1024 * 1024;
+
+        /// <summary>What an answer to GetMembershipRecord may hold before any of it is turned into objects, with the list bounds of <see cref="MembershipRecordResponse"/>.</summary>
+        internal static readonly JsonShape MembershipReplyShape = new(MaxDepth: 8, MaxItems: 256, MaxContainers: 262_144, MaxStringBytes: 4 * 1024, ObjectRoot: true);
+
+        /// <summary>A peer's answer to GetMembershipRecord, or null when it is not one: longer than <see cref="MaxMembershipReplyBytes"/>, or not of <see cref="MembershipReplyShape"/>.</summary>
+        internal static MembershipRecordResponse? ParseMembershipReply(string? body)
+        {
+            if (string.IsNullOrEmpty(body) || BoundedJson.Refusal(body, MembershipReplyShape, typeof(MembershipRecordResponse)) != null) return null;
+            return Newtonsoft.Json.JsonConvert.DeserializeObject<MembershipRecordResponse>(body);
+        }
+
+        /// <summary>The body as text, or null when it is longer than <paramref name="maxBytes"/>: no more than that is read, and the buffer grows with what arrives.</summary>
+        internal static async Task<string?> ReadBodyBoundedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+        {
+            if (content.Headers.ContentLength is long announced && announced > maxBytes) return null;
+            await using var stream = await content.ReadAsStreamAsync(ct);
+            using var body = new MemoryStream();
+            var buffer = new byte[81_920];
+            int read;
+            while ((read = await stream.ReadAsync(buffer.AsMemory(), ct)) > 0)
+            {
+                if (body.Length + read > maxBytes) return null;
+                body.Write(buffer, 0, read);
+            }
+            return System.Text.Encoding.UTF8.GetString(body.GetBuffer(), 0, (int)body.Length);
+        }
+
+        /// <summary>One peer's membership records after a seq (GetMembershipRecord), or null when it does not answer, or answers with what <see cref="ParseMembershipReply"/> refuses. Replaceable for tests.</summary>
         internal static Func<string, long, Task<MembershipRecordResponse?>> FetchMembershipResponse = async (ip, sinceSeq) =>
         {
             using var client = Globals.HttpClientFactory.CreateClient();
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
             var url = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetMembershipRecord/{sinceSeq}";
-            var resp = await client.GetAsync(url, cts.Token);
+            // Headers only: the body is read below, up to the limit, not buffered whole first.
+            using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             if (!resp.IsSuccessStatusCode) return null;
-            var body = await resp.Content.ReadAsStringAsync();
-            return Newtonsoft.Json.JsonConvert.DeserializeObject<MembershipRecordResponse>(body);
+            return ParseMembershipReply(await ReadBodyBoundedAsync(resp.Content, MaxMembershipReplyBytes, cts.Token));
         };
 
         /// <summary>
