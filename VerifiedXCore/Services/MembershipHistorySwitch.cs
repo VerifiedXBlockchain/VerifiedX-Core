@@ -13,7 +13,8 @@ namespace VerifiedXCore.Services
     ///
     /// After each periodic pull (the caster loop's and a validator's own), the records peers answered with are compared
     /// with the ones held here. When most peers that hold records contradict them, at the head or by being behind it, for
-    /// <see cref="SwitchAfterSeconds"/>, and this node has taken no block for as long, those peers are asked for their whole
+    /// <see cref="SwitchAfterSeconds"/>, and this node has taken no block for as long (by its own clock, and again just
+    /// before its records are replaced), those peers are asked for their whole
     /// history. When a strict majority of the ones that answer hold one history, this node's records are not the start of
     /// it, it is a newer era's or (of the same era) longer than this node's, and it verifies from its genesis record on
     /// (each record signed as its predecessor requires), it replaces this node's records from the first sequence number
@@ -48,15 +49,20 @@ namespace VerifiedXCore.Services
         private static DateTime? _contradictedSince;
         private static DateTime _lastCheck = DateTime.MinValue;
         private static int _checking;
+        /// <summary>This node's tip as the last pull saw it, and since when it has been that block (by this node's clock, not the block's).</summary>
+        private static (long Height, string? Hash) _tipSeen = (long.MinValue, null);
+        private static DateTime _tipSeenSince;
 
         /// <summary>The last history check started (tests wait on it).</summary>
         internal static Task LastCheck { get; private set; } = Task.CompletedTask;
 
         internal static void ResetForTests()
         {
-            lock (_lock) { _contradictedSince = null; _lastCheck = DateTime.MinValue; }
+            lock (_lock) { _contradictedSince = null; _lastCheck = DateTime.MinValue; _tipSeen = (long.MinValue, null); }
             LastCheck = Task.CompletedTask;
         }
+
+        private static (long Height, string? Hash) Tip() => (Globals.LastBlock?.Height ?? -1, Globals.LastBlock?.Hash);
 
         /// <summary>
         /// Pure: whether one peer's answer to a pull from this node's head contradicts the records held here. It is behind
@@ -88,8 +94,11 @@ namespace VerifiedXCore.Services
             var behind = head == null ? 0 : holders.Count(r => r.HeadSeq < head.RecordSeq);
             var against = head == null ? 0 : holders.Count(r => Contradicts(head, r.HeadSeq, r.Records));
             var now = UtcNow();
+            var tip = Tip();
             lock (_lock)
             {
+                // Progress is this node taking blocks, timed by its own clock: a node downloading old blocks has an old tip and is moving.
+                if (tip != _tipSeen) { _tipSeen = tip; _tipSeenSince = now; }
                 if (head == null || holders.Count < 2 || against * 2 <= holders.Count)
                 {
                     _contradictedSince = null;
@@ -103,7 +112,7 @@ namespace VerifiedXCore.Services
                         + "this node fetches their whole history and, if it verifies from its genesis record, takes it in place of its own.");
                 }
                 if ((now - _contradictedSince.Value).TotalSeconds < SwitchAfterSeconds || (now - _lastCheck).TotalSeconds < SwitchAfterSeconds) return;
-                if (CasterMembershipStore.TipAgeSeconds() < SwitchAfterSeconds) return; // its chain is moving: the committee it holds still certifies blocks
+                if ((now - _tipSeenSince).TotalSeconds < SwitchAfterSeconds) return; // its chain is moving: the committee it holds still serves it
                 if (Interlocked.CompareExchange(ref _checking, 1, 0) != 0) return;
                 _lastCheck = now;
             }
@@ -111,13 +120,13 @@ namespace VerifiedXCore.Services
             var headHash = head.RecordHash;
             LastCheck = Task.Run(async () =>
             {
-                try { await CheckAsync(ips, headHash); }
+                try { await CheckAsync(ips, headHash, tip); }
                 catch (Exception ex) { ErrorLogUtility.LogError($"Membership history check failed: {ex.Message}", "MembershipHistorySwitch.CheckAsync()"); }
                 finally { Interlocked.Exchange(ref _checking, 0); }
             });
         }
 
-        private static async Task CheckAsync(List<string> ips, string headHash)
+        private static async Task CheckAsync(List<string> ips, string headHash, (long Height, string? Hash) stoppedAt)
         {
             var answers = new ConcurrentBag<(string Ip, List<CasterMembershipRecord> Records)>();
             using var gate = new SemaphoreSlim(ParallelFetches);
@@ -139,7 +148,7 @@ namespace VerifiedXCore.Services
                 CasterLogUtility.Log($"MEMBERSHIP: this node keeps its records: {choice.Why}.", "MEMBERSHIP");
                 return;
             }
-            if (!CasterMembershipStore.ReplaceHistory(choice.History, choice.ForkSeq, headHash, out var why))
+            if (!CasterMembershipStore.ReplaceHistory(choice.History, choice.ForkSeq, headHash, stoppedAt.Height, stoppedAt.Hash, out var why))
             {
                 CasterLogUtility.Log($"MEMBERSHIP: this node keeps its records: {why}.", "MEMBERSHIP");
                 return;
@@ -193,7 +202,8 @@ namespace VerifiedXCore.Services
             if (!Same(genesis.RecordHash, held[0].RecordHash) && genesis.EffectiveFromHeight <= held[0].EffectiveFromHeight)
                 return No($"its genesis (effective at {genesis.EffectiveFromHeight}) is not newer than this node's (effective at {held[0].EffectiveFromHeight})");
             // Of one era, the live history only grows; one that is not longer than this node's is a stopped one.
-            if (Same(genesis.RecordHash, held[0].RecordHash) && best.Count <= held.Count)
+            var sameEra = Same(genesis.RecordHash, held[0].RecordHash);
+            if (sameEra && best.Count <= held.Count)
                 return No($"it ends at seq {best[^1].RecordSeq}, not past this node's head at seq {held[^1].RecordSeq}");
 
             var why = "";
@@ -203,6 +213,8 @@ namespace VerifiedXCore.Services
                 var verified = VerifiedPrefix(copy, tip, out why);
                 if (verified == null) continue;
                 if (verified.Count <= bestFork) { why = $"it verifies only up to seq {verified.Count - 1}, below seq {bestFork} where it differs from this node's"; continue; }
+                // What is taken is what verifies, so the length rule holds of it, not only of the copy offered.
+                if (sameEra && verified.Count <= held.Count) { why = $"what verifies ends at seq {verified.Count - 1}, not past this node's head at seq {held[^1].RecordSeq}"; continue; }
                 var chain = MembershipChain.ChainAt(tip + 1);
                 if (chain != null && chain.Any(c => c.RecordSeq < verified.Count && !Same(verified[(int)c.RecordSeq].RecordHash, c.RecordHash)))
                     return No("it differs from the records the membership chain carries");

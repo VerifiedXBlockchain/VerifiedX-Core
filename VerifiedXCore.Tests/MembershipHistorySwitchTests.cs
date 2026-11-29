@@ -42,6 +42,8 @@ namespace VerifiedXCore.Tests
         private readonly List<(PrivateKey Key, string Pub, string Address)> _seedSigners = new();
         private DateTime _now = new(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc);
         private readonly ConcurrentBag<long> _askedSince = new();
+        /// <summary>Run as a peer is asked for its whole history.</summary>
+        private Action? _onWholeHistory;
 
         public MembershipHistorySwitchTests()
         {
@@ -128,7 +130,7 @@ namespace VerifiedXCore.Tests
         private async Task PullAt(int secondsLater, Dictionary<string, List<CasterMembershipRecord>> histories)
         {
             _now = _now.AddSeconds(secondsLater);
-            Globals.HttpClientFactory = new HistoryFactory(histories, _askedSince);
+            Globals.HttpClientFactory = new HistoryFactory(histories, _askedSince, () => _onWholeHistory?.Invoke());
             await CasterDiscoveryService.FetchAndAdoptMembershipAsync(histories.Keys.ToList(), reconcileWhenUnchanged: false, observeHeads: true);
             await MembershipHistorySwitch.LastCheck;
         }
@@ -199,14 +201,50 @@ namespace VerifiedXCore.Tests
             var stuck = Chain(genesis, 1_150);
             Hold(ours);
 
-            Globals.LastBlock = new Block { Height = 5_000, Timestamp = TimeUtil.GetTime() };   // its chain is moving
-            await PullAt(0, All(stuck));
-            await PullAt(300, All(stuck));
+            // Its chain is moving, though its blocks are old ones it is downloading: progress is read by this node's clock.
+            for (var i = 0; i < 4; i++)
+            {
+                Globals.LastBlock = new Block { Height = 5_000 + i, Hash = "downloaded-" + i };
+                await PullAt(i == 0 ? 0 : 300, All(stuck));
+            }
             Assert.Equal(0, WholeHistoriesAsked);
             Assert.Equal(ours.Select(r => r.RecordHash), HeldHashes());
 
-            Globals.LastBlock = new Block { Height = 5_000 };                                   // and stopped
-            await PullAt(300, All(stuck));
+            await PullAt(300, All(stuck));                                                       // and stopped
+            Assert.Equal(Peers.Length, WholeHistoriesAsked);
+            Assert.Equal(ours.Select(r => r.RecordHash), HeldHashes());
+        }
+
+        /// <summary>A history is taken only up to what verifies, and that part must reach past this node's head too.</summary>
+        [Fact]
+        public async Task AHistoryWhoseVerifiedPartIsNoLongerThanThisNodes_IsNotTaken()
+        {
+            var genesis = Genesis(1_000);
+            var ours = Chain(genesis, 1_100, 1_200, 1_300);
+            var theirs = Chain(genesis, 1_150, 1_250, 1_350);
+            theirs.Add(Reset(theirs[^1], 9_000, signed: false));   // past the next block: cannot be judged yet, so it ends what verifies
+            Hold(ours);
+
+            await PullAt(0, All(theirs));
+            await PullAt(300, All(theirs));
+
+            Assert.Equal(Peers.Length, WholeHistoriesAsked);
+            Assert.Equal(ours.Select(r => r.RecordHash), HeldHashes());
+        }
+
+        /// <summary>A node that takes a block while its peers' history is fetched is moving under its own records: they stay.</summary>
+        [Fact]
+        public async Task ANodeThatTakesABlockDuringTheCheck_KeepsItsRecords()
+        {
+            var genesis = Genesis(1_000);
+            var ours = Chain(genesis, 1_100, 1_200);
+            var theirs = Chain(genesis, 1_150, 1_250, 1_350);
+            Hold(ours);
+            _onWholeHistory = () => Globals.LastBlock = new Block { Height = 5_001, Hash = "taken-meanwhile" };
+
+            await PullAt(0, All(theirs));
+            await PullAt(300, All(theirs));
+
             Assert.Equal(Peers.Length, WholeHistoriesAsked);
             Assert.Equal(ours.Select(r => r.RecordHash), HeldHashes());
         }
@@ -296,14 +334,16 @@ namespace VerifiedXCore.Tests
         {
             private readonly Dictionary<string, List<CasterMembershipRecord>> _byHost;
             private readonly ConcurrentBag<long> _askedSince;
-            public HistoryFactory(Dictionary<string, List<CasterMembershipRecord>> byHost, ConcurrentBag<long> askedSince) { _byHost = byHost; _askedSince = askedSince; }
-            public HttpClient CreateClient(string name) => new(new Handler(_byHost, _askedSince));
+            private readonly Action _onWholeHistory;
+            public HistoryFactory(Dictionary<string, List<CasterMembershipRecord>> byHost, ConcurrentBag<long> askedSince, Action onWholeHistory) { _byHost = byHost; _askedSince = askedSince; _onWholeHistory = onWholeHistory; }
+            public HttpClient CreateClient(string name) => new(new Handler(_byHost, _askedSince, _onWholeHistory));
 
             private sealed class Handler : HttpMessageHandler
             {
                 private readonly Dictionary<string, List<CasterMembershipRecord>> _byHost;
                 private readonly ConcurrentBag<long> _askedSince;
-                public Handler(Dictionary<string, List<CasterMembershipRecord>> byHost, ConcurrentBag<long> askedSince) { _byHost = byHost; _askedSince = askedSince; }
+                private readonly Action _onWholeHistory;
+                public Handler(Dictionary<string, List<CasterMembershipRecord>> byHost, ConcurrentBag<long> askedSince, Action onWholeHistory) { _byHost = byHost; _askedSince = askedSince; _onWholeHistory = onWholeHistory; }
 
                 protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
                 {
@@ -314,6 +354,7 @@ namespace VerifiedXCore.Tests
                     {
                         var since = long.Parse(path[(path.IndexOf(route, StringComparison.Ordinal) + route.Length)..]);
                         _askedSince.Add(since);
+                        if (since == -1) _onWholeHistory();
                         body = JsonConvert.SerializeObject(new MembershipRecordResponse { HeadSeq = history[^1].RecordSeq, Records = history.Where(r => r.RecordSeq > since).ToList() });
                     }
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
