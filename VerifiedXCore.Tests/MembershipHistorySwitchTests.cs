@@ -37,6 +37,7 @@ namespace VerifiedXCore.Tests
         private readonly Block _priorLastBlock = Globals.LastBlock;
         private readonly long _priorCertHeight = Globals.CertEnforceHeight;
         private readonly IHttpClientFactory _priorFactory = Globals.HttpClientFactory;
+        private readonly IReadOnlyList<long> _priorHeads = CasterDiscoveryService.LastObservedPeerHeads;
         private readonly ConcurrentBag<Peers> _priorCasters = Globals.BlockCasters;
         private readonly Func<DateTime> _priorClock = MembershipHistorySwitch.UtcNow;
         private readonly List<(PrivateKey Key, string Pub, string Address)> _seedSigners = new();
@@ -74,6 +75,7 @@ namespace VerifiedXCore.Tests
             Globals.BlockCasters = _priorCasters;
             Globals.SyncKnownCastersFromBlockCasters();
             Globals.HttpClientFactory = _priorFactory;
+            CasterDiscoveryService.SetObservedPeerHeadsForTests(_priorHeads.ToArray()); // the pulls here observe heads; later tests read them
             Globals.LastBlock = _priorLastBlock;
             Globals.CertEnforceHeight = _priorCertHeight;
             CasterMembershipStore.InvalidateCache();

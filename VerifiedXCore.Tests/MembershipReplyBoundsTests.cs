@@ -39,6 +39,7 @@ namespace VerifiedXCore.Tests
         private readonly Block _priorLastBlock = Globals.LastBlock;
         private readonly long _priorCertHeight = Globals.CertEnforceHeight;
         private readonly IHttpClientFactory _priorFactory = Globals.HttpClientFactory;
+        private readonly IReadOnlyList<long> _priorHeads = CasterDiscoveryService.LastObservedPeerHeads;
         private readonly int _priorLimit = CasterDiscoveryService.MaxMembershipReplyBytes;
         private readonly string? _priorValidatorAddress = Globals.ValidatorAddress;
         private readonly List<(PrivateKey Key, string Pub, string Address)> _seedSigners = new();
@@ -67,6 +68,7 @@ namespace VerifiedXCore.Tests
             foreach (var s in _seedSigners) Globals.BootstrapCasterAddresses.Remove(s.Address);
             CasterDiscoveryService.MaxMembershipReplyBytes = _priorLimit;
             Globals.HttpClientFactory = _priorFactory;
+            CasterDiscoveryService.SetObservedPeerHeadsForTests(_priorHeads.ToArray()); // the pulls here observe heads; later tests read them
             Globals.LastBlock = _priorLastBlock;
             Globals.CertEnforceHeight = _priorCertHeight;
             Globals.ValidatorAddress = _priorValidatorAddress;
