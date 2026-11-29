@@ -223,6 +223,18 @@ namespace VerifiedXCore.Services
             return active;
         }
 
+        /// <summary>
+        /// Everyone who could be an elector of an election anchored at <paramref name="anchor"/>: the validators active there
+        /// and registered before it, as <see cref="BuildEpoch"/> starts from (it then keeps the bonded and aged, minus the
+        /// committee). Null while this node's chain has not reached the anchor.
+        /// </summary>
+        internal static HashSet<string>? ElectorSupersetAt(long anchor)
+        {
+            if (anchor < 0 || (Globals.LastBlock?.Height ?? -1) < anchor || string.IsNullOrEmpty(VrfSeed.BlockHashAt(anchor))) return null;
+            return ActiveAtAnchor(anchor).Where(v => !string.IsNullOrEmpty(v.ValidatorAddress) && v.RegistrationBlockHeight < anchor)
+                .Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+        }
+
         private sealed record CachedEpoch(string Key, long At, ElectionEpoch Epoch);
         private static volatile CachedEpoch? _epochCache;
         /// <summary>Seconds a computed epoch is reused: a signing tick and every collected signature read it.</summary>
