@@ -2495,6 +2495,9 @@ namespace VerifiedXCore.Services
                 LastObservedPeerHeads = responses.Select(x => x.HeadSeq).ToList();
 
             AdoptResponses(localHeadSeq, responses.ToList());
+            // The periodic pulls ask every peer that should hold the record: what they answer shows whether this node's
+            // records are of another history than theirs, which no append can mend.
+            if (observeHeads) MembershipHistorySwitch.Observe(responses.ToList());
 
             var head = CasterMembershipStore.GetCurrent();
             if (head == null)

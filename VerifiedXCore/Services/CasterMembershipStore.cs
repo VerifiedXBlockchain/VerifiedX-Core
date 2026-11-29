@@ -1134,6 +1134,35 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Replaces this node's records from <paramref name="fromSeq"/> up with those of <paramref name="history"/>, a whole
+        /// history already verified from its genesis record (MembershipHistorySwitch), only while the head is still the one
+        /// it was chosen against (<paramref name="expectedHeadHash"/>). A new genesis re-arms certificate enforcement from its
+        /// height. The marks of what this node signed are left as they are: a caster never signs another set at a sequence
+        /// number it signed on the history it leaves.
+        /// </summary>
+        public static bool ReplaceHistory(IReadOnlyList<CasterMembershipRecord> history, long fromSeq, string expectedHeadHash, out string reason)
+        {
+            lock (Mut)
+            {
+                var head = GetCurrent();
+                if (head == null || !string.Equals(head.RecordHash, expectedHeadHash, StringComparison.OrdinalIgnoreCase))
+                { reason = "its records changed while the peers' history was checked"; return false; }
+                var col = Collection();
+                if (col == null) { reason = "db unavailable"; return false; }
+                foreach (var stale in col.Query().Where(x => x.RecordSeq >= fromSeq).ToList()) col.Delete(stale.RecordSeq);
+                foreach (var r in history.Where(r => r.RecordSeq >= fromSeq)) col.Upsert(r.RecordSeq, r);
+                _cachedHead = null;
+                if (fromSeq == 0) _armed = false;
+                GetCurrent(); // loads the new head, and arms from a new genesis
+                var tip = Globals.LastBlock?.Height ?? -1;
+                foreach (var r in history.Where(r => r.RecordSeq >= fromSeq && VreeElection.IsElectionRecord(r) && r.EffectiveFromHeight > tip))
+                    VreeElection.NoteRatified(r.EpochHash, r.RecordHash); // as an append of it would: one not in force yet starts its signers' hold
+                reason = "";
+                return true;
+            }
+        }
+
         /// <summary>The stored records from this seq up, so a block refused after its carried record was adopted can put them back.</summary>
         public static List<CasterMembershipRecord> RecordsFrom(long seq) =>
             Collection()?.Query().Where(x => x.RecordSeq >= seq).ToList() ?? new List<CasterMembershipRecord>();
