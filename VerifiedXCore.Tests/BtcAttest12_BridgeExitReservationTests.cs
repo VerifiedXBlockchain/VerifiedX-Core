@@ -78,6 +78,27 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Every lock has a pending draw, and what they hold after it can still pay the burn: the plan takes that, drawing
+        /// on each lock no more than it has left, where the committed plan would take it all from the oldest lock, which
+        /// the pending draw there leaves short.
+        /// </summary>
+        [Fact]
+        public async Task WhenEveryLockIsDrawnOn_ThePlanTakesWhatEachHasLeft()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            await Deposit(vault.Script, 1_000_000);
+            var first = await Lock(vault.Uid, 0.003M);
+            var second = await Lock(vault.Uid, 0.003M);
+            InQueueOrder(first, second);
+            PendingUnlock(NewBurn(), (first, vault.Uid, 0.002M));
+            PendingUnlock(NewBurn(), (second, vault.Uid, 0.001M));
+
+            var plan = UnlockPlan(0.002M, NewBurn());
+            Assert.Equal(new[] { (first, 0.001M), (second, 0.001M) }, plan.Select(a => (a.LockId, a.UnlockAmount)));
+        }
+
+        /// <summary>
         /// Vault A can pay the exit alone; B and C only together. With A's lock drawn on by a pending exit, the free locks
         /// would split the exit across B and C: two Bitcoin fees where the committed plan pays one. What A holds after the
         /// pending draw still pays it alone, so that is the plan.
