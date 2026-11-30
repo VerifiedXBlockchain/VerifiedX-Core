@@ -746,6 +746,24 @@ namespace VerifiedXCore.Data
             
             return result;
         }
+        /// <summary>
+        /// Thrown by <see cref="AddBlock"/> when the block was not stored. Its caller rolls the block's writes back and
+        /// refuses it, so no state is applied for a block the store does not hold.
+        /// </summary>
+        public sealed class BlockNotStoredException : Exception
+        {
+            public BlockNotStoredException(long height, string why, Exception? inner = null) : base($"block {height} was not stored: {why}", inner) { }
+        }
+
+        /// <summary>Tests only: the block's write is reported failed, as the store's write wrappers report one they swallowed.</summary>
+        internal static Func<bool>? FailBlockInsertForTests;
+
+        /// <summary>
+        /// Stores the block, then moves the tip to it. Returns only when the block is stored: otherwise it throws
+        /// (<see cref="BlockNotStoredException"/>, or MembershipChain.RowWriteException for its row), and the tip, the header
+        /// and the store are as they were. The tip used to move first, and a failed write was logged and swallowed (twice: the
+        /// store's write wrapper swallows it too), so the caller applied the state of a block the node did not hold.
+        /// </summary>
         public static async Task AddBlock(Block block, bool notifyCLI = false)
         {
             while(Globals.TreisUpdating)
@@ -756,46 +774,58 @@ namespace VerifiedXCore.Data
 
             await BlockAddLock.WaitAsync();
 
+            var stored = false;
             try
             {
                 var blocks = GetBlocks();
-                //only input block if null
                 var blockCheck = blocks.Find(Query.All(Query.Descending)).Take(100).Where(x => x.Height == block.Height).FirstOrDefault();
-                if (blockCheck == null)
+                // Validation takes only the block after the tip, so a block stored at this height means the store is ahead
+                // of the tip. Returning as though this block had been stored let its caller apply its state again.
+                if (blockCheck != null)
+                    throw new BlockNotStoredException(block.Height, $"the store already holds block {blockCheck.Hash} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
+
+                // The membership records it carries are noted first: a block is never stored without them, and a failure
+                // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
+                Services.MembershipChain.WriteRow(block);
+
+                // The store's write wrappers log a failed write and return as if it had landed: the failure is counted here.
+                using (var writes = new DbExtensions.FailureScope(DbContext.RSRV_BLOCKS))
                 {
-                    // The membership records it carries are noted first: a block is never stored without them, and a failure
-                    // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
-                    Services.MembershipChain.WriteRow(block);
+                    if (FailBlockInsertForTests?.Invoke() == true)
+                        DbExtensions.NoteFailure(DbContext.RSRV_BLOCKS);
+                    else
+                        await blocks.InsertSafeAsync(block);
+                    if (writes.Count > 0)
+                        throw new BlockNotStoredException(block.Height, $"{writes.Count} write(s) to the block store failed");
+                }
+                stored = true;
 
-                    //Update in memory block.
-                    Globals.LastBlock = block;
-                    Globals.LastBlockProducedTick = Environment.TickCount64;
-                    var currentTime = TimeUtil.GetTime();
-                    Globals.BlockTimeDiff = currentTime - Globals.LastBlockAddedTimestamp;
-                    Globals.LastBlockAddedTimestamp = currentTime;
+                // Stored: only now does the tip move to it.
+                Globals.LastBlock = block;
+                Globals.LastBlockProducedTick = Environment.TickCount64;
+                var currentTime = TimeUtil.GetTime();
+                Globals.BlockTimeDiff = currentTime - Globals.LastBlockAddedTimestamp;
+                Globals.LastBlockAddedTimestamp = currentTime;
 
-                    Blockchain.AddBlockHeader(block);
+                Blockchain.AddBlockHeader(block);
 
-                    if (Globals.ValidatorAddress == block.Validator)
-                        Globals.LastWonBlock = block;
+                if (Globals.ValidatorAddress == block.Validator)
+                    Globals.LastWonBlock = block;
 
-                    _ = BlockDiffService.UpdateQueue(Globals.BlockTimeDiff);
-                    _ = ValidatorService.UpdateActiveValidators(block);
+                _ = BlockDiffService.UpdateQueue(Globals.BlockTimeDiff);
+                _ = ValidatorService.UpdateActiveValidators(block);
 
-                    //insert block to db
-                    await blocks.InsertSafeAsync(block);
-                    Services.MembershipChain.AfterCommit(block); // this node's records and caster pool follow the chain
+                Services.MembershipChain.AfterCommit(block); // this node's records and caster pool follow the chain
 
-                    if (notifyCLI)
+                if (notifyCLI)
+                {
+                    if (!Globals.BasicCLI)
                     {
-                        if (!Globals.BasicCLI)
-                        {
-                            ConsoleWriterService.OutputSameLineMarked(($"Time: [yellow]{DateTime.Now}[/] | Block [green]({block.Height})[/] added from: [purple]{block.Validator}[/] | Delay: [aqua]{Globals.BlockTimeDiff}[/]/s"));
-                        }
-                        else
-                        {
-                            ConsoleWriterService.OutputSameLineMarked($"Time: [yellow]{DateTime.Now}[/] | Block [green]({block.Height})[/]");
-                        }
+                        ConsoleWriterService.OutputSameLineMarked(($"Time: [yellow]{DateTime.Now}[/] | Block [green]({block.Height})[/] added from: [purple]{block.Validator}[/] | Delay: [aqua]{Globals.BlockTimeDiff}[/]/s"));
+                    }
+                    else
+                    {
+                        ConsoleWriterService.OutputSameLineMarked($"Time: [yellow]{DateTime.Now}[/] | Block [green]({block.Height})[/]");
                     }
                 }
             }
@@ -803,9 +833,20 @@ namespace VerifiedXCore.Data
             {
                 throw; // the block was not written: its validation must not go on as if it had been
             }
-            catch (Exception ex)
+            catch (BlockNotStoredException ex)
+            {
+                ErrorLogUtility.LogError(ex.Message, "BlockchainData.AddBlock()");
+                throw;
+            }
+            catch (Exception ex) when (!stored)
             {
                 ErrorLogUtility.LogError($"Error Adding Block to chain. Error: {ex}", "BlockchainData.AddBlock()");
+                throw new BlockNotStoredException(block.Height, ex.Message, ex);
+            }
+            catch (Exception ex)
+            {
+                // The block is stored and the tip is on it: what failed after (the header, this node's records) is logged.
+                ErrorLogUtility.LogError($"Error after adding block {block.Height} to chain. Error: {ex}", "BlockchainData.AddBlock()");
             }
             finally
             {
