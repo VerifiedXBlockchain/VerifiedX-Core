@@ -3347,6 +3347,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Nonce already consumed for this session; refusing to sign again" }));
                                 return;
                             }
+                            // This session is a finished one from here on. What the finished sessions hold is held to its
+                            // bound now too, not only when the next start arrives; the one whose share is being given stays.
+                            FrostSessionStorage.DropFinishedForRoom(keep: sessionId);
 
                             var (signatureShare, sigShareError) = FrostNative.SignRound2Signature(
                                 session.MyKeyPackage, nonceSecretOnce, remappedNoncesJson, session.MessageHash);

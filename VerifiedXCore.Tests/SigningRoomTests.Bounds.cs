@@ -80,8 +80,48 @@ namespace VerifiedXCore.Tests
                 Assert.False(FrostSessionStorage.SigningSessions.ContainsKey(start.SessionId), what);
             }
 
+            // The route is found in any letter case, and so is its model.
+            _announced.Clear();
+            var shouted = Fresh();
+            shouted.SignerAddresses[0] = filler;
+            var answer = await _client!.PostAsync("/FROST/Sign/START", new System.Net.Http.StringContent(JsonConvert.SerializeObject(shouted), System.Text.Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.BadRequest, answer.StatusCode);
+            Assert.Contains("The request body is refused", await answer.Content.ReadAsStringAsync());
+            Assert.Equal(typeof(FrostSigningStartRequest), FrostRequestBodyLimits.ModelFor("/Frost/Sign/Start/"));
+
             _announced.Clear();
             await Taken(Fresh()); // and a start as a leader sends it is taken
+        }
+
+        /// <summary>The finished sessions are held to their bytes when a session finishes too, and the one whose share is being given stays.</summary>
+        [Fact]
+        public async Task WhenASessionFinishes_TheFinishedSessionsAreHeldToTheirBytes_AndItStays()
+        {
+            var vault = await WatchedVaultWithAWithdrawal();
+            var leader = Signers[0];
+            var open = await Taken(StartOf(vault.Uid, vault.Script, vault.Request.Hash, vault.Pinned, leader));
+
+            // Other leaders' sessions that were open when their starts were counted, and are finished now: more than the bound.
+            var name = new string('s', FrostRequestBodyLimits.NameBytes);
+            long added = 0;
+            for (var n = 0; added <= FrostSessionStorage.MAX_FINISHED_SIGNING_BYTES; n++)
+            {
+                var session = new SigningSession
+                {
+                    SessionId = $"late-{n}", LeaderAddress = $"xLate{n % 4}", SmartContractUID = "late-vault", MessageHash = "h", NonceSecret = "n",
+                    StartTimestamp = Now - 50, LeaderStartTimestamp = Now - 50, SignerAddresses = Enumerable.Repeat(name, BoundedJson.KeyHolderItems).ToList(),
+                };
+                Assert.True(session.TryConsumeNonceSecret(out _));
+                FrostSessionStorage.SigningSessions[session.SessionId] = session;
+                added += FrostSessionStorage.SigningHeldBytes(session);
+            }
+
+            await ShareGiven(open, leader);
+
+            var finished = FrostSessionStorage.SigningSessions.Values.Where(s => s.NonceConsumed).ToList();
+            Assert.True(finished.Sum(FrostSessionStorage.SigningHeldBytes) <= FrostSessionStorage.MAX_FINISHED_SIGNING_BYTES);
+            Assert.Contains(finished, s => s.SessionId == open.SessionId);
+            FrostSessionStorage.SigningSessions.Clear();
         }
 
         [Fact]

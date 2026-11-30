@@ -772,13 +772,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// and every start here, the vault's holders' and the casters' included, was refused (fifth review, round 35).
         /// Only the finished ones are counted, and only they are dropped: open sessions are their rooms' matter.
         /// </summary>
-        public static void DropFinishedForRoom()
+        /// <remarks>
+        /// Called when a start arrives and when a session finishes. <paramref name="keep"/> is the session that has just
+        /// finished, whose share is being given: it is counted and never dropped.
+        /// </remarks>
+        public static void DropFinishedForRoom(string? keep = null)
         {
             var finished = SigningSessions.Where(kv => kv.Value.NonceConsumed).ToList();
-            var over = finished.Count - MAX_SIGNING_SESSIONS_HELD + 1;
+            bool Kept(KeyValuePair<string, SigningSession> kv) => keep != null && string.Equals(kv.Key, keep, StringComparison.Ordinal);
+            var over = finished.Count - MAX_SIGNING_SESSIONS_HELD + (keep == null ? 1 : 0); // a start needs a place for its own session
             if (over > 0)
             {
-                var oldest = finished.OrderBy(kv => kv.Value.StartTimestamp).Take(over).ToList();
+                var oldest = finished.Where(kv => !Kept(kv)).OrderBy(kv => kv.Value.StartTimestamp).Take(over).ToList();
                 foreach (var kv in oldest) SigningSessions.TryRemove(kv.Key, out _);
                 finished = finished.Except(oldest).ToList();
             }
@@ -787,7 +792,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var held = finished.ToDictionary(kv => kv.Key, kv => SigningHeldBytes(kv.Value), StringComparer.Ordinal);
             var total = held.Values.Sum();
             if (total <= MAX_FINISHED_SIGNING_BYTES) return;
-            var byLeader = finished.GroupBy(kv => kv.Value.LeaderAddress ?? "", StringComparer.Ordinal)
+            var byLeader = finished.Where(kv => !Kept(kv)).GroupBy(kv => kv.Value.LeaderAddress ?? "", StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => new Queue<KeyValuePair<string, SigningSession>>(g.OrderBy(kv => kv.Value.StartTimestamp)), StringComparer.Ordinal);
             var leaderBytes = byLeader.ToDictionary(g => g.Key, g => g.Value.Sum(kv => held[kv.Key]), StringComparer.Ordinal);
             while (total > MAX_FINISHED_SIGNING_BYTES && leaderBytes.Count > 0)

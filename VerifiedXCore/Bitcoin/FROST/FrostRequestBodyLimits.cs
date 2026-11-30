@@ -102,9 +102,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// The request model each route's body is read as. Every text and list of these models declares its own bound
         /// (<see cref="VerifiedXCore.Utilities.JsonBoundAttribute"/>), and the body is held to them before the route
         /// sees it: a route keeps several of a request's fields with its session, and a field left to the body's own
-        /// length could be as long as the body.
+        /// length could be as long as the body. A path is matched in any letter case, as the routes are.
         /// </summary>
-        public static readonly IReadOnlyDictionary<string, Type> RequestModels = new Dictionary<string, Type>(StringComparer.Ordinal)
+        public static readonly IReadOnlyDictionary<string, Type> RequestModels = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase)
         {
             ["/frost/dkg/start"] = typeof(Models.FrostDKGStartRequest),
             ["/frost/dkg/round1"] = typeof(Models.FrostDKGRound1Message),
