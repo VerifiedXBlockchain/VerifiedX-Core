@@ -35,7 +35,10 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public const int MaxLinesPerSourceAMinute = 300;
 
-        /// <summary>Sources counted at once. Past it, a source not yet counted shares one count with the others like it.</summary>
+        /// <summary>
+        /// Sources counted at once, besides the one count the sources past it share. A source that has gone a minute
+        /// without a line gives its place up, unless lines of its own are still held back to be reported.
+        /// </summary>
         public const int MaxSourcesCounted = 1_024;
 
         private sealed class SourceCount
@@ -46,6 +49,7 @@ namespace VerifiedXCore.Utilities
         }
 
         private static readonly ConcurrentDictionary<string, SourceCount> Sources = new(StringComparer.Ordinal);
+        private static readonly object NewSource = new(); // finding room and taking it are one step
 
         /// <summary>The clock the per-source count runs on, in milliseconds (a test sets its own).</summary>
         internal static Func<long> Clock = () => Environment.TickCount64;
@@ -66,13 +70,25 @@ namespace VerifiedXCore.Utilities
             var minute = Clock() / 60_000;
             if (!Sources.TryGetValue(key, out var count))
             {
-                if (Sources.Count >= MaxSourcesCounted)
+                lock (NewSource)
                 {
-                    foreach (var old in Sources) // a source that has not logged this minute is counted afresh when it does
-                        if (Volatile.Read(ref old.Value.Minute) != minute) Sources.TryRemove(old.Key, out _);
-                    if (Sources.Count >= MaxSourcesCounted) { name = "other sources"; key = path + "|" + name; }
+                    if (!Sources.TryGetValue(key, out count))
+                    {
+                        if (Sources.Count >= MaxSourcesCounted)
+                        {
+                            // A source that has not logged this minute is counted afresh when it does. One with lines
+                            // held back keeps its count until it has said how many.
+                            foreach (var old in Sources)
+                            {
+                                bool quiet;
+                                lock (old.Value) quiet = old.Value.Minute != minute && old.Value.Held == 0;
+                                if (quiet) Sources.TryRemove(old.Key, out _);
+                            }
+                            if (Sources.Count >= MaxSourcesCounted) { name = "other sources"; key = path + "|" + name; }
+                        }
+                        count = Sources.GetOrAdd(key, _ => new SourceCount { Minute = minute });
+                    }
                 }
-                count = Sources.GetOrAdd(key, _ => new SourceCount { Minute = minute });
             }
             lock (count)
             {
