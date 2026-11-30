@@ -33,6 +33,8 @@ namespace VerifiedXCore.Utilities
         Validators,
         /// <summary>One entry per transaction of a block (<see cref="BoundedJson.BlockTransactionItems"/>).</summary>
         BlockTransactions,
+        /// <summary>One entry per caster membership record since the genesis record (<see cref="BoundedJson.RecordHistoryItems"/>).</summary>
+        RecordHistory,
     }
 
     /// <summary>
@@ -86,10 +88,18 @@ namespace VerifiedXCore.Utilities
         /// <summary>The Arbiter's signing request: one Bitcoin transaction and the coins it spends.</summary>
         public static readonly JsonShape Arbiter = new(MaxDepth: 16, MaxItems: 16_384, MaxContainers: 16_448, MaxStringBytes: 1024 * 1024, ObjectRoot: true);
 
+        /// <summary>
+        /// A membership history is one record per committee change since its era's genesis record, and grows for as long as
+        /// the era lasts; a peer answers a node with no record with all of it. The byte limit of the answer is the tighter
+        /// bound (CasterDiscoveryService.MaxMembershipReplyBytes).
+        /// </summary>
+        public const int RecordHistoryItems = 65_536;
+
         public static int ItemsFor(ListSize size) => size switch
         {
             ListSize.Validators => ValidatorItems,
             ListSize.BlockTransactions => BlockTransactionItems,
+            ListSize.RecordHistory => RecordHistoryItems,
             _ => CommitteeItems,
         };
 

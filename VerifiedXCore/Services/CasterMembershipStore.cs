@@ -1134,6 +1134,53 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Replaces this node's records from <paramref name="fromSeq"/> up with those of <paramref name="history"/>, a whole
+        /// history already verified from its genesis record (MembershipHistorySwitch), only while the head is still the one
+        /// it was chosen against (<paramref name="expectedHeadHash"/>) and the tip is still the block the node had stopped at
+        /// (<paramref name="stoppedAtHeight"/>, <paramref name="stoppedAtHash"/>): a node that took a block meanwhile is
+        /// moving under the records it holds. The records go in one transaction, so a crash leaves the old history or the
+        /// new one, never part of each. A new genesis re-arms certificate enforcement from its height. The marks of what this
+        /// node signed are left as they are: a caster never signs another set at a sequence number it signed on the history
+        /// it leaves.
+        /// </summary>
+        public static bool ReplaceHistory(IReadOnlyList<CasterMembershipRecord> history, long fromSeq, string expectedHeadHash, long stoppedAtHeight, string? stoppedAtHash, out string reason)
+        {
+            lock (Mut)
+            {
+                var head = GetCurrent();
+                if (head == null || !string.Equals(head.RecordHash, expectedHeadHash, StringComparison.OrdinalIgnoreCase))
+                { reason = "its records changed while the peers' history was checked"; return false; }
+                if ((Globals.LastBlock?.Height ?? -1) != stoppedAtHeight || !string.Equals(Globals.LastBlock?.Hash, stoppedAtHash, StringComparison.Ordinal))
+                { reason = "it took a block while the peers' history was checked"; return false; }
+                var db = DbContext.DB_Config;
+                var col = Collection();
+                if (db == null || col == null) { reason = "db unavailable"; return false; }
+                var began = db.BeginTrans();
+                try
+                {
+                    foreach (var stale in col.Query().Where(x => x.RecordSeq >= fromSeq).ToList()) col.Delete(stale.RecordSeq);
+                    foreach (var r in history.Where(r => r.RecordSeq >= fromSeq)) col.Upsert(r.RecordSeq, r);
+                    if (began) db.Commit();
+                }
+                catch (Exception ex)
+                {
+                    if (began) db.Rollback();
+                    _cachedHead = null;
+                    reason = $"its records could not be written ({ex.Message})";
+                    return false;
+                }
+                _cachedHead = null;
+                if (fromSeq == 0) _armed = false;
+                GetCurrent(); // loads the new head, and arms from a new genesis
+                var tip = Globals.LastBlock?.Height ?? -1;
+                foreach (var r in history.Where(r => r.RecordSeq >= fromSeq && VreeElection.IsElectionRecord(r) && r.EffectiveFromHeight > tip))
+                    VreeElection.NoteRatified(r.EpochHash, r.RecordHash); // as an append of it would: one not in force yet starts its signers' hold
+                reason = "";
+                return true;
+            }
+        }
+
         /// <summary>The stored records from this seq up, so a block refused after its carried record was adopted can put them back.</summary>
         public static List<CasterMembershipRecord> RecordsFrom(long seq) =>
             Collection()?.Query().Where(x => x.RecordSeq >= seq).ToList() ?? new List<CasterMembershipRecord>();
