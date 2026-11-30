@@ -93,7 +93,7 @@ namespace VerifiedXCore.Utilities
                         try
                         {
                             var text = "[" + content.Time + "]" + " : " + "[" + content.Location + "]" + " : " + content.Message;
-                            await LogFile.AppendAsync(path + content.FileName, Environment.NewLine + text);
+                            await LogFile.AppendAsync(path + content.FileName, Environment.NewLine + text, content.Location);
                         }
                         catch (Exception ex)
                         {
@@ -146,7 +146,7 @@ namespace VerifiedXCore.Utilities
                 }
                 if (firstEntry == true)
                 {
-                    await LogFile.AppendAsync(path + "rbxlog.txt", Environment.NewLine + " ");
+                    await LogFile.AppendAsync(path + "rbxlog.txt", Environment.NewLine + " ", null);
                 }
 
                 await LogEnqueue(message, location, "rbxlog.txt", true);

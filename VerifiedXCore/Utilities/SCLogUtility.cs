@@ -55,7 +55,7 @@ namespace VerifiedXCore.Utilities
                 }
 
                 if (writeLog)
-                    await LogFile.AppendAsync(path + "sclog.txt", Environment.NewLine + text);
+                    await LogFile.AppendAsync(path + "sclog.txt", Environment.NewLine + text, location);
             }
             catch (Exception ex)
             {
@@ -110,7 +110,7 @@ namespace VerifiedXCore.Utilities
                 }
                 if (firstEntry == true)
                 {
-                    await LogFile.AppendAsync(path + "sclog.txt", Environment.NewLine + " ");
+                    await LogFile.AppendAsync(path + "sclog.txt", Environment.NewLine + " ", null);
                 }
 
                 if (File.Exists(path + "sclog.txt"))
@@ -124,7 +124,7 @@ namespace VerifiedXCore.Utilities
                 }
 
                 if(writeLog)
-                    await LogFile.AppendAsync(path + "sclog.txt", Environment.NewLine + text);
+                    await LogFile.AppendAsync(path + "sclog.txt", Environment.NewLine + text, location);
             }
             catch (Exception ex)
             {

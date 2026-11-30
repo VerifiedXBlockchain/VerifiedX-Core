@@ -45,7 +45,7 @@ namespace VerifiedXCore.Utilities
                 }
                 if (firstEntry == true)
                 {
-                    await LogFile.AppendAsync(path + "adjlog.txt", Environment.NewLine + " ");
+                    await LogFile.AppendAsync(path + "adjlog.txt", Environment.NewLine + " ", null);
                 }
 
                 if (File.Exists(path + "adjlog.txt"))
@@ -59,7 +59,7 @@ namespace VerifiedXCore.Utilities
                 }
 
                 if(writeLog)
-                    await LogFile.AppendAsync(path + "adjlog.txt", Environment.NewLine + text);
+                    await LogFile.AppendAsync(path + "adjlog.txt", Environment.NewLine + text, location);
             }
             catch { }
         }

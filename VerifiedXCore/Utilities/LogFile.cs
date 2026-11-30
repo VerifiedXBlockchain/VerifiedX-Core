@@ -28,10 +28,78 @@ namespace VerifiedXCore.Utilities
 
         private static readonly ConcurrentDictionary<string, Gate> Gates = new(StringComparer.OrdinalIgnoreCase);
 
-        /// <summary>Appends <paramref name="text"/> to the log at <paramref name="path"/>.</summary>
-        public static async Task AppendAsync(string path, string text)
+        /// <summary>
+        /// Lines one source (the place in the code a line names itself by) may add to one log file in a minute. Past it
+        /// the file gets one line saying so and the rest of that minute's lines from the source are counted, not written:
+        /// a place a sender can make log at will no longer pushes every other place's lines out of the file.
+        /// </summary>
+        public const int MaxLinesPerSourceAMinute = 300;
+
+        /// <summary>Sources counted at once. Past it, a source not yet counted shares one count with the others like it.</summary>
+        public const int MaxSourcesCounted = 1_024;
+
+        private sealed class SourceCount
         {
-            text = Bounded(text); // cut before waiting: a write waits holding only what will be written
+            public long Minute;
+            public int Written;
+            public int Held;
+        }
+
+        private static readonly ConcurrentDictionary<string, SourceCount> Sources = new(StringComparer.Ordinal);
+
+        /// <summary>The clock the per-source count runs on, in milliseconds (a test sets its own).</summary>
+        internal static Func<long> Clock = () => Environment.TickCount64;
+
+        /// <summary>Sources counted now.</summary>
+        internal static int SourcesCounted => Sources.Count;
+
+        /// <summary>
+        /// What to write for a line from <paramref name="source"/>: the line; the line after a note of how many were held
+        /// back the minute before; a single note when the source has just used its minute up; or null for a line held back.
+        /// A line with no source (a blank separator, or a batch of lines from many places) is written as it is.
+        /// </summary>
+        private static string? WithinSourceBudget(string path, string? source, string text)
+        {
+            if (string.IsNullOrEmpty(source)) return text;
+            var name = source.Length > 128 ? source.Substring(0, 128) : source;
+            var key = path + "|" + name;
+            var minute = Clock() / 60_000;
+            if (!Sources.TryGetValue(key, out var count))
+            {
+                if (Sources.Count >= MaxSourcesCounted)
+                {
+                    foreach (var old in Sources) // a source that has not logged this minute is counted afresh when it does
+                        if (Volatile.Read(ref old.Value.Minute) != minute) Sources.TryRemove(old.Key, out _);
+                    if (Sources.Count >= MaxSourcesCounted) { name = "other sources"; key = path + "|" + name; }
+                }
+                count = Sources.GetOrAdd(key, _ => new SourceCount { Minute = minute });
+            }
+            lock (count)
+            {
+                string? note = null;
+                if (count.Minute != minute)
+                {
+                    if (count.Held > 0)
+                        note = Environment.NewLine + $"[{DateTime.Now}] : [{name}] : {count.Held} more lines from here were not written in the minute before this one";
+                    count.Minute = minute; count.Written = 0; count.Held = 0;
+                }
+                if (count.Written >= MaxLinesPerSourceAMinute)
+                    return count.Held++ == 0
+                        ? Environment.NewLine + $"[{DateTime.Now}] : [{name}] : more than {MaxLinesPerSourceAMinute} lines in a minute from here; the rest of this minute's are counted and not written"
+                        : null;
+                count.Written++;
+                return note == null ? text : note + text;
+            }
+        }
+
+        /// <summary>
+        /// Appends <paramref name="text"/> to the log at <paramref name="path"/>. <paramref name="source"/> is the place
+        /// the line names itself by, counted against <see cref="MaxLinesPerSourceAMinute"/>; null for a line that names none.
+        /// </summary>
+        public static async Task AppendAsync(string path, string text, string? source)
+        {
+            if (WithinSourceBudget(path, source, text) is not { } within) return;
+            text = Bounded(within); // cut before waiting: a write waits holding only what will be written
             var gate = Gates.GetOrAdd(path, _ => new Gate());
             if (Interlocked.Increment(ref gate.Waiting) > MaxWaitingWrites) { Interlocked.Decrement(ref gate.Waiting); return; }
             try
@@ -47,10 +115,11 @@ namespace VerifiedXCore.Utilities
             finally { Interlocked.Decrement(ref gate.Waiting); }
         }
 
-        /// <summary>Appends <paramref name="text"/> to the log at <paramref name="path"/>, waiting for it.</summary>
-        public static void Append(string path, string text)
+        /// <summary>Appends <paramref name="text"/> to the log at <paramref name="path"/>, waiting for it (<paramref name="source"/> as in <see cref="AppendAsync"/>).</summary>
+        public static void Append(string path, string text, string? source)
         {
-            text = Bounded(text);
+            if (WithinSourceBudget(path, source, text) is not { } within) return;
+            text = Bounded(within);
             var gate = Gates.GetOrAdd(path, _ => new Gate());
             if (Interlocked.Increment(ref gate.Waiting) > MaxWaitingWrites) { Interlocked.Decrement(ref gate.Waiting); return; }
             try
@@ -68,7 +137,7 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>Appends each of <paramref name="lines"/>, each followed by a line break.</summary>
         public static void AppendLines(string path, IEnumerable<string> lines) =>
-            Append(path, string.Concat(lines.Select(l => Bounded(l) + Environment.NewLine)));
+            Append(path, string.Concat(lines.Select(l => Bounded(l) + Environment.NewLine)), source: null);
 
         /// <summary>The size of the log at <paramref name="path"/>, read from the file system and not from its contents.</summary>
         public static long Length(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
