@@ -3222,7 +3222,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // ... nor a bridge exit that was completed or failed after the ceremony started (sign/start checks it).
                             if (!string.IsNullOrEmpty(session.WithdrawalRequestHash)
                                 && session.WithdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase)
-                                && FrostSigningAuthorization.BridgeExitNoLongerSignable(session.WithdrawalRequestHash, session.SmartContractUID ?? "") is { } exitEnded)
+                                && FrostSigningAuthorization.BridgeExitNoLongerSignable(session.WithdrawalRequestHash, session.SmartContractUID ?? "", session.BtcTxId) is { } exitEnded)
                             {
                                 LogUtility.Log($"[FROST] Sign Round 2 REFUSED for session {sessionId}: bridge exit {session.WithdrawalRequestHash}: {exitEnded}", "FrostStartup.SignRound2");
                                 context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -3973,6 +3973,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // Every record for this payment, under whatever spelling of its reference it was signed under (several
                 // can share one stored reference). A new transaction is signed only once every other one can never confirm.
                 var allRecords = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(scUID, withdrawalRequestHash);
+                // A bridge exit's reference keeps a prefix of its burn, and burns can share one: a record of a transaction
+                // state holds for another of those exits is that exit's, and is not judged against this payment.
+                if (withdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase)
+                    && FrostSigningAuthorization.TxidsOfOtherExits(withdrawalRequestHash, scUID, requestedTxId) is { Count: > 0 } ofOtherExits)
+                    allRecords = allRecords.Where(e => string.IsNullOrEmpty(e.BtcTxId) || !ofOtherExits.Contains(e.BtcTxId.Trim())).ToList();
                 var records = allRecords.Where(e => !string.IsNullOrEmpty(e.BtcTxId)).ToList();
                 bool IsRequested(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence e) =>
                     string.Equals(e.BtcTxId, (requestedTxId ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
@@ -3987,7 +3992,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // the first can still pay.
                 if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) != null)
                 {
-                    var fixedInState = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TxidsFixedFor(scUID, withdrawalRequestHash);
+                    var fixedInState = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TxidsFixedFor(scUID, withdrawalRequestHash, requestedTxId);
                     var requestedCoins = (requestedOutpoints ?? Enumerable.Empty<string>()).Select(o => (o ?? "").Trim().ToLowerInvariant()).Where(o => o.Length > 0).ToHashSet(StringComparer.Ordinal);
                     records = records.Where(e => !IsRequested(e)
                         && !fixedInState.Contains(e.BtcTxId, StringComparer.OrdinalIgnoreCase)
