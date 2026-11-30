@@ -69,6 +69,7 @@ namespace VerifiedXCore.Tests
             Globals.ExitPartTakeoverHeight = _priorExitTakeover;
             Globals.BridgeBurnRefundHeight = _priorBurnRefund;
             Globals.ExitMinPayoutHeight = _priorMinPayout;
+            Globals.ExitPartUnpaidRefundHeight = _priorUnpaidRefund;
             foreach (var signer in Signers.Skip(1)) Globals.BootstrapCasterAddresses.Remove(signer.Address); // seated by the refund tests
             Globals.BTCNetwork = _priorNetwork;
             base.Dispose();

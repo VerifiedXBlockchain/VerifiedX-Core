@@ -312,8 +312,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // moves a pinned part. Not pinned, it waits, and the exit fails by rule and its locks come back. A part fixed
                 // again while its exit is paying is pinned as it can be: it never expires, and pays once fees fall.
                 // Nor below its share of the holder's least payout (Globals.ExitMinPayoutHeight), first pinned or fixed again
-                // while its exit is paying: the exit then fails by rule and may be refunded, or the part waits and, from
-                // Globals.ExitPartRefundHeight, is refunded.
+                // while its exit is paying: the exit then fails by rule and may be refunded, or the part waits and is refunded
+                // (from Globals.ExitPartRefundHeight a part reopened after a void; from Globals.ExitPartUnpaidRefundHeight also
+                // one never pinned, past the exit's window: RefundUnpaidExitParts).
                 if (tx != null && part.MinPayoutShareSats > 0 && tx.DestinationSats < part.MinPayoutShareSats)
                 {
                     reason = $"its transaction would pay {tx.DestinationSats} sats, below the {part.MinPayoutShareSats} sats of the holder's minimum payout that fall to this part";
@@ -479,14 +480,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// closed part (ReviveVoidedExitParts takes only waiting ones), as a voided withdrawal whose requester was refunded
         /// stays closed. An exit recorded without a burner has nobody to refund and keeps waiting. A function of state and
         /// height: every node closes the same parts at the same block.
+        /// From Globals.ExitPartUnpaidRefundHeight a part of a paying exit that was never pinned (its exit became paying when
+        /// another part claimed a payment already made, ClaimRememberedPayment, and its own vault could not pay it, or not at
+        /// its share of the holder's minimum payout) is taken the same way once it is past the exit's window
+        /// (<see cref="VBTCWithdrawalRequest.EXPIRY_BLOCKS"/>): an exit that is paying is never failed by rule, so without this
+        /// it waited for good with its locks drawn. It has no signed transaction, so there is no voiding spend to wait on.
         /// </summary>
         private static void RefundUnpaidExitParts(long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.ExitPartRefundHeight || vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
+            var neverPinnedToo = vfxHeight >= Globals.ExitPartUnpaidRefundHeight;
             foreach (var stranded in BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db)
-                         .Where(r => r.IsBridgeExit && r.ReopenedAtBitcoinHeight > 0
-                             && through >= r.ReopenedAtBitcoinHeight + BtcAttestRules.ExitReopenBurialBlocks + BtcAttestRules.ExitPartRefundBlocks)
+                         .Where(r => r.IsBridgeExit
+                             && (r.ReopenedAtBitcoinHeight > 0
+                                 ? through >= r.ReopenedAtBitcoinHeight + BtcAttestRules.ExitReopenBurialBlocks + BtcAttestRules.ExitPartRefundBlocks
+                                 : neverPinnedToo && NeverPinnedPastItsWindow(r, vfxHeight)))
                          .OrderBy(r => r.Ref, StringComparer.Ordinal).ToList())
             {
                 var exit = VBTCBridgeBtcExitState.GetByBurnHash(stranded.ExitBurnHash ?? "");
@@ -497,7 +506,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var part = BtcAttestStore.Withdrawal(stranded.Ref, db);
                 if (part == null || part.State != VaultWithdrawalState.Waiting) continue;
 
-                var why = $"its vault could not pay it {BtcAttestRules.ExitPartRefundBlocks} Bitcoin blocks after the spend that voided its transaction was buried; refunded to {exit.BaseBurner}";
+                var why = part.ReopenedAtBitcoinHeight > 0
+                    ? $"its vault could not pay it {BtcAttestRules.ExitPartRefundBlocks} Bitcoin blocks after the spend that voided its transaction was buried; refunded to {exit.BaseBurner}"
+                    : $"its vault could not pay it within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks while the rest of its exit was paid ({part.WaitingReason}); refunded to {exit.BaseBurner}";
                 part.State = VaultWithdrawalState.Void;
                 part.ClosedAtVfxHeight = vfxHeight;
                 part.ExitRefundedAtVfxHeight = vfxHeight;
@@ -534,6 +545,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 VfxTxHash = exit.ExitTxHash,
                 VfxHeight = vfxHeight,
             });
+
+        /// <summary>
+        /// A waiting exit part that never had a transaction (none fixed, no payment claimed, never reopened) and was requested
+        /// more than <see cref="VBTCWithdrawalRequest.EXPIRY_BLOCKS"/> blocks ago: past the window in which an exit not paying
+        /// would have been failed by rule (OnBlockStart).
+        /// </summary>
+        private static bool NeverPinnedPastItsWindow(VaultWithdrawalRow part, long vfxHeight) =>
+            part.ReopenedAtBitcoinHeight == 0 && part.Pins.Count == 0 && part.RequestVfxHeight < vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS;
 
         /// <summary>A part reopened after its transactions were voided, whose voiding spend is not yet buried.</summary>
         private static bool VoidingSpendNotBuried(VaultWithdrawalRow part, LiteDatabase? db) =>
