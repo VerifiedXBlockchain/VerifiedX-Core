@@ -2585,7 +2585,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 }));
                                 return;
                             }
-                            if (FrostSigningAuthorization.NotAtNetworkHeightToSign(request.SmartContractUID) is { } notReady)
+                            if (FrostSigningAuthorization.NotReadyToStartSigning() is { } notReady)
                             {
                                 LogUtility.Log($"[FROST] sign/start refused for {request.SmartContractUID} / {request.WithdrawalRequestHash}: {notReady}", "FrostStartup.SignStart");
                                 context.Response.StatusCode = StatusCodes.Status409Conflict;
