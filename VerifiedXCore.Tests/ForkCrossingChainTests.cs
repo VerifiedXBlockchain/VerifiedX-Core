@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -99,6 +100,48 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(without);
             Assert.NotNull(holding);
             Assert.Null(ForkDetectionService.CrossingRefusalAt(Tip + 1, Tip + 1, remote)); // a fork above the election is an ordinary one
+        }
+
+        // ── Below the chain's anchor ───────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// An election this node held before the chain started (seq 2, at the height <see cref="StartBelow"/> returns), and an
+        /// anchor that names <paramref name="anchorNames"/> as its predecessor. The chain starts with the anchor.
+        /// </summary>
+        private async Task<(CasterMembershipRecord Election, long Divergence)> StartBelow(Func<CasterMembershipRecord, string> anchorNames, bool holdTheElection = true)
+        {
+            await Start();
+            var election = Record(2, Tip, "p1", Casters.Skip(1), VreeElection.EmergencyElectionChangeType);
+            if (holdTheElection) Hold(election);
+            _anchor = Record(3, Tip, anchorNames(election), Casters.Take(4), "Promotion", Casters[3].Address);
+            Hold(_anchor);
+            Globals.MembershipChainHeight = Tip + 1;
+            Globals.MembershipAnchorRecordHash = _anchor.RecordHash;
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, new List<CasterMembershipRecord> { _anchor })), false));
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(Casters.Take(3), null)), false));
+            Globals.VreeActivationHeight = 1;
+            return (election, election.EffectiveFromHeight);
+        }
+
+        [Fact]
+        public async Task AnElectionBelowTheAnchor_ThatTheAnchorNames_RefusesTheReorg()
+        {
+            var (_, divergence) = await StartBelow(e => e.RecordHash);
+            Assert.NotNull(ForkDetectionService.CrossingRefusalAt(divergence, Tip, OtherBranch()));
+        }
+
+        [Fact]
+        public async Task AHeldRecordBelowTheAnchor_OfAnotherHistory_IsNotRead()
+        {
+            var (_, divergence) = await StartBelow(_ => "a-record-of-another-history");
+            Assert.Null(ForkDetectionService.CrossingRefusalAt(divergence, Tip, OtherBranch()));
+        }
+
+        [Fact]
+        public async Task NoHeldRecordBelowTheAnchor_EndsTheWalk()
+        {
+            var (_, divergence) = await StartBelow(e => e.RecordHash, holdTheElection: false);
+            Assert.Null(ForkDetectionService.CrossingRefusalAt(divergence, Tip, OtherBranch()));
         }
 
         [Fact]
