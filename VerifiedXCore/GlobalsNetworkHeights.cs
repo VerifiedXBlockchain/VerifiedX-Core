@@ -55,6 +55,7 @@ namespace VerifiedXCore
             Globals.BridgeBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeBurnRefundTestnetHeight : Globals.BridgeBurnRefundHeight;
             Globals.ExitMinPayoutHeight = Globals.IsTestNet ? Globals.ExitMinPayoutTestnetHeight : Globals.ExitMinPayoutHeight;
             Globals.ExitPartRefundHeight = Globals.IsTestNet ? Globals.ExitPartRefundTestnetHeight : Globals.ExitPartRefundHeight;
+            Globals.ExitPartUnpaidRefundHeight = Globals.IsTestNet ? Globals.ExitPartUnpaidRefundTestnetHeight : Globals.ExitPartUnpaidRefundHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = Globals.IsTestNet ? Globals.WithdrawalOwnScriptAttributionTestnetHeight : Globals.WithdrawalOwnScriptAttributionHeight;
@@ -180,6 +181,13 @@ namespace VerifiedXCore
         public const string CustomTestNetMembershipAnchorRecordHash = "";
 
         /// <summary>
+        /// <see cref="ExitPartUnpaidRefundHeight"/> on Marigold. Added with Marigold's tip about 46,100 (2026-11-30, about
+        /// 7,000 blocks a day), so a later block again: 72,000 leaves a few days to upgrade every Marigold node first. Move it
+        /// if the devnet is near it before the rollout.
+        /// </summary>
+        public const long CustomTestNetExitPartUnpaidRefundHeight = 72_000;
+
+        /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
         /// Program.cs and the Warden first apply the heights, so it applies them again once it has.
         /// </summary>
@@ -240,6 +248,7 @@ namespace VerifiedXCore
             Globals.BridgeBurnRefundHeight = CustomTestNetLateRulesHeight;
             Globals.ExitMinPayoutHeight = CustomTestNetLateRulesHeight;
             Globals.ExitPartRefundHeight = CustomTestNetLateRulesHeight;
+            Globals.ExitPartUnpaidRefundHeight = CustomTestNetExitPartUnpaidRefundHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;

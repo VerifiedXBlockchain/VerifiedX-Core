@@ -624,6 +624,18 @@ namespace VerifiedXCore
         public const long ExitPartRefundTestnetHeight = 261_100L;
 
         /// <summary>
+        /// From this height (with <see cref="ExitPartRefundHeight"/>, whose recorded burner it needs) two more parts of an exit
+        /// that is paying (another part paid, pinned or refunded) are refunded to the exit's burner, as a part refunded by rule
+        /// is (VBTCBridgeRefundState "{burn}#{vault}", EXIT_PART_UNPAID): a part closed void as never payable (its destination
+        /// is an address of its own vault), when it is closed; and a part never pinned that is still waiting past the exit's
+        /// window, after one more try on its vault's free coins. An exit with a part refunded by rule is never failed by
+        /// rule. Below it such parts give their locks back unrefunded, or wait for good. A consensus change to apply. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitPartUnpaidRefundHeight = long.MaxValue;
+        public const long ExitPartUnpaidRefundTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.
