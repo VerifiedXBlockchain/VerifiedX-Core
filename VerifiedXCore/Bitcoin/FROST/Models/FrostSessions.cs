@@ -719,12 +719,34 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// same timestamp takes the earlier one's place too: kept beside it, a leader held two places for one input, and
         /// only the later of the two could ever be given a share.
         /// </summary>
-        public static void DropSupersededSigningSessions(string leader, string? scUID, string? requestHash, int inputIndex, long timestamp, string? sessionId = null)
+        /// <remarks>With <paramref name="finishedOnly"/> only sessions whose share was given are dropped (a start that is not signed in full gives up nothing still open).</remarks>
+        public static void DropSupersededSigningSessions(string leader, string? scUID, string? requestHash, int inputIndex, long timestamp, string? sessionId = null, bool finishedOnly = false)
         {
             foreach (var (id, s) in SigningSessions.Where(kv => kv.Value.LeaderAddress == leader && kv.Value.SmartContractUID == scUID
                          && kv.Value.WithdrawalRequestHash == requestHash && kv.Value.InputIndex == inputIndex && kv.Value.LeaderStartTimestamp <= timestamp
+                         && (!finishedOnly || kv.Value.NonceConsumed)
                          && !string.Equals(kv.Key, sessionId, StringComparison.Ordinal)).ToList())
                 SigningSessions.TryRemove(id, out _);
+        }
+
+        /// <summary>
+        /// What the finished signing sessions kept here may hold together. A session keeps what its start named (the
+        /// signers, the transaction's outpoints, the signatures), and <see cref="MAX_SIGNING_SESSIONS_HELD"/> counts
+        /// sessions whatever their size: this bounds what they hold. Past it the leader whose finished sessions hold
+        /// the most gives up its oldest (<see cref="DropFinishedForRoom"/>), so one leader's large sessions do not push
+        /// out every other leader's.
+        /// </summary>
+        public const long MAX_FINISHED_SIGNING_BYTES = 128L * 1024 * 1024;
+
+        /// <summary>What a signing session holds in memory, from the texts it keeps (two bytes a character).</summary>
+        public static long SigningHeldBytes(SigningSession s)
+        {
+            static long Of(string? text) => text?.Length ?? 0;
+            static long All(IEnumerable<string>? texts) => texts?.Sum(t => 16L + (t?.Length ?? 0)) ?? 0;
+            return 2L * (Of(s.SessionId) + Of(s.MessageHash) + Of(s.SmartContractUID) + Of(s.LeaderAddress) + Of(s.VaultUID) + Of(s.WithdrawalRequestHash)
+                + Of(s.StartContentSignature) + Of(s.StartMessage) + Of(s.LeaderStartSignature) + Of(s.LeaderRemoteIp) + Of(s.BtcTxId) + Of(s.MyKeyPackage) + Of(s.NonceSecret)
+                + All(s.SignerAddresses) + All(s.TxInputOutpoints) + All(s.StoredParticipantOrder)
+                + s.Round1Nonces.Sum(n => 16L + n.Key.Length + (n.Value?.Length ?? 0)));
         }
 
         /// <summary>Notes a signing session id this validator opened (kept twice the longest a start's signature is in date).</summary>
@@ -754,9 +776,29 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             var finished = SigningSessions.Where(kv => kv.Value.NonceConsumed).ToList();
             var over = finished.Count - MAX_SIGNING_SESSIONS_HELD + 1;
-            if (over <= 0) return;
-            foreach (var oldest in finished.OrderBy(kv => kv.Value.StartTimestamp).Take(over).Select(kv => kv.Key).ToList())
-                SigningSessions.TryRemove(oldest, out _);
+            if (over > 0)
+            {
+                var oldest = finished.OrderBy(kv => kv.Value.StartTimestamp).Take(over).ToList();
+                foreach (var kv in oldest) SigningSessions.TryRemove(kv.Key, out _);
+                finished = finished.Except(oldest).ToList();
+            }
+
+            // What they hold: past the bound, the leader holding the most gives up its oldest, until it is met.
+            var held = finished.ToDictionary(kv => kv.Key, kv => SigningHeldBytes(kv.Value), StringComparer.Ordinal);
+            var total = held.Values.Sum();
+            if (total <= MAX_FINISHED_SIGNING_BYTES) return;
+            var byLeader = finished.GroupBy(kv => kv.Value.LeaderAddress ?? "", StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => new Queue<KeyValuePair<string, SigningSession>>(g.OrderBy(kv => kv.Value.StartTimestamp)), StringComparer.Ordinal);
+            var leaderBytes = byLeader.ToDictionary(g => g.Key, g => g.Value.Sum(kv => held[kv.Key]), StringComparer.Ordinal);
+            while (total > MAX_FINISHED_SIGNING_BYTES && leaderBytes.Count > 0)
+            {
+                var most = leaderBytes.OrderByDescending(l => l.Value).ThenBy(l => l.Key, StringComparer.Ordinal).First().Key;
+                var drop = byLeader[most].Dequeue();
+                SigningSessions.TryRemove(drop.Key, out _);
+                total -= held[drop.Key];
+                leaderBytes[most] -= held[drop.Key];
+                if (byLeader[most].Count == 0) leaderBytes.Remove(most);
+            }
         }
 
         /// <summary>
