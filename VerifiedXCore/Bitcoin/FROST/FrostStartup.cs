@@ -3974,10 +3974,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // can share one stored reference). A new transaction is signed only once every other one can never confirm.
                 var allRecords = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(scUID, withdrawalRequestHash);
                 // A bridge exit's reference keeps a prefix of its burn, and burns can share one: a record of a transaction
-                // state holds for another of those exits is that exit's, and is not judged against this payment.
+                // state holds for another of those exits is that exit's, and is not judged against this payment. A record
+                // from before exact spellings stays until its operator releases it: it may be the only trace of a second
+                // transaction, signed under another spelling and recorded over, and that one may be this payment's.
+                var exactSince = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ExactSpellingSince();
                 if (withdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase)
                     && FrostSigningAuthorization.TxidsOfOtherExits(withdrawalRequestHash, scUID, requestedTxId) is { Count: > 0 } ofOtherExits)
-                    allRecords = allRecords.Where(e => string.IsNullOrEmpty(e.BtcTxId) || !ofOtherExits.Contains(e.BtcTxId.Trim())).ToList();
+                    allRecords = allRecords.Where(e => string.IsNullOrEmpty(e.BtcTxId) || e.NeedsOperatorRelease(exactSince) || !ofOtherExits.Contains(e.BtcTxId.Trim())).ToList();
                 var records = allRecords.Where(e => !string.IsNullOrEmpty(e.BtcTxId)).ToList();
                 bool IsRequested(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence e) =>
                     string.Equals(e.BtcTxId, (requestedTxId ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
@@ -4005,7 +4008,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // A record from before exact spellings, not released, may be the only trace of two transactions (one signed
                 // under another spelling was recorded over): no share is given for this payment at all, not even for the
                 // transaction it names (its missing inputs would complete it while the other can still pay).
-                var exactSince = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ExactSpellingSince();
                 if (allRecords.FirstOrDefault(e => e.NeedsOperatorRelease(exactSince)) is { } unreleased)
                     return (false, $"This validator signed {(string.IsNullOrEmpty(unreleased.BtcTxId) ? "a transaction" : $"transaction {unreleased.BtcTxId}")} for this withdrawal before exact spellings; a transaction signed then under another spelling may have been recorded over it. " +
                         "An operator confirms none can pay and releases it (POST /frost/evidence/release/{scUID}?withdrawal=...&confirm=true on this node).");

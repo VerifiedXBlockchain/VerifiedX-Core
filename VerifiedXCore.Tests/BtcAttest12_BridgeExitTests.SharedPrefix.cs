@@ -83,6 +83,40 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { pinA.Txid, pinB.Txid }.OrderBy(t => t), led.OrderBy(t => t));
         }
 
+        /// <summary>
+        /// A record written before exact spellings may be the only trace of two transactions (one signed under another
+        /// spelling was recorded over). It stands against every payment its reference could name until its operator
+        /// releases it, also when the transaction it names is one state holds for the other exit.
+        /// </summary>
+        [Fact]
+        public async Task ARecordFromBeforeExactSpellings_StandsAgainstBothExits_UntilItsOperatorReleasesIt()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 1_000_000);
+            await Deposit(vault.Script, 1_000_000);
+            var (burnA, burnB) = BurnsSharingAPrefix();
+            await Mine(Exit(burnA, BtcDest, (await Lock(vault.Uid, 0.004M), vault.Uid, 0.004M)));
+            await Mine(Exit(burnB, BtcDest, (await Lock(vault.Uid, 0.004M), vault.Uid, 0.004M)));
+            var pinA = Assert.Single(Part(burnA, vault.Uid).Pins);
+            var pinB = Assert.Single(Part(burnB, vault.Uid).Pins);
+            var reference = BtcWithdrawals.ExitSigningReference(burnA, vault.Uid);
+
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, reference, pinA.Txid, pinA.Inputs));
+            var records = VerifiedXCore.Data.DbContext.DB_vBTC.GetCollection<FrostSignedWithdrawalEvidence>(FrostSignedWithdrawalEvidence.CollectionName);
+            var old = records.FindOne(r => r.BtcTxId == pinA.Txid);
+            old.FirstSignedAt = 0;                                                        // as a record from before exact spellings
+            Assert.True(records.Update(old));
+
+            var (ok, why) = await FrostStartup.CheckPriorSignedTransactionAsync(vault.Uid, reference, pinB.Txid, pinB.Inputs);
+            Assert.False(ok, "a record that still needs its operator's release was passed over");
+            Assert.Contains("before exact spellings", why);
+
+            Assert.Equal(1, FrostSignedWithdrawalEvidence.ReleaseByOperator(vault.Uid, reference));
+            (ok, why) = await FrostStartup.CheckPriorSignedTransactionAsync(vault.Uid, reference, pinB.Txid, pinB.Inputs);
+            Assert.True(ok, why);
+        }
+
         /// <summary>The cheaper case: the first exit was paid long ago, and a later burn is made to share its prefix.</summary>
         [Fact]
         public async Task AnExitWhoseBurnSharesAPrefixWithAPaidOne_IsSigned()
