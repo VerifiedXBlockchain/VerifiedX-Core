@@ -295,6 +295,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static ProcessedBurnRecord? ProcessedBurnForTests(string baseBurnTxHash) =>
             _processedBurns.TryGetValue(baseBurnTxHash, out var r) ? r : null;
 
+        /// <summary>Whether this node holds a record of the burn, in any state (a failed one is held until it is pruned).</summary>
+        internal static bool Tracks(string baseBurnTxHash) => _processedBurns.ContainsKey(baseBurnTxHash);
+
         /// <summary>
         /// Whether the chain has redeemed this burn or holds an exit for it. After a restart the watcher reads back over
         /// a stretch of Base (round 23); burns already paid there are passed over, not voted on again.
