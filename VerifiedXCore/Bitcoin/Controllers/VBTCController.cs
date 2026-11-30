@@ -2255,11 +2255,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         UniqueId = payload.UniqueId,
                     });
                 }
-                if (scState != null && scState.SCStateTreiTokenizationTXes != null)
+                if (scState != null && VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasLedger(scState))
                 {
-                    var tokenTxs = scState.SCStateTreiTokenizationTXes
-                        .Where(x => x.FromAddress == payload.VFXAddress || x.ToAddress == payload.VFXAddress).ToList();
-                    var vbtcBalance = tokenTxs.Sum(x => x.Amount);
+                    var vbtcBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scState, payload.VFXAddress);
                     if (payload.Amount > vbtcBalance)
                     {
                         return JsonConvert.SerializeObject(new { Success = false, Message = $"Insufficient vBTC balance. Available: {vbtcBalance}, Requested: {payload.Amount}" });
@@ -4434,17 +4432,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Calculate ledger balance from State Trei tokenization transactions.
                 // State entries use negative amounts for debits, so the net balance is simply the sum.
-                if (scState.SCStateTreiTokenizationTXes != null && scState.SCStateTreiTokenizationTXes.Any())
-                {
-                    var transactions = scState.SCStateTreiTokenizationTXes
-                        .Where(x => x.FromAddress == address || x.ToAddress == address)
-                        .ToList();
-
-                    if (transactions.Any())
-                    {
-                        ledgerBalance = transactions.Sum(x => x.Amount);
-                    }
-                }
+                ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scState, address);
 
                 // Check if this address is the contract owner. State trei is authoritative (available
                 // on ALL nodes); the local VBTCContractV2 record only supplies the deposit address.
@@ -4509,7 +4497,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     ExpiredEscrowAmount = expiredEscrowAmount,
                     EscrowedWithdrawals = escrowedRequests,
                     IsOwner = isOwner,
-                    TransactionCount = scState.SCStateTreiTokenizationTXes?.Count(x => x.FromAddress == address || x.ToAddress == address) ?? 0
+                    TransactionCount = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Rows(scState).Count(x => x.FromAddress == address || x.ToAddress == address)
                 });
             }
             catch (Exception ex)
@@ -4551,9 +4539,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         decimal ledgerBalance = 0.0M;
                         int txCount = 0;
 
-                        if (scState?.SCStateTreiTokenizationTXes != null && scState.SCStateTreiTokenizationTXes.Any())
+                        if (VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scState))
                         {
-                            var transactions = scState.SCStateTreiTokenizationTXes
+                            var transactions = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Rows(scState)
                                 .Where(x => x.FromAddress == address || x.ToAddress == address)
                                 .ToList();
 
@@ -5643,6 +5631,47 @@ namespace VerifiedXCore.Bitcoin.Controllers
             catch (Exception ex)
             {
                 return JsonConvert.SerializeObject(new { success = false, message = ApiErrorText.For(ex) });
+            }
+        }
+
+        /// <summary>
+        /// Validator node: sign the vBTCb contract's Refund(to, amount, burnId) for a refund the chain recorded
+        /// (<see cref="RefundAttestationRequest"/>); same answer shape as SignMintAttestation.
+        /// </summary>
+        [HttpPost("SignRefundAttestation")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> SignRefundAttestation([FromBody] RefundAttestationRequest request)
+        {
+            try
+            {
+                if (request == null)
+                    return JsonConvert.SerializeObject(new { success = false, message = "Payload cannot be null" });
+                var (ok, sig, err) = await Services.BaseBridgeAttestationService.HandleRefundAttestationRequestAsync(request);
+                return ok
+                    ? JsonConvert.SerializeObject(new { success = true, signature = sig })
+                    : JsonConvert.SerializeObject(new { success = false, message = err ?? "Signing failed" });
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { success = false, message = ApiErrorText.For(ex) });
+            }
+        }
+
+        /// <summary>A refund the chain recorded for a Base burn VFX cannot pay (VBTCBridgeRefundState), by its exact id.</summary>
+        [HttpGet("GetBridgeRefund/{refundId}")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public string GetBridgeRefund(string refundId)
+        {
+            try
+            {
+                var refund = VBTCBridgeRefundState.Get(refundId);
+                return refund == null
+                    ? JsonConvert.SerializeObject(new { Success = false, Message = "No refund recorded under this id" })
+                    : JsonConvert.SerializeObject(new { Success = true, Refund = refund });
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Message = ApiErrorText.For(ex) });
             }
         }
 

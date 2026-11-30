@@ -80,7 +80,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(401, Globals.CustomTestNetRulesHeight);
             // Rules added after Marigold was already running start at CustomTestNetInputRulesHeight instead (a past
             // height would judge blocks produced under the old rules); every other rule is active by 401.
-            var addedWhileRunning = new[] { nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight) };
+            var addedWhileRunning = new[] { nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight) };
             var late = RuleHeights()
                 .Where(f => !addedWhileRunning.Contains(f.Name))
                 .Select(f => (f.Name, Value: (long)f.GetValue(null)!))
@@ -107,8 +107,29 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.CustomTestNetInputRulesHeight, Globals.ContractBodyKeySpellingHeight);
             Assert.Equal(Globals.CustomTestNetInputRulesHeight, Globals.ContractRunLimitsHeight);
             Assert.Equal(Globals.CustomTestNetInputRulesHeight, Globals.VrfMixHeight);
-            Assert.Equal(Globals.CustomTestNetInputRulesHeight, Globals.BridgeLockMinimumHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.BridgeLockMinimumHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.BridgeAllocationsArrayHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.PoolUnlockCreditsAddressHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.BridgeLockEvmAddressHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.WithdrawalOwnScriptAttributionHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.VaultLedgerHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.PlonkKeyBoundRulesHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.BridgeVotesBoundToAttemptHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.BridgeAllocationsSignableHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.BridgeLockPartMinimumHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.ExitPartTakeoverHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.BridgeBurnRefundHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.ExitMinPayoutHeight);
+            Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.ExitPartRefundHeight);
             Assert.True(Globals.CustomTestNetInputRulesHeight > Globals.CustomTestNetRulesHeight, "rules added while Marigold runs start after its tip, not at 401");
+            Assert.True(Globals.CustomTestNetLateRulesHeight > Globals.CustomTestNetInputRulesHeight, "rules added after Marigold passed 8,500 start after its tip then");
+            // The Base casters' catch-up rule is judged at epoch boundaries: its own height, on one, past the late rules.
+            Assert.Equal(36_000L, Globals.BaseCasterCatchUpHeight);
+            Assert.Equal(0, Globals.BaseCasterCatchUpHeight % Bitcoin.Services.BaseSignerSetPolicy.EpochBlocks);
+            Assert.True(Globals.BaseCasterCatchUpHeight > Globals.CustomTestNetLateRulesHeight);
+            Assert.Equal(Globals.CustomTestNetMembershipChainHeight, Globals.MembershipChainHeight);
+            Assert.Equal(Globals.CustomTestNetMembershipAnchorRecordHash, Globals.MembershipAnchorRecordHash);
+            Assert.True(Globals.CustomTestNetMembershipChainHeight > Globals.CustomTestNetLateRulesHeight, "the membership chain was added after the late rules' tip");
         }
 
         [Fact]
@@ -118,8 +139,25 @@ namespace VerifiedXCore.Tests
             Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();
             Assert.Equal(long.MaxValue, Globals.RawDataVerbatimHeight);
+            Assert.Equal(long.MaxValue, Globals.BridgeAllocationsArrayHeight);
+            Assert.Equal(long.MaxValue, Globals.PoolUnlockCreditsAddressHeight);
+            Assert.Equal(long.MaxValue, Globals.BridgeLockEvmAddressHeight);
+            Assert.Equal(long.MaxValue, Globals.WithdrawalOwnScriptAttributionHeight);
+            Assert.Equal(long.MaxValue, Globals.PlonkKeyBoundRulesHeight);
+            Assert.Equal(long.MaxValue, Globals.BridgeVotesBoundToAttemptHeight);
+            Assert.Equal(long.MaxValue, Globals.BridgeAllocationsSignableHeight);
+            Assert.Equal(long.MaxValue, Globals.BridgeLockPartMinimumHeight);
+            Assert.Equal(long.MaxValue, Globals.ExitPartTakeoverHeight);
+            Assert.Equal(long.MaxValue, Globals.BridgeBurnRefundHeight);
+            Assert.Equal(long.MaxValue, Globals.ExitMinPayoutHeight);
+            Assert.Equal(long.MaxValue, Globals.ExitPartRefundHeight);
+            Assert.Equal(long.MaxValue, Globals.BaseCasterCatchUpHeight);
+            Assert.Equal(long.MaxValue, Globals.MembershipChainHeight);
+            Assert.Equal("", Globals.MembershipAnchorRecordHash);
 
             StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(261_100L, Globals.MembershipChainHeight);
+            Assert.Equal("a0dbf7253d9dc45efd51924b1d4047bf5543e746a90e402b27aab0fc80ea9ae7", Globals.MembershipAnchorRecordHash);
             Assert.Equal(230_750L, Globals.ReleaseRulesTestnetHeight);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.RawDataVerbatimHeight);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.ContractBodyKeySpellingHeight);
@@ -128,6 +166,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.VrfMixHeight);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.CanonicalInputHeight);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.StrictDataReaderHeight);
+            Assert.Equal(261_100L, Globals.BridgeAllocationsArrayHeight);
+            Assert.Equal(261_100L, Globals.PoolUnlockCreditsAddressHeight);
+            Assert.Equal(261_100L, Globals.BridgeLockEvmAddressHeight);
+            Assert.Equal(261_100L, Globals.WithdrawalOwnScriptAttributionHeight);
+            Assert.Equal(261_100L, Globals.PlonkKeyBoundRulesHeight);
+            Assert.Equal(261_100L, Globals.BridgeVotesBoundToAttemptHeight);
+            Assert.Equal(261_100L, Globals.BridgeAllocationsSignableHeight);
+            Assert.Equal(261_100L, Globals.BridgeLockPartMinimumHeight);
+            Assert.Equal(261_100L, Globals.ExitPartTakeoverHeight);
+            Assert.Equal(261_100L, Globals.BridgeBurnRefundHeight);
+            Assert.Equal(261_100L, Globals.ExitMinPayoutHeight);
+            Assert.Equal(261_100L, Globals.ExitPartRefundHeight);
+            Assert.Equal(266_400L, Globals.BaseCasterCatchUpHeight);
         }
 
         [Fact]
@@ -143,6 +194,29 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.PlonkCurrentRulesTestnetHeight, Globals.PlonkCurrentRulesHeight);
             Assert.Equal(rule3, Globals.TXHeightRule3);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.CanonicalInputHeight);
+        }
+
+        /// <summary>
+        /// A payment to a withdrawal's own vault stops settling it at WithdrawalOwnScriptAttributionHeight; such a withdrawal
+        /// stops being fixed on coins at WithdrawalDestinationRecheckHeight. The first must never come before the second, on
+        /// any network: between the two, a bridge exit's part to its own vault would be voided by its own payment, fixed
+        /// again, paid to the vault again, and so on, at a Bitcoin fee each time.
+        /// </summary>
+        [Fact]
+        public void OwnScriptAttribution_StartsNoEarlierThanTheDestinationRecheck_OnEveryNetwork()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.True(Globals.WithdrawalOwnScriptAttributionHeight >= Globals.WithdrawalDestinationRecheckHeight, "mainnet");
+
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.False(Globals.IsCustomTestNet);
+            Assert.True(Globals.WithdrawalOwnScriptAttributionHeight >= Globals.WithdrawalDestinationRecheckHeight, "testnet");
+
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.True(Globals.IsCustomTestNet);
+            Assert.True(Globals.WithdrawalOwnScriptAttributionHeight >= Globals.WithdrawalDestinationRecheckHeight, "custom testnet");
         }
 
         [Fact]

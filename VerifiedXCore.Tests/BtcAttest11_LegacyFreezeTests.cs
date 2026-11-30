@@ -246,5 +246,78 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("no longer accepted (from block " + H2, why);
             }
         }
+        private static long Allocated(Action run)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            run();
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+
+        /// <summary>
+        /// A bridge exit or unlock names a vault for each of its allocations, and the freeze reads the state document of
+        /// each vault named (its whole ledger) to see whether it is frozen. A transaction naming the same large watched vault
+        /// in every allocation read that document once per allocation; it is read once for each vault named, with the same
+        /// answer.
+        /// </summary>
+        [Fact]
+        public async Task ABridgeUnlockNamingOneVaultInEveryAllocation_ReadsThatVaultOnce()
+        {
+            await Start();
+            var watched = await CreateVault(H1 + 1);
+            var state = SmartContractStateTrei.GetSmartContractState(watched.Uid)!;
+            state.SCStateTreiTokenizationTXes = Enumerable.Range(0, 20_000)
+                .Select(i => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = $"xHolder{i:D27}", Amount = 0.00001M })
+                .ToList();
+            SmartContractStateTrei.UpdateSmartContract(state);
+
+            var allocations = Enumerable.Range(0, 200)
+                .Select(i => new { LockId = $"no-such-lock-{i}", UnlockAmount = 0.00001M, SmartContractUID = watched.Uid }).ToArray();
+            var unlock = SignedBy(_holder, _holder.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
+                new { Function = "VBTCBridgePoolUnlock()", ContractUID = watched.Uid, Amount = 0.002M, Allocations = allocations });
+
+            Assert.False(BtcLegacyFreeze.IsLegacyVault(watched.Uid)); // warm
+            Assert.Null(BtcLegacyFreeze.Refusal(unlock, H2));         // a watched vault is not frozen
+            var read = Allocated(() => SmartContractStateTrei.GetSmartContractState(watched.Uid)); // one read of the whole document
+            string? refusal = "unset";
+            var check = Allocated(() => refusal = BtcLegacyFreeze.Refusal(unlock, H2));
+            Assert.Null(refusal);
+            var reads = (double)check / read;
+            Assert.True(reads < 4, $"the freeze allocated {check:N0} bytes, {reads:F1} reads of the vault's document ({read:N0} bytes each), for {allocations.Length} allocations");
+        }
+
+        /// <summary>
+        /// A withdrawal request on a vault with many holders read the vault's whole state document (its ledger, one row a
+        /// holder) nine times to be checked: the shared rules that need only the contract's owner, its code or the stored
+        /// spelling of its UID each built every row. They read the contract's header now; the request still reads the
+        /// ledger where it needs the requester's balance. Counted as bytes allocated against one read of the document.
+        /// </summary>
+        [Fact]
+        public async Task AWithdrawalRequestOnAVaultWithManyHolders_ReadsItsLedgerOnlyWhereItNeedsABalance()
+        {
+            var legacy = await CreateVault(H1 - 50);
+            await Start();
+            await Apply(Tip + 1, Transfer(legacy.Uid, 0.01M, Minter, _holder));
+            var state = SmartContractStateTrei.GetSmartContractState(legacy.Uid)!;
+            state.SCStateTreiTokenizationTXes!.AddRange(Enumerable.Range(0, 20_000)
+                .Select(i => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = $"xHolder{i:D27}", Amount = 0.00001M }));
+            SmartContractStateTrei.UpdateSmartContract(state);
+
+            var request = Request(legacy.Uid, 0.005M, _holder);
+            Assert.True((await Verify(request, H2 - 1)).Ok);                  // warm, and the request is valid
+            var read = Allocated(() => SmartContractStateTrei.GetSmartContractState(legacy.Uid));
+            (bool Ok, string Why) verdict = default;
+            var check = Allocated(() => verdict = Verify(request, H2 - 1).GetAwaiter().GetResult());
+            Assert.True(verdict.Ok, verdict.Why);
+            var reads = (double)check / read;
+            Assert.True(reads < 3, $"checking the request allocated {check:N0} bytes, {reads:F1} reads of the vault's document ({read:N0} bytes each)");
+
+            // The header is the same contract the full read gives, without its ledger.
+            var header = SmartContractStateTrei.GetSmartContractHeader(legacy.Uid)!;
+            Assert.Equal(state.SmartContractUID, header.SmartContractUID);
+            Assert.Equal(state.OwnerAddress, header.OwnerAddress);
+            Assert.Equal(state.ContractData, header.ContractData);
+            Assert.True(Allocated(() => SmartContractStateTrei.GetSmartContractHeader(legacy.Uid)) * 20 < read);
+            Assert.Null(SmartContractStateTrei.GetSmartContractHeader("no-such-contract"));
+        }
     }
 }

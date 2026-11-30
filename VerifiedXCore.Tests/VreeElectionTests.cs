@@ -49,6 +49,8 @@ namespace VerifiedXCore.Tests
         private readonly Func<string, string, string, Task<string?>> _priorPost = VreeService.HttpPost;
         private readonly Func<string, long, Task<MembershipRecordResponse?>> _priorFetch = CasterDiscoveryService.FetchMembershipResponse;
         private readonly System.Collections.Concurrent.ConcurrentBag<Peers> _priorBag = Globals.BlockCasters;
+        private readonly long _priorChainHeight = Globals.MembershipChainHeight;
+        private readonly string _priorChainAnchor = Globals.MembershipAnchorRecordHash;
 
         private readonly AsyncLocal<Member?> _who = new();
         private readonly Dictionary<long, string> _hashes = new();
@@ -68,6 +70,7 @@ namespace VerifiedXCore.Tests
             CasterMembershipStore.InvalidateCache();
             VreeElection.ClearCachesForTests();
             VreeService.ResetForTests();
+            CarriedRecordCompletion.ResetForTests();
             BlockchainData.ChainRef = "test-chain";
             Globals.IsChainSynced = true;
             Globals.IsBlockCaster = false;
@@ -114,6 +117,11 @@ namespace VerifiedXCore.Tests
             VreeService.HttpGet = _priorGet;
             VreeService.HttpPost = _priorPost;
             CasterDiscoveryService.FetchMembershipResponse = _priorFetch;
+            Globals.MembershipChainHeight = _priorChainHeight;
+            Globals.MembershipAnchorRecordHash = _priorChainAnchor;
+            MembershipChain.ResetForTests();
+            CarriedRecordCompletion.ResetForTests();
+            BlockDownloadService.BlockDict.Clear();
             VreeElection.ClearCachesForTests();
             VreeService.ResetForTests();
             CasterMembershipStore.InvalidateCache();
@@ -1189,9 +1197,242 @@ namespace VerifiedXCore.Tests
             BlockDiagnostics.RollbackSnapshot().Where(r => r.TimeUtc >= since).Select(r => r.Location).ToList();
 
         /// <summary>
+        /// The producer signs the block's hash, which covers its merkle root but not its transactions. A copy whose
+        /// transactions are not the ones its root names is still its own hash and still carries the producer's signature,
+        /// whoever made it: the producer (its root is wrong) or anyone passing the block on (transactions removed). The
+        /// fetch takes no such copy, so a producer that serves one has served no block and is skipped like any producer that
+        /// cannot serve; and its refusal counts against nobody, so a peer cannot have an honest producer left out.
+        /// </summary>
+        [Fact]
+        public async Task ACopyWhoseTransactionsAreNotTheOnesItsMerkleRootNames_IsNoBlockAndCountsAgainstNobody()
+        {
+            var record = Ratified(0);
+            var producer = _electors[11];
+            var wrongRoot = ProducedBlock(producer, Members(record).Take(3), record, merkleRoot: "not-the-merkle-root");
+            Assert.Equal(wrongRoot.Hash, wrongRoot.GetBlockHash());
+            Assert.True(SignatureService.VerifySignature(wrongRoot.Validator, wrongRoot.Hash, wrongRoot.ValidatorSignature));
+            Assert.False(ProofUtility.IsWholeCopy(wrongRoot, out _)); // the fetch takes no such block
+
+            var height = Globals.LastBlock.Height + 1;
+            var reward = new Transaction
+            {
+                FromAddress = "Coinbase_BlkRwd", ToAddress = _electors[10].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
+            };
+            reward.Build();
+            var honest = ProducedBlock(_electors[10], Members(record).Take(3), record, transactions: new List<Transaction> { reward });
+            Assert.True(ProofUtility.IsWholeCopy(honest, out _));
+            ProofUtility.NoteServedByProducer(honest);
+            var stripped = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(honest))!;
+            stripped.Transactions = new List<Transaction>();
+            Assert.Equal(stripped.Hash, stripped.GetBlockHash());     // still its own hash, still the producer's signature
+            Assert.False(ProofUtility.IsWholeCopy(stripped, out _));
+
+            var since = DateTime.UtcNow;
+            Assert.False(await BlockValidatorService.ValidateBlock(stripped, false));
+            Assert.Equal("BlockValidatorService.ValidateBlock()-10", StepsSince(since).LastOrDefault());
+            Assert.False(BlockValidatorService.WasRefusedForItsContents(stripped.Height, stripped.Hash));
+            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(stripped, triedAtTip: true));
+            Assert.False(ProofUtility.ProducedARefusedBlockAt(_electors[10].Address, stripped.Height));
+        }
+
+        /// <summary>
+        /// The round's winner takes its own crafted block without fetching it: that copy is noted as served by its producer
+        /// too, so the winner's own caster leaves it out when the other casters do. A block crafted for another height is not.
+        /// </summary>
+        [Fact]
+        public void TheWinnersOwnCraftedBlock_IsACopyItsProducerServed()
+        {
+            var record = Ratified(0);
+            var prior = Globals.NextValidatorBlock;
+            try
+            {
+                var crafted = ProducedBlock(_electors[11], Members(record).Take(3), record);
+                Globals.NextValidatorBlock = crafted;
+                VerifiedXCore.Nodes.BlockcasterNode.NoteOwnCraftedBlock(crafted.Height + 1);
+                Assert.False(ProofUtility.WasServedByItsProducer(crafted));
+                VerifiedXCore.Nodes.BlockcasterNode.NoteOwnCraftedBlock(crafted.Height);
+                Assert.True(ProofUtility.WasServedByItsProducer(crafted));
+            }
+            finally { Globals.NextValidatorBlock = prior; }
+        }
+
+        /// <summary>
+        /// A caster signs a block only once its own validation takes the block at its tip. Signing claims the height for
+        /// good (only an operator releases it), so a caster that signed a block validation then refused could sign no other
+        /// block at that height, and with every caster held to it the height could never be certified: the chain stopped.
+        /// Here one block at the height is refused for its contents (an unsigned transaction) and is not signed, and the
+        /// next producer's block at the same height is.
+        /// </summary>
+        [Fact]
+        public async Task ACasterSignsNoBlockItsValidationRefuses_AndSignsTheNextBlockAtThatHeight()
+        {
+            var priorEncrypted = Globals.IsWalletEncrypted;
+            var priorPassword = Globals.EncryptPassword;
+            AttestationGuard.ResetForTests();
+            try
+            {
+                // This node is a caster with its own key in its wallet; VREE is not active, so it does not stand down.
+                Globals.IsWalletEncrypted = false;
+                Globals.EncryptPassword = new System.Security.SecureString();
+                var me = AccountData.CreateNewAccount(skipSave: true)!;
+                me.IsValidating = true;
+                AccountData.GetAccounts().Insert(me);
+                Globals.ValidatorAddress = me.Address;
+                Globals.IsBlockCaster = true;
+                Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers> { new Peers { ValidatorAddress = me.Address } };
+                Globals.VreeActivationHeight = long.MaxValue;
+
+                var record = Ratified(0);
+                Block Resigned(Block b, Member by)
+                {
+                    b.Hash = b.GetBlockHash();
+                    b.ValidatorSignature = SignatureService.CreateSignature(b.Hash, by.Key, by.Pub);
+                    return b;
+                }
+
+                var height = Globals.LastBlock.Height + 1;
+                var reward = new Transaction
+                {
+                    FromAddress = "Coinbase_BlkRwd", ToAddress = _electors[11].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                    Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
+                };
+                reward.Build();
+                var unsigned = new Transaction
+                {
+                    FromAddress = _electors[11].Address, ToAddress = _electors[10].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(), Amount = 1M, Fee = 0.00001M,
+                };
+                unsigned.Build();
+                var refused = ProducedBlock(_electors[11], Members(record).Take(3), record, transactions: new List<Transaction> { reward, unsigned });
+                refused.ConsensusCertificate = null;
+                Assert.True(ConsensusCertificateRules.SupportsConsensusCertificate(refused.Version));
+                Assert.False(await ConsensusCertificateHelper.TryAttachCertificateAsync(refused, maxPollRounds: 0));
+                Assert.Null(AttestationGuard.SignedAt(refused.Height));                     // not signed: the height is not claimed
+                Assert.True(BlockValidatorService.WasRefusedForItsContents(refused.Height, refused.Hash)); // its producer can be left out
+
+                var nextReward = new Transaction
+                {
+                    FromAddress = "Coinbase_BlkRwd", ToAddress = _electors[10].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                    Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
+                };
+                nextReward.Build();
+                var next = ProducedBlock(_electors[10], Members(record).Take(3), record, transactions: new List<Transaction> { nextReward });
+                next.ConsensusCertificate = null;
+                Assert.Equal(refused.Height, next.Height);
+                await ConsensusCertificateHelper.TryAttachCertificateAsync(next, maxPollRounds: 0); // no peers here, so no quorum
+                Assert.Equal(next.Hash, AttestationGuard.SignedAt(next.Height));             // signed: the next block can be certified
+
+                // A block not on this node's tip is not signed either: this node cannot judge it.
+                var elsewhere = ProducedBlock(_electors[9], Members(record).Take(3), record);
+                elsewhere.PrevHash = "another-predecessor";
+                Resigned(elsewhere, _electors[9]);
+                elsewhere.ConsensusCertificate = null;
+                Assert.NotNull(await ConsensusCertificateHelper.WhyNotSign(elsewhere));
+            }
+            finally
+            {
+                AttestationGuard.ResetForTests();
+                Globals.IsWalletEncrypted = priorEncrypted;
+                Globals.EncryptPassword = priorPassword;
+            }
+        }
+
+        /// <summary>
+        /// A block carrying a private transaction whose proof fails is refused for its contents, so its producer is left out
+        /// of the height's election: casters sign no such block, and without that its producer kept winning the height and
+        /// serving the same block. A refusal because this node has no verifier loaded is this node's own and counts against
+        /// nobody.
+        /// </summary>
+        [Fact]
+        public async Task ABlockWhosePrivateProofFails_CountsAgainstItsProducer_UnlessThisNodeHasNoVerifier()
+        {
+            var priorRules = Globals.PrivateTxProofRulesHeight;
+            var priorAvailable = VerifiedXCore.Privacy.PlonkProofVerifier.VerifierAvailable;
+            var priorCurrent = VerifiedXCore.Privacy.PlonkProofVerifier.CurrentRulesAvailable;
+            try
+            {
+                Globals.PrivateTxProofRulesHeight = 1;
+                var record = Ratified(0);
+                var height = Globals.LastBlock.Height + 1;
+                Block WithBadProof(Member producer)
+                {
+                    var reward = new Transaction
+                    {
+                        FromAddress = "Coinbase_BlkRwd", ToAddress = producer.Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                        Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
+                    };
+                    reward.Build();
+                    var payload = new VerifiedXCore.Models.Privacy.PrivateTxPayload { Version = 1, Kind = "unshield", Asset = "VFX", ProofB64 = "not base64!" };
+                    var unshield = new Transaction
+                    {
+                        FromAddress = VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress, ToAddress = _electors[1].Address, Amount = 1M, Fee = 0M, Nonce = 0,
+                        Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.VFX_UNSHIELD,
+                        Data = VerifiedXCore.Privacy.PrivateTxPayloadCodec.SerializeToJson(payload), Signature = VerifiedXCore.Privacy.PrivacyConstants.PlonkSignatureSentinel,
+                    };
+                    unshield.BuildPrivate();
+                    return ProducedBlock(producer, Members(record).Take(3), record, transactions: new List<Transaction> { reward, unshield });
+                }
+
+                VerifiedXCore.Privacy.PlonkProofVerifier.VerifierAvailable = () => true;
+                VerifiedXCore.Privacy.PlonkProofVerifier.CurrentRulesAvailable = () => true;
+                var badProof = WithBadProof(_electors[11]);
+                var since = DateTime.UtcNow;
+                Assert.False(await BlockValidatorService.ValidateBlock(badProof, false, false, validateOnly: true));
+                Assert.Equal("BlockValidatorService.ValidateBlock()-privatePlonkBatch", StepsSince(since).LastOrDefault());
+                Assert.True(BlockValidatorService.WasRefusedForItsContents(badProof.Height, badProof.Hash));
+
+                VerifiedXCore.Privacy.PlonkProofVerifier.VerifierAvailable = () => false; // this node cannot verify proofs
+                var unjudged = WithBadProof(_electors[10]);
+                since = DateTime.UtcNow;
+                Assert.False(await BlockValidatorService.ValidateBlock(unjudged, false, false, validateOnly: true));
+                Assert.Equal("BlockValidatorService.ValidateBlock()-privatePlonkBatch", StepsSince(since).LastOrDefault());
+                Assert.False(BlockValidatorService.WasRefusedForItsContents(unjudged.Height, unjudged.Hash));
+            }
+            finally
+            {
+                Globals.PrivateTxProofRulesHeight = priorRules;
+                VerifiedXCore.Privacy.PlonkProofVerifier.VerifierAvailable = priorAvailable;
+                VerifiedXCore.Privacy.PlonkProofVerifier.CurrentRulesAvailable = priorCurrent;
+            }
+        }
+
+        /// <summary>
+        /// A content check that runs before the previous hash is compared (here the block's version) counts against the
+        /// producer only for a block on this node's tip: judged against another predecessor, the refusal says nothing about it.
+        /// </summary>
+        [Fact]
+        public async Task ABlockRefusedForItsVersion_CountsAgainstItsProducer_OnlyOnThisNodesTip()
+        {
+            var record = Ratified(0);
+            Block Resigned(Block b, Member by)
+            {
+                b.Hash = b.GetBlockHash();
+                b.ValidatorSignature = SignatureService.CreateSignature(b.Hash, by.Key, by.Pub);
+                return b;
+            }
+
+            var onTip = ProducedBlock(_electors[11], Members(record).Take(3), record);
+            onTip.Version += 1;
+            Resigned(onTip, _electors[11]);
+            var since = DateTime.UtcNow;
+            Assert.False(await BlockValidatorService.ValidateBlock(onTip, false));
+            Assert.Equal("BlockValidatorService.ValidateBlock()-6", StepsSince(since).LastOrDefault());
+            Assert.True(BlockValidatorService.WasRefusedForItsContents(onTip.Height, onTip.Hash));
+
+            var elsewhere = ProducedBlock(_electors[10], Members(record).Take(3), record);
+            elsewhere.Version += 1;
+            elsewhere.PrevHash = "another-predecessor";
+            Resigned(elsewhere, _electors[10]);
+            since = DateTime.UtcNow;
+            Assert.False(await BlockValidatorService.ValidateBlock(elsewhere, false));
+            Assert.Equal("BlockValidatorService.ValidateBlock()-6", StepsSince(since).LastOrDefault());
+            Assert.False(BlockValidatorService.WasRefusedForItsContents(elsewhere.Height, elsewhere.Hash));
+        }
+
+        /// <summary>
         /// A block refused for a transaction in it is noted for its height and hash, and a caster that tried it at its tip
         /// leaves its producer out of that height's election only: elected again, the producer served the same block every
-        /// round and the chain stayed at the height. A block refused for anything else leaves its producer in.
+        /// round and the chain stayed at the height.
         /// </summary>
         [Fact]
         public async Task ABlockRefusedForATransaction_LeavesItsProducerOutOfThatHeightsElection()
@@ -1211,26 +1452,43 @@ namespace VerifiedXCore.Tests
             };
             unsigned.Build();
             var block = ProducedBlock(producer, Members(record).Take(3), record, transactions: new List<Transaction> { reward, unsigned });
+            var passedOn = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(block))!; // a peer's copy
+            // Fetched from its producer, before it is validated: validation fills in each transaction's height, and the
+            // copy is still the one the producer served.
+            Assert.All(block.Transactions, t => Assert.Equal(0, t.Height));
+            ProofUtility.NoteServedByProducer(block);
             var since = DateTime.UtcNow;
 
             Assert.False(await BlockValidatorService.ValidateBlock(block, false));
+            Assert.Contains(block.Transactions, t => t.Height != 0);
             Assert.Equal("BlockValidatorService.ValidateBlock()-13", StepsSince(since).LastOrDefault());
-            Assert.True(BlockValidatorService.WasRefusedForATransaction(block.Height, block.Hash));
+            Assert.True(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
 
             // Tried at the tip: the producer gets no proof at that height, and does at the next.
-            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block.Height, block.Hash, producer.Address, triedAtTip: false));
-            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block.Height, "another-hash", producer.Address, triedAtTip: true));
+            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block, triedAtTip: false));
+            // A copy that came through anyone but the producer counts against nobody: a peer can change a transaction and
+            // keep the hash it carries, and the root and the producer's signature cover only that hash.
+            passedOn.Transactions[1].Amount = 2M;
+            Assert.True(ProofUtility.IsWholeCopy(passedOn, out _));
+            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(passedOn, triedAtTip: true));
+            // Nor a copy with an amount re-spelled to the same value: the transaction's hash covers the spelling.
+            var respelled = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(block))!;
+            respelled.Transactions[1].Fee = 0.000010M;
+            Assert.Equal(block.Transactions[1].Fee, respelled.Transactions[1].Fee);
+            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(respelled, triedAtTip: true));
             Assert.NotEqual("refused-block-at-height", ProofUtility.ProducerIneligibility(producer.Address, block.Height));
-            Assert.True(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block.Height, block.Hash, producer.Address, triedAtTip: true));
+            Assert.True(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block, triedAtTip: true));
             Assert.Equal("refused-block-at-height", ProofUtility.ProducerIneligibility(producer.Address, block.Height));
             Assert.NotEqual("refused-block-at-height", ProofUtility.ProducerIneligibility(producer.Address, block.Height + 1));
             Assert.NotEqual("refused-block-at-height", ProofUtility.ProducerIneligibility(_electors[10].Address, block.Height));
 
-            // A block refused for another reason (here its merkle root) is not taken for one refused for a transaction.
-            var other = ProducedBlock(_electors[10], Members(record).Take(3), record, merkleRoot: "not-the-merkle-root");
-            Assert.False(await BlockValidatorService.ValidateBlock(other, false));
-            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(other.Height, other.Hash, _electors[10].Address, triedAtTip: true));
-            Assert.NotEqual("refused-block-at-height", ProofUtility.ProducerIneligibility(_electors[10].Address, other.Height));
+            // A block whose signature is not its producer's is not taken for its producer's fault.
+            var forged = ProducedBlock(_electors[10], Members(record).Take(3), record, merkleRoot: "not-the-merkle-root");
+            forged.ValidatorSignature = SignatureService.CreateSignature(forged.Hash, _electors[9].Key, _electors[9].Pub);
+            Assert.False(await BlockValidatorService.ValidateBlock(forged, false));
+            ProofUtility.NoteServedByProducer(forged);
+            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(forged, triedAtTip: true));
+            Assert.NotEqual("refused-block-at-height", ProofUtility.ProducerIneligibility(_electors[10].Address, forged.Height));
             // Another block refused for a transaction meanwhile (another producer's, at the same height) does not replace
             // the first one's refusal: each is answered for its own hash.
             var reward2 = new Transaction
@@ -1248,8 +1506,10 @@ namespace VerifiedXCore.Tests
             since = DateTime.UtcNow;
             Assert.False(await BlockValidatorService.ValidateBlock(second, false));
             Assert.Equal("BlockValidatorService.ValidateBlock()-13", StepsSince(since).LastOrDefault());
-            Assert.True(BlockValidatorService.WasRefusedForATransaction(second.Height, second.Hash));
-            Assert.True(BlockValidatorService.WasRefusedForATransaction(block.Height, block.Hash));
+            Assert.True(BlockValidatorService.WasRefusedForItsContents(second.Height, second.Hash));
+            Assert.True(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+            // Refused for its contents, but never served to this node by its producer: it counts against nobody.
+            Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(second, triedAtTip: true));
 
             // A caster restarted at the height still leaves the producer out: the exclusion is read back from disk.
             ProofUtility.ForgetRefusedBlockProducersInMemory();
@@ -2252,6 +2512,398 @@ namespace VerifiedXCore.Tests
             Assert.Contains("\"Electors\":12", json);
             Assert.Contains("\"RatifyNeed\":8", json);
             Assert.Contains("\"ReachNeed\":5", json);
+        }
+    
+        // ── The run that starts the membership chain keeps an election ───────────────────────────
+
+        /// <summary>
+        /// An election took effect before the membership chain started, and the run that starts the chain carries it after the
+        /// anchor. A node that downloaded the election's block without its record or certificate (both outside the block
+        /// hash), and that holds no membership records at all, judges that run as every node does: by the election's own
+        /// signatures against the record before it, on this chain's block hashes. A made-up election, or one for another
+        /// block, is refused all the same.
+        /// </summary>
+        [Fact]
+        public void TheStartingRunsElection_IsJudgedTheSameOnANodeThatDownloadedItsBlockStripped()
+        {
+            var priorHeight = Globals.MembershipChainHeight;
+            var priorAnchor = Globals.MembershipAnchorRecordHash;
+            try
+            {
+                var election = Ratified(0);
+                Store(election);
+                var elsewhere = Ratified(0);
+                elsewhere.EpochHash = "another-block";
+                elsewhere.RecordHash = CasterMembershipStore.ComputeRecordHash(elsewhere);
+                var start = H + 10;
+                Globals.MembershipChainHeight = start;
+                Globals.MembershipAnchorRecordHash = _head.RecordHash;
+                MembershipChain.ResetForTests();
+                _blocks[H + 1] = new Block { Height = H + 1, Hash = VrfSeed.BlockHashAt(H + 1), PrevHash = VrfSeed.BlockHashAt(H), Version = 4 }; // stripped: no record, no certificate
+
+                // The producer, holding both, starts the chain with the election kept.
+                var crafted = new Block { Height = start };
+                MembershipChain.AttachPending(crafted);
+                Assert.Equal(new[] { _head.RecordHash, election.RecordHash }, crafted.MembershipRun!.Select(r => r.RecordHash));
+
+                DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").DeleteAll();         // and no records held here
+                CasterMembershipStore.InvalidateCache();
+                MembershipChain.ResetForTests();
+                Block Starting(params CasterMembershipRecord[] run) => new Block { Height = start, MembershipRun = run.ToList() };
+
+                Assert.Null(MembershipChain.RunRefusal(Starting(_head, election)));
+
+                var view = VreeElection.EpochForStall(H, VrfSeed.BlockHashAt(H), _committee.Select(m => m.Address).ToHashSet(StringComparer.Ordinal))!;
+                var tooFew = Signed(Ordinary(HeadSeq + 1, H + 1, _head.RecordHash, _electors.Take(5), VreeElection.EmergencyElectionChangeType), _electors.Take(view.RatifyNeeded));
+                Assert.NotNull(MembershipChain.RunRefusal(Starting(_head, tooFew)));         // a set the epoch does not give
+                Assert.NotNull(MembershipChain.RunRefusal(Starting(_head, elsewhere)));      // for another block
+            }
+            finally
+            {
+                Globals.MembershipChainHeight = priorHeight;
+                Globals.MembershipAnchorRecordHash = priorAnchor;
+                MembershipChain.ResetForTests();
+            }
+        }
+
+        // ── A copy of an election's first block passed on without its record ─────────────────────
+
+        /// <summary>
+        /// This node's peers hold <paramref name="record"/>. Their answer reaches it through its minute pull while its tip is
+        /// at <paramref name="behind"/> (five blocks below the record unless given), so the record cannot be adopted yet;
+        /// then the download brings the tip to the block before it.
+        /// </summary>
+        private Task PeersHoldWhileBehind(CasterMembershipRecord record, long behind = H - 5) => PeersAnswerWhileBehind(_ => new List<CasterMembershipRecord> { record }, behind);
+
+        /// <summary>As <see cref="PeersHoldWhileBehind"/>, each peer answering with what <paramref name="answer"/> gives for its address.</summary>
+        private async Task PeersAnswerWhileBehind(Func<string, List<CasterMembershipRecord>> answer, long behind = H - 5)
+        {
+            var tip = Globals.LastBlock;
+            StallAt(behind, 400);
+            CasterDiscoveryService.FetchMembershipResponse = (ip, _) => Task.FromResult<MembershipRecordResponse?>(
+                new MembershipRecordResponse { HeadSeq = HeadSeq + 1, Records = answer(ip) });
+            ValidatorMembershipPull.ResetForTests();
+            Assert.True(await ValidatorMembershipPull.PullIfDueAsync());
+            Assert.Equal(_head.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash); // too far ahead to be adopted
+            CasterDiscoveryService.FetchMembershipResponse = (_, _) => Task.FromResult<MembershipRecordResponse?>(null);
+            ValidatorMembershipPull.ResetForTests();
+            _blocks[H] = tip;
+            Globals.LastBlock = tip;
+        }
+
+        /// <summary>The membership chain starts with the block at <paramref name="height"/>, whose run is the anchor: this node's head record.</summary>
+        private void TheChainStartedAt(long height)
+        {
+            var block = _blocks[height];
+            block.Transactions ??= new List<Transaction>();
+            BlockchainData.GetBlocks().Insert(block);
+            DbContext.DB!.GetCollection<MembershipChain.ChainRow>("rsrv_membership_chain").Upsert(
+                new MembershipChain.ChainRow { Id = height, BlockHash = block.Hash, IsRun = true, Records = new List<CasterMembershipRecord> { _head } });
+            Globals.MembershipChainHeight = height;
+            Globals.MembershipAnchorRecordHash = _head.RecordHash;
+            MembershipChain.ResetForTests();
+            Assert.True(MembershipChain.ActiveAt(height + 1));
+        }
+
+        /// <summary>The next block as its producer serves it, with a reward, certified by <paramref name="attestors"/>.</summary>
+        private Block Served(IEnumerable<Member> attestors, CasterMembershipRecord? carried)
+        {
+            var height = Globals.LastBlock.Height + 1;
+            var reward = new Transaction
+            {
+                FromAddress = "Coinbase_BlkRwd", ToAddress = _electors[10].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
+            };
+            reward.Build();
+            return ProducedBlock(_electors[10], attestors, carried, transactions: new List<Transaction> { reward });
+        }
+
+        /// <summary>A copy as a peer passes it on, with the record and the certificate left out as asked: both are outside the hash.</summary>
+        private static Block PassedOn(Block block, bool record, bool certificate)
+        {
+            var copy = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(block))!;
+            if (!record) copy.MembershipRecord = null;
+            if (!certificate) copy.ConsensusCertificate = null;
+            Assert.Equal(block.Hash, copy.GetBlockHash());
+            return copy;
+        }
+
+        /// <summary>The download loop's validation of a block staged from <paramref name="ip"/>, on a node catching up.</summary>
+        private static async Task Download(Block copy, string ip)
+        {
+            Globals.IsChainSynced = false;
+            Assert.True(BlockStaging.Stage(copy, ip));
+            await Globals.BlocksDownloadSlim.WaitAsync();
+            try { await BlockValidatorService.ValidateBlocks(true); }
+            finally { Globals.BlocksDownloadSlim.Release(); }
+        }
+
+        /// <summary>
+        /// A node catching up takes the election's first block from a peer that left the record out. The block's certificate
+        /// is the elected committee's and holds under no other: the record its peers hold, which judges valid on the block,
+        /// is put back, and the node adopts it there, as it would from the whole block. From the membership chain's start
+        /// the chain carries it too. Before, the copy was taken as it was and the node kept the old committee.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACopyWithoutItsRecord_IsGivenBackTheRecordItsCertificateWasSignedUnder(bool chain)
+        {
+            var record = Ratified(0);
+            await PeersHoldWhileBehind(record);
+            if (chain) TheChainStartedAt(H);
+            var block = Served(Members(record).Take(3), record);
+
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, BlockchainData.GetBlockByHeight(H + 1)!.MembershipRecord?.RecordHash);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+            if (chain) Assert.Equal(record.RecordHash, MembershipChain.RecordFor(H + 2)?.RecordHash);
+        }
+
+        /// <summary>
+        /// The block at that height that the old committee certified, carrying no record, is taken as it is, though peers hold
+        /// a record for its height: its certificate holds without one. No record a node merely holds changes the verdict on
+        /// it, before the chain's start or after.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheOldCommitteesBlock_IsTakenAsItIs_ThoughPeersHoldARecordForItsHeight(bool chain)
+        {
+            var record = Ratified(0);
+            await PeersHoldWhileBehind(record);
+            if (chain) TheChainStartedAt(H);
+            var block = Served(_committee.Take(3), null);
+
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Null(BlockchainData.GetBlockByHeight(H + 1)!.MembershipRecord);
+            Assert.Equal(_head.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+            if (chain) Assert.Equal(_head.RecordHash, MembershipChain.RecordFor(H + 2)?.RecordHash);
+        }
+
+        /// <summary>
+        /// A copy without the record and without the certificate: nothing in it shows whose block it is. While peers hold a
+        /// record that judges valid on it, the copy is not taken, the downloader asks another peer than the one that served
+        /// it, and the whole block from that peer is taken with its record.
+        /// </summary>
+        [Fact]
+        public async Task ACopyWithoutItsRecordOrCertificate_IsFetchedFromAnotherPeer_AndTheWholeBlockTaken()
+        {
+            var record = Ratified(0);
+            await PeersHoldWhileBehind(record);
+            var block = Served(Members(record).Take(3), record);
+            var since = DateTime.UtcNow;
+
+            await Download(PassedOn(block, record: false, certificate: false), "10.0.0.201");
+
+            Assert.Equal(H, Globals.LastBlock.Height);
+            Assert.Contains("BlockValidatorService.ValidateBlock()-incompleteCopy", StepsSince(since));
+            Assert.False(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+            var served = new NodeInfo { NodeIP = "10.0.0.201", NodeHeight = H + 5 };
+            var other = new NodeInfo { NodeIP = "10.0.0.202", NodeHeight = H + 3 };
+            Assert.Same(other, CarriedRecordCompletion.PreferSource(H + 1, served, new[] { served, other }));
+            Assert.Same(served, CarriedRecordCompletion.PreferSource(H + 1, served, new[] { served })); // nobody else has it
+
+            await Download(PassedOn(block, record: true, certificate: true), other.NodeIP);
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// Copies of the record with signatures that are not their signers' (the record hash leaves the signatures out, so
+        /// each is a copy of the real record) reach this node first, two from every peer, more than a height has places
+        /// for. None is kept, the record as its electors signed it is kept from the next pull, and the copy of the block
+        /// without it is given it back.
+        /// </summary>
+        [Fact]
+        public async Task CopiesOfTheRecordWithBadSignatures_DoNotKeepOutTheOneItsElectorsSigned()
+        {
+            var record = Ratified(0);
+            var junk = 0;
+            CasterMembershipRecord BadlySigned()
+            {
+                var copy = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(record))!;
+                var signer = Of(copy.Signatures![0].SignerAddress);
+                copy.Signatures[0].Signature = SignatureService.CreateSignature($"not-the-record-{++junk}", signer.Key, signer.Pub);
+                Assert.Equal(record.RecordHash, CasterMembershipStore.ComputeRecordHash(copy));
+                return copy;
+            }
+            await PeersAnswerWhileBehind(_ => new List<CasterMembershipRecord> { BadlySigned(), BadlySigned() });
+            Assert.True(junk > CarriedRecordCompletion.MaxPerHeight);
+            await PeersHoldWhileBehind(record);
+            var block = Served(Members(record).Take(3), record);
+
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// One peer answers with eight copies, each with good signatures from two electors (too few to ratify it, which only
+        /// the block can show): it takes two places at the height, and the record another peer holds still finds one.
+        /// </summary>
+        [Fact]
+        public async Task OnePeersCopies_TakeTwoPlacesAtAHeight_AndTheRecordAnotherPeerHoldsStillFitsIn()
+        {
+            var record = Ratified(0);
+            var pairs = Enumerable.Range(0, 8).Select(i => new[] { _electors[i], _electors[i + 1] }).ToList();
+            var own = pairs.Select(keys => Signed(JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(record))!, keys)).ToList();
+            var greedy = _committee[0].Ip;
+            await PeersAnswerWhileBehind(ip => ip == greedy ? own : new List<CasterMembershipRecord>());
+            await PeersAnswerWhileBehind(ip => ip == _committee[1].Ip ? new List<CasterMembershipRecord> { record } : new List<CasterMembershipRecord>());
+            var block = Served(Members(record).Take(3), record);
+
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// Copies of the record carrying many signatures from addresses of the sender's own making: one with more than any
+        /// validator set signs, one with fewer than a pull may verify, all from addresses that are not validators here. Both
+        /// are refused before a single signature is verified, and the record as its electors signed it still gets in and
+        /// completes the block.
+        /// </summary>
+        [Fact]
+        public async Task ACopyWithThousandsOfMadeUpSigners_IsRefusedWithoutVerifyingOne_AndTheElectedRecordStillGetsIn()
+        {
+            var record = Ratified(0);
+            CasterMembershipRecord MadeUp(int signers)
+            {
+                var copy = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(record))!;
+                copy.Signatures = Enumerable.Range(0, signers).Select(i => new RecordSignature { SignerAddress = $"xMadeUp{i:D6}", Signature = $"30{i:x8}" }).ToList();
+                return copy;
+            }
+            Assert.True(BoundedJson.ValidatorItems < 5_000 && CarriedRecordCompletion.VerificationsPerPull > 900);
+            var verified = 0;
+            CarriedRecordCompletion.VerifyingForTests = r => { if (r.RecordHash == record.RecordHash) Interlocked.Add(ref verified, r.Signatures!.Count); };
+            try
+            {
+                await PeersAnswerWhileBehind(_ => new List<CasterMembershipRecord> { MadeUp(5_000), MadeUp(900) });
+                Assert.Equal(0, verified);
+
+                await PeersHoldWhileBehind(record);
+                Assert.Equal(record.Signatures!.Count, verified); // checked once, however many peers serve it
+            }
+            finally { CarriedRecordCompletion.VerifyingForTests = null; }
+            var block = Served(Members(record).Take(3), record);
+
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// An elector that was active at the election's anchor and has stopped heartbeating since signs the record. It is
+        /// not active at this node's tip, and the record is still taken in: its signers are read from the set at the anchor,
+        /// as the election's own electorate is.
+        /// </summary>
+        [Fact]
+        public async Task AnElectorNoLongerActiveAtTheTip_StillSignsARecordThatIsTakenIn()
+        {
+            var anchor = VrfSeed.AnchorHeight(H);
+            var record = Ratified(0);
+            var gone = record.Signatures!.Select(s => s.SignerAddress).First(a => a != _electors[10].Address);
+            VrfSeed.ActiveAt = h => Validators().Where(v => h <= anchor || v.ValidatorAddress != gone).ToList();
+            VreeElection.ClearCachesForTests();
+            Assert.DoesNotContain(VrfSeed.ActiveAt(H - 5), v => v.ValidatorAddress == gone);
+
+            await PeersHoldWhileBehind(record);
+            var block = Served(Members(record).Take(3), record);
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// A record carrying more signatures than a pull spends on ordinary copies (an electorate large enough that two
+        /// thirds of it is more than that) is verified whole in one pull, and completes the block.
+        /// </summary>
+        [Fact]
+        public async Task ARecordLargerThanAPullsOrdinaryBudget_IsVerifiedInOnePull()
+        {
+            var record = Ratified(0);
+            var priorPerPull = CarriedRecordCompletion.VerificationsPerPull;
+            var priorCeiling = CarriedRecordCompletion.Ceiling;
+            try
+            {
+                CarriedRecordCompletion.VerificationsPerPull = record.Signatures!.Count / 2;
+                CarriedRecordCompletion.Ceiling = () => record.Signatures.Count + 4;
+                await PeersHoldWhileBehind(record);
+            }
+            finally
+            {
+                CarriedRecordCompletion.VerificationsPerPull = priorPerPull;
+                CarriedRecordCompletion.Ceiling = priorCeiling;
+            }
+            var block = Served(Members(record).Take(3), record);
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// While this node's chain is below the election's anchor its electorate cannot be read yet, and a signer that has
+        /// no validator bond here is not taken. Nothing of that is remembered: the pull after the node passes the anchor
+        /// takes the record in.
+        /// </summary>
+        [Fact]
+        public async Task ARecordRefusedBelowItsAnchor_IsTakenInByALaterPull()
+        {
+            var anchor = VrfSeed.AnchorHeight(H);
+            var record = Ratified(0);
+            var priorBonded = CarriedRecordCompletion.EverBonded;
+            var verified = 0;
+            CarriedRecordCompletion.VerifyingForTests = r => { if (r.RecordHash == record.RecordHash) Interlocked.Increment(ref verified); };
+            try
+            {
+                CarriedRecordCompletion.EverBonded = _ => false; // no bonds read here
+                await PeersHoldWhileBehind(record, behind: anchor - 10);
+                Assert.Equal(0, verified);                      // refused on its signers, before any signature
+                await PeersHoldWhileBehind(record);
+                Assert.Equal(1, verified);
+            }
+            finally
+            {
+                CarriedRecordCompletion.EverBonded = priorBonded;
+                CarriedRecordCompletion.VerifyingForTests = null;
+            }
+            var block = Served(Members(record).Take(3), record);
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// When every copy comes that way (peers that themselves stored it stripped), the block is taken as it is after a
+        /// few, as before: the node moves on, and the repair it had before is what is left to it.
+        /// </summary>
+        [Fact]
+        public async Task WhenEveryCopyLacksTheRecord_TheBlockIsTakenAfterAFew_SoTheNodeNeverStops()
+        {
+            var record = Ratified(0);
+            await PeersHoldWhileBehind(record);
+            var block = Served(Members(record).Take(3), record);
+
+            for (var i = 0; i < CarriedRecordCompletion.MaxIncompleteCopies; i++)
+            {
+                await Download(PassedOn(block, record: false, certificate: false), $"10.0.0.{210 + i}");
+                Assert.Equal(H, Globals.LastBlock.Height);
+            }
+            await Download(PassedOn(block, record: false, certificate: false), "10.0.0.220");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
         }
     }
 }

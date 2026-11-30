@@ -422,6 +422,17 @@ namespace VerifiedXCore
         public const long WithdrawalDestinationRecheckTestnetHeight = 205_615L;
 
         /// <summary>
+        /// From this height a Bitcoin output that pays a script of a withdrawal's or bridge-exit part's own vault (any key
+        /// the vault has had) is never taken for that row's payment: not when a transaction the chain had not fixed for it
+        /// confirms, and not when it claims a payment kept for a later request. Such an output leaves the Bitcoin in the
+        /// vault, so it pays nobody: a release, or a sweep, to the vault's current key settled a withdrawal asked for to
+        /// that address before the re-key gave it to the vault. Below it they are matched by script as before. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long WithdrawalOwnScriptAttributionHeight = long.MaxValue;
+        public const long WithdrawalOwnScriptAttributionTestnetHeight = 261_100L;
+
+        /// <summary>
         /// From this height a voided part of a bridge exit gives its locks back for use, as an expired exit does, instead
         /// of blacklisting them: a void is proven on Bitcoin (every pinned transaction's coins spent elsewhere or never
         /// to exist), so the exit was not paid and the locks' value is intact, and a blacklisted lock left its owner, and
@@ -496,6 +507,121 @@ namespace VerifiedXCore
         /// </summary>
         public static long BridgeLockMinimumHeight = long.MaxValue;
         public const long BridgeLockMinimumTestnetHeight = ReleaseRulesTestnetHeight;
+
+        /// <summary>
+        /// From this height a contract's vBTC ledger is kept as one entry per (contract, holder) in a collection of its own,
+        /// not as a list of rows inside the contract's state document: every ledger in state moves there at the start of the
+        /// block at this height (Bitcoin.Attestation.VaultLedgerStore.MoveAll). A balance is then one read, a write touches
+        /// only the entries it changes, and no ledger can outgrow what one document holds. The holder limit counts entries
+        /// that hold a balance (or are claimed by an open withdrawal or lock). Unset (long.MaxValue) on mainnet and testnet
+        /// until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultLedgerHeight = long.MaxValue;
+        public const long VaultLedgerTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height a vBTC V2 bridge pool unlock credits its VfxCreditAddress, a VFX address, and a block refuses one
+        /// whose VfxCreditAddress is missing, is not a VFX address, or is not the address its VfxDestinationAddress (the
+        /// destination burned on Base, an address or a registered name) names. Below it the unlock credits
+        /// VfxDestinationAddress as written, and a name was credited as a ledger key nobody can spend from. A
+        /// consensus change to apply: every validator runs it from the same height. Unset (long.MaxValue) on mainnet and
+        /// testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long PoolUnlockCreditsAddressHeight = long.MaxValue;
+        public const long PoolUnlockCreditsAddressTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height a block refuses a bridge exit or pool unlock that draws on a lock of a vault whose Bitcoin key
+        /// had fewer holders that count than it needs to sign at the last look (BtcVaultKeys.CannotSignRefusal): an exit
+        /// part on it could not be paid, and vBTC unlocked on it could be neither withdrawn nor bridged again. Bridge locks
+        /// and withdrawals on such a vault were already refused. A tightening rule. Unset (long.MaxValue) on mainnet and
+        /// testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeAllocationsSignableHeight = long.MaxValue;
+        public const long BridgeAllocationsSignableTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height a block refuses a vBTC V2 bridge lock whose EvmDestination is not "0x" and 40 hex digits, or is
+        /// the zero address: Base mints to neither, and the lock debited vBTC that could never be minted. Admission refuses
+        /// one at every height. A tightening rule. Unset (long.MaxValue) on mainnet and testnet until the release that
+        /// activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeLockEvmAddressHeight = long.MaxValue;
+        public const long BridgeLockEvmAddressTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height a vBTC V2 bridge lock is at least VBTCService.MinBridgeLockPartSats, the smallest part a vault
+        /// pays in an exit to Bitcoin, so a fresh lock can pay an exit part by itself. Smaller locks, made one by one at a
+        /// VFX fee, were spread across vaults where no exit could use them together, and the cost of combining them fell
+        /// on whoever redeemed against them. Admission refuses a smaller one from the same height (the block it would
+        /// enter). A tightening rule. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeLockPartMinimumHeight = long.MaxValue;
+        public const long BridgeLockPartMinimumTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height a bridge exit to Bitcoin carries its Allocations as a JSON array of at least one allocation, and
+        /// apply reads a bridge exit's or pool unlock's Allocations only as an array. Within a block each allocation's lock is
+        /// claimed once under its trimmed, lower-cased id (the lock look-up ignores case), whatever the exit's outer LockId says.
+        /// An exit whose parts cannot all be drawn at apply draws nothing and records nothing. Admission refuses a non-array
+        /// Allocations at every height. A tightening rule: an un-upgraded node accepts every block an upgraded one does.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeAllocationsArrayHeight = long.MaxValue;
+        public const long BridgeAllocationsArrayTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height a pinned bridge exit part whose Bitcoin fee the rule can raise no further (the next doubling
+        /// leaves too little to pay, passes the highest fee rate, or the part has its most transactions) and whose newest
+        /// transaction has been unconfirmed for BtcAttestRules.StuckPinBlocks no longer keeps its coins to itself: a
+        /// withdrawal that pays a higher fee rate may be fixed on them, as on a stuck withdrawal's. Whichever confirms is
+        /// paid; a voided part's exit is failed and its locks restored only once the voiding spend is buried
+        /// (BtcAttestRules.ExitReopenBurialBlocks), so its signed transaction cannot also confirm after a reorganisation.
+        /// Below it an exit part is never taken and a voided part with no other part paying fails its exit at once. A
+        /// consensus change to apply: every validator runs it from the same height. Unset (long.MaxValue) on mainnet and
+        /// testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitPartTakeoverHeight = long.MaxValue;
+        public const long ExitPartTakeoverTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height a Base burn for a Bitcoin exit that VFX cannot pay (below BtcWithdrawals.MinExitPartSats) is
+        /// refunded instead of left unpaid: the caster committee agrees on it and sends a VBTC_V2_BRIDGE_BURN_REFUND, whose
+        /// apply records a VBTCBridgeRefundState and consumes the burn, and the validators sign that record for the vBTCb
+        /// contract's refundBurn. Below it the type is not accepted. A consensus change to apply: an un-upgraded node refuses
+        /// the block that carries one. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeBurnRefundHeight = long.MaxValue;
+        public const long BridgeBurnRefundTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height the least payout a holder names on Base (burnForBTCExitWithMinPayout's BTCExitMinPayout) is part
+        /// of the exit: the exit transaction carries it (MinPayoutSats), the exit votes are bound to it, it is checked against
+        /// the burn at admission and recorded with the exit; each part of the exit is first pinned only on a transaction that
+        /// pays it at least its share (rounded up), and its fee is not raised past that share. An exit with a minimum that is
+        /// failed by rule may be refunded (VBTC_V2_BRIDGE_BURN_REFUND) instead of made again. Below it the minimum is ignored.
+        /// A consensus change to apply: an un-upgraded node judges the exit's votes on the message without the minimum and
+        /// refuses the block. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitMinPayoutHeight = long.MaxValue;
+        public const long ExitMinPayoutTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height an exit records the Base address that burned (BaseBurner, bound by the exit votes and checked
+        /// against the burn at admission), and a part of an exit whose other part is paid, pinned or refunded, voided and
+        /// still waiting BtcAttestRules.ExitPartRefundBlocks Bitcoin blocks after the voiding spend is buried (its vault cannot
+        /// pay it), is closed void by rule: its locks are given back once and the chain records a refund of exactly that
+        /// part's satoshis to the burner (VBTCBridgeRefundState "{burn}#{vault}"), which the validators sign for refundBurn.
+        /// The exit completes once every part is paid, closed as never payable, or refunded. An exit recorded without a burner
+        /// keeps waiting as before. A consensus change to apply: an un-upgraded node judges the exit votes without the burner
+        /// and refuses the block. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet
+        /// value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitPartRefundHeight = long.MaxValue;
+        public const long ExitPartRefundTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
@@ -760,6 +886,21 @@ namespace VerifiedXCore
         public const long BridgeExitCarriesTotalsTestnetHeight = 205_615L;
 
         /// <summary>
+        /// From this height the committee votes a pool unlock or a bridge exit to Bitcoin carries count only for the caster
+        /// they elected and only for the attempt they were given for. Each counted vote carries the handler its caster
+        /// agreed to, signed by that caster (the confirmation's handler signature), and that handler is the transaction's
+        /// sender. Each counted vote is timestamped no earlier than BridgeCasterConsensus.VoteMaxAgeSeconds before the
+        /// block and no later than the block's allowance for clock skew, and, when the burn has an earlier exit that
+        /// failed, after the latest time the block that holds that exit allowed a vote to be stamped. At admission the
+        /// same rules are judged against this node's clock with a margin (BridgeCasterConsensus.AttemptFor). The vote
+        /// message itself is unchanged.
+        /// Unset (long.MaxValue) on both networks until the release that activates it.
+        /// </summary>
+        public static long BridgeVotesBoundToAttemptHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long BridgeVotesBoundToAttemptTestnetHeight = 261_100L;
+
+        /// <summary>
         /// From this height a transaction's Amount and Fee each have one accepted spelling, the shortest decimal with at
         /// least one digit after the point ("1.0", "1.5", "0.00002", "0.0"), on admission and in blocks
         /// (LedgerIntegrityRules.CanonicalAmountAndFee), and its carried hash is the hash of the values it carries, with no
@@ -833,6 +974,16 @@ namespace VerifiedXCore
         /// </summary>
         public static long PlonkCurrentRulesHeight = long.MaxValue;
         public const long PlonkCurrentRulesTestnetHeight = 205_615L;
+
+        /// <summary>
+        /// From this height a private transaction's proofs are judged under the PLONK library's key-bound rules
+        /// (<c>plonk_verify3</c>): every Fiat-Shamir challenge depends on the whole verifier key the proof is checked
+        /// against, lookup selector and tables included. Below it under the rules of <see cref="PlonkCurrentRulesHeight"/>.
+        /// The wallet proves under the rules of the block it would mine into. Set to the tip at release. Testnet value in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long PlonkKeyBoundRulesHeight = long.MaxValue;
+        public const long PlonkKeyBoundRulesTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a transaction's Data is read by one strict reader, Utilities.ConsensusData: a name used twice
@@ -978,6 +1129,15 @@ namespace VerifiedXCore
         public static long BaseBridgeV4Height = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights): live as soon as the testnet contract is V4.</summary>
         public const long BaseBridgeV4TestnetHeight = 0;
+
+        /// <summary>
+        /// The first epoch boundary at which the vBTCb contract's casters follow the caster committee by
+        /// BaseSignerSetPolicy.ComputeCastersContinuous (in after a day without a break, the whole change in one updateCasters)
+        /// instead of one in and one out an epoch after two days. Not a block rule: a node on an older build computes the
+        /// old change and does not co-sign the new one. Compared with the boundary, not the tip. Mainnet: set to
+        /// BaseBridgeV4Height at release, so its contract starts on this rule.
+        /// </summary>
+        public static long BaseCasterCatchUpHeight = long.MaxValue;
         public static int BlockTime = 12000; //12 seconds
         public static int BlockTimeMin = 10000; //10 seconds
         public static int BlockTimeMax = 15000; //15 seconds
@@ -1029,7 +1189,7 @@ namespace VerifiedXCore
         public static int ValAPIPort = 7294;
         public static int APIPortSSL = 7777;
         public static int MajorVer = 9;
-        public static int MinorVer = 2;
+        public static int MinorVer = 3;
         public static int RevisionVer = 0;
         public static int BuildVer = 0;
         public static int SCVersion = 1;
@@ -1303,7 +1463,7 @@ namespace VerifiedXCore
         public static bool ProofVerifierReady =>
             !Privacy.PrivacyEpoch.ProofRulesActive((LastBlock?.Height ?? 0) + 1)
             || Privacy.PlonkProofVerifier.VerifierAvailable()
-                && (!Privacy.PlonkProofVerifier.UsesCurrentRules((LastBlock?.Height ?? 0) + 1) || Privacy.PlonkProofVerifier.CurrentRulesAvailable());
+                && Privacy.PlonkProofVerifier.RulesAvailable(Privacy.PlonkProofVerifier.RulesAt((LastBlock?.Height ?? 0) + 1));
 
         /// <summary>Legacy proofs, GET block fallback, optional cert skip, and seed peer injection apply only for seed casters when the tip looks stopped. Other nodes always use normal snapshot/signed paths and discovery.
         /// Phase E: additionally requires a signed ≥2-of-3 seed agreement (<see cref="Services.BootstrapCoordinationService.AgreementActive"/>) — bootstrap is never entered unilaterally.</summary>
@@ -1320,6 +1480,29 @@ namespace VerifiedXCore
         public static long VreeActivationHeight = 7_681_800;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long VreeActivationTestnetHeight = 107_700;
+
+        /// <summary>
+        /// From this height a block may carry the membership records that take effect after it (Block.MembershipRun),
+        /// covered by its hash, and the caster committee for a height is read from the chain instead of from the records
+        /// this node happens to hold (MembershipChain). The chain's rules start at the first block at or after it that
+        /// carries <see cref="MembershipAnchorRecordHash"/>. long.MaxValue: not active. This is the mainnet value; the
+        /// testnets' are in GlobalsNetworkHeights.
+        /// </summary>
+        public static long MembershipChainHeight = long.MaxValue;
+
+        /// <summary>
+        /// The membership record the chain starts from (its RecordHash), the mainnet value; empty: the chain's rules never
+        /// start. Pinned in the release that sets <see cref="MembershipChainHeight"/>, to a record that:
+        /// <list type="bullet">
+        /// <item>every node reports (valapi GetMembershipRecord: the same sequence and hash on every seed and on a sample of
+        /// validators), so every producer can carry it;</item>
+        /// <item>has been the head for days, so no sibling can still replace it;</item>
+        /// <item>is not inside an elected committee's term: the chain reads no record below its anchor.</item>
+        /// </list>
+        /// Normally the head when the release is cut. Records signed after it are carried with it on the first block, so a
+        /// rotation between the release and the height is not lost.
+        /// </summary>
+        public static string MembershipAnchorRecordHash = "";
 
         /// <summary>Blocks with Height &gt;= this require a valid <see cref="Models.Block.ConsensusCertificate"/>.
         /// Wave 6: armed automatically from the genesis membership record's EffectiveFromHeight

@@ -7,6 +7,55 @@ namespace VerifiedXCore.Bitcoin.Services
     /// </summary>
     public static class BridgeTxRules
     {
+        /// <summary>A transparent VFX address as written: no name, no shielded address, no stray whitespace.</summary>
+        public static bool IsVfxAddress(string? address) =>
+            !string.IsNullOrEmpty(address) && string.Equals(address, address.Trim(), StringComparison.Ordinal)
+            && !address.Contains('.') && !address.StartsWith(VerifiedXCore.Privacy.ShieldedAddressConstants.Prefix, StringComparison.Ordinal)
+            && AddressValidateUtility.ValidateRBXAddress(address);
+
+        /// <summary>An address Base mints to: "0x" and exactly 40 hex digits, nothing around them, not the zero address.</summary>
+        public static bool IsMintableEvmAddress(string? address) =>
+            address != null && address.Length == 42 && address.StartsWith("0x", StringComparison.Ordinal)
+            && address.Skip(2).All(Uri.IsHexDigit) && address.Skip(2).Any(c => c != '0');
+
+        /// <summary>
+        /// The VFX address a Base burn's destination names: itself when it is an address, the address a registered name
+        /// points to now, or null.
+        /// </summary>
+        public static string? ResolveVfxDestination(string? destination)
+        {
+            if (IsVfxAddress(destination)) return destination;
+            if (string.IsNullOrEmpty(destination) || !string.Equals(destination, destination.Trim(), StringComparison.Ordinal)) return null;
+            try
+            {
+                var (found, address) = VerifiedXCore.Models.Adnr.GetAddress(destination);
+                return found && IsVfxAddress(address) ? address : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// The address a pool unlock credits at <paramref name="height"/>: its VfxCreditAddress from
+        /// Globals.PoolUnlockCreditsAddressHeight, its VfxDestinationAddress before.
+        /// </summary>
+        public static string? PoolUnlockCredited(Newtonsoft.Json.Linq.JObject data, long height) =>
+            (height >= Globals.PoolUnlockCreditsAddressHeight ? data["VfxCreditAddress"] : data["VfxDestinationAddress"])?.ToObject<string?>();
+
+        /// <summary>
+        /// From Globals.PoolUnlockCreditsAddressHeight: why a pool unlock's VfxCreditAddress is refused (missing, not a VFX
+        /// address, or not the address its VfxDestinationAddress names), or null.
+        /// </summary>
+        public static string? PoolUnlockCreditRefusal(Newtonsoft.Json.Linq.JObject data, long height)
+        {
+            if (height < Globals.PoolUnlockCreditsAddressHeight) return null;
+            var credit = data["VfxCreditAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["VfxCreditAddress"] : null;
+            if (!IsVfxAddress(credit)) return "A bridge pool unlock credits VfxCreditAddress, which must be a VFX address.";
+            var named = ResolveVfxDestination(data["VfxDestinationAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["VfxDestinationAddress"] : null);
+            if (!string.Equals(credit, named, StringComparison.Ordinal))
+                return "A bridge pool unlock's VfxCreditAddress is not the address its VfxDestinationAddress names.";
+            return null;
+        }
+
         /// <summary>
         /// A pool unlock must be submitted by a committee caster (the handler), pay a canonical,
         /// well-formed VFX address (no stray whitespace: apply credits the raw string, so a padded
@@ -90,12 +139,18 @@ namespace VerifiedXCore.Bitcoin.Services
             return h.Length == 64 && h.All(Uri.IsHexDigit);
         }
 
+        /// <summary>Why a bridge transaction was refused: no committee could be read for the height.</summary>
+        public const string CommitteeUnavailableReason = "Caster committee unavailable for this height.";
+
+        /// <summary>Why a bridge transaction was refused: its sender is not in the committee this node holds for the height.</summary>
+        public const string SubmitterNotInCommitteeReason = "Bridge transaction must be submitted by a committee caster.";
+
         /// <summary>Bridge unlock / exit transactions are broadcast by the elected handler caster only.</summary>
         public static (bool Ok, string Reason) CheckSubmitter(string? fromAddress, HashSet<string> committee)
         {
             if (string.IsNullOrEmpty(fromAddress)) return (false, "Bridge transaction has no sender.");
-            if (committee == null || committee.Count == 0) return (false, "Caster committee unavailable for this height.");
-            if (!committee.Contains(fromAddress)) return (false, "Bridge transaction must be submitted by a committee caster.");
+            if (committee == null || committee.Count == 0) return (false, CommitteeUnavailableReason);
+            if (!committee.Contains(fromAddress)) return (false, SubmitterNotInCommitteeReason);
             return (true, "");
         }
     }

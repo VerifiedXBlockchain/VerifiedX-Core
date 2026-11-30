@@ -46,6 +46,8 @@ namespace VerifiedXCore.Services
         /// is corrupted, blocks at different heights interleave (6610256, 6610258, 6610259...) and
         /// a per-height counter would never reach the threshold.</summary>
         private static int _txFailCount = 0;
+        /// <summary>The consecutive transaction refusals counted towards a state restore so far.</summary>
+        internal static int ConsecutiveTxFailures => _txFailCount;
         /// <summary>After this many consecutive TX-validation failures (any height), trigger full state rebuild.</summary>
         public const int TX_FAIL_RECOVERY_THRESHOLD = 10;
         /// <summary>Height of the last TX-fail-triggered snapshot restore. A repeat trigger near the
@@ -158,6 +160,11 @@ namespace VerifiedXCore.Services
             if (reason == Privacy.PlonkProofVerifier.VerifierUnavailableReason
                 || reason.StartsWith(Privacy.PlonkProofVerifier.MissingProofReason, StringComparison.Ordinal)
                 || reason.StartsWith(Privacy.PlonkProofVerifier.FailedProofPrefix, StringComparison.Ordinal))
+                return false;
+            // A bridge transaction refused on the caster committee (its sender is not a member, too few members' votes
+            // count) was judged by the transaction and this node's membership record alone. The record is in no snapshot,
+            // so a restore refuses the block the same way; what changes the verdict is a newer record, which is asked for.
+            if (Bitcoin.Services.BridgeCasterConsensus.IsCommitteeRefusalApartFromState(reason))
                 return false;
             return true;
         }
@@ -505,7 +512,7 @@ namespace VerifiedXCore.Services
                             await ConsensusCertificateHelper.TryCompleteCertificateAsync(block);
                         var stopwatch1 = new Stopwatch();
                         stopwatch1.Start();
-                        var result = await ValidateBlock(block, false, startupDownload, false, false, skipCasterCheck, source: $"BlockDict:{ipAddress}");
+                        var result = await ValidateBlock(block, false, startupDownload, false, false, skipCasterCheck, source: CarriedRecordCompletion.DownloadSource(ipAddress));
                         stopwatch1.Stop();
                         if (!result && block.Height == Globals.LastBlock.Height + 1)
                         {
@@ -582,27 +589,109 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>Blocks this node refused because a transaction in them failed validation: hash → height. Recent heights only.</summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _refusedForATransaction = new(StringComparer.Ordinal);
-        private const long RefusedForATransactionKeptBlocks = 100;
+        /// <summary>
+        /// Blocks this node refused for a fault in their own contents (a transaction, the reward, the VRF proof, the version,
+        /// a cap): hash → height. Recent heights only. A copy whose transactions do not match the merkle root it carries is
+        /// not one: the producer signs the root, not the transactions, so anyone passing the block on can make such a copy.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _refusedForItsContents = new(StringComparer.Ordinal);
+        private const long RefusedForItsContentsKeptBlocks = 100;
 
-        private static void NoteRefusedForATransaction(long height, string? hash)
+        /// <summary>
+        /// Notes a refusal for a fault in the block's own contents. Called only after its producer's signature over its hash
+        /// has been checked, and counted only for a block on this node's tip: judged against another predecessor (a check
+        /// that runs before the previous hash is compared), the refusal says nothing about the block.
+        /// </summary>
+        private static void NoteRefusedForItsContents(Block block)
         {
-            if (string.IsNullOrEmpty(hash)) return;
-            _refusedForATransaction[hash] = height;
-            foreach (var stale in _refusedForATransaction.Where(kv => kv.Value < height - RefusedForATransactionKeptBlocks).Select(kv => kv.Key).ToList())
-                _refusedForATransaction.TryRemove(stale, out _);
+            if (block.Height == 0 || string.IsNullOrEmpty(block.Hash) || block.PrevHash != Globals.LastBlock.Hash) return;
+            _refusedForItsContents[block.Hash] = block.Height;
+            foreach (var stale in _refusedForItsContents.Where(kv => kv.Value < block.Height - RefusedForItsContentsKeptBlocks).Select(kv => kv.Key).ToList())
+                _refusedForItsContents.TryRemove(stale, out _);
         }
 
         /// <summary>
-        /// Whether this node refused the block at <paramref name="height"/> with <paramref name="hash"/> for a transaction in
-        /// it: a fault of the block's contents, which every node holding the same tip finds the same way. Other blocks
-        /// checked meanwhile do not replace the answer.
+        /// Whether this node refused the block at <paramref name="height"/> with <paramref name="hash"/> for a fault in its
+        /// own contents, signed by its producer, which every node holding the same tip finds the same way. A refusal that
+        /// depends on this node (a certificate, a membership record, its tip, its clock, its signer set) is not one. Other
+        /// blocks checked meanwhile do not replace the answer.
         /// </summary>
-        public static bool WasRefusedForATransaction(long height, string? hash) =>
-            !string.IsNullOrEmpty(hash) && _refusedForATransaction.TryGetValue(hash, out var at) && at == height;
+        public static bool WasRefusedForItsContents(long height, string? hash) =>
+            !string.IsNullOrEmpty(hash) && _refusedForItsContents.TryGetValue(hash, out var at) && at == height;
 
+        /// <summary>Set by one validation of a block when it refused the block on the committee in this node's membership record.</summary>
+        private sealed class CommitteeRefusal
+        {
+            public bool Noted;
+            /// <summary>
+            /// The record this node held just before the committee was read for the refused verdict (<see cref="HeldRecord"/>).
+            /// Null when the block's own record replaced others for the attempt and was put back after it: what the node
+            /// holds once the attempt is over is then the record to start from.
+            /// </summary>
+            public string? JudgedWith;
+        }
+
+        /// <summary>
+        /// A block refused on the caster committee (its certificate, or a bridge transaction's votes or sender) was judged
+        /// by the membership record this node holds, and records reach a node apart from the blocks: when its peers hold a
+        /// newer one, they judged the block by another committee. The next pull of the record is brought forward, as it
+        /// is for a node with no record.
+        /// </summary>
+        private static void NoteCommitteeRefusal(CommitteeRefusal? refusal, string? judgedWith)
+        {
+            ValidatorMembershipPull.RequestSoon();
+            if (refusal == null) return;
+            refusal.Noted = true;
+            refusal.JudgedWith = judgedWith;
+        }
+
+        /// <summary>Tests only: runs once a block's first verdict is in, before the wrapper looks at the record this node holds.</summary>
+        internal static Action? AfterFirstVerdictForTests;
+
+        /// <summary>The membership record this node holds: its sequence and hash, or empty without one.</summary>
+        private static string HeldRecord()
+        {
+            try { return CasterMembershipStore.GetCurrent() is { } head ? $"{head.RecordSeq}:{head.RecordHash}" : ""; }
+            catch { return ""; }
+        }
+
+        /// <summary>
+        /// Validates a block and, when it is taken, commits it. A block refused on the caster committee is judged once
+        /// more when the pull that refusal asked for brought this node a newer membership record: a node that missed a
+        /// record refused the block its peers took, and stayed at it until its next minute pull. Only a record this node
+        /// adopted (signed by its predecessor's committee, as every record is) gets the block a second look. What peers
+        /// say they hold does not, and nothing here holds a block back: with no newer record the refusal stands as it did.
+        /// </summary>
         public static async Task<bool> ValidateBlock(Block block, bool ignoreAdjSignatures, bool blockDownloads = false, bool validateOnly = false, bool updateCLI = false, bool skipCasterCheck = false, string? source = null)
+        {
+            var refusal = new CommitteeRefusal();
+            var result = await ValidateBlockOnce(block, ignoreAdjSignatures, blockDownloads, validateOnly, updateCLI, skipCasterCheck, source, refusal);
+            if (result || !refusal.Noted || validateOnly)
+                return result;
+            // From the membership chain's start the committee comes from the chain, not from the record this node holds: a
+            // newer record would not change the verdict, and no pull is waited for.
+            if (block != null && MembershipChain.ActiveAt(block.Height))
+                return result;
+
+            AfterFirstVerdictForTests?.Invoke();
+
+            // Compared against the record the refused verdict was reached with, read before its committee was: a record
+            // that arrived after that (an announcement, the minute pull) while the block was still being judged is a
+            // newer one too, and needs no pull to be waited for.
+            var judgedWith = refusal.JudgedWith ?? HeldRecord();
+            if (HeldRecord() == judgedWith)
+                await ValidatorMembershipPull.PullForRefusedBlockAsync();
+            if (HeldRecord() == judgedWith)
+                return false;
+
+            // The first verdict was reached under a record this node has since replaced: it says nothing about the block's
+            // contents. The second is noted again if it is a fault of the block's own.
+            if (!string.IsNullOrEmpty(block?.Hash))
+                _refusedForItsContents.TryRemove(block.Hash, out _);
+            return await ValidateBlockOnce(block!, ignoreAdjSignatures, blockDownloads, validateOnly, updateCLI, skipCasterCheck, source, null);
+        }
+
+        private static async Task<bool> ValidateBlockOnce(Block block, bool ignoreAdjSignatures, bool blockDownloads, bool validateOnly, bool updateCLI, bool skipCasterCheck, string? source, CommitteeRefusal? committeeRefusal)
         {
             // ═══════════════════════════════════════════════════════════════
             // RECOVERY GUARD: Silently drop ALL incoming blocks when a recovery
@@ -641,6 +730,7 @@ namespace VerifiedXCore.Services
             }
 
             await ValidateBlockSemaphore.WaitAsync();
+            using var judging = MembershipChain.Judging(block); // committee reads in this validation: the chain's and this block's own
 
             long? committedHeight = null; // set once the block is written: from then on a failure leaves the state behind it
             Action? undoCarriedRecord = null; // set once the block's record replaces siblings, cleared once the block is taken
@@ -740,6 +830,7 @@ namespace VerifiedXCore.Services
                     // From the VRF height: the producer's VRF proof and the chain's mix (BlockVrf).
                     if (BlockVrf.Refusal(block, BlockVrf.PreviousOf(block)) is { } vrfRefusal)
                     {
+                        NoteRefusedForItsContents(block);
                         DbContext.Rollback("BlockValidatorService.ValidateBlock()-vrf", vrfRefusal);
                         return result;
                     }
@@ -749,6 +840,7 @@ namespace VerifiedXCore.Services
                 //Validates that the block has same chain ref
                 if (block.ChainRefId != BlockchainData.ChainRef)
                 {
+                    NoteRefusedForItsContents(block);
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-5");
                     return result;//block rejected due to chainref difference
                 }
@@ -757,6 +849,7 @@ namespace VerifiedXCore.Services
 
                 if (block.Version != blockVersion)
                 {
+                    NoteRefusedForItsContents(block);
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-6");
                     return result;
                 }
@@ -767,6 +860,7 @@ namespace VerifiedXCore.Services
                     var version4Result = await BlockVersionUtility.Version4Rules(block);
                     if(!version4Result.Item1)
                     {
+                        NoteRefusedForItsContents(block);
                         DbContext.Rollback($"BlockValidatorService.ValidateBlock()-7-4. {version4Result.Item2}");
                         return result;
                     }
@@ -808,6 +902,11 @@ namespace VerifiedXCore.Services
                     return result;
                 }
 
+                // A copy passed on without its record keeps its hash. When its own certificate holds only under a record peers
+                // hold for this block, that record is put back, and the block is judged as its committee signed it.
+                if (!validateOnly)
+                    CarriedRecordCompletion.TryComplete(block);
+
                 // Certificates are attached after local craft (TryAttachCertificateAsync) and before broadcast.
                 // validateOnly preflight must not require a cert yet; full acceptance paths use validateOnly=false.
                 // blockDownloads is exempt: certs are not part of the block hash and attestations are
@@ -816,9 +915,23 @@ namespace VerifiedXCore.Services
                 // Except for the next block on a synced node (AtSyncedTip), whatever the path and however long the chain
                 // has stalled: there the certificate exists (ValidateBlocks tops it up first) and is required.
                 // A block carrying an election record has no such exemption: it is the record's first block, and its certificate is what ties the two.
+                var heldBeforeCertificate = HeldRecord(); // before the committee is read: a record that arrives after this is a newer one
                 if (!validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null) && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                 {
+                    // The next block's certificate, refused on who may attest or how many must: the committee is this
+                    // node's record's. A missing certificate, or one for another block, is refused under any record.
+                    if (block.Height == Globals.LastBlock.Height + 1 && ConsensusCertificateVerifier.RefusalDependsOnCommittee(block))
+                        NoteCommitteeRefusal(committeeRefusal, heldBeforeCertificate);
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-cert");
+                    return result;
+                }
+
+                // Behind the tip a download is not asked for its certificate, so a copy without its record and without its
+                // certificate would be taken as it is. Where peers hold a record for this block, such a copy is fetched again
+                // from another source; after a few the block is taken as before (CarriedRecordCompletion).
+                if (!validateOnly && blockDownloads && !AtSyncedTip(block) && CarriedRecordCompletion.RefuseIncomplete(block, source))
+                {
+                    DbContext.Rollback("BlockValidatorService.ValidateBlock()-incompleteCopy");
                     return result;
                 }
 
@@ -834,7 +947,7 @@ namespace VerifiedXCore.Services
 
                 // Without a membership record no certificate is required at all, so a synced node waits for the record
                 // its peers hold (ValidatorMembershipPull, every minute) before it takes the next block.
-                if (!validateOnly && AtSyncedTip(block) && CasterMembershipStore.MissingWhilePeersHaveOne())
+                if (!validateOnly && AtSyncedTip(block) && !MembershipChain.ActiveAt(block.Height) && CasterMembershipStore.MissingWhilePeersHaveOne())
                 {
                     ValidatorMembershipPull.RequestSoon(); // ask again within seconds, not at the next minute
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-noRecord");
@@ -847,6 +960,8 @@ namespace VerifiedXCore.Services
                     var prevTimestamp = Globals.LastBlock.Timestamp;
                     if (prevTimestamp > block.Timestamp || IsAheadOfClock(block.Timestamp, TimeUtil.GetTime()))
                     {
+                        if (prevTimestamp > block.Timestamp) // not ahead of this node's clock, which is this node's own
+                            NoteRefusedForItsContents(block);
                         DbContext.Rollback("BlockValidatorService.ValidateBlock()-9");
                         return result;
                     }
@@ -1104,6 +1219,10 @@ namespace VerifiedXCore.Services
                     return result;
                 }
 
+                // Below the membership chain height a carried run is outside the hash: anyone could put one on the block.
+                if (block.Height < Globals.MembershipChainHeight)
+                    block.MembershipRun = null;
+
                 var newBlock = new Block
                 {
                     Height = block.Height,
@@ -1115,6 +1234,7 @@ namespace VerifiedXCore.Services
                     ValidatorAnswer = block.ValidatorAnswer,
                     VrfProof = block.VrfProof,
                     VrfMix = block.VrfMix,
+                    MembershipRun = block.MembershipRun,
                 };
 
                 newBlock.Build();
@@ -1132,6 +1252,14 @@ namespace VerifiedXCore.Services
                     return result;//block rejected
                 }
 
+                // The membership records the block carries, under its hash and its producer's signature.
+                if (MembershipChain.RunRefusal(block) is { } runRefusal)
+                {
+                    NoteRefusedForItsContents(block);
+                    DbContext.Rollback("BlockValidatorService.ValidateBlock()-membershipRun", runRefusal);
+                    return result;
+                }
+
                 if (block.Height != 0)
                 {
                     if(block.Height == Globals.SpecialBlockHeight)
@@ -1147,6 +1275,7 @@ namespace VerifiedXCore.Services
 
                     if (blockCoinBaseResult == false)
                     {
+                        NoteRefusedForItsContents(block);
                         DbContext.Rollback("BlockValidatorService.ValidateBlock()-12");
                         return result;//block rejected
                     }
@@ -1155,12 +1284,14 @@ namespace VerifiedXCore.Services
                     {
                         if (block.Transactions.Count(t => PrivateTransactionTypes.IsPrivateTransaction(t.TransactionType)) > Globals.MaxPrivateTxPerBlock)
                         {
+                            NoteRefusedForItsContents(block);
                             DbContext.Rollback("BlockValidatorService.ValidateBlock()-privateTxCap");
                             return result;
                         }
 
                         if (LedgerIntegrityRules.OverTransactionCap(block.Transactions.Count, block.Height))
                         {
+                            NoteRefusedForItsContents(block);
                             DbContext.Rollback("BlockValidatorService.ValidateBlock()-transactionCap");
                             return result;
                         }
@@ -1172,6 +1303,9 @@ namespace VerifiedXCore.Services
                             var plonkBatch = PlonkProofVerifier.TryValidatePrivateProofsInBlock(block, blockDownloads);
                             if (!plonkBatch.ok)
                             {
+                                // A proof that fails is the block's fault; a verifier this node has not loaded is this node's.
+                                if (plonkBatch.message != PlonkProofVerifier.VerifierUnavailableReason)
+                                    NoteRefusedForItsContents(block);
                                 DbContext.Rollback("BlockValidatorService.ValidateBlock()-privatePlonkBatch");
                                 return result;
                             }
@@ -1230,6 +1364,7 @@ namespace VerifiedXCore.Services
                             return known;
                         }
 
+                        var heldBeforeTransactions = HeldRecord(); // before any transaction's committee is read
                         foreach (Transaction blkTransaction in orderedTransactions)
                         {
                             if (blkTransaction.FromAddress != "Coinbase_TrxFees" && blkTransaction.FromAddress != "Coinbase_BlkRwd")
@@ -1351,6 +1486,7 @@ namespace VerifiedXCore.Services
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL &&
+                                    blkTransaction.TransactionType != TransactionType.VBTC_V2_BRIDGE_BURN_REFUND &&
                                     blkTransaction.TransactionType != TransactionType.VFX_SHIELD &&
                                     blkTransaction.TransactionType != TransactionType.VFX_UNSHIELD &&
                                     blkTransaction.TransactionType != TransactionType.VFX_PRIVATE_TRANSFER &&
@@ -1607,14 +1743,10 @@ namespace VerifiedXCore.Services
                                                         : 0M;
 
                                                     bool isOwner = blkTransaction.FromAddress == scState.OwnerAddress;
-                                                    if (!isOwner && scState.SCStateTreiTokenizationTXes != null)
+                                                    if (!isOwner && VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasLedger(scState))
                                                     {
-                                                        var tokenTxs = scState.SCStateTreiTokenizationTXes
-                                                            .Where(x => x.FromAddress == blkTransaction.FromAddress || x.ToAddress == blkTransaction.FromAddress)
-                                                            .ToList();
-                                                        var received = tokenTxs.Where(x => x.ToAddress == blkTransaction.FromAddress).Sum(x => x.Amount);
-                                                        var sent = tokenTxs.Where(x => x.FromAddress == blkTransaction.FromAddress).Sum(x => x.Amount);
-                                                        decimal vbtcBalance = received + sent - pendingReserveOut;
+                                                        var receivedPlusSent = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.ReceivedPlusSent(scState, blkTransaction.FromAddress);
+                                                        decimal vbtcBalance = receivedPlusSent - pendingReserveOut;
 
                                                         if (blockTotal > vbtcBalance)
                                                             rejectBlock = true; // vBTC overspend in block
@@ -1640,6 +1772,10 @@ namespace VerifiedXCore.Services
 
                         if (rejectBlock)
                         {
+                            // A record the block carried that replaced others here is put back when this attempt ends.
+                            if (Bitcoin.Services.BridgeCasterConsensus.IsCommitteeRefusal(rejectBlockReason))
+                                NoteCommitteeRefusal(committeeRefusal, undoCarriedRecord == null ? heldBeforeTransactions : null);
+
                             // FORK-FIX: Track consecutive TX-validation failures across ALL heights.
                             // When the state trie is corrupted/wiped, EVERY block fails TX validation
                             // with "new account with no balance". Blocks at different heights interleave
@@ -1728,7 +1864,7 @@ namespace VerifiedXCore.Services
                                 }
                             }
 
-                            NoteRefusedForATransaction(block.Height, block.Hash);
+                            NoteRefusedForItsContents(block);
                             DbContext.Rollback("BlockValidatorService.ValidateBlock()-13", $"Bad TX: {rejectBlockTxHash} | Reason: {rejectBlockReason}");
                             return result;//block rejected due to bad transaction(s)
                         }
@@ -2156,6 +2292,7 @@ namespace VerifiedXCore.Services
         //This method does not add block or update any treis
         public static async Task<bool> ValidateBlockForTask(Block block, bool ignoreAdjSignatures, bool blockDownloads = false)
         {
+            using var judging = MembershipChain.Judging(block);
             bool result = false;
 
             if (block == null) return result; //null block submitted. reject 
@@ -2215,6 +2352,7 @@ namespace VerifiedXCore.Services
                 ValidatorAnswer = block.ValidatorAnswer,
                 VrfProof = block.VrfProof,
                 VrfMix = block.VrfMix,
+                MembershipRun = block.MembershipRun,
             };
 
             newBlock.Build();
@@ -2230,6 +2368,11 @@ namespace VerifiedXCore.Services
             {
                 ValidatorLogUtility.Log("Block validated failed due to merkel root not matching", "BlockValidatorService.ValidateBlockForTask()");
                 return result;//block rejected
+            }
+            if (MembershipChain.RunRefusal(block) is { } runRefusal)
+            {
+                ValidatorLogUtility.Log($"Block refused: its membership records: {runRefusal}", "BlockValidatorService.ValidateBlockForTask()");
+                return result;
             }
             var blockCoinBaseResult = BlockchainData.ValidateBlock(block); //this checks the coinbase tx
 

@@ -124,6 +124,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     return Task.FromResult<(bool, string?, string?)>((false, null, "Lock id must be the lock's own id exactly"));
                 }
 
+                // Only a lock that can pay exits backs a mint: one minted while blacklisted is supply no lock redeems.
+                if (VBTCBridgeLockState.MintRefusal(chainLock) is { } mintRefusal)
+                {
+                    LogUtility.Log($"[BridgeAttest] REJECT: {mintRefusal}", TAG);
+                    return Task.FromResult<(bool, string?, string?)>((false, null, mintRefusal));
+                }
+
                 // C-066: vBTCb is minted on Base for good, while the block that carried the lock can still be replaced by
                 // a reorganisation: a lock signed at depth one and dropped by a reorg left vBTCb with no lock behind it. No
                 // attestation until the lock is MintAttestationDepth deep, and none from a node off the network's chain.
@@ -214,6 +221,122 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        internal const string RefundNotFoundReason = "Refund not found on-chain";
+        internal const string RefundInsideReorgWindowReason = "The refund is still inside the reorg window; ask again once its block is deeper";
+
+        /// <summary>
+        /// Validator node: signs the vBTCb contract's Refund(to, amount, burnId) for a refund the chain recorded
+        /// (VBTCBridgeRefundState, from Globals.BridgeBurnRefundHeight), as it signs a mint for a lock: the record under the
+        /// exact id, at least MintAttestationDepth blocks deep, the recipient and amount it holds, this node's contract and
+        /// chain, the typed message (version 4), and only from a node on the network's chain. Returns the hex signature.
+        /// </summary>
+        public static async Task<(bool success, string? signatureHex, string? error)> HandleRefundAttestationRequestAsync(RefundAttestationRequest request)
+        {
+            const string TAG = "BaseBridgeAttestationService.HandleRefundAttestationRequestAsync";
+            try
+            {
+                if (request == null) return (false, null, "Payload cannot be null");
+                if (string.IsNullOrEmpty(Globals.ValidatorAddress)) return (false, null, "Not a validator node");
+
+                // Exactly as stored: the contract refuses a second refund only by the exact bytes of the id.
+                var refund = VBTCBridgeRefundState.Get(request.RefundId);
+                if (refund == null || !string.Equals(refund.RefundId, request.RefundId, StringComparison.Ordinal))
+                {
+                    LogUtility.Log($"[BridgeAttest] REJECT refund: {request.RefundId} not found in consensus state.", TAG);
+                    return (false, null, RefundNotFoundReason);
+                }
+                if (refund.VfxHeight > 0 && (Globals.LastBlock?.Height ?? 0) - refund.VfxHeight < MintAttestationDepth)
+                    return (false, null, RefundInsideReorgWindowReason);
+                if (!string.Equals(refund.BaseBurner, (request.To ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+                    return (false, null, "Refund recipient mismatch");
+                if (DestinationStartsWithAdminTag(request.To))
+                    return (false, null, DestinationIsAdminTagReason);
+                if (refund.AmountSats != request.AmountSats)
+                    return (false, null, "Amount mismatch");
+                if (string.IsNullOrEmpty(request.ContractAddress) || request.ChainId != Globals.BaseEvmChainId
+                    || string.IsNullOrEmpty(BaseBridgeService.ContractAddress)
+                    || !string.Equals(request.ContractAddress.Trim(), BaseBridgeService.ContractAddress, StringComparison.OrdinalIgnoreCase))
+                    return (false, null, ContractOrChainMismatchReason);
+                if (request.MessageVersion != VbtcbTypedData.MessageVersion)
+                    return (false, null, UnsupportedMessageVersionReason);
+                if (NotReadyToAttest() is { } notReady)
+                    return (false, null, notReady);
+                // A refund mints on Base with no VFX lock behind it, and the casters' votes alone recorded it: each validator
+                // reads the burn on Base itself before signing. The burner must be the refund's recipient, and the refund
+                // the whole burn, or for one part of a split exit (its id the burn's with "#" and the vault) no more than it.
+                if (await BurnOnBaseRefusal(refund) is { } notOnBase)
+                {
+                    LogUtility.Log($"[BridgeAttest] REJECT refund {refund.RefundId}: {notOnBase}", TAG);
+                    return (false, null, notOnBase);
+                }
+
+                var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
+                if (account == null) return (false, null, "Validator account not loaded");
+                var privHex = account.GetKey;
+                if (privHex.Length % 2 != 0) privHex = "0" + privHex;
+                var digest = VbtcbTypedData.RefundDigest(refund.BaseBurner, refund.AmountSats, refund.RefundId, request.ChainId, BaseBridgeService.ContractAddress);
+                var sigHex = ValidatorEthKeyService.SignDigestHex(digest, BoundedDecode.Hex(privHex, 33));
+                LogUtility.Log($"[BridgeAttest] Signed refund {refund.RefundId}: to={refund.BaseBurner}, amount={refund.AmountSats}", TAG);
+                return (true, sigHex, null);
+            }
+            catch (Exception ex)
+            {
+                LogUtility.Log($"[BridgeAttest] EXCEPTION signing refund {request?.RefundId}: {ex.Message}", TAG);
+                return (false, null, ApiErrorText.For(ex));
+            }
+        }
+
+        internal const string BurnNotOnBaseReason = "The refund's burn is not a BTC exit burn on Base";
+        internal const string BurnDoesNotMatchRefundReason = "The refund does not match its burn on Base";
+
+        private static async Task<string?> BurnOnBaseRefusal(VBTCBridgeRefundState refund)
+        {
+            var (ok, burn, why) = await BaseBridgeService.TryGetBurnEventAsync(refund.BaseBurnTxHash, vfxExit: false);
+            if (!ok || burn == null) return $"{BurnNotOnBaseReason}: {why}";
+            var wholeBurn = string.Equals(refund.RefundId, refund.BaseBurnTxHash, StringComparison.Ordinal);
+            if (!string.Equals(burn.Burner, refund.BaseBurner, StringComparison.OrdinalIgnoreCase)
+                || (wholeBurn ? refund.AmountSats != burn.AmountSats : refund.AmountSats > burn.AmountSats))
+                return BurnDoesNotMatchRefundReason;
+            return null;
+        }
+
+        /// <summary>Seconds a lock's collected state is kept for the progress route after it was last collected.</summary>
+        internal const long AttestationStateSeconds = 30 * 60;
+        /// <summary>The most locks whose collected state is kept at once; past it the oldest go first.</summary>
+        internal const int MaxAttestationStates = 2_000;
+
+        /// <summary>
+        /// Drops the collected state of locks last collected longer ago than <see cref="AttestationStateSeconds"/>, and
+        /// the oldest beyond <see cref="MaxAttestationStates"/>. A lock still being collected is collected again every
+        /// round and so stays; one that is ready or minted has its signatures on its lock record. Returns how many went.
+        /// </summary>
+        internal static int PruneAttestationStates(long now)
+        {
+            var dropped = 0;
+            foreach (var entry in Pending)
+                if (now - entry.Value.CreatedAt > AttestationStateSeconds && Pending.TryRemove(entry))
+                    dropped++;
+            var over = Pending.Count - MaxAttestationStates;
+            if (over > 0)
+                foreach (var entry in Pending.OrderBy(e => e.Value.CreatedAt).ThenBy(e => e.Key, StringComparer.Ordinal).Take(over).ToList())
+                    if (Pending.TryRemove(entry))
+                        dropped++;
+            return dropped;
+        }
+
+        /// <summary>Holds a lock's collected state, and keeps to the limit as it is added: a long backlog collected in one round does not pass it.</summary>
+        internal static void Keep(MintAttestationState state)
+        {
+            Pending[state.LockId] = state;
+            if (Pending.Count > MaxAttestationStates) PruneAttestationStates(TimeUtil.GetTime());
+        }
+
+        /// <summary>Tests only: how many locks' collected state is held.</summary>
+        internal static int AttestationStatesHeld => Pending.Count;
+
+        /// <summary>How long the caster's collector waits for the remaining signers once it has enough signatures.</summary>
+        internal static readonly TimeSpan SpareSignaturesWait = TimeSpan.FromSeconds(3);
+
         /// <summary>Caster: request signatures from active validators over HTTP.</summary>
         public static async Task CollectMintAttestationsForLock(BridgeLockRecord record, int requiredSignatures)
         {
@@ -248,7 +371,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 CreatedAt = TimeUtil.GetTime(),
                 Status = "Pending"
             };
-            Pending[record.LockId] = state;
+            Keep(state);
 
             record.MintNonce = nonce;
             record.RequiredSignatures = requiredSignatures;
@@ -270,39 +393,24 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // Everyone the contract counts, validators and casters: it needs both groups (UserBridgeMintService.Enough).
             var validators = UserBridgeMintService.ContractSigners(view);
-            var client = Globals.HttpClientFactory?.CreateClient() ?? new HttpClient(VerifiedXCore.Utilities.NodeHttp.NewHandler()) { Timeout = TimeSpan.FromSeconds(25) };
-
-            foreach (var v in validators)
+            var body = JsonConvert.SerializeObject(new MintAttestationRequest
             {
-                var url = $"http://{v.IPAddress.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignMintAttestation";
-                var body = JsonConvert.SerializeObject(new MintAttestationRequest
-                {
-                    LockId = record.LockId,
-                    EvmDestination = record.EvmDestination,
-                    AmountSats = record.AmountSats,
-                    Nonce = nonce,
-                    ChainId = Globals.BaseEvmChainId,
-                    ContractAddress = contract,
-                    SmartContractUID = record.SmartContractUID,
-                    MessageVersion = view.MessageVersion
-                });
-                try
-                {
-                    using var content = new StringContent(body, Encoding.UTF8, "application/json");
-                    var resp = await client.PostAsync(url, content);
-                    var txt = await resp.Content.ReadAsStringAsync();
-                    if (!resp.IsSuccessStatusCode) continue;
-                    var jo = Newtonsoft.Json.Linq.JObject.Parse(txt);
-                    if (jo["success"]?.ToObject<bool>() != true) continue;
-                    var sig = jo["signature"]?.ToString();
-                    if (!string.IsNullOrEmpty(sig)
-                        && string.Equals(ValidatorEthKeyService.RecoverSigner(hash, sig, personalMessage: !typed), v.BaseAddress, StringComparison.OrdinalIgnoreCase))
-                        state.ValidatorSignatures[v.BaseAddress] = sig;
-                }
-                catch
-                {
-                }
-            }
+                LockId = record.LockId,
+                EvmDestination = record.EvmDestination,
+                AmountSats = record.AmountSats,
+                Nonce = nonce,
+                ChainId = Globals.BaseEvmChainId,
+                ContractAddress = contract,
+                SmartContractUID = record.SmartContractUID,
+                MessageVersion = view.MessageVersion
+            });
+            var required = Math.Max(requiredSignatures, view.RequiredMintSignatures);
+            // Collected apart from the state other threads read, and with a short wait for spare signatures: the ones kept
+            // here are the ones the mint is sent with, however much later.
+            var collected = new Dictionary<string, string>(state.ValidatorSignatures);
+            await UserBridgeMintService.AskSignersAsync(validators, body, hash, typed, collected,
+                signed => UserBridgeMintService.Enough(view, required, signed), record.LockId, SpareSignaturesWait);
+            state.ValidatorSignatures = collected;
 
             if (UserBridgeMintService.Enough(view, Math.Max(requiredSignatures, view.RequiredMintSignatures), state.ValidatorSignatures.Keys))
             {
@@ -312,7 +420,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 BridgeLockRecord.Save(record);
             }
 
-            Pending[record.LockId] = state;
+            Keep(state);
         }
 
         /// <summary>Background: casters collect attestations for V2 locks that just confirmed on VFX.</summary>
@@ -324,6 +432,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 try
                 {
+                    PruneAttestationStates(TimeUtil.GetTime());
                     if (Globals.IsBlockCaster && BaseBridgeService.IsBridgeConfigured)
                     {
                         var required = await BaseBridgeService.GetRequiredMintSignaturesFromChainAsync();

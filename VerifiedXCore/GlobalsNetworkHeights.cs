@@ -49,6 +49,17 @@ namespace VerifiedXCore
             Globals.ContractBodyKeySpellingHeight = Globals.IsTestNet ? Globals.ContractBodyKeySpellingTestnetHeight : Globals.ContractBodyKeySpellingHeight;
             Globals.ContractRunLimitsHeight = Globals.IsTestNet ? Globals.ContractRunLimitsTestnetHeight : Globals.ContractRunLimitsHeight;
             Globals.BridgeLockMinimumHeight = Globals.IsTestNet ? Globals.BridgeLockMinimumTestnetHeight : Globals.BridgeLockMinimumHeight;
+            Globals.VaultLedgerHeight = Globals.IsTestNet ? Globals.VaultLedgerTestnetHeight : Globals.VaultLedgerHeight;
+            Globals.BridgeAllocationsArrayHeight = Globals.IsTestNet ? Globals.BridgeAllocationsArrayTestnetHeight : Globals.BridgeAllocationsArrayHeight;
+            Globals.ExitPartTakeoverHeight = Globals.IsTestNet ? Globals.ExitPartTakeoverTestnetHeight : Globals.ExitPartTakeoverHeight;
+            Globals.BridgeBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeBurnRefundTestnetHeight : Globals.BridgeBurnRefundHeight;
+            Globals.ExitMinPayoutHeight = Globals.IsTestNet ? Globals.ExitMinPayoutTestnetHeight : Globals.ExitMinPayoutHeight;
+            Globals.ExitPartRefundHeight = Globals.IsTestNet ? Globals.ExitPartRefundTestnetHeight : Globals.ExitPartRefundHeight;
+            Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
+            Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
+            Globals.WithdrawalOwnScriptAttributionHeight = Globals.IsTestNet ? Globals.WithdrawalOwnScriptAttributionTestnetHeight : Globals.WithdrawalOwnScriptAttributionHeight;
+            Globals.BridgeAllocationsSignableHeight = Globals.IsTestNet ? Globals.BridgeAllocationsSignableTestnetHeight : Globals.BridgeAllocationsSignableHeight;
+            Globals.BridgeLockPartMinimumHeight = Globals.IsTestNet ? Globals.BridgeLockPartMinimumTestnetHeight : Globals.BridgeLockPartMinimumHeight;
             Globals.VrfMixHeight = Globals.IsTestNet ? Globals.VrfMixTestnetHeight : Globals.VrfMixHeight;
             Globals.ReserveRecoverReadsEveryRowHeight = Globals.IsTestNet ? Globals.LedgerRulesBatchTestnetHeight : Globals.ReserveRecoverReadsEveryRowHeight;
             Globals.VbtcEnvelopeRulesHeight = Globals.IsTestNet ? Globals.LedgerRulesBatchTestnetHeight : Globals.VbtcEnvelopeRulesHeight;
@@ -79,6 +90,7 @@ namespace VerifiedXCore
             Globals.SalePaymentSharesHeight = Globals.IsTestNet ? Globals.SalePaymentSharesTestnetHeight : Globals.SalePaymentSharesHeight;
             Globals.BridgeVoteOncePerCasterHeight = Globals.IsTestNet ? Globals.BridgeVoteOncePerCasterTestnetHeight : Globals.BridgeVoteOncePerCasterHeight;
             Globals.BridgeExitCarriesTotalsHeight = Globals.IsTestNet ? Globals.BridgeExitCarriesTotalsTestnetHeight : Globals.BridgeExitCarriesTotalsHeight;
+            Globals.BridgeVotesBoundToAttemptHeight = Globals.IsTestNet ? Globals.BridgeVotesBoundToAttemptTestnetHeight : Globals.BridgeVotesBoundToAttemptHeight;
             Globals.CanonicalInputHeight = Globals.IsTestNet ? Globals.CanonicalInputTestnetHeight : Globals.CanonicalInputHeight;
             Globals.WithdrawalUniqueIdRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.WithdrawalUniqueIdRulesHeight;
             Globals.RoyaltyRewriteRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.RoyaltyRewriteRulesHeight;
@@ -88,6 +100,7 @@ namespace VerifiedXCore
             // Privacy stage 2 on testnet: with the fund-loss rules (reset 2026-10-13 from 1,099,400, which had passed).
             Globals.PrivateTxProofRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.PrivateTxProofRulesHeight;
             Globals.PlonkCurrentRulesHeight = Globals.IsTestNet ? Globals.PlonkCurrentRulesTestnetHeight : Globals.PlonkCurrentRulesHeight;
+            Globals.PlonkKeyBoundRulesHeight = Globals.IsTestNet ? Globals.PlonkKeyBoundRulesTestnetHeight : Globals.PlonkKeyBoundRulesHeight;
             Globals.StrictDataReaderHeight = Globals.IsTestNet ? Globals.StrictDataReaderTestnetHeight : Globals.StrictDataReaderHeight;
             // Bitcoin attestation (plan 8.4): observe from the tip of 2026-10-13, record with the fund-loss rules, enforce three days later.
             Globals.BitcoinAttestationObserveHeight = Globals.IsTestNet ? Globals.BitcoinAttestationObserveTestnetHeight : Globals.BitcoinAttestationObserveHeight;
@@ -95,6 +108,10 @@ namespace VerifiedXCore
             Globals.BitcoinAttestationHeight = Globals.IsTestNet ? Globals.BitcoinAttestationTestnetHeight : Globals.BitcoinAttestationHeight;
             Globals.VreeActivationHeight = Globals.IsTestNet ? Globals.VreeActivationTestnetHeight : Globals.VreeActivationHeight;
             Globals.BaseBridgeV4Height = Globals.IsTestNet ? Globals.BaseBridgeV4TestnetHeight : Globals.BaseBridgeV4Height;
+            Globals.BaseCasterCatchUpHeight = Globals.IsTestNet ? BaseCasterCatchUpTestnetHeight : Globals.BaseCasterCatchUpHeight;
+            // The membership chain: its height and the record it starts from go together (Globals.MembershipAnchorRecordHash).
+            Globals.MembershipChainHeight = Globals.IsTestNet ? Globals.MembershipChainTestnetHeight : Globals.MembershipChainHeight;
+            Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
         }
@@ -116,6 +133,51 @@ namespace VerifiedXCore
         /// upgrade every Marigold node first.
         /// </summary>
         public const long CustomTestNetInputRulesHeight = 8500;
+
+        /// <summary>
+        /// Rules added once Marigold had passed <see cref="CustomTestNetInputRulesHeight"/> take effect from this block: dated
+        /// 8,500 they would judge blocks Marigold mined before its nodes ran them, and a node syncing from block 0 would
+        /// refuse, or apply differently, its own history. Set on 2026-11-27 with Marigold's tip about 25,000, room to
+        /// upgrade every Marigold node first.
+        /// </summary>
+        public const long CustomTestNetLateRulesHeight = 30_000;
+
+        /// <summary>
+        /// <see cref="BaseCasterCatchUpHeight"/> on the live testnet: unset until the release that carries it, then the first
+        /// epoch boundary (a multiple of 7,200) a couple of days past the tip, so the contract's signers upgrade first.
+        /// </summary>
+        public const long BaseCasterCatchUpTestnetHeight = 266_400L;
+
+        /// <summary>
+        /// <see cref="BaseCasterCatchUpHeight"/> on a custom testnet: an epoch boundary (5 x 7,200) ahead of Marigold's tip when
+        /// it was set, so every signer runs the rule before the first boundary it governs.
+        /// </summary>
+        public const long CustomTestNetBaseCasterCatchUpHeight = 36_000;
+
+        /// <summary>
+        /// The membership chain on the live testnet (MembershipChain): from 261,100, with the release's other rules, and
+        /// <see cref="MembershipAnchorRecordHashTestnet"/> pinned the same day.
+        /// </summary>
+        public const long MembershipChainTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// The record the live testnet's membership chain starts from (see Globals.MembershipAnchorRecordHash): record 198, a
+        /// Promotion in force from 230,351. Read 2026-11-30 from every testnet node with a validator API (the three seeds and
+        /// twelve validators), all on the same sequence and hash; the head since 230,351, about four days; the last elected
+        /// term (record 147) ended at the rotation at 201,127, so no term is open.
+        /// </summary>
+        public const string MembershipAnchorRecordHashTestnet = "a0dbf7253d9dc45efd51924b1d4047bf5543e746a90e402b27aab0fc80ea9ae7";
+
+        /// <summary>
+        /// The membership chain on Marigold. Added after Marigold passed <see cref="CustomTestNetLateRulesHeight"/>'s
+        /// planning tip, so a later block again. PLACEHOLDER: to be set to Marigold's tip plus about 3,000 before this
+        /// reaches devnet, with <see cref="CustomTestNetMembershipAnchorRecordHash"/> pinned the same day; until the anchor
+        /// is set the chain's rules do not start here at any height.
+        /// </summary>
+        public const long CustomTestNetMembershipChainHeight = 60_000;
+
+        /// <summary>The record Marigold's membership chain starts from. Empty: not started (pinned with the height).</summary>
+        public const string CustomTestNetMembershipAnchorRecordHash = "";
 
         /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
@@ -172,7 +234,23 @@ namespace VerifiedXCore
             Globals.ContractBodyKeySpellingHeight = CustomTestNetInputRulesHeight;
             Globals.ContractRunLimitsHeight = CustomTestNetInputRulesHeight;
             Globals.VrfMixHeight = CustomTestNetInputRulesHeight;
-            Globals.BridgeLockMinimumHeight = CustomTestNetInputRulesHeight;
+            Globals.BridgeLockMinimumHeight = CustomTestNetLateRulesHeight;
+            Globals.BridgeAllocationsArrayHeight = CustomTestNetLateRulesHeight;
+            Globals.ExitPartTakeoverHeight = CustomTestNetLateRulesHeight;
+            Globals.BridgeBurnRefundHeight = CustomTestNetLateRulesHeight;
+            Globals.ExitMinPayoutHeight = CustomTestNetLateRulesHeight;
+            Globals.ExitPartRefundHeight = CustomTestNetLateRulesHeight;
+            Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
+            Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
+            Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;
+            Globals.VaultLedgerHeight = CustomTestNetLateRulesHeight;
+            Globals.PlonkKeyBoundRulesHeight = CustomTestNetLateRulesHeight;
+            Globals.BridgeVotesBoundToAttemptHeight = CustomTestNetLateRulesHeight;
+            Globals.BridgeAllocationsSignableHeight = CustomTestNetLateRulesHeight;
+            Globals.BridgeLockPartMinimumHeight = CustomTestNetLateRulesHeight;
+            Globals.BaseCasterCatchUpHeight = CustomTestNetBaseCasterCatchUpHeight;
+            Globals.MembershipChainHeight = CustomTestNetMembershipChainHeight;
+            Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;
         }
     }
 }

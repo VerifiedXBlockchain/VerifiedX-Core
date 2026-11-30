@@ -238,6 +238,9 @@ namespace VerifiedXCore.Data
                 PrivacyDbContext.PRIV_COMMITMENTS, PrivacyDbContext.PRIV_NULLIFIERS, PrivacyDbContext.PRIV_POOL_STATE, PrivacyDbContext.PRIV_MERKLE_NODES,
                 // Bridge lock and exit state and consumed burns.
                 Bitcoin.Models.VBTCBridgeLockState.CollectionName, Bitcoin.Models.VBTCBridgeBtcExitState.CollectionName, Bitcoin.Models.VBTCBridgeConsumedBurn.CollectionName,
+                Bitcoin.Models.VBTCBridgeRefundState.CollectionName,
+                // Contracts' ledgers once they have moved (Globals.VaultLedgerHeight).
+                Bitcoin.Attestation.VaultLedgerStore.CollectionName,
             };
             // Bitcoin attestation and validator bonds.
             names.UnionWith(Bitcoin.Attestation.BtcAttestStore.AllCollections);
@@ -336,6 +339,24 @@ namespace VerifiedXCore.Data
             // fails on this node is counted like a transaction that failed to apply: the block's state is reported as
             // incomplete, so the node is flagged, not left quietly holding other state than its peers.
             var blockStartFailed = false;
+            if (block.Height >= Globals.VaultLedgerHeight)
+            {
+                // The contracts' ledgers move into their own collection at the height (or at the first block after it on a
+                // state that crossed it unmoved). A move cut short is finished at the next block: each contract moves in one
+                // write, and the marker is set once all have.
+                try
+                {
+                    var moved = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.MoveAll(block.Height);
+                    if (moved > 0)
+                        LogUtility.Log($"Block {block.Height}: the ledgers of {moved} contract(s) moved into their own collection.", "StateData.UpdateTreis() - block start");
+                }
+                catch (Exception ex)
+                {
+                    if (IsNodeLocalFault(ex)) blockStartFailed = true;
+                    NoteApplyStepFailed(block.Height, ex);
+                    ErrorLogUtility.LogError($"Block {block.Height}: moving the contracts' ledgers failed (finished at the next block): {ex}", "StateData.UpdateTreis() - block start");
+                }
+            }
             if (block.Height == Globals.BridgeFailKeepsLocksHeight)
             {
                 try { VBTCBridgeLockState.GiveBackFailBlacklisted(); } // locks blacklisted by failed exits before it
@@ -910,6 +931,11 @@ namespace VerifiedXCore.Data
                         if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL)
                         {
                             ApplyVBTCBridgeExitToBTCFail(tx, block.Height);
+                        }
+
+                        if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND && block.Height >= Globals.BridgeBurnRefundHeight)
+                        {
+                            ApplyVBTCBridgeBurnRefund(tx, block.Height);
                         }
 
                         if(tx.TransactionType == TransactionType.RESERVE)
@@ -1896,17 +1922,14 @@ namespace VerifiedXCore.Data
                         // Re-run idempotence is implicit: the sweep's own debit row drives the
                         // address's net to 0, so a second pass writes nothing.
                         var vbtcHoldings = _scDb.FindAll()
-                            .Where(x => x.SCStateTreiTokenizationTXes != null &&
-                                        x.SCStateTreiTokenizationTXes.Any(t => t.FromAddress == _fromAddress || t.ToAddress == _fromAddress))
+                            .Where(x => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(x, _fromAddress))
                             .ToList();
 
                         foreach (var sc in vbtcHoldings)
                         {
                             try
                             {
-                                var net = sc.SCStateTreiTokenizationTXes
-                                    .Where(t => t.FromAddress == _fromAddress || t.ToAddress == _fromAddress)
-                                    .Sum(t => t.Amount);
+                                var net = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(sc, _fromAddress);
 
                                 if (net > 0)
                                 {
@@ -2026,6 +2049,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError("Failed to deserialized TX Data for BTC ADNR", "StateData.AddNewBTCAdnr()");
             }
         }
@@ -2107,6 +2131,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError($"Failed to delete BTC ADNR at state level! Error: {ex}", "StateData.DeleteBTCAdnr()");
             }
         }
@@ -2156,6 +2181,7 @@ namespace VerifiedXCore.Data
             }
             catch(Exception ex)
             {                
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError("Failed to add ADNR at state level!", "StateData.AddNewAdnr()");
             }
         }
@@ -2182,6 +2208,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {                
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError("Failed to delete ADNR State Level!", "StateData.DeleteAdnr()");
             }
         }
@@ -2356,6 +2383,7 @@ namespace VerifiedXCore.Data
                     }
                     catch (Exception ex)
                     {
+                        NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                         ErrorLogUtility.LogError($"Failed to sync VBTCContractV2 owner: {ex.Message}", "StateData.TransferSmartContract()");
                     }
                 }
@@ -2571,6 +2599,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError($"DeployTokenContract error: {ex.Message}. TX: {tx.Hash}", "StateData.DeployTokenContract()");
             }
         }
@@ -3028,6 +3057,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError($"Failed to save TW From Arb. ERROR: {ex}", "StateData.TokenizedWithdrawalRequest()");
             }
         }
@@ -3073,14 +3103,7 @@ namespace VerifiedXCore.Data
                                 }
                             };
 
-                            if (scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                            {
-                                scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-                            }
-                            else
-                            {
-                                scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
-                            }
+                            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
                             SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
                         }
@@ -3097,6 +3120,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError($"Failed to complete TW. ERROR: {ex}", "StateData.TokenizedWithdrawalComplete()");
             }
         }
@@ -3435,14 +3459,7 @@ namespace VerifiedXCore.Data
                         }
                     };
 
-                    if(scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                    {
-                        scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-                    }
-                    else
-                    {
-                        scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
-                    }
+                    VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
                     SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
                 }
@@ -3484,14 +3501,7 @@ namespace VerifiedXCore.Data
                         }
                     };
 
-                        if (scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                        {
-                            scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-                        }
-                        else
-                        {
-                            scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
-                        }
+                        VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
                         SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
                     }
@@ -3553,14 +3563,7 @@ namespace VerifiedXCore.Data
                         }
                     };
 
-                    if(scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                    {
-                        scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-                    }
-                    else
-                    {
-                        scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
-                    }
+                    VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
                     SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
                 }
@@ -3608,14 +3611,7 @@ namespace VerifiedXCore.Data
                             }
                         };
 
-                        if (scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                        {
-                            scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-                        }
-                        else
-                        {
-                            scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
-                        }
+                        VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
                         SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
                     }
@@ -3735,7 +3731,7 @@ namespace VerifiedXCore.Data
             if (contract.OwnerAddress == fromAddress)
                 return !VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID)
                     || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue) >= amount;
-            var held = contract.SCStateTreiTokenizationTXes?.Where(x => x.FromAddress == fromAddress || x.ToAddress == fromAddress).Sum(x => x.Amount) ?? 0M;
+            var held = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(contract, fromAddress);
             return held >= amount;
         }
 
@@ -3784,13 +3780,15 @@ namespace VerifiedXCore.Data
             if (contract != null && !string.IsNullOrEmpty(oldOwner) && !string.IsNullOrEmpty(newOwner) && oldOwner != newOwner
                 && VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(contract.SmartContractUID))
                 lock (_ownerChangesThisBlock) _ownerChangesThisBlock.Add((contract.SmartContractUID, oldOwner));
-            var rows = contract?.SCStateTreiTokenizationTXes;
-            if (rows == null || rows.Count == 0 || string.IsNullOrEmpty(oldOwner) || string.IsNullOrEmpty(newOwner) || oldOwner == newOwner) return;
+            if (!VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(contract) || string.IsNullOrEmpty(oldOwner) || string.IsNullOrEmpty(newOwner) || oldOwner == newOwner) return;
             if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(contract!.SmartContractUID)) return;
-            var position = rows.Where(x => x.FromAddress == oldOwner || x.ToAddress == oldOwner).Sum(x => x.Amount);
+            var position = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(contract, oldOwner);
             if (position >= 0M) return;
-            rows.Add(new SmartContractStateTreiTokenizationTX { Amount = -position, FromAddress = "+", ToAddress = oldOwner });
-            rows.Add(new SmartContractStateTreiTokenizationTX { Amount = position, FromAddress = newOwner, ToAddress = "-" });
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(contract, new[]
+            {
+                new SmartContractStateTreiTokenizationTX { Amount = -position, FromAddress = "+", ToAddress = oldOwner },
+                new SmartContractStateTreiTokenizationTX { Amount = position, FromAddress = newOwner, ToAddress = "-" },
+            });
             SCLogUtility.Log($"vBTC vault {contract.SmartContractUID}: owner changes from {oldOwner} to {newOwner}; the {-position} vBTC the outgoing owner had sent out as owner is carried to the incoming owner.", "StateData.CarryOwnerPosition()");
         }
 
@@ -3812,12 +3810,14 @@ namespace VerifiedXCore.Data
             foreach (var (uid, oldOwner) in changes.Distinct())
             {
                 var contract = SmartContractStateTrei.GetSmartContractState(uid);
-                var rows = contract?.SCStateTreiTokenizationTXes;
-                if (contract == null || rows == null || contract.OwnerAddress == oldOwner || string.IsNullOrEmpty(contract.OwnerAddress)) continue;
-                var position = rows.Where(x => x.FromAddress == oldOwner || x.ToAddress == oldOwner).Sum(x => x.Amount);
+                if (contract == null || !VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasLedger(contract) || contract.OwnerAddress == oldOwner || string.IsNullOrEmpty(contract.OwnerAddress)) continue;
+                var position = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(contract, oldOwner);
                 if (position >= 0M) continue;
-                rows.Add(new SmartContractStateTreiTokenizationTX { Amount = -position, FromAddress = "+", ToAddress = oldOwner });
-                rows.Add(new SmartContractStateTreiTokenizationTX { Amount = position, FromAddress = contract.OwnerAddress, ToAddress = "-" });
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(contract, new[]
+                {
+                    new SmartContractStateTreiTokenizationTX { Amount = -position, FromAddress = "+", ToAddress = oldOwner },
+                    new SmartContractStateTreiTokenizationTX { Amount = position, FromAddress = contract.OwnerAddress, ToAddress = "-" },
+                });
                 SmartContractStateTrei.UpdateSmartContract(contract);
                 SCLogUtility.Log($"vBTC vault {uid}: {-position} vBTC sent out by {oldOwner} as owner after the vault changed hands in block {height} is carried to {contract.OwnerAddress}.", "StateData.CarryDebtsLeftInTheBlock()");
             }
@@ -3848,14 +3848,7 @@ namespace VerifiedXCore.Data
                     }
                 };
 
-                if (scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                {
-                    scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-                }
-                else
-                {
-                    scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
-                }
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
                 SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
 
@@ -3932,10 +3925,7 @@ namespace VerifiedXCore.Data
                     }
                 };
 
-                if (scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                    scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-                else
-                    scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
                 SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
 
@@ -4011,10 +4001,7 @@ namespace VerifiedXCore.Data
                     }
                 };
 
-                if (scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                    scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-                else
-                    scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
+                VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
                 SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
 
@@ -4086,10 +4073,7 @@ namespace VerifiedXCore.Data
         {
             var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
             if (scStateTreiRec == null) return false;
-            if (scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                scStateTreiRec.SCStateTreiTokenizationTXes.Add(row);
-            else
-                scStateTreiRec.SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { row };
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, row);
             SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
             return true;
         }
@@ -4107,10 +4091,7 @@ namespace VerifiedXCore.Data
                 }
             };
 
-            if (scStateTreiRec.SCStateTreiTokenizationTXes?.Count() > 0)
-                scStateTreiRec.SCStateTreiTokenizationTXes.AddRange(tknTxList);
-            else
-                scStateTreiRec.SCStateTreiTokenizationTXes = tknTxList;
+            VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Append(scStateTreiRec, tknTxList);
 
             SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
         }
@@ -4128,7 +4109,9 @@ namespace VerifiedXCore.Data
                 var jobj = JObject.Parse(tx.Data);
                 var totalAmount = jobj["TotalAmount"]?.ToObject<decimal?>();
                 var totalAmountSats = jobj["TotalAmountSats"]?.ToObject<long?>();
-                var vfxDestinationAddress = jobj["VfxDestinationAddress"]?.ToObject<string?>();
+                // The address credited: from Globals.PoolUnlockCreditsAddressHeight the VfxCreditAddress resolved when the
+                // unlock was built, before it the burn's destination as written.
+                var vfxDestinationAddress = VerifiedXCore.Bitcoin.Services.BridgeTxRules.PoolUnlockCredited(jobj, tx.Height);
                 var exitBurnTxHash = jobj["ExitBurnTxHash"]?.ToObject<string?>();
                 var allocationsToken = jobj["Allocations"];
 
@@ -4137,6 +4120,13 @@ namespace VerifiedXCore.Data
                     allocationsToken == null)
                 {
                     ErrorLogUtility.LogError("ApplyVBTCBridgePoolUnlock: missing required fields", "StateData.ApplyVBTCBridgePoolUnlock()");
+                    return;
+                }
+
+                // From Globals.BridgeAllocationsArrayHeight the allocations are read only as a JSON array (as they were judged).
+                if (tx.Height >= Globals.BridgeAllocationsArrayHeight && allocationsToken is not JArray)
+                {
+                    ErrorLogUtility.LogError("ApplyVBTCBridgePoolUnlock: allocations are not an array", "StateData.ApplyVBTCBridgePoolUnlock()");
                     return;
                 }
 
@@ -4222,6 +4212,24 @@ namespace VerifiedXCore.Data
             }
         }
 
+        /// <summary>
+        /// Why an exit's allocations cannot all be drawn from the locks as they stand (a lock missing, fully unlocked, or
+        /// asked in all for more than it holds, its parts counted together under the lock's trimmed, any-case id), or null.
+        /// </summary>
+        internal static string? UndrawableExitPart(List<PoolUnlockAllocation> allocations)
+        {
+            foreach (var group in allocations.GroupBy(a => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NormalizeLockId(a?.LockId), StringComparer.Ordinal))
+            {
+                var rec = VBTCBridgeLockState.GetByLockId(group.First()?.LockId ?? "");
+                if (rec == null || rec.IsUnlocked) return $"lock {group.Key} not found or already fully unlocked";
+                var amount = group.Sum(a => a?.UnlockAmount ?? 0M);
+                var sats = group.Sum(a => (long)((a?.UnlockAmount ?? 0M) * 100_000_000M));
+                if (amount > rec.RemainingAmount || sats > rec.RemainingAmountSats)
+                    return $"lock {rec.LockId} holds {rec.RemainingAmount}, the exit asks it for {amount}";
+            }
+            return null;
+        }
+
         private static void ApplyVBTCBridgeExitToBTC(Transaction tx)
         {
             try
@@ -4279,6 +4287,14 @@ namespace VerifiedXCore.Data
                     return;
                 }
 
+                // From Globals.BridgeAllocationsArrayHeight the allocations are read only as a JSON array (as they were judged).
+                var allocationsArrayRule = tx.Height >= Globals.BridgeAllocationsArrayHeight;
+                if (allocationsArrayRule && allocationsToken is not JArray)
+                {
+                    ErrorLogUtility.LogError("ApplyVBTCBridgeExitToBTC: allocations are not an array; nothing drawn or recorded", "StateData.ApplyVBTCBridgeExitToBTC()");
+                    return;
+                }
+
                 var allocations = allocationsToken.ToObject<List<PoolUnlockAllocation>>();
                 if (allocations == null || allocations.Count == 0)
                 {
@@ -4291,6 +4307,14 @@ namespace VerifiedXCore.Data
                 if (Math.Abs(allocSum - totalAmount.Value) > 0.00000001M)
                 {
                     ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTC: allocation sum {allocSum} != totalAmount {totalAmount.Value}", "StateData.ApplyVBTCBridgeExitToBTC()");
+                    return;
+                }
+
+                // From Globals.BridgeAllocationsArrayHeight every part is drawn or none is (checked before anything is changed): an exit recorded with a part it
+                // could not draw had that part fixed for payment, and on expiry gave its lock back without having taken it.
+                if (allocationsArrayRule && UndrawableExitPart(allocations) is { } undrawable)
+                {
+                    ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTC: {undrawable}; nothing drawn or recorded (tx {tx.Hash})", "StateData.ApplyVBTCBridgeExitToBTC()");
                     return;
                 }
 
@@ -4349,6 +4373,13 @@ namespace VerifiedXCore.Data
                 };
                 if (VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(tx.Height))
                     exitState.ExitVfxHeight = tx.Height;
+                // The holder's least payout, from Globals.ExitMinPayoutHeight (as validation read it).
+                if (tx.Height >= Globals.ExitMinPayoutHeight && jobj["MinPayoutSats"] is JValue { Type: JTokenType.Integer, Value: long minPayout })
+                    exitState.MinPayoutSats = Math.Clamp(minPayout, 0, totalAmountSats.Value);
+                // The Base address that burned, from Globals.ExitPartRefundHeight (as validation read it).
+                if (tx.Height >= Globals.ExitPartRefundHeight && jobj["BaseBurner"] is JValue { Type: JTokenType.String, Value: string burner }
+                    && VerifiedXCore.Bitcoin.Services.BridgeBurnRefundRules.IsBurnerAddress(burner))
+                    exitState.BaseBurner = burner;
                 // A prior FAILED record for this burn (locks already restored) is superseded by the re-exit.
                 if (tx.Height >= Globals.BridgeIntraBlockGuardHeight)
                     VBTCBridgeBtcExitState.DeleteFailedRecord(baseBurnTxHash.Trim());
@@ -4365,6 +4396,45 @@ namespace VerifiedXCore.Data
             {
                 NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged (fourth review, round 8)
                 ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTC error: {ex.Message}", "StateData.ApplyVBTCBridgeExitToBTC()");
+            }
+        }
+
+        /// <summary>
+        /// A refund of a Base burn VFX cannot pay (Globals.BridgeBurnRefundHeight): the refund is recorded under the burn's id
+        /// for the validators to sign, and the burn is consumed, so no exit or second refund of it can follow.
+        /// </summary>
+        private static void ApplyVBTCBridgeBurnRefund(Transaction tx, long height)
+        {
+            try
+            {
+                var (refund, refusal) = VerifiedXCore.Bitcoin.Services.BridgeBurnRefundRules.Read(tx, height);
+                if (refund == null)
+                {
+                    ErrorLogUtility.LogError($"ApplyVBTCBridgeBurnRefund: {refusal} (tx {tx.Hash})", "StateData.ApplyVBTCBridgeBurnRefund()");
+                    return;
+                }
+                if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(refund.BurnId) || VBTCBridgeRefundState.IsBurnRefunded(refund.BurnId))
+                {
+                    ErrorLogUtility.LogError($"ApplyVBTCBridgeBurnRefund: burn {refund.BurnId} is already redeemed or refunded; nothing recorded (tx {tx.Hash})", "StateData.ApplyVBTCBridgeBurnRefund()");
+                    return;
+                }
+                if (!VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
+                {
+                    RefundId = refund.BurnId,
+                    BaseBurnTxHash = refund.BurnId,
+                    BaseBurner = refund.Burner,
+                    AmountSats = refund.AmountSats,
+                    Reason = refund.Reason,
+                    VfxTxHash = tx.Hash,
+                    VfxHeight = height,
+                }))
+                    return;
+                VBTCBridgeConsumedBurn.TryMarkConsumed(refund.BurnId, "BRIDGE_REFUND", tx.Hash, height);
+            }
+            catch (Exception ex)
+            {
+                NoteApplyStepFailed(height, ex);
+                ErrorLogUtility.LogError($"ApplyVBTCBridgeBurnRefund error: {ex.Message}", "StateData.ApplyVBTCBridgeBurnRefund()");
             }
         }
 
@@ -4390,6 +4460,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTCComplete error: {ex.Message}", "StateData.ApplyVBTCBridgeExitToBTCComplete()");
             }
         }
@@ -4498,6 +4569,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTCFail error: {ex.Message}", "StateData.ApplyVBTCBridgeExitToBTCFail()");
             }
         }
@@ -4611,6 +4683,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 NoteWithdrawalStoreStepFailed(tx.Height, ex); // a fault on this node only: flagged, not left as other state than its peers' (fourth review, round 3)
                 ErrorLogUtility.LogError($"RequestVBTCV2Withdrawal error: {ex.Message}", "StateData.RequestVBTCV2Withdrawal()");
             }
@@ -4719,6 +4792,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 NoteWithdrawalStoreStepFailed(tx.Height, ex); // a fault on this node only: flagged, not left as other state than its peers' (fourth review, round 3)
                 ErrorLogUtility.LogError($"RequestVBTCV2WithdrawalMulti error: {ex.Message}", "StateData.RequestVBTCV2WithdrawalMulti()");
             }
@@ -4839,6 +4913,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 NoteWithdrawalStoreStepFailed(tx.Height, ex); // a fault on this node only (a data fault stays a no-op everywhere)
                 ErrorLogUtility.LogError($"CompleteVBTCV2Withdrawal error: {ex.Message}", "StateData.CompleteVBTCV2Withdrawal()");
             }
@@ -4944,6 +5019,7 @@ namespace VerifiedXCore.Data
             }
             catch (Exception ex)
             {
+                NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
                 NoteWithdrawalStoreStepFailed(tx.Height, ex); // a fault on this node only (a data fault stays a no-op everywhere)
                 ErrorLogUtility.LogError($"CancelVBTCV2Withdrawal error: {ex.Message}", "StateData.CancelVBTCV2Withdrawal()");
             }

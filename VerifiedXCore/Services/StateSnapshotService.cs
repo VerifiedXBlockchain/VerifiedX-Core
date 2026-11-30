@@ -58,6 +58,10 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "astate", SourceDb = () => DbContext.DB_AccountStateTrei, SourceColl = DbContext.RSRV_ASTATE_TREI, DiffTracked = true, KeyField = "Key", TombstoneTag = StateTombstone.COLL_ASTATE },
             new SnapColl { Tag = "scstate", SourceDb = () => DbContext.DB_SmartContractStateTrei, SourceColl = DbContext.RSRV_SCSTATE_TREI, DiffTracked = true, KeyField = "SmartContractUID", TombstoneTag = StateTombstone.COLL_SCSTATE },
             new SnapColl { Tag = "scretired", SourceDb = () => DbContext.DB_SmartContractStateTrei, SourceColl = RetiredContractUid.CollectionName },
+            // Contracts' ledgers once they have moved (Globals.VaultLedgerHeight): one entry a holder, copied by stamp. An
+            // entry is never deleted (a deleted contract's entries are set to zero), so no tombstones are needed. Left out
+            // of a slot, a restored node would read every holder at zero.
+            new SnapColl { Tag = "vledger", SourceDb = () => DbContext.DB_SmartContractStateTrei, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "wstate", SourceDb = () => DbContext.DB_WorldStateTrei, SourceColl = DbContext.RSRV_WSTATE_TREI },
             new SnapColl { Tag = "decshop", SourceDb = () => DbContext.DB_DecShopStateTrei, SourceColl = DbContext.RSRV_DECSHOPSTATE_TREI },
             new SnapColl { Tag = "dnr", SourceDb = () => DbContext.DB_DNR, SourceColl = DbContext.RSRV_DNR },
@@ -72,6 +76,7 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "bridgelocks", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeLockState.CollectionName },
             new SnapColl { Tag = "bridgeexits", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeBtcExitState.CollectionName },
             new SnapColl { Tag = "bridgeburns", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeConsumedBurn.CollectionName },
+            new SnapColl { Tag = "bridgerefunds", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeRefundState.CollectionName },
             new SnapColl { Tag = "vbtcv2c", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
             new SnapColl { Tag = "vbtcv2x", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CANCELLATIONS },
             // Bitcoin facts in consensus. These grow with the number of vaults and deposits, so they are copied by

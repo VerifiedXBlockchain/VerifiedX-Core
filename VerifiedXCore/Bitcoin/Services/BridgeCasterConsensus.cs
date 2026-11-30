@@ -25,6 +25,30 @@ namespace VerifiedXCore.Bitcoin.Services
             $"VFX_BRIDGE_BURN_V2|{baseBurnTxHash}|{burnType}|{amountSats}|{(destination ?? string.Empty).Trim()}|{timestamp}";
 
         /// <summary>
+        /// The bound vote for a Bitcoin exit judged at <paramref name="height"/>: the plain bound vote; from
+        /// Globals.ExitPartRefundHeight also the Base address that burned ("|burner=0x..." in lower case, empty for none), and
+        /// from Globals.ExitMinPayoutHeight the holder's least payout ("|min=N", 0 for none), both before the timestamp, so an
+        /// exit carrying another burner or minimum than the casters read on Base has no votes.
+        /// </summary>
+        public static string BuildExitVoteMessage(string baseBurnTxHash, long amountSats, string destination, long minPayoutSats, long height, long timestamp, string? burner = null)
+        {
+            var extras = height >= Globals.ExitPartRefundHeight ? $"|burner={(burner ?? string.Empty).Trim().ToLowerInvariant()}" : "";
+            if (height >= Globals.ExitMinPayoutHeight) extras += $"|min={minPayoutSats}";
+            return $"VFX_BRIDGE_BURN_V2|{baseBurnTxHash}|BTC_EXIT|{amountSats}|{(destination ?? string.Empty).Trim()}{extras}|{timestamp}";
+        }
+
+        /// <summary>The vote type of a refund round (Globals.BridgeBurnRefundHeight): its votes are refund votes, never exit votes.</summary>
+        public const string RefundBurnType = "BTC_REFUND";
+
+        /// <summary>
+        /// The message a caster signs to agree that a burn is refunded (from Globals.BridgeBurnRefundHeight): the burn, the
+        /// refunded satoshis and the Base address that burned and is refunded, so a vote for one refund counts for no other
+        /// amount or recipient, and never as an exit vote.
+        /// </summary>
+        public static string BuildRefundVoteMessage(string baseBurnTxHash, long amountSats, string burner, long timestamp) =>
+            $"VFX_BRIDGE_BURN_REFUND|{baseBurnTxHash}|{amountSats}|{(burner ?? string.Empty).Trim().ToLowerInvariant()}|{timestamp}";
+
+        /// <summary>
         /// The caster set whose votes count for <paramref name="height"/>. This feeds CONSENSUS
         /// validation, so it must be identical on every node: the signed, hash-chained membership
         /// record governing that height, or — for heights the record era does not cover — the
@@ -86,11 +110,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// bound vote (burn, type, amount, destination) for the burn as THIS caster recorded it.
         /// </summary>
         public static (bool Ok, string Reason) VerifyConfirmation(string confirmingCaster, string baseBurnTxHash, string burnType,
-            long amountSats, string destination, long timestamp, string signature, HashSet<string> committee)
+            long amountSats, string destination, long timestamp, string signature, HashSet<string> committee, string? voteMessage = null)
         {
             if (string.IsNullOrWhiteSpace(confirmingCaster) || string.IsNullOrWhiteSpace(signature)) return (false, "caster and signature required");
             if (committee == null || !committee.Contains(confirmingCaster)) return (false, "confirming caster is not a committee member");
-            var msg = BuildBoundVoteMessage(baseBurnTxHash, burnType, amountSats, destination, timestamp);
+            // voteMessage: the message the round's votes sign when it is not the plain bound vote (a refund round's).
+            var msg = voteMessage ?? BuildBoundVoteMessage(baseBurnTxHash, burnType, amountSats, destination, timestamp);
             if (!VerifiedXCore.Services.SignatureService.VerifySignature(confirmingCaster, msg, signature)) return (false, "invalid confirmation signature");
             return (true, "");
         }
@@ -186,6 +211,40 @@ namespace VerifiedXCore.Bitcoin.Services
 
         public const string VoteListedTwiceReason = "a caster's vote is listed more than once";
 
+        /// <summary>How the refusal of a bridge transaction's caster votes begins, whichever the transaction (TransactionValidatorService).</summary>
+        public const string VotesRejectedPrefix = "Caster consensus votes rejected for ";
+
+        /// <summary>Why votes were refused: no committee could be read for the height.</summary>
+        public const string CommitteeUnavailableReason = "caster committee unavailable";
+
+        /// <summary>How a count of votes short of the committee's majority reads ("2/3 valid committee votes", "2/3 valid bound committee votes").</summary>
+        public const string TooFewVotesMarker = "committee votes";
+
+        /// <summary>
+        /// Whether a transaction was refused on the caster committee this node holds for the height: its sender is not a
+        /// member, or too few members' votes count. The committee is read from this node's membership record
+        /// (<see cref="GetCommitteeForHeight"/>), which reaches a node apart from the blocks, so a node whose record is
+        /// newer judges the same transaction otherwise. A refusal that reads the transaction alone (no votes, no sender,
+        /// no amount, no destination) is not one.
+        /// </summary>
+        public static bool IsCommitteeRefusal(string? reason)
+        {
+            if (string.IsNullOrEmpty(reason)) return false;
+            if (reason == BridgeTxRules.SubmitterNotInCommitteeReason || reason == BridgeTxRules.CommitteeUnavailableReason) return true;
+            if (!reason.StartsWith(VotesRejectedPrefix, StringComparison.Ordinal)) return false;
+            var at = reason.IndexOf(": ", StringComparison.Ordinal);
+            var votes = at < 0 ? "" : reason[(at + 2)..];
+            return votes == CommitteeUnavailableReason || votes == VoteListedTwiceReason || votes.Contains(TooFewVotesMarker, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// A committee refusal that read nothing but the transaction and the membership record: nothing a state snapshot
+        /// holds, so restoring one cannot change it. A count that left a vote out for its time is not one: for a burn whose
+        /// earlier exit failed, the earliest time a vote may carry comes from the stored exit (<see cref="AttemptFor"/>).
+        /// </summary>
+        public static bool IsCommitteeRefusalApartFromState(string? reason) =>
+            IsCommitteeRefusal(reason) && !reason!.Contains(VoteOutsideAttemptTimeReason, StringComparison.Ordinal);
+
         /// <summary>Tests only: how many vote signatures the two committee vote checks have verified.</summary>
         internal static long VoteSignatureChecksForTests;
 
@@ -224,7 +283,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (votes == null) return (false, "no votes");
             var committee = GetCommitteeForHeight(height);
-            if (committee.Count == 0) return (false, "caster committee unavailable");
+            if (committee.Count == 0) return (false, CommitteeUnavailableReason);
             var required = RequiredVotesFor(committee);
 
             var ok = new HashSet<string>(StringComparer.Ordinal);
@@ -243,7 +302,75 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!VerifiedXCore.Services.SignatureService.VerifySignature(v.CasterAddress, msg, v.Signature)) continue;
                 ok.Add(v.CasterAddress);
             }
-            return ok.Count >= required ? (true, "") : (false, $"{ok.Count}/{required} valid committee votes");
+            return ok.Count >= required ? (true, "") : (false, $"{ok.Count}/{required} valid {TooFewVotesMarker}");
+        }
+
+        /// <summary>
+        /// What a vote must also meet to count for one attempt at a burn's redemption (from
+        /// Globals.BridgeVotesBoundToAttemptHeight): it names <paramref name="Submitter"/> as the handler its caster agreed
+        /// to, under that caster's handler signature, and its timestamp is within [<paramref name="NotBefore"/>,
+        /// <paramref name="NotAfter"/>].
+        /// </summary>
+        public sealed record VoteAttempt(string Submitter, long NotBefore, long NotAfter);
+
+        /// <summary>
+        /// The oldest a counted vote may be against its block's timestamp: the age a transaction may have, and the margin a
+        /// block's timestamp is allowed (LedgerIntegrityRules.TimestampOutsideItsBlock). A caster builds its transaction
+        /// right after its round, so an honest vote is about as old as the transaction that carries it.
+        /// </summary>
+        public const long VoteMaxAgeSeconds = Globals.MaxTxAgeSeconds + LedgerIntegrityRules.BlockTimeMarginSeconds;
+
+        /// <summary>
+        /// How much stricter admission is than a block on a vote's age: a transaction admitted with its votes just inside
+        /// the limit is not refused in the block that carries it, and block building drops one that has aged out.
+        /// </summary>
+        public const long VoteAdmissionMarginSeconds = LedgerIntegrityRules.BlockTimeMarginSeconds;
+
+        /// <summary>
+        /// The attempt the votes of a transaction from <paramref name="submitter"/> must be for, judged at
+        /// <paramref name="height"/>; null below Globals.BridgeVotesBoundToAttemptHeight (nothing more is asked). In a block
+        /// the ages are taken from the block's timestamp (<paramref name="blockTime"/>); a block judged without one (a local
+        /// rescan) is held to the handler and to the earlier attempt only. At admission (<paramref name="blockHeight"/>
+        /// null) they are taken from this node's clock, the age limit <see cref="VoteAdmissionMarginSeconds"/> shorter and
+        /// the skew allowance without the block margin. When <paramref name="failedExitBurn"/> has an exit that failed and
+        /// was recorded with its block (ExitVfxHeight), a counted vote is newer than the latest a vote in that block could be
+        /// stamped (<see cref="LatestVoteInBlock"/>): no vote the earlier attempt carried counts again. A new round after
+        /// that exit failed is at least VBTCWithdrawalRequest.EXPIRY_BLOCKS blocks later. Refusal is set when that block
+        /// cannot be read.
+        /// </summary>
+        /// <summary>
+        /// The latest a counted vote may be stamped in a block stamped <paramref name="blockTime"/>: the forward skew a
+        /// block allows a transaction's timestamp, with the margin.
+        /// </summary>
+        public static long LatestVoteInBlock(long blockTime) => blockTime + Globals.MaxFutureSkewSeconds + LedgerIntegrityRules.BlockTimeMarginSeconds;
+
+        public static (VoteAttempt? Attempt, string? Refusal) AttemptFor(string submitter, string? failedExitBurn, long height, long? blockHeight, long? blockTime)
+        {
+            if (height < Globals.BridgeVotesBoundToAttemptHeight) return (null, null);
+
+            var notBefore = long.MinValue;
+            if (!string.IsNullOrWhiteSpace(failedExitBurn)
+                && VBTCBridgeBtcExitState.GetByBurnHash(failedExitBurn) is { IsFailedRecord: true, ExitVfxHeight: > 0 } failed)
+            {
+                var earlier = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(failed.ExitVfxHeight);
+                if (earlier == null)
+                    return (null, $"The block of this burn's earlier exit ({failed.ExitVfxHeight}) could not be read.");
+                notBefore = LatestVoteInBlock(earlier.Timestamp) + 1;
+            }
+
+            var notAfter = long.MaxValue;
+            if (blockHeight == null)
+            {
+                var now = VerifiedXCore.Utilities.TimeUtil.GetTime();
+                notBefore = Math.Max(notBefore, now - (VoteMaxAgeSeconds - VoteAdmissionMarginSeconds));
+                notAfter = now + Globals.MaxFutureSkewSeconds;
+            }
+            else if (blockTime != null)
+            {
+                notBefore = Math.Max(notBefore, blockTime.Value - VoteMaxAgeSeconds);
+                notAfter = LatestVoteInBlock(blockTime.Value);
+            }
+            return (new VoteAttempt(submitter ?? string.Empty, notBefore, notAfter), null);
         }
 
         /// <summary>
@@ -253,20 +380,24 @@ namespace VerifiedXCore.Bitcoin.Services
         /// A signature is checked only while it can still change the count, and <paramref name="eachCasterOnce"/>
         /// (admission, and blocks from the height) refuses a list in which a caster has more than one vote to check
         /// (see <see cref="TryVerifyVotesFromCommittee"/>).
+        /// With <paramref name="attempt"/> (see <see cref="AttemptFor"/>) a vote counts only when it is timestamped within
+        /// the attempt's bounds and names the attempt's submitter as its handler under its caster's handler signature.
         /// </summary>
         public static (bool Ok, string Reason) VerifyBoundVotes(IEnumerable<CasterConsensusVote>? votes, string baseBurnTxHash, string burnType,
-            long amountSats, string destination, long height, bool eachCasterOnce = false)
+            long amountSats, string destination, long height, bool eachCasterOnce = false, VoteAttempt? attempt = null,
+            Func<CasterConsensusVote, string>? voteMessage = null)
         {
             if (votes == null) return (false, "no votes");
             if (amountSats <= 0) return (false, "amount must be positive");
             if (string.IsNullOrWhiteSpace(destination)) return (false, "destination required");
 
             var committee = GetCommitteeForHeight(height);
-            if (committee.Count == 0) return (false, "caster committee unavailable");
+            if (committee.Count == 0) return (false, CommitteeUnavailableReason);
             var required = RequiredVotesFor(committee);
 
             var ok = new HashSet<string>(StringComparer.Ordinal);
             var listed = eachCasterOnce ? new HashSet<string>(StringComparer.Ordinal) : null;
+            int outsideTime = 0, otherHandler = 0;
             foreach (var v in votes)
             {
                 if (ok.Count >= required) break;
@@ -276,12 +407,35 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!string.Equals(v.BurnType, burnType, StringComparison.Ordinal)) continue;
                 if (listed != null && !listed.Add(v.CasterAddress)) return (false, VoteListedTwiceReason);
                 if (ok.Contains(v.CasterAddress)) continue;
-                var msg = BuildBoundVoteMessage(v.BaseBurnTxHash, v.BurnType, amountSats, destination, v.Timestamp);
+                if (attempt != null)
+                {
+                    if (v.Timestamp < attempt.NotBefore || v.Timestamp > attempt.NotAfter) { outsideTime++; continue; }
+                    if (string.IsNullOrEmpty(v.HandlerSignature) || !string.Equals(v.AgreedHandler, attempt.Submitter, StringComparison.Ordinal)) { otherHandler++; continue; }
+                }
+                // voteMessage: what the transaction's votes sign when it is not the plain bound vote (a refund's).
+                var msg = voteMessage?.Invoke(v) ?? BuildBoundVoteMessage(v.BaseBurnTxHash, v.BurnType, amountSats, destination, v.Timestamp);
                 Interlocked.Increment(ref VoteSignatureChecksForTests);
                 if (!VerifiedXCore.Services.SignatureService.VerifySignature(v.CasterAddress, msg, v.Signature)) continue;
+                if (attempt != null
+                    && !VerifiedXCore.Services.SignatureService.VerifySignature(v.CasterAddress,
+                        BuildConfirmationHandlerMessage(v.BaseBurnTxHash, v.CasterAddress, v.AgreedHandler!, v.Timestamp), v.HandlerSignature!))
+                {
+                    otherHandler++;
+                    continue;
+                }
                 ok.Add(v.CasterAddress);
             }
-            return ok.Count >= required ? (true, "") : (false, $"{ok.Count}/{required} valid bound committee votes");
+            if (ok.Count >= required) return (true, "");
+            var why = $"{ok.Count}/{required} valid bound {TooFewVotesMarker}";
+            if (outsideTime > 0) why += $"; {outsideTime} {VoteOutsideAttemptTimeReason}";
+            if (otherHandler > 0) why += $"; {otherHandler} {VoteForOtherHandlerReason}";
+            return (false, why);
         }
+
+        /// <summary>Why a vote did not count: its timestamp is outside what the attempt allows.</summary>
+        public const string VoteOutsideAttemptTimeReason = "timestamped outside the time this attempt allows";
+
+        /// <summary>Why a vote did not count: it does not name the transaction's sender as its handler under its caster's signature.</summary>
+        public const string VoteForOtherHandlerReason = "not naming the sender as the handler its caster agreed to";
     }
 }

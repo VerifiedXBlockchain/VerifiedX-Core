@@ -159,14 +159,7 @@ namespace VerifiedXCore.Services
                 bool isRequesterOwner = requesterAddress == scState.OwnerAddress;
                 decimal ledgerBalance = 0M;
 
-                if (scState.SCStateTreiTokenizationTXes != null && scState.SCStateTreiTokenizationTXes.Any())
-                {
-                    var ledgerRows = scState.SCStateTreiTokenizationTXes
-                        .Where(x => x.FromAddress == requesterAddress || x.ToAddress == requesterAddress)
-                        .ToList();
-                    if (ledgerRows.Any())
-                        ledgerBalance = ledgerRows.Sum(x => x.Amount);
-                }
+                ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scState, requesterAddress);
 
                 decimal totalBalance = ledgerBalance;
                 var deposit = new OwnerDepositCheck(OwnerDepositStatus.NotQueried, 0M);
@@ -362,7 +355,7 @@ namespace VerifiedXCore.Services
             var vaultInTransitError = LedgerIntegrityRules.OwnerKeepsAVaultWholeWhileItChangesHands(txRequest)
                 ?? LedgerIntegrityRules.VbtcRecipientCanHoldIt(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
                 // A watched vault holds at most so many holders with a balance, so its ledger stays within one document.
-                ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.HolderLimitRefusal(txRequest)
+                ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.HolderLimitRefusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
                 // ... and an unlock from the bridge leaves its destination nothing or at least the vault's smallest position.
                 ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.PoolUnlockPositionRefusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
                 // ... and its document does not grow by a sale's key without bound (round 9).
@@ -521,7 +514,8 @@ namespace VerifiedXCore.Services
                 && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
                 && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC
                 && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
-                && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL)
+                && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL
+                && !(txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND && (blockHeight ?? (Globals.LastBlock.Height + 1)) >= Globals.BridgeBurnRefundHeight))
             {
                 return (txResult, "Fee cannot be less than or equal to zero.");
             }
@@ -539,7 +533,8 @@ namespace VerifiedXCore.Services
                     && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
                     && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC
                     && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
-                    && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL)
+                    && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL
+                    && !(txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND && (blockHeight ?? (Globals.LastBlock.Height + 1)) >= Globals.BridgeBurnRefundHeight))
                 {
                     return (txResult, "Fee cannot be less than 0.000003 VFX");
                 }
@@ -1391,9 +1386,7 @@ namespace VerifiedXCore.Services
                                                 // ran only when rows existed, so a sender with none could send any amount (minting).
                                                 if (!isOwner)
                                                 {
-                                                    var balance = (scStateTreiRec.SCStateTreiTokenizationTXes ?? new List<SmartContractStateTreiTokenizationTX>())
-                                                        .Where(x => x.FromAddress == txRequest.FromAddress || x.ToAddress == txRequest.FromAddress)
-                                                        .Sum(x => x.Amount);
+                                                    var balance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, txRequest.FromAddress);
 
                                                     if (balance < amount)
                                                         return (txResult, $"Insufficient Balance. Current Balance: {balance}");
@@ -1494,9 +1487,7 @@ namespace VerifiedXCore.Services
                                                     // NEW-05: zero balance when the input holder has no ledger rows (see TransferCoin()).
                                                     if (!isOwner)
                                                     {
-                                                        var balance = (scStateTreiRec.SCStateTreiTokenizationTXes ?? new List<SmartContractStateTreiTokenizationTX>())
-                                                            .Where(x => x.FromAddress == input.FromAddress || x.ToAddress == input.FromAddress)
-                                                            .Sum(x => x.Amount);
+                                                        var balance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, input.FromAddress);
 
                                                         if (balance < input.Amount)
                                                             return (txResult, $"Insufficient Balance. Current Balance: {balance}");
@@ -1714,17 +1705,7 @@ namespace VerifiedXCore.Services
                                                 bool isOwner = fromAddress == scStateTreiRec.OwnerAddress;
 
                                                 decimal ledgerBalance = 0M;
-                                                if (scStateTreiRec.SCStateTreiTokenizationTXes != null && scStateTreiRec.SCStateTreiTokenizationTXes.Any())
-                                                {
-                                                    var transactions = scStateTreiRec.SCStateTreiTokenizationTXes
-                                                        .Where(x => x.FromAddress == fromAddress || x.ToAddress == fromAddress)
-                                                        .ToList();
-
-                                                    if (transactions.Any())
-                                                    {
-                                                        ledgerBalance = transactions.Sum(x => x.Amount);
-                                                    }
-                                                }
+                                                ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, fromAddress);
 
                                                 if (isOwner)
                                                 {
@@ -1766,7 +1747,7 @@ namespace VerifiedXCore.Services
                                                     if (ledgerBalance < amount.Value)
                                                         return (txResult, $"Insufficient vBTC balance. Available: {ledgerBalance}, Requested: {amount.Value}");
 
-                                                    if (scStateTreiRec.SCStateTreiTokenizationTXes == null || !scStateTreiRec.SCStateTreiTokenizationTXes.Any())
+                                                    if (!VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scStateTreiRec))
                                                         return (txResult, $"No vBTC balance found for {fromAddress} in contract {scUID}.");
                                                 }
                                             }
@@ -3252,14 +3233,7 @@ namespace VerifiedXCore.Services
 
                                 bool isOwnerMulti = txRequest.FromAddress == scStateMulti.OwnerAddress;
                                 decimal ledgerBalanceMulti = 0M;
-                                if (scStateMulti.SCStateTreiTokenizationTXes != null && scStateMulti.SCStateTreiTokenizationTXes.Any())
-                                {
-                                    var ledgerRows = scStateMulti.SCStateTreiTokenizationTXes
-                                        .Where(x => x.FromAddress == txRequest.FromAddress || x.ToAddress == txRequest.FromAddress)
-                                        .ToList();
-                                    if (ledgerRows.Any())
-                                        ledgerBalanceMulti = ledgerRows.Sum(x => x.Amount);
-                                }
+                                ledgerBalanceMulti = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateMulti, txRequest.FromAddress);
 
                                 if (isOwnerMulti)
                                 {
@@ -3283,7 +3257,7 @@ namespace VerifiedXCore.Services
                                 }
                                 else
                                 {
-                                    if (scStateMulti.SCStateTreiTokenizationTXes == null || !scStateMulti.SCStateTreiTokenizationTXes.Any())
+                                    if (!VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scStateMulti))
                                         return (txResult, $"No vBTC balance found for {txRequest.FromAddress} in contract {input.SCUID}.");
 
                                     if (ledgerBalanceMulti < input.Amount)
@@ -3383,17 +3357,7 @@ namespace VerifiedXCore.Services
                                 bool isOwner = fromAddress == scStateTreiRec.OwnerAddress;
 
                                 decimal ledgerBalance = 0M;
-                                if (scStateTreiRec.SCStateTreiTokenizationTXes != null && scStateTreiRec.SCStateTreiTokenizationTXes.Any())
-                                {
-                                    var transactions = scStateTreiRec.SCStateTreiTokenizationTXes
-                                        .Where(x => x.FromAddress == fromAddress || x.ToAddress == fromAddress)
-                                        .ToList();
-
-                                    if (transactions.Any())
-                                    {
-                                        ledgerBalance = transactions.Sum(x => x.Amount);
-                                    }
-                                }
+                                ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, fromAddress);
 
                                 // Reserve sends defer the ledger debit until unlock — subtract in-flight
                                 // pending amounts so the balance can't be spent twice during the window.
@@ -3437,7 +3401,7 @@ namespace VerifiedXCore.Services
                                     if (ledgerBalance - pendingReserveOut < amount.Value)
                                         return (txResult, $"Insufficient vBTC balance for transfer. Available: {ledgerBalance - pendingReserveOut}, Requested: {amount.Value}");
 
-                                    if (scStateTreiRec.SCStateTreiTokenizationTXes == null || !scStateTreiRec.SCStateTreiTokenizationTXes.Any())
+                                    if (!VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scStateTreiRec))
                                         return (txResult, $"No vBTC balance found for {fromAddress} in contract {scUID}.");
                                 }
                             }
@@ -3810,17 +3774,7 @@ namespace VerifiedXCore.Services
                                 bool isRequesterOwner = requesterAddress == scState.OwnerAddress;
                                 decimal ledgerBalance = 0M;
 
-                                if (scState.SCStateTreiTokenizationTXes != null && scState.SCStateTreiTokenizationTXes.Any())
-                                {
-                                    var transactions = scState.SCStateTreiTokenizationTXes
-                                        .Where(x => x.FromAddress == requesterAddress || x.ToAddress == requesterAddress)
-                                        .ToList();
-
-                                    if (transactions.Any())
-                                    {
-                                        ledgerBalance = transactions.Sum(x => x.Amount);
-                                    }
-                                }
+                                ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scState, requesterAddress);
 
                                 decimal totalBalance = ledgerBalance;
                                 var deposit = new OwnerDepositCheck(OwnerDepositStatus.NotQueried, 0M);
@@ -4183,9 +4137,21 @@ namespace VerifiedXCore.Services
                     if ((blockHeight == null || blockHeight.Value >= Globals.BridgeLockMinimumHeight)
                         && amountSats.Value < Bitcoin.Services.VBTCService.MinBridgeLockSats)
                         return (txResult, $"A bridge lock is at least {Bitcoin.Services.VBTCService.MinBridgeLockSats} sats ({Bitcoin.Services.VBTCService.MinBridgeLockSats / 100_000_000M:0.########} vBTC), the smallest withdrawal.");
+                    // ... and from BridgeLockPartMinimumHeight (in admission, the block it would enter) at least the smallest
+                    // part a vault pays in an exit to Bitcoin, so a fresh lock can pay one by itself.
+                    if ((blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight) >= Globals.BridgeLockPartMinimumHeight
+                        && amountSats.Value < Bitcoin.Services.VBTCService.MinBridgeLockPartSats)
+                        return (txResult, $"A bridge lock is at least {Bitcoin.Services.VBTCService.MinBridgeLockPartSats} sats ({Bitcoin.Services.VBTCService.MinBridgeLockPartSats / 100_000_000M:0.########} vBTC), the smallest part of an exit to Bitcoin.");
 
                     if (string.IsNullOrEmpty(evmDestination) || !evmDestination.StartsWith("0x") || evmDestination.Length != 42)
                         return (txResult, "Invalid EvmDestination for bridge lock.");
+
+                    // ... and an address Base can mint to: "0x" and 40 hex digits, not the zero address. A shorter one padded
+                    // with spaces to 42, or the zero address, debited vBTC that no mint could ever pay. Refused at admission at
+                    // every height; in blocks from BridgeLockEvmAddressHeight.
+                    if ((blockHeight == null || blockHeight.Value >= Globals.BridgeLockEvmAddressHeight)
+                        && !VerifiedXCore.Bitcoin.Services.BridgeTxRules.IsMintableEvmAddress(evmDestination))
+                        return (txResult, BridgeLockDestinationNotMintableReason);
 
                     // Validators never sign a Base mint for a destination that begins with an admin message tag, so a lock to
                     // one would debit vBTC that is never minted. Refused at admission at every height; in blocks from the
@@ -4280,7 +4246,7 @@ namespace VerifiedXCore.Services
                         var (votesOk, votesReason) = BridgeCasterConsensus.TryVerifyVotesFromCommittee(votes, exitBurnTxHash!.Trim(), "EXIT", unlockGateHeight,
                             eachCasterOnce: (blockHeight == null && !blockVerify && !blockDownloads) || unlockGateHeight >= Globals.BridgeVoteOncePerCasterHeight);
                         if (!votesOk)
-                            return (txResult, $"Caster consensus votes rejected for VBTCb unlock: {votesReason}");
+                            return (txResult, $"{BridgeCasterConsensus.VotesRejectedPrefix}VBTCb unlock: {votesReason}");
                         if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(exitBurnTxHash))
                             return (txResult, "Exit burn transaction has already been consumed.");
                         // Admission-time only: block validation relies on the committee-bound votes above
@@ -4352,6 +4318,11 @@ namespace VerifiedXCore.Services
                     if (allocations == null || allocations.Type != JTokenType.Array || !allocations.HasValues)
                         return (txResult, "Allocations array is required for bridge pool unlock.");
 
+                    // It credits an address: a registered name burned on Base is resolved once, when the unlock is built
+                    // (from Globals.PoolUnlockCreditsAddressHeight).
+                    if (BridgeTxRules.PoolUnlockCreditRefusal(jobj, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } creditRefusal)
+                        return (txResult, creditRefusal);
+
                     // Height-gated hardening (BridgeBurnBindingHeight): votes must come from the caster
                     // committee for this height and bind amount + destination; the Base burn must be a
                     // real VfxExitBurned event on the bridge contract matching them; the burn hash is
@@ -4375,10 +4346,16 @@ namespace VerifiedXCore.Services
                         if (votesTok == null || votesTok.Type != JTokenType.Array)
                             return (txResult, "Bridge pool unlock requires CasterConsensusVotes array.");
                         var votes = votesTok.ToObject<List<CasterConsensusVote>>();
+                        // From Globals.BridgeVotesBoundToAttemptHeight the votes count for the caster they elected, and only
+                        // while they are recent.
+                        var (poolAttempt, poolAttemptRefusal) = BridgeCasterConsensus.AttemptFor(txRequest.FromAddress, null, poolGateHeight, blockHeight, blockTime);
+                        if (poolAttemptRefusal != null)
+                            return (txResult, poolAttemptRefusal);
                         var (votesOk, votesReason) = BridgeCasterConsensus.VerifyBoundVotes(votes, poolBurnHash, "POOL_EXIT", totalAmountSats.Value, vfxDestAddr, poolGateHeight,
-                            eachCasterOnce: (blockHeight == null && !blockVerify && !blockDownloads) || poolGateHeight >= Globals.BridgeVoteOncePerCasterHeight);
+                            eachCasterOnce: (blockHeight == null && !blockVerify && !blockDownloads) || poolGateHeight >= Globals.BridgeVoteOncePerCasterHeight,
+                            attempt: poolAttempt);
                         if (!votesOk)
-                            return (txResult, $"Caster consensus votes rejected for pool unlock: {votesReason}");
+                            return (txResult, $"{BridgeCasterConsensus.VotesRejectedPrefix}pool unlock: {votesReason}");
 
                         if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(poolBurnHash))
                             return (txResult, "Exit burn transaction has already been consumed.");
@@ -4482,6 +4459,34 @@ namespace VerifiedXCore.Services
                         && (jobj["TotalAmount"]?.ToObject<decimal?>() == null || jobj["TotalAmountSats"]?.ToObject<long?>() == null))
                         return (txResult, "A bridge exit to BTC that carries allocations carries TotalAmount and TotalAmountSats.");
 
+                    // Its allocations are a JSON array of at least one: the typed reader also took an object holding the list
+                    // under "$values", which the allocation check below and the block's lock guard did not read as allocations.
+                    // At admission at once; in a block from Globals.BridgeAllocationsArrayHeight.
+                    if (((blockHeight == null && !blockVerify && !blockDownloads) || exitGateHeight >= Globals.BridgeAllocationsArrayHeight)
+                        && jobj["Allocations"] is not JArray { HasValues: true })
+                        return (txResult, "A bridge exit to BTC carries its Allocations as a JSON array of at least one allocation.");
+
+                    // From Globals.ExitMinPayoutHeight the holder's least payout it carries is a whole number of satoshis no
+                    // larger than the exit (none carried: 0).
+                    long exitMinPayout = 0;
+                    if (exitGateHeight >= Globals.ExitMinPayoutHeight && jobj["MinPayoutSats"] is { } exitMinToken)
+                    {
+                        if (exitMinToken is not JValue { Type: JTokenType.Integer, Value: long exitMinValue })
+                            return (txResult, "A bridge exit's MinPayoutSats is a whole number of satoshis.");
+                        exitMinPayout = exitMinValue;
+                        if (exitMinPayout < 0 || exitMinPayout > (jobj["TotalAmountSats"]?.ToObject<long?>() ?? amountSats.Value))
+                            return (txResult, "A bridge exit's MinPayoutSats is at least 0 and at most its amount.");
+                    }
+
+                    // From Globals.ExitPartRefundHeight the Base address that burned, when carried, is written as a refund names it.
+                    var exitBurner = "";
+                    if (exitGateHeight >= Globals.ExitPartRefundHeight && jobj["BaseBurner"] is { } exitBurnerToken)
+                    {
+                        if (exitBurnerToken.Type != JTokenType.String || !BridgeBurnRefundRules.IsBurnerAddress(exitBurnerToken.ToObject<string>()))
+                            return (txResult, "A bridge exit's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).");
+                        exitBurner = exitBurnerToken.ToObject<string>()!;
+                    }
+
                     if (exitStrict)
                     {
                         // Submitter tightening (gated by BridgeIntraBlockGuardHeight): only the handler caster.
@@ -4501,10 +4506,21 @@ namespace VerifiedXCore.Services
                         if (votesTok == null || votesTok.Type != JTokenType.Array)
                             return (txResult, "VBTCb exit to BTC requires CasterConsensusVotes array.");
                         var votes = votesTok.ToObject<List<CasterConsensusVote>>();
+                        // From Globals.BridgeVotesBoundToAttemptHeight the votes count for the caster they elected, only while
+                        // they are recent, and, when the burn's earlier exit failed, only if they were given after it.
+                        var (exitAttempt, exitAttemptRefusal) = BridgeCasterConsensus.AttemptFor(txRequest.FromAddress, exitBurnHash, exitGateHeight, blockHeight, blockTime);
+                        if (exitAttemptRefusal != null)
+                            return (txResult, exitAttemptRefusal);
+                        // From Globals.ExitPartRefundHeight the votes are bound to the burner, from Globals.ExitMinPayoutHeight to the
+                        // holder's least payout.
                         var (votesOk, votesReason) = BridgeCasterConsensus.VerifyBoundVotes(votes, exitBurnHash, "BTC_EXIT", exitTotalSats, btcDestination, exitGateHeight,
-                            eachCasterOnce: (blockHeight == null && !blockVerify && !blockDownloads) || exitGateHeight >= Globals.BridgeVoteOncePerCasterHeight);
+                            eachCasterOnce: (blockHeight == null && !blockVerify && !blockDownloads) || exitGateHeight >= Globals.BridgeVoteOncePerCasterHeight,
+                            attempt: exitAttempt,
+                            voteMessage: exitGateHeight >= Globals.ExitMinPayoutHeight || exitGateHeight >= Globals.ExitPartRefundHeight
+                                ? v => BridgeCasterConsensus.BuildExitVoteMessage(v.BaseBurnTxHash, exitTotalSats, btcDestination, exitMinPayout, exitGateHeight, v.Timestamp, exitBurner)
+                                : null);
                         if (!votesOk)
-                            return (txResult, $"Caster consensus votes rejected for exit to BTC: {votesReason}");
+                            return (txResult, $"{BridgeCasterConsensus.VotesRejectedPrefix}exit to BTC: {votesReason}");
 
                         var exitAllocs = jobj["Allocations"];
                         if (exitAllocs != null && exitAllocs.Type == JTokenType.Array && exitAllocs.HasValues)
@@ -4525,6 +4541,10 @@ namespace VerifiedXCore.Services
                                 return (txResult, "Base burn amount does not match the exit amount.");
                             if (!string.Equals(ev.Destination, btcDestination.Trim(), StringComparison.Ordinal))
                                 return (txResult, "Base burn destination does not match BtcDestination.");
+                            if (exitGateHeight >= Globals.ExitMinPayoutHeight && ev.MinPayoutSats != exitMinPayout)
+                                return (txResult, "Base burn's minimum payout does not match the exit's MinPayoutSats.");
+                            if (exitGateHeight >= Globals.ExitPartRefundHeight && !string.Equals((ev.Burner ?? "").Trim(), exitBurner, StringComparison.OrdinalIgnoreCase))
+                                return (txResult, "Base burn's burner does not match the exit's BaseBurner.");
                         }
                     }
                     else if (BaseBridgeService.IsBridgeConfigured)
@@ -4545,6 +4565,14 @@ namespace VerifiedXCore.Services
                     ErrorLogUtility.LogError($"Failed to validate VBTC_V2_BRIDGE_EXIT_TO_BTC: {ex}", "TransactionValidatorService.VerifyTX()");
                     return (txResult, "Failed to validate bridge exit to BTC transaction.");
                 }
+            }
+
+            // A refund of a Base burn VFX cannot pay (Globals.BridgeBurnRefundHeight; not a transaction type before it).
+            if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND)
+            {
+                var refundRefusal = await BridgeBurnRefundRules.RefusalAsync(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1), blockHeight, blockTime);
+                if (refundRefusal != null)
+                    return (txResult, refundRefusal);
             }
 
             if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
@@ -4773,6 +4801,7 @@ namespace VerifiedXCore.Services
             catch { return null; }
         }
         internal const string BridgeLockDestinationIsAdminTagReason = "A bridge lock's EvmDestination cannot begin with a Base admin message tag.";
+        internal const string BridgeLockDestinationNotMintableReason = "A bridge lock's EvmDestination is \"0x\" and 40 hex digits, and not the zero address.";
 
         /// <summary>
         /// Bridge locks one sender may have waiting in the mempool (policy, not a block rule). Each lock costs every node a
@@ -5024,6 +5053,10 @@ namespace VerifiedXCore.Services
                 if (rec == null) return (false, $"unknown lock {a.LockId}");
                 if (rec.IsUnlocked) return (false, $"lock {a.LockId} already fully unlocked");
                 if (rec.IsBlacklisted) return (false, $"lock {a.LockId} is blacklisted");
+                // From BridgeAllocationsSignableHeight a lock of a vault whose key cannot sign is not drawn on: an exit part
+                // there is never paid, and vBTC unlocked there can be neither withdrawn nor bridged again.
+                if (height >= Globals.BridgeAllocationsSignableHeight && Bitcoin.Attestation.BtcVaultKeys.CannotSignRefusal(rec.SmartContractUID) is { } cannotSign)
+                    return (false, $"lock {a.LockId}: {cannotSign}");
                 if (!string.IsNullOrEmpty(a.SmartContractUID) && !string.Equals(a.SmartContractUID, rec.SmartContractUID, StringComparison.Ordinal))
                     return (false, $"lock {a.LockId} contract mismatch");
                 if (exact && !string.Equals(a.LockId, rec.LockId, StringComparison.Ordinal))
@@ -5054,7 +5087,7 @@ namespace VerifiedXCore.Services
         /// "{hash}:{position}" for one of several burns in that transaction (BaseBridgeService.BurnId; #277). The position is
         /// written plainly (digits, no leading zero), so a burn has one spelling of it.
         /// </summary>
-        private static bool IsValidBurnId(string? id, long height)
+        internal static bool IsValidBurnId(string? id, long height)
         {
             if (IsValidEvmTxHash32(id)) return true;
             if (id == null || height < Globals.PathAuditRulesHeight) return false;
@@ -5092,15 +5125,7 @@ namespace VerifiedXCore.Services
             bool isOwner = fromAddress == scStateTreiRec.OwnerAddress;
 
             decimal ledgerBalance = 0M;
-            if (scStateTreiRec.SCStateTreiTokenizationTXes != null && scStateTreiRec.SCStateTreiTokenizationTXes.Any())
-            {
-                var transactions = scStateTreiRec.SCStateTreiTokenizationTXes
-                    .Where(x => x.FromAddress == fromAddress || x.ToAddress == fromAddress)
-                    .ToList();
-
-                if (transactions.Any())
-                    ledgerBalance = transactions.Sum(x => x.Amount);
-            }
+            ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, fromAddress);
 
             if (isOwner)
             {
@@ -5127,7 +5152,7 @@ namespace VerifiedXCore.Services
                 if (ledgerBalance < amount)
                     return (false, $"Insufficient vBTC balance for bridge lock. Available: {ledgerBalance}, Requested: {amount}");
 
-                if (scStateTreiRec.SCStateTreiTokenizationTXes == null || !scStateTreiRec.SCStateTreiTokenizationTXes.Any())
+                if (!VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HasRows(scStateTreiRec))
                     return (false, $"No vBTC balance found for {fromAddress} in contract {scUID}.");
             }
 

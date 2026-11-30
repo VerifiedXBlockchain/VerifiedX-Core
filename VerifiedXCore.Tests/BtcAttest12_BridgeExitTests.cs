@@ -29,7 +29,7 @@ namespace VerifiedXCore.Tests
     /// UpdateTreis, under the bridge rules that are live on the network (submitter must be a caster).
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest12_BridgeExitTests : BtcAttestTestBase
+    public partial class BtcAttest12_BridgeExitTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -37,6 +37,9 @@ namespace VerifiedXCore.Tests
         private readonly V _holder = NewKey();
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly long _priorGuard = Globals.BridgeIntraBlockGuardHeight;
+        private readonly long _priorExitTakeover = Globals.ExitPartTakeoverHeight;
+        private readonly long _priorBurnRefund = Globals.BridgeBurnRefundHeight;
+        private readonly long _priorMinPayout = Globals.ExitMinPayoutHeight;
         private readonly Func<VaultWithdrawalRow, VaultPin, Task<(bool, string)>> _realSign = BtcWithdrawalSigner.SignAndBroadcast;
         private readonly Func<string, Task<bool?>> _realKnown = BtcWithdrawalSigner.KnownOnBitcoin;
 
@@ -63,6 +66,10 @@ namespace VerifiedXCore.Tests
             BtcWithdrawalSigner.ForgetAttempts();
             Globals.BootstrapCasterAddresses.Remove(Caster.Address);
             Globals.BridgeIntraBlockGuardHeight = _priorGuard;
+            Globals.ExitPartTakeoverHeight = _priorExitTakeover;
+            Globals.BridgeBurnRefundHeight = _priorBurnRefund;
+            Globals.ExitMinPayoutHeight = _priorMinPayout;
+            foreach (var signer in Signers.Skip(1)) Globals.BootstrapCasterAddresses.Remove(signer.Address); // seated by the refund tests
             Globals.BTCNetwork = _priorNetwork;
             base.Dispose();
         }
@@ -132,9 +139,11 @@ namespace VerifiedXCore.Tests
             SignedBy(from ?? Minter, (to ?? _holder).Address, TransactionType.VBTC_V2_TRANSFER,
                 new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = (from ?? Minter).Address, ToAddress = (to ?? _holder).Address, Amount = amount });
 
-        private VfxTx Request(string vault, decimal amount, V? from = null) =>
+        private VfxTx Request(string vault, decimal amount, V? from = null, int feeRate = 10) =>
             SignedBy(from ?? Minter, (from ?? Minter).Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
-                new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = amount, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") });
+                new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = amount, FeeRate = feeRate, UniqueId = Guid.NewGuid().ToString("N") });
+
+        private static VaultWithdrawalRow WithdrawalRow(VfxTx request, string vault) => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, vault))!;
 
         /// <summary>A holder locks vBTC of a vault for the bridge; returns the lock's id.</summary>
         private async Task<string> Lock(string vault, decimal amount, V? from = null, string? id = null)
@@ -489,6 +498,12 @@ namespace VerifiedXCore.Tests
                 var answer = await Ask();                                                           // goes on to the signing key
                 Assert.NotEqual(VerifiedXCore.Bitcoin.Services.BaseBridgeAttestationService.LockInsideReorgWindowReason, answer);
                 Assert.DoesNotContain("not at the network's height", answer ?? "");
+
+                // A blacklisted lock pays no exit, so no mint is signed against it; given back, it may be minted again.
+                Assert.True(VBTCBridgeLockState.BlacklistLock(lockId, 0M, 0L, "FROST fail: test"));
+                Assert.Contains("is blacklisted", await Ask());
+                Assert.Equal(1, VBTCBridgeLockState.GiveBackFailBlacklisted());
+                Assert.DoesNotContain("is blacklisted", await Ask() ?? "");
             }
             finally
             {
@@ -656,7 +671,8 @@ namespace VerifiedXCore.Tests
                 {
                     asked.Clear();
                     BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
-                        new BaseBridgeService.SignerView(new[] { BaseOf(a), BaseOf(b), BaseOf(c), BaseOf(d) }, version, 3, 0));
+                        new BaseBridgeService.SignerView(new[] { BaseOf(a), BaseOf(b), BaseOf(c), BaseOf(d) }, version, 3, 0,
+                            version == 4 ? new[] { BaseOf(a), BaseOf(b), BaseOf(c), BaseOf(d) } : null, version == 4 ? 3 : 0)); // V4: the same keys are its casters
 
                     var got = await UserBridgeMintService.CollectValidatorSignatures(record, 77, Globals.BaseEvmChainId, configured, 2);
 
@@ -751,7 +767,8 @@ namespace VerifiedXCore.Tests
                 foreach (var version in new[] { 4, 3 })
                 {
                     BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
-                        new BaseBridgeService.SignerView(keys.Take(3).Select(BaseOf).ToArray(), version, 2, 0));
+                        new BaseBridgeService.SignerView(keys.Take(3).Select(BaseOf).ToArray(), version, 2, 0,
+                            version == 4 ? keys.Take(3).Select(BaseOf).ToArray() : null, version == 4 ? 2 : 0)); // V4: the same keys are its casters
                     BridgeLockRecord.Save(new BridgeLockRecord
                     {
                         LockId = lockId, SmartContractUID = vault.Uid, OwnerAddress = Minter.Address, Amount = 0.004M, AmountSats = 400_000,
@@ -1529,27 +1546,81 @@ namespace VerifiedXCore.Tests
         /// burn on, and moved past them (fifth review, round 24). It runs once the node handles burns, from where the
         /// cursor stood when it last did not.
         /// </summary>
+        /// <summary>
+        /// A caster holds a burn's work in memory only. The stretch read again after a restart is counted in Base blocks,
+        /// and with Base's blocks at 200 ms it covered minutes: a burn read before that was not found again. The burns a
+        /// caster handed on and the chain has not redeemed are kept with the cursor, and a restart reads Base again from
+        /// the oldest of them.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestart_TheWatcherReadsBaseAgain_FromTheOldestBurnTheChainHasNotRedeemed()
+        {
+            await Start();
+            BaseBridgeExitWatchService.ResetRewindForTests();
+            const long cursor = 1_000_000;
+            var state = BridgeExitSyncState.GetOrCreate();
+            state.LastScannedBlock = cursor;
+            var old = "0x" + new string('a', 64);
+            var redeemed = "0x" + new string('b', 64);
+            var older = cursor - 10 * BaseBridgeExitWatchService.RestartRewindBlocks;
+            BaseBridgeExitWatchService.NoteOpenBurn(state, old, older);            // handed on long before the cursor
+            BaseBridgeExitWatchService.NoteOpenBurn(state, old, older + 5);        // once
+            BaseBridgeExitWatchService.NoteOpenBurn(state, redeemed, older - 100);
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(redeemed, "POOL_UNLOCK", "vfx-tx", Tip));
+            BaseBridgeExitWatchService.PruneOpenBurns(state, latest: cursor);    // the chain has redeemed one
+            Assert.Equal(new[] { old }, state.OpenBurns.Select(b => b.BurnId));
+            // Saved before the chain redeemed it (the watcher prunes every few minutes): the restart drops it first.
+            state.OpenBurns.Add(new OpenBridgeBurn { BurnId = redeemed, BaseBlock = older - 100 });
+            BridgeExitSyncState.Save(state);
+
+            // Restart: the process forgets everything but what was saved.
+            BaseBridgeExitWatchService.ResetRewindForTests();
+            var reloaded = BridgeExitSyncState.GetOrCreate();
+            Assert.Equal(2, reloaded.OpenBurns.Count);
+            BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: false);
+            BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: true);
+            Assert.Equal(older - 1, reloaded.LastScannedBlock);                  // the open burn's block is read again, not the redeemed one's
+            Assert.Equal(older, Assert.Single(reloaded.OpenBurns).BaseBlock);
+            Assert.Equal(older - 1, BridgeExitSyncState.GetOrCreate().LastScannedBlock);
+
+            // With no open burn, the stretch alone: two hours of 200 ms blocks.
+            BaseBridgeExitWatchService.ResetRewindForTests();
+            reloaded.OpenBurns.Clear();
+            reloaded.LastScannedBlock = cursor;
+            BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: false);
+            BaseBridgeExitWatchService.ConsumeRewind(reloaded, handling: true);
+            Assert.Equal(cursor - 36_000, reloaded.LastScannedBlock);
+
+            // A redeemed burn, or one older than a day of Base blocks, is not kept.
+            BaseBridgeExitWatchService.NoteOpenBurn(reloaded, redeemed, cursor);
+            Assert.Empty(reloaded.OpenBurns);
+            BaseBridgeExitWatchService.NoteOpenBurn(reloaded, old, cursor - BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks - 1);
+            BaseBridgeExitWatchService.PruneOpenBurns(reloaded, latest: cursor);
+            Assert.Empty(reloaded.OpenBurns);
+            BaseBridgeExitWatchService.ResetRewindForTests();
+        }
+
         [Fact]
         public async Task TheWatcher_ReadsBaseAgain_OnceTheNodeHandlesBurns()
         {
             await Start();
             BaseBridgeExitWatchService.ResetRewindForTests();
-            var state = new BridgeExitSyncState { LastScannedBlock = 10_000 };
+            var state = new BridgeExitSyncState { LastScannedBlock = 100_000 };
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: false);   // started, not yet a caster
-            state.LastScannedBlock = 10_050;                                       // polls move on meanwhile
+            state.LastScannedBlock = 100_050;                                       // polls move on meanwhile
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: false);
-            Assert.Equal(10_050, state.LastScannedBlock);
+            Assert.Equal(100_050, state.LastScannedBlock);
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
-            Assert.Equal(10_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
+            Assert.Equal(100_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);    // once
-            Assert.Equal(10_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
+            Assert.Equal(100_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
 
             // A caster that loses its place and gets it back reads again from where it stopped handling burns.
-            state.LastScannedBlock = 12_000;
+            state.LastScannedBlock = 120_000;
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: false);
-            state.LastScannedBlock = 12_400;
+            state.LastScannedBlock = 120_400;
             BaseBridgeExitWatchService.ConsumeRewind(state, handling: true);
-            Assert.Equal(12_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
+            Assert.Equal(120_000 - BaseBridgeExitWatchService.RestartRewindBlocks, state.LastScannedBlock);
             BaseBridgeExitWatchService.ResetRewindForTests();
         }
 
@@ -2289,6 +2360,39 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A vault whose Bitcoin key had fewer holders that count than it needs to sign keeps its bridge locks, but no
+        /// plan draws on them: an exit part there is never paid, and vBTC unlocked there can be neither withdrawn nor
+        /// bridged (consensus side: BridgeAllocationsSignableTests).
+        /// </summary>
+        [Fact]
+        public async Task AVaultWhoseKeyCannotSign_IsLeftOutOfExitAndUnlockPlans()
+        {
+            await Start();
+            var weak = await CreateVault(H1 + 1);
+            var sound = await CreateVault(H1 + 2);
+            await Deposit(weak.Script, 1_000_000);
+            await Deposit(sound.Script, 1_000_000);
+            var weakLock = await Lock(weak.Uid, 0.005M);
+            var soundLock = await Lock(sound.Uid, 0.005M);
+            var at = VBTCBridgeLockState.GetByLockId(weakLock)!.LockTimestamp;
+            var sr = VBTCBridgeLockState.GetByLockId(soundLock)!;
+            sr.LockTimestamp = at + 1; VBTCBridgeLockState.GetCollection().Update(sr);                    // weak, then sound
+            Assert.Equal(weakLock, Assert.Single(BridgePoolUnlockService.ComputeExitAllocationPlan(0.002M, null, Tip + 1)!).LockId);
+
+            // Fewer holders than it needs, as BtcVaultKeys.CheckHealth records at an epoch (driven in BtcAttest21).
+            var key = BtcAttestStore.ScriptRowForVault(weak.Uid)!;
+            key.HealthyHolders = BtcVaultKeys.MinSigners(key) - 1;
+            BtcAttestStore.SaveScript(key);
+            Assert.NotNull(BtcVaultKeys.CannotSignRefusal(weak.Uid));
+
+            Assert.Equal(soundLock, Assert.Single(BridgePoolUnlockService.ComputeExitAllocationPlan(0.002M, null, Tip + 1)!).LockId);
+            Assert.Equal(soundLock, Assert.Single(BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.002M, Tip + 1)!).LockId);
+            Assert.Equal(soundLock, Assert.Single(BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.002M, Tip + 1, _holder.Address)!).LockId);
+            Assert.Null(BridgePoolUnlockService.ComputeExitAllocationPlan(0.006M, null, Tip + 1));         // more than the sound vault holds
+
+        }
+
+        /// <summary>
         /// An exit paying a vault it draws on is refused, and the plan never looked at the destination: a burn to a watched
         /// vault's deposit address was refused at every attempt and never paid (fifth review, round 23).
         /// </summary>
@@ -2402,6 +2506,150 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0.0101M, plan.Sum(x => x.UnlockAmount));
             Assert.All(plan.GroupBy(x => x.SmartContractUID), g => Assert.True(g.Sum(x => x.UnlockAmount) * 100_000_000M >= BtcWithdrawals.MinExitPartSats));
             var (ok, why) = await Verify(Exit(NewBurn(), BtcDest, plan.Select(x => (x.LockId, x.SmartContractUID, x.UnlockAmount)).ToArray()), Tip + 1);
+            Assert.True(ok, why);
+        }
+
+        /// <summary>Sets the locks' queue order (oldest first) as given.</summary>
+        private static void InQueueOrder(params string[] lockIds)
+        {
+            long t = VBTCBridgeLockState.GetByLockId(lockIds[0])!.LockTimestamp;
+            for (var i = 0; i < lockIds.Length; i++)
+            {
+                var rec = VBTCBridgeLockState.GetByLockId(lockIds[i])!;
+                rec.LockTimestamp = t + i;
+                VBTCBridgeLockState.GetCollection().Update(rec);
+            }
+        }
+
+        private static long Sats(IEnumerable<PoolUnlockAllocation> plan, string vault) =>
+            (long)(plan.Where(a => a.SmartContractUID == vault).Sum(a => a.UnlockAmount) * 100_000_000M);
+
+        /// <summary>
+        /// The auditors' case: 20,000 sats left in vault B first in the queue, then locks of 30,000 and 10,000 in vault A,
+        /// and an exit of 33,000. Every candidate gave B a part under the minimum, the planner then left out both vaults by
+        /// the shares that plan gave them, and returned nothing, although A's two locks pay the exit by themselves. B holds
+        /// less than any part altogether, and A can pay it all: the plan is A's.
+        /// </summary>
+        [Fact]
+        public async Task AnExitOneVaultCanPay_IsPlannedOnIt_EvenWhenAVaultTooSmallForAnyPartIsAheadInTheQueue()
+        {
+            await Start();
+            var a = await CreateVault(H1 + 1);
+            var b = await CreateVault(H1 + 2);
+            await Deposit(a.Script, 1_000_000);
+            await Deposit(b.Script, 1_000_000);
+            var b1 = await Lock(b.Uid, 0.0002M);
+            var a1 = await Lock(a.Uid, 0.0003M);
+            var a2 = await Lock(a.Uid, 0.0001M);
+            InQueueOrder(b1, a1, a2);
+
+            var plan = BridgePoolUnlockService.ComputeExitAllocationPlan(0.00033M, null, Tip + 1);
+            Assert.NotNull(plan);
+            Assert.All(plan!, x => Assert.Equal(a.Uid, x.SmartContractUID));
+            Assert.Equal(33_000, Sats(plan, a.Uid));
+            var (ok, why) = await Verify(Exit(NewBurn(), BtcDest, plan.Select(x => (x.LockId, x.SmartContractUID, x.UnlockAmount)).ToArray()), Tip + 1);
+            Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// A vault short of the minimum in a split is lifted from its own next lock, not only from the locks the plan had
+        /// already taken from it: 20,000 in vault A first, 100,000 in vault B, then 10,000 more in A, and an exit of
+        /// 110,000 that neither vault pays alone. A takes 25,186 of its two locks and B the rest.
+        /// </summary>
+        [Fact]
+        public async Task AVaultsPartUnderTheMinimum_IsLiftedFromItsOwnNextLock()
+        {
+            await Start();
+            var a = await CreateVault(H1 + 1);
+            var b = await CreateVault(H1 + 2);
+            await Deposit(a.Script, 1_000_000);
+            await Deposit(b.Script, 1_000_000);
+            var a1 = await Lock(a.Uid, 0.0002M);
+            var b1 = await Lock(b.Uid, 0.001M);
+            var a2 = await Lock(a.Uid, 0.0001M);
+            InQueueOrder(a1, b1, a2);
+
+            var plan = BridgePoolUnlockService.ComputeExitAllocationPlan(0.0011M, null, Tip + 1);
+            Assert.NotNull(plan);
+            Assert.Equal(110_000, Sats(plan!, a.Uid) + Sats(plan!, b.Uid));
+            Assert.True(Sats(plan!, a.Uid) >= BtcWithdrawals.MinExitPartSats);
+            Assert.True(Sats(plan!, b.Uid) >= BtcWithdrawals.MinExitPartSats);
+            Assert.Contains(plan!, x => x.LockId == a2);
+            var (ok, why) = await Verify(Exit(NewBurn(), BtcDest, plan!.Select(x => (x.LockId, x.SmartContractUID, x.UnlockAmount)).ToArray()), Tip + 1);
+            Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// Each vault an exit draws on pays its own miner fee out of the holder's Bitcoin. Two earlier locks of 30,000 in
+        /// vaults X and Y were drawn for a 60,000 exit although a later lock of vault Z could pay it alone; the plan is Z's.
+        /// An unlock back to VFX is planned on one vault as well, leaving its recipient one position.
+        /// </summary>
+        [Fact]
+        public async Task AnExitOrUnlockOneVaultCanPay_IsNotSplitAcrossVaultsAheadOfIt()
+        {
+            await Start();
+            var x = await CreateVault(H1 + 1);
+            var y = await CreateVault(H1 + 2);
+            var z = await CreateVault(H1 + 3);
+            foreach (var v in new[] { x, y, z }) await Deposit(v.Script, 1_000_000);
+            var x1 = await Lock(x.Uid, 0.0003M);
+            var y1 = await Lock(y.Uid, 0.0003M);
+            var z1 = await Lock(z.Uid, 0.0006M);
+            InQueueOrder(x1, y1, z1);
+
+            Assert.Equal(z1, Assert.Single(BridgePoolUnlockService.ComputeExitAllocationPlan(0.0006M, null, Tip + 1)!).LockId);
+            Assert.Equal(z1, Assert.Single(BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.0006M, Tip + 1)!).LockId);
+            Assert.Equal(z1, Assert.Single(BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.0006M, Tip + 1, _holder.Address)!).LockId);
+            // Where no vault can pay alone, as few as can: Z and the first of the others, not all three.
+            var split = BridgePoolUnlockService.ComputeExitAllocationPlan(0.0009M, null, Tip + 1)!;
+            Assert.Equal(new[] { x1, z1 }, split.Select(s => s.LockId).ToArray());
+        }
+
+        /// <summary>
+        /// A short vault is lifted from as many other vaults as it takes, each kept at its own minimum: three vaults of
+        /// 30,000 sats and an exit of 80,000 left the third vault 5,186 short, more than any one vault could spare.
+        /// </summary>
+        [Fact]
+        public async Task AShortVault_IsLiftedFromSeveralVaults_WhenNoOneCanSpareItAll()
+        {
+            await Start();
+            var vaults = new[] { await CreateVault(H1 + 1), await CreateVault(H1 + 2), await CreateVault(H1 + 3) };
+            foreach (var v in vaults) await Deposit(v.Script, 1_000_000);
+            var locks = new List<string>();
+            foreach (var v in vaults) locks.Add(await Lock(v.Uid, 0.0003M));
+            InQueueOrder(locks.ToArray());
+
+            var plan = BridgePoolUnlockService.ComputeExitAllocationPlan(0.0008M, null, Tip + 1);
+            Assert.NotNull(plan);
+            Assert.Equal(80_000, vaults.Sum(v => Sats(plan!, v.Uid)));
+            Assert.All(vaults, v => Assert.True(Sats(plan!, v.Uid) >= BtcWithdrawals.MinExitPartSats));
+            var (ok, why) = await Verify(Exit(NewBurn(), BtcDest, plan!.Select(x => (x.LockId, x.SmartContractUID, x.UnlockAmount)).ToArray()), Tip + 1);
+            Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// Where no vault pays alone, the plan draws on as few vaults as can: 30,000 in X and Y first in the queue, 50,000
+        /// in Z and W later, and an exit of 95,000 is paid by Z and W (two miner fees), not X, Y and Z (three).
+        /// </summary>
+        [Fact]
+        public async Task AnExitNoVaultPaysAlone_DrawsOnAsFewVaultsAsCanPay()
+        {
+            await Start();
+            var x = await CreateVault(H1 + 1);
+            var y = await CreateVault(H1 + 2);
+            var z = await CreateVault(H1 + 3);
+            var w = await CreateVault(H1 + 4);
+            foreach (var v in new[] { x, y, z, w }) await Deposit(v.Script, 1_000_000);
+            var x1 = await Lock(x.Uid, 0.0003M);
+            var y1 = await Lock(y.Uid, 0.0003M);
+            var z1 = await Lock(z.Uid, 0.0005M);
+            var w1 = await Lock(w.Uid, 0.0005M);
+            InQueueOrder(x1, y1, z1, w1);
+
+            var plan = BridgePoolUnlockService.ComputeExitAllocationPlan(0.00095M, null, Tip + 1)!;
+            Assert.Equal(new[] { w.Uid, z.Uid }.OrderBy(u => u, StringComparer.Ordinal), plan.Select(a => a.SmartContractUID).Distinct().OrderBy(u => u, StringComparer.Ordinal));
+            Assert.Equal(95_000, Sats(plan, z.Uid) + Sats(plan, w.Uid));
+            var (ok, why) = await Verify(Exit(NewBurn(), BtcDest, plan.Select(a => (a.LockId, a.SmartContractUID, a.UnlockAmount)).ToArray()), Tip + 1);
             Assert.True(ok, why);
         }
 
@@ -2629,6 +2877,48 @@ namespace VerifiedXCore.Tests
                 // More than the two hold, or a burn no split can give the minimum, is not planned.
                 Assert.Null(BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.00031M, Tip + 1, fresh.Address));
                 Assert.Null(BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.00005M, Tip + 1, fresh.Address));
+            }
+            finally { Globals.VaultMinimumPositionHeight = gate; }
+        }
+
+        /// <summary>
+        /// An unlock's minimum share differs by vault: none where the recipient already keeps a position, a whole position
+        /// elsewhere. Queue C 6,000 and D 6,000 (the recipient holds on both), then A 15,000 and B 14,000, and an unlock of
+        /// 18,000: A and B, the two largest, cannot both reach 10,000, and the queue gave C 2,000, D 6,000 and A 10,000,
+        /// three positions. A and C pay it as two.
+        /// </summary>
+        [Fact]
+        public async Task APoolUnlock_IsPlannedOnAnotherPair_WhenTheTwoLargestVaultsCannotBothReachTheirMinimum()
+        {
+            var gate = Globals.VaultMinimumPositionHeight;
+            try
+            {
+                Globals.VaultMinimumPositionHeight = H1;
+                await Start();
+                var c = await CreateVault(H1 + 1);
+                var d = await CreateVault(H1 + 2);
+                var a = await CreateVault(H1 + 3);
+                var b = await CreateVault(H1 + 4);
+                foreach (var v in new[] { c, d, a, b }) await Deposit(v.Script, 1_000_000);
+                await Mine(Transfer(c.Uid, 0.0002M));                                          // the recipient keeps a position on C and D
+                await Mine(Transfer(d.Uid, 0.0002M));
+                var c1 = await Lock(c.Uid, 0.00006M);
+                var d1 = await Lock(d.Uid, 0.00006M);
+                var a1 = await Lock(a.Uid, 0.00015M);
+                var b1 = await Lock(b.Uid, 0.00014M);
+                InQueueOrder(c1, d1, a1, b1);
+
+                var plan = BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.00018M, Tip + 1, _holder.Address);
+                Assert.NotNull(plan);
+                Assert.Equal(18_000, new[] { a, b, c, d }.Sum(v => Sats(plan!, v.Uid)));
+                Assert.Equal(2, plan!.Select(x => x.SmartContractUID).Distinct().Count());
+                var unlock = SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, new
+                {
+                    Function = "VBTCBridgePoolUnlock()", ExitBurnTxHash = NewBurn(), VfxDestinationAddress = _holder.Address,
+                    TotalAmount = 0.00018M, TotalAmountSats = 18_000L, Allocations = plan,
+                }, free: true);
+                var (ok, why) = await Verify(unlock, Tip + 1);
+                Assert.True(ok, why);
             }
             finally { Globals.VaultMinimumPositionHeight = gate; }
         }
@@ -2877,6 +3167,191 @@ namespace VerifiedXCore.Tests
             Assert.Equal(546, last.DestinationSats);                                         // the fee at 160 sat/vB and an output above dust
             await AdvanceTo(Looks(last.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks));
             Assert.Equal(BtcWithdrawals.ExitPartBearsDoublings + 1, Part(smallBurn, vault.Uid).Pins.Count);
+        }
+
+        // ── An exit part whose fee can be raised no further (ExitPartTakeoverHeight) ─────────────────────────────
+
+        private static long Looks(long from) => from % BtcAttestRules.TakeRetryBlocks == 0 ? from : from + BtcAttestRules.TakeRetryBlocks - from % BtcAttestRules.TakeRetryBlocks;
+
+        /// <summary>
+        /// The smallest exit part on a one-coin vault, raised by rule four times to 160 sat/vB (the most it bears); a
+        /// withdrawal at 200 sat/vB made after the third raise. Returns the vault, its coin, the exit's burn and lock, and the request.
+        /// </summary>
+        private async Task<((string Uid, string Address, NBitcoin.Script Script) Vault, BtcTx Deposit, string Burn, string LockId, VfxTx Request)> AnExitPartRaisedToTheEnd_AndAWithdrawalWaiting()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            var deposit = await Deposit(vault.Script, 1_000_000);
+            var lockId = await Lock(vault.Uid, 0.00025186M);
+            var burn = NewBurn();
+            await Mine(Exit(burn, BtcDest, (lockId, vault.Uid, 0.00025186M)));
+            for (var doubling = 1; doubling < BtcWithdrawals.ExitPartBearsDoublings; doubling++)
+                await AdvanceTo(Looks(Part(burn, vault.Uid).Pins[^1].PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks));
+            Assert.Equal(80, Part(burn, vault.Uid).Pins[^1].FeeRate);
+
+            // The vault's one coin is the exit's: a withdrawal paying more waits.
+            var request = await Mine(Request(vault.Uid, 0.001M, feeRate: 200));
+            Assert.Equal(VaultWithdrawalState.Waiting, WithdrawalRow(request, vault.Uid).State);
+
+            // At the next raise the part can still be raised: it is raised, not taken. From the height the withdrawal is
+            // kept past its 360 blocks for the part it waits on; below it, it expired long before.
+            await AdvanceTo(Looks(Part(burn, vault.Uid).Pins[^1].PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks));
+            Assert.Equal(160, Part(burn, vault.Uid).Pins[^1].FeeRate);
+            Assert.Equal(Tip >= Globals.ExitPartTakeoverHeight ? VaultWithdrawalState.Waiting : VaultWithdrawalState.Expired, WithdrawalRow(request, vault.Uid).State);
+            return (vault, deposit, burn, lockId, request);
+        }
+
+        /// <summary>
+        /// Below ExitPartTakeoverHeight an exit part was never taken. One fixed at a fee Bitcoin will not take, and raised
+        /// by rule as far as it can be, held its coin (here the vault's only coin) for good: no withdrawal could be paid.
+        /// From the height, once its newest transaction has been unconfirmed for StuckPinBlocks and it can be raised no
+        /// further, a withdrawal paying a higher rate is fixed on its coin, and the withdrawal waiting for it is kept alive
+        /// until then. Bitcoin confirms the withdrawal: it is paid and the part is void. The part waits until that spend is
+        /// buried, then is fixed again on the vault's change (the lock's Bitcoin is still in the vault) and paid once.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AnExitPartThatCanBeRaisedNoFurther_IsTaken_AndFixedAgainOnceTheTakerIsBuried()
+        {
+            Globals.ExitPartTakeoverHeight = 1;
+            BtcAttestRules.ExitReopenBurialBlocksOverride = 2;
+            var (vault, deposit, burn, lockId, request) = await AnExitPartRaisedToTheEnd_AndAWithdrawalWaiting();
+            var last = Part(burn, vault.Uid).Pins[^1];
+
+            await AdvanceTo(Looks(last.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks) - BtcAttestRules.TakeRetryBlocks);
+            Assert.Equal(VaultWithdrawalState.Waiting, WithdrawalRow(request, vault.Uid).State);      // not yet: still moving
+            await AdvanceTo(Looks(last.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks));
+            var taker = WithdrawalRow(request, vault.Uid);
+            Assert.Equal(VaultWithdrawalState.Pinned, taker.State);
+            Assert.Equal(new[] { Outpoint(deposit, 0) }, taker.Pins[0].Inputs);
+            Assert.Equal(VaultWithdrawalState.Pinned, Part(burn, vault.Uid).State);                    // both hold the coin
+            Assert.Equal(BtcWithdrawals.ExitPartBearsDoublings + 1, Part(burn, vault.Uid).Pins.Count); // and no raise after the last
+
+            var takerTx = await SignAndConfirm(taker.Pins[0]);
+            Assert.Equal(VaultWithdrawalState.Settled, WithdrawalRow(request, vault.Uid).State);
+            var part = Part(burn, vault.Uid);
+            Assert.Equal(VaultWithdrawalState.Waiting, part.State);                                    // void, waiting for the burial
+            Assert.True(part.Pins.All(p => p.Dead));
+            Assert.False(Record(burn).IsComplete);
+            Assert.Equal(0M, VBTCBridgeLockState.GetByLockId(lockId)!.RemainingAmount);                // still drawn by the exit
+
+            var spare = await CreateVault(Tip + 1);
+            await Deposit(spare.Script, 10_000);                                                       // Bitcoin moves past the burial
+            await AdvanceTo(Looks(Tip + 1));
+            part = Part(burn, vault.Uid);
+            Assert.Equal(VaultWithdrawalState.Pinned, part.State);
+            var fresh = part.Pins[^1];
+            Assert.Equal(new[] { Outpoint(takerTx, 1) }, fresh.Inputs);                                // the withdrawal's change
+            await SignAndConfirm(fresh);
+            Assert.True(Record(burn).IsComplete);
+            Assert.False(Record(burn).IsFailedRecord);
+            Assert.Equal(25_186, BtcAttestStore.Total(vault.Uid).SettledExitSats);                     // once
+            Assert.Equal(0M, VBTCBridgeLockState.GetByLockId(lockId)!.RemainingAmount);
+        }
+
+        /// <summary>
+        /// From the height a part voided by a spend while nothing else of its exit is paying no longer fails its exit at
+        /// once: its transaction was signed, and the exit made again elsewhere could be paid twice should a reorganisation
+        /// drop the spend. With no coin to be fixed again on, the exit fails once the spend is buried, its lock restored once.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AVoidedPartsExitFails_OnlyOnceTheVoidingSpendIsBuried()
+        {
+            Globals.ExitPartTakeoverHeight = 1;
+            BtcAttestRules.ExitReopenBurialBlocksOverride = 2;
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var deposit = await Deposit(vault.Script, 1_000_000);
+            var lockId = await Lock(vault.Uid, 0.004M);
+            var burn = NewBurn();
+            await Mine(Exit(burn, BtcDest, (lockId, vault.Uid, 0.004M)));
+
+            await Report(_btc.Mine(Pay(new[] { new OutPoint(deposit, 0) }, (Elsewhere(), 999_000))));
+            var part = Part(burn, vault.Uid);
+            Assert.Equal(VaultWithdrawalState.Waiting, part.State);
+            Assert.False(Record(burn).IsComplete);
+            Assert.Equal(0M, VBTCBridgeLockState.GetByLockId(lockId)!.RemainingAmount);
+            await AdvanceTo(part.RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS + BtcAttestRules.TakeRetryBlocks);
+            Assert.False(Record(burn).IsComplete);                                                     // past its window, not its burial
+            Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, vault.Uid).State);
+
+            var spare = await CreateVault(Tip + 1);
+            await Deposit(spare.Script, 10_000);                                                       // Bitcoin moves past the burial
+            await AdvanceTo(Tip + 1);
+            Assert.Equal(VaultWithdrawalState.Void, Part(burn, vault.Uid).State);
+            Assert.True(Record(burn).IsFailedRecord);
+            Assert.Equal(0.004M, VBTCBridgeLockState.GetByLockId(lockId)!.RemainingAmount);           // restored once
+            await AdvanceTo(Tip + 2 * BtcAttestRules.TakeRetryBlocks);
+            Assert.Equal(0.004M, VBTCBridgeLockState.GetByLockId(lockId)!.RemainingAmount);
+            Assert.True(BtcWithdrawals.PausedByVoidedExit(vault.Uid, Tip + 1));
+        }
+
+        /// <summary>And a rewind during that wait makes its earlier transaction its payment again: nothing failed, paid once.</summary>
+        [Fact]
+        public async Task FromTheHeight_AVoidedPartWhoseSpendIsRewoundBeforeTheBurial_IsPaidByItsEarlierTransaction()
+        {
+            Globals.ExitPartTakeoverHeight = 1;
+            BtcAttestRules.ExitReopenBurialBlocksOverride = 5;
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var deposit = await Deposit(vault.Script, 1_000_000);
+            var lockId = await Lock(vault.Uid, 0.004M);
+            var burn = NewBurn();
+            await Mine(Exit(burn, BtcDest, (lockId, vault.Uid, 0.004M)));
+            var first = Part(burn, vault.Uid).Pins[0];
+
+            var at = _btc.Mine(Pay(new[] { new OutPoint(deposit, 0) }, (Elsewhere(), 999_000)));
+            await Report(at);
+            Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, vault.Uid).State);
+
+            await Reorganise(at - 1);
+            var part = Part(burn, vault.Uid);
+            Assert.Equal(VaultWithdrawalState.Pinned, part.State);
+            Assert.Equal(first.Txid, part.Pins.Single(p => !p.Dead).Txid);
+            await SignAndConfirm(part.Pins.Single(p => !p.Dead));
+            Assert.True(Record(burn).IsComplete);
+            Assert.False(Record(burn).IsFailedRecord);
+            Assert.Equal(400_000, BtcAttestStore.Total(vault.Uid).SettledExitSats);
+        }
+
+        /// <summary>The mirror: the exit's last transaction confirms after all; the exit is paid and the taker refunded in full.</summary>
+        [Fact]
+        public async Task FromTheHeight_ATakenExitPartConfirmingAfterAll_IsPaid_AndTheTakerIsRefundedInFull()
+        {
+            Globals.ExitPartTakeoverHeight = 1;
+            var (vault, _, burn, _, request) = await AnExitPartRaisedToTheEnd_AndAWithdrawalWaiting();
+            var last = Part(burn, vault.Uid).Pins[^1];
+            await AdvanceTo(Looks(last.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks));
+            Assert.Equal(VaultWithdrawalState.Pinned, WithdrawalRow(request, vault.Uid).State);
+            var before = await Spendable(vault.Uid, Minter);
+
+            await SignAndConfirm(last);
+            Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault.Uid).State);
+            Assert.True(Record(burn).IsComplete);
+            Assert.False(Record(burn).IsFailedRecord);
+            Assert.Equal(25_186, BtcAttestStore.Total(vault.Uid).SettledExitSats);
+            Assert.Equal(VaultWithdrawalState.Void, WithdrawalRow(request, vault.Uid).State);
+            Assert.Equal(VBTCWithdrawalStatus.Cancelled, VBTCWithdrawalRequest.GetByTransactionHash(request.Hash, vault.Uid)!.Status);
+            Assert.Equal(before + 0.001M, await Spendable(vault.Uid, Minter));                         // the whole amount back
+        }
+
+        /// <summary>Below the height the same part keeps its coin and the withdrawal is never fixed on it; from the height it is.</summary>
+        [Fact]
+        public async Task BelowTheHeight_AnExitPartIsNeverTaken_FromItTheWaitingWithdrawalTakesIt()
+        {
+            Globals.ExitPartTakeoverHeight = long.MaxValue;
+            var (vault, deposit, burn, _, _) = await AnExitPartRaisedToTheEnd_AndAWithdrawalWaiting();
+            var last = Part(burn, vault.Uid).Pins[^1];
+            await AdvanceTo(Looks(last.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks));
+            var late = await Mine(Request(vault.Uid, 0.001M, feeRate: 200));
+            Assert.Equal(VaultWithdrawalState.Waiting, WithdrawalRow(late, vault.Uid).State);
+            await AdvanceTo(Tip + BtcAttestRules.TakeRetryBlocks);
+            Assert.Equal(VaultWithdrawalState.Waiting, WithdrawalRow(late, vault.Uid).State);
+
+            Globals.ExitPartTakeoverHeight = Tip + 1;
+            await AdvanceTo(Looks(Tip + 1));
+            var taker = WithdrawalRow(late, vault.Uid);
+            Assert.Equal(VaultWithdrawalState.Pinned, taker.State);
+            Assert.Equal(new[] { Outpoint(deposit, 0) }, taker.Pins[0].Inputs);
         }
     }
 }

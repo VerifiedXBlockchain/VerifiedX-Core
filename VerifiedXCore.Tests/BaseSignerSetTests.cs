@@ -704,6 +704,316 @@ namespace VerifiedXCore.Tests
             return ((HttpStatusCode)ctx.Response.StatusCode, JObject.Parse(json));
         }
 
+        // ── From BaseCasterCatchUpHeight: the casters follow the committee after a day, the whole change at once ──────────
+
+        private BaseSignerSetPolicy.CasterPlan Continuous(IEnumerable<IEnumerable<string>>? window, IEnumerable<string> contract) =>
+            BaseSignerSetPolicy.ComputeCastersContinuous(Epoch, EpochHash, window, contract);
+
+        private static List<string> Applied(IEnumerable<string> contract, BaseSignerSetPolicy.CasterPlan plan) =>
+            contract.Select(a => a.ToLowerInvariant()).Except(plan.Remove).Concat(plan.Add).ToList();
+
+        [Fact]
+        public void FromTheCatchUpHeight_ACasterJoinsAfterADayIn_LeavesAfterADayOut_AndTheWholeChangeGoesAtOnce()
+        {
+            var c = Addresses(12, 'c').ToList();
+            var abc = c.Take(3).ToList();
+            var five = c.Take(5).ToList();
+
+            // The committee grew from A,B,C to A..E a day ago: D and E join together, nobody leaves.
+            var grown = Continuous(new[] { five }, abc);
+            Assert.Equal(c.Skip(3).Take(2).OrderBy(a => BaseSignerSetPolicy.RankOf(EpochHash, a), StringComparer.Ordinal), grown.Add);
+            Assert.Empty(grown.Remove);
+            // A and B then left the committee and stayed out a day: both leave together; C, D, E remain.
+            var shrunk = Continuous(new[] { c.Skip(2).Take(3) }, five);
+            Assert.Equal(c.Take(2).OrderBy(a => BaseSignerSetPolicy.RankOf(EpochHash, a), StringComparer.Ordinal), shrunk.Remove);
+            Assert.Empty(shrunk.Add);
+            // Two in and two out in one change.
+            var swap = Continuous(new[] { c.Skip(2).Take(5) }, five);
+            Assert.Equal(new[] { c[5], c[6] }.OrderBy(a => a), swap.Add.OrderBy(a => a));
+            Assert.Equal(new[] { c[0], c[1] }.OrderBy(a => a), swap.Remove.OrderBy(a => a));
+
+            // In for part of the day only (out at some record of it): does not join. Out for part of it: stays.
+            Assert.True(Continuous(new[] { c.Take(4), abc, c.Take(4) }, abc).Empty);
+            Assert.True(Continuous(new[] { c.Take(4), new[] { c[0], c[1], c[3] }, c.Take(4) }, c.Take(4)).Empty);
+            Assert.Equal(new[] { c[3] }, Continuous(new[] { abc, abc }, c.Take(4)).Remove);
+
+            // A whole new committee: the casters kept always outnumber those added, so it takes three epochs, and the list
+            // can sign at every step.
+            var list = abc.ToList();
+            var committee = c.Skip(3).Take(3).ToList();
+            for (var step = 0; step < 3; step++)
+            {
+                var plan = Continuous(new[] { committee }, list);
+                Assert.True(list.Count - plan.Remove.Count > plan.Add.Count, $"step {step}");
+                list = Applied(list, plan);
+            }
+            Assert.Equal(committee.OrderBy(a => a), list.OrderBy(a => a));
+
+            // Never below 3 by removals, never above 10; at 10 a newcomer comes in with the departed going out.
+            Assert.True(Continuous(new[] { c.Take(2) }, abc).Empty);
+            var full = Continuous(new[] { c.Take(5).Append(c[10]) }, c.Take(10));
+            Assert.Equal(new[] { c[10] }, full.Add);
+            Assert.Equal(c.Skip(5).Take(5).OrderBy(a => a), full.Remove.OrderBy(a => a));
+
+            // Fewer than 3 casters on the contract: additions only, enough to reach 3. No window: no change.
+            Assert.Equal(five.OrderBy(a => a), Continuous(new[] { five }, Array.Empty<string>()).Add.OrderBy(a => a));
+            Assert.True(Continuous(new[] { c.Take(2) }, Array.Empty<string>()).Empty);
+            var topUp = Continuous(new[] { c.Take(4) }, new[] { c[0], c[9] });
+            Assert.Equal(new[] { c[1], c[2], c[3] }.OrderBy(a => a), topUp.Add.OrderBy(a => a));
+            Assert.Empty(topUp.Remove);
+            Assert.True(Continuous(null, abc).Empty);
+            Assert.True(Continuous(Array.Empty<IEnumerable<string>>(), abc).Empty);
+        }
+
+        /// <summary>
+        /// For any committees and any list: additions were in the committee for the whole day and are not on the list,
+        /// removals were out of it for the whole day; the list stays 3 to 10 (removals alone never take it under 3), the
+        /// casters kept outnumber those added, and the share of the list in the committee never falls. The order the
+        /// addresses come in changes nothing.
+        /// </summary>
+        [Fact]
+        public void FromTheCatchUpHeight_EveryChange_KeepsTheListAbleToSign()
+        {
+            var pool = Addresses(12, 'c').ToList();
+            var rng = new Random(506);
+            List<string> Pick(int n) => pool.OrderBy(_ => rng.Next()).Take(n).ToList();
+            for (var i = 0; i < 3_000; i++)
+            {
+                var window = Enumerable.Range(0, rng.Next(1, 7)).Select(_ => Pick(rng.Next(3, 6))).ToList();
+                var contract = Pick(rng.Next(0, 11));
+                var plan = Continuous(window, contract);
+                var why = $"case {i}: window [{string.Join(" | ", window.Select(w => string.Join(",", w)))}] contract [{string.Join(",", contract)}]";
+
+                Assert.True(plan.Add.All(a => window.All(w => w.Contains(a)) && !contract.Contains(a)), why);
+                Assert.True(plan.Remove.All(r => contract.Contains(r) && window.All(w => !w.Contains(r))), why);
+                Assert.Equal(plan.Add.Count, plan.Add.Distinct().Count());
+                Assert.Equal(plan.Remove.Count, plan.Remove.Distinct().Count());
+                var kept = contract.Count - plan.Remove.Count;
+                if (contract.Count < BaseSignerSetPolicy.MinCasters)
+                    Assert.True(plan.Remove.Count == 0 && (plan.Empty || kept + plan.Add.Count >= BaseSignerSetPolicy.MinCasters), why);
+                else
+                {
+                    Assert.True(kept >= BaseSignerSetPolicy.MinCasters, why);
+                    Assert.True(kept > plan.Add.Count, why);
+                    var inCommittee = contract.Count(window[^1].Contains);
+                    Assert.True((long)(inCommittee + plan.Add.Count) * contract.Count >= (long)inCommittee * (kept + plan.Add.Count), why);
+                }
+                Assert.True(kept + plan.Add.Count <= BaseSignerSetPolicy.MaxCasters, why);
+
+                var shuffled = Continuous(window.AsEnumerable().Reverse().Select(w => w.OrderBy(_ => rng.Next()).ToList()).ToList(), contract.OrderBy(_ => rng.Next()).ToList());
+                Assert.Equal(plan.Add, shuffled.Add);
+                Assert.Equal(plan.Remove, shuffled.Remove);
+            }
+        }
+
+        /// <summary>
+        /// The rule from the height, through the validator API and the loop as they run. The committee grew from A,B,C to
+        /// A..E a day and some ago; the contract still lists A,B,C. One updateCasters seats D and E, each by its own
+        /// signature, on 2/3 of the validators and a majority of the casters; a node on the old rule refuses that change,
+        /// and after part of it went through nothing more is sent in the epoch.
+        /// </summary>
+        [Fact]
+        public async Task FromTheCatchUpHeight_TheCommitteesNewcomers_AreSeatedTogether_OnceAnEpoch()
+        {
+            const long boundary = 4 * BaseSignerSetPolicy.EpochBlocks;
+            var c = Enumerable.Range(0, 5).Select(_ => NewKey()).ToArray();
+            foreach (var k in c)
+                AccountData.GetAccounts().InsertSafe(new Account { Address = k.Address, PublicKey = k.Pub, PrivateKey = "0" + k.Key.secret.ToString("x") });
+            CasterMembershipRecord Record(long seq, long from, params int[] members) => new()
+            {
+                RecordSeq = seq, EffectiveFromHeight = from,
+                Casters = members.Select(i => new CasterInfo { Address = c[i].Address, PeerIP = $"10.0.5.{i + 1}", PublicKey = c[i].Pub }).ToList(),
+            };
+            var records = new[] { Record(1, 0, 0, 1, 2), Record(2, boundary - BaseSignerSetPolicy.CasterStableBlocks - 10, 0, 1, 2, 3, 4) };
+            foreach (var r in records) DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(r.RecordSeq, r);
+            VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = boundary, Hash = $"b{boundary}-{Guid.NewGuid():N}", Transactions = new List<Transaction>() });
+
+            var validators = new[] { _me, _seed2, _seed3 };
+            BlockchainData.GetBlocks().InsertSafe(new Block
+            {
+                Height = boundary - 100, Hash = $"r{boundary}-{Guid.NewGuid():N}",
+                Transactions = validators.Select((v, i) => new Transaction
+                {
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = $"rc{i}",
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = $"10.0.0.{i + 1}", FrostPublicKey = v.Pub, IsS3C = false }),
+                }).ToList(),
+            });
+            var at = validators.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).Concat(c.Select((k, i) => (v: k, ip: $"10.0.5.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
+            var priorFactory = Globals.HttpClientFactory;
+            var priorGate = Globals.BaseCasterCatchUpHeight;
+            Globals.HttpClientFactory = new ValidatorNetwork(at);
+            var sent = new List<(string Function, object[] Args)>();
+            BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
+            Globals.LastBlock = new Block { Height = boundary + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
+            try
+            {
+                Contract(9, validators, c.Take(3).ToArray());
+                var seed = VrfSeed.SeedMaterialAt(boundary)!;
+                var newcomers = new[] { c[3].Base, c[4].Base }.OrderBy(a => BaseSignerSetPolicy.RankOf(seed, a), StringComparer.Ordinal).ToArray();
+                var digest = VbtcbTypedData.UpdateCastersDigest(newcomers, Array.Empty<string>(), boundary, 9, 8453, Proxy);
+
+                // A node on the old rule (in at three boundaries, one a day) sees nobody to seat yet, and refuses.
+                Globals.BaseCasterCatchUpHeight = long.MaxValue;
+                Assert.Contains("Not the caster change", Refusal(await AskCasters(newcomers, Array.Empty<string>(), boundary, 9)));
+                Globals.BaseCasterCatchUpHeight = boundary;
+                Globals.ValidatorAddress = c[0].Address;
+                SignedBy(c[0], await AskCasters(newcomers, Array.Empty<string>(), boundary, 9), digest);
+
+                Globals.ValidatorAddress = _me.Address;
+                await BaseValidatorSyncService.SyncOnceAsync();
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("updateCasters", fn);
+                Assert.Equal(newcomers, (List<string>)args[0]);
+                Assert.Empty((List<string>)args[1]);
+                var signers = ((List<byte[]>)args[3]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
+                Assert.True(signers.Count(s => validators.Any(v => v.Base == s)) >= 2);
+                Assert.True(signers.Count(s => c.Take(3).Any(k => k.Base == s)) >= 2);
+                Assert.Equal(newcomers, ((List<byte[]>)args[4]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()));
+
+                // Only the first newcomer landed: the second waits for the next boundary, from this node's loop and route alike.
+                sent.Clear();
+                Contract(10, validators, c.Take(3).Append(c.Single(k => k.Base == newcomers[0])).ToArray());
+                await BaseValidatorSyncService.SyncOnceAsync();
+                Assert.DoesNotContain(sent, s => s.Function == "updateCasters");
+                Assert.Contains("already signed a caster change", Refusal(await AskCasters(new[] { newcomers[1] }, Array.Empty<string>(), boundary, 10)));
+            }
+            finally
+            {
+                foreach (var r in records) DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(r.RecordSeq);
+                VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+                BaseValidatorSyncService.SubmitForTests = null;
+                Globals.HttpClientFactory = priorFactory;
+                Globals.BaseCasterCatchUpHeight = priorGate;
+            }
+        }
+
+        /// <summary>
+        /// The day a caster must be in, or out, is every record that governed it: from the one in force at its first block
+        /// to the one at the boundary. A record of it missing from this node changes nothing.
+        /// </summary>
+        [Fact]
+        public void TheCatchUpWindow_IsEveryRecordOfTheDay_AndAMissingOneChangesNothing()
+        {
+            const long boundary = 5 * BaseSignerSetPolicy.EpochBlocks;
+            var c = Enumerable.Range(0, 5).Select(_ => NewKey()).ToArray();
+            CasterMembershipRecord Record(long seq, long from, params int[] members) => new()
+            {
+                RecordSeq = seq, EffectiveFromHeight = from,
+                Casters = members.Select(i => new CasterInfo { Address = c[i].Address, PeerIP = $"10.0.6.{i + 1}", PublicKey = c[i].Pub }).ToList(),
+            };
+            var col = DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership");
+            var records = new[]
+            {
+                Record(1, 0, 0, 1, 2, 3),                                                          // before the day: c[3] in
+                Record(2, boundary - BaseSignerSetPolicy.CasterStableBlocks + 50, 0, 1, 2, 3, 4),   // c[4] joins during the day
+                Record(3, boundary - 100, 0, 1, 2, 4),                                             // c[3] leaves during the day
+            };
+            foreach (var r in records) col.Upsert(r.RecordSeq, r);
+            VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = boundary, Hash = $"w{boundary}-{Guid.NewGuid():N}", Transactions = new List<Transaction>() });
+            var priorGate = Globals.BaseCasterCatchUpHeight;
+            try
+            {
+                var window = BaseSignerSetPolicy.CasterWindow(boundary)!;
+                Assert.Equal(3, window.Count);
+                Assert.Equal(new[] { c[0], c[1], c[2], c[4] }.Select(k => k.Base), window[2].Select(a => a.ToLowerInvariant()));
+
+                // c[4] was not in the whole day and c[3] not out of it: nothing changes on a contract listing c[0..3].
+                var listed = c.Take(4).Select(k => k.Base).ToList();
+                Globals.BaseCasterCatchUpHeight = boundary;
+                Assert.True(BaseSignerSetPolicy.CastersForEpoch(boundary, listed)!.Empty);
+                // The next record of the day missing from this node: no window, and no change.
+                col.Delete(2L);
+                VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+                Assert.Null(BaseSignerSetPolicy.CasterWindow(boundary));
+                Assert.True(BaseSignerSetPolicy.CastersForEpoch(boundary, listed)!.Empty);
+            }
+            finally
+            {
+                foreach (var r in records) col.Delete(r.RecordSeq);
+                VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+                Globals.BaseCasterCatchUpHeight = priorGate;
+            }
+        }
+
+        /// <summary>
+        /// The day's committees are the ones that governed its blocks, by the rule a certificate is judged by
+        /// (CasterMembershipStore.GetForHeight): an election takes effect at once over a change still waiting to start, and
+        /// that change never governs a block. Here a demotion of c[3] was signed for a dozen blocks ahead, and an election
+        /// keeping c[3] took effect first; c[3] and c[4] were in every committee that governed the day, and both are seated.
+        /// </summary>
+        [Fact]
+        public async Task FromTheCatchUpHeight_AChangeAnElectionOvertook_IsNotPartOfTheDay()
+        {
+            const long boundary = 4 * BaseSignerSetPolicy.EpochBlocks;
+            var c = Enumerable.Range(0, 5).Select(_ => NewKey()).ToArray();
+            foreach (var k in c)
+                AccountData.GetAccounts().InsertSafe(new Account { Address = k.Address, PublicKey = k.Pub, PrivateKey = "0" + k.Key.secret.ToString("x") });
+            CasterMembershipRecord Record(long seq, long from, string change, params int[] members) => new()
+            {
+                RecordSeq = seq, EffectiveFromHeight = from, ChangeType = change,
+                Casters = members.Select(i => new CasterInfo { Address = c[i].Address, PeerIP = $"10.0.7.{i + 1}", PublicKey = c[i].Pub }).ToList(),
+            };
+            const long stall = boundary - 500;
+            var records = new[]
+            {
+                Record(1, 0, "Promotion", 0, 1, 2, 3, 4),
+                Record(2, stall + 12, "Demotion", 0, 1, 2, 4),                                   // signed for 12 blocks ahead
+                Record(3, stall + 1, VerifiedXCore.Services.VreeElection.EmergencyElectionChangeType, 0, 1, 2, 3, 4),   // in force at once
+            };
+            var col = DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership");
+            foreach (var r in records) col.Upsert(r.RecordSeq, r);
+            VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+            // The store's own rule: the demotion governs no height of the day.
+            Assert.DoesNotContain(Enumerable.Range(0, (int)BaseSignerSetPolicy.CasterStableBlocks + 1),
+                d => VerifiedXCore.Services.CasterMembershipStore.GetForHeight(boundary - d)!.RecordSeq == 2);
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = boundary, Hash = $"e{boundary}-{Guid.NewGuid():N}", Transactions = new List<Transaction>() });
+
+            var validators = new[] { _me, _seed2, _seed3 };
+            BlockchainData.GetBlocks().InsertSafe(new Block
+            {
+                Height = boundary - 100, Hash = $"re{boundary}-{Guid.NewGuid():N}",
+                Transactions = validators.Select((v, i) => new Transaction
+                {
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = $"re{i}",
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = $"10.0.0.{i + 1}", FrostPublicKey = v.Pub, IsS3C = false }),
+                }).ToList(),
+            });
+            var at = validators.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).Concat(c.Select((k, i) => (v: k, ip: $"10.0.7.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
+            var priorFactory = Globals.HttpClientFactory;
+            var priorGate = Globals.BaseCasterCatchUpHeight;
+            Globals.HttpClientFactory = new ValidatorNetwork(at);
+            var sent = new List<(string Function, object[] Args)>();
+            BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
+            Globals.LastBlock = new Block { Height = boundary + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
+            Globals.BaseCasterCatchUpHeight = boundary;
+            try
+            {
+                Contract(9, validators, c.Take(3).ToArray());
+                var seed = VrfSeed.SeedMaterialAt(boundary)!;
+                var newcomers = new[] { c[3].Base, c[4].Base }.OrderBy(a => BaseSignerSetPolicy.RankOf(seed, a), StringComparer.Ordinal).ToArray();
+                var digest = VbtcbTypedData.UpdateCastersDigest(newcomers, Array.Empty<string>(), boundary, 9, 8453, Proxy);
+
+                Globals.ValidatorAddress = c[0].Address;
+                SignedBy(c[0], await AskCasters(newcomers, Array.Empty<string>(), boundary, 9), digest);
+                Globals.ValidatorAddress = _me.Address;
+                await BaseValidatorSyncService.SyncOnceAsync();
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("updateCasters", fn);
+                Assert.Equal(newcomers, (List<string>)args[0]);
+                Assert.Empty((List<string>)args[1]);
+            }
+            finally
+            {
+                foreach (var r in records) col.Delete(r.RecordSeq);
+                VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+                BaseValidatorSyncService.SubmitForTests = null;
+                Globals.HttpClientFactory = priorFactory;
+                Globals.BaseCasterCatchUpHeight = priorGate;
+            }
+        }
+
         /// <summary>
         /// Fewer than a third of the validators leave in one epoch through the loop as it runs, not only in one batch: once
         /// a removal went through, the loop computes the next batch against the smaller set but nobody signs it until the
@@ -1022,6 +1332,26 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("No pending removal names", Refusal(await Ask("CANCEL", Array.Empty<string>(), Epoch, 15)));
                 await Watch();
                 Assert.Empty(sent);
+
+                // V5: a replacement of a dark caster that seats a key outside the committee is vetoed; one that seats a
+                // committee member is not.
+                var stranger = NewKey();
+                Contract(16, validators, casters);
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { stranger.Base } });
+                SignedBy(_me, await Ask("CANCEL", Array.Empty<string>(), Epoch, 16), VbtcbTypedData.CancelPendingDigest(16, 8453, Proxy));
+                Contract(17, validators, casters);
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { casters[0].Base } });
+                Assert.Contains("No pending removal names", Refusal(await Ask("CANCEL", Array.Empty<string>(), Epoch, 17)));
+
+                // A removal proposed before V5 (nonce 0) is never executed by V5: not vetoed, even when it names a live caster.
+                Contract(18, validators, casters);
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    Pending(Array.Empty<string>(), casters.Take(2).Select(k => k.Base)) with { Nonce = 0 });
+                Assert.Contains("No pending removal names", Refusal(await Ask("CANCEL", Array.Empty<string>(), Epoch, 18)));
+                await Watch();
+                Assert.Empty(sent);
             }
             finally
             {
@@ -1030,6 +1360,519 @@ namespace VerifiedXCore.Tests
                 BaseValidatorSyncService.SubmitForTests = null;
                 Globals.HttpClientFactory = priorFactory;
             }
+        }
+
+        /// <summary>The operator's own request for a signature on a contract change, through the validator API from loopback.</summary>
+        private static async Task<(HttpStatusCode Code, JObject Body)> OperatorSign(object request, string from = "127.0.0.1")
+        {
+            using var server = new TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            var ctx = await server.SendAsync(c =>
+            {
+                c.Request.Method = "POST";
+                c.Request.Path = "/valapi/validator/SignBaseAdminAction";
+                c.Request.ContentType = "application/json";
+                c.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request)));
+                c.Connection.RemoteIpAddress = IPAddress.Parse(from);
+            });
+            using var reader = new StreamReader(ctx.Response.Body);
+            var text = await reader.ReadToEndAsync();
+            var json = text.Trim().StartsWith("\"") ? JsonConvert.DeserializeObject<string>(text)! : text;
+            return ((HttpStatusCode)ctx.Response.StatusCode, JObject.Parse(json));
+        }
+
+        private static Transaction Lifecycle(TransactionType type, V v, string ip, bool s3c = false) => new()
+        {
+            TransactionType = type, FromAddress = v.Address, ToAddress = v.Address, Hash = $"{type}-{v.Address}",
+            Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = ip, FrostPublicKey = v.Pub, IsS3C = s3c }),
+        };
+
+        /// <summary>
+        /// One rule says whether a validator named by a removal proposal is live, for the operator's signature on the
+        /// proposal and for the members' veto of it: a node never cancels a proposal it signs at the same tip. Every
+        /// combination of when the validator was last seen (counted back from the tip, around both the registry's 1,000
+        /// blocks and the removal rule's own window, on either side of the epoch boundary), whether it holds the validator
+        /// balance, whether it is S3C and whether it exited is asked both ways.
+        /// </summary>
+        [Fact]
+        public async Task WhateverTheOperatorSignsARemovalProposalFor_TheSameNodeDoesNotVeto_AndTheReverse()
+        {
+            const long boundary = 5 * BaseSignerSetPolicy.EpochBlocks;
+            const long tip = boundary + 3_000;
+            const int window = BaseSignerSetPolicy.RemovalLiveBlocks;
+            var blocks = new Dictionary<long, List<Transaction>>();
+            void At(long height, Transaction tx) { if (!blocks.TryGetValue(height, out var txs)) blocks[height] = txs = new List<Transaction>(); txs.Add(tx); }
+
+            // This node and the two other members, heard from just now.
+            var members = new[] { _me, _seed2, _seed3 };
+            for (var i = 0; i < members.Length; i++) At(tip - 10, Lifecycle(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, members[i], $"10.0.0.{i + 1}"));
+
+            var cells = new List<(V Key, string What, bool Live)>();
+            var lastSeen = new long?[] { null, 0, 500, 999, 1_001, 2_999, 3_001, 10_000, window - 1, window, window + 1, 3_000 + window - 1, 3_000 + window + 1, 25_000 };
+            foreach (var seen in lastSeen)
+                foreach (var funded in new[] { true, false })
+                    foreach (var s3c in new[] { false, true })
+                        foreach (var exited in new[] { false, true })
+                        {
+                            if (seen == null && (s3c || exited)) continue;         // never registered: nothing to mark
+                            if (exited && (seen < 100 || !funded || s3c)) continue; // the exit follows 100 blocks after; one that is otherwise live
+                            var key = NewKey();
+                            if (funded) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key.Address, Balance = 5_000M, Nonce = 0 });
+                            if (seen is long ago)
+                            {
+                                At(tip - ago, Lifecycle(TransactionType.VBTC_V2_VALIDATOR_REGISTER, key, "10.0.9.9", s3c));
+                                if (exited) At(tip - ago + 100, Lifecycle(TransactionType.VBTC_V2_VALIDATOR_EXIT, key, "10.0.9.9", s3c));
+                            }
+                            cells.Add((key, $"last seen {(seen is long n ? $"{n} blocks back" : "never")}, {(funded ? "funded" : "not funded")}{(s3c ? ", S3C" : "")}{(exited ? ", exited" : "")}",
+                                seen is long back && back <= window && funded && !s3c && !exited));
+                        }
+            foreach (var (height, txs) in blocks)
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = height, Hash = $"b{height}-{Guid.NewGuid():N}", Transactions = txs });
+            if (!blocks.ContainsKey(tip)) BlockchainData.GetBlocks().InsertSafe(new Block { Height = tip, Hash = $"tip-{Guid.NewGuid():N}", Transactions = new List<Transaction>() });
+            Globals.LastBlock = new Block { Height = tip, Timestamp = TimeUtil.GetTime() };
+            VBTCValidatorRegistry.InvalidateCache();
+
+            Contract(21, members.Concat(cells.Select(c => c.Key)).ToArray(), members);
+            foreach (var (key, what, live) in cells)
+            {
+                var (signCode, signBody) = await OperatorSign(new { Action = "PROPOSE_REMOVAL", Validators = new[] { key.Base }, VfxBlockHeight = tip });
+                var signed = signCode == HttpStatusCode.OK && signBody.Value<bool>("Success");
+                if (!signed) Assert.Contains("still a registered vBTC validator", signBody.Value<string>("Error"));
+
+                BaseValidatorSyncService.PendingCache = null;                      // another proposal is pending now
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(new[] { key.Base }, Array.Empty<string>(), 1_900_000_000));
+                var veto = await Ask("CANCEL", Array.Empty<string>(), boundary, 21);
+                var vetoed = veto.Code == HttpStatusCode.OK;
+                if (!vetoed) Assert.Contains("No pending removal names", Refusal(veto));
+
+                Assert.True(signed != vetoed, $"A validator {what}: the operator's signature {(signed ? "given" : "refused")}, the veto {(vetoed ? "given" : "refused")}.");
+                Assert.True(live == vetoed, $"A validator {what} is {(live ? "" : "not ")}live for a removal.");
+            }
+
+            // The loop that sends the veto judges the same way: a validator seen since the registry's 1,000 blocks ran out is
+            // vetoed for (and not signed for above); one last seen before the removal rule's window, or without the
+            // balance, is left to be removed.
+            var priorFactory = Globals.HttpClientFactory;
+            Globals.HttpClientFactory = new ValidatorNetwork(members.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).ToDictionary(x => x.ip, x => x.v));
+            var sent = new List<string>();
+            BaseValidatorSyncService.SubmitForTests = (f, _) => { sent.Add(f); return Task.FromResult<string?>("0xtx"); };
+            var t0 = DateTime.UtcNow;
+            try
+            {
+                async Task<List<string>> LoopFor(string what)
+                {
+                    var key = cells.Single(c => c.What == what).Key;
+                    sent.Clear();
+                    Contract(22, members.Append(key).ToArray(), members);
+                    var pending = new BaseBridgeService.PendingRemoval(new[] { key.Base }, Array.Empty<string>(), new System.Numerics.BigInteger(Random.Shared.NextInt64(1, long.MaxValue)));
+                    BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(pending);
+                    BaseValidatorSyncService.Clock = () => t0;
+                    await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                    BaseValidatorSyncService.Clock = () => t0.AddDays(1);        // every member's turn has come
+                    if (sent.Count == 0) await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                    return sent.ToList();
+                }
+                Assert.Equal(new[] { "cancelPending" }, await LoopFor("last seen 10000 blocks back, funded"));
+                Assert.Empty(await LoopFor($"last seen {3_000 + window - 1} blocks back, funded"));   // inside the window of the boundary, not of the tip
+                Assert.Empty(await LoopFor("last seen 500 blocks back, not funded"));
+            }
+            finally
+            {
+                BaseValidatorSyncService.SubmitForTests = null;
+                Globals.HttpClientFactory = priorFactory;
+            }
+        }
+
+        /// <summary>
+        /// The operator's desk for a test of named removals: the contract holds this node, two more members and a
+        /// validator that is registered, funded and seen on VFX (the one named); the other members' nodes answer over the
+        /// network; what the veto loop sends is kept; and an attempt to find which admin nonce a pending removal was
+        /// proposed under (its RemovalProposed event, BaseRemovalProposal) finds it only for the removals a test says it
+        /// can. The read of Base itself is tested in BaseRemovalProposalReadTests.
+        /// </summary>
+        private sealed class NamedRemovals : IDisposable
+        {
+            private readonly BaseSignerSetTests _t;
+            private readonly System.Net.Http.IHttpClientFactory _priorFactory = Globals.HttpClientFactory;
+            private readonly (string, string, string) _priorProviders = (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3);
+            private readonly DateTime _t0 = DateTime.UtcNow;
+            private readonly Dictionary<string, int> _proposedUnder = new();
+            private readonly List<string> _sent = new();
+            public readonly V[] Members, OnContract;
+            public readonly string[] Targets;
+            public readonly BaseBridgeService.PendingRemoval Nothing = new(Array.Empty<string>(), Array.Empty<string>(), 0);
+            /// <summary>How many attempts were made to find a removal's proposing nonce on Base.</summary>
+            public int EventReads;
+
+            public NamedRemovals(BaseSignerSetTests t)
+            {
+                _t = t;
+                Members = new[] { t._me, t._seed2, t._seed3 };
+                OnContract = Members.Append(t._new1).ToArray();
+                Targets = new[] { t._new1.Base };
+                Globals.HttpClientFactory = new ValidatorNetwork(OnContract.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).ToDictionary(x => x.ip, x => x.v));
+                BaseValidatorSyncService.SubmitForTests = (f, _) => { _sent.Add(f); return Task.FromResult<string?>("0xtx"); };
+                BaseRemovalProposal.ForgetForTests();
+                BaseRemovalProposal.AttemptForTests = pending =>
+                {
+                    EventReads++;
+                    return Task.FromResult(_proposedUnder.TryGetValue(Key(pending), out var nonce) ? new System.Numerics.BigInteger(nonce) : (System.Numerics.BigInteger?)null);
+                };
+            }
+
+            public void Dispose()
+            {
+                BaseRemovalProposal.AttemptForTests = null;
+                BaseRemovalProposal.ForgetForTests();
+                (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3) = _priorProviders;
+                BaseRpc.ForgetChainChecksForTests();
+                BaseValidatorSyncService.SubmitForTests = null;
+                Globals.HttpClientFactory = _priorFactory;
+            }
+
+            /// <summary>The contract at this admin nonce.</summary>
+            public void ContractAt(int nonce) => Contract(nonce, OnContract, Members);
+
+            /// <summary>From here on a removal's event is read from this provider, through the node's own Base layer, not told.</summary>
+            public void BaseIs(FakeRemovalChain chain)
+            {
+                BaseRemovalProposal.AttemptForTests = null;
+                (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3) = (chain.Rpc.Url, chain.Twin?.Rpc.Url ?? "", "");
+                BaseRpc.ForgetChainChecksForTests();
+            }
+
+            /// <summary>A removal of these validators at this VFX block height; Base can say which nonce it was proposed under only when one is given.</summary>
+            public BaseBridgeService.PendingRemoval Removal(int? proposedUnder, long height, params string[] validators)
+            {
+                var removal = new BaseBridgeService.PendingRemoval(validators, Array.Empty<string>(), new System.Numerics.BigInteger(Random.Shared.NextInt64(1, long.MaxValue)), height);
+                if (proposedUnder is int nonce) _proposedUnder[Key(removal)] = nonce;
+                return removal;
+            }
+
+            /// <summary>One removal as the contract shows it (two with one eta are two).</summary>
+            private static string Key(BaseBridgeService.PendingRemoval removal) => BaseRemovalProposal.IdentityOf(Proxy, removal);
+
+            /// <summary>Another removal with the eta of <paramref name="removal"/> (proposed in the same block), at another VFX block height.</summary>
+            public BaseBridgeService.PendingRemoval WithTheSameEta(BaseBridgeService.PendingRemoval removal, int proposedUnder, long height)
+            {
+                var other = new BaseBridgeService.PendingRemoval(removal.Validators, removal.Casters, removal.Eta, height);
+                _proposedUnder[Key(other)] = proposedUnder;
+                return other;
+            }
+
+            /// <summary>Base can now say which nonce this removal was proposed under.</summary>
+            public void EventReadable(BaseBridgeService.PendingRemoval removal, int proposedUnder) => _proposedUnder[Key(removal)] = proposedUnder;
+
+            /// <summary>What the contract shows as pending, read afresh (and nothing known yet of its event).</summary>
+            public void PendingIs(BaseBridgeService.PendingRemoval pending)
+            {
+                BaseValidatorSyncService.PendingCache = null;
+                BaseRemovalProposal.ForgetForTests();
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(pending);
+            }
+
+            /// <summary>What the veto loop sends for this pending removal: run before and after every member's turn came.</summary>
+            public async Task<List<string>> Loop(BaseBridgeService.PendingRemoval pending)
+            {
+                _sent.Clear();
+                PendingIs(pending);
+                BaseValidatorSyncService.Clock = () => _t0;
+                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                BaseValidatorSyncService.Clock = () => _t0.AddDays(1);
+                if (_sent.Count == 0) await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                return _sent.ToList();
+            }
+
+            /// <summary>The operator signs a removal of the named validator, naming it as not signing on Base, at the contract's nonce.</summary>
+            public async Task SignNaming(int nonce, long height)
+            {
+                var (code, signed) = await OperatorSign(new { Action = "PROPOSE_REMOVAL", Validators = Targets, NotSigningOnBase = Targets, VfxBlockHeight = height });
+                Assert.True(code == HttpStatusCode.OK, signed.ToString());
+                var digest = VbtcbTypedData.ProposeRemovalDigest(Targets, Array.Empty<string>(), height, nonce, 8453, Proxy);
+                Assert.Equal("0x" + Convert.ToHexString(digest).ToLowerInvariant(), signed.Value<string>("Digest"));
+                Assert.Equal(_t._me.Base, ValidatorEthKeyService.RecoverSigner(digest, signed.Value<string>("Signature"), personalMessage: false), StringComparer.OrdinalIgnoreCase);
+            }
+
+            /// <summary>Whether this node refuses to sign a cancellation of what is pending, asked as another member asks it.</summary>
+            public async Task<bool> RefusesToCancel(int nonce) =>
+                Refusal(await Ask("CANCEL", Array.Empty<string>(), Epoch, nonce)).Contains("No pending removal names");
+
+            /// <summary>The records this node keeps of removals its operator signed with names.</summary>
+            public int Records() => DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.Models.BaseRemovalOverride>("rsrv_base_removal_override").Count();
+        }
+
+        private static readonly string[] Vetoed = { "cancelPending" };
+
+        /// <summary>
+        /// A validator that still runs on VFX but does not sign on Base is live by every rule the node has, so its removal
+        /// was neither signed nor left alone. The node's own operator can name it (NotSigningOnBase, on the route that
+        /// answers loopback only): the node then signs the proposal, and does not veto that proposal on its account,
+        /// neither by signing a cancellation for another member nor by sending one. Without the name, for another caller
+        /// and for another validator in the proposal, nothing changes.
+        ///
+        /// What is not vetoed is the proposal that was signed and no other: the removal proposed under the admin nonce the
+        /// signature is good at, with the validators, casters and VFX block height that were signed. A signature that was
+        /// never used excuses no later proposal, whatever that one names.
+        /// </summary>
+        [Fact]
+        public async Task TheOperatorNamesAValidatorNotSigningOnBase_ItsRemovalIsSigned_AndThatProposalIsNotVetoedByThisNode()
+        {
+            using var desk = new NamedRemovals(this);
+            var targets = desk.Targets;
+            desk.ContractAt(30);
+            desk.PendingIs(desk.Nothing);
+
+            // Not named: refused as live, and a pending removal of it is vetoed.
+            var (plainCode, plain) = await OperatorSign(new { Action = "PROPOSE_REMOVAL", Validators = targets, VfxBlockHeight = Epoch });
+            Assert.Equal(HttpStatusCode.BadRequest, plainCode);
+            Assert.Contains("still a registered vBTC validator", plain.Value<string>("Error"));
+            Assert.Equal(Vetoed, await desk.Loop(desk.Removal(30, Epoch, targets)));
+
+            // Named by anyone but the node's own operator: no signature, and the veto stands.
+            desk.PendingIs(desk.Nothing);
+            var (remoteCode, remote) = await OperatorSign(new { Action = "PROPOSE_REMOVAL", Validators = targets, NotSigningOnBase = targets, VfxBlockHeight = Epoch }, from: "203.0.113.7");
+            Assert.Equal(HttpStatusCode.Unauthorized, remoteCode);
+            Assert.Null(remote["Signature"]?.Value<string>());
+            desk.ContractAt(31);
+            Assert.Equal(Vetoed, await desk.Loop(desk.Removal(30, Epoch, targets)));
+
+            // Only a validator the proposal removes can be named, and the others it removes are judged as ever.
+            desk.ContractAt(30);
+            desk.PendingIs(desk.Nothing);
+            var (_, foreign) = await OperatorSign(new { Action = "PROPOSE_REMOVAL", Validators = targets, NotSigningOnBase = new[] { _seed2.Base }, VfxBlockHeight = Epoch });
+            Assert.Contains("NotSigningOnBase names only", foreign.Value<string>("Error"));
+            var (_, other) = await OperatorSign(new { Action = "PROPOSE_REMOVAL", Validators = new[] { _new1.Base, _seed2.Base }, NotSigningOnBase = targets, VfxBlockHeight = Epoch });
+            Assert.Contains($"{_seed2.Base} is still a registered vBTC validator", other.Value<string>("Error"));
+            Assert.Equal(0, desk.Records());                                     // neither refusal left a record
+
+            // Named by the operator and signed at nonce 30, but never used: another change took nonce 30. A removal with
+            // the same validators and height proposed after that (under nonce 31) is not the one signed, and is vetoed.
+            await desk.SignNaming(30, Epoch);
+            desk.ContractAt(32);
+            Assert.Equal(Vetoed, await desk.Loop(desk.Removal(31, Epoch, targets)));
+            Assert.Equal(0, desk.Records());
+
+            // Signed at nonce 32 and proposed with that signature: this node signs no cancellation of it and sends none,
+            // also once other changes have moved the nonce further.
+            desk.PendingIs(desk.Nothing);
+            await desk.SignNaming(32, Epoch);
+            desk.ContractAt(33);
+            var approved = desk.Removal(32, Epoch, targets);
+            desk.PendingIs(approved);
+            Assert.True(await desk.RefusesToCancel(33));
+            Assert.Empty(await desk.Loop(approved));
+            desk.ContractAt(35);
+            Assert.Empty(await desk.Loop(approved));
+            // Once a later proposal is the pending one, the approval is spent: the same validators again are vetoed, also
+            // in a removal with the approved one's eta (an eta is not one proposal).
+            Assert.Equal(Vetoed, await desk.Loop(desk.WithTheSameEta(approved, proposedUnder: 35, height: Epoch + BaseSignerSetPolicy.EpochBlocks)));
+            Assert.Equal(0, desk.Records());
+
+            // Signed for one VFX block height, proposed under the signed nonce with another: not the digest signed.
+            desk.ContractAt(36);
+            desk.PendingIs(desk.Nothing);
+            await desk.SignNaming(36, Epoch);
+            desk.ContractAt(37);
+            Assert.Equal(Vetoed, await desk.Loop(desk.Removal(36, Epoch + BaseSignerSetPolicy.EpochBlocks, targets)));
+            Assert.Equal(0, desk.Records());
+
+            // Signed while a removal with the same validators and height was already pending: that one is not the proposal
+            // the signature makes.
+            var older = desk.Removal(34, Epoch, targets);
+            desk.PendingIs(older);
+            await desk.SignNaming(37, Epoch);
+            desk.ContractAt(38);
+            Assert.Equal(Vetoed, await desk.Loop(older));
+        }
+
+        /// <summary>
+        /// The node may first look at a pending removal after another change has already followed it: the removal took the
+        /// signed nonce, a caster change took the next, and the contract reads two on. Which nonce the removal was proposed
+        /// under is read from its own event, so it is still known for the one the operator signed.
+        /// </summary>
+        [Fact]
+        public async Task AnApprovedRemoval_IsNotVetoed_WhenAnotherChangeFollowedItBeforeThisNodeLooked()
+        {
+            using var desk = new NamedRemovals(this);
+            desk.ContractAt(40);
+            desk.PendingIs(desk.Nothing);
+            await desk.SignNaming(40, Epoch);
+
+            desk.ContractAt(42);                                                  // the removal used 40, another change 41
+            var approved = desk.Removal(40, Epoch, desk.Targets);
+            desk.PendingIs(approved);
+            Assert.True(await desk.RefusesToCancel(42));
+            Assert.Empty(await desk.Loop(approved));
+            Assert.Equal(1, desk.Records());
+        }
+
+        /// <summary>
+        /// When Base cannot say which nonce a pending removal was proposed under, nothing is proven: the record of what the
+        /// operator signed stays, a pending removal that gives the signed digest is not vetoed meanwhile, and any other is
+        /// judged as ever. Only the veto loop looks on Base for it, once a pass; a signing request, however often it
+        /// comes, reads what the loop has found and makes this node read nothing.
+        /// </summary>
+        [Fact]
+        public async Task WhenTheProposalsEventCannotBeRead_TheApprovalIsKept_AndTheSignedRemovalIsNotVetoed()
+        {
+            using var desk = new NamedRemovals(this);
+            desk.ContractAt(50);
+            desk.PendingIs(desk.Nothing);
+            await desk.SignNaming(50, Epoch);
+            desk.ContractAt(51);
+
+            // Another removal is shown first, and its event cannot be read: vetoed for its live validators, the record kept.
+            Assert.Equal(Vetoed, await desk.Loop(desk.Removal(null, Epoch, _new1.Base, _seed2.Base)));
+            Assert.Equal(1, desk.Records());
+
+            // The signed removal, its event unreadable: not vetoed. Signing requests look for nothing on Base; the loop
+            // does, once each pass.
+            var approved = desk.Removal(null, Epoch, desk.Targets);
+            desk.PendingIs(approved);
+            desk.EventReads = 0;
+            Assert.True(await desk.RefusesToCancel(51));
+            Assert.True(await desk.RefusesToCancel(51));
+            Assert.Equal(0, desk.EventReads);
+            Assert.Empty(await desk.Loop(approved));
+            Assert.Equal(2, desk.EventReads);                                    // the loop ran twice
+            Assert.Equal(1, desk.Records());
+
+            // Once the event is read, the record is tied to that removal and no further read is made for it.
+            desk.EventReadable(approved, 50);
+            Assert.Empty(await desk.Loop(approved));
+            desk.EventReads = 0;
+            Assert.Empty(await desk.Loop(approved));
+            Assert.Equal(0, desk.EventReads);
+            Assert.Equal(1, desk.Records());
+        }
+
+        /// <summary>
+        /// The record of a signed removal is removed once it is proven dead: another change was proposed under the signed
+        /// nonce. A removal proposed under an earlier nonce (an older proposal, or an old read of the contract) proves
+        /// nothing and leaves it.
+        /// </summary>
+        [Fact]
+        public async Task AnotherChangeUnderTheSignedNonce_RemovesTheApproval_AnOlderProposalDoesNot()
+        {
+            using var desk = new NamedRemovals(this);
+            desk.ContractAt(60);
+            desk.PendingIs(desk.Nothing);
+            await desk.SignNaming(60, Epoch);
+            desk.ContractAt(61);
+
+            // An older removal of the same validator (proposed under 58): vetoed as ever, the record kept.
+            Assert.Equal(Vetoed, await desk.Loop(desk.Removal(58, Epoch, desk.Targets)));
+            Assert.Equal(1, desk.Records());
+
+            // A removal proposed under nonce 60 that is not the one signed (another VFX block height): the signature's
+            // nonce is used up. Vetoed, and the record removed.
+            Assert.Equal(Vetoed, await desk.Loop(desk.Removal(60, Epoch + BaseSignerSetPolicy.EpochBlocks, desk.Targets)));
+            Assert.Equal(0, desk.Records());
+
+            // So a later removal that names what was signed is vetoed even when its event cannot be read.
+            desk.ContractAt(62);
+            Assert.Equal(Vetoed, await desk.Loop(desk.Removal(null, Epoch, desk.Targets)));
+        }
+
+        /// <summary>
+        /// One Base block holds a removal proposal (under nonce 70), its cancellation (71) and the same removal proposed
+        /// again (72): two proposals alike in every field the contract shows, eta included, and the second is the pending
+        /// one. The operator signed the second. Its event is the later of the two in the block, so the approval is tied to
+        /// it and this node signs no cancellation and sends none. The event is read from a provider, as the node reads it.
+        /// </summary>
+        [Fact]
+        public async Task TwoProposalsInOneBlock_TheOperatorSignedTheSecond_ItIsNotVetoed()
+        {
+            const long block = 2_000_000;
+            using var chain = FakeRemovalChain.WithTwin(Proxy, head: block + 90_000);   // two providers of the chain: the nonce is known once two have the same event
+            using var desk = new NamedRemovals(this);
+            desk.BaseIs(chain);
+            var eta = new System.Numerics.BigInteger(FakeRemovalChain.TimeOf(block) + 48 * 3600);
+
+            desk.ContractAt(72);
+            desk.PendingIs(desk.Nothing);
+            await desk.SignNaming(72, Epoch);
+            chain.Proposed(block, eta, underNonce: 70, desk.Targets, Epoch, logIndex: 0);
+            chain.Proposed(block, eta, underNonce: 72, desk.Targets, Epoch, logIndex: 2);
+            desk.ContractAt(73);
+
+            var pending = new BaseBridgeService.PendingRemoval(desk.Targets, Array.Empty<string>(), eta, Epoch);
+            Assert.Empty(await desk.Loop(pending));
+            Assert.Equal(new System.Numerics.BigInteger(72), BaseRemovalProposal.ProposedUnder(pending));
+            Assert.True(await desk.RefusesToCancel(73));
+            Assert.Equal(1, desk.Records());
+        }
+
+        /// <summary>
+        /// The same block, and the operator signed the first proposal, the one that was cancelled. The pending one was
+        /// proposed under a later nonce: the approval is not tied to it, the record is removed, and the pending removal of
+        /// a validator this node sees live is vetoed as ever.
+        /// </summary>
+        [Fact]
+        public async Task TwoProposalsInOneBlock_TheOperatorSignedTheFirst_ItsApprovalIsNotGivenToTheSecond()
+        {
+            const long block = 2_000_000;
+            using var chain = FakeRemovalChain.WithTwin(Proxy, head: block + 90_000);   // two providers of the chain: the nonce is known once two have the same event
+            using var desk = new NamedRemovals(this);
+            desk.BaseIs(chain);
+            var eta = new System.Numerics.BigInteger(FakeRemovalChain.TimeOf(block) + 48 * 3600);
+
+            desk.ContractAt(70);
+            desk.PendingIs(desk.Nothing);
+            await desk.SignNaming(70, Epoch);
+            chain.Proposed(block, eta, underNonce: 70, desk.Targets, Epoch, logIndex: 0);
+            chain.Proposed(block, eta, underNonce: 72, desk.Targets, Epoch, logIndex: 2);
+            desk.ContractAt(73);
+
+            var pending = new BaseBridgeService.PendingRemoval(desk.Targets, Array.Empty<string>(), eta, Epoch);
+            Assert.Equal(Vetoed, await desk.Loop(pending));
+            Assert.Equal(new System.Numerics.BigInteger(72), BaseRemovalProposal.ProposedUnder(pending));
+            Assert.Equal(0, desk.Records());
+        }
+
+        /// <summary>
+        /// A removal's proposing block is found by its time (eta less the delay): the first block not before that time, also
+        /// where several blocks share a second and where every block is earlier, in about as many reads as halving takes.
+        /// </summary>
+        [Fact]
+        public async Task TheProposingBlock_IsFoundByItsTime_InAFewReads()
+        {
+            var times = Enumerable.Range(0, 100_000).Select(i => new System.Numerics.BigInteger(1_700_000_000 + i / 3 * 2)).ToArray();   // three blocks a second, every other second
+            var reads = 0;
+            Task<System.Numerics.BigInteger> TimeOf(System.Numerics.BigInteger number) { reads++; return Task.FromResult(times[(int)number]); }
+            var latest = new System.Numerics.BigInteger(times.Length - 1);
+
+            foreach (var block in new[] { 0, 1, 3, 4_998, 60_000, 99_999 })
+            {
+                reads = 0;
+                var first = await BaseRemovalProposal.FirstBlockAtOrAfterAsync(latest, times[block], TimeOf);
+                Assert.Equal(block / 3 * 3, (int)first);                         // the first of the blocks at that second
+                Assert.InRange(reads, 1, 18);
+            }
+            Assert.Equal(3, (int)await BaseRemovalProposal.FirstBlockAtOrAfterAsync(latest, times[0] + 1, TimeOf));   // between two seconds: the next block
+            Assert.Equal(times.Length, (int)await BaseRemovalProposal.FirstBlockAtOrAfterAsync(latest, times[^1] + 1, TimeOf));   // later than every block
+        }
+
+        /// <summary>
+        /// The policy keeps what a scan found together with the block it was made at, and the veto loop and signing
+        /// requests read and replace that at the same time, across a tip change. Every field it keeps between calls is one
+        /// reference, read and written whole (a class, volatile): kept as a struct of several words it could be read half
+        /// old and half new, one block's height and hash beside another block's list. The shape is checked rather than the
+        /// race run: the window is a few instructions inside a call that takes milliseconds of store reads, so readers
+        /// racing for seconds meet it rarely, and a test that fails one run in thousands shows nothing either way.
+        /// </summary>
+        [Fact]
+        public void WhatThePolicyKeepsBetweenCalls_IsReadAndReplacedAsOneReference()
+        {
+            var kept = typeof(BaseSignerSetPolicy)
+                .GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)
+                .Where(f => !f.IsLiteral && !f.IsInitOnly).ToList();
+            Assert.NotEmpty(kept);
+            Assert.All(kept, f =>
+            {
+                Assert.False(f.FieldType.IsValueType, $"{f.Name} is a {f.FieldType.Name}: read and written in parts");
+                Assert.True(f.GetRequiredCustomModifiers().Contains(typeof(System.Runtime.CompilerServices.IsVolatile)), $"{f.Name} is not volatile");
+            });
         }
 
         /// <summary>

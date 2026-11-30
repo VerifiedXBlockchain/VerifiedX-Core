@@ -1489,7 +1489,9 @@ namespace VerifiedXCore.Nodes
                     var skippedAddresses = new HashSet<string>();
 
                     // FIX B: Use ALL validator proofs for winner selection (not just caster proofs).
-                    var winningCasterProof = await ProofUtility.SortProofs(filteredProofs);
+                    // This caster's own candidate leaves out a winner it already agreed on at this height and got no block from.
+                    var candidateProofs = WithoutUndeliveredWinners(filteredProofs, Height);
+                    var winningCasterProof = await ProofUtility.SortProofs(candidateProofs);
                     var winningProof = winningCasterProof;
                     CasterRoundAudit.AddStep($"Sorting Proofs (deterministic, no local filtering)", true);
                     //ConsoleWriterService.OutputVal($"\r\nSorting Proofs");
@@ -1550,7 +1552,8 @@ namespace VerifiedXCore.Nodes
                             {
                                 var nextblock = Globals.LastBlock.Height + 1;
                                 Stopwatch sw = Stopwatch.StartNew();
-                                var verificationResultTuple = await ProofUtility.VerifyWinnerAvailability(winningCasterProof, nextblock);
+                                var verificationResultTuple = await ProofUtility.VerifyWinnerAvailability(winningCasterProof, nextblock,
+                                    (int)Math.Max(1, WINNER_VERIFY_TIMEOUT_MS - verifySw.ElapsedMilliseconds)); // never past the verify window
                                 sw.Stop();
                                 await Task.Delay(100);
                                 verificationResult = verificationResultTuple.Item1;
@@ -1577,7 +1580,7 @@ namespace VerifiedXCore.Nodes
                                     }
                                     ExcludeValList.Add(winningCasterProof.Address);
                                     // FIX B: Re-select from all validator proofs, not just caster proofs
-                                    winningCasterProof = await ProofUtility.SortProofs(filteredProofs
+                                    winningCasterProof = await ProofUtility.SortProofs(candidateProofs
                                         .Where(x => !ExcludeValList.Contains(x.Address)).ToList()
                                     );
 
@@ -1758,12 +1761,9 @@ namespace VerifiedXCore.Nodes
 
                         CasterRoundAudit.AddStep($"Total Proofs Collection: {proofSnapshot.Count()}", true);
 
-                        var finalizedWinnerGroup = proofSnapshot
-                            .OrderBy(x => Math.Abs(x.VRFNumber))
-                            .GroupBy(x => x.Address)
-                            .OrderByDescending(x => x.Count())
-                            .ThenBy(x => x.Min(y => Math.Abs(y.VRFNumber)))
-                            .FirstOrDefault();
+                        // This caster's vote in the winner agreement is its candidate too: not a winner it already agreed on here
+                        // and got no block from. The others' votes still count in the agreement itself.
+                        var finalizedWinnerGroup = ThisCastersVote(proofSnapshot, Height);
 
                         if (finalizedWinnerGroup != null)
                         {
@@ -1875,6 +1875,8 @@ namespace VerifiedXCore.Nodes
                                                 }
                                             }
                                             
+                                            NoteOwnCraftedBlock(Height);
+
                                             // Store the single crafted block in CasterRoundDict so all casters share the same version
                                             if (blockFound && block != null)
                                             {
@@ -1918,7 +1920,10 @@ namespace VerifiedXCore.Nodes
                                                 CasterLogUtility.Log($"Direct validator fetch: calling {terminalWinner} at {winnerIP}", "BLOCKFETCH");
                                                 try
                                                 {
-                                                    var verifyResult = await ProofUtility.VerifyValAvailability(winnerIP, terminalWinner, finalizedWinner.BlockHeight);
+                                                    // The block the winner served when this caster checked it this round, else fetched now.
+                                                    var verifyResult = ProofUtility.VerifiedDraftOf(terminalWinner, finalizedWinner.BlockHeight) is { } served
+                                                        ? (true, served)
+                                                        : await ProofUtility.VerifyValAvailability(winnerIP, terminalWinner, finalizedWinner.BlockHeight);
                                                     if (verifyResult.Item1 && verifyResult.Item2 != null)
                                                     {
                                                         block = verifyResult.Item2;
@@ -2096,21 +2101,7 @@ namespace VerifiedXCore.Nodes
                                         terminalWinner = block.Validator;
                                     }
 
-                                    // CASTER-SYNC-FIX: Block hash agreement phase — verify all casters have the same block
-                                    if (blockFound && block != null)
-                                    {
-                                        CasterRoundAudit.AddStep($"[BlockHashAgreement] Verifying block hash agreement with peer casters…", true);
-                                        var agreedBlock = await VerifyBlockHashAgreementAsync(block, Height, terminalWinner);
-                                        if (agreedBlock != null)
-                                        {
-                                            block = agreedBlock;
-                                            var producerIp = finalizedWinner.IPAddress;
-                                            var winnerCraftedLayout = terminalWinner == Globals.ValidatorAddress;
-                                            await CommitCasterBlockPostAgreementAsync(block, terminalWinner, producerIp, winnerCraftedLayout);
-                                        }
-                                        else
-                                            await OnBlockHashAgreementRoundRejectedAsync(Height, terminalWinner);
-                                    }
+                                    await SettleAgreedRoundAsync(Height, agreedWinner, terminalWinner, blockFound ? block : null, finalizedWinner.IPAddress);
                                 }
                             }
                         }
@@ -2327,6 +2318,15 @@ namespace VerifiedXCore.Nodes
                 PruneNonMembers(height);
                 reason = RecordHoldReason(CasterMembershipStore.GetCurrent()?.RecordSeq, CasterDiscoveryService.LastObservedPeerHeads,
                     CasterMembershipStore.GetCommitteeForHeight(height), Globals.ValidatorAddress, seedBootstrap);
+            }
+            // From the membership chain's start the committee for the round is the chain's, the same on every caster at
+            // this tip: a record held by some casters and not yet carried changes nothing, so being behind on one is no
+            // reason to sit out. Only membership is.
+            if (MembershipChain.ActiveAt(height))
+            {
+                var committee = CasterMembershipStore.GetCommitteeForHeight(height);
+                reason = committee != null && (string.IsNullOrEmpty(Globals.ValidatorAddress) || !committee.Contains(Globals.ValidatorAddress))
+                    ? "this node is not in the chain's committee" : null;
             }
             return reason ?? VreeService.StandDownReason(height);
         }
@@ -3298,9 +3298,8 @@ namespace VerifiedXCore.Nodes
                 var proof = JsonConvert.DeserializeObject<Proof>(data);
                 if (proof != null)
                 {
-                    // VX-05: ingress validation.
-                    if (ProofUtility.ValidateIncomingProofForNextRound(proof, out _))
-                        Globals.Proofs.Add(proof);
+                    // VX-05: ingress validation; kept on a caster only.
+                    ProofUtility.KeepIncomingProof(proof);
                 }
             }
             catch (Exception ex)
@@ -4502,19 +4501,112 @@ namespace VerifiedXCore.Nodes
                 CasterLogUtility.Log($"COMMIT-FAILED: h={height} agreed hash {hash[..Math.Min(16, hash.Length)]} withdrawn after validation refused it.", "ROUND");
         }
 
+        /// <summary>The agreed winners this caster got no block from at one height: that height, and their addresses.</summary>
+        private static (long Height, HashSet<string> Winners) _undeliveredWinners = (-1, new HashSet<string>(StringComparer.Ordinal));
+        private static readonly object UndeliveredWinnersLock = new();
+
         /// <summary>
-        /// After an agreed block was validated at our tip and refused for a transaction in it, its producer gets no proof at
-        /// that height: elected again, it served the same block every round and the chain stayed at the height. Every caster
-        /// that tried the block at the same tip refuses it for the same transaction, so they leave out the same producer and
-        /// the next round elects the next one. A refusal for any other reason (a certificate, our own tip) leaves the
-        /// producer in; the exclusion ends with the height.
+        /// The end of a round whose winner was agreed: the block's hash agreement, then its commit. A round that ends with
+        /// no block from the agreed winner or from any caster, or with no hash agreement on the block it served, leaves the
+        /// tip where it was, and the next round elected the same winner again, so the chain waited on it round after round.
+        /// Such a winner is noted for this height (<see cref="NoteUndeliveredWinner"/>). A block refused at the commit is
+        /// handled there: refused for its own contents, its producer is left out of the height's proofs; refused for a
+        /// reason of this caster's own, its producer stays in.
         /// </summary>
-        internal static bool ExcludeProducerOfRefusedBlock(long height, string? hash, string? producer, bool triedAtTip)
+        internal static async Task SettleAgreedRoundAsync(long height, string agreedWinner, string terminalWinner, Block? block, string producerIp)
         {
-            if (!triedAtTip || string.IsNullOrEmpty(producer) || !BlockValidatorService.WasRefusedForATransaction(height, hash))
+            if (block == null)
+            {
+                NoteUndeliveredWinner(height, agreedWinner, "no block from it or any caster");
+                return;
+            }
+            // CASTER-SYNC-FIX: Block hash agreement phase — verify all casters have the same block
+            CasterRoundAudit?.AddStep($"[BlockHashAgreement] Verifying block hash agreement with peer casters…", true);
+            var agreedBlock = await VerifyBlockHashAgreementAsync(block, height, terminalWinner);
+            if (agreedBlock != null)
+            {
+                var winnerCraftedLayout = terminalWinner == Globals.ValidatorAddress;
+                await CommitCasterBlockPostAgreementAsync(agreedBlock, terminalWinner, producerIp, winnerCraftedLayout);
+                return;
+            }
+            await OnBlockHashAgreementRoundRejectedAsync(height, terminalWinner);
+            NoteUndeliveredWinner(height, agreedWinner, "no hash agreement on the block it served");
+        }
+
+        /// <summary>
+        /// Notes that the casters agreed on <paramref name="agreedWinner"/> at <paramref name="height"/> and this caster got
+        /// no block it could commit from it, so this caster does not take it as its candidate there again. Only while the
+        /// tip has not moved: a block that arrived meanwhile ended the height. Held in memory and for this height only.
+        /// </summary>
+        internal static bool NoteUndeliveredWinner(long height, string? agreedWinner, string why)
+        {
+            if (string.IsNullOrEmpty(agreedWinner) || Globals.LastBlock.Height + 1 != height)
+                return false;
+            lock (UndeliveredWinnersLock)
+            {
+                if (_undeliveredWinners.Height != height)
+                    _undeliveredWinners = (height, new HashSet<string>(StringComparer.Ordinal));
+                _undeliveredWinners.Winners.Add(agreedWinner);
+            }
+            CasterLogUtility.Log($"UNDELIVERED: h={height} agreed winner {agreedWinner} is not this caster's candidate again at this height ({why}).", "ROUND");
+            return true;
+        }
+
+        /// <summary>
+        /// The proofs this caster picks its own candidate from at <paramref name="height"/>: without the agreed winners it got
+        /// no block from there. Once the tip has moved past the height nothing is left out, and when leaving them out would
+        /// leave no proof at all, nothing is left out either. Proof checks and the other casters' votes are not affected.
+        /// </summary>
+        internal static List<Proof> WithoutUndeliveredWinners(List<Proof> proofs, long height)
+        {
+            HashSet<string>? left;
+            lock (UndeliveredWinnersLock)
+                left = _undeliveredWinners.Height == height && Globals.LastBlock.Height + 1 == height && _undeliveredWinners.Winners.Count > 0
+                    ? new HashSet<string>(_undeliveredWinners.Winners, StringComparer.Ordinal)
+                    : null;
+            if (left == null)
+                return proofs;
+            var kept = proofs.Where(p => p != null && (p.Address == null || !left.Contains(p.Address))).ToList();
+            return kept.Count > 0 ? kept : proofs;
+        }
+
+        /// <summary>
+        /// The winner this caster votes for in the winner agreement, from the casters' candidates: the one most of them name,
+        /// then the lowest VRF, leaving out the agreed winners it got no block from at this height.
+        /// </summary>
+        internal static IGrouping<string, Proof>? ThisCastersVote(List<Proof> candidates, long height) =>
+            WithoutUndeliveredWinners(candidates, height)
+                .OrderBy(x => Math.Abs(x.VRFNumber))
+                .GroupBy(x => x.Address)
+                .OrderByDescending(x => x.Count())
+                .ThenBy(x => x.Min(y => Math.Abs(y.VRFNumber)))
+                .FirstOrDefault();
+
+        /// <summary>Test hook: forget the noted winners, as a restart does.</summary>
+        internal static void ForgetUndeliveredWinners()
+        {
+            lock (UndeliveredWinnersLock)
+                _undeliveredWinners = (-1, new HashSet<string>(StringComparer.Ordinal));
+        }
+
+        /// <summary>
+        /// After an agreed block was validated at our tip and refused for a fault in its own contents (a transaction, its
+        /// reward, its version, its VRF proof, a cap), its producer gets no proof at that height: elected again, it served
+        /// the same block every round and the chain stayed at the height. Every caster that tried the block at the same tip
+        /// refuses it for the same fault, so they leave out the same producer and the next round elects the next one. A
+        /// refusal that depends on the caster (a certificate, a membership record, its own tip or clock) leaves the producer
+        /// in, and so does a refusal of a copy that did not come from the producer itself; the exclusion ends with the height.
+        /// </summary>
+        internal static bool ExcludeProducerOfRefusedBlock(Block block, bool triedAtTip)
+        {
+            var (height, hash, producer) = (block.Height, block.Hash, block.Validator);
+            // Only the copy the producer served this node: what it signs does not cover the transactions themselves, so a
+            // copy that came through a peer may carry a fault the producer never made.
+            if (!triedAtTip || string.IsNullOrEmpty(producer) || !BlockValidatorService.WasRefusedForItsContents(height, hash)
+                || !ProofUtility.WasServedByItsProducer(block))
                 return false;
             ProofUtility.ExcludeProducerAtHeight(producer, height);
-            CasterLogUtility.Log($"COMMIT-FAILED: h={height} producer {producer} left out of this height's election: its block was refused for a transaction in it.", "ROUND");
+            CasterLogUtility.Log($"COMMIT-FAILED: h={height} producer {producer} left out of this height's election: its block was refused for a fault in its own contents.", "ROUND");
             return true;
         }
 
@@ -4549,6 +4641,7 @@ namespace VerifiedXCore.Nodes
         /// </summary>
         /// <summary>Pins this gate registered for a gossiped block (height → hash), so a refused staging can withdraw them.</summary>
         private static readonly ConcurrentDictionary<long, string> _gossipPins = new();
+        internal static int GossipPinCount => _gossipPins.Count;
 
         /// <summary>
         /// Stages an admitted gossip block (pre-checks, then the capped staging). When staging refuses it and no copy of it
@@ -4561,6 +4654,9 @@ namespace VerifiedXCore.Nodes
         {
             RegisterPendingCasterBlockHash(height, hash);
             _gossipPins[height] = hash;
+            // A pin is taken back only for its own height, so one whose block was committed stayed for good.
+            foreach (var behind in _gossipPins.Keys.Where(h => h < height - RequestBlockCache.KeptBehindTip).ToList())
+                _gossipPins.TryRemove(behind, out _);
         }
 
         internal static bool StageGossipOrWithdrawPin(Block block, string sourceIp)
@@ -4721,7 +4817,7 @@ namespace VerifiedXCore.Nodes
                     "ROUND");
                 ProofUtility.TrackRoundFailure(currentHeight);
                 ReleaseRefusedCommitPin(currentHeight, block.Hash, triedAtTip: nextHeight == currentHeight);
-                ExcludeProducerOfRefusedBlock(currentHeight, block.Hash, block.Validator, triedAtTip: nextHeight == currentHeight);
+                ExcludeProducerOfRefusedBlock(block, triedAtTip: nextHeight == currentHeight);
                 return;
             }
 
@@ -4734,6 +4830,16 @@ namespace VerifiedXCore.Nodes
             ResetRoundTiming(block.Height);
 
             Interlocked.Exchange(ref _casterConsensusHalted, 0);
+        }
+
+        /// <summary>
+        /// When this node is the round's winner: the block it crafted for the height is the copy its producer (this node)
+        /// served, so a refusal of that copy counts against it here as it does on the casters that fetched it from it.
+        /// </summary>
+        internal static void NoteOwnCraftedBlock(long height)
+        {
+            if (Globals.NextValidatorBlock is { } crafted && crafted.Height == height)
+                ProofUtility.NoteServedByProducer(crafted);
         }
 
         /// <summary>A block-hash vote counts for this round only when the block was produced by the round's agreed winner.</summary>
