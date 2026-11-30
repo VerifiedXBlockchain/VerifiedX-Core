@@ -156,8 +156,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal("", Globals.MembershipAnchorRecordHash);
 
             StartTestnetNode(new Config.Config { TestNet = true });
-            Assert.Equal(long.MaxValue, Globals.MembershipChainHeight); // not in that release
-            Assert.Equal("", Globals.MembershipAnchorRecordHash);
+            Assert.Equal(261_100L, Globals.MembershipChainHeight);
+            Assert.Equal("a0dbf7253d9dc45efd51924b1d4047bf5543e746a90e402b27aab0fc80ea9ae7", Globals.MembershipAnchorRecordHash);
             Assert.Equal(230_750L, Globals.ReleaseRulesTestnetHeight);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.RawDataVerbatimHeight);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.ContractBodyKeySpellingHeight);
@@ -166,19 +166,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.VrfMixHeight);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.CanonicalInputHeight);
             Assert.Equal(Globals.ReleaseRulesTestnetHeight, Globals.StrictDataReaderHeight);
-            Assert.Equal(long.MaxValue, Globals.BridgeAllocationsArrayHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.PoolUnlockCreditsAddressHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.BridgeLockEvmAddressHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.WithdrawalOwnScriptAttributionHeight); // not in that release
-            Assert.Equal(Globals.PlonkKeyBoundRulesTestnetHeight, Globals.PlonkKeyBoundRulesHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.BridgeVotesBoundToAttemptHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.BridgeAllocationsSignableHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.BridgeLockPartMinimumHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.ExitPartTakeoverHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.BridgeBurnRefundHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.ExitMinPayoutHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.ExitPartRefundHeight); // not in that release
-            Assert.Equal(long.MaxValue, Globals.BaseCasterCatchUpHeight); // set at its release
+            Assert.Equal(261_100L, Globals.BridgeAllocationsArrayHeight);
+            Assert.Equal(261_100L, Globals.PoolUnlockCreditsAddressHeight);
+            Assert.Equal(261_100L, Globals.BridgeLockEvmAddressHeight);
+            Assert.Equal(261_100L, Globals.WithdrawalOwnScriptAttributionHeight);
+            Assert.Equal(261_100L, Globals.PlonkKeyBoundRulesHeight);
+            Assert.Equal(261_100L, Globals.BridgeVotesBoundToAttemptHeight);
+            Assert.Equal(261_100L, Globals.BridgeAllocationsSignableHeight);
+            Assert.Equal(261_100L, Globals.BridgeLockPartMinimumHeight);
+            Assert.Equal(261_100L, Globals.ExitPartTakeoverHeight);
+            Assert.Equal(261_100L, Globals.BridgeBurnRefundHeight);
+            Assert.Equal(261_100L, Globals.ExitMinPayoutHeight);
+            Assert.Equal(261_100L, Globals.ExitPartRefundHeight);
+            Assert.Equal(266_400L, Globals.BaseCasterCatchUpHeight);
         }
 
         [Fact]

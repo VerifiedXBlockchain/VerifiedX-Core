@@ -155,13 +155,18 @@ namespace VerifiedXCore
         public const long CustomTestNetBaseCasterCatchUpHeight = 36_000;
 
         /// <summary>
-        /// The membership chain on the live testnet (MembershipChain): not set yet. Set at release, at the tip plus room to
-        /// upgrade every node, with <see cref="MembershipAnchorRecordHashTestnet"/> pinned the same day.
+        /// The membership chain on the live testnet (MembershipChain): from 261,100, with the release's other rules, and
+        /// <see cref="MembershipAnchorRecordHashTestnet"/> pinned the same day.
         /// </summary>
-        public const long MembershipChainTestnetHeight = long.MaxValue;
+        public const long MembershipChainTestnetHeight = 261_100L;
 
-        /// <summary>The record the live testnet's membership chain starts from (see Globals.MembershipAnchorRecordHash). Empty: not started.</summary>
-        public const string MembershipAnchorRecordHashTestnet = "";
+        /// <summary>
+        /// The record the live testnet's membership chain starts from (see Globals.MembershipAnchorRecordHash): record 198, a
+        /// Promotion in force from 230,351. Read 2026-11-30 from every testnet node with a validator API (the three seeds and
+        /// twelve validators), all on the same sequence and hash; the head since 230,351, about four days; the last elected
+        /// term (record 147) ended at the rotation at 201,127, so no term is open.
+        /// </summary>
+        public const string MembershipAnchorRecordHashTestnet = "a0dbf7253d9dc45efd51924b1d4047bf5543e746a90e402b27aab0fc80ea9ae7";
 
         /// <summary>
         /// The membership chain on Marigold. Added after Marigold passed <see cref="CustomTestNetLateRulesHeight"/>'s
