@@ -792,17 +792,19 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var held = finished.ToDictionary(kv => kv.Key, kv => SigningHeldBytes(kv.Value), StringComparer.Ordinal);
             var total = held.Values.Sum();
             if (total <= MAX_FINISHED_SIGNING_BYTES) return;
-            var byLeader = finished.Where(kv => !Kept(kv)).GroupBy(kv => kv.Value.LeaderAddress ?? "", StringComparer.Ordinal)
+            // A leader's total counts every finished session it has here, the kept one too; the kept one is only never dropped.
+            var leaderBytes = finished.GroupBy(kv => kv.Value.LeaderAddress ?? "", StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Sum(kv => held[kv.Key]), StringComparer.Ordinal);
+            var droppable = finished.Where(kv => !Kept(kv)).GroupBy(kv => kv.Value.LeaderAddress ?? "", StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => new Queue<KeyValuePair<string, SigningSession>>(g.OrderBy(kv => kv.Value.StartTimestamp)), StringComparer.Ordinal);
-            var leaderBytes = byLeader.ToDictionary(g => g.Key, g => g.Value.Sum(kv => held[kv.Key]), StringComparer.Ordinal);
-            while (total > MAX_FINISHED_SIGNING_BYTES && leaderBytes.Count > 0)
+            while (total > MAX_FINISHED_SIGNING_BYTES && droppable.Count > 0)
             {
-                var most = leaderBytes.OrderByDescending(l => l.Value).ThenBy(l => l.Key, StringComparer.Ordinal).First().Key;
-                var drop = byLeader[most].Dequeue();
+                var most = droppable.Keys.OrderByDescending(l => leaderBytes[l]).ThenBy(l => l, StringComparer.Ordinal).First();
+                var drop = droppable[most].Dequeue();
                 SigningSessions.TryRemove(drop.Key, out _);
                 total -= held[drop.Key];
                 leaderBytes[most] -= held[drop.Key];
-                if (byLeader[most].Count == 0) leaderBytes.Remove(most);
+                if (droppable[most].Count == 0) droppable.Remove(most);
             }
         }
 

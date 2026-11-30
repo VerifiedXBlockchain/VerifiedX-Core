@@ -217,6 +217,24 @@ namespace VerifiedXCore.Tests
             Assert.Equal(fits + 39, large.Max());                                                              // and it is the oldest that went
             Assert.True(large.Min() >= 40);
             FrostSessionStorage.SigningSessions.Clear();
+
+            // The session that has just finished counts toward its own leader. Two leaders: without it the keeper holds a
+            // little less than the other, with it more. One session over the bound: it is the keeper that gives one up.
+            var m = (int)(FrostSessionStorage.MAX_FINISHED_SIGNING_BYTES / one / 2) - 1;
+            for (var n = 0; n < m; n++) { Finished("xOther", n, BoundedJson.KeyHolderItems); Finished("xKeeper", n, BoundedJson.KeyHolderItems); }
+            Finished("xOther", 9_998, 3);
+            var justFinished = Finished("xKeeper", 9_999, BoundedJson.KeyHolderItems);          // the newest: its share is being given
+            var third = 0;
+            while (FrostSessionStorage.SigningSessions.Values.Sum(FrostSessionStorage.SigningHeldBytes) <= FrostSessionStorage.MAX_FINISHED_SIGNING_BYTES)
+                Finished("xThird", third++, BoundedJson.KeyHolderItems);
+            FrostSessionStorage.DropFinishedForRoom(keep: justFinished.SessionId);
+            kept = FrostSessionStorage.SigningSessions.Values.ToList();
+            Assert.True(kept.Sum(FrostSessionStorage.SigningHeldBytes) <= FrostSessionStorage.MAX_FINISHED_SIGNING_BYTES);
+            Assert.Contains(kept, s => s.SessionId == justFinished.SessionId);
+            Assert.Equal(m + 1, kept.Count(s => s.LeaderAddress == "xOther"));                    // the other leader lost nothing
+            Assert.Equal(m, kept.Count(s => s.LeaderAddress == "xKeeper"));                       // the keeper gave up its oldest
+            Assert.Equal(third, kept.Count(s => s.LeaderAddress == "xThird"));
+            FrostSessionStorage.SigningSessions.Clear();
         }
     }
 }
