@@ -1877,8 +1877,6 @@ namespace VerifiedXCore.Services
                         if (validateOnly)
                             return result;
 
-                        undoCarriedRecord = null; // the block is taken: its record stays
-
                         //For testing purposes
                         //if (block.Height == 272333)
                         //{
@@ -1886,6 +1884,7 @@ namespace VerifiedXCore.Services
                         //}
 
                         await BlockchainData.AddBlock(block, updateCLI);//add block to chain.
+                        undoCarriedRecord = null; // the block is stored: its record stays (a block not stored is refused, and the records it replaced are put back)
                         committedHeight = block.Height;
                         Nodes.BlockcasterNode.NoteBlockCommitted(); // DESYNC-CLOCK-FIX: every commit path (message 7, gossip, HeightSync, download) refreshes the stall clock
                         UpdateMemBlocks(block);//update mem blocks

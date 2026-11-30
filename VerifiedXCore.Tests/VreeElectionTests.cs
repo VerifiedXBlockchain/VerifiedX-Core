@@ -862,6 +862,42 @@ namespace VerifiedXCore.Tests
             Assert.True(Globals.IsBlockCaster);
         }
 
+        /// <summary>
+        /// The same when the block is valid and only its write to the store fails: it is refused at the write, and the
+        /// sibling and the caster set are put back. The undo was dropped before the write, so the block's committee stayed.
+        /// </summary>
+        [Fact]
+        public async Task ABlockWhoseWriteFailsAfterItsRecordReplacedASibling_PutsTheSiblingAndTheCasterSetBack()
+        {
+            var rung0 = Ratified(0);
+            Assert.True(CasterMembershipStore.TryAppend(rung0, out _));
+            StallAt(H, 700);
+            var rung3 = Ratified(3);
+            var outgoing = rung0.Casters.First(c => rung3.Casters.All(z => z.Address != c.Address)).Address;
+            Globals.ValidatorAddress = outgoing;
+            Globals.IsBlockCaster = true;
+
+            var height = Globals.LastBlock.Height + 1;
+            var reward = new Transaction
+            {
+                FromAddress = "Coinbase_BlkRwd", ToAddress = _electors[11].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
+            };
+            reward.Build();
+            var block = ProducedBlock(_electors[11], Members(rung3).Take(3), rung3, transactions: new List<Transaction> { reward });
+            var since = DateTime.UtcNow;
+            BlockchainData.FailBlockInsertForTests = () => true;
+            try { Assert.False(await BlockValidatorService.ValidateBlock(block, false)); }
+            finally { BlockchainData.FailBlockInsertForTests = null; }
+            Assert.Equal(new[] { "BlockValidatorService.ValidateBlock()-14" }, StepsSince(since)); // refused at the write, every check passed
+
+            CasterMembershipStore.InvalidateCache();
+            Assert.Equal(rung0.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+            Assert.Equal(rung0.Casters.Select(c => c.Address).OrderBy(a => a, StringComparer.Ordinal),
+                Globals.BlockCasters.Select(p => p.ValidatorAddress!).OrderBy(a => a, StringComparer.Ordinal));
+            Assert.True(Globals.IsBlockCaster);
+        }
+
         [Fact]
         public async Task ABlockRefusedAfterItsRungReplacedAPendingRotation_PutsTheSittingCommitteeBack()
         {
