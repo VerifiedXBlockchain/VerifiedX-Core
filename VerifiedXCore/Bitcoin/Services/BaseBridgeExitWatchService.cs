@@ -391,12 +391,33 @@ namespace VerifiedXCore.Bitcoin.Services
             SaveCursorFromPoll(state);
         }
 
-        /// <summary>Records a burn this node handed to the casters' consensus, read in Base block <paramref name="baseBlock"/>.</summary>
-        internal static void NoteOpenBurn(BridgeExitSyncState state, string burnId, long baseBlock)
+        /// <summary>
+        /// Records a burn this node handed to the casters' consensus, read in Base block <paramref name="baseBlock"/>, with
+        /// what it burned, so that <see cref="RetakeOpenBurns"/> can hand it back. A burn kept without them (before they
+        /// were kept) has them filled in when it is read again.
+        /// </summary>
+        internal static void NoteOpenBurn(BridgeExitSyncState state, string burnId, long baseBlock,
+            BurnExitConsensusService.BurnExitType? exitType = null, decimal amount = 0M, string burner = "", string destination = "")
         {
-            if (string.IsNullOrEmpty(burnId) || state.OpenBurns.Count >= MaxOpenBurns) return;
-            if (state.OpenBurns.Any(b => string.Equals(b.BurnId, burnId, StringComparison.Ordinal)) || Redeemed(burnId)) return;
-            state.OpenBurns.Add(new OpenBridgeBurn { BurnId = burnId, BaseBlock = baseBlock });
+            if (string.IsNullOrEmpty(burnId)) return;
+            var kept = state.OpenBurns.FirstOrDefault(b => string.Equals(b.BurnId, burnId, StringComparison.Ordinal));
+            if (kept != null)
+            {
+                if (!kept.CanBeRetaken && exitType != null)
+                {
+                    kept.ExitType = exitType;
+                    kept.Amount = amount;
+                    kept.Burner = burner ?? "";
+                    kept.Destination = destination ?? "";
+                }
+                return;
+            }
+            if (state.OpenBurns.Count >= MaxOpenBurns || Redeemed(burnId)) return;
+            state.OpenBurns.Add(new OpenBridgeBurn
+            {
+                BurnId = burnId, BaseBlock = baseBlock,
+                ExitType = exitType, Amount = amount, Burner = burner ?? "", Destination = destination ?? "",
+            });
         }
 
         /// <summary>
@@ -412,6 +433,94 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             try { return VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(burnId); }
             catch { return false; } // kept: read again rather than lost
+        }
+
+        /// <summary>The wait after a burn is handed back before it is handed back again: it doubles with each, up to <see cref="RetakeMaxWaitSeconds"/>.</summary>
+        internal const long RetakeFirstWaitSeconds = 600;
+        internal const long RetakeMaxWaitSeconds = 4 * 3600;
+
+        /// <summary>How long after its <paramref name="retakes"/>th hand-back a burn waits before the next: 10 min, 20, 40, ... at most 4 h.</summary>
+        internal static long RetakeWaitSeconds(int retakes) =>
+            Math.Min(RetakeMaxWaitSeconds, RetakeFirstWaitSeconds << Math.Clamp(retakes - 1, 0, 10));
+
+        /// <summary>The most burns handed back in one pass (each starts a round at once); the rest wait for the next pass.</summary>
+        internal const int MaxRetakesPerPass = BurnExitConsensusService.MaxRoundsPerSweep;
+
+        private sealed class RetakeState
+        {
+            public int Count;
+            public long NextAt;
+        }
+
+        /// <summary>The burns handed back while this node runs: how often, and when the next may be. Kept only for open burns.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, RetakeState> Retakes = new(StringComparer.Ordinal);
+
+        /// <summary>Test seam: forget the burns handed back.</summary>
+        internal static void ResetRetakesForTests() => Retakes.Clear();
+
+        /// <summary>Whether this node is in a position to hand a burn to the casters' consensus, as its other bridge loops judge it.</summary>
+        private static bool HandlesBurnsNow() =>
+            Globals.IsBlockCaster && Globals.IsChainSynced && !Globals.IsResyncing && !Globals.StopAllTimers;
+
+        /// <summary>
+        /// The periodic check of the open burns: drops those the chain has redeemed or that are too old
+        /// (<see cref="PruneOpenBurns"/>), then hands back the rest that this node no longer holds a round for
+        /// (<see cref="RetakeOpenBurns"/>). Returns the burns handed back.
+        /// </summary>
+        internal static List<string> CheckOpenBurns(BridgeExitSyncState state, long latest, long now)
+        {
+            PruneOpenBurns(state, latest);
+            return RetakeOpenBurns(state, now);
+        }
+
+        /// <summary>
+        /// Hands an open burn back to the casters' consensus, as if just read on Base, when this node holds no record of it.
+        /// A burn's record is in memory only: one whose round failed for a reason that can pass (no proposals in the round,
+        /// no pool liquidity or no lock its plan could draw, the exit transaction not built) is pruned about an hour later
+        /// (BurnExitConsensusService.PruneExpiredRecords), and nothing took the burn up again until the node restarted
+        /// and read Base back to it (<see cref="ConsumeRewind"/>). Called right after <see cref="PruneOpenBurns"/>, so
+        /// every burn left is one the chain has not redeemed and that is not too old; a burn the chain has refunded, or
+        /// one this node still holds a record of (a round under way, an exit sent, a failure not yet pruned), is left
+        /// alone. Each burn is handed back at most once a pass and waits <see cref="RetakeWaitSeconds"/> before the next,
+        /// so one that keeps failing for a lasting reason does not loop. Only this node's caster is affected.
+        /// </summary>
+        internal static List<string> RetakeOpenBurns(BridgeExitSyncState state, long now)
+        {
+            var retaken = new List<string>();
+            var open = new HashSet<string>(state.OpenBurns.Select(b => b.BurnId), StringComparer.Ordinal);
+            foreach (var gone in Retakes.Keys.Where(id => !open.Contains(id)).ToList())
+                Retakes.TryRemove(gone, out _);
+            if (!HandlesBurnsNow()) return retaken;
+
+            foreach (var burn in state.OpenBurns.ToList()) // oldest first, as they were read
+            {
+                if (retaken.Count >= MaxRetakesPerPass) break;
+                if (burn.ExitType is not { } exitType || !burn.CanBeRetaken) continue; // kept before its fields were: see OpenBridgeBurn
+                if (retaken.Contains(burn.BurnId) || BurnExitConsensusService.Tracks(burn.BurnId)) continue;
+                Retakes.TryGetValue(burn.BurnId, out var earlier);
+                if (earlier != null && now < earlier.NextAt) continue;
+                if (VBTCBridgeRefundState.IsBurnRefunded(burn.BurnId)) continue;
+
+                var count = (earlier?.Count ?? 0) + 1;
+                var wait = RetakeWaitSeconds(count);
+                Retakes[burn.BurnId] = new RetakeState { Count = count, NextAt = now + wait };
+                retaken.Add(burn.BurnId);
+
+                LogUtility.Log($"[BaseBridgeExit] Handing burn {burn.BurnId} (read in Base block {burn.BaseBlock}) back to consensus: the chain has not redeemed or refunded it and this caster holds no round of it (its last one failed and was dropped). Hand-back {count}; the next waits at least {wait / 60} min.",
+                    "BaseBridgeExitWatchService.RetakeOpenBurns");
+
+                var burnId = burn.BurnId;
+                var isBtcExit = exitType == BurnExitConsensusService.BurnExitType.BtcExit;
+                _ = BurnExitConsensusService.HandleDetectedBurn(
+                        burnId, exitType, "",
+                        isBtcExit ? burn.Destination : "", burn.Amount, burn.Burner,
+                        vfxDestinationAddress: isBtcExit ? "" : burn.Destination)
+                    .ContinueWith(t =>
+                        ErrorLogUtility.LogError($"[BaseBridgeExit] HandleDetectedBurn ({exitType}) faulted for re-taken burn {burnId}: {t.Exception?.InnerException?.Message}",
+                            "BaseBridgeExitWatchService.RetakeOpenBurns"),
+                        TaskContinuationOptions.OnlyOnFaulted);
+            }
+            return retaken;
         }
 
         /// <summary>Base blocks (about ten minutes) read again once when the path-audit rules begin; see <see cref="ConsumeRulesFlip"/>.</summary>
@@ -514,11 +623,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // caster, and a first poll read the whole stretch then, handed nothing on and moved past it (round 24). The
             // stretch is counted from where the cursor stood when the node last did not handle burns, so burns passed
             // over while it was not a caster (at start, or after losing its place) are read again too.
-            // Each open burn costs a look-up of the exits: pruned every few minutes, not on every range read.
+            // Each open burn costs a look-up of the exits: pruned every few minutes, not on every range read. The same
+            // pass hands back to consensus the open burns this caster no longer holds a round for (RetakeOpenBurns).
             var pruneNow = TimeUtil.GetTime();
             if (pruneNow - _openBurnsPrunedAt >= OpenBurnPruneSeconds)
             {
-                PruneOpenBurns(state, latest);
+                CheckOpenBurns(state, latest, pruneNow);
                 _openBurnsPrunedAt = pruneNow;
             }
             ConsumeRewind(state, Globals.IsBlockCaster && Globals.IsChainSynced);
@@ -654,7 +764,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         var txHash = burnId; // the burn's id: its transaction's hash, with its position when that holds several
 
                         // Kept for a restart until the chain redeems it, also when this read repeats one whose state was not saved.
-                        if (Globals.IsBlockCaster) NoteOpenBurn(state, txHash, (long)(log.BlockNumber?.Value ?? 0));
+                        if (Globals.IsBlockCaster) NoteOpenBurn(state, txHash, (long)(log.BlockNumber?.Value ?? 0),
+                            BurnExitConsensusService.BurnExitType.VfxPoolUnlock, (decimal)amount / 100_000_000M, burner, vfxDest);
 
                         if (BurnExitConsensusService.IsAlreadyProcessed(txHash, BurnExitConsensusService.BurnExitType.VfxPoolUnlock, (decimal)amount / 100_000_000M, burner, "", vfxDest))
                             continue;
@@ -707,7 +818,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     var txHash = burnId; // the burn's id: its transaction's hash, with its position when that holds several
 
                     // Kept for a restart until the chain redeems it, also when this read repeats one whose state was not saved.
-                    if (Globals.IsBlockCaster) NoteOpenBurn(state, txHash, (long)(log.BlockNumber?.Value ?? 0));
+                    if (Globals.IsBlockCaster) NoteOpenBurn(state, txHash, (long)(log.BlockNumber?.Value ?? 0),
+                        BurnExitConsensusService.BurnExitType.BtcExit, (decimal)amount / 100_000_000M, burner, btcDest);
 
                     if (BurnExitConsensusService.IsAlreadyProcessed(txHash, BurnExitConsensusService.BurnExitType.BtcExit, (decimal)amount / 100_000_000M, burner, btcDest, ""))
                         continue;
