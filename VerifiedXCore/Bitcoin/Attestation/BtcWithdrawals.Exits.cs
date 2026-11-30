@@ -66,13 +66,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             part.RequestHash == exit.ExitTxHash && part.RequestVfxHeight == exit.ExitVfxHeight;
 
         /// <summary>
-        /// The reference the signing ceremony uses for one vault's part of an exit (as the casters have always named it): the
-        /// burn's first 16 characters, and for one of several burns in a Base transaction its position too
-        /// (<see cref="Services.BaseBridgeService.BurnSigningPrefix"/>); without it the signers refused a positioned exit as
-        /// not canonical (#290).
+        /// The reference the signing ceremony uses for one vault's part of an exit. The tracker, the signing records, the
+        /// sessions and the pins all key on it, so it has to name one payment. An exit applied from
+        /// Globals.BridgeExitFullReferenceHeight is named by its whole burn id. An earlier one keeps the reference it has
+        /// been signed under (as the casters have always named it): the burn's first 16 characters, and for one of several
+        /// burns in a Base transaction its position too (<see cref="Services.BaseBridgeService.BurnSigningPrefix"/>);
+        /// without it the signers refused a positioned exit as not canonical (#290).
         /// </summary>
+        public static string ExitSigningReference(VBTCBridgeBtcExitState exit, string scUID) =>
+            ExitSigningReference(exit.BaseBurnTxHash, scUID, NamedByWholeBurn(exit));
+
+        /// <summary>As above for the exit state holds for a burn; the short reference when it holds none.</summary>
         public static string ExitSigningReference(string burnHash, string scUID) =>
-            $"{FROST.FrostSigningAuthorization.BtcExitPrefix}{Services.BaseBridgeService.BurnSigningPrefix(burnHash)}_{scUID[..Math.Min(8, scUID.Length)]}";
+            VBTCBridgeBtcExitState.GetByBurnHash(burnHash) is { } exit ? ExitSigningReference(exit, scUID) : ExitSigningReference(burnHash, scUID, wholeBurn: false);
+
+        private static string ExitSigningReference(string burnHash, string scUID, bool wholeBurn) =>
+            $"{FROST.FrostSigningAuthorization.BtcExitPrefix}{(wholeBurn ? (burnHash ?? "").Trim() : Services.BaseBridgeService.BurnSigningPrefix(burnHash))}_{scUID[..Math.Min(8, scUID.Length)]}";
+
+        /// <summary>Whether an exit's signing reference carries its whole burn id (<see cref="ExitSigningReference(VBTCBridgeBtcExitState, string)"/>).</summary>
+        public static bool NamedByWholeBurn(VBTCBridgeBtcExitState exit) => exit.ExitVfxHeight >= Globals.BridgeExitFullReferenceHeight;
 
         private static List<PoolUnlockAllocation> AllocationsOf(VBTCBridgeBtcExitState? exit)
         {

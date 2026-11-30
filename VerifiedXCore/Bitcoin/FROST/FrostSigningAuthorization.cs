@@ -155,7 +155,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     if (exit == null) return (false, exitReason);
                     if (exit.IsComplete) return (false, "Bridge exit already completed");
                     if (watchedKey == null && ExitNotSettled(exit) is { } exitUnsettled) return (false, exitUnsettled);
-                    if (!string.Equals(wrh, Attestation.BtcWithdrawals.ExitSigningReference(exit.BaseBurnTxHash, vaultUid), StringComparison.Ordinal))
+                    if (!string.Equals(wrh, Attestation.BtcWithdrawals.ExitSigningReference(exit, vaultUid), StringComparison.Ordinal))
                         return (false, NonCanonicalReference);
                     destination = exit.BtcDestination;
                     // Cap at THIS contract's share of the exit, never the whole exit amount.
@@ -677,6 +677,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return (null, 0, "Bridge exit reference contract prefix does not match the declared contract");
 
             var candidates = VBTCBridgeBtcExitState.FindByBurnHashPrefix(burnPrefix);
+            // An exit named by its whole burn id is not what a shorter reference names: a burn made to share an earlier
+            // exit's prefix is another payment under another reference.
+            if (Services.BaseBridgeService.CanonicalBurnId(burnPrefix) == null)
+                candidates = candidates.Where(e => !Attestation.BtcWithdrawals.NamedByWholeBurn(e)).ToList();
             if (candidates.Count == 0) return (null, 0, "No on-chain EXIT_TO_BTC record matches this bridge exit signing");
             if (candidates.Count > 1)
             {
@@ -706,7 +710,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             scUID = VaultOf(scUID);
             var (exit, _, _) = ResolveBtcExitForContract(reference, scUID, txid);
             if (exit == null) return theirs;
-            var burnPart = reference.Substring(BtcExitPrefix.Length).Split('_')[0];
+            // Every exit whose burn shares the short prefix: a record under the short reference and one under a whole
+            // burn id count as the same payment's when one burn part begins the other (FrostSignedWithdrawalEvidence.SamePayment).
+            var burnPart = Services.BaseBridgeService.BurnSigningPrefix(reference.Substring(BtcExitPrefix.Length).Split('_')[0]);
             foreach (var other in VBTCBridgeBtcExitState.FindByBurnHashPrefix(burnPart))
             {
                 if (VBTCBridgeBtcExitState.NormalizeBurn(other.BaseBurnTxHash) == VBTCBridgeBtcExitState.NormalizeBurn(exit.BaseBurnTxHash)) continue;

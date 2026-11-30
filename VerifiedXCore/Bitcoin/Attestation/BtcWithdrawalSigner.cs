@@ -206,7 +206,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
                 if (exit == null) return (false, "the bridge exit is not in state");
-                reference = BtcWithdrawals.ExitSigningReference(exit.BaseBurnTxHash, row.SmartContractUID);
+                reference = BtcWithdrawals.ExitSigningReference(exit, row.SmartContractUID);
                 destination = exit.BtcDestination;
                 amount = row.AmountSats / BtcAttestBalance.SatsPerBtc;
                 feeRate = row.FeeRate;

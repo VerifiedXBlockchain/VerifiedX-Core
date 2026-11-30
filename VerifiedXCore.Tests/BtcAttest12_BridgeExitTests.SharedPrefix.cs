@@ -123,5 +123,100 @@ namespace VerifiedXCore.Tests
             await BtcWithdrawalSigner.TickAsync(Signers[1].Address, pinB.PinnedAtVfxHeight + 4 * BtcWithdrawalSigner.TurnBlocks);
             Assert.Equal(new[] { pinB.Txid }, led);
         }
+
+        /// <summary>
+        /// From Globals.BridgeExitFullReferenceHeight an exit's reference carries its whole burn id, so no two exits share
+        /// one in any store keyed by it. An exit made before keeps its short reference, and a later burn made to share its
+        /// prefix is another payment under another reference: each is signed, and neither's record stands against the other.
+        /// </summary>
+        [Fact]
+        public async Task FromTheSwitchHeight_AnExitIsNamedByItsWholeBurn_AndAnEarlierExitKeepsItsReference()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 1_000_000);
+            await Deposit(vault.Script, 1_000_000);
+            var (burnA, burnB) = BurnsSharingAPrefix();
+            var lockA = await Lock(vault.Uid, 0.004M);
+            var lockB = await Lock(vault.Uid, 0.004M);
+
+            await Mine(Exit(burnA, BtcDest, (lockA, vault.Uid, 0.004M)));
+            Globals.BridgeExitFullReferenceHeight = Tip + 1;
+            await Mine(Exit(burnB, BtcDest, (lockB, vault.Uid, 0.004M)));
+            var pinA = Assert.Single(Part(burnA, vault.Uid).Pins);
+            var pinB = Assert.Single(Part(burnB, vault.Uid).Pins);
+            var txA = BtcTx.Parse(pinA.TxHex, Network.Main);
+            var txB = BtcTx.Parse(pinB.TxHex, Network.Main);
+
+            var referenceA = BtcWithdrawals.ExitSigningReference(Record(burnA), vault.Uid);
+            var referenceB = BtcWithdrawals.ExitSigningReference(Record(burnB), vault.Uid);
+            Assert.Equal($"btcexit_{burnA[..16]}_{vault.Uid[..8]}", referenceA);   // made before: as it has always been named
+            Assert.Equal($"btcexit_{burnB}_{vault.Uid[..8]}", referenceB);         // made from the height: the whole burn
+
+            // Each reference names its own exit with no transaction to tell them apart by.
+            Assert.Equal(burnA, FrostSigningAuthorization.ResolveBtcExitForContract(referenceA, vault.Uid).Exit?.BaseBurnTxHash);
+            Assert.Equal(burnB, FrostSigningAuthorization.ResolveBtcExitForContract(referenceB, vault.Uid).Exit?.BaseBurnTxHash);
+
+            var (signs, why) = FrostSigningAuthorization.Authorize(Announce(vault.Uid, vault.Script, referenceA, txA, Signers[2].Address));
+            Assert.True(signs, why);
+            (signs, why) = FrostSigningAuthorization.Authorize(Announce(vault.Uid, vault.Script, referenceB, txB, Signers[2].Address));
+            Assert.True(signs, why);
+            // The later exit is not signed under the short reference, nor the earlier one under its whole burn.
+            (signs, why) = FrostSigningAuthorization.Authorize(Announce(vault.Uid, vault.Script, referenceA, txB, Signers[2].Address));
+            Assert.False(signs, "an exit made from the height was signed under the short reference");
+            (signs, why) = FrostSigningAuthorization.Authorize(Announce(vault.Uid, vault.Script, $"btcexit_{burnB[..16]}_{vault.Uid[..8]}", txB, Signers[2].Address));
+            Assert.False(signs);
+            (signs, why) = FrostSigningAuthorization.Authorize(Announce(vault.Uid, vault.Script, $"btcexit_{burnA}_{vault.Uid[..8]}", txA, Signers[2].Address));
+            Assert.False(signs);
+            Assert.Equal(FrostSigningAuthorization.NonCanonicalReference, why);
+
+            // The two references read as spellings of one burn's prefix, so each exit's record is found under the other's
+            // reference; it is told apart by the transaction state holds for it.
+            Assert.True(FrostSignedWithdrawalEvidence.SamePayment(referenceA, referenceB));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, referenceA, pinA.Txid, pinA.Inputs));
+            var later = await FrostStartup.CheckPriorSignedTransactionAsync(vault.Uid, referenceB, pinB.Txid, pinB.Inputs);
+            Assert.True(later.Ok, later.Reason);
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, referenceB, pinB.Txid, pinB.Inputs));
+            var earlier = await FrostStartup.CheckPriorSignedTransactionAsync(vault.Uid, referenceA, pinA.Txid, pinA.Inputs);
+            Assert.True(earlier.Ok, earlier.Reason);
+
+            var led = new List<string>();
+            BtcWithdrawalSigner.SignAndBroadcast = (row, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
+            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            await BtcWithdrawalSigner.TickAsync(Signers[1].Address, System.Math.Max(pinA.PinnedAtVfxHeight, pinB.PinnedAtVfxHeight) + 4 * BtcWithdrawalSigner.TurnBlocks);
+            Assert.Equal(new[] { pinA.Txid, pinB.Txid }.OrderBy(t => t), led.OrderBy(t => t));
+        }
+
+        /// <summary>Every kind of payment a vault's signers are asked for, made from the height: no two share a reference.</summary>
+        [Fact]
+        public async Task FromTheSwitchHeight_NoTwoPaymentsOfAVaultShareAReference()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            foreach (var _ in Enumerable.Range(0, 4)) await Deposit(vault.Script, 1_000_000);
+            Globals.BridgeExitFullReferenceHeight = Tip + 1;
+
+            var (burnA, burnB) = BurnsSharingAPrefix();
+            var baseTx = burnA[..16] + NewBurn()[16..];                                   // two burns of one Base transaction, same prefix again
+            var burns = new[] { burnA, burnB, $"{baseTx}:0", $"{baseTx}:1" };
+            foreach (var burn in burns)
+                await Mine(Exit(burn, BtcDest, (await Lock(vault.Uid, 0.002M), vault.Uid, 0.002M)));
+            var withdrawal = await Mine(Request(vault.Uid, 0.0003M));
+
+            var references = burns.Select(b => BtcWithdrawals.ExitSigningReference(Record(b), vault.Uid)).Append(withdrawal.Hash).ToList();
+            Assert.Equal(references.Count, references.Distinct(System.StringComparer.OrdinalIgnoreCase).Count());
+            // And each names its own exit, whatever the others are.
+            foreach (var burn in burns)
+            {
+                var (exit, _, reason) = FrostSigningAuthorization.ResolveBtcExitForContract(BtcWithdrawals.ExitSigningReference(Record(burn), vault.Uid), vault.Uid);
+                Assert.True(exit != null, reason);
+                Assert.Equal(burn, exit!.BaseBurnTxHash);
+                var pin = Assert.Single(Part(burn, vault.Uid).Pins);
+                var (signs, why) = FrostSigningAuthorization.Authorize(Announce(vault.Uid, vault.Script, BtcWithdrawals.ExitSigningReference(Record(burn), vault.Uid), BtcTx.Parse(pin.TxHex, Network.Main), Signers[2].Address));
+                Assert.True(signs, why);
+            }
+            // Two references of one transaction's burns are not read as one payment's (their positions differ).
+            Assert.False(FrostSignedWithdrawalEvidence.SamePayment(references[2], references[3]));
+        }
     }
 }
