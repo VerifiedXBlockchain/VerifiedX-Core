@@ -72,6 +72,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string Detail { get; set; } = "";
         /// <summary>On <see cref="FrostCeremonyFailureCode.Round2SharesWithheld"/>: who committed in Round 1 and gave no share.</summary>
         public List<string> Withholders { get; set; } = new();
+
+        /// <summary>
+        /// Holders that were asked and had not answered when the ceremony went on without them (its start, or its
+        /// Round 1). Not an accusation: the leader leaves them out of the inputs it signs next.
+        /// </summary>
+        public List<string> SlowHolders { get; set; } = new();
         /// <summary>On <see cref="FrostCeremonyFailureCode.Round2InvalidShares"/>: who gave a share that does not verify.</summary>
         public List<string> InvalidShareHolders { get; set; } = new();
 
