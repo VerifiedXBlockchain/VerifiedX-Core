@@ -492,7 +492,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 Retakes.TryRemove(gone, out _);
             if (!HandlesBurnsNow()) return retaken;
 
-            foreach (var burn in state.OpenBurns.ToList()) // oldest first, as they were read
+            // Oldest first by the Base block each was read in: a range's pool-unlock burns are kept before its Bitcoin exits.
+            foreach (var burn in state.OpenBurns.OrderBy(b => b.BaseBlock).ToList())
             {
                 if (retaken.Count >= MaxRetakesPerPass) break;
                 if (burn.ExitType is not { } exitType || !burn.CanBeRetaken) continue; // kept before its fields were: see OpenBridgeBurn

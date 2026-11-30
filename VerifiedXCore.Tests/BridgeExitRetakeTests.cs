@@ -301,6 +301,23 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void APassWithMoreBurnsThanItTakes_HandsBackTheOldestOnBaseFirst()
+        {
+            var state = new BridgeExitSyncState();
+            // Kept newest first, as a range's pool-unlock burns are kept before its Bitcoin exits.
+            var burns = Enumerable.Range(0, BaseBridgeExitWatchService.MaxRetakesPerPass + 2)
+                .Select(i => (Block: Latest - 1_000 - i, Type: i % 2 == 0 ? BurnExitType.VfxPoolUnlock : BurnExitType.BtcExit))
+                .Select((b, i) => (Id: Open(state, 200 + i, b.Type, b.Block), b.Block))
+                .ToList();
+            var oldestFirst = burns.OrderBy(b => b.Block).Select(b => b.Id).ToList();
+
+            var firstPass = BaseBridgeExitWatchService.CheckOpenBurns(state, Latest, TimeUtil.GetTime());
+
+            Assert.Equal(oldestFirst.Take(BaseBridgeExitWatchService.MaxRetakesPerPass), firstPass);
+            foreach (var b in firstPass) RoundRan(b);
+        }
+
+        [Fact]
         public void ABurnIsHandedBackAtMostOnceAPass_AndAPassHandsBackABoundedNumber()
         {
             var state = new BridgeExitSyncState();
