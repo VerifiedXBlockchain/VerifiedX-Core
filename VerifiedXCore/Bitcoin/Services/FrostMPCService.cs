@@ -1193,6 +1193,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Phase 3: Signing Round 2 - Signature shares
                 var committed = asked.Where(v => round1Nonces.ContainsKey(v.ValidatorAddress)).ToList();
+                // A holder that took the start and is not in the commitment set is sent no Round 2: it is told the session
+                // is over, or the session it opened would keep one of this leader's places there until it lapsed.
+                var leftOut = asked.Where(v => !round1Nonces.ContainsKey(v.ValidatorAddress)).ToList();
+                if (leftOut.Count > 0 && !string.IsNullOrEmpty(startSignature)) _ = BroadcastSigningAbort(sessionId, leaderAddress, startTimestamp, startSignature, leftOut);
                 var round2Shares = await CollectSigningRound2Shares(sessionId, committed, round1Nonces, leaderAddress, startTimestamp, startSignature, cancel);
                 // Only the holders in the commitment set sign this session: a share from one whose commitment was not
                 // taken has nothing to aggregate against, and is not counted.

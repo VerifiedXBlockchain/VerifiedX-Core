@@ -18,7 +18,7 @@ namespace VerifiedXCore.Utilities
         /// <param name="counts">Whether an answer is one of the <paramref name="enough"/> the caller needs (a refusal is an answer, and does not count).</param>
         /// <param name="enough">How many counting answers end the wait early. At least the number of peers waits for every one of them.</param>
         /// <param name="perPeer">The longest any peer is waited for.</param>
-        /// <param name="grace">How much longer the peers that have not answered get once enough have.</param>
+        /// <param name="grace">How much longer the peers that have not answered get once enough have, never past <paramref name="perPeer"/>.</param>
         public static async Task<IReadOnlyDictionary<TPeer, TAnswer>> AskAsync<TPeer, TAnswer>(
             IEnumerable<TPeer> peers, Func<TPeer, CancellationToken, Task<TAnswer>> ask, Func<TAnswer, bool> counts,
             int enough, TimeSpan perPeer, TimeSpan grace, CancellationToken cancel = default) where TPeer : notnull
@@ -46,9 +46,11 @@ namespace VerifiedXCore.Utilities
             Dictionary<TPeer, TAnswer> inTime;
             try
             {
-                var first = await Task.WhenAny(everyone, haveEnough.Task, Task.Delay(perPeer, open.Token)).ConfigureAwait(false);
+                var deadline = Task.Delay(perPeer, open.Token);
+                var first = await Task.WhenAny(everyone, haveEnough.Task, deadline).ConfigureAwait(false);
+                // The grace runs inside the deadline: no peer is waited for longer than perPeer, whenever enough came.
                 if (first == haveEnough.Task && !everyone.IsCompleted)
-                    await Task.WhenAny(everyone, Task.Delay(grace, open.Token)).ConfigureAwait(false);
+                    await Task.WhenAny(everyone, Task.Delay(grace, open.Token), deadline).ConfigureAwait(false);
             }
             finally
             {

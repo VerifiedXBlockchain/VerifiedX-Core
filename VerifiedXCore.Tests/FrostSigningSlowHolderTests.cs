@@ -150,6 +150,13 @@ namespace VerifiedXCore.Tests
             Assert.False(handler.Asked("xNone", "/frost/sign/share/"));
             Assert.True(handler.Asked("xA", "/frost/sign/round2/"));
             Assert.True(handler.Asked("xB", "/frost/sign/round2/"));
+
+            // It took the start and gets no Round 2: it is told the session is over before Round 2 goes out, so the
+            // session it opened keeps none of the leader's places there.
+            var seen = handler.Seen.ToList();
+            var told = seen.FindIndex(x => x.Holder == "xNone" && x.Path.StartsWith("/frost/sign/abort"));
+            var round2 = seen.FindIndex(x => x.Path.StartsWith("/frost/sign/round2/"));
+            Assert.True(told >= 0 && told < round2, $"abort at {told}, Round 2 at {round2}");
         }
 
         [Fact]
@@ -180,6 +187,17 @@ namespace VerifiedXCore.Tests
             answers = await PeerAsk.AskAsync(new[] { 0, 1, 3 }, Ask, a => true, enough: 3, perPeer: TimeSpan.FromMilliseconds(400), grace: TimeSpan.FromSeconds(30));
             Assert.InRange(watch.Elapsed, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(10));
             Assert.Equal(new[] { 0, 1 }, answers.Keys.OrderBy(k => k));
+
+            // The grace runs inside the deadline: enough coming just before it does not add the grace on top.
+            async Task<string> Late(int peer, CancellationToken ct)
+            {
+                await Task.Delay(peer == 0 ? 300 : Timeout.Infinite, ct);
+                return "late";
+            }
+            watch.Restart();
+            answers = await PeerAsk.AskAsync(new[] { 0, 1 }, Late, a => true, enough: 1, perPeer: TimeSpan.FromMilliseconds(600), grace: TimeSpan.FromSeconds(30));
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"waited {watch.Elapsed.TotalSeconds:0.0} s");
+            Assert.Equal(new[] { 0 }, answers.Keys);
 
             // An answer that does not count does not end the wait early.
             watch.Restart();

@@ -632,6 +632,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         .ToList()
                 };
 
+                var slowSoFar = new HashSet<string>(StringComparer.Ordinal);
                 // FIND-020 Fix: Sign each input individually with its own BIP341 sighash.
                 // Each input has a unique sighash because the input index is part of the BIP341 preimage.
                 for (int i = 0; i < unsignedTx.Inputs.Count; i++)
@@ -676,6 +677,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         txContext: txContext);
 
                     validators = WithoutSlowHolders(validators, ceremonyOutcome.SlowHolders, scUID);
+                    // An attempt that fails at a later input names the holders that were slow for any input before it
+                    // too, so the next attempt does not ask them again.
+                    slowSoFar.UnionWith(ceremonyOutcome.SlowHolders);
+                    ceremonyOutcome.SlowHolders = slowSoFar.ToList();
 
                     if (!ceremonyOutcome.Success)
                     {
