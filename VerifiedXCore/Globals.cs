@@ -430,7 +430,7 @@ namespace VerifiedXCore
         /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long WithdrawalOwnScriptAttributionHeight = long.MaxValue;
-        public const long WithdrawalOwnScriptAttributionTestnetHeight = long.MaxValue;
+        public const long WithdrawalOwnScriptAttributionTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a voided part of a bridge exit gives its locks back for use, as an expired exit does, instead
@@ -517,7 +517,7 @@ namespace VerifiedXCore
         /// until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long VaultLedgerHeight = long.MaxValue;
-        public const long VaultLedgerTestnetHeight = long.MaxValue;
+        public const long VaultLedgerTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a vBTC V2 bridge pool unlock credits its VfxCreditAddress, a VFX address, and a block refuses one
@@ -528,7 +528,7 @@ namespace VerifiedXCore
         /// testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long PoolUnlockCreditsAddressHeight = long.MaxValue;
-        public const long PoolUnlockCreditsAddressTestnetHeight = long.MaxValue;
+        public const long PoolUnlockCreditsAddressTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a block refuses a bridge exit or pool unlock that draws on a lock of a vault whose Bitcoin key
@@ -538,7 +538,7 @@ namespace VerifiedXCore
         /// testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long BridgeAllocationsSignableHeight = long.MaxValue;
-        public const long BridgeAllocationsSignableTestnetHeight = long.MaxValue;
+        public const long BridgeAllocationsSignableTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a block refuses a vBTC V2 bridge lock whose EvmDestination is not "0x" and 40 hex digits, or is
@@ -547,7 +547,7 @@ namespace VerifiedXCore
         /// activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long BridgeLockEvmAddressHeight = long.MaxValue;
-        public const long BridgeLockEvmAddressTestnetHeight = long.MaxValue;
+        public const long BridgeLockEvmAddressTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a vBTC V2 bridge lock is at least VBTCService.MinBridgeLockPartSats, the smallest part a vault
@@ -558,7 +558,7 @@ namespace VerifiedXCore
         /// Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long BridgeLockPartMinimumHeight = long.MaxValue;
-        public const long BridgeLockPartMinimumTestnetHeight = long.MaxValue;
+        public const long BridgeLockPartMinimumTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a bridge exit to Bitcoin carries its Allocations as a JSON array of at least one allocation, and
@@ -569,7 +569,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long BridgeAllocationsArrayHeight = long.MaxValue;
-        public const long BridgeAllocationsArrayTestnetHeight = long.MaxValue;
+        public const long BridgeAllocationsArrayTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a pinned bridge exit part whose Bitcoin fee the rule can raise no further (the next doubling
@@ -583,7 +583,7 @@ namespace VerifiedXCore
         /// testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long ExitPartTakeoverHeight = long.MaxValue;
-        public const long ExitPartTakeoverTestnetHeight = long.MaxValue;
+        public const long ExitPartTakeoverTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a Base burn for a Bitcoin exit that VFX cannot pay (below BtcWithdrawals.MinExitPartSats) is
@@ -594,7 +594,7 @@ namespace VerifiedXCore
         /// Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long BridgeBurnRefundHeight = long.MaxValue;
-        public const long BridgeBurnRefundTestnetHeight = long.MaxValue;
+        public const long BridgeBurnRefundTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height the least payout a holder names on Base (burnForBTCExitWithMinPayout's BTCExitMinPayout) is part
@@ -607,7 +607,7 @@ namespace VerifiedXCore
         /// GlobalsNetworkHeights.
         /// </summary>
         public static long ExitMinPayoutHeight = long.MaxValue;
-        public const long ExitMinPayoutTestnetHeight = long.MaxValue;
+        public const long ExitMinPayoutTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height an exit records the Base address that burned (BaseBurner, bound by the exit votes and checked
@@ -621,7 +621,7 @@ namespace VerifiedXCore
         /// value in GlobalsNetworkHeights.
         /// </summary>
         public static long ExitPartRefundHeight = long.MaxValue;
-        public const long ExitPartRefundTestnetHeight = long.MaxValue;
+        public const long ExitPartRefundTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
@@ -898,7 +898,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long BridgeVotesBoundToAttemptHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long BridgeVotesBoundToAttemptTestnetHeight = long.MaxValue;
+        public const long BridgeVotesBoundToAttemptTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a transaction's Amount and Fee each have one accepted spelling, the shortest decimal with at
@@ -983,7 +983,7 @@ namespace VerifiedXCore
         /// GlobalsNetworkHeights.
         /// </summary>
         public static long PlonkKeyBoundRulesHeight = long.MaxValue;
-        public const long PlonkKeyBoundRulesTestnetHeight = long.MaxValue;
+        public const long PlonkKeyBoundRulesTestnetHeight = 261_100L;
 
         /// <summary>
         /// From this height a transaction's Data is read by one strict reader, Utilities.ConsensusData: a name used twice

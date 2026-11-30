@@ -146,7 +146,7 @@ namespace VerifiedXCore
         /// <see cref="BaseCasterCatchUpHeight"/> on the live testnet: unset until the release that carries it, then the first
         /// epoch boundary (a multiple of 7,200) a couple of days past the tip, so the contract's signers upgrade first.
         /// </summary>
-        public const long BaseCasterCatchUpTestnetHeight = long.MaxValue;
+        public const long BaseCasterCatchUpTestnetHeight = 266_400L;
 
         /// <summary>
         /// <see cref="BaseCasterCatchUpHeight"/> on a custom testnet: an epoch boundary (5 x 7,200) ahead of Marigold's tip when
