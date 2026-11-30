@@ -234,6 +234,31 @@ namespace VerifiedXCore.Services
             ResetStreak(keepStatus: true);
         }
 
+        /// <summary>
+        /// Why a reorg onto <paramref name="remote"/> must not cross a ratified election this node's branch is under
+        /// (VreeElection.CrossingRefusal), or null. From the membership chain's start the records are the ones this branch's
+        /// blocks carry (MembershipChain), and below the chain's anchor the ones this node holds that the anchor chains back
+        /// to. Before the start, this node's records decide, as every other committee read there. The newest record this node
+        /// held used to decide from the start too: one no block carried, one that expired or one of an older history, so two
+        /// honest nodes with the same blocks made opposite choices.
+        /// </summary>
+        internal static string? CrossingRefusalAt(long divergenceHeight, long tipHeight, Block remote)
+        {
+            var chain = MembershipChain.ChainAt(tipHeight + 1);
+            if (chain == null || chain.Count == 0)
+                return VreeElection.CrossingRefusal(CasterMembershipStore.GetCurrent(), divergenceHeight, tipHeight, remote, CasterMembershipStore.GetBySeq);
+            var bySeq = new Dictionary<long, CasterMembershipRecord>();
+            foreach (var r in chain) bySeq[r.RecordSeq] = r; // the last at a seq is the one in force
+            for (var above = chain[0]; above.RecordSeq > 0 && above.EffectiveFromHeight >= divergenceHeight;)
+            {
+                var held = CasterMembershipStore.GetBySeq(above.RecordSeq - 1);
+                if (held == null || !string.Equals(held.RecordHash, above.PrevRecordHash, StringComparison.OrdinalIgnoreCase)) break;
+                bySeq[held.RecordSeq] = held;
+                above = held;
+            }
+            return VreeElection.CrossingRefusal(chain[^1], divergenceHeight, tipHeight, remote, seq => bySeq.TryGetValue(seq, out var r) ? r : null);
+        }
+
         /// <summary>Pure: the order in which majority peers are tried as the reference — casters first, then the rest.</summary>
         internal static List<string> ReferenceOrder(IEnumerable<string> majorityPeers, HashSet<string> casterIps) =>
             majorityPeers.Distinct().OrderByDescending(ip => casterIps.Contains(ip)).ToList();
@@ -260,7 +285,7 @@ namespace VerifiedXCore.Services
             };
 
             // No path, whatever the depth or the majority, crosses a ratified election record for a branch without one.
-            if (VreeElection.CrossingRefusal(CasterMembershipStore.GetCurrent(), divergenceHeight, myTip.Height, remoteBlock, CasterMembershipStore.GetBySeq) is { } crossing)
+            if (CrossingRefusalAt(divergenceHeight, myTip.Height, remoteBlock) is { } crossing)
             {
                 LogUtility.Log($"[{caller}] FORK-CHOICE: refusing the reorg — {crossing}.", "ForkDetection");
                 LastRecoveryResult = "local-wins";
@@ -436,7 +461,7 @@ namespace VerifiedXCore.Services
         private static HashSet<string> CasterIps()
         {
             var committee = CasterMembershipStore.GetCommitteeForHeight(Globals.LastBlock.Height + 1);
-            return CasterIpsFor(committee, Globals.BlockCasters.ToList(), CasterMembershipStore.GetCurrent()?.Casters);
+            return CasterIpsFor(committee, Globals.BlockCasters.ToList(), CasterMembershipStore.GetForHeight(Globals.LastBlock.Height + 1)?.Casters); // the committee's own record
         }
 
         /// <summary>Pure: live casters' IPs, restricted to committee members (plus the record's own PeerIPs) when a committee exists.</summary>
