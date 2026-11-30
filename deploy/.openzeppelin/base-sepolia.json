@@ -25,6 +25,11 @@
       "address": "0x9a922F72d5F3c51690C76eACaeBB25258e71b538",
       "txHash": "0xc7e16711151f4f68415c2f08a26fd27f7ad37b4dd81315a891466056367e35af",
       "kind": "uups"
+    },
+    {
+      "address": "0x08f21A694e3Bd1daBC3Ba26Ef8177A410Be6f562",
+      "txHash": "0xd189a32acab1c7790c5ddf08140a7c20d02c10f47006879dfbbfda731394cb34",
+      "kind": "uups"
     }
   ],
   "impls": {
