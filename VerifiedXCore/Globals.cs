@@ -624,6 +624,18 @@ namespace VerifiedXCore
         public const long ExitPartRefundTestnetHeight = 261_100L;
 
         /// <summary>
+        /// From this height (with <see cref="ExitPartRefundHeight"/>, whose recorded burner it needs) two more parts of an exit
+        /// that is paying (another part paid, pinned or refunded) are refunded to the exit's burner, as a part refunded by rule
+        /// is (VBTCBridgeRefundState "{burn}#{vault}", EXIT_PART_UNPAID): a part closed void as never payable (its destination
+        /// is an address of its own vault), when it is closed; and a part never pinned that is still waiting past the exit's
+        /// window, after one more try on its vault's free coins. An exit with a part refunded by rule is never failed by
+        /// rule. Below it such parts give their locks back unrefunded, or wait for good. A consensus change to apply. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitPartUnpaidRefundHeight = long.MaxValue;
+        public const long ExitPartUnpaidRefundTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// A bridge exit applied at or after this height is named to its vaults' signers by its whole burn id
         /// ("btcexit_{burn id}_{vault}"); an earlier one keeps the burn's first 16 characters, which two burns can share
         /// (BtcWithdrawals.ExitSigningReference). No block or transaction changes meaning, but a signer gives a share only
