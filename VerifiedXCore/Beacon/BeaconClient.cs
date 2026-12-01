@@ -330,6 +330,8 @@ namespace VerifiedXCore.Beacon
 
             using (var client = Globals.HttpClientFactory.CreateClient())
             {
+                // A file upload: it keeps the time it has always had, not the factory's limit for a short request.
+                client.Timeout = TimeSpan.FromSeconds(100);
                 try
                 {
                     // Create a new MultipartFormDataContent

@@ -255,6 +255,27 @@ namespace VerifiedXCore.Tests
             await AssertThePeerWasAskedAndNothingWentElsewhere();
         }
 
+        /// <summary>
+        /// A client made by the node's factory has the node's own limit for a request. With the HTTP library's default a
+        /// call site that set no limit waited 100 seconds for a node or a service that took the request and did not answer.
+        /// A call site that sets its own limit keeps it.
+        /// </summary>
+        [Fact]
+        public void AClientFromTheFactory_HasTheNodesLimitForARequest_UnlessItsCallSiteSetsAnother()
+        {
+            Assert.Equal(TimeSpan.FromSeconds(30), NodeHttp.FactoryClientTimeout);
+            var factory = StartupClients();
+            using var plain = factory.CreateClient();
+            using var outside = factory.CreateClient(NodeHttp.OutsideService);
+            Assert.Equal(NodeHttp.FactoryClientTimeout, plain.Timeout);
+            Assert.Equal(NodeHttp.FactoryClientTimeout, outside.Timeout);
+
+            outside.Timeout = TimeSpan.FromMinutes(10);                                // as the release download does
+            Assert.Equal(TimeSpan.FromMinutes(10), outside.Timeout);
+            using var next = factory.CreateClient(NodeHttp.OutsideService);
+            Assert.Equal(NodeHttp.FactoryClientTimeout, next.Timeout);                 // and the next client is not left with it
+        }
+
         [Fact]
         public async Task AValidatorApiPost_EndsAtThePeerItWasSentTo()
         {
