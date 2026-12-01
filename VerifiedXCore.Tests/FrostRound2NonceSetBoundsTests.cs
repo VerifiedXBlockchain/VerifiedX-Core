@@ -24,7 +24,8 @@ namespace VerifiedXCore.Tests
     public class FrostRound2NonceSetBoundsTests : IDisposable
     {
         private const string Peer = "xValidatorPeer";
-        private const string MyCommitment = "{\"header\":{\"version\":0,\"ciphersuite\":\"FROST-secp256k1-SHA256-TR-v1\"},\"hiding\":\"aa\",\"binding\":\"bb\"}";
+        private static readonly string MyCommitment = FrostSigningMalformedCommitmentTests.Commitment();
+        private static readonly string PeerCommitment = FrostSigningMalformedCommitmentTests.Commitment();
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly Block _priorLastBlock = Globals.LastBlock;
@@ -115,9 +116,24 @@ namespace VerifiedXCore.Tests
         public async Task ASetOfTheHonestShape_IsJudgedAsBefore()
         {
             // Its own commitment substituted: refused by the existing check, not by the bound.
-            var (code, body, session) = await Round2(JsonConvert.SerializeObject(new Dictionary<string, string> { [_me] = MyCommitment.Replace("aa", "ee"), [Peer] = MyCommitment }));
+            var (code, body, session) = await Round2(JsonConvert.SerializeObject(new Dictionary<string, string> { [_me] = FrostSigningMalformedCommitmentTests.Commitment(), [Peer] = PeerCommitment }));
             Assert.Equal(System.Net.HttpStatusCode.Forbidden, code);
             Assert.Contains("own commitment unchanged", body);
+            Assert.False(session.NonceConsumed);
+        }
+        /// <summary>
+        /// RFC 9591 section 5.2: a signer aborts when a commitment of the set does not deserialize. One that is not JSON, or
+        /// is JSON but not the library's commitment, was skipped and the share made over the rest, which fits no set the
+        /// leader aggregates: the ceremony then failed with nobody named. The set is refused, and the nonce kept.
+        /// </summary>
+        [Theory]
+        [InlineData("not json at all")]
+        [InlineData("{\"header\":{\"version\":0,\"ciphersuite\":\"FROST-secp256k1-SHA256-TR-v1\"},\"hiding\":\"aa\",\"binding\":\"bb\"}")]
+        public async Task ASetWithAnEntryThatIsNotACommitment_IsRefused_AndTheNonceStaysUnconsumed(string notACommitment)
+        {
+            var (code, body, session) = await Round2(JsonConvert.SerializeObject(new Dictionary<string, string> { [_me] = MyCommitment, [Peer] = notACommitment }));
+            Assert.Equal(System.Net.HttpStatusCode.BadRequest, code);
+            Assert.Contains($"entry for {Peer} that is not a commitment", body);
             Assert.False(session.NonceConsumed);
         }
     }

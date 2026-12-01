@@ -1106,8 +1106,10 @@ namespace VerifiedXCore.Bitcoin.Services
             FrostSigningTxContext? txContext = null)
         {
             var slow = new List<string>();
-            var outcome = await CoordinateSigningCeremony(messageHash, scUID, validators, threshold, ceremonyId, coordinatorAddress, withdrawalRequestHash, preSignedAuth, inputIndex, txContext, slow);
+            var unreadable = new List<string>();
+            var outcome = await CoordinateSigningCeremony(messageHash, scUID, validators, threshold, ceremonyId, coordinatorAddress, withdrawalRequestHash, preSignedAuth, inputIndex, txContext, slow, unreadable);
             outcome.SlowHolders = slow.Distinct(StringComparer.Ordinal).ToList();
+            outcome.UnreadableCommitmentHolders = unreadable.Distinct(StringComparer.Ordinal).ToList();
             return outcome;
         }
 
@@ -1133,7 +1135,8 @@ namespace VerifiedXCore.Bitcoin.Services
             PreSignedLeaderAuth? preSignedAuth,
             int inputIndex,
             FrostSigningTxContext? txContext,
-            List<string> slow)
+            List<string> slow,
+            List<string> unreadableSoFar)
         {
             if (!FrostLibraryGate.Ready)
                 return new FrostCeremonyOutcome { FailureCode = FrostCeremonyFailureCode.LibraryUnavailable, Detail = FrostLibraryGate.Unavailable, InputIndex = inputIndex };
@@ -1200,15 +1203,22 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 // Phase 2: Signing Round 1 - Nonce commitments
-                var (round1Nonces, withoutNonce) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel);
+                var (round1Nonces, withoutNonce, unreadable) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel);
                 slow.AddRange(withoutNonce);
+                // A holder that answered with something that is not a commitment is named, and left out of what is signed
+                // next as a slow one is: unnamed, it was asked again every attempt and every attempt failed with nobody named.
+                slow.AddRange(unreadable);
+                unreadableSoFar.AddRange(unreadable);
+                if (unreadable.Count > 0)
+                    LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=r1 not-a-commitment=[{string.Join(",", unreadable)}]", "FrostMPCService.CoordinateSigningCeremony");
                 if (round1Nonces == null || round1Nonces.Count < requiredCount)
                 {
                     var got = round1Nonces?.Count ?? 0;
                     LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=r1 ok={got}/{requiredCount}/{validators.Count} code={FrostCeremonyFailureCode.Round1InsufficientNonces}", "FrostMPCService.CoordinateSigningCeremony");
                     AbortCeremony();
                     return FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.Round1InsufficientNonces, sessionId,
-                        "insufficient nonce commitments", got, requiredCount, validators.Count, null, inputIndex);
+                        unreadable.Count > 0 ? $"insufficient nonce commitments; not a commitment from: {string.Join(", ", unreadable)}" : "insufficient nonce commitments",
+                        got, requiredCount, validators.Count, null, inputIndex);
                 }
 
                 // Phase 3: Signing Round 2 - Signature shares
@@ -1500,7 +1510,7 @@ namespace VerifiedXCore.Bitcoin.Services
             catch { return false; }
         }
 
-        private static async Task<(Dictionary<string, string>? Nonces, List<string> Unanswered)> CollectSigningRound1Nonces(
+        private static async Task<(Dictionary<string, string>? Nonces, List<string> Unanswered, List<string> Unreadable)> CollectSigningRound1Nonces(
             string sessionId,
             List<VBTCValidator> validators,
             int enough,
@@ -1515,7 +1525,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // FIND-015 Fix: Use actual server response format
                 // Server GET /frost/sign/round1/{sessionId} returns {Success, SessionId, Nonces: {addr:data}, ...}
                 // The commitment set is the holders that answer in time: once enough have, the rest get a short grace.
-                var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync<VBTCValidator, string?>(validators, async (validator, ct) =>
+                var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync<VBTCValidator, (string? Commitment, bool Unreadable)>(validators, async (validator, ct) =>
                 {
                     try
                     {
@@ -1538,7 +1548,10 @@ namespace VerifiedXCore.Bitcoin.Services
                                 // One the library cannot read is no commitment: sent on, every other holder had to
                                 // refuse the set and was named for withholding its share.
                                 if (IsSigningCommitment(data))
-                                    return data;
+                                    return (data, false);
+                                // It answered for itself with something else: that holder is named, not taken for slow.
+                                if (data != null)
+                                    return (null, true);
                             }
                         }
                     }
@@ -1547,19 +1560,20 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         LogUtility.Log($"[FROST MPC] Failed to collect nonce from {validator.ValidatorAddress}: {ex.Message}", "FrostMPCService.CollectSigningRound1Nonces");
                     }
-                    return null;
-                }, commitment => commitment != null, enough, SigningPeerDeadline, SigningGrace, cancel);
+                    return (null, false);
+                }, answer => answer.Commitment != null, enough, SigningPeerDeadline, SigningGrace, cancel);
 
-                var nonceResult = answers.Where(a => a.Value != null).ToDictionary(a => a.Key.ValidatorAddress, a => a.Value!);
+                var nonceResult = answers.Where(a => a.Value.Commitment != null).ToDictionary(a => a.Key.ValidatorAddress, a => a.Value.Commitment!);
                 var unanswered = validators.Where(v => !answers.ContainsKey(v)).Select(v => v.ValidatorAddress).ToList();
+                var unreadable = answers.Where(a => a.Value.Unreadable).Select(a => a.Key.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal).ToList();
                 LogUtility.Log($"[FROST MPC] Collected {nonceResult.Count}/{validators.Count} nonces", "FrostMPCService.CollectSigningRound1Nonces");
-                return (nonceResult.Count > 0 ? nonceResult : null, unanswered);
+                return (nonceResult.Count > 0 ? nonceResult : null, unanswered, unreadable);
             }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Nonce collection error: {ex.Message}", "FrostMPCService.CollectSigningRound1Nonces");
-                return (null, new List<string>());
+                return (null, new List<string>(), new List<string>());
             }
         }
 
