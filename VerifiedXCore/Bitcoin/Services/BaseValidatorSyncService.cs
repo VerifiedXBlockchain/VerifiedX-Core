@@ -161,6 +161,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (null, "Not the caster change this node computes for the epoch");
                 // A caster left out of the additions waits an epoch: only a member collecting signatures leaves one out.
                 if (targets.Length < casterPlan.Add.Count && !RequestedByMember(req, view)) return (null, PartOfTheAdditionsReason);
+                if (targets.Length < casterPlan.Add.Count
+                    && await LeftOutRefusalAsync(action, casterPlan.Add, targets, removing, epoch, view,
+                        VbtcbTypedData.UpdateCastersDigest(casterPlan.Add.ToArray(), removing, epoch, view.AdminNonce, chainId, BaseBridgeService.ContractAddress)) is { } casterLeftOut)
+                    return (null, casterLeftOut);
                 var castersAfter = view.CasterList.Count - removing.Length + targets.Length;
                 if (castersAfter < BaseSignerSetPolicy.MinCasters || castersAfter > BaseSignerSetPolicy.MaxCasters)
                     return (null, "The caster change would leave the contract outside 3 to 10 casters");
@@ -189,6 +193,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!InPlanOrder(targets, plan.Adds)) return (null, "Not an addition this node computes for the epoch");
                 // A validator left out of the additions waits an epoch: only a member collecting signatures leaves one out.
                 if (targets.Length < plan.Adds.Count && !RequestedByMember(req, view)) return (null, PartOfTheAdditionsReason);
+                if (targets.Length < plan.Adds.Count
+                    && await LeftOutRefusalAsync(action, plan.Adds, targets, null, epoch, view,
+                        VbtcbTypedData.AddValidatorsDigest(plan.Adds.ToArray(), epoch, view.AdminNonce, chainId, BaseBridgeService.ContractAddress)) is { } leftOutSigns)
+                    return (null, leftOutSigns);
                 if (!asMember && !targets.Contains(myBase, StringComparer.OrdinalIgnoreCase))
                     return (null, "Only a validator or caster on the contract, or one being added, signs an addition");
                 if (asMember && BaseSignerSignLog.WentThrough(BaseBridgeService.ContractAddress, epoch, view.Validators, view.Validators))
@@ -394,6 +402,62 @@ namespace VerifiedXCore.Bitcoin.Services
             await SubmitAsync("cancelPending", new object[] { sigs.Values.Select(HexBytes).ToList() });
         }
 
+        /// <summary>Where each validator and caster, on the contract or joining it, is asked: by Base address, lowercase.</summary>
+        private static Dictionary<string, string> AddressesOf(BaseBridgeService.SignerView view, long epoch, long tip)
+        {
+            var ipOf = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
+                .Select(v => (Base: BaseSignerSetPolicy.BaseAddressOf(v.FrostPublicKey).ToLowerInvariant(), v.IPAddress))
+                .Where(x => x.Base.Length > 0 && !string.IsNullOrEmpty(x.IPAddress))
+                .GroupBy(x => x.Base).ToDictionary(g => g.Key, g => g.First().IPAddress);
+            foreach (var s in UserBridgeMintService.ContractSigners(view))   // casters too, at the address their record gives
+                ipOf.TryAdd(s.BaseAddress.ToLowerInvariant(), s.IPAddress);
+            foreach (var c in VerifiedXCore.Services.CasterMembershipStore.GetForHeight(epoch)?.Casters ?? new List<VerifiedXCore.Models.CasterInfo>())
+                if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey) is { Length: > 0 } b && !string.IsNullOrEmpty(c.PeerIP))
+                    ipOf.TryAdd(b.ToLowerInvariant(), c.PeerIP);                // casters joining the contract
+            return ipOf;
+        }
+
+        internal const string LeftOutSignsReason =
+            "A candidate left out of the epoch's additions signs its own seat on the full list when this node asks it";
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, bool Signs)> _leftOutAnswers = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Why this node refuses to sign a part of the epoch's additions, or null. A list is shortened for one reason: a
+        /// newcomer that does not sign its own seat. So before signing one, this node asks each candidate left out for its own
+        /// signature over the full list itself, all at once, each within the peer deadline. One that gives it is not absent,
+        /// and the part is refused: a member collecting signatures cannot have honest nodes leave out a candidate that is
+        /// there, and whichever list lands first, none of them names who gets in. A candidate's answer is kept for a minute
+        /// (one that signed, for the epoch and nonce), so a collector asking many nodes does not have each candidate asked
+        /// many times by one node.
+        /// </summary>
+        private static async Task<string?> LeftOutRefusalAsync(string action, IReadOnlyList<string> full, string[] targets, string[]? removes, long epoch,
+            BaseBridgeService.SignerView view, byte[] fullDigest)
+        {
+            var leftOut = full.Where(c => !targets.Contains(c, StringComparer.OrdinalIgnoreCase)).Select(c => c.ToLowerInvariant()).Distinct().ToList();
+            if (leftOut.Count == 0) return null;
+            var nonce = view.AdminNonce.ToString();
+            string Key(string c) => $"{action}|{epoch}|{nonce}|{c}";
+            var now = DateTime.UtcNow;
+            if (_leftOutAnswers.Count > 1024)
+                foreach (var old in _leftOutAnswers.Where(a => now - a.Value.At > TimeSpan.FromMinutes(1) && !a.Value.Signs).Select(a => a.Key).ToList())
+                    _leftOutAnswers.TryRemove(old, out _);
+            if (leftOut.FirstOrDefault(c => _leftOutAnswers.TryGetValue(Key(c), out var known) && known.Signs) is { } signedBefore)
+                return $"{LeftOutSignsReason}: {signedBefore}";
+            var ipOf = AddressesOf(view, epoch, Globals.LastBlock?.Height ?? -1);
+            var ask = leftOut.Where(c => !(_leftOutAnswers.TryGetValue(Key(c), out var known) && now - known.At < TimeSpan.FromMinutes(1)) && ipOf.ContainsKey(c)).ToList();
+            var fullList = full.ToArray();
+            var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(ask,
+                (c, ct) => AskAsync(ipOf[c], action, fullList, epoch, nonce, fullDigest, c, removes, ct),
+                signature => signature != null, enough: 1, perPeer: VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);
+            foreach (var c in ask)
+                _leftOutAnswers[Key(c)] = (DateTime.UtcNow, answers.TryGetValue(c, out var signature) && signature != null);
+            var signs = ask.FirstOrDefault(c => answers.TryGetValue(c, out var signature) && signature != null);
+            return signs == null ? null : $"{LeftOutSignsReason}: {signs}";
+        }
+
+        internal static void ForgetLeftOutAnswers() => _leftOutAnswers.Clear();
+
         /// <summary>
         /// One step: when it is this node's turn, it sends the epoch's caster change, else its validator removal, or once there
         /// is none its addition. Every
@@ -419,15 +483,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var turn = members.OrderBy(m => BaseSignerSetPolicy.RankOf(epochHash, m), StringComparer.Ordinal).ToList().IndexOf(myBase.ToLowerInvariant());
             if (tip < epoch + BaseSignerSetPolicy.SettleBlocks + (long)turn * SubmitTurnBlocks) return;
 
-            var ipOf = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
-                .Select(v => (Base: BaseSignerSetPolicy.BaseAddressOf(v.FrostPublicKey).ToLowerInvariant(), v.IPAddress))
-                .Where(x => x.Base.Length > 0 && !string.IsNullOrEmpty(x.IPAddress))
-                .GroupBy(x => x.Base).ToDictionary(g => g.Key, g => g.First().IPAddress);
-            foreach (var s in UserBridgeMintService.ContractSigners(view))   // casters too, at the address their record gives
-                ipOf.TryAdd(s.BaseAddress.ToLowerInvariant(), s.IPAddress);
-            foreach (var c in VerifiedXCore.Services.CasterMembershipStore.GetForHeight(epoch)?.Casters ?? new List<VerifiedXCore.Models.CasterInfo>())
-                if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey) is { Length: > 0 } b && !string.IsNullOrEmpty(c.PeerIP))
-                    ipOf.TryAdd(b.ToLowerInvariant(), c.PeerIP);                // casters joining the contract
+            var ipOf = AddressesOf(view, epoch, tip);
             var nonce = view.AdminNonce.ToString();
 
             // The casters' change goes first (a contract upgraded from V3 has none, and nothing else changes until it has),
