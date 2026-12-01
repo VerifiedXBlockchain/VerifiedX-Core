@@ -151,11 +151,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (wrh.StartsWith(BtcExitPrefix, StringComparison.OrdinalIgnoreCase))
                 {
                     isBridgeExit = true;
-                    var (exit, capSats, exitReason) = ResolveBtcExitForContract(wrh, vaultUid);
+                    var (exit, capSats, exitReason) = ResolveBtcExitForContract(wrh, vaultUid, txId);
                     if (exit == null) return (false, exitReason);
                     if (exit.IsComplete) return (false, "Bridge exit already completed");
                     if (watchedKey == null && ExitNotSettled(exit) is { } exitUnsettled) return (false, exitUnsettled);
-                    if (!string.Equals(wrh, Attestation.BtcWithdrawals.ExitSigningReference(exit.BaseBurnTxHash, vaultUid), StringComparison.Ordinal))
+                    if (!string.Equals(wrh, Attestation.BtcWithdrawals.ExitSigningReference(exit, vaultUid), StringComparison.Ordinal))
                         return (false, NonCanonicalReference);
                     destination = exit.BtcDestination;
                     // Cap at THIS contract's share of the exit, never the whole exit amount.
@@ -381,6 +381,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return null;
             return NodeNotAtNetworkHeight();
         }
+
+        /// <summary>
+        /// Why this validator opens no signing session now, for a vault of any kind, or null. A Bitcoin transaction it
+        /// helps sign is final, and what it signs for (a pinned withdrawal, an exit's part, a sweep, a request) is read
+        /// from its own chain, which is not: an automatic rewind onto the majority's branch has no depth limit, and takes
+        /// the record with it while the signature stays. So a session is opened only by a node that would also sign a
+        /// mint on Base (<see cref="Services.BaseBridgeAttestationService.NotReadyToAttest"/>): at the network's height,
+        /// not stalled, and not holding another chain than the majority of its peers. A signer of a watched vault used to
+        /// give its share in any of those states. Judged when a session is opened only: a session already open keeps
+        /// <see cref="NotAtNetworkHeightToSign"/> for its share, because a share refused at Round 2 fails the whole ceremony.
+        /// </summary>
+        public static string? NotReadyToStartSigning() => Services.BaseBridgeAttestationService.NotReadyToAttest();
 
         /// <summary>Why this node is not at the network's height (see <see cref="NotAtNetworkHeightToSign"/>), or null.</summary>
         public static string? NodeNotAtNetworkHeight()
@@ -617,6 +629,24 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
+        /// <summary>
+        /// Why a signing start's signer list is refused, or null. Every entry is an address named once. On a vault the
+        /// chain watches each is a holder of its key as state has them, or of the key ceremony this validator's share
+        /// came from (<paramref name="storedOrder"/>). A vault the chain does not watch has no holder list in state to
+        /// hold a start to. The list is refused, not trimmed: it is part of what the leader signed.
+        /// </summary>
+        public static string? SignerListRefusal(IReadOnlyCollection<string>? signers, string scUID, IReadOnlyCollection<string>? storedOrder)
+        {
+            if (signers == null || signers.Count == 0) return "SignerAddresses is empty";
+            if (signers.Any(string.IsNullOrWhiteSpace)) return "SignerAddresses holds an empty entry";
+            if (signers.Distinct(StringComparer.Ordinal).Count() != signers.Count) return "SignerAddresses names a signer more than once";
+            var key = Attestation.BtcVaultKeys.KeyRow(scUID);
+            if (key == null) return null;
+            var holders = new HashSet<string>(Attestation.BtcVaultKeys.Holders(key), StringComparer.Ordinal);
+            if (storedOrder != null) holders.UnionWith(storedOrder);
+            return signers.All(holders.Contains) ? null : "SignerAddresses names an address that holds no share of this vault's key";
+        }
+
         /// <summary>Txid and lowercase "txid:vout" outpoints of every input, in input order.</summary>
         public static (string TxId, List<string> Outpoints) DeriveTxBinding(NBitcoin.Transaction tx)
         {
@@ -629,10 +659,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// exit was completed or failed after its ceremony started (sign/start judged it while it was open), or, on a
         /// vault the chain does not watch, its EXIT_TO_BTC is not settled. Null while the exit is still open.
         /// </summary>
-        public static string? BridgeExitNoLongerSignable(string reference, string scUID)
+        public static string? BridgeExitNoLongerSignable(string reference, string scUID, string? txid = null)
         {
             scUID = VaultOf(scUID); // a session names its key; the exit draws on the vault
-            var (exit, _, reason) = ResolveBtcExitForContract(reference, scUID);
+            var (exit, _, reason) = ResolveBtcExitForContract(reference, scUID, txid);
             if (exit == null) return reason;
             if (exit.IsFailedRecord) return "Bridge exit has failed";
             if (exit.IsComplete) return "Bridge exit already completed";
@@ -655,8 +685,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// on, and the signing is capped at that contract's own allocation. Without this, a leader
         /// could point contract B's validators at contract A's pending exit and drain B's vault to
         /// the exit destination.
+        /// <para>The reference keeps a prefix of the burn's hash, and two burns can share one. Of several such exits
+        /// the one meant is the one whose part on this vault state fixed <paramref name="txid"/> on (the transaction
+        /// being signed); with no such part (a vault the chain does not watch, or a caller with no transaction), the
+        /// one still open that draws on this vault. More than one left is refused.</para>
         /// </summary>
-        public static (VBTCBridgeBtcExitState? Exit, long CapSats, string Reason) ResolveBtcExitForContract(string syntheticHash, string scUID)
+        public static (VBTCBridgeBtcExitState? Exit, long CapSats, string Reason) ResolveBtcExitForContract(string syntheticHash, string scUID, string? txid = null)
         {
             if (string.IsNullOrWhiteSpace(scUID)) return (null, 0, "SmartContractUID required for bridge exit signing");
             scUID = VaultOf(scUID); // the reference and the allocations name the vault, whichever of its keys signs
@@ -673,13 +707,50 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return (null, 0, "Bridge exit reference contract prefix does not match the declared contract");
 
             var candidates = VBTCBridgeBtcExitState.FindByBurnHashPrefix(burnPrefix);
+            // An exit named by its whole burn id is not what a shorter reference names: a burn made to share an earlier
+            // exit's prefix is another payment under another reference.
+            if (Services.BaseBridgeService.CanonicalBurnId(burnPrefix) == null)
+                candidates = candidates.Where(e => !Attestation.BtcWithdrawals.NamedByWholeBurn(e)).ToList();
             if (candidates.Count == 0) return (null, 0, "No on-chain EXIT_TO_BTC record matches this bridge exit signing");
-            if (candidates.Count > 1) return (null, 0, "Ambiguous bridge exit reference (multiple exits share the burn prefix)");
+            if (candidates.Count > 1)
+            {
+                var onVault = candidates.Where(e => ContractAllocationSats(e, scUID) > 0).ToList();
+                var fixedOn = string.IsNullOrWhiteSpace(txid)
+                    ? new List<VBTCBridgeBtcExitState>()
+                    : onVault.Where(e => Attestation.BtcWithdrawals.TxidsOfExitPart(e, scUID).Contains(txid.Trim(), StringComparer.OrdinalIgnoreCase)).ToList();
+                candidates = fixedOn.Count > 0 ? fixedOn : onVault.Where(e => !e.IsComplete && !e.IsFailedRecord).ToList();
+                if (candidates.Count == 0) return (null, 0, "No open bridge exit that shares this burn prefix draws on this contract");
+                if (candidates.Count > 1) return (null, 0, "Ambiguous bridge exit reference (multiple exits share the burn prefix)");
+            }
 
             var exit = candidates[0];
             var cap = ContractAllocationSats(exit, scUID);
             if (cap <= 0) return (null, 0, $"EXIT_TO_BTC record does not allocate anything from contract {scUID}");
             return (exit, cap, "");
+        }
+
+        /// <summary>
+        /// The Bitcoin transactions state holds for the other exits a reference could name on this vault: the ones fixed
+        /// on their parts of it, and the ones they were paid by. A record this validator keeps of signing one of them is
+        /// that exit's, and says nothing about the payment being signed now. Empty when the reference names no one exit.
+        /// </summary>
+        public static HashSet<string> TxidsOfOtherExits(string reference, string scUID, string? txid)
+        {
+            var theirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            scUID = VaultOf(scUID);
+            var (exit, _, _) = ResolveBtcExitForContract(reference, scUID, txid);
+            if (exit == null) return theirs;
+            // Every exit whose burn shares the short prefix: a record under the short reference and one under a whole
+            // burn id count as the same payment's when one burn part begins the other (FrostSignedWithdrawalEvidence.SamePayment).
+            var burnPart = Services.BaseBridgeService.BurnSigningPrefix(reference.Substring(BtcExitPrefix.Length).Split('_')[0]);
+            foreach (var other in VBTCBridgeBtcExitState.FindByBurnHashPrefix(burnPart))
+            {
+                if (VBTCBridgeBtcExitState.NormalizeBurn(other.BaseBurnTxHash) == VBTCBridgeBtcExitState.NormalizeBurn(exit.BaseBurnTxHash)) continue;
+                theirs.UnionWith(Attestation.BtcWithdrawals.TxidsOfExitPart(other, scUID));
+                if (!other.IsFailedRecord && !string.IsNullOrWhiteSpace(other.BtcTxHash))
+                    theirs.UnionWith(other.BtcTxHash.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            }
+            return theirs;
         }
 
         /// <summary>

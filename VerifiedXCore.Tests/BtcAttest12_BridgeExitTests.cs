@@ -40,6 +40,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorExitTakeover = Globals.ExitPartTakeoverHeight;
         private readonly long _priorBurnRefund = Globals.BridgeBurnRefundHeight;
         private readonly long _priorMinPayout = Globals.ExitMinPayoutHeight;
+        private readonly long _priorFullReference = Globals.BridgeExitFullReferenceHeight;
         private readonly Func<VaultWithdrawalRow, VaultPin, Task<(bool, string)>> _realSign = BtcWithdrawalSigner.SignAndBroadcast;
         private readonly Func<string, Task<bool?>> _realKnown = BtcWithdrawalSigner.KnownOnBitcoin;
 
@@ -69,6 +70,7 @@ namespace VerifiedXCore.Tests
             Globals.ExitPartTakeoverHeight = _priorExitTakeover;
             Globals.BridgeBurnRefundHeight = _priorBurnRefund;
             Globals.ExitMinPayoutHeight = _priorMinPayout;
+            Globals.BridgeExitFullReferenceHeight = _priorFullReference;
             foreach (var signer in Signers.Skip(1)) Globals.BootstrapCasterAddresses.Remove(signer.Address); // seated by the refund tests
             Globals.BTCNetwork = _priorNetwork;
             base.Dispose();

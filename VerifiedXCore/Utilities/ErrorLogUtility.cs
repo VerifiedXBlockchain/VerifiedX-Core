@@ -59,7 +59,7 @@ namespace VerifiedXCore.Utilities
 
                 if (writeLog)
                 {
-                    await LogFile.AppendAsync(path + "errorlog.txt", Environment.NewLine + text);
+                    await LogFile.AppendAsync(path + "errorlog.txt", Environment.NewLine + text, location);
                     //VFXLogging.LogInfo(message, location);
                 }
                     

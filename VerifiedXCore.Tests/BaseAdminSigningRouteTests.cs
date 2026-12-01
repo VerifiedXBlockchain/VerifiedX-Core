@@ -124,7 +124,7 @@ namespace VerifiedXCore.Tests
         public async Task ARemoteCaller_GetsNoSignature(string from)
         {
             var (code, body) = await Sign(new { Action = "CANCEL_PENDING" }, from);
-            Assert.Equal(HttpStatusCode.Unauthorized, code);
+            Assert.Equal(HttpStatusCode.Forbidden, code);
             Assert.Null(body["Signature"]);
         }
 

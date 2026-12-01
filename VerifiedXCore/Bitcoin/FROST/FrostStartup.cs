@@ -42,8 +42,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             app.Use(FrostConnectionLimits.TrackRequest);
             app.Use(FrostRequestBodyLimits.Bound);
             // What a body holds is judged before any route parses it (each route reads it itself).
-            app.Use(VerifiedXCore.Utilities.BoundedJsonBodies.ForPaths(FrostRequestBodyLimits.ShapeFor));
+            app.Use(VerifiedXCore.Utilities.BoundedJsonBodies.ForPaths(FrostRequestBodyLimits.ShapeFor, modelFor: FrostRequestBodyLimits.ModelFor));
             app.UseRouting();
+            app.UseOperatorRoutes(); // a route mapped with MapOperatorGet/MapOperatorPost answers the operator at the machine only
             app.UseEndpoints(endpoints =>
             {
                 #region Health Check
@@ -118,14 +119,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// The pin data answers "why is this validator 409ing withdrawals" without log
                 /// spelunking; the Electrum FailCounts answer "is this node's Bitcoin view wedged".
                 /// </summary>
-                endpoints.MapGet("/frost/status", async context =>
+                endpoints.MapOperatorGet("/frost/status", async context =>
                 {
-                    if (!IsLoopbackRequest(context))
-                    {
-                        await WriteForbiddenAsync(context);
-                        return;
-                    }
-
                     var response = JsonConvert.SerializeObject(new
                     {
                         Success = true,
@@ -217,13 +212,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// peers, the tip the chain has attested, the reports it is offering to sign with their signature counts,
                 /// and what it is waiting for. Operators compare the Bitcoin tip between validators. Loopback only.
                 /// </summary>
-                endpoints.MapGet("/frost/btcreport/status", async context =>
+                endpoints.MapOperatorGet("/frost/btcreport/status", async context =>
                 {
-                    if (!IsLoopbackRequest(context))
-                    {
-                        await WriteForbiddenAsync(context);
-                        return;
-                    }
                     context.Response.StatusCode = StatusCodes.Status200OK;
                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                     {
@@ -243,13 +233,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// produced a contract stays under its session id and is normal. Each row shows the UID the share is filed
                 /// under and which contracts on chain carry its group key. Loopback only; no key material.
                 /// </summary>
-                endpoints.MapGet("/frost/keystore", async context =>
+                endpoints.MapOperatorGet("/frost/keystore", async context =>
                 {
-                    if (!IsLoopbackRequest(context))
-                    {
-                        await WriteForbiddenAsync(context);
-                        return;
-                    }
                     var report = FrostKeyShareBinding.Report(Globals.ValidatorAddress);
                     var response = JsonConvert.SerializeObject(new
                     {
@@ -277,9 +262,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// synced): every share still under a session id is filed under the one vault that carries its group key.
                 /// Refused while the node is not synced, because the answer is read from chain state. Loopback only.
                 /// </summary>
-                endpoints.MapPost("/frost/keystore/migrate", async context =>
+                endpoints.MapOperatorPost("/frost/keystore/migrate", async context =>
                 {
-                    if (!IsLoopbackRequest(context)) { await WriteForbiddenAsync(context); return; }
                     if (!Globals.IsChainSynced)
                     {
                         context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -297,9 +281,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// contract on chain that carries the record's group key; a share already under a contract is never moved.
                 /// Binding to the wrong contract hands this validator's share to it. Loopback only; never called automatically.
                 /// </summary>
-                endpoints.MapPost("/frost/keystore/bind/{id}/{scUID}", async context =>
+                endpoints.MapOperatorPost("/frost/keystore/bind/{id}/{scUID}", async context =>
                 {
-                    if (!IsLoopbackRequest(context)) { await WriteForbiddenAsync(context); return; }
                     if (!long.TryParse(context.Request.RouteValues["id"]?.ToString(), out var id))
                     {
                         context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -323,14 +306,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// pin when Bitcoin itself provides the evidence (pinned tx confirmed, or its inputs
                 /// definitively spent) — the same check the background loop runs.
                 /// </summary>
-                endpoints.MapPost("/frost/pins/reconcile/{scUID}", async context =>
+                endpoints.MapOperatorPost("/frost/pins/reconcile/{scUID}", async context =>
                 {
-                    if (!IsLoopbackRequest(context))
-                    {
-                        await WriteForbiddenAsync(context);
-                        return;
-                    }
-
                     var scUID = context.Request.RouteValues["scUID"]?.ToString();
                     if (string.IsNullOrEmpty(scUID))
                     {
@@ -367,9 +344,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// tx exists) and the coordinator must rebuild a different transaction. Mirrors
                 /// /frost/pins/clear; never called automatically.
                 /// </summary>
-                endpoints.MapPost("/frost/evidence/clear/{scUID}/{withdrawalRequestHash}", async context =>
+                endpoints.MapOperatorPost("/frost/evidence/clear/{scUID}/{withdrawalRequestHash}", async context =>
                 {
-                    if (!IsLoopbackRequest(context)) { await WriteForbiddenAsync(context); return; }
                     var scUID = context.Request.RouteValues["scUID"] as string ?? "";
                     var wrh = context.Request.RouteValues["withdrawalRequestHash"] as string ?? "";
                     var removed = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.Delete(scUID, wrh);
@@ -386,9 +362,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// withdrawals. Setting it earlier than the truth makes the validator approve refunds for withdrawals
                 /// it may have signed. Never called automatically.
                 /// </summary>
-                endpoints.MapPost("/frost/evidence/epoch/{height}", async context =>
+                endpoints.MapOperatorPost("/frost/evidence/epoch/{height}", async context =>
                 {
-                    if (!IsLoopbackRequest(context)) { await WriteForbiddenAsync(context); return; }
 
                     if (!long.TryParse(context.Request.RouteValues["height"]?.ToString(), out var height) || height < 0)
                     {
@@ -417,13 +392,8 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                 // An operator's release of signing records written before exact spellings (see NeedsOperatorRelease): after
                 // confirming that no transaction signed for the withdrawal then can still pay.
-                endpoints.MapPost("/frost/evidence/release/{scUID}", async context =>
+                endpoints.MapOperatorPost("/frost/evidence/release/{scUID}", async context =>
                 {
-                    if (!IsLoopbackRequest(context))
-                    {
-                        await WriteForbiddenAsync(context);
-                        return;
-                    }
                     var scUID = context.Request.RouteValues["scUID"]?.ToString();
                     var withdrawal = context.Request.Query["withdrawal"].ToString();
                     if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawal) || context.Request.Query["confirm"] != "true")
@@ -442,14 +412,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Released = released }));
                 });
 
-                endpoints.MapPost("/frost/pins/clear/{scUID}", async context =>
+                endpoints.MapOperatorPost("/frost/pins/clear/{scUID}", async context =>
                 {
-                    if (!IsLoopbackRequest(context))
-                    {
-                        await WriteForbiddenAsync(context);
-                        return;
-                    }
-
                     var scUID = context.Request.RouteValues["scUID"]?.ToString();
                     if (string.IsNullOrEmpty(scUID))
                     {
@@ -488,14 +452,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// Answers "does this node's consensus-read withdrawal store look complete" without
                 /// log spelunking.
                 /// </summary>
-                endpoints.MapGet("/frost/withdrawals/status", async context =>
+                endpoints.MapOperatorGet("/frost/withdrawals/status", async context =>
                 {
-                    if (!IsLoopbackRequest(context))
-                    {
-                        await WriteForbiddenAsync(context);
-                        return;
-                    }
-
                     var vwrDb = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetVBTCWithdrawalRequestDb();
                     var rows = vwrDb?.FindAll().ToList() ?? new List<VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest>();
 
@@ -523,14 +481,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// full chain scan takes minutes — hence the confirm flag. Runs in the background;
                 /// poll /frost/withdrawals/status for the result.
                 /// </summary>
-                endpoints.MapPost("/frost/withdrawals/rebuild", async context =>
+                endpoints.MapOperatorPost("/frost/withdrawals/rebuild", async context =>
                 {
-                    if (!IsLoopbackRequest(context))
-                    {
-                        await WriteForbiddenAsync(context);
-                        return;
-                    }
-
                     if (context.Request.Query["confirm"] != "true")
                     {
                         context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -2585,7 +2537,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 }));
                                 return;
                             }
-                            if (FrostSigningAuthorization.NotAtNetworkHeightToSign(request.SmartContractUID) is { } notReady)
+                            if (FrostSigningAuthorization.NotReadyToStartSigning() is { } notReady)
                             {
                                 LogUtility.Log($"[FROST] sign/start refused for {request.SmartContractUID} / {request.WithdrawalRequestHash}: {notReady}", "FrostStartup.SignStart");
                                 context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -2765,6 +2717,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     return;
                                 }
                                 FrostSessionStorage.DropSupersededSigningSessions(request.LeaderAddress, request.SmartContractUID, request.WithdrawalRequestHash, request.InputIndex, request.Timestamp, request.SessionId);
+                            }
+                            else
+                            {
+                                // A vault the chain does not watch: its start is not signed in full, so it gives up nothing
+                                // that is still open. The leader's finished sessions for the input make way for the new one:
+                                // kept beside it, one leader starting an input again and again filled what is kept.
+                                FrostSessionStorage.DropSupersededSigningSessions(request.LeaderAddress, request.SmartContractUID, request.WithdrawalRequestHash, request.InputIndex, request.Timestamp, request.SessionId, finishedOnly: true);
                             }
 
                             // The leader is who it says: its room here, and a start that is not an old one sent again.
@@ -2962,6 +2921,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 {
                                     LogUtility.Log($"[FROST] WARNING: Failed to parse stored participant order: {orderEx.Message}. Will fall back to sorted order.", "FrostStartup.SignStart");
                                 }
+                            }
+
+                            // The signers a start names are kept with its session: each is named once, and on a vault the
+                            // chain watches each holds a share of its key.
+                            if (FrostSigningAuthorization.SignerListRefusal(request.SignerAddresses, request.SmartContractUID, storedOrder) is { } signersRefused)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = signersRefused }));
+                                return;
                             }
 
                             // Create signing session with FROST state
@@ -3222,7 +3190,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // ... nor a bridge exit that was completed or failed after the ceremony started (sign/start checks it).
                             if (!string.IsNullOrEmpty(session.WithdrawalRequestHash)
                                 && session.WithdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase)
-                                && FrostSigningAuthorization.BridgeExitNoLongerSignable(session.WithdrawalRequestHash, session.SmartContractUID ?? "") is { } exitEnded)
+                                && FrostSigningAuthorization.BridgeExitNoLongerSignable(session.WithdrawalRequestHash, session.SmartContractUID ?? "", session.BtcTxId) is { } exitEnded)
                             {
                                 LogUtility.Log($"[FROST] Sign Round 2 REFUSED for session {sessionId}: bridge exit {session.WithdrawalRequestHash}: {exitEnded}", "FrostStartup.SignRound2");
                                 context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -3331,6 +3299,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Nonce already consumed for this session; refusing to sign again" }));
                                 return;
                             }
+                            // This session is a finished one from here on. What the finished sessions hold is held to its
+                            // bound now too, not only when the next start arrives; the one whose share is being given stays.
+                            FrostSessionStorage.DropFinishedForRoom(keep: sessionId);
 
                             var (signatureShare, sigShareError) = FrostNative.SignRound2Signature(
                                 session.MyKeyPackage, nonceSecretOnce, remappedNoncesJson, session.MessageHash);
@@ -3973,6 +3944,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // Every record for this payment, under whatever spelling of its reference it was signed under (several
                 // can share one stored reference). A new transaction is signed only once every other one can never confirm.
                 var allRecords = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(scUID, withdrawalRequestHash);
+                // A bridge exit's reference keeps a prefix of its burn, and burns can share one: a record of a transaction
+                // state holds for another of those exits is that exit's, and is not judged against this payment. A record
+                // from before exact spellings stays until its operator releases it: it may be the only trace of a second
+                // transaction, signed under another spelling and recorded over, and that one may be this payment's.
+                var exactSince = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ExactSpellingSince();
+                if (withdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase)
+                    && FrostSigningAuthorization.TxidsOfOtherExits(withdrawalRequestHash, scUID, requestedTxId) is { Count: > 0 } ofOtherExits)
+                    allRecords = allRecords.Where(e => string.IsNullOrEmpty(e.BtcTxId) || e.NeedsOperatorRelease(exactSince) || !ofOtherExits.Contains(e.BtcTxId.Trim())).ToList();
                 var records = allRecords.Where(e => !string.IsNullOrEmpty(e.BtcTxId)).ToList();
                 bool IsRequested(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence e) =>
                     string.Equals(e.BtcTxId, (requestedTxId ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
@@ -3987,7 +3966,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // the first can still pay.
                 if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) != null)
                 {
-                    var fixedInState = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TxidsFixedFor(scUID, withdrawalRequestHash);
+                    var fixedInState = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TxidsFixedFor(scUID, withdrawalRequestHash, requestedTxId);
                     var requestedCoins = (requestedOutpoints ?? Enumerable.Empty<string>()).Select(o => (o ?? "").Trim().ToLowerInvariant()).Where(o => o.Length > 0).ToHashSet(StringComparer.Ordinal);
                     records = records.Where(e => !IsRequested(e)
                         && !fixedInState.Contains(e.BtcTxId, StringComparer.OrdinalIgnoreCase)
@@ -4000,7 +3979,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // A record from before exact spellings, not released, may be the only trace of two transactions (one signed
                 // under another spelling was recorded over): no share is given for this payment at all, not even for the
                 // transaction it names (its missing inputs would complete it while the other can still pay).
-                var exactSince = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ExactSpellingSince();
                 if (allRecords.FirstOrDefault(e => e.NeedsOperatorRelease(exactSince)) is { } unreleased)
                     return (false, $"This validator signed {(string.IsNullOrEmpty(unreleased.BtcTxId) ? "a transaction" : $"transaction {unreleased.BtcTxId}")} for this withdrawal before exact spellings; a transaction signed then under another spelling may have been recorded over it. " +
                         "An operator confirms none can pay and releases it (POST /frost/evidence/release/{scUID}?withdrawal=...&confirm=true on this node).");
@@ -4073,18 +4051,6 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (confirmations.HasValue && confirmations.Value >= 1) return PriorTxVerdict.Confirmed;
             if (confirmations.HasValue && confirmations.Value == 0) return PriorTxVerdict.InMempool;
             return PriorTxVerdict.Unknown;
-        }
-
-        private static bool IsLoopbackRequest(HttpContext context)
-        {
-            var remoteIp = context.Connection.RemoteIpAddress;
-            return remoteIp != null && System.Net.IPAddress.IsLoopback(remoteIp);
-        }
-
-        private static async Task WriteForbiddenAsync(HttpContext context)
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Operator endpoint — localhost only." }));
         }
 
         /// <summary>

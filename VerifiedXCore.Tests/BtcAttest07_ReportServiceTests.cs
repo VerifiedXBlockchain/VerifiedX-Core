@@ -220,6 +220,48 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task TheSignatureRoute_SentSignaturesThatCannotBeRead_AddsOnlySoManyLinesToTheErrorLog()
+        {
+            await Start();
+            var clock = VerifiedXCore.Utilities.LogFile.Clock;
+            VerifiedXCore.Utilities.LogFile.Clock = () => 30 * 60_000; // one minute, however long the test takes
+            try
+            {
+                using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+                var client = server.CreateClient();
+                var hash = new string('e', 64);
+                // A listed signer's address with a signature whose key half is not Base58: the verifier throws and logs.
+                var body = JsonConvert.SerializeObject(new BtcReportSignatureMessage
+                {
+                    ReportHash = hash, SignerEpoch = 0, ValidatorAddress = Signers[0].Address, Signature = "AAAA.0OIl",
+                });
+                var sent = 3 * VerifiedXCore.Utilities.LogFile.MaxLinesPerSourceAMinute;
+                for (var i = 0; i < sent; i++)
+                {
+                    var r = await client.PostAsync("/frost/btcreport/signature", new StringContent(body, Encoding.UTF8, "application/json"));
+                    Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+                }
+                // The log is written behind the request: wait until it has stopped growing.
+                string[] ErrorLines() => Directory.EnumerateFiles(Globals.CustomPath!, "errorlog.txt", SearchOption.AllDirectories)
+                    .SelectMany(f => { using var s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); using var t = new StreamReader(s); return t.ReadToEnd().Split('\n'); })
+                    .Where(l => l.Contains("[SignatureService.VerifySignature]")).ToArray();
+                var lines = ErrorLines();
+                for (var waited = 0; waited < 100; waited++)
+                {
+                    await Task.Delay(100);
+                    var again = ErrorLines();
+                    if (again.Length == lines.Length && again.Length > 0) break;
+                    lines = again;
+                }
+
+                Assert.Contains(lines, l => l.Contains("Error with sig verify"));
+                Assert.InRange(lines.Count(l => l.Contains("Error with sig verify")), 1, VerifiedXCore.Utilities.LogFile.MaxLinesPerSourceAMinute);
+                Assert.Single(lines, l => l.Contains("counted and not written"));
+            }
+            finally { VerifiedXCore.Utilities.LogFile.Clock = clock; }
+        }
+
+        [Fact]
         public async Task TheSignatureRoute_KeepsAValidSignature_AndAnswersWithTheOnesHeld()
         {
             await Start();

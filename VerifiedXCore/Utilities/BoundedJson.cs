@@ -35,6 +35,10 @@ namespace VerifiedXCore.Utilities
         BlockTransactions,
         /// <summary>One entry per caster membership record since the genesis record (<see cref="BoundedJson.RecordHistoryItems"/>).</summary>
         RecordHistory,
+        /// <summary>One entry per holder of a vault's key (<see cref="BoundedJson.KeyHolderItems"/>).</summary>
+        KeyHolders,
+        /// <summary>One entry per input of a Bitcoin transaction (<see cref="BoundedJson.TransactionInputItems"/>).</summary>
+        TransactionInputs,
     }
 
     /// <summary>
@@ -95,11 +99,25 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public const int RecordHistoryItems = 65_536;
 
+        /// <summary>
+        /// A key has at most as many holders as a key ceremony takes. A few more are read, so that a list just past it is
+        /// answered by its route, which says what the limit is.
+        /// </summary>
+        public const int KeyHolderItems = Bitcoin.FROST.FrostDkgAttestation.MaxParticipants + 16;
+
+        /// <summary>
+        /// The most inputs a transaction Bitcoin relays can have: 100,000 virtual bytes at no less than 41 an input,
+        /// rounded up.
+        /// </summary>
+        public const int TransactionInputItems = 2_500;
+
         public static int ItemsFor(ListSize size) => size switch
         {
             ListSize.Validators => ValidatorItems,
             ListSize.BlockTransactions => BlockTransactionItems,
             ListSize.RecordHistory => RecordHistoryItems,
+            ListSize.KeyHolders => KeyHolderItems,
+            ListSize.TransactionInputs => TransactionInputItems,
             _ => CommitteeItems,
         };
 
@@ -338,10 +356,13 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>
         /// For hosts whose routes read their bodies themselves: each path's shape, or null to leave it alone. A host that
-        /// already bounds the bodies it holds (the FROST server) passes no <paramref name="inProgress"/>.
+        /// already bounds the bodies it holds (the FROST server) passes no <paramref name="inProgress"/>. With
+        /// <paramref name="modelFor"/>, the body of a path that names a model is held to the bounds the model's
+        /// properties declare (<see cref="JsonBoundAttribute"/>), as an action's body is.
         /// </summary>
-        public static Func<HttpContext, Func<Task>, Task> ForPaths(Func<PathString, JsonShape?> shapeFor, BodiesInProgress? inProgress = null) => (context, next) =>
-            shapeFor(context.Request.Path) is { } shape ? CheckAsync(context, next, shape, null, inProgress) : next();
+        public static Func<HttpContext, Func<Task>, Task> ForPaths(Func<PathString, JsonShape?> shapeFor, BodiesInProgress? inProgress = null,
+            Func<PathString, Type?>? modelFor = null) => (context, next) =>
+            shapeFor(context.Request.Path) is { } shape ? CheckAsync(context, next, shape, modelFor?.Invoke(context.Request.Path), inProgress) : next();
 
         private static async Task CheckAsync(HttpContext context, Func<Task> next, JsonShape shape, Type? model, BodiesInProgress? inProgress)
         {

@@ -753,6 +753,18 @@ namespace VerifiedXCore.Tests
             });
             var response = await client.PostAsync("/frost/dkg/start", new StringContent(body, Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("The request body is refused", (string)JObject.Parse(await response.Content.ReadAsStringAsync())["Message"]!); // held to its model before the route reads it
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(sessionId));
+
+            // One short enough to be read and longer than a contract id is: the route's own rule.
+            sessionId = Guid.NewGuid().ToString();
+            body = JsonConvert.SerializeObject(new FrostDKGStartRequest
+            {
+                SessionId = sessionId, SmartContractUID = new string('a', 120), LeaderAddress = "xLeader", LeaderSignature = "sig", Timestamp = _now,
+                ParticipantAddresses = new List<string> { "xV1", "xV2" }, RequiredThreshold = 67,
+            });
+            response = await client.PostAsync("/frost/dkg/start", new StringContent(body, Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
             Assert.Contains("Invalid SmartContractUID", (string)JObject.Parse(await response.Content.ReadAsStringAsync())["Message"]!);
             Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(sessionId));
 

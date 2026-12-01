@@ -55,6 +55,7 @@ namespace VerifiedXCore
             Globals.BridgeBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeBurnRefundTestnetHeight : Globals.BridgeBurnRefundHeight;
             Globals.ExitMinPayoutHeight = Globals.IsTestNet ? Globals.ExitMinPayoutTestnetHeight : Globals.ExitMinPayoutHeight;
             Globals.ExitPartRefundHeight = Globals.IsTestNet ? Globals.ExitPartRefundTestnetHeight : Globals.ExitPartRefundHeight;
+            Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = Globals.IsTestNet ? Globals.WithdrawalOwnScriptAttributionTestnetHeight : Globals.WithdrawalOwnScriptAttributionHeight;
@@ -141,6 +142,13 @@ namespace VerifiedXCore
         /// upgrade every Marigold node first.
         /// </summary>
         public const long CustomTestNetLateRulesHeight = 30_000;
+
+        /// <summary>
+        /// Rules added once Marigold had passed <see cref="CustomTestNetLateRulesHeight"/> take effect from this block, for the
+        /// same reason: a rule dated before the tip would judge blocks mined before the nodes ran it. Set on 2026-12-01 with
+        /// Marigold's tip at 51,143, room to upgrade every Marigold node first.
+        /// </summary>
+        public const long CustomTestNetDecemberRulesHeight = 60_000;
 
         /// <summary>
         /// <see cref="BaseCasterCatchUpHeight"/> on the live testnet: unset until the release that carries it, then the first
@@ -240,6 +248,7 @@ namespace VerifiedXCore
             Globals.BridgeBurnRefundHeight = CustomTestNetLateRulesHeight;
             Globals.ExitMinPayoutHeight = CustomTestNetLateRulesHeight;
             Globals.ExitPartRefundHeight = CustomTestNetLateRulesHeight;
+            Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;

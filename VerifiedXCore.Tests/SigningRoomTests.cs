@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
     /// keys.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class SigningRoomTests : BtcAttestTestBase
+    public partial class SigningRoomTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
