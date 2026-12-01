@@ -617,6 +617,24 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
+        /// <summary>
+        /// Why a signing start's signer list is refused, or null. Every entry is an address named once. On a vault the
+        /// chain watches each is a holder of its key as state has them, or of the key ceremony this validator's share
+        /// came from (<paramref name="storedOrder"/>). A vault the chain does not watch has no holder list in state to
+        /// hold a start to. The list is refused, not trimmed: it is part of what the leader signed.
+        /// </summary>
+        public static string? SignerListRefusal(IReadOnlyCollection<string>? signers, string scUID, IReadOnlyCollection<string>? storedOrder)
+        {
+            if (signers == null || signers.Count == 0) return "SignerAddresses is empty";
+            if (signers.Any(string.IsNullOrWhiteSpace)) return "SignerAddresses holds an empty entry";
+            if (signers.Distinct(StringComparer.Ordinal).Count() != signers.Count) return "SignerAddresses names a signer more than once";
+            var key = Attestation.BtcVaultKeys.KeyRow(scUID);
+            if (key == null) return null;
+            var holders = new HashSet<string>(Attestation.BtcVaultKeys.Holders(key), StringComparer.Ordinal);
+            if (storedOrder != null) holders.UnionWith(storedOrder);
+            return signers.All(holders.Contains) ? null : "SignerAddresses names an address that holds no share of this vault's key";
+        }
+
         /// <summary>Txid and lowercase "txid:vout" outpoints of every input, in input order.</summary>
         public static (string TxId, List<string> Outpoints) DeriveTxBinding(NBitcoin.Transaction tx)
         {

@@ -42,7 +42,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             app.Use(FrostConnectionLimits.TrackRequest);
             app.Use(FrostRequestBodyLimits.Bound);
             // What a body holds is judged before any route parses it (each route reads it itself).
-            app.Use(VerifiedXCore.Utilities.BoundedJsonBodies.ForPaths(FrostRequestBodyLimits.ShapeFor));
+            app.Use(VerifiedXCore.Utilities.BoundedJsonBodies.ForPaths(FrostRequestBodyLimits.ShapeFor, modelFor: FrostRequestBodyLimits.ModelFor));
             app.UseRouting();
             app.UseOperatorRoutes(); // a route mapped with MapOperatorGet/MapOperatorPost answers the operator at the machine only
             app.UseEndpoints(endpoints =>
@@ -2718,6 +2718,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 }
                                 FrostSessionStorage.DropSupersededSigningSessions(request.LeaderAddress, request.SmartContractUID, request.WithdrawalRequestHash, request.InputIndex, request.Timestamp, request.SessionId);
                             }
+                            else
+                            {
+                                // A vault the chain does not watch: its start is not signed in full, so it gives up nothing
+                                // that is still open. The leader's finished sessions for the input make way for the new one:
+                                // kept beside it, one leader starting an input again and again filled what is kept.
+                                FrostSessionStorage.DropSupersededSigningSessions(request.LeaderAddress, request.SmartContractUID, request.WithdrawalRequestHash, request.InputIndex, request.Timestamp, request.SessionId, finishedOnly: true);
+                            }
 
                             // The leader is who it says: its room here, and a start that is not an old one sent again.
                             if (Math.Abs(TimeUtil.GetTime() - request.Timestamp) > FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS)
@@ -2914,6 +2921,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 {
                                     LogUtility.Log($"[FROST] WARNING: Failed to parse stored participant order: {orderEx.Message}. Will fall back to sorted order.", "FrostStartup.SignStart");
                                 }
+                            }
+
+                            // The signers a start names are kept with its session: each is named once, and on a vault the
+                            // chain watches each holds a share of its key.
+                            if (FrostSigningAuthorization.SignerListRefusal(request.SignerAddresses, request.SmartContractUID, storedOrder) is { } signersRefused)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = signersRefused }));
+                                return;
                             }
 
                             // Create signing session with FROST state
@@ -3283,6 +3299,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Nonce already consumed for this session; refusing to sign again" }));
                                 return;
                             }
+                            // This session is a finished one from here on. What the finished sessions hold is held to its
+                            // bound now too, not only when the next start arrives; the one whose share is being given stays.
+                            FrostSessionStorage.DropFinishedForRoom(keep: sessionId);
 
                             var (signatureShare, sigShareError) = FrostNative.SignRound2Signature(
                                 session.MyKeyPackage, nonceSecretOnce, remappedNoncesJson, session.MessageHash);
