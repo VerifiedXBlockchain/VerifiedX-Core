@@ -106,6 +106,17 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
+        /// <summary>
+        /// One pass of the node's own loop, and then the in-process network at rest. The pass asks the members together and
+        /// goes on once enough have signed; a member still answering then does so in this process, as
+        /// Globals.ValidatorAddress, and the test waits for it before it reads or sets anything the member shares with it.
+        /// </summary>
+        private static async Task Settled(Task pass)
+        {
+            await pass;
+            System.Threading.SpinWait.SpinUntil(() => ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
+        }
+
         private static V NewKey()
         {
             var key = new PrivateKey("secp256k1");
@@ -525,7 +536,7 @@ namespace VerifiedXCore.Tests
 
                 // The departed validator is removed with 2/3 of the contract's validators signing.
                 Contract(7, _me, _seed2, _seed3, _gone);
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (removeFn, removeArgs) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", removeFn);
                 Assert.Equal(new[] { _gone.Base }, (List<string>)removeArgs[0]);
@@ -540,16 +551,16 @@ namespace VerifiedXCore.Tests
                 var order = new[] { _me, _seed2, _seed3 }.OrderBy(v => BaseSignerSetPolicy.RankOf(EpochHash, v.Base), StringComparer.Ordinal).ToList();
                 Globals.ValidatorAddress = order[2].Address;
                 Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 2 * BaseValidatorSyncService.SubmitTurnBlocks - 1, Timestamp = TimeUtil.GetTime() };
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 Assert.Empty(sent);                                                // third in order: not yet
 
                 network.Down.Add(at.Single(x => x.Value == newcomer).Key);        // the newcomer is down: no seat this time
                 Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 2 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 Assert.Empty(sent);
 
                 network.Down.Clear();
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (addFn, addArgs) = Assert.Single(sent);
                 Assert.Equal("addValidatorBatch", addFn);
                 Assert.Equal(new[] { first }, (List<string>)addArgs[0]);
@@ -599,7 +610,7 @@ namespace VerifiedXCore.Tests
                 Contract(7, validators, Array.Empty<V>());
                 Assert.Equal(BaseValidatorSyncService.NoCastersYetReason, Refusal(await Ask("REMOVE", new[] { _gone.Base }, Epoch, 7)));
                 Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (initFn, initArgs) = Assert.Single(sent);
                 Assert.Equal("updateCasters", initFn);
                 Assert.Equal(casters.Select(c => c.Base).OrderBy(a => a), ((List<string>)initArgs[0]).OrderBy(a => a));
@@ -615,7 +626,7 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("Only a validator or caster on the contract", Refusal(await Ask("REMOVE", new[] { _gone.Base }, Epoch, 7)));
 
                 Globals.ValidatorAddress = _me.Address;
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", fn);
                 var signers = ((List<byte[]>)args[2]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
@@ -678,7 +689,7 @@ namespace VerifiedXCore.Tests
                 SignedBy(c[0], await AskCasters(new[] { c[4].Base }, new[] { c[3].Base }, boundary, 9), digest);
 
                 Globals.ValidatorAddress = _me.Address;
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Equal(new[] { c[4].Base }, (List<string>)args[0]);
@@ -733,7 +744,7 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorAddress = _me.Address;
 
                 var took = System.Diagnostics.Stopwatch.StartNew();
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 took.Stop();
 
                 var (fn, args) = Assert.Single(sent);
@@ -963,7 +974,7 @@ namespace VerifiedXCore.Tests
                 SignedBy(c[0], await AskCasters(newcomers, Array.Empty<string>(), boundary, 9), digest);
 
                 Globals.ValidatorAddress = _me.Address;
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Equal(newcomers, (List<string>)args[0]);
@@ -976,7 +987,7 @@ namespace VerifiedXCore.Tests
                 // Only the first newcomer landed: the second waits for the next boundary, from this node's loop and route alike.
                 sent.Clear();
                 Contract(10, validators, c.Take(3).Append(c.Single(k => k.Base == newcomers[0])).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 Assert.DoesNotContain(sent, s => s.Function == "updateCasters");
                 Assert.Contains("already signed a caster change", Refusal(await AskCasters(new[] { newcomers[1] }, Array.Empty<string>(), boundary, 10)));
             }
@@ -1100,7 +1111,7 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorAddress = c[0].Address;
                 SignedBy(c[0], await AskCasters(newcomers, Array.Empty<string>(), boundary, 9), digest);
                 Globals.ValidatorAddress = _me.Address;
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Equal(newcomers, (List<string>)args[0]);
@@ -1136,7 +1147,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 Contract(11, validators, casters);
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", fn);
                 var removed = (List<string>)args[0];
@@ -1148,7 +1159,7 @@ namespace VerifiedXCore.Tests
                 var third = BaseSignerSetPolicy.ForEpoch(Epoch, left.Select(v => v.Base))!.Removes;
                 Assert.Single(third);
                 Contract(12, left, casters);
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 Assert.Empty(sent);
                 Globals.ValidatorAddress = _seed2.Address;
                 Assert.Contains("already signed a removal", Refusal(await Ask("REMOVE", third, Epoch, 12)));
@@ -1201,7 +1212,7 @@ namespace VerifiedXCore.Tests
             {
                 // Only c[4] is due to join, and it does not answer: the validator that left VFX is removed all the same.
                 Contract(9, validators.Append(_gone).ToArray(), c.Take(3).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", fn);
                 Assert.Equal(new[] { _gone.Base }, (List<string>)args[0]);
@@ -1209,7 +1220,7 @@ namespace VerifiedXCore.Tests
                 // A swap whose newcomer does not answer still removes the caster that left the committee.
                 sent.Clear();
                 Contract(10, validators, c.Take(4).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Empty((List<string>)args[0]);
@@ -1267,7 +1278,7 @@ namespace VerifiedXCore.Tests
                 network.Reencode[at.Single(x => x.Value == other).Key] = form;    // the first newcomer in the plan's order
                 network.Reencode[at.Single(x => x.Value == _seed2).Key] = form;   // and a member asked before the threshold is met
 
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
 
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("addValidatorBatch", fn);
@@ -1285,7 +1296,7 @@ namespace VerifiedXCore.Tests
                 // In the form the contract counts, the same two are kept: both newcomers join in one batch.
                 sent.Clear();
                 network.Reencode.Clear();
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 (fn, args) = Assert.Single(sent);
                 Assert.Equal("addValidatorBatch", fn);
                 Assert.Equal(adds, (List<string>)args[0]);
@@ -1341,7 +1352,7 @@ namespace VerifiedXCore.Tests
             {
                 // Only c[4] is due to join: the validator that left VFX is removed all the same.
                 Contract(9, validators.Append(_gone).ToArray(), c.Take(3).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", fn);
                 Assert.Equal(new[] { _gone.Base }, (List<string>)args[0]);
@@ -1349,7 +1360,7 @@ namespace VerifiedXCore.Tests
                 // A swap whose newcomer is left out still removes the caster that left the committee.
                 sent.Clear();
                 Contract(10, validators, c.Take(4).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Empty((List<string>)args[0]);
@@ -1398,9 +1409,9 @@ namespace VerifiedXCore.Tests
             async Task Watch()                                                    // as the loop runs it: before and after every turn came
             {
                 BaseValidatorSyncService.Clock = () => t0;
-                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                 BaseValidatorSyncService.Clock = () => t0.AddDays(1);
-                if (sent.Count == 0) await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                if (sent.Count == 0) await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
             }
             try
             {
@@ -1569,9 +1580,9 @@ namespace VerifiedXCore.Tests
                     var pending = new BaseBridgeService.PendingRemoval(new[] { key.Base }, Array.Empty<string>(), new System.Numerics.BigInteger(Random.Shared.NextInt64(1, long.MaxValue)));
                     BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(pending);
                     BaseValidatorSyncService.Clock = () => t0;
-                    await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                    await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                     BaseValidatorSyncService.Clock = () => t0.AddDays(1);        // every member's turn has come
-                    if (sent.Count == 0) await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                    if (sent.Count == 0) await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                     return sent.ToList();
                 }
                 Assert.Equal(new[] { "cancelPending" }, await LoopFor("last seen 10000 blocks back, funded"));
@@ -1679,9 +1690,9 @@ namespace VerifiedXCore.Tests
                 _sent.Clear();
                 PendingIs(pending);
                 BaseValidatorSyncService.Clock = () => _t0;
-                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                 BaseValidatorSyncService.Clock = () => _t0.AddDays(1);
-                if (_sent.Count == 0) await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                if (_sent.Count == 0) await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                 return _sent.ToList();
             }
 
