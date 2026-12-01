@@ -293,8 +293,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A holder whose share does not verify stalls every attempt the same way: it is left out the same way.
             if (result.Ceremony?.FailureCode == FrostCeremonyFailureCode.Round2InvalidShares)
                 NoteWithheld(pin.Txid, result.Ceremony.InvalidShareHolders, signers);
-            // So is one that had not answered when the ceremony went on without it, in an attempt that then failed.
-            if (!result.Success && result.Ceremony?.SlowHolders.Count > 0)
+            // So is one that had not answered when the ceremony went on without it, in an attempt that then failed for
+            // another reason. When a holder is named for its share, the slow ones are asked again: left out with it, they
+            // could leave fewer than the key signs with, and then every holder is asked again, the named one too.
+            if (!result.Success && result.Ceremony?.SlowHolders.Count > 0
+                && result.Ceremony.FailureCode != FrostCeremonyFailureCode.Round2SharesWithheld
+                && result.Ceremony.FailureCode != FrostCeremonyFailureCode.Round2InvalidShares)
                 NoteWithheld(pin.Txid, result.Ceremony.SlowHolders, signers);
             if (result.Success) Withheld.TryRemove(pin.Txid, out _);
             if (!result.Success) return (false, result.ErrorMessage);

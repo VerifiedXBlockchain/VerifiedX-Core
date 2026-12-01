@@ -813,6 +813,71 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A ceremony goes on once as many holders as the key signs with have answered, and names the rest as slow. When
+        /// one of the holders that answered then withholds its share (or gives one that does not verify), only that
+        /// holder is left out of the next attempt: with the slow ones left out too, fewer than the key signs with would
+        /// remain, every holder would be asked again, and the same holder would fail every attempt. Six holders, a key
+        /// of four, one withholder that answers first and two honest holders that answer late.
+        /// </summary>
+        [Theory]
+        [InlineData(FrostCeremonyFailureCode.Round2SharesWithheld)]
+        [InlineData(FrostCeremonyFailureCode.Round2InvalidShares)]
+        public async Task AHolderNamedForItsShare_IsLeftOutAlone_AndTheNextAttemptSignsWithTheSlowOnes(FrostCeremonyFailureCode failure)
+        {
+            await Start();
+            var holders = Signers.Concat(new[] { NewKey(), NewKey() }).ToList();
+            var vault = await CreateVault(H1 + 1, keyHolders: holders);
+            Assert.Equal(4, BtcVaultKeys.MinSigners(BtcVaultKeys.KeyRow(vault.Uid)!));
+            await Report(_btc.Mine(Pay(vault.Script, 150_000)));
+            var request = await Request(vault.Uid, 0.001M);
+            var pin = BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, vault.Uid))!.Pins[0];
+            var addresses = holders.Select(s => s.Address).ToList();
+            var order = addresses.OrderBy(a => BtcWithdrawalSigner.Turn(pin.Txid, a, addresses)).ToList();
+            var me = order[0];
+            var named = order[1];
+            var slow = new[] { order[4], order[5] };
+            var asked = new List<string[]>();
+            var priorValidator = Globals.ValidatorAddress;
+            var priorSynced = Globals.IsChainSynced;
+            Globals.ValidatorAddress = me;
+            Globals.IsChainSynced = true;
+            BtcWithdrawalSigner.SignAndBroadcast = _realSign;
+            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(null);
+            BtcWithdrawalSigner.Reachable = list => Task.FromResult(list);
+            foreach (var s in holders)
+                Globals.NetworkValidators[s.Address] = new NetworkValidator { Address = s.Address, IPAddress = "10.0.0.1", PublicKey = s.Pub };
+            // The named holder answers first and fails the ceremony whenever it is asked; without it the ceremony signs.
+            BtcWithdrawalSigner.CeremonyForTests = (signers, threshold) =>
+            {
+                asked.Add(signers.Select(v => v.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal).ToArray());
+                if (signers.All(v => v.ValidatorAddress != named))
+                    return Task.FromResult((true, pin.Txid, "", "", (FrostCeremonyOutcome?)null));
+                var outcome = FrostCeremonyOutcome.Fail(failure, "s", "a holder was named for its share");
+                if (failure == FrostCeremonyFailureCode.Round2SharesWithheld) outcome.Withholders = new List<string> { named };
+                else outcome.InvalidShareHolders = new List<string> { named };
+                outcome.SlowHolders = slow.Where(a => signers.Any(v => v.ValidatorAddress == a)).ToList();
+                return Task.FromResult((false, "", "", "a holder was named for its share", (FrostCeremonyOutcome?)outcome));
+            };
+            try
+            {
+                async Task Tick() { BtcWithdrawalSigner.ForgetAttempts(); await BtcWithdrawalSigner.TickAsync(me, pin.PinnedAtVfxHeight); }
+                await Tick();
+                Assert.Equal(addresses.OrderBy(a => a, StringComparer.Ordinal), asked[0]);         // every holder, the first time
+                await Tick();
+                Assert.Equal(2, asked.Count);
+                Assert.Equal(addresses.Where(a => a != named).OrderBy(a => a, StringComparer.Ordinal), asked[1]); // the named one alone is left out
+                Assert.Contains(slow[0], asked[1]);
+                Assert.Contains(slow[1], asked[1]);                                               // and that attempt signs
+            }
+            finally
+            {
+                Globals.ValidatorAddress = priorValidator;
+                Globals.IsChainSynced = priorSynced;
+                foreach (var s in holders) Globals.NetworkValidators.TryRemove(s.Address, out _);
+            }
+        }
+
+        /// <summary>
         /// The share of the holders the leader gives a ceremony is the same for a key made more than a day ago, with
         /// only as many of its holders reachable as it signs with: five of nine.
         /// </summary>
