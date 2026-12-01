@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Hosting;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -84,8 +85,18 @@ namespace VerifiedXCore.Tests
         {
             var calls = 0;
             FrostKeyBackupService.FetchFromPeerForTests = _ => { calls++; return Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(new()); };
-            Assert.IsType<UnauthorizedObjectResult>((await Controller(remoteIp).FrostKeyRecover()).Result);
-            Assert.IsType<UnauthorizedObjectResult>((await Controller(remoteIp).FrostKeyBroadcastAll()).Result);
+            // Through the validator API's own pipeline: the route's mark is what refuses, before the action runs.
+            foreach (var route in new[] { "FrostKeyRecover", "FrostKeyBroadcastAll" })
+            {
+                using var server = new Microsoft.AspNetCore.TestHost.TestServer(new Microsoft.AspNetCore.Hosting.WebHostBuilder().UseStartup<StartupP2PCaster>());
+                var answered = await server.SendAsync(c =>
+                {
+                    c.Request.Method = "POST";
+                    c.Request.Path = "/valapi/validator/" + route;
+                    c.Connection.RemoteIpAddress = IPAddress.Parse(remoteIp);
+                });
+                Assert.Equal(403, answered.Response.StatusCode);
+            }
             Assert.Equal(0, calls);
         }
 

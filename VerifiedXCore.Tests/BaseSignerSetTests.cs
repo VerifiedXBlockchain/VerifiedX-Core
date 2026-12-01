@@ -1631,7 +1631,7 @@ namespace VerifiedXCore.Tests
             // Named by anyone but the node's own operator: no signature, and the veto stands.
             desk.PendingIs(desk.Nothing);
             var (remoteCode, remote) = await OperatorSign(new { Action = "PROPOSE_REMOVAL", Validators = targets, NotSigningOnBase = targets, VfxBlockHeight = Epoch }, from: "203.0.113.7");
-            Assert.Equal(HttpStatusCode.Unauthorized, remoteCode);
+            Assert.Equal(HttpStatusCode.Forbidden, remoteCode);
             Assert.Null(remote["Signature"]?.Value<string>());
             desk.ContractAt(31);
             Assert.Equal(Vetoed, await desk.Loop(desk.Removal(30, Epoch, targets)));

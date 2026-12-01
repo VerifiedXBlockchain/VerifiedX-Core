@@ -120,11 +120,10 @@ namespace VerifiedXCore.Controllers
         /// a live validator.
         /// </summary>
         [HttpPost]
+        [OperatorRoute]
         [Route("SignBaseAdminAction")]
         public async Task<ActionResult<string>> SignBaseAdminAction([FromBody] Bitcoin.Services.BaseAdminSigningService.Request? request)
         {
-            if (!IsLoopbackCaller())
-                return Unauthorized(JsonConvert.SerializeObject(new { Success = false, Error = "SignBaseAdminAction is localhost-only." }));
             try
             {
                 var result = await Bitcoin.Services.BaseAdminSigningService.SignAsync(request);
@@ -1347,15 +1346,11 @@ namespace VerifiedXCore.Controllers
         /// genesis record whose committee no longer matches the actual caster set. The record
         /// era is re-minted at the next coordinated restart.
         /// </summary>
-        [HttpGet]
+        [HttpPost]
+        [OperatorRoute]
         [Route("ClearMembershipRecord")]
         public ActionResult<string> ClearMembershipRecord()
         {
-            var remoteIp = HttpContext.Connection.RemoteIpAddress;
-            var mapped = remoteIp != null && remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
-            if (mapped == null || !System.Net.IPAddress.IsLoopback(mapped))
-                return Unauthorized(JsonConvert.SerializeObject(new { Success = false, Message = "ClearMembershipRecord is localhost-only." }));
-
             var removed = CasterMembershipStore.ClearAllForOperatorReset();
             return Ok(JsonConvert.SerializeObject(new
             {
@@ -1371,15 +1366,11 @@ namespace VerifiedXCore.Controllers
         /// on disk so a restart keeps them; this is the deliberate way to release a height that can never be certified
         /// with the block this node signed.
         /// </summary>
-        [HttpGet]
+        [HttpPost]
+        [OperatorRoute]
         [Route("ClearAttestationGuard")]
         public ActionResult<string> ClearAttestationGuard()
         {
-            var remoteIp = HttpContext.Connection.RemoteIpAddress;
-            var mapped = remoteIp != null && remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
-            if (mapped == null || !System.Net.IPAddress.IsLoopback(mapped))
-                return Unauthorized(JsonConvert.SerializeObject(new { Success = false, Message = "ClearAttestationGuard is localhost-only." }));
-
             return Ok(JsonConvert.SerializeObject(new { Success = true, ClaimsRemoved = AttestationGuard.ClearForOperatorReset() }));
         }
 
@@ -1391,14 +1382,11 @@ namespace VerifiedXCore.Controllers
         /// still veto; the other seeds still co-sign only under their own stale-tip rule. Run on any
         /// one seed after confirming the silent nodes are actually down.
         /// </summary>
-        [HttpGet]
+        [HttpPost]
+        [OperatorRoute]
         [Route("BootstrapResetForce")]
         public ActionResult<string> BootstrapResetForce()
         {
-            var remoteIp = HttpContext.Connection.RemoteIpAddress;
-            var mapped = remoteIp != null && remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
-            if (mapped == null || !System.Net.IPAddress.IsLoopback(mapped))
-                return Unauthorized(JsonConvert.SerializeObject(new { Success = false, Message = "BootstrapResetForce is localhost-only." }));
             if (!Globals.IsLocalBootstrapCaster)
                 return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "Not a bootstrap seed — the reset is proposed by seeds only." }));
 
@@ -1599,14 +1587,11 @@ namespace VerifiedXCore.Controllers
         /// Operator maintenance, LOCALHOST ONLY, on a committee member: a majority-signed hold so a planned restart of the
         /// committee does not trigger an election. Issue it before stopping anything.
         /// </summary>
-        [HttpGet]
+        [HttpPost]
+        [OperatorRoute]
         [Route("VreeMaintenanceHold/{seconds}")]
         public async Task<ActionResult<string>> VreeMaintenanceHold(long seconds)
         {
-            var remoteIp = HttpContext.Connection.RemoteIpAddress;
-            var mapped = remoteIp != null && remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
-            if (mapped == null || !System.Net.IPAddress.IsLoopback(mapped))
-                return Unauthorized(JsonConvert.SerializeObject(new { Success = false, Message = "VreeMaintenanceHold is localhost-only." }));
             if (seconds <= 0 || seconds > VreeElection.MaxHoldSeconds)
                 return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = $"seconds must be 1..{VreeElection.MaxHoldSeconds}." }));
             var ok = await CasterMembershipService.ProposeRotationAsync(VreeElection.MaintenanceHoldChangeType, "", null, seconds);
@@ -1783,20 +1768,11 @@ namespace VerifiedXCore.Controllers
         /// <summary>One FROST key recovery or backup broadcast at a time: each asks every peer and writes the key store.</summary>
         private static readonly SemaphoreSlim FrostKeyOperatorGate = new(1, 1);
 
-        /// <summary>The FROST key operator routes answer the node's own operator only.</summary>
-        private bool IsLoopbackCaller()
-        {
-            var remoteIp = HttpContext?.Connection?.RemoteIpAddress;
-            var mapped = remoteIp != null && remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
-            return mapped != null && System.Net.IPAddress.IsLoopback(mapped);
-        }
-
         [HttpPost]
+        [OperatorRoute]
         [Route("FrostKeyRecover")]
         public async Task<ActionResult<string>> FrostKeyRecover()
         {
-            if (!IsLoopbackCaller())
-                return Unauthorized(JsonConvert.SerializeObject(new { success = false, error = "FrostKeyRecover is localhost-only." }));
             if (!await FrostKeyOperatorGate.WaitAsync(0))
                 return Conflict(JsonConvert.SerializeObject(new { success = false, error = "A FROST key recovery or broadcast is already running." }));
             try
@@ -1835,11 +1811,10 @@ namespace VerifiedXCore.Controllers
         /// Used to distribute backups for keys from already-completed DKG ceremonies.
         /// </summary>
         [HttpPost]
+        [OperatorRoute]
         [Route("FrostKeyBroadcastAll")]
         public async Task<ActionResult<string>> FrostKeyBroadcastAll()
         {
-            if (!IsLoopbackCaller())
-                return Unauthorized(JsonConvert.SerializeObject(new { success = false, error = "FrostKeyBroadcastAll is localhost-only." }));
             if (!await FrostKeyOperatorGate.WaitAsync(0))
                 return Conflict(JsonConvert.SerializeObject(new { success = false, error = "A FROST key recovery or broadcast is already running." }));
             try

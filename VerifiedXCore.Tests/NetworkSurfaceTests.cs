@@ -145,6 +145,56 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Every route a host marks as the operator's, read from the running host: none of them runs for a request that
+        /// connects from this machine without being the operator's own. A new operator route is held to this by its mark,
+        /// and a host that maps marked routes without the guard in its pipeline fails here.
+        /// </summary>
+        [Fact]
+        public async Task Every_operator_route_refuses_a_request_from_this_machine_that_is_not_the_operators()
+        {
+            var marked = new List<string>();
+            var answered = new List<string>();
+            foreach (var (name, build) in Hosts())
+            {
+                var (host, port) = await StartAsync(build);
+                using var _ = host;
+                try
+                {
+                    using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = GiveUp };
+                    foreach (var endpoint in host.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>())
+                    {
+                        if (endpoint.Metadata.GetMetadata<VerifiedXCore.Utilities.OperatorRouteAttribute>() == null) continue;
+                        var raw = endpoint.RoutePattern.RawText ?? "";
+                        var action = endpoint.Metadata.GetMetadata<ControllerActionDescriptor>();
+                        if (action != null)
+                            raw = raw.Replace("[controller]", action.ControllerName, StringComparison.OrdinalIgnoreCase)
+                                     .Replace("{controller}", action.ControllerName, StringComparison.OrdinalIgnoreCase)
+                                     .Replace("{action}", action.ActionName, StringComparison.OrdinalIgnoreCase);
+                        var path = "/" + Regex.Replace(raw, @"\{[^}]*\}", "1").TrimStart('/');
+                        var methods = endpoint.Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods;
+                        foreach (var method in methods is { Count: > 0 } ? methods : new[] { "GET", "POST" })
+                        {
+                            marked.Add($"{name} {method} {path}");
+                            foreach (var (header, value) in new[] { ("Host", "rebound.example"), ("Origin", "https://other.example"), ("Sec-Fetch-Site", "cross-site") })
+                            {
+                                using var request = new HttpRequestMessage(new HttpMethod(method), path);
+                                if (header == "Host") request.Headers.Host = value; else request.Headers.TryAddWithoutValidation(header, value);
+                                using var response = await client.SendAsync(request);
+                                if (response.StatusCode != HttpStatusCode.Forbidden)
+                                    answered.Add($"{name} {method} {path} with {header}: {value} answered {(int)response.StatusCode}");
+                            }
+                        }
+                    }
+                }
+                finally { await host.StopAsync(); }
+            }
+
+            Assert.True(answered.Count == 0, "An operator route ran for a request that was not the operator's:\n  " + string.Join("\n  ", answered));
+            // The signing server's twelve and the validator API's seven, at least: a mark that went missing is seen here.
+            Assert.True(marked.Count >= 19, "Operator routes found: " + string.Join(", ", marked));
+        }
+
+        /// <summary>
         /// SignalR hub methods are entry points too. NetworkHubSurfaceTests invokes every one of them as an unknown caller;
         /// this list still makes a new hub method a moment to ask what a caller the node does know can make it do.
         /// </summary>
