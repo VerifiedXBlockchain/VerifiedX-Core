@@ -656,6 +656,14 @@ namespace VerifiedXCore
         public const long OrphanedPaymentBookingTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
+        /// "1"s in its key, no whitespace or stray bits in its Base64, no longer DER lengths or padded integers. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CanonicalSignatureHeight = long.MaxValue;
+        public const long CanonicalSignatureTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.
