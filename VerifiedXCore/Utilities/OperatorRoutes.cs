@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -8,6 +9,7 @@ using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Win32.SafeHandles;
 using Newtonsoft.Json;
 
 namespace VerifiedXCore.Utilities
@@ -76,7 +78,9 @@ namespace VerifiedXCore.Utilities
                 {
                     if (File.Exists(path))
                     {
-                        var held = File.ReadAllText(path).Trim();
+                        string held;
+                        try { held = File.ReadAllText(path).Trim(); }
+                        catch (IOException) when (attempt < 19) { Thread.Sleep(100); continue; }   // still being written by another process of this node
                         if (IsToken(held))
                         {
                             MakePrivate(path);
@@ -86,16 +90,11 @@ namespace VerifiedXCore.Utilities
                         if (held.Length == 0 && attempt < 19) { Thread.Sleep(100); continue; }
                         File.Delete(path);
                     }
-                    try
-                    {
-                        // Made empty, made private, then written: at no moment can another user read the token from it.
-                        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-                        MakePrivate(path);
-                        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-                        file.Write(Encoding.ASCII.GetBytes(token));
-                        return token;
-                    }
-                    catch (IOException) when (File.Exists(path)) { /* made by another process meanwhile: read it */ }
+                    using var file = CreatePrivate(path);
+                    if (file == null) continue;                                      // made by another process meanwhile: read it
+                    var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    file.Write(Encoding.ASCII.GetBytes(token));
+                    return token;
                 }
                 return null;
             }
@@ -106,7 +105,52 @@ namespace VerifiedXCore.Utilities
             }
         }
 
-        /// <summary>Leaves the file readable and writable by the node's own user only (and, on Windows, the system and its administrators).</summary>
+        /// <summary>
+        /// Creates the file private from its first moment: no other user can open it at any point, so none can hold it
+        /// open while the token is written. Null when the file exists already.
+        /// </summary>
+        private static FileStream? CreatePrivate(string path)
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                    return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write | FileSystemRights.ReadData | FileSystemRights.Synchronize,
+                        FileShare.None, 4096, FileOptions.None, PrivateRules());
+                // open(2) with O_CREAT | O_EXCL and mode 0600: the process umask can only take bits away from it.
+                var flags = OWrOnly | (OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD() ? 0x200 | 0x800 : 0x40 | 0x80);
+                var fd = Open(path, flags, 0x180);
+                if (fd < 0)
+                {
+                    var errno = Marshal.GetLastWin32Error();
+                    if (errno == EExist) return null;
+                    throw new IOException($"the file could not be created (errno {errno})");
+                }
+                return new FileStream(new SafeFileHandle(new IntPtr(fd), ownsHandle: true), FileAccess.Write);
+            }
+            catch (IOException) when (File.Exists(path)) { return null; }
+        }
+
+        private const int OWrOnly = 1;
+        private const int EExist = 17;
+
+        [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+        private static extern int Open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, int mode);
+
+        [SupportedOSPlatform("windows")]
+        private static FileSecurity PrivateRules()
+        {
+            var user = WindowsIdentity.GetCurrent().User ?? throw new IOException("this process has no Windows user");
+            var security = new FileSecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);   // nothing inherited from the folder
+            foreach (var who in new[] { user, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) })
+                security.AddAccessRule(new FileSystemAccessRule(who, FileSystemRights.FullControl, AccessControlType.Allow));
+            return security;
+        }
+
+        /// <summary>
+        /// Leaves a file read at start readable and writable by the node's own user only (and, on Windows, the system and its
+        /// administrators). A file another user owns cannot be changed so, and is then not taken as the token.
+        /// </summary>
         internal static void MakePrivate(string path)
         {
             if (OperatingSystem.IsWindows()) MakePrivateOnWindows(path);
@@ -121,15 +165,7 @@ namespace VerifiedXCore.Utilities
         }
 
         [SupportedOSPlatform("windows")]
-        private static void MakePrivateOnWindows(string path)
-        {
-            var user = WindowsIdentity.GetCurrent().User ?? throw new IOException("this process has no Windows user");
-            var security = new FileSecurity();
-            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);   // nothing inherited from the folder
-            foreach (var who in new[] { user, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) })
-                security.AddAccessRule(new FileSystemAccessRule(who, FileSystemRights.FullControl, AccessControlType.Allow));
-            new FileInfo(path).SetAccessControl(security);
-        }
+        private static void MakePrivateOnWindows(string path) => new FileInfo(path).SetAccessControl(PrivateRules());
 
         private static bool SameToken(string sent, string held) =>
             sent.Length == held.Length && CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(sent), Encoding.ASCII.GetBytes(held));
