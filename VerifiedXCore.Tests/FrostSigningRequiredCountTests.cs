@@ -134,6 +134,30 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task FewerHoldersToAskThanTheKeySignsWith_StartNoCeremony_WhateverShareOfThemIsAskedFor()
+        {
+            var (uid, handler, validators, _) = await SixHolderVault();
+
+            // Three of the six holders can be asked, and the ceremony is given a share of them lowered to 60%: two
+            // holders. The key signs with four, so no holder is sent anything.
+            var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), uid, validators.Take(3).ToList(), 60);
+
+            Assert.Equal(FrostCeremonyFailureCode.StartInsufficientResponses, outcome.FailureCode);
+            Assert.Empty(handler.Seen);
+        }
+
+        [Fact]
+        public async Task AsManyHoldersToAskAsTheKeySignsWith_Sign_WhateverShareOfThemIsAskedFor()
+        {
+            var (uid, handler, validators, addresses) = await SixHolderVault();
+
+            var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), uid, validators.Take(4).ToList(), 51);
+
+            Assert.NotEqual(FrostCeremonyFailureCode.StartInsufficientResponses, outcome.FailureCode);
+            Assert.Equal(Sorted(addresses.Take(4)), handler.Asked("/frost/sign/round2/"));
+        }
+
+        [Fact]
         public async Task AKeyTheChainHoldsNoRowFor_NeedsTheGivenShareOfTheHoldersAsked_AsBefore()
         {
             await Start();

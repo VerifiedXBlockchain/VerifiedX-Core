@@ -273,10 +273,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (reachable.Count == 0) return (false, $"none of the key's {snapshot.Count} signers is reachable");
             // Holders that withheld their share in this node's last ceremonies for this transaction are left out while
             // the rest still meet the key's threshold: asked again, one such holder failed every attempt.
-            var signers = SignersToAsk(pin.Txid, reachable, BtcVaultKeys.MinSigners(script), Globals.ValidatorAddress);
-            var madeAt = script.Generation > 0 ? script.CreatedAtVfxHeight : vault.Feature.ProofBlockHeight; // the height a vault names is its creator's word: never after the tip
-            var threshold = VBTCThresholdCalculator.CalculateAdjustedThreshold(snapshot.Count, signers.Count,
-                Math.Max(0, Math.Min(madeAt, Globals.LastBlock?.Height ?? 0)), Globals.LastBlock?.Height ?? 0);
+            var needed = BtcVaultKeys.MinSigners(script);
+            var signers = SignersToAsk(pin.Txid, reachable, needed, Globals.ValidatorAddress);
+            // A key signs with a number of its holders fixed when it was made, however long ago it last signed: with
+            // fewer reachable nothing can be signed, and no ceremony is led.
+            if (signers.Count < needed) return (false, $"{signers.Count} of the key's {snapshot.Count} signers are reachable, and it signs with {needed}");
+            // The ceremony counts the holders the key signs with; the share it is given is never lowered for time passed.
+            var tip = Globals.LastBlock?.Height ?? 0;
+            var threshold = VBTCThresholdCalculator.CalculateAdjustedThreshold(snapshot.Count, signers.Count, tip, tip);
 
             var result = CeremonyForTests != null
                 ? await CeremonyForTests(signers, threshold)

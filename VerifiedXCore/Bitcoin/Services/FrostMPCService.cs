@@ -1157,6 +1157,15 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 var requiredCount = RequiredCount(scUID, validators.Count, threshold);
 
+                // Fewer holders than the key signs with cannot sign, whatever share of them the ceremony was given:
+                // nothing is sent, so no holder opens a session or makes a nonce for a ceremony that cannot end.
+                if (validators.Count < requiredCount)
+                {
+                    LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=start — not started: {validators.Count} holder(s) to ask, {requiredCount} required", "FrostMPCService.CoordinateSigningCeremony");
+                    return FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.StartInsufficientResponses, sessionId,
+                        "fewer holders can be asked than the key signs with", 0, requiredCount, validators.Count, null, inputIndex);
+                }
+
                 LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=start — starting ceremony. Validators: {validators.Count}, required: {requiredCount}, PreSignedSession: {preSignedAuth?.SessionId != null}", "FrostMPCService.CoordinateSigningCeremony");
 
                 // Phase 1: Broadcast signing start
