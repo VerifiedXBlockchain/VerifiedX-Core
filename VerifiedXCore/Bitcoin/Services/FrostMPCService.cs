@@ -1102,6 +1102,19 @@ namespace VerifiedXCore.Bitcoin.Services
             return key == null ? asked : Math.Min(asked, Math.Max(requiredCount, VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key)));
         }
 
+        /// <summary>
+        /// How many holders a ceremony needs in every phase. For a key the chain holds a row for: as many as the key
+        /// signs with, whatever share of the holders asked the ceremony was given (fewer cannot sign, and the others
+        /// are not needed). For any other key, and for a row that names no such number, the given share of the holders
+        /// asked, as before.
+        /// </summary>
+        internal static int RequiredCount(string scUID, int asked, int threshold)
+        {
+            var key = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID);
+            var signsWith = key == null ? 0 : VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key);
+            return signsWith > 0 ? signsWith : GetRequiredValidatorCount(asked, threshold);
+        }
+
         private static async Task<FrostCeremonyOutcome> CoordinateSigningCeremony(
             string messageHash,
             string scUID,
@@ -1142,7 +1155,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     : !string.IsNullOrEmpty(Globals.ValidatorAddress) ? Globals.ValidatorAddress
                     : validators.First().ValidatorAddress;
 
-                var requiredCount = GetRequiredValidatorCount(validators.Count, threshold);
+                var requiredCount = RequiredCount(scUID, validators.Count, threshold);
 
                 LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=start — starting ceremony. Validators: {validators.Count}, required: {requiredCount}, PreSignedSession: {preSignedAuth?.SessionId != null}", "FrostMPCService.CoordinateSigningCeremony");
 
@@ -1163,6 +1176,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     slow.AddRange(unanswered.Select(v => v.ValidatorAddress));
                     if (!string.IsNullOrEmpty(startSignature)) _ = BroadcastSigningAbort(sessionId, leaderAddress, startTimestamp, startSignature, unanswered);
                 }
+                // A holder that refused the start is named like one that had not answered: the inputs still to sign,
+                // and the next attempt after a failed one, leave it out while the rest are as many as the key signs with.
+                slow.AddRange(startFailures.Select(f => f.ValidatorAddress));
                 var asked = validators.Where(v => started.Contains(v.ValidatorAddress)).ToList();
 
                 if (startCount < requiredCount)
