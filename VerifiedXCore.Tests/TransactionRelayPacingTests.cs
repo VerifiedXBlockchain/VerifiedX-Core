@@ -32,6 +32,7 @@ namespace VerifiedXCore.Tests
         {
             public static readonly TaskCompletionSource Never = new();
             public async Task SendTxToMempool(Transaction tx) => await Never.Task;
+            public async Task SendTxToMempoolVals(string tx) => await Never.Task;
         }
 
         /// <summary>A peer that answers at once, and notes what it was sent and when.</summary>
@@ -40,12 +41,14 @@ namespace VerifiedXCore.Tests
             public static readonly ConcurrentQueue<(string Hash, TimeSpan At)> Got = new();
             public static Stopwatch Clock = Stopwatch.StartNew();
             public Task SendTxToMempool(Transaction tx) { Got.Enqueue((tx.Hash, Clock.Elapsed)); return Task.CompletedTask; }
+            public Task SendTxToMempoolVals(string tx) { Got.Enqueue((tx, Clock.Elapsed)); return Task.CompletedTask; }
         }
 
         private IWebHost _host = null!;
         private readonly List<HubConnection> _connections = new();
         private readonly List<string> _nodeKeys = new();
         private readonly IHubContext<P2PAdjServer> _priorHubContext = ClientCallService.HubContext;
+        private readonly IHubContext<P2PBlockcasterServer> _priorCasterHubContext = VerifiedXCore.Nodes.BlockcasterNode.HubContext;
 
         public async Task InitializeAsync()
         {
@@ -60,25 +63,28 @@ namespace VerifiedXCore.Tests
                 .Build();
             await _host.StartAsync();
             ClientCallService.HubContext = _host.Services.GetRequiredService<IHubContext<P2PAdjServer>>();
+            VerifiedXCore.Nodes.BlockcasterNode.HubContext = _host.Services.GetRequiredService<IHubContext<P2PBlockcasterServer>>();
         }
 
         public async Task DisposeAsync()
         {
-            foreach (var key in _nodeKeys) Globals.Nodes.TryRemove(key, out _);
+            foreach (var key in _nodeKeys) { Globals.Nodes.TryRemove(key, out _); Globals.BlockCasterNodes.TryRemove(key, out _); }
+            VerifiedXCore.Nodes.BlockcasterNode.HubContext = _priorCasterHubContext;
             foreach (var connection in _connections) await NodeInfo.DisposeQuietly(connection);
             ClientCallService.HubContext = _priorHubContext;
             await _host.StopAsync();
             _host.Dispose();
         }
 
-        private async Task DialAsync(string path)
+        private async Task DialAsync(string path, bool asCaster = false)
         {
             var port = new Uri(_host.ServerFeatures.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
             var connection = new HubConnectionBuilder().WithUrl($"http://127.0.0.1:{port}{path}").Build();
             await connection.StartAsync();
             _connections.Add(connection);
-            var key = "relay-pacing-test" + path;
-            Globals.Nodes[key] = new NodeInfo { NodeIP = key, Connection = connection };
+            // The silent peer's key sorts first, so a relay that goes through the peers in order meets it first.
+            var key = (path == "/silent" ? "0" : "1") + "-relay-pacing-test" + path;
+            (asCaster ? Globals.BlockCasterNodes : Globals.Nodes)[key] = new NodeInfo { NodeIP = key, Connection = connection };
             _nodeKeys.Add(key);
         }
 
@@ -103,6 +109,37 @@ namespace VerifiedXCore.Tests
             // Still paced: no two relays closer than the slot allows (with room for the timer).
             var times = AnsweringHub.Got.Select(g => g.At).ToList();
             Assert.True(times[^1] - times[0] >= TimeSpan.FromMilliseconds(300), $"five relays in {(times[^1] - times[0]).TotalMilliseconds:F0} ms");
+        }
+        /// <summary>
+        /// A caster relays a transaction it admitted to the casters it is connected to. They were sent it one after
+        /// another, and the first that did not answer within its two seconds ended the relay: the casters after it were
+        /// never sent the transaction.
+        /// </summary>
+        [Fact]
+        public async Task A_caster_that_does_not_answer_does_not_keep_the_transaction_from_the_other_casters()
+        {
+            var others = Globals.BlockCasterNodes.ToArray();
+            foreach (var other in others) Globals.BlockCasterNodes.TryRemove(other.Key, out _);
+            try
+            {
+                await DialAsync("/silent", asCaster: true);
+                await DialAsync("/answering", asCaster: true);
+                while (AnsweringHub.Got.TryDequeue(out _)) { }
+                AnsweringHub.Clock = Stopwatch.StartNew();
+
+                var took = Stopwatch.StartNew();
+                await VerifiedXCore.Nodes.BlockcasterNode.Broadcast("7777", "the-transaction", "SendTxToMempoolVals");   // and it does not throw
+                took.Stop();
+
+                var got = Assert.Single(AnsweringHub.Got);
+                Assert.Equal("the-transaction", got.Hash);
+                Assert.True(got.At < TimeSpan.FromSeconds(1), $"the caster that answers was sent it after {got.At.TotalSeconds:F1} s");
+                Assert.True(took.Elapsed < TimeSpan.FromSeconds(4));                       // the silent caster's two seconds, once
+            }
+            finally
+            {
+                foreach (var other in others) Globals.BlockCasterNodes[other.Key] = other.Value;
+            }
         }
     }
 }
