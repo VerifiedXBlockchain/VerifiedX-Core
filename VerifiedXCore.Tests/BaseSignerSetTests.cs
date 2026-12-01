@@ -746,6 +746,39 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A change this validator sent to Base is waited for by the clock. It was waited for 60 polls, each as long as
+        /// the provider took to answer it, with the signer-set loop and its veto standing still meanwhile.
+        /// </summary>
+        [Fact]
+        public async Task TheWaitForASentChange_EndsAtItsLimit_HoweverSlowlyEachPollIsAnswered()
+        {
+            Assert.Equal(TimeSpan.FromMinutes(3), BaseValidatorSyncService.ReceiptWait);
+
+            // A provider that takes five seconds over every poll: the wait ends at the limit, not after the poll.
+            var polls = 0;
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            var none = await BaseValidatorSyncService.PollAsync<string>(async () => { polls++; await Task.Delay(5_000); return "late"; },
+                TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(400));
+            Assert.Null(none);
+            Assert.Equal(1, polls);
+            Assert.True(took.Elapsed < TimeSpan.FromSeconds(2), $"waited {took.Elapsed.TotalSeconds:F1} s");
+
+            // One that has nothing yet is asked again, and its answer is returned when it comes.
+            polls = 0;
+            Assert.Equal("receipt", await BaseValidatorSyncService.PollAsync(() => Task.FromResult(++polls < 3 ? null : "receipt"),
+                TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(5)));
+            Assert.Equal(3, polls);
+
+            // One that never has it is asked until the limit and no longer.
+            polls = 0;
+            took.Restart();
+            Assert.Null(await BaseValidatorSyncService.PollAsync(() => { polls++; return Task.FromResult<string?>(null); },
+                TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(400)));
+            Assert.InRange(polls, 2, 8);
+            Assert.True(took.Elapsed < TimeSpan.FromSeconds(2));
+        }
+
         private static async Task<(HttpStatusCode Code, JObject Body)> AskCasters(IEnumerable<string> add, IEnumerable<string> remove, long epoch, int nonce)
         {
             using var server = new TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());

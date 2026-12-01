@@ -616,16 +616,44 @@ namespace VerifiedXCore.Bitcoin.Services
                 var gas = await fn.EstimateGasAsync(ethAccount.Address, null, null, args);
                 txHash = await fn.SendTransactionAsync(ethAccount.Address, new Nethereum.Hex.HexTypes.HexBigInteger(gas.Value * 12 / 10), null, null, args);
                 // Wait for it, so the next step reads the contract after it rather than sending it again.
-                for (var i = 0; i < 60; i++)
+                var receipt = await PollAsync(() => web3.Eth.Transactions.GetTransactionReceipt.SendRequestAsync(txHash), ReceiptPollEvery, ReceiptWait);
+                if (receipt != null)
                 {
-                    await Task.Delay(3_000);
-                    var receipt = await web3.Eth.Transactions.GetTransactionReceipt.SendRequestAsync(txHash);
-                    if (receipt == null) continue;
                     LogUtility.Log($"[BaseValidatorSync] {function} {txHash} {(receipt.Status?.Value == 1 ? "confirmed" : "reverted")} in Base block {receipt.BlockNumber?.Value}", "BaseValidatorSyncService");
                     return;
                 }
             }
             LogUtility.Log($"[BaseValidatorSync] Sent {function}: {txHash}", "BaseValidatorSyncService");
+        }
+
+        internal static readonly TimeSpan ReceiptPollEvery = TimeSpan.FromSeconds(3);
+
+        /// <summary>
+        /// How long a change this validator sent is waited for. It was 60 polls, however long each took: with a provider
+        /// that answered each one slowly the sync loop, and the veto that runs in it, stood still for many times this.
+        /// </summary>
+        internal static readonly TimeSpan ReceiptWait = TimeSpan.FromMinutes(3);
+
+        /// <summary>
+        /// Asks <paramref name="read"/> every <paramref name="every"/> until it gives an answer or <paramref name="limit"/>
+        /// has passed, whichever comes first. A read still open at the limit is left; null when no answer came in time.
+        /// </summary>
+        internal static async Task<T?> PollAsync<T>(Func<Task<T?>> read, TimeSpan every, TimeSpan limit) where T : class
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                var left = limit - waited.Elapsed;
+                if (left <= every) return null;
+                await Task.Delay(every);
+                var reading = read();
+                if (await Task.WhenAny(reading, Task.Delay(limit - waited.Elapsed > TimeSpan.Zero ? limit - waited.Elapsed : TimeSpan.Zero)) != reading)
+                {
+                    _ = reading.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    return null;
+                }
+                if (await reading is { } answer) return answer;
+            }
         }
 
         private static byte[] HexBytes(string hex) => Convert.FromHexString(hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? hex[2..] : hex);
