@@ -35,6 +35,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly HttpClient _priorSigning = FrostMPCService.SigningHttpForTests;
         private readonly HttpClient _priorBackup = FrostKeyBackupService.BackupHttpForTests;
+        private readonly HttpClient _priorPins = FrostMPCService.PinsHttpForTests;
         private readonly bool _priorFfi = Globals.FrostFFIAvailable;
         private readonly string _address;
 
@@ -54,6 +55,7 @@ namespace VerifiedXCore.Tests
         {
             FrostMPCService.SigningHttpForTests = _priorSigning;
             FrostKeyBackupService.BackupHttpForTests = _priorBackup;
+            FrostMPCService.PinsHttpForTests = _priorPins;
             Globals.FrostFFIAvailable = _priorFfi;
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
@@ -78,6 +80,8 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC" };
             public readonly HashSet<string> Pads = new();
             public int PadBytes;
+            /// <summary>Padded answers are sent as a stream that states no length, and this counts what was read of them.</summary>
+            public Streamed? Stream;
             public readonly List<string> Round2Bodies = new();
             private readonly Dictionary<string, string> _commitments = new();
 
@@ -103,7 +107,37 @@ namespace VerifiedXCore.Tests
                 else if (path.StartsWith("/frost/sign/share/"))
                     body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = "share-" + me } };
                 var text = Pads.Contains(me) ? Padded(body, PadBytes) : JsonConvert.SerializeObject(body);
+                if (Stream != null && Pads.Contains(me)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = Stream.Content(text) };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(text, Encoding.UTF8, "application/json") };
+            }
+        }
+
+        /// <summary>Answers sent in pieces with no length stated; <see cref="MostRead"/> is the most that was read of any one.</summary>
+        private sealed class Streamed
+        {
+            public const int Piece = 16 * 1024;
+            private long _mostRead;
+            public long MostRead => Interlocked.Read(ref _mostRead);
+
+            public HttpContent Content(string text) => new Pieces(this, Encoding.UTF8.GetBytes(text));
+
+            private sealed class Pieces : HttpContent
+            {
+                private readonly Streamed _owner;
+                private readonly byte[] _bytes;
+                public Pieces(Streamed owner, byte[] bytes) { _owner = owner; _bytes = bytes; }
+
+                protected override bool TryComputeLength(out long length) { length = 0; return false; }
+
+                protected override async Task SerializeToStreamAsync(System.IO.Stream stream, TransportContext? context)
+                {
+                    for (var at = 0; at < _bytes.Length; at += Piece)
+                    {
+                        await stream.WriteAsync(_bytes.AsMemory(at, Math.Min(Piece, _bytes.Length - at)));
+                        long read = at + Piece, most;
+                        while (read > (most = Interlocked.Read(ref _owner._mostRead)) && Interlocked.CompareExchange(ref _owner._mostRead, read, most) != most) { }
+                    }
+                }
             }
         }
 
@@ -124,6 +158,17 @@ namespace VerifiedXCore.Tests
             holders.Pads.Add("xB");
 
             Assert.Equal(new[] { "xA", "xC" }, await SignersSentRound2(holders));
+        }
+
+        [Fact]
+        public async Task ASigningAnswerThatStatesNoLength_IsReadOnlyToTheLimit()
+        {
+            var holders = new Holders { PadBytes = 4 * 1024 * 1024, Stream = new Streamed() };
+            holders.Pads.Add("xB");
+
+            Assert.Equal(new[] { "xA", "xC" }, await SignersSentRound2(holders));
+            // Reading stopped at the limit: at most one more piece was taken than the limit holds.
+            Assert.InRange(holders.Stream.MostRead, 1, FrostPeerHttp.AnswerBytes + Streamed.Piece);
         }
 
         [Fact]
@@ -183,6 +228,70 @@ namespace VerifiedXCore.Tests
             // The periodic re-broadcast asks first whether the peer holds the backup: neither that answer nor the
             // store's is read from the peer that pads them.
             Assert.Equal((1, 0, 1), await FrostKeyBackupService.SmartBroadcastBackupToValidators(_address, "sc-1", Share, Peers()));
+        }
+
+        /// <summary>Validators at 45.33.1.1-2 that answer for a vault's pins; the ones in <see cref="Pads"/> pad the answer.</summary>
+        private sealed class PinPeers : HttpMessageHandler
+        {
+            public readonly Dictionary<string, object> PinsOf = new();
+            public readonly HashSet<string> Pads = new();
+            public int PadBytes;
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var host = request.RequestUri!.Host;
+                var body = new { Success = true, ValidatorAddress = host, ConcurrencyMode = true, Pins = PinsOf[host] };
+                var text = Pads.Contains(host) ? Padded(body, PadBytes) : JsonConvert.SerializeObject(body);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(text, Encoding.UTF8, "application/json") });
+            }
+        }
+
+        private static object[] PinsOver(int withdrawals, int coinsEach, string tag) => Enumerable.Range(0, withdrawals).Select(w => (object)new
+        {
+            WithdrawalRequestHash = $"{tag}-{w}", BtcTxId = new string('b', 64),
+            Outpoints = Enumerable.Range(0, coinsEach).Select(c => $"{w:x8}{c:x8}{new string('a', 48)}:{c}").ToList(),
+            PinnedAt = 1_790_000_000L, Reclaimable = w % 2 == 0, ReclaimReason = "open withdrawal",
+        }).ToArray();
+
+        private static List<VBTCValidator> PinValidators() => new()
+        {
+            new VBTCValidator { ValidatorAddress = "xV1", IPAddress = "45.33.1.1", IsActive = true },
+            new VBTCValidator { ValidatorAddress = "xV2", IPAddress = "45.33.1.2", IsActive = true },
+        };
+
+        [Fact]
+        public async Task AVaultsPins_AreReadWhenThereAreManyOfThem_AndWhateverElseTheAnswerHoldsIsPassedOver()
+        {
+            // 200 signed withdrawals of 100 coins each: over a megabyte of pins. The second validator's answer, the same
+            // pins with as much padding again, is still within the limit and read for its pins alone.
+            var peers = new PinPeers { PadBytes = 2 * 1024 * 1024 };
+            peers.PinsOf["45.33.1.1"] = PinsOver(200, 100, "w");
+            peers.PinsOf["45.33.1.2"] = PinsOver(200, 100, "w");
+            peers.Pads.Add("45.33.1.2");
+            Assert.True(JsonConvert.SerializeObject(peers.PinsOf["45.33.1.1"]).Length > FrostPeerHttp.AnswerBytes);
+            FrostMPCService.PinsHttpForTests = ReadingAs(FrostMPCService.PinsHttpForTests, peers);
+
+            var (answered, pins) = await FrostMPCService.FetchContractPins("vault:1", PinValidators());
+
+            Assert.True(answered);
+            Assert.Equal(200, pins.Count);
+            Assert.All(pins, p => Assert.Equal(100, p.Outpoints.Count));
+            Assert.Equal(100, pins.Count(p => p.Reclaimable));
+        }
+
+        [Fact]
+        public async Task APinsAnswerLongerThanTheLimit_IsNotRead_AndTheOtherValidatorsPinsAre()
+        {
+            var peers = new PinPeers { PadBytes = 2 * FrostPeerHttp.PinsAnswerBytes };
+            peers.PinsOf["45.33.1.1"] = PinsOver(2, 3, "held");
+            peers.PinsOf["45.33.1.2"] = PinsOver(2, 3, "padded");
+            peers.Pads.Add("45.33.1.2");
+            FrostMPCService.PinsHttpForTests = ReadingAs(FrostMPCService.PinsHttpForTests, peers);
+
+            var (answered, pins) = await FrostMPCService.FetchContractPins("vault:1", PinValidators());
+
+            Assert.True(answered);
+            Assert.Equal(new[] { "held-0", "held-1" }, pins.Select(p => p.WithdrawalRequestHash).OrderBy(h => h, StringComparer.Ordinal).ToArray());
         }
 
         [Fact]

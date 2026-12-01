@@ -20,12 +20,17 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static readonly SocketsHttpHandler Short = new() { MaxConnectionsPerServer = ShortConnectionsPerValidator, AllowAutoRedirect = false };
 
         /// <summary>
-        /// The longest answer read from a validator to a ceremony request or a request for a vault's pins: what the
-        /// longest signing request may be (<see cref="FrostRequestBodyLimits.SigningBodyBytes"/>). The longest honest
+        /// The longest answer read from a validator to a ceremony request: what the longest signing request may be (<see cref="FrostRequestBodyLimits.SigningBodyBytes"/>). The longest honest
         /// answers are one entry a participant (a nonce or share set, a key package, an attestation) or one dealer's
         /// sealed shares, all several times below it.
         /// </summary>
         public const int AnswerBytes = FrostRequestBodyLimits.SigningBodyBytes;
+        /// <summary>
+        /// The longest answer read to a request for a vault's pins: the longest body the FROST server itself takes. A
+        /// pin names every coin its transaction spends, so the answer grows with the withdrawals a vault has signed
+        /// and not yet seen confirmed; this is room for over a hundred thousand coins.
+        /// </summary>
+        public const int PinsAnswerBytes = FrostRequestBodyLimits.LargestBodyBytes;
         /// <summary>The longest answer read to a request that is only acknowledged: a few fields.</summary>
         public const int ShortAnswerBytes = FrostRequestBodyLimits.SmallBodyBytes;
 
