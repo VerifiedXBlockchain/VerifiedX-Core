@@ -228,6 +228,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (!known.Contains(entry.Key)) return "Posted nonce set names an address that is not a signer of this session";
                 if (entry.Value != null && entry.Value.Length > MaxCommitmentChars) return $"Posted nonce set has an entry longer than {MaxCommitmentChars} characters";
             }
+            // RFC 9591 section 5.2: a signer aborts when a commitment of the set does not deserialize. This one skipped
+            // such an entry and signed over the rest: its share then fitted no set the leader aggregates, and the ceremony
+            // failed with nobody named. The whole set is refused, before the nonce is used.
+            foreach (var entry in postedNonces)
+                if (!VerifiedXCore.Bitcoin.Services.FrostMPCService.IsSigningCommitment(entry.Value))
+                    return $"Posted nonce set has an entry for {entry.Key} that is not a commitment";
             return null;
         }
 

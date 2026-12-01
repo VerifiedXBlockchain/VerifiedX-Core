@@ -300,6 +300,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 && result.Ceremony.FailureCode != FrostCeremonyFailureCode.Round2SharesWithheld
                 && result.Ceremony.FailureCode != FrostCeremonyFailureCode.Round2InvalidShares)
                 NoteWithheld(pin.Txid, result.Ceremony.SlowHolders, signers);
+            // And one that answered with something that is not a commitment.
+            if (!result.Success && result.Ceremony?.UnreadableCommitmentHolders.Count > 0)
+                NoteWithheld(pin.Txid, result.Ceremony.UnreadableCommitmentHolders, signers);
             if (result.Success) Withheld.TryRemove(pin.Txid, out _);
             if (!result.Success) return (false, result.ErrorMessage);
             return string.Equals(result.TxHash, pin.Txid, StringComparison.OrdinalIgnoreCase)

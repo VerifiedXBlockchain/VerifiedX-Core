@@ -40,13 +40,15 @@ namespace VerifiedXCore.Tests
         {
             public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC" };
             public readonly Dictionary<string, string> Sent = new();
+            /// <summary>Stands for an own entry sent as JSON null.</summary>
+            public const string NullEntry = "(json null)";
             public readonly List<string> Round2Bodies = new();
             public static readonly string NotAPoint = "{\"header\":{\"version\":0,\"ciphersuite\":\"FROST-secp256k1-SHA256-TR-v1\"},\"hiding\":\"02" + new string('f', 64) + "\",\"binding\":\"02" + new string('f', 64) + "\"}";
 
-            public Holders()
+            public Holders(string? fromB = null)
             {
                 Sent["xA"] = Commitment();
-                Sent["xB"] = NotAPoint;
+                Sent["xB"] = fromB ?? NotAPoint;
                 Sent["xC"] = Commitment();
             }
 
@@ -57,12 +59,12 @@ namespace VerifiedXCore.Tests
                 var session = path.Split('/').Last();
                 object body = new { Success = true };
                 if (path.StartsWith("/frost/sign/round1/"))
-                    body = new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { [me] = Sent[me] } };
+                    body = new { Success = true, SessionId = session, Nonces = new Dictionary<string, string?> { [me] = Sent[me] == NullEntry ? null : Sent[me] } };
                 else if (path.StartsWith("/frost/sign/round2/"))
                 {
                     var set = await request.Content!.ReadAsStringAsync(ct);
                     lock (Round2Bodies) Round2Bodies.Add(set);
-                    var readable = JsonConvert.DeserializeObject<Dictionary<string, string>>(set)!.Values.All(v => v != NotAPoint);
+                    var readable = JsonConvert.DeserializeObject<Dictionary<string, string>>(set)!.Values.All(v => v != Sent["xB"]);
                     body = me == "xB" || readable
                         ? new { Success = true, ShareGenerated = true, SignatureShare = "share-" + me, SessionId = session }
                         : (object)new { Success = false };
@@ -73,10 +75,18 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        [Fact]
-        public async Task ACommitmentThatIsNotAPoint_IsNotSentOn_AndTheHoldersWhoCouldNotUseItAreNotNamed()
+        /// <summary>
+        /// Whether xB's commitment is JSON but not a point, or not JSON at all: it is not sent on, the holders that could
+        /// not use it are not named, and xB is: named as the holder whose answer was not a commitment, and left out of what
+        /// the leader signs next (unnamed, it was asked again every attempt).
+        /// </summary>
+        [Theory]
+        [InlineData(null)]
+        [InlineData("not json at all")]
+        [InlineData(Holders.NullEntry)]
+        public async Task ACommitmentThatIsNotAPoint_IsNotSentOn_AndTheHoldersWhoCouldNotUseItAreNotNamed(string? fromB)
         {
-            var handler = new Holders();
+            var handler = new Holders(fromB);
             var validators = handler.AddressOf.Select(kv => new VBTCValidator { ValidatorAddress = kv.Value, IPAddress = kv.Key, IsActive = true }).ToList();
             var priorHttp = FrostMPCService.SigningHttpForTests;
             var priorFfi = Globals.FrostFFIAvailable;
@@ -101,6 +111,9 @@ namespace VerifiedXCore.Tests
                 Assert.DoesNotContain("xC", outcome.Withholders ?? new List<string>());
                 // xB's share, sent with no commitment in the set, is not counted: the aggregate is over xA's and xC's.
                 Assert.True(outcome.Responded == 2, outcome.Describe());
+                // And xB is named for it, and left out of what is signed next.
+                Assert.Equal(new[] { "xB" }, outcome.UnreadableCommitmentHolders);
+                Assert.Contains("xB", outcome.SlowHolders);
             }
             finally
             {

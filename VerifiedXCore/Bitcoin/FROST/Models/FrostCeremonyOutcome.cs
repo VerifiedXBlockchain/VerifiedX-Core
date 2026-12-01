@@ -78,6 +78,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// Round 1). Not an accusation: the leader leaves them out of the inputs it signs next.
         /// </summary>
         public List<string> SlowHolders { get; set; } = new();
+        /// <summary>
+        /// Holders that answered Round 1 with something that is not a commitment in the library's form (RFC 9591 section
+        /// 5.2: no signer could use it). Left out of the set and named; the leader leaves them out of what it signs next.
+        /// </summary>
+        public List<string> UnreadableCommitmentHolders { get; set; } = new();
         /// <summary>On <see cref="FrostCeremonyFailureCode.Round2InvalidShares"/>: who gave a share that does not verify.</summary>
         public List<string> InvalidShareHolders { get; set; } = new();
 
