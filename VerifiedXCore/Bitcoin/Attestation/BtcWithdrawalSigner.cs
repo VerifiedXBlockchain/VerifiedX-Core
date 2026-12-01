@@ -62,6 +62,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static TimeSpan WithheldFor => WithheldForOverride ?? TimeSpan.FromMinutes(60);
         /// <summary>Tests only.</summary>
         internal static TimeSpan? WithheldForOverride;
+        /// <summary>
+        /// How long this node leads the signing of one pinned transaction before it gives the attempt up. The inputs are
+        /// signed one after another and nothing of a part-signed transaction is kept, so the time grows with the inputs:
+        /// a fixed one shorter than an honest run would leave a transaction of many inputs never signed. Replaceable for tests.
+        /// </summary>
+        internal static Func<int, TimeSpan> LeadDeadline = inputs => TimeSpan.FromSeconds(60 + 30 * Math.Max(1, inputs));
         /// <summary>Which of the key's holders answer now. Replaceable for tests.</summary>
         internal static Func<List<VBTCValidator>, Task<List<VBTCValidator>>> Reachable = FrostMPCService.ProbeValidatorReachability;
         /// <summary>Tests only: runs the ceremony instead of ExecuteFROSTWithdrawal, given the holders asked and the threshold.</summary>
@@ -139,7 +145,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     continue;
                 }
 
-                var (ok, detail) = await SignAndBroadcast(row, pin);
+                // The rows are led one after another: a run that does not end would keep every row after it from being led.
+                var deadline = LeadDeadline(pin.Inputs.Count);
+                var lead = new CancellationTokenSource(deadline);
+                bool ok;
+                string detail;
+                FrostMPCService.RunDeadline.Value = lead.Token;
+                try
+                {
+                    var run = SignAndBroadcast(row, pin);
+                    if (await Task.WhenAny(run, Task.Delay(Timeout.InfiniteTimeSpan, lead.Token)) == run)
+                    {
+                        (ok, detail) = await run;
+                        lead.Dispose();
+                    }
+                    else
+                    {
+                        // The run sees its deadline and ends on its own; nothing waits for it.
+                        _ = run.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                        (ok, detail) = (false, $"not finished within {deadline.TotalSeconds:0} seconds for {pin.Inputs.Count} input(s); given up so that the withdrawals after it are led");
+                    }
+                }
+                finally { FrostMPCService.RunDeadline.Value = default; }
                 Attempts[pin.Txid] = (DateTime.UtcNow, ok);
                 led.Add(pin.Txid);
                 if (ok)
@@ -262,6 +289,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A holder whose share does not verify stalls every attempt the same way: it is left out the same way.
             if (result.Ceremony?.FailureCode == FrostCeremonyFailureCode.Round2InvalidShares)
                 NoteWithheld(pin.Txid, result.Ceremony.InvalidShareHolders, signers);
+            // So is one that had not answered when the ceremony went on without it, in an attempt that then failed.
+            if (!result.Success && result.Ceremony?.SlowHolders.Count > 0)
+                NoteWithheld(pin.Txid, result.Ceremony.SlowHolders, signers);
             if (result.Success) Withheld.TryRemove(pin.Txid, out _);
             if (!result.Success) return (false, result.ErrorMessage);
             return string.Equals(result.TxHash, pin.Txid, StringComparison.OrdinalIgnoreCase)

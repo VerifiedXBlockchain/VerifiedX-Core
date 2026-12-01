@@ -506,6 +506,18 @@ namespace VerifiedXCore.Bitcoin.Services
         /// a separate FROST signing ceremony for each input, since each input's sighash
         /// commits to the input index and differs per-input.
         /// </summary>
+        /// <summary>
+        /// The holders asked for the inputs still to sign: without the ones that had not answered in time for the last
+        /// input, while the rest are as many as the key signs with (asked again, a slow holder costs every input the same
+        /// wait). The list is left as it is for a key the chain holds no row for: how many it signs with is not known here.
+        /// </summary>
+        internal static List<VBTCValidator> WithoutSlowHolders(List<VBTCValidator> validators, IReadOnlyCollection<string> slow, string scUID)
+        {
+            if (slow.Count == 0 || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) is not { } key) return validators;
+            var rest = validators.Where(v => !slow.Contains(v.ValidatorAddress, StringComparer.Ordinal)).ToList();
+            return rest.Count >= Math.Max(1, VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key)) ? rest : validators;
+        }
+
         public static async Task<(bool Success, string SignedTxHex, string TxHash, string ErrorMessage, FrostCeremonyOutcome? Ceremony)>
             SignTransactionWithFROST(
                 NBitcoin.Transaction unsignedTx,
@@ -620,6 +632,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         .ToList()
                 };
 
+                var slowSoFar = new HashSet<string>(StringComparer.Ordinal);
                 // FIND-020 Fix: Sign each input individually with its own BIP341 sighash.
                 // Each input has a unique sighash because the input index is part of the BIP341 preimage.
                 for (int i = 0; i < unsignedTx.Inputs.Count; i++)
@@ -647,6 +660,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         return (false, string.Empty, string.Empty, $"FROST signing failed for input {i}: {mismatch.Describe()}", mismatch);
                     }
 
+                    if (FrostMPCService.RunDeadline.Value.IsCancellationRequested)
+                        return (false, string.Empty, string.Empty, $"FROST signing failed for input {i}: the signing run's deadline passed", null);
+
                     // Coordinate FROST signing ceremony for this input's sighash
                     var ceremonyOutcome = await FrostMPCService.CoordinateSigningCeremony(
                         sighashHex,
@@ -659,6 +675,12 @@ namespace VerifiedXCore.Bitcoin.Services
                         inputAuth,
                         inputIndex: i,
                         txContext: txContext);
+
+                    validators = WithoutSlowHolders(validators, ceremonyOutcome.SlowHolders, scUID);
+                    // An attempt that fails at a later input names the holders that were slow for any input before it
+                    // too, so the next attempt does not ask them again.
+                    slowSoFar.UnionWith(ceremonyOutcome.SlowHolders);
+                    ceremonyOutcome.SlowHolders = slowSoFar.ToList();
 
                     if (!ceremonyOutcome.Success)
                     {
