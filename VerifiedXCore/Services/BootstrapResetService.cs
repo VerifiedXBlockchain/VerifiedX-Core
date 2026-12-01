@@ -175,7 +175,7 @@ namespace VerifiedXCore.Services
                 $"({head.Casters.Count} members, quorum {ConsensusQuorum.Required(head.Casters.Count)}) cannot be met by the live seeds, and the committee majority did NOT answer the survey " +
                 $"({r.CommitteeResponded}/{r.CommitteeKnown} answered; reached {r.Responded}/{r.Known} nodes; none ahead; all agree on our hash). " +
                 $"Dead or partitioned cannot be told apart from here. Silent: [{string.Join(",", r.Silent.Take(10))}]. " +
-                $"If you have confirmed those nodes are down (not partitioned), run on any ONE seed: curl -X POST http://localhost:{Globals.ValAPIPort}/valapi/validator/BootstrapResetForce";
+                $"If you have confirmed those nodes are down (not partitioned), run on any ONE seed: {VerifiedXCore.Utilities.OperatorRoutes.CurlHint("POST", $"http://localhost:{Globals.ValAPIPort}/valapi/validator/BootstrapResetForce")}";
             ErrorLogUtility.LogError(msg, "BootstrapResetService");
             ConsoleWriterService.OutputValCaster($"[BOOTSTRAP-RESET] {msg}");
         }

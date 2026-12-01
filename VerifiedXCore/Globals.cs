@@ -647,6 +647,15 @@ namespace VerifiedXCore
         public const long BridgeExitFullReferenceTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a vault's Bitcoin payment the chain keeps as made for nothing open can be booked against the
+        /// withdrawal request it was made for (VBTC_V2_PAYMENT_BOOKED): after a rewind removed the request, its requester is
+        /// debited whatever it holds now. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OrphanedPaymentBookingHeight = long.MaxValue;
+        public const long OrphanedPaymentBookingTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a vault that can lock for the bridge is as strong as the bridge's own rule. Its key signs with
         /// the re-key count (67% of its holders, never all) and a re-key of it takes the same 90% of the eligible validators
         /// a creation does. A public key below that count falls due for replacement, and a bridge lock is refused on a vault

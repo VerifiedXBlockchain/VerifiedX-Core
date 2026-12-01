@@ -113,6 +113,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             ["/frost/dkg/abort"] = typeof(Models.FrostDKGAbortRequest),
             ["/frost/sign/start"] = typeof(Models.FrostSigningStartRequest),
             ["/frost/sign/abort"] = typeof(Models.FrostSigningAbortRequest),
+            ["/frost/booking/attest"] = typeof(VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttestRequest),
         };
 
         /// <summary>

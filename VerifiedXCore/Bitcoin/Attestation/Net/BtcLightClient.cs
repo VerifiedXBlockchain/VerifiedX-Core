@@ -14,7 +14,7 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
     ///
     /// Only validators that sign reports run this. Every other node judges a report from the report itself.
     /// </summary>
-    public sealed class BtcLightClient : IBtcChainView, IDisposable
+    public sealed class BtcLightClient : IBtcStableView, IDisposable
     {
         /// <summary>
         /// Peers kept connected, as many as a Bitcoin node keeps outbound. Each one is a few kilobytes a minute, and
@@ -68,6 +68,14 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         private readonly object _recentLock = new();
         private List<IPEndPoint> _candidates = new();
         private DateTime _candidatesAt = DateTime.MinValue;
+
+        /// <summary>
+        /// Held while headers are added to the chain, and by a reader that needs every one of its reads to be of one chain
+        /// (<see cref="ReadStable"/>). The waits on the network are outside it.
+        /// </summary>
+        private readonly object _viewLock = new();
+
+        public T ReadStable<T>(Func<T> read) { lock (_viewLock) return read(); }
 
         public BtcHeaderChain Chain => _chain;
         public long TipHeight => _chain.TipHeight;
@@ -317,7 +325,9 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                     }
                     if (headers.Count == 0) break;
 
-                    var outcome = _chain.Add(headers, out var reason);
+                    BtcHeaderAdd outcome;
+                    string? reason;
+                    lock (_viewLock) outcome = _chain.Add(headers, out reason);
                     if (outcome == BtcHeaderAdd.Extended || outcome == BtcHeaderAdd.Reorganised)
                     {
                         LastHeaderAtUtc = DateTime.UtcNow;

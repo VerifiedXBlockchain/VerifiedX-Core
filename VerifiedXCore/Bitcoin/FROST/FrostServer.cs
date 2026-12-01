@@ -163,6 +163,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     await Task.Delay(TimeSpan.FromMinutes(5));
                     FrostSessionStorage.CleanupOldSessions();
                     VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.CleanupExpiredRecords();
+                    FrostStartup.PruneReclaimCache(VerifiedXCore.Utilities.TimeUtil.GetTime());
 
                     // Pin reconciler: zero Electrum load when no pins are outstanding (the common case).
                     foreach (var scUID in VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.GetAllContractPins().Select(p => p.ScUID).Distinct())

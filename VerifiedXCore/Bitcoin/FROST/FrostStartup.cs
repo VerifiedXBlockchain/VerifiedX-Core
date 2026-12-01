@@ -143,6 +143,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// is in the stored signer set of the epoch it names, so the route needs no other authentication. The answer
                 /// carries the signatures this node holds for the same report.
                 /// </summary>
+                /// <summary>
+                /// POST /frost/booking/attest - this validator's word, from its own signing record, that the vault's payment
+                /// in the body was signed for the withdrawal request in it (a payment booking carries the paying key's
+                /// threshold of these). It says nothing it did not sign, so the route needs no caller check.
+                /// </summary>
+                endpoints.MapPost("/frost/booking/attest", VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.HandleAsync);
+
                 endpoints.MapPost("/frost/btcreport/signature", async context =>
                 {
                     try
@@ -4186,8 +4193,33 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
 
             _reclaimCache[cacheKey] = (now, result.Item1, result.Item2);
+            // Past the mark, the old answers are swept at most once a cache period: while every answer held is still
+            // fresh a sweep finds nothing, and running one on every answer would scan the whole cache each time.
+            if (_reclaimCache.Count > ReclaimCacheSweepAt && now - Interlocked.Read(ref _lastReclaimSweep) >= RECLAIM_CACHE_SECONDS)
+            {
+                Interlocked.Exchange(ref _lastReclaimSweep, now);
+                PruneReclaimCache(now);
+            }
             return result;
         }
+
+        /// <summary>Past this many answers the old ones are swept at once, not only by the cleanup loop.</summary>
+        private const int ReclaimCacheSweepAt = 1_024;
+        private static long _lastReclaimSweep;
+
+        /// <summary>
+        /// Drops the answers too old to be used (a read takes one only within <see cref="RECLAIM_CACHE_SECONDS"/>), so no
+        /// decision changes. One answer was kept for every pin ever looked at, for as long as the node ran.
+        /// </summary>
+        internal static int PruneReclaimCache(long now)
+        {
+            var dropped = 0;
+            foreach (var (key, entry) in _reclaimCache.ToArray())
+                if (now - entry.At >= RECLAIM_CACHE_SECONDS && _reclaimCache.TryRemove(new KeyValuePair<string, (long, bool, string)>(key, entry))) dropped++;
+            return dropped;
+        }
+
+        internal static int ReclaimCacheCount => _reclaimCache.Count;
 
         /// <summary>
         /// Other withdrawals' pins that the transaction being signed overlaps AND that may be reclaimed. The

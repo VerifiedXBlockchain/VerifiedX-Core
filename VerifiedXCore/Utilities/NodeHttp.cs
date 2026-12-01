@@ -34,10 +34,21 @@ namespace VerifiedXCore.Utilities
         internal static IServiceCollection AddNodeHttpClients(IServiceCollection services, Func<HttpMessageHandler> outsideService)
         {
             services.AddHttpClient();
-            services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(builder =>
-                builder.PrimaryHandler = builder.Name == OutsideService ? outsideService() : NewHandler()));
+            services.ConfigureAll<HttpClientFactoryOptions>(options =>
+            {
+                options.HttpMessageHandlerBuilderActions.Add(builder =>
+                    builder.PrimaryHandler = builder.Name == OutsideService ? outsideService() : NewHandler());
+                options.HttpClientActions.Add(client => client.Timeout = FactoryClientTimeout);
+            });
             return services;
         }
+
+        /// <summary>
+        /// The longest a request made with a client from the factory takes, unless its call site sets another limit. The
+        /// HTTP library's own default is 100 seconds, and a call site that set nothing waited that long for a node or a
+        /// service that took the request and did not answer.
+        /// </summary>
+        public static readonly TimeSpan FactoryClientTimeout = TimeSpan.FromSeconds(30);
 
         /// <summary>The longest a request to another node for a short answer takes, body included.</summary>
         public static readonly TimeSpan PeerReplyTimeout = TimeSpan.FromSeconds(10);

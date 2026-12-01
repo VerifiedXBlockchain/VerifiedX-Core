@@ -19,6 +19,32 @@ namespace VerifiedXCore.Tests
     {
         // ── When the node starts ─────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// One call to a provider has a limit the node sets itself. A provider that takes a call and answers it late is
+        /// given up on at that limit, and the read goes on with the providers that answered.
+        /// </summary>
+        [Fact]
+        public async Task AProviderThatAnswersACallLate_IsWaitedForOnlyTheNodesOwnLimit()
+        {
+            Assert.Equal(TimeSpan.FromSeconds(20), BaseRpc.RpcTimeout);
+            var providers = Providers(3);
+            providers.At(1_000, finalized: 990);
+            var late = providers[0];
+            late.On = (method, _) => { if (method == "eth_chainId") System.Threading.Thread.Sleep(4_000); return null; };
+            var prior = BaseRpc.RpcTimeout;
+            BaseRpc.RpcTimeout = TimeSpan.FromMilliseconds(500);
+            try
+            {
+                var took = System.Diagnostics.Stopwatch.StartNew();
+                var readable = await BaseRpc.AuthorizingWatchProvidersAsync();
+                took.Stop();
+
+                Assert.Equal(new[] { providers[1].Url, providers[2].Url }.OrderBy(u => u), readable.Select(r => r.Provider).OrderBy(u => u));
+                Assert.True(took.Elapsed < TimeSpan.FromSeconds(3), $"the read took {took.Elapsed.TotalSeconds:F1} s");
+            }
+            finally { BaseRpc.RpcTimeout = prior; }
+        }
+
         [Fact]
         public async Task AtStart_EachProviderIsAskedItsChainId_AndOneOnAnotherChainIsNotReadAfterwards()
         {

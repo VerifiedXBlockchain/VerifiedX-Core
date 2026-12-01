@@ -129,6 +129,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return (false, "A re-key of this vault is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
+                case TransactionType.VBTC_V2_PAYMENT_BOOKED:
+                {
+                    if (!BtcPaymentBooking.TryParse(tx.Data, out var booking, out var parseReason) || booking == null)
+                        return (false, parseReason ?? "The payment booking does not parse.");
+                    var refusal = BtcPaymentBooking.Refusal(booking, height, out _);
+                    if (refusal != null)
+                        return (false, $"Payment booking refused: {refusal}");
+                    if (admission && BookingInMempool(booking.PaymentId, tx.Hash))
+                        return (false, "A booking of this payment is already in the mempool.");
+                    return (true, "Transaction has been verified.");
+                }
                 default:
                     return (false, "This Bitcoin attestation transaction type is not enabled yet.");
             }
@@ -178,6 +189,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY).ToList())
                     if (held.Hash != exceptHash && BtcRekey.TryParse(held.Data, out var other, out _) && other != null
                         && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal))
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>Whether a booking of this payment is already waiting in this node's mempool: one payment books one request.</summary>
+        public static bool BookingInMempool(string paymentId, string? exceptHash = null)
+        {
+            try
+            {
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED).ToList())
+                    if (held.Hash != exceptHash && BtcPaymentBooking.TryParse(held.Data, out var other, out _) && other != null
+                        && string.Equals(other.PaymentId, paymentId, StringComparison.Ordinal))
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>Whether a booking of this request's part on the vault is already waiting in this node's mempool.</summary>
+        public static bool BookingOfRequestInMempool(string requestHash, string scUID)
+        {
+            try
+            {
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED).ToList())
+                    if (BtcPaymentBooking.TryParse(held.Data, out var other, out _) && other != null
+                        && string.Equals(other.ContractUID, scUID, StringComparison.Ordinal)
+                        && string.Equals(BtcPaymentBooking.RequestHashOf(other), requestHash, StringComparison.Ordinal))
                         return true;
             }
             catch { }
@@ -269,11 +309,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly HashSet<string> BumpedWithdrawals = new(StringComparer.Ordinal);
             /// <summary>The vaults a re-key of this block has already moved.</summary>
             public readonly HashSet<string> RekeyedVaults = new(StringComparer.Ordinal);
+            public readonly HashSet<string> BookedPayments = new(StringComparer.Ordinal);
+            /// <summary>Each vault part of a withdrawal request the block mines or books ("request hash|vault").</summary>
+            public readonly HashSet<string> RequestParts = new(StringComparer.Ordinal);
         }
 
         public const string OneReportReason = "A block carries at most one Bitcoin report or rewind.";
         public const string OneBumpReason = "A block carries at most one fee bump for a withdrawal.";
         public const string OneRekeyReason = "A block carries at most one re-key for a vault.";
+        public const string OneBookingReason = "A block books a payment at most once.";
+        public const string RequestOnceReason = "A block mines or books a withdrawal request's part on a vault at most once.";
 
         /// <summary>
         /// The same holds for fee bumps of one withdrawal: each is judged against the withdrawal's newest transaction
@@ -292,6 +337,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var vault = BtcRekey.TryParse(tx.Data, out var rekey, out _) && rekey != null ? rekey.ContractUID : tx.Hash;
                 return state.RekeyedVaults.Add(vault) ? (true, "") : (false, OneRekeyReason);
             }
+            // Each booking is judged against the payment before the block; a second for one payment would find it taken. Nor
+            // does a block book a request and mine it too: each is judged against a state with no row for it, and the two would
+            // debit its requester twice for one payment.
+            if (tx.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED)
+            {
+                if (!BtcPaymentBooking.TryParse(tx.Data, out var booking, out _) || booking == null)
+                    return state.BookedPayments.Add(tx.Hash) ? (true, "") : (false, OneBookingReason);
+                if (state.BookedPayments.Contains(booking.PaymentId)) return (false, OneBookingReason);
+                var part = $"{BtcPaymentBooking.RequestHashOf(booking)}|{Vault(booking.ContractUID)}";
+                if (state.RequestParts.Contains(part)) return (false, RequestOnceReason);
+                state.BookedPayments.Add(booking.PaymentId);
+                state.RequestParts.Add(part);
+                return (true, "");
+            }
+            if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
+            {
+                var parts = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx).Select(o => $"{tx.Hash}|{Vault(o.ScUid)}").Distinct(StringComparer.Ordinal).ToList();
+                if (parts.Any(state.RequestParts.Contains)) return (false, RequestOnceReason);
+                foreach (var part in parts) state.RequestParts.Add(part);
+                return (true, "");
+            }
             // A rewind takes the report's place in a block: each is judged against the state before the block.
             if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG) return (true, "");
             if (state.ReportHash != null) return (false, OneReportReason);
@@ -304,6 +370,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// for the next block, and so do their sender's later transactions, so the proposal has no nonce gap (as the other
         /// builder filters do; reports and re-keys have no sender).
         /// </summary>
+        /// <summary>A vault's UID as state holds it, however a transaction spells it.</summary>
+        private static string Vault(string? uid) =>
+            string.IsNullOrEmpty(uid) ? "" : SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID ?? uid;
+
         public static List<Transaction> KeepOnePerBlock(List<Transaction> approved)
         {
             var state = new State();

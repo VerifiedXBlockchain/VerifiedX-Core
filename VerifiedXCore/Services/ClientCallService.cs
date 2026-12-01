@@ -96,36 +96,32 @@ namespace VerifiedXCore.Services
 
             if (valNodeList == null || valNodeList.Count() == 0) return;
 
-            // Rate limiting: Wait for previous broadcast to complete
+            // Rate limiting: one relay every 100 ms. The slot paces the relays and is given back by the clock, not by the
+            // peers' answers: held until every peer had answered, one outbound peer that took a transaction and did not
+            // answer kept each later relay waiting that peer's whole 10 seconds.
             await BroadcastSemaphore.WaitAsync();
-            try
-            {
-                // Parallel broadcasting with connection health tracking
-                var tasks = valNodeList.Select(async val =>
-                {
-                    try
-                    {
-                        var source = new CancellationTokenSource(10000);
-                        await val.Connection.InvokeCoreAsync(method, args: new object?[] { data }, source.Token);
-                    }
-                    catch(TaskCanceledException ex) 
-                    {
-                        // Connection timed out - likely unhealthy connection
-                        ErrorLogUtility.LogError($"Method Failure: {method} to {val.NodeIP} | Timeout - connection may be unhealthy", "ClientCallService.Broadcast");
-                    }
-                    catch(Exception ex) 
-                    {
-                        ErrorLogUtility.LogError($"Method Failure: {method} to {val.NodeIP} | Error: {ex}", "ClientCallService.Broadcast");
-                    }
-                });
+            _ = Task.Delay(100).ContinueWith(_ => BroadcastSemaphore.Release());
 
-                await Task.WhenAll(tasks);
-            }
-            finally
+            // Parallel broadcasting with connection health tracking
+            var tasks = valNodeList.Select(async val =>
             {
-                // Release after a small delay to rate limit broadcasts (100ms between broadcasts)
-                _ = Task.Delay(100).ContinueWith(_ => BroadcastSemaphore.Release());
-            }
+                try
+                {
+                    var source = new CancellationTokenSource(10000);
+                    await val.Connection.InvokeCoreAsync(method, args: new object?[] { data }, source.Token);
+                }
+                catch(TaskCanceledException ex) 
+                {
+                    // Connection timed out - likely unhealthy connection
+                    ErrorLogUtility.LogError($"Method Failure: {method} to {val.NodeIP} | Timeout - connection may be unhealthy", "ClientCallService.Broadcast");
+                }
+                catch(Exception ex) 
+                {
+                    ErrorLogUtility.LogError($"Method Failure: {method} to {val.NodeIP} | Error: {ex}", "ClientCallService.Broadcast");
+                }
+            });
+
+            await Task.WhenAll(tasks);
         }
 
         #region Checkpoint Work

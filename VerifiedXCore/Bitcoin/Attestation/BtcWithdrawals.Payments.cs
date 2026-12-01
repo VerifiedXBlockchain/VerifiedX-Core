@@ -135,6 +135,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// A waiting row takes one named kept payment (a payment booking's): settled by it, nothing fixed. Its share of the
+        /// vault's fees is the one a request there has now, as the booking was judged with. True when it did.
+        /// </summary>
+        internal static bool ClaimNamedPayment(VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db = null)
+        {
+            if (row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex) || payment.ClaimedByRef != null || payment.Dropped)
+                return false;
+            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, db);
+            var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
+            if (paid == null) return false;
+            payment.ClaimedByRef = row.Ref;
+            BtcAttestStore.SavePayment(payment, db);
+            var report = payment.ReportHash == null ? null : new Transaction { Hash = payment.ReportHash, Timestamp = payment.ReportTimestamp };
+            SettleByPayment(row, payment.Txid, payment.TxHex, payment.Inputs, payment.InputSats, payment.Outputs, paid, report, vfxHeight, db);
+            return true;
+        }
+
+        /// <summary>
         /// A Bitcoin rewind to <paramref name="bitcoinHeight"/>: a kept payment confirmed above it is no longer on Bitcoin. It is
         /// marked dropped, and claims nothing until it confirms again (<see cref="AttributeSpend"/> then takes it back up).
         /// One claimed already is reopened through its row, as any settlement is.

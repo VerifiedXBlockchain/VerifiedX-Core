@@ -51,6 +51,12 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, string> AddressOf = new();
             public string? Stalls;
             public string? HasNoCommitment;
+            /// <summary>A holder that takes a request for the key's public package and never answers it.</summary>
+            public string? StallsOnThePackage;
+            /// <summary>What the holders that answer give as the key's public package (none by default).</summary>
+            public string? Package;
+            /// <summary>By holder: what that one gives instead.</summary>
+            public readonly Dictionary<string, string> PackageFrom = new();
             public readonly ConcurrentQueue<(string Holder, string Path)> Seen = new();
             private readonly string _commitment = FrostSigningMalformedCommitmentTests.Commitment();
 
@@ -60,8 +66,11 @@ namespace VerifiedXCore.Tests
                 var path = request.RequestUri.AbsolutePath;
                 Seen.Enqueue((me, path));
                 if (me == Stalls && !path.StartsWith("/frost/sign/abort")) await Task.Delay(Timeout.Infinite, ct);
+                if (me == StallsOnThePackage && path.StartsWith("/frost/key/pubkey/")) await Task.Delay(Timeout.Infinite, ct);
                 var session = path.Split('/').Last();
                 object body = new { Success = true };
+                if (path.StartsWith("/frost/key/pubkey/") && (PackageFrom.TryGetValue(me, out var package) || (package = Package) != null))
+                    body = new { Success = true, PubkeyPackage = package };
                 if (path.StartsWith("/frost/sign/round1/"))
                     body = me == HasNoCommitment ? new { Success = false } : new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { [me] = _commitment } };
                 else if (path.StartsWith("/frost/sign/round2/"))
@@ -129,6 +138,97 @@ namespace VerifiedXCore.Tests
             var tooFew = BitcoinTransactionService.WithoutSlowHolders(validators, Signers.Skip(1).Select(s => s.Address).ToList(), vault.Uid);
             Assert.Same(validators, tooFew);                                                 // never fewer than the key signs with
             Assert.Same(validators, BitcoinTransactionService.WithoutSlowHolders(validators, outcome.SlowHolders, "a-key-with-no-row"));
+        }
+
+        /// <summary>A vault whose key's proof names the public key package its holders attested, as a ceremony's proof does.</summary>
+        private async Task<string> CreateVaultThatNamesItsPackage(string package)
+        {
+            var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+            var proof = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Proof
+            {
+                ContractUID = uid, Threshold = 3, Participants = Signers.Select(s => s.Address).ToList(),
+                PublicKeyPackageHash = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.KeyPackageHash(package),
+            })));
+            var body = VbtcTestContracts.VaultContractData(uid, Minter.Address, NewTaprootAddress(), snapshot: Signers.Select(s => s.Address), dkgProof: proof);
+            var tx = new VerifiedXCore.Models.Transaction
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Minter.Address, Amount = 0M, Fee = 0M, Nonce = 0,
+                TransactionType = VerifiedXCore.Models.TransactionType.VBTC_V2_CONTRACT_CREATE,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
+            };
+            tx.Build();
+            await Apply(H1 + 1, tx);
+            Assert.Equal(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.KeyPackageHash(package), FrostMPCService.AttestedPackageHash(uid));
+            return uid;
+        }
+
+        /// <summary>
+        /// A leader without the key's public package asks the holders for it. They were asked one after another, so a
+        /// holder that took the request and never answered held the run for the client's whole limit before the next
+        /// was asked. They are asked together, and the first to give the package the key's holders attested ends the wait.
+        /// A package that is not that one is not an answer, whoever gives it and however fast.
+        /// </summary>
+        [Fact]
+        public async Task TheKeysPackage_IsTakenFromTheFirstHolderThatGivesTheAttestedOne_NotFromASilentOrAWrongOne()
+        {
+            await Start();
+            const string package = "the-package-the-holders-attested";
+            var vault = await CreateVaultThatNamesItsPackage(package);
+            var handler = new Holders { StallsOnThePackage = Signers[0].Address, Package = package };
+            handler.PackageFrom[Signers[1].Address] = "a-package-of-another-key";             // earlier in the list than the honest ones
+            var validators = handler.Validators(Signers.Select(s => s.Address));
+            FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+            FrostMPCService.SigningGrace = TimeSpan.FromMilliseconds(300);
+
+            var watch = Stopwatch.StartNew();
+            var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), vault, validators, 51);
+            watch.Stop();
+
+            Assert.True(handler.Asked(Signers[0].Address, "/frost/key/pubkey/"));              // the silent one was asked ...
+            Assert.True(handler.Asked(Signers[2].Address, "/frost/key/pubkey/"));              // ... beside the others, not before them
+            Assert.NotEqual(FrostCeremonyFailureCode.PubkeyPackageNotFound, outcome.FailureCode);  // the attested package was taken
+            Assert.True(watch.Elapsed < FrostMPCService.SharePollDeadline / 2, $"the ceremony took {watch.Elapsed.TotalSeconds:0.0} s");
+
+            // With nobody giving the attested one, the wrong one is still not taken: there is no package.
+            var priorPoll = FrostMPCService.SharePollDeadline;
+            FrostMPCService.SharePollDeadline = TimeSpan.FromSeconds(1);
+            try
+            {
+                handler.Package = null;
+                handler.StallsOnThePackage = null;
+                var without = await FrostMPCService.CoordinateSigningCeremony(new string('b', 64), vault, validators, 51);
+                Assert.Equal(FrostCeremonyFailureCode.PubkeyPackageNotFound, without.FailureCode);
+            }
+            finally { FrostMPCService.SharePollDeadline = priorPoll; }
+        }
+
+        /// <summary>
+        /// An older key's proof names no package, so one given cannot be checked. Every holder is then waited for, to the
+        /// poll's deadline, and the first in the list is taken as before; it is used for the run and not kept.
+        /// </summary>
+        [Fact]
+        public async Task ForAKeyWhoseProofNamesNoPackage_EveryHolderIsWaitedFor_WithinTheDeadline()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            Assert.Null(FrostMPCService.AttestedPackageHash(vault.Uid));
+            var handler = new Holders { StallsOnThePackage = Signers[0].Address, Package = "a-package-that-cannot-be-checked" };
+            var validators = handler.Validators(Signers.Select(s => s.Address));
+            FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+            FrostMPCService.SigningGrace = TimeSpan.FromMilliseconds(300);
+            var priorPoll = FrostMPCService.SharePollDeadline;
+            FrostMPCService.SharePollDeadline = TimeSpan.FromSeconds(1);
+            try
+            {
+                var watch = Stopwatch.StartNew();
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), vault.Uid, validators, 51);
+                watch.Stop();
+
+                Assert.NotEqual(FrostCeremonyFailureCode.PubkeyPackageNotFound, outcome.FailureCode);
+                Assert.True(watch.Elapsed >= TimeSpan.FromMilliseconds(900), "the silent holder was not waited for");
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(8), $"the ceremony took {watch.Elapsed.TotalSeconds:0.0} s");
+            }
+            finally { FrostMPCService.SharePollDeadline = priorPoll; }
         }
 
         /// <summary>Only a holder in the Round 1 set can give a share: one with no commitment is not sent Round 2 and not asked for a share.</summary>
