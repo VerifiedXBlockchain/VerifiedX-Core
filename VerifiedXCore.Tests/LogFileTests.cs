@@ -20,7 +20,7 @@ namespace VerifiedXCore.Tests
         public async Task A_line_keeps_its_first_characters()
         {
             var path = Path.Combine(_dir, "rbxlog.txt");
-            await LogFile.AppendAsync(path, Environment.NewLine + new string('A', 2 * 1024 * 1024));
+            await LogFile.AppendAsync(path, Environment.NewLine + new string('A', 2 * 1024 * 1024), source: null);
             Assert.InRange(new FileInfo(path).Length, 1, LogUtility.MaxMessageChars + 1024);
         }
 
@@ -30,7 +30,7 @@ namespace VerifiedXCore.Tests
             var path = Path.Combine(_dir, "errorlog.txt");
             var line = Environment.NewLine + new string('B', LogUtility.MaxMessageChars);
             var lines = (int)(2.5 * LogFile.MaxFileBytes / line.Length);
-            for (var i = 0; i < lines; i++) await LogFile.AppendAsync(path, line);
+            for (var i = 0; i < lines; i++) await LogFile.AppendAsync(path, line, source: null);
 
             Assert.True(File.Exists(path + ".1"));
             Assert.False(File.Exists(path + ".2"));
@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
         {
             var path = Path.Combine(_dir, "flooded.txt");
             var big = Environment.NewLine + new string('D', 1_000_000);
-            var writes = Enumerable.Range(0, 3 * LogFile.MaxWaitingWrites).Select(_ => LogFile.AppendAsync(path, big)).ToList();
+            var writes = Enumerable.Range(0, 3 * LogFile.MaxWaitingWrites).Select(_ => LogFile.AppendAsync(path, big, source: null)).ToList();
             await Task.WhenAll(writes);
             var length = new FileInfo(path).Length + (File.Exists(path + ".1") ? new FileInfo(path + ".1").Length : 0);
             // Every write kept only its first characters, and no more were waiting at once than the bound.
@@ -59,6 +59,104 @@ namespace VerifiedXCore.Tests
             Assert.Equal("short", written[0]);
             Assert.True(written[1].Length <= LogUtility.MaxMessageChars + 64);
             Assert.Equal("end", written[2]);
+        }
+
+        [Fact]
+        public async Task One_source_adds_only_so_many_lines_a_minute_and_the_others_are_still_written()
+        {
+            var clock = LogFile.Clock;
+            long now = 10 * 60_000;
+            LogFile.Clock = () => now;
+            try
+            {
+                var path = Path.Combine(_dir, "errorlog.txt");
+                for (var i = 0; i < 3 * LogFile.MaxLinesPerSourceAMinute; i++)
+                    await LogFile.AppendAsync(path, Environment.NewLine + $"[loud] line {i}", "Loud.Place");
+                LogFile.Append(path, Environment.NewLine + "[quiet] the line that matters", "Quiet.Place");
+
+                var written = File.ReadAllLines(path);
+                Assert.Equal(LogFile.MaxLinesPerSourceAMinute, written.Count(l => l.StartsWith("[loud]")));
+                Assert.Single(written, l => l.Contains("[Loud.Place]") && l.Contains("counted and not written"));
+                Assert.Contains("[quiet] the line that matters", written);
+
+                // The next minute the source is written again, after one line saying how many were held back.
+                now += 60_000;
+                await LogFile.AppendAsync(path, Environment.NewLine + "[loud] a minute later", "Loud.Place");
+                written = File.ReadAllLines(path);
+                Assert.Single(written, l => l.Contains($"{2 * LogFile.MaxLinesPerSourceAMinute} more lines from here were not written"));
+                Assert.Equal("[loud] a minute later", written[^1]);
+
+                // A line that names no source is not counted.
+                for (var i = 0; i < 2 * LogFile.MaxLinesPerSourceAMinute; i++)
+                    await LogFile.AppendAsync(path, Environment.NewLine + "[none]", source: null);
+                Assert.Equal(2 * LogFile.MaxLinesPerSourceAMinute, File.ReadAllLines(path).Count(l => l == "[none]"));
+            }
+            finally { LogFile.Clock = clock; }
+        }
+
+        [Fact]
+        public async Task The_sources_counted_are_bounded_and_the_ones_past_the_bound_share_a_count()
+        {
+            var clock = LogFile.Clock;
+            long now = 20 * 60_000;
+            LogFile.Clock = () => now;
+            try
+            {
+                var path = Path.Combine(_dir, "manysources.txt");
+                for (var i = 0; i < LogFile.MaxSourcesCounted + 2 * LogFile.MaxLinesPerSourceAMinute; i++)
+                    await LogFile.AppendAsync(path, Environment.NewLine + "[made up]", $"Place.{i}");
+                Assert.InRange(LogFile.SourcesCounted, 1, LogFile.MaxSourcesCounted + 1); // and the one count the rest share
+                // The sources past the bound wrote one minute's lines between them, and not a line each.
+                Assert.InRange(File.ReadAllLines(path).Count(l => l == "[made up]"), LogFile.MaxLinesPerSourceAMinute, LogFile.MaxSourcesCounted + LogFile.MaxLinesPerSourceAMinute);
+                Assert.Contains(File.ReadAllLines(path), l => l.Contains("[other sources]"));
+
+                // A minute on, the sources that went quiet give their places up. The shared count held lines back, so it
+                // stays until it has said how many.
+                now += 60_000;
+                await LogFile.AppendAsync(path, Environment.NewLine + "[made up]", "Place.new");
+                Assert.InRange(LogFile.SourcesCounted, 1, LogFile.MaxSourcesCounted / 2);
+            }
+            finally { LogFile.Clock = clock; }
+        }
+
+        [Fact]
+        public void Sources_arriving_together_stay_within_the_bound()
+        {
+            var clock = LogFile.Clock;
+            LogFile.Clock = () => 40 * 60_000;
+            try
+            {
+                var path = Path.Combine(_dir, "together.txt");
+                Parallel.For(0, 4 * LogFile.MaxSourcesCounted, new ParallelOptions { MaxDegreeOfParallelism = 16 },
+                    i => LogFile.Append(path, Environment.NewLine + "[made up]", $"Together.{i}"));
+                Assert.InRange(LogFile.SourcesCounted, 1, LogFile.MaxSourcesCounted + 1);
+            }
+            finally { LogFile.Clock = clock; }
+        }
+
+        [Fact]
+        public async Task A_source_with_lines_held_back_says_how_many_even_after_the_counts_were_cleared_for_room()
+        {
+            var clock = LogFile.Clock;
+            long now = 50 * 60_000;
+            LogFile.Clock = () => now;
+            try
+            {
+                var path = Path.Combine(_dir, "held.txt");
+                for (var i = 0; i < LogFile.MaxLinesPerSourceAMinute + 5; i++)
+                    await LogFile.AppendAsync(path, Environment.NewLine + "[loud]", "Held.Loud");
+                for (var i = 0; i < LogFile.MaxSourcesCounted; i++)
+                    await LogFile.AppendAsync(path, Environment.NewLine + "[filler]", $"Held.Filler.{i}");
+
+                // The next minute a new source needs room: the quiet ones go, the one with lines held back stays.
+                now += 60_000;
+                await LogFile.AppendAsync(path, Environment.NewLine + "[new]", "Held.New");
+                await LogFile.AppendAsync(path, Environment.NewLine + "[loud] back", "Held.Loud");
+                var written = File.ReadAllLines(path);
+                Assert.Single(written, l => l.Contains("[Held.Loud]") && l.Contains("5 more lines from here were not written"));
+                Assert.Equal("[loud] back", written[^1]);
+            }
+            finally { LogFile.Clock = clock; }
         }
 
         [Fact]

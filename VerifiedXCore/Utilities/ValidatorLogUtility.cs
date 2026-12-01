@@ -44,7 +44,7 @@ namespace VerifiedXCore.Utilities
                 }
                 if (firstEntry == true)
                 {
-                    LogFile.Append(path + "validatorlog.txt", Environment.NewLine + " ");
+                    LogFile.Append(path + "validatorlog.txt", Environment.NewLine + " ", null);
                 }
 
                 if (File.Exists(path + "validatorlog.txt"))
@@ -59,7 +59,7 @@ namespace VerifiedXCore.Utilities
 
                 if (writeLog)
                 {
-                    LogFile.Append(path + "validatorlog.txt", Environment.NewLine + text);
+                    LogFile.Append(path + "validatorlog.txt", Environment.NewLine + text, location);
                     VFXLogging.LogInfo(message, location, false, true);
                 }
 

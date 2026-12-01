@@ -45,6 +45,16 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>Counted bodies one kind of caller may have in progress.</summary>
         public const long CountedPerKindBytes = 64L * 1024 * 1024;
 
+        /// <summary>
+        /// The longest an address, a session id, a vault's or a key's UID, a hash or an outpoint may be in a request:
+        /// several times what any of them is, and far below a body's length.
+        /// </summary>
+        public const int NameBytes = 128;
+        /// <summary>The longest a signature may be in a request (one is about 190 characters as this chain writes it).</summary>
+        public const int SignatureBytes = 512;
+        /// <summary>The longest a payment's reference or a script may be in a request (a bridge exit's reference names its whole burn).</summary>
+        public const int ReferenceBytes = 256;
+
         private const string Busy = "Busy with other requests; ask again.";
         private const string TooLong = "The request body is longer than this route takes.";
 
@@ -87,6 +97,39 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return SigningShape;
             return SmallShape;
         }
+
+        /// <summary>
+        /// The request model each route's body is read as. Every text and list of these models declares its own bound
+        /// (<see cref="VerifiedXCore.Utilities.JsonBoundAttribute"/>), and the body is held to them before the route
+        /// sees it: a route keeps several of a request's fields with its session, and a field left to the body's own
+        /// length could be as long as the body. A path is matched in any letter case, as the routes are.
+        /// </summary>
+        public static readonly IReadOnlyDictionary<string, Type> RequestModels = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["/frost/dkg/start"] = typeof(Models.FrostDKGStartRequest),
+            ["/frost/dkg/round1"] = typeof(Models.FrostDKGRound1Message),
+            ["/frost/dkg/share"] = typeof(Models.FrostDKGShareMessage),
+            ["/frost/dkg/round3"] = typeof(Models.FrostDKGRound3Message),
+            ["/frost/dkg/abort"] = typeof(Models.FrostDKGAbortRequest),
+            ["/frost/sign/start"] = typeof(Models.FrostSigningStartRequest),
+            ["/frost/sign/abort"] = typeof(Models.FrostSigningAbortRequest),
+        };
+
+        /// <summary>
+        /// Routes whose body is not a model with named fields: a map of one package per participant (held to its shape and,
+        /// entry by entry, to <see cref="PackageShape"/>), a key backup read as plain JSON with its own field limits, and
+        /// the Bitcoin report routes, which read at most 4,096 characters themselves.
+        /// </summary>
+        public static readonly IReadOnlyCollection<string> RoutesWithoutAModel = new[]
+        {
+            "/frost/dkg/round2", "/frost/dkg/shares", "/frost/sign/round2",
+            "/frost/backup/store", "/frost/backup/recover", "/frost/backup/check",
+            "/frost/btcreport/signature", "/frost/btcreport/headers",
+        };
+
+        /// <summary>The model the body of the route at <paramref name="path"/> is read as, or null when it has none.</summary>
+        public static Type? ModelFor(PathString path) =>
+            RequestModels.TryGetValue((path.Value ?? "").TrimEnd('/'), out var model) ? model : null;
 
         /// <summary>
         /// Why a posted commitment set may not be read, or null: every entry is a package of <see cref="PackageShape"/>.

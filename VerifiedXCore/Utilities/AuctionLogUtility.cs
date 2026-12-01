@@ -46,10 +46,10 @@ namespace VerifiedXCore.Utilities
                 if (firstEntry == true)
                 {
                     if(AuctionLoggerEnabled)
-                        await LogFile.AppendAsync(path + "auctionlog.txt", Environment.NewLine + " ");
+                        await LogFile.AppendAsync(path + "auctionlog.txt", Environment.NewLine + " ", null);
                 }
                 if (AuctionLoggerEnabled)
-                    await LogFile.AppendAsync(path + "auctionlog.txt", Environment.NewLine + text);
+                    await LogFile.AppendAsync(path + "auctionlog.txt", Environment.NewLine + text, location);
             }
             catch { }
         }

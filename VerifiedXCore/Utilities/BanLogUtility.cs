@@ -43,7 +43,7 @@ namespace VerifiedXCore.Utilities
                     Directory.CreateDirectory(path);
                 }
 
-                await LogFile.AppendAsync(path + "banlog.txt", Environment.NewLine + text);
+                await LogFile.AppendAsync(path + "banlog.txt", Environment.NewLine + text, location);
             }
             catch (Exception ex)
             {

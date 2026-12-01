@@ -117,6 +117,18 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AWatchedVaultsSigningStart_IsSignedInFull_AndAnIdIsOpenedOnce()
         {
+            // A signer opens a session only on a node that is at the network's height, as a validator's is.
+            var priorSynced = Globals.IsChainSynced;
+            Globals.IsChainSynced = true;
+            try
+            {
+                await OpenedOnce();
+            }
+            finally { Globals.IsChainSynced = priorSynced; }
+        }
+
+        private async Task OpenedOnce()
+        {
             await Start();
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
             await Report(_btc.Mine(Pay(vault.Script, 150_000)));

@@ -1036,9 +1036,11 @@ namespace VerifiedXCore.Bitcoin.Models
     /// </summary>
     public class PinnedWithdrawalCoin
     {
+        [VerifiedXCore.Utilities.JsonBound(Bytes = VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.NameBytes)]
         public string TxId { get; set; } = "";
         public uint Vout { get; set; }
         public ulong ValueSats { get; set; }
+        [VerifiedXCore.Utilities.JsonBound(Bytes = VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.ReferenceBytes)]
         public string ScriptPubKeyHex { get; set; } = "";
 
         public NBitcoin.Coin ToCoin()
