@@ -68,6 +68,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         private const int RECORD_EXPIRY_SECONDS = 86400;
 
+        /// <summary>
+        /// The most signing records this validator keeps. A record is made only for a payment the chain asked for, and kept
+        /// a day after its last use, so the count had no bound but the chain's payments. Past it, room is made from records
+        /// no payment still needs (<see cref="MakeRoom"/>); if none can give way, a new start is refused rather than a record
+        /// a payment needs being dropped.
+        /// </summary>
+        internal static int MaxRecords = 4_096;
+
+        public const string NoRoomReason = "This validator holds as many signing records as it keeps, each for a payment still being signed; try again later";
+
         /// <summary>Marker in a refusal caused by a pin; FrostStartup then runs the on-chain release and reclaim checks.</summary>
         public const string PinMarker = "PIN:";
 
@@ -260,16 +270,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 return (false, string.Empty); // Non-withdrawal signing, allow (nothing to record)
 
             var key = BuildKey(scUID, withdrawalRequestHash, transactionScope);
-            var record = _withdrawals.GetOrAdd(key, _ => new WithdrawalRecord
-            {
-                ScUID = scUID,
-                WithdrawalRequestHash = withdrawalRequestHash
-            });
+            if (!_withdrawals.ContainsKey(key) && _withdrawals.Count >= MaxRecords && MakeRoom(TimeUtil.GetTime()) == 0 && _withdrawals.Count >= MaxRecords)
+                return (true, NoRoomReason);
+            var made = false;
+            var record = _withdrawals.GetOrAdd(key, _ => { made = true; return new WithdrawalRecord { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash }; });
             lock (record.Lock) // re-entered by the two calls below (Monitor is re-entrant on this thread)
             {
                 var (blocked, reason) = CheckWithdrawalSigning(scUID, withdrawalRequestHash, inputIndex, messageHash, allInputSighashes, txInputOutpoints, reclaimablePins, transactionScope);
                 if (blocked)
+                {
+                    // A refused start records nothing, and leaves no empty record behind it either.
+                    if (made && record.Inputs.Count == 0 && record.PinnedSighashes == null)
+                        _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record));
                     return (true, reason);
+                }
                 RecordSigningStarted(scUID, withdrawalRequestHash, sessionId, inputIndex, messageHash, allInputSighashes, transactionScope, leaderAddress, btcTxId);
                 return (false, string.Empty);
             }
@@ -659,6 +673,53 @@ namespace VerifiedXCore.Bitcoin.Services
                     "FrostWithdrawalSigningTracker.CleanupExpiredRecords");
             }
         }
+
+        /// <summary>
+        /// Drops the records no payment still needs, until fewer than <see cref="MaxRecords"/> remain: first those whose
+        /// payment the chain has finished (a start for it is refused anyway, and what was signed stays on disk as evidence),
+        /// then those with no input started, or whose inputs all failed or went stale, the least recently used first. A
+        /// record with a signed input of an open payment, or an input being signed now, is never dropped. Returns how
+        /// many were dropped.
+        /// </summary>
+        internal static int MakeRoom(long now, Func<string, string, bool>? paymentFinished = null)
+        {
+            paymentFinished ??= PaymentFinishedOnChain;
+            var dropped = 0;
+            bool Over() => _withdrawals.Count >= MaxRecords;
+            bool Spare(WithdrawalRecord r)
+            {
+                lock (r.Lock)
+                    return r.Inputs.Values.All(i => i.State == SigningState.Failed
+                        || (i.State == SigningState.InProgress && now - i.Timestamp > IN_PROGRESS_STALE_SECONDS));
+            }
+            foreach (var (key, record) in _withdrawals.ToArray())
+            {
+                if (!Over()) break;
+                bool finished;
+                try { finished = paymentFinished(record.ScUID, record.WithdrawalRequestHash); } catch { finished = false; }
+                if (finished && _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record))) dropped++;
+            }
+            foreach (var (key, record) in _withdrawals.ToArray().OrderBy(kv => kv.Value.LastActivity))
+            {
+                if (!Over()) break;
+                if (Spare(record) && _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record))) dropped++;
+            }
+            if (dropped > 0)
+                LogUtility.Log($"[FROST Dedup] Made room among the signing records: {dropped} dropped, {_withdrawals.Count} kept", "FrostWithdrawalSigningTracker.MakeRoom");
+            return dropped;
+        }
+
+        /// <summary>The chain has finished this withdrawal: completed, cancelled, or its cancellation approved.</summary>
+        private static bool PaymentFinishedOnChain(string scUID, string withdrawalRequestHash)
+        {
+            var vault = VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.VaultOf(scUID);
+            if (VBTCWithdrawalCancellation.GetCancellationsFor(withdrawalRequestHash, vault).Any(c => c.IsProcessed && c.IsApproved)) return true;
+            var row = VBTCWithdrawalRequest.GetByTransactionHash(withdrawalRequestHash, vault);
+            return row != null && (row.IsCompleted || row.Status == VBTCWithdrawalStatus.Completed || row.Status == VBTCWithdrawalStatus.Cancelled);
+        }
+
+        /// <summary>How many signing records this validator holds.</summary>
+        internal static int RecordCount => _withdrawals.Count;
 
         /// <summary>
         /// Test-only: reset all state.

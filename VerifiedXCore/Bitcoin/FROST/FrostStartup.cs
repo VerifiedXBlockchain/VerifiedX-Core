@@ -4186,8 +4186,26 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
 
             _reclaimCache[cacheKey] = (now, result.Item1, result.Item2);
+            if (_reclaimCache.Count > ReclaimCacheSweepAt) PruneReclaimCache(now);
             return result;
         }
+
+        /// <summary>Past this many answers the old ones are swept at once, not only by the cleanup loop.</summary>
+        private const int ReclaimCacheSweepAt = 1_024;
+
+        /// <summary>
+        /// Drops the answers too old to be used (a read takes one only within <see cref="RECLAIM_CACHE_SECONDS"/>), so no
+        /// decision changes. One answer was kept for every pin ever looked at, for as long as the node ran.
+        /// </summary>
+        internal static int PruneReclaimCache(long now)
+        {
+            var dropped = 0;
+            foreach (var (key, entry) in _reclaimCache.ToArray())
+                if (now - entry.At >= RECLAIM_CACHE_SECONDS && _reclaimCache.TryRemove(new KeyValuePair<string, (long, bool, string)>(key, entry))) dropped++;
+            return dropped;
+        }
+
+        internal static int ReclaimCacheCount => _reclaimCache.Count;
 
         /// <summary>
         /// Other withdrawals' pins that the transaction being signed overlaps AND that may be reclaimed. The
