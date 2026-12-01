@@ -467,9 +467,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 own.Clear();
                 var digest = VbtcbTypedData.AddValidatorsDigest(adds, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-                foreach (var a in adds)
-                    if (ipOf.TryGetValue(a, out var ip) && await AskAsync(ip, "ADD", adds, epoch, nonce, digest, a) is { } sig)
-                        own[a] = sig;
+                var list = adds;
+                foreach (var (a, sig) in await AskEachAsync(list.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "ADD", list, epoch, nonce, digest, m, cancel: ct)))
+                    own[a] = sig;
                 allSigned = own.Count == adds.Length;
                 if (!allSigned) adds = adds.Where(own.ContainsKey).ToArray();   // signed over the longer list: asked again
             }
@@ -503,9 +503,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 seat.Clear();
                 var roundDigest = VbtcbTypedData.UpdateCastersDigest(add, remove, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-                foreach (var a in add)
-                    if (ipOf.TryGetValue(a, out var ip) && await AskAsync(ip, "CASTERS", add, epoch, nonce, roundDigest, a, remove) is { } sig)
-                        seat[a] = sig;
+                var list = add;
+                foreach (var (a, sig) in await AskEachAsync(list.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "CASTERS", list, epoch, nonce, roundDigest, m, remove, ct)))
+                    seat[a] = sig;
                 allSigned = seat.Count == add.Length;
                 if (!allSigned) add = add.Where(seat.ContainsKey).ToArray();   // signed over the longer list: asked again
             }
@@ -542,25 +542,49 @@ namespace VerifiedXCore.Bitcoin.Services
             var sigs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var (mine, _) = await SignValidatorUpdateAsync(SignedRequest(action, targets, removes, epoch, nonce));
             if (mine != null) sigs[myBase] = mine;
-            foreach (var m in members)
+            bool Done(IEnumerable<string> signed) => done?.Invoke(signed) ?? UserBridgeMintService.Enough(view, view.RequiredMintSignatures, signed);
+            if (Done(sigs.Keys)) return sigs;
+
+            // The members are asked together and the wait ends once the signatures that have come meet the thresholds. Asked
+            // one after another, each member that did not answer added its whole deadline to the collection.
+            var asked = members.Where(m => !sigs.ContainsKey(m) && ipOf.ContainsKey(m)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var signedSoFar = new HashSet<string>(sigs.Keys, StringComparer.OrdinalIgnoreCase);
+            var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked,
+                async (m, ct) => (Member: m, Signature: await AskAsync(ipOf[m], action, targets, epoch, nonce, digest, m, removes, ct)),
+                answer =>
+                {
+                    if (answer.Signature == null) return false;
+                    lock (signedSoFar) { signedSoFar.Add(answer.Member); return Done(signedSoFar.ToList()); }
+                },
+                enough: 1, perPeer: VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);
+            // Taken in the contract's order, and no more than the thresholds need: the contract checks every one sent.
+            foreach (var m in asked)
             {
-                if (done?.Invoke(sigs.Keys) ?? UserBridgeMintService.Enough(view, view.RequiredMintSignatures, sigs.Keys)) break;
-                if (sigs.ContainsKey(m) || !ipOf.TryGetValue(m, out var ip)) continue;
-                if (await AskAsync(ip, action, targets, epoch, nonce, digest, m, removes) is { } sig) sigs[m] = sig;
+                if (Done(sigs.Keys)) break;
+                if (answers.TryGetValue(m, out var answer) && answer.Signature != null) sigs[m] = answer.Signature;
             }
             return sigs;
+        }
+
+        /// <summary>Asks each of them for its own signature at once, each within the peer deadline, and returns the ones given.</summary>
+        private static async Task<List<(string Member, string Signature)>> AskEachAsync(IEnumerable<string> members, Func<string, CancellationToken, Task<string?>> ask)
+        {
+            var asked = members.ToList();
+            var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked, ask, signature => signature != null,
+                enough: asked.Count, perPeer: VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);
+            return asked.Where(m => answers.TryGetValue(m, out var signature) && signature != null).Select(m => (m, answers[m]!)).ToList();
         }
 
         private static string Tally(BaseBridgeService.SignerView view, Dictionary<string, string> sigs) =>
             $"{view.Validators.Count(sigs.ContainsKey)}/{view.RequiredMintSignatures} validator and {view.CasterList.Count(sigs.ContainsKey)}/{view.RequiredCasterSignatures} caster signatures";
 
         /// <summary>One validator's signature over the digest, or null when it refuses, cannot be reached, or signs with another key.</summary>
-        private static async Task<string?> AskAsync(string ip, string action, string[] targets, long epoch, string nonce, byte[] digest, string expectedSigner, string[]? removes = null)
+        private static async Task<string?> AskAsync(string ip, string action, string[] targets, long epoch, string nonce, byte[] digest, string expectedSigner, string[]? removes = null, CancellationToken cancel = default)
         {
             try
             {
                 var body = Newtonsoft.Json.JsonConvert.SerializeObject(SignedRequest(action, targets, removes, epoch, nonce));
-                var text = await VerifiedXCore.Utilities.NodeHttp.PostForShortReplyAsync($"http://{ip.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignValidatorUpdate", body);
+                var text = await VerifiedXCore.Utilities.NodeHttp.PostForShortReplyAsync($"http://{ip.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignValidatorUpdate", body, cancel);
                 if (text == null) return null;
                 if (text.TrimStart().StartsWith("\"")) text = Newtonsoft.Json.JsonConvert.DeserializeObject<string>(text) ?? "";
                 var sig = Newtonsoft.Json.Linq.JObject.Parse(text)["Signature"]?.ToString();

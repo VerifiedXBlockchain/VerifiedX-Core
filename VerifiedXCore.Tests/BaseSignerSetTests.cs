@@ -446,6 +446,10 @@ namespace VerifiedXCore.Tests
             private readonly TestServer _server = new(new WebHostBuilder().UseStartup<StartupP2PCaster>());
             private readonly Dictionary<string, V> _at;
             public readonly HashSet<string> Down = new();
+            /// <summary>By IP: nodes that take a request and never answer it.</summary>
+            public readonly HashSet<string> Silent = new();
+            /// <summary>One node answers at a time: each answers as Globals.ValidatorAddress, which the process has one of.</summary>
+            private readonly System.Threading.SemaphoreSlim _oneAnswering = new(1, 1);
             /// <summary>By IP: the form (VbtcbSignatureForms) the node there hands its signatures back in.</summary>
             public readonly Dictionary<string, string> Reencode = new();
             public ValidatorNetwork(Dictionary<string, V> at) => _at = at;
@@ -458,7 +462,9 @@ namespace VerifiedXCore.Tests
                 {
                     var ip = request.RequestUri!.Host;
                     if (_net.Down.Contains(ip) || !_net._at.TryGetValue(ip, out var v)) throw new System.Net.Http.HttpRequestException("unreachable");
+                    if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
                     var body = await request.Content!.ReadAsStringAsync(ct);
+                    await _net._oneAnswering.WaitAsync(ct);
                     var caller = Globals.ValidatorAddress;
                     Globals.ValidatorAddress = v.Address;                         // the node at that IP answers
                     try
@@ -484,7 +490,7 @@ namespace VerifiedXCore.Tests
                         }
                         return new System.Net.Http.HttpResponseMessage((HttpStatusCode)ctx.Response.StatusCode) { Content = new System.Net.Http.StringContent(text) };
                     }
-                    finally { Globals.ValidatorAddress = caller; }
+                    finally { Globals.ValidatorAddress = caller; _net._oneAnswering.Release(); }
                 }
             }
         }
@@ -678,6 +684,62 @@ namespace VerifiedXCore.Tests
             finally
             {
                 foreach (var r in records) DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(r.RecordSeq);
+                VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+                BaseValidatorSyncService.SubmitForTests = null;
+                Globals.HttpClientFactory = priorFactory;
+            }
+        }
+
+        /// <summary>
+        /// The validator in turn asks the contract's members for their signatures all at once and goes on when those that
+        /// have come meet both thresholds. Asked one after another, a member that took the request and never answered held
+        /// the collection for its whole deadline, and the veto of a hostile removal waits behind the same collection.
+        /// </summary>
+        [Fact]
+        public async Task AMemberThatTakesTheRequestAndNeverAnswers_DoesNotHoldTheCollection()
+        {
+            var casters = new[] { NewKey(), NewKey(), NewKey() };
+            foreach (var c in casters)
+                AccountData.GetAccounts().InsertSafe(new Account { Address = c.Address, PublicKey = c.Pub, PrivateKey = "0" + c.Key.secret.ToString("x") });
+            var record = new CasterMembershipRecord
+            {
+                RecordSeq = 1, EffectiveFromHeight = 0,
+                Casters = casters.Select((c, i) => new CasterInfo { Address = c.Address, PeerIP = $"10.0.5.{i + 1}", PublicKey = c.Pub }).ToList(),
+            };
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(record.RecordSeq, record);
+            VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+
+            var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
+                .Concat(casters.Select((c, i) => (v: c, ip: $"10.0.5.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
+            var network = new ValidatorNetwork(at);
+            network.Silent.Add("10.0.5.1");                                        // the first caster in the contract's order
+            var sent = new List<(string Function, object[] Args)>();
+            var priorFactory = Globals.HttpClientFactory;
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
+            var validators = new[] { _me, _seed2, _seed3, _gone };
+            var digest = VbtcbTypedData.RemoveValidatorsDigest(new[] { _gone.Base }, Epoch, 7, 8453, Proxy);
+            try
+            {
+                Contract(7, validators, casters);
+                Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
+                Globals.ValidatorAddress = _me.Address;
+
+                var took = System.Diagnostics.Stopwatch.StartNew();
+                await BaseValidatorSyncService.SyncOnceAsync();
+                took.Stop();
+
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("removeValidatorBatch", fn);
+                var signers = ((List<byte[]>)args[2]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
+                Assert.Equal(3, signers.Count(s => new[] { _me, _seed2, _seed3 }.Any(v => v.Base == s)));
+                Assert.Equal(2, signers.Count(s => casters.Skip(1).Any(c => c.Base == s)));   // the two that answered: a majority of three
+                Assert.Equal(5, signers.Count);                                              // and no more than the thresholds need
+                Assert.True(took.Elapsed < VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout / 2, $"the collection took {took.Elapsed.TotalSeconds:F1} s");
+            }
+            finally
+            {
+                DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(record.RecordSeq);
                 VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
                 BaseValidatorSyncService.SubmitForTests = null;
                 Globals.HttpClientFactory = priorFactory;
