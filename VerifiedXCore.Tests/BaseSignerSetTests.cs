@@ -86,6 +86,9 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            // Members are asked together, and the asker goes on once enough have signed: a node still answering then (in
+            // this process, reading this test's databases) finishes before they are closed.
+            System.Threading.SpinWait.SpinUntil(() => ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
             BaseBridgeService.ReadSignerViewForTests = null;
             BaseBridgeService.ReadPendingRemovalForTests = null;
             BaseValidatorSyncService.Clock = () => DateTime.UtcNow;
@@ -450,6 +453,9 @@ namespace VerifiedXCore.Tests
             public readonly HashSet<string> Silent = new();
             /// <summary>One node answers at a time: each answers as Globals.ValidatorAddress, which the process has one of.</summary>
             private readonly System.Threading.SemaphoreSlim _oneAnswering = new(1, 1);
+            private static int _answering;
+            /// <summary>How many requests the nodes of any such network are still answering.</summary>
+            public static int Answering => System.Threading.Volatile.Read(ref _answering);
             /// <summary>By IP: the form (VbtcbSignatureForms) the node there hands its signatures back in.</summary>
             public readonly Dictionary<string, string> Reencode = new();
             public ValidatorNetwork(Dictionary<string, V> at) => _at = at;
@@ -465,6 +471,7 @@ namespace VerifiedXCore.Tests
                     if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
                     var body = await request.Content!.ReadAsStringAsync(ct);
                     await _net._oneAnswering.WaitAsync(ct);
+                    System.Threading.Interlocked.Increment(ref _answering);
                     var caller = Globals.ValidatorAddress;
                     Globals.ValidatorAddress = v.Address;                         // the node at that IP answers
                     try
@@ -490,7 +497,7 @@ namespace VerifiedXCore.Tests
                         }
                         return new System.Net.Http.HttpResponseMessage((HttpStatusCode)ctx.Response.StatusCode) { Content = new System.Net.Http.StringContent(text) };
                     }
-                    finally { Globals.ValidatorAddress = caller; _net._oneAnswering.Release(); }
+                    finally { Globals.ValidatorAddress = caller; System.Threading.Interlocked.Decrement(ref _answering); _net._oneAnswering.Release(); }
                 }
             }
         }
