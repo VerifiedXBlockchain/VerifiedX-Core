@@ -1,0 +1,151 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.EllipticCurve;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxTx = VerifiedXCore.Models.Transaction;
+using SignatureService = VerifiedXCore.Services.SignatureService;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A peer's key backup store request is judged by its owner's signature before the node reads the contract it names:
+    /// reading a contract's snapshot runs the contract's body, so a request without its owner's signature is refused
+    /// before any contract runs. A signed request still has the contract's snapshot checked, and is stored. Requests go
+    /// through the node's real route.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class FrostBackupStoreSignatureFirstTests : IDisposable
+    {
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly bool _priorLibrary = Globals.FrostFFIAvailable;
+        private readonly bool _priorSynced = Globals.IsChainSynced;
+        private readonly Block? _priorLastBlock = Globals.LastBlock;
+        private readonly string? _priorValidator = Globals.ValidatorAddress;
+        private readonly PrivateKey _ownerKey = new("secp256k1");
+        private readonly string _ownerPub;
+        private readonly string _owner;
+        private const string Me = "xThisNodeValidator000000000000000";
+        private const string Vault = "vault-store-order:1";
+        private const string VaultElsewhere = "vault-store-order:2";
+        private static readonly string GroupKey = "02" + new string('b', 64);
+        private int _contractRuns;
+
+        public FrostBackupStoreSignatureFirstTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"storeorder_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+            Globals.FrostFFIAvailable = true;
+            _ownerPub = "04" + Convert.ToHexString(_ownerKey.publicKey().toString()).ToLowerInvariant();
+            _owner = AccountData.GetHumanAddress(_ownerPub);
+
+            // The owner is an active validator: its REGISTER is in the last block.
+            var tip = new Block
+            {
+                Height = 40, Hash = "h40-" + Guid.NewGuid().ToString("N"),
+                Transactions = new List<VfxTx> { new VfxTx
+                {
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = _owner, ToAddress = _owner, Hash = "reg-owner",
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = _owner, IPAddress = "10.0.7.1", FrostPublicKey = _ownerPub, IsS3C = false }),
+                } },
+            };
+            BlockchainData.GetBlocks().InsertSafe(tip);
+            Globals.LastBlock = tip;
+            Globals.IsChainSynced = true;
+            Globals.ValidatorAddress = Me;
+            VBTCValidatorRegistry.InvalidateCache();
+
+            // A vault on chain whose snapshot holds the owner and this node.
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = Vault,
+                ContractData = VbtcTestContracts.VaultContractData(Vault, _owner, "bc1qfixture", GroupKey, snapshot: new[] { _owner, Me }),
+            });
+            // And one whose snapshot holds the owner and another validator, not this node.
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = VaultElsewhere,
+                ContractData = VbtcTestContracts.VaultContractData(VaultElsewhere, _owner, "bc1qfixture2", GroupKey, snapshot: new[] { _owner, "xAnotherValidator00000000000000" }),
+            });
+            SmartContractMain.DecompileForTests = _ => Interlocked.Increment(ref _contractRuns);
+        }
+
+        public void Dispose()
+        {
+            SmartContractMain.DecompileForTests = null;
+            Globals.FrostFFIAvailable = _priorLibrary;
+            Globals.IsChainSynced = _priorSynced;
+            Globals.LastBlock = _priorLastBlock!;
+            Globals.ValidatorAddress = _priorValidator!;
+            VBTCValidatorRegistry.InvalidateCache();
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private async Task<(HttpStatusCode Status, string Body)> StoreAsync(bool signedByOwner, string vault = Vault)
+        {
+            var timestamp = TimeUtil.GetTime();
+            var blob = FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(new byte[200]);
+            var hash = new string('a', 64);
+            var message = FrostKeyBackupService.BuildStoreSignMessage(_owner, vault, timestamp, 1, GroupKey, hash, blob);
+            var signature = signedByOwner
+                ? SignatureService.CreateSignature(message, _ownerKey, _ownerPub)
+                : SignatureService.CreateSignature(message, new PrivateKey("secp256k1"), _ownerPub); // not the owner's signature
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var body = JsonConvert.SerializeObject(new
+            {
+                OwnerAddress = _owner, SmartContractUID = vault, EncryptedBlob = blob, PlaintextHash = hash, GroupPublicKey = GroupKey,
+                Version = 1, Timestamp = timestamp, Signature = signature,
+            });
+            var answer = await server.CreateClient().PostAsync("/frost/backup/store", new StringContent(body, Encoding.UTF8, "application/json"));
+            return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
+        }
+
+        [Fact]
+        public async Task A_store_request_without_its_owners_signature_is_refused_before_any_contract_runs()
+        {
+            var (status, body) = await StoreAsync(signedByOwner: false);
+
+            Assert.Equal(HttpStatusCode.Forbidden, status);
+            Assert.Contains("Invalid signature", body);
+            Assert.Equal(0, _contractRuns);
+            Assert.Null(FrostPeerKeyBackup.GetBackup(_owner, Vault));
+        }
+
+        [Fact]
+        public async Task A_store_request_signed_by_its_owner_has_the_contracts_snapshot_checked_and_is_stored()
+        {
+            var (status, body) = await StoreAsync(signedByOwner: true);
+
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.Contains("\"Success\":true", body);
+            Assert.NotNull(FrostPeerKeyBackup.GetBackup(_owner, Vault));
+
+            // The snapshot is still read for a signed request: a vault this node holds no share of is refused.
+            var (elsewhere, elsewhereBody) = await StoreAsync(signedByOwner: true, VaultElsewhere);
+            Assert.Equal(HttpStatusCode.Forbidden, elsewhere);
+            Assert.Contains("not in the contract's DKG snapshot", elsewhereBody);
+            Assert.Null(FrostPeerKeyBackup.GetBackup(_owner, VaultElsewhere));
+        }
+    }
+}
