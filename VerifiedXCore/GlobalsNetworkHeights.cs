@@ -60,6 +60,7 @@ namespace VerifiedXCore
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.VaultShortfallSharedFromStartHeight = Globals.IsTestNet ? Globals.VaultShortfallSharedFromStartTestnetHeight : Globals.VaultShortfallSharedFromStartHeight;
+            Globals.BridgeVaultKeyFloorHeight = Globals.IsTestNet ? Globals.BridgeVaultKeyFloorTestnetHeight : Globals.BridgeVaultKeyFloorHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = Globals.IsTestNet ? Globals.WithdrawalOwnScriptAttributionTestnetHeight : Globals.WithdrawalOwnScriptAttributionHeight;
@@ -264,6 +265,7 @@ namespace VerifiedXCore
             Globals.OrphanedPaymentBookingHeight = CustomTestNetDecemberRulesHeight;
             Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
             Globals.VaultShortfallSharedFromStartHeight = CustomTestNetDecemberRulesHeight;
+            Globals.BridgeVaultKeyFloorHeight = CustomTestNetDecemberRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;

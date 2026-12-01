@@ -44,11 +44,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// FROST crypto with 85+ participants involves generating 84 secret shares per validator,
         /// which can take significant time. 90-second timeout accommodates this.
         /// </summary>
-        private static readonly HttpClient _ceremonyHttpClient = FrostPeerHttp.ForCeremonies(
-            TimeSpan.FromSeconds(90),
-            // An honest Round 2 output is a few hundred bytes per participant; a larger answer fails its sender, not its
-            // recipients (fifth review, round 13).
-            maxResponseBytes: 64L * 1024 * 1024);
+        // An honest Round 2 output is a few hundred bytes per participant; a larger answer fails its sender, not its
+        // recipients.
+        private static readonly HttpClient _ceremonyHttpClient = FrostPeerHttp.ForCeremonies(TimeSpan.FromSeconds(90));
 
         #region Validator Reachability
 
@@ -56,7 +54,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Dedicated short-timeout HttpClient for health check probes.
         /// Uses a 5-second timeout so we don't wait 30 seconds per offline validator.
         /// </summary>
-        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5));
+        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.ShortAnswerBytes);
+
+        /// <summary>The client a vault's pins are read through: a short request whose answer grows with the vault's signed withdrawals.</summary>
+        private static HttpClient _pinsHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.PinsAnswerBytes);
+
+        /// <summary>Tests only: the client a vault's pins are read through.</summary>
+        internal static HttpClient PinsHttpForTests { get => _pinsHttpClient; set => _pinsHttpClient = value; }
 
         /// <summary>
         /// Probe all validators to find which ones are actually reachable on the FROST port.
@@ -150,26 +154,27 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (!InputValidationHelper.ValidateValidatorIPAddress(validator.IPAddress, out _))
                         return;
-                    var response = await _probeHttpClient.GetAsync($"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/pins/{Uri.EscapeDataString(scUID)}");
+                    var response = await _pinsHttpClient.GetAsync($"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/pins/{Uri.EscapeDataString(scUID)}");
                     if (!response.IsSuccessStatusCode)
                         return;
-                    var body = JObject.Parse(await response.Content.ReadAsStringAsync());
-                    if (body["Success"]?.ToObject<bool>() != true)
+                    // Read as the fields a pin has and nothing else: whatever more an answer holds is passed over, not kept.
+                    var body = JsonConvert.DeserializeObject<PinsAnswer>(await response.Content.ReadAsStringAsync());
+                    if (body?.Success != true)
                         return;
                     Interlocked.Increment(ref answered);
 
-                    foreach (var p in body["Pins"] as JArray ?? new JArray())
+                    foreach (var p in body.Pins ?? new List<PinAnswer?>())
                     {
-                        var wrh = p["WithdrawalRequestHash"]?.ToObject<string>() ?? "";
+                        var wrh = p?.WithdrawalRequestHash ?? "";
                         if (string.IsNullOrEmpty(wrh))
                             continue;
-                        var reclaimable = p["Reclaimable"]?.ToObject<bool>() == true;
-                        var outpoints = p["Outpoints"]?.ToObject<List<string>>() ?? new List<string>();
+                        var reclaimable = p!.Reclaimable == true;
+                        var outpoints = (p.Outpoints ?? new List<string?>()).Where(o => o != null).Select(o => o!).ToList();
                         merged.AddOrUpdate(wrh,
                             _ => new ContractPinView
                             {
                                 WithdrawalRequestHash = wrh,
-                                BtcTxId = p["BtcTxId"]?.ToObject<string>() ?? "",
+                                BtcTxId = p.BtcTxId ?? "",
                                 Outpoints = outpoints.Select(o => o.ToLowerInvariant()).ToHashSet(),
                                 Reclaimable = reclaimable
                             },
@@ -184,14 +189,31 @@ namespace VerifiedXCore.Bitcoin.Services
                             });
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Unreachable or older validator: it contributes nothing; its refusal (if any) surfaces at signing.
+                    // Unreachable or older validator, or an answer that could not be read: it contributes nothing; its
+                    // refusal (if any) surfaces at signing.
+                    LogUtility.Log($"[FROST MPC] Pins of {scUID} not read from {validator.ValidatorAddress}: {ex.Message}", "FrostMPCService.FetchContractPins");
                 }
             });
 
             await Task.WhenAll(tasks);
             return (answered > 0, merged.Values.ToList());
+        }
+
+        /// <summary>A validator's answer to a request for a vault's pins, as far as it is read.</summary>
+        private sealed class PinsAnswer
+        {
+            public bool? Success { get; set; }
+            public List<PinAnswer?>? Pins { get; set; }
+        }
+
+        private sealed class PinAnswer
+        {
+            public string? WithdrawalRequestHash { get; set; }
+            public string? BtcTxId { get; set; }
+            public List<string?>? Outpoints { get; set; }
+            public bool? Reclaimable { get; set; }
         }
 
         #endregion
@@ -1122,6 +1144,19 @@ namespace VerifiedXCore.Bitcoin.Services
             return key == null ? asked : Math.Min(asked, Math.Max(requiredCount, VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key)));
         }
 
+        /// <summary>
+        /// How many holders a ceremony needs in every phase. For a key the chain holds a row for: as many as the key
+        /// signs with, whatever share of the holders asked the ceremony was given (fewer cannot sign, and the others
+        /// are not needed). For any other key, and for a row that names no such number, the given share of the holders
+        /// asked, as before.
+        /// </summary>
+        internal static int RequiredCount(string scUID, int asked, int threshold)
+        {
+            var key = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID);
+            var signsWith = key == null ? 0 : VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key);
+            return signsWith > 0 ? signsWith : GetRequiredValidatorCount(asked, threshold);
+        }
+
         private static async Task<FrostCeremonyOutcome> CoordinateSigningCeremony(
             string messageHash,
             string scUID,
@@ -1162,7 +1197,16 @@ namespace VerifiedXCore.Bitcoin.Services
                     : !string.IsNullOrEmpty(Globals.ValidatorAddress) ? Globals.ValidatorAddress
                     : validators.First().ValidatorAddress;
 
-                var requiredCount = GetRequiredValidatorCount(validators.Count, threshold);
+                var requiredCount = RequiredCount(scUID, validators.Count, threshold);
+
+                // Fewer holders than the key signs with cannot sign, whatever share of them the ceremony was given:
+                // nothing is sent, so no holder opens a session or makes a nonce for a ceremony that cannot end.
+                if (validators.Count < requiredCount)
+                {
+                    LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=start — not started: {validators.Count} holder(s) to ask, {requiredCount} required", "FrostMPCService.CoordinateSigningCeremony");
+                    return FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.StartInsufficientResponses, sessionId,
+                        "fewer holders can be asked than the key signs with", 0, requiredCount, validators.Count, null, inputIndex);
+                }
 
                 LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=start — starting ceremony. Validators: {validators.Count}, required: {requiredCount}, PreSignedSession: {preSignedAuth?.SessionId != null}", "FrostMPCService.CoordinateSigningCeremony");
 
@@ -1183,6 +1227,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     slow.AddRange(unanswered.Select(v => v.ValidatorAddress));
                     if (!string.IsNullOrEmpty(startSignature)) _ = BroadcastSigningAbort(sessionId, leaderAddress, startTimestamp, startSignature, unanswered);
                 }
+                // A holder that refused the start is named like one that had not answered: the inputs still to sign,
+                // and the next attempt after a failed one, leave it out while the rest are as many as the key signs with.
+                slow.AddRange(startFailures.Select(f => f.ValidatorAddress));
                 var asked = validators.Where(v => started.Contains(v.ValidatorAddress)).ToList();
 
                 if (startCount < requiredCount)

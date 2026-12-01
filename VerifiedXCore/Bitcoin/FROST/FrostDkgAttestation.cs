@@ -217,9 +217,31 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static int RekeyThreshold(int participants) =>
             Math.Max(Required(participants), Math.Min(ThresholdFor(participants, RekeyThresholdPercent), participants - 1));
 
-        /// <summary>A ceremony's signing threshold: a re-key's by <see cref="RekeyThreshold"/>, a creation's by its percentage.</summary>
+        /// <summary>
+        /// A ceremony's signing threshold: a re-key's by <see cref="RekeyThreshold"/>, and so a creation asked at the re-key
+        /// percentage (the count a public vault's key must have from <see cref="Globals.BridgeVaultKeyFloorHeight"/>);
+        /// any other creation by its percentage. The two differ only at three participants, where 67% is all three, which
+        /// a public key may not need.
+        /// </summary>
         public static int CeremonyThreshold(int participants, int thresholdPercent, string? rekeyOf) =>
-            string.IsNullOrEmpty(rekeyOf) ? ThresholdFor(participants, thresholdPercent) : RekeyThreshold(participants);
+            string.IsNullOrEmpty(rekeyOf) && thresholdPercent != RekeyThresholdPercent ? ThresholdFor(participants, thresholdPercent) : RekeyThreshold(participants);
+
+        /// <summary>Whether a block at <paramref name="height"/> holds bridge-eligible vault keys to the re-key count (<see cref="Globals.BridgeVaultKeyFloorHeight"/>).</summary>
+        public static bool KeyFloorActive(long height) => height >= Globals.BridgeVaultKeyFloorHeight;
+
+        /// <summary>
+        /// The share of the eligible validators a re-key of a public vault must include at <paramref name="height"/>: a
+        /// creation's 90% once the key floor is active, so a key moved by re-key is not weaker than one made new (at 67% of
+        /// 100 validators a re-keyed key signed with 45, a new one with 61); 67% before.
+        /// </summary>
+        public static double RekeyParticipation(long height) => KeyFloorActive(height) ? PublicParticipationShare : RekeyParticipationShare;
+
+        /// <summary>
+        /// The percentage a wallet asks a new vault's key ceremony for when its contract would enter the block at
+        /// <paramref name="nextHeight"/>: the re-key's for a public vault once the key floor is active (consensus refuses a
+        /// weaker one), the majority it always used before, and for an S3C vault, which cannot lock for the bridge.
+        /// </summary>
+        public static int CreationThresholdPercent(long nextHeight, bool isS3C) => !isS3C && KeyFloorActive(nextHeight) ? RekeyThresholdPercent : 51;
 
         /// <summary>A new vBTC V2 contract UID. The DKG runs under this id so the attestations name the contract.</summary>
         public static string NewContractUid() => Guid.NewGuid().ToString("N") + ":" + VerifiedXCore.Utilities.TimeUtil.GetTime().ToString();
@@ -371,7 +393,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// always for a re-key, from Globals.PathAuditRulesHeight for a creation.
         /// </param>
         public static string? Validate(TokenizationV2Feature? feature, string contractUid, string owner, Func<List<VBTCValidator>> activeAtPreviousBlock, string? rekeyOf = null, bool requireKeyPackageHash = false,
-            bool requireKeyPossession = false)
+            bool requireKeyPossession = false, double? rekeyParticipationShare = null)
         {
             if (feature == null) return "vBTC V2 contract has no TokenizationV2 data.";
             var groupKey = feature.FrostGroupPublicKey ?? "";
@@ -418,7 +440,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return $"vBTC V2 contract key ceremony participant {notEligible} is not an eligible validator.";
 
             // Participation: a public ceremony includes nearly every eligible validator; an S3C ceremony is its own pool.
-            var share = rekeyOf != null ? RekeyParticipationShare : PublicParticipationShare;
+            var share = rekeyOf != null ? rekeyParticipationShare ?? RekeyParticipationShare : PublicParticipationShare;
             if (!feature.IsS3C && n < RequiredParticipants(eligible.Count, share))
                 return $"vBTC V2 contract key ceremony had {n} participants; at least {RequiredParticipants(eligible.Count, share)} of the {eligible.Count} eligible validators are required.";
 

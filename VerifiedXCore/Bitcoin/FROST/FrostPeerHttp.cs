@@ -19,16 +19,38 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static readonly SocketsHttpHandler Ceremonies = new() { MaxConnectionsPerServer = CeremonyConnectionsPerValidator, AllowAutoRedirect = false };
         private static readonly SocketsHttpHandler Short = new() { MaxConnectionsPerServer = ShortConnectionsPerValidator, AllowAutoRedirect = false };
 
-        /// <summary>A client for ceremony requests. Its timeout covers the wait for a free connection.</summary>
-        public static HttpClient ForCeremonies(TimeSpan timeout, long? maxResponseBytes = null)
+        /// <summary>
+        /// The longest answer read from a validator to a ceremony request: what the longest signing request may be (<see cref="FrostRequestBodyLimits.SigningBodyBytes"/>). The longest honest
+        /// answers are one entry a participant (a nonce or share set, a key package, an attestation) or one dealer's
+        /// sealed shares, all several times below it.
+        /// </summary>
+        public const int AnswerBytes = FrostRequestBodyLimits.SigningBodyBytes;
+        /// <summary>
+        /// The longest answer read to a request for a vault's pins: the longest body the FROST server itself takes. A
+        /// pin names every coin its transaction spends, so the answer grows with the withdrawals a vault has signed
+        /// and not yet seen confirmed; this is room for over a hundred thousand coins.
+        /// </summary>
+        public const int PinsAnswerBytes = FrostRequestBodyLimits.LargestBodyBytes;
+        /// <summary>The longest answer read to a request that is only acknowledged: a few fields.</summary>
+        public const int ShortAnswerBytes = FrostRequestBodyLimits.SmallBodyBytes;
+
+        /// <summary>
+        /// A client for ceremony requests. Its timeout covers the wait for a free connection. An answer longer than
+        /// <paramref name="maxResponseBytes"/> fails its request before any of it is handed on to be read.
+        /// </summary>
+        public static HttpClient ForCeremonies(TimeSpan timeout, long maxResponseBytes = AnswerBytes) =>
+            new HttpClient(Ceremonies, disposeHandler: false) { Timeout = timeout, MaxResponseContentBufferSize = maxResponseBytes };
+
+        /// <summary>
+        /// A client for short requests. Its timeout covers the wait for a free connection. With
+        /// <paramref name="maxResponseBytes"/>, an answer longer than that fails its request before any of it is handed
+        /// on to be read; a caller without one reads its answers as a stream, to a limit of its own.
+        /// </summary>
+        public static HttpClient ForShortRequests(TimeSpan timeout, long? maxResponseBytes = null)
         {
-            var client = new HttpClient(Ceremonies, disposeHandler: false) { Timeout = timeout };
+            var client = new HttpClient(Short, disposeHandler: false) { Timeout = timeout };
             if (maxResponseBytes != null) client.MaxResponseContentBufferSize = maxResponseBytes.Value;
             return client;
         }
-
-        /// <summary>A client for short requests. Its timeout covers the wait for a free connection.</summary>
-        public static HttpClient ForShortRequests(TimeSpan timeout) =>
-            new HttpClient(Short, disposeHandler: false) { Timeout = timeout };
     }
 }

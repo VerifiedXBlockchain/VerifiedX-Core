@@ -107,13 +107,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vault == null) return (false, "the vault is not in state");
             var all = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetPublicValidators(), tip + 1);
             var reachable = await FrostMPCService.ProbeValidatorReachability(all);
-            var shortfall = FrostDkgAttestation.PreCeremonyShortfall(reachable.Count, false, all.Count, FrostDkgAttestation.RekeyParticipationShare);
+            var share = FrostDkgAttestation.RekeyParticipation(tip + 1);
+            var shortfall = FrostDkgAttestation.PreCeremonyShortfall(reachable.Count, false, all.Count, share);
             if (shortfall != null) return (false, shortfall);
 
             // Every re-key's key signs with the same share of its holders; the ceremony names the vault it is for.
             // The new key's UID begins with what the chain fixed for it (BtcVaultKeys.NextKeyHex); every attempt has its own.
             var run = await FrostMPCService.CoordinateDKGCeremony(BtcVaultKeys.NewKeyUid(key, me), me, reachable, FrostDkgAttestation.RekeyThresholdPercent,
-                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, all.Count, FrostDkgAttestation.RekeyParticipationShare),
+                participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, all.Count, share),
                 rekeyOf: vaultUid, newContractUid: () => BtcVaultKeys.NewKeyUid(key, me));
             var result = run.Result;
             if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");

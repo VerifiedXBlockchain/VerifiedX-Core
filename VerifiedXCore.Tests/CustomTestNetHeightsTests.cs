@@ -80,7 +80,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(401, Globals.CustomTestNetRulesHeight);
             // Rules added after Marigold was already running start at CustomTestNetInputRulesHeight instead (a past
             // height would judge blocks produced under the old rules); every other rule is active by 401.
-            var addedWhileRunning = new[] { nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight) };
+            var addedWhileRunning = new[] { nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight) };
             var late = RuleHeights()
                 .Where(f => !addedWhileRunning.Contains(f.Name))
                 .Select(f => (f.Name, Value: (long)f.GetValue(null)!))
@@ -128,6 +128,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.OrphanedPaymentBookingHeight);
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.VaultShortfallSharedFromStartHeight);
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.CanonicalSignatureHeight);
+            Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.BridgeVaultKeyFloorHeight);
             Assert.True(Globals.CustomTestNetInputRulesHeight > Globals.CustomTestNetRulesHeight, "rules added while Marigold runs start after its tip, not at 401");
             Assert.True(Globals.CustomTestNetLateRulesHeight > Globals.CustomTestNetInputRulesHeight, "rules added after Marigold passed 8,500 start after its tip then");
             // The Base casters' catch-up rule is judged at epoch boundaries: its own height, on one, past the late rules.
@@ -165,6 +166,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(long.MaxValue, Globals.BridgeExitFullReferenceHeight);
             Assert.Equal(long.MaxValue, Globals.OrphanedPaymentBookingHeight);
             Assert.Equal(long.MaxValue, Globals.CanonicalSignatureHeight);
+            Assert.Equal(long.MaxValue, Globals.BridgeVaultKeyFloorHeight);
             Assert.Equal(long.MaxValue, Globals.BaseCasterCatchUpHeight);
             Assert.Equal(long.MaxValue, Globals.MembershipChainHeight);
             Assert.Equal("", Globals.MembershipAnchorRecordHash);
@@ -196,6 +198,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(long.MaxValue, Globals.BridgeExitFullReferenceHeight);
             Assert.Equal(long.MaxValue, Globals.OrphanedPaymentBookingHeight);
             Assert.Equal(long.MaxValue, Globals.CanonicalSignatureHeight);
+            Assert.Equal(long.MaxValue, Globals.BridgeVaultKeyFloorHeight);
             Assert.Equal(266_400L, Globals.BaseCasterCatchUpHeight);
         }
 
