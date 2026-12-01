@@ -48,6 +48,14 @@ namespace VerifiedXCore.Bitcoin.Services
             return $"{ownerAddress}.{smartContractUID}.{timestamp}.{version}.{(groupPublicKey ?? string.Empty).Trim().ToLowerInvariant()}.{(plaintextHash ?? string.Empty).Trim().ToLowerInvariant()}.{blobHash}";
         }
 
+        /// <summary>
+        /// What a validator signs to ask one peer for its key backups: the peer's address is in it, so the request is
+        /// answered by that peer alone, and it has a prefix of its own and no dots, so it is no other message a node
+        /// verifies (a key ceremony's start is signed over "{session}.{leader}.{timestamp}").
+        /// </summary>
+        public static string BuildRecoverySignMessage(string requesterAddress, string peerAddress, long timestamp) =>
+            $"vfx-frost-backup-recover|{requesterAddress}|{peerAddress}|{timestamp}";
+
         #region Encryption / Decryption
 
         /// <summary>
@@ -593,7 +601,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     await asking.WaitAsync();
                     try
                     {
-                        var requestPayload = SignedRecoveryRequest(validatorAddress);
+                        var requestPayload = SignedRecoveryRequest(validatorAddress, validator.ValidatorAddress);
                         if (requestPayload == null) { lock (merge) { result.PeersAsked++; result.PeersFailed++; } return; }
                         var answer = await FetchBackupsFromPeer(validator, requestPayload);
                         var backups = answer?.Items;
@@ -758,17 +766,20 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Items one answer may carry under ids that name no contract on chain (a ceremony's id before its vault exists).</summary>
         public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsPerOwner;
 
-        /// <summary>A recovery request signed now, for one peer; null when this node cannot sign.</summary>
-        private static string? SignedRecoveryRequest(string validatorAddress)
+        /// <summary>
+        /// A recovery request signed now for one peer, which it names (<see cref="BuildRecoverySignMessage"/>); null when
+        /// this node cannot sign. A peer on a build before this one verifies the old message, and refuses it.
+        /// </summary>
+        private static string? SignedRecoveryRequest(string validatorAddress, string peerAddress)
         {
             var timestamp = TimeUtil.GetTime();
-            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(validatorAddress, $"frost-recovery.{validatorAddress}.{timestamp}");
+            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(validatorAddress, BuildRecoverySignMessage(validatorAddress, peerAddress, timestamp));
             if (signature == "ERROR")
             {
                 ErrorLogUtility.LogError("Failed to sign recovery request", "FrostKeyBackupService.RecoverKeysFromPeers");
                 return null;
             }
-            return JsonConvert.SerializeObject(new { RequesterAddress = validatorAddress, Timestamp = timestamp, Signature = signature });
+            return JsonConvert.SerializeObject(new { RequesterAddress = validatorAddress, PeerAddress = peerAddress, Timestamp = timestamp, Signature = signature });
         }
 
         /// <summary>

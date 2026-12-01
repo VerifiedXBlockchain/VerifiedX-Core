@@ -240,7 +240,7 @@ namespace VerifiedXCore.Tests
             var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", "Bitcoin", "Services", "FrostKeyBackupService.cs"));
             var loop = source.IndexOf("await Task.WhenAll(peers.Select(async validator =>", StringComparison.Ordinal);
             Assert.True(loop > 0);
-            Assert.InRange(source.IndexOf("SignedRecoveryRequest(validatorAddress)", loop, StringComparison.Ordinal) - loop, 1, 400);
+            Assert.InRange(source.IndexOf("SignedRecoveryRequest(validatorAddress, validator.ValidatorAddress)", loop, StringComparison.Ordinal) - loop, 1, 400);
         }
 
         private static string RepoRoot([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>
