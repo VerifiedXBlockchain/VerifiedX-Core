@@ -42,8 +42,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     _ = Task.Run(async () => await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.PeriodicRebroadcastLoop());
                     _ = Task.Run(async () => await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.StaleBackupCleanupLoop());
 
-                    // Auto-recovery: if this validator has no local FROST keys but is registered active,
-                    // attempt to recover from peers. Delayed to allow validator registry sync to complete.
+                    // Auto-recovery: once this validator is active, restore from peers any share it does not hold
+                    // (see AutoRecoverFrostKeysIfNeeded). Delayed to allow validator registry sync to complete.
                     _ = Task.Run(async () => await AutoRecoverFrostKeysIfNeeded());
                     
                     Console.WriteLine($"FROST Validator Server started on port {Globals.FrostValidatorPort}");
@@ -91,18 +91,30 @@ namespace VerifiedXCore.Bitcoin.FROST
             });
         }
 
+        /// <summary>Before the first check: time for DB_vBTC, the FROST HTTP server and the validator registry to be ready.</summary>
+        internal static TimeSpan AutoRecoveryFirstDelay = TimeSpan.FromMinutes(2);
+        /// <summary>Between checks while this validator is not yet active (its REGISTER not yet in a block): no peer is asked.</summary>
+        internal static TimeSpan AutoRecoveryInactivePoll = TimeSpan.FromMinutes(2);
+        /// <summary>After a round that asked the peers, the wait before the next one: doubled after each round, up to the most.</summary>
+        internal static TimeSpan AutoRecoveryFirstRetry = TimeSpan.FromMinutes(10);
+        internal static TimeSpan AutoRecoveryMaxRetry = TimeSpan.FromHours(6);
+        /// <summary>Rounds in a row that restore nothing new, with some peer not answering, after which it stops asking (about 17 hours).</summary>
+        internal const int AutoRecoveryRoundsWithoutNews = 8;
+
         /// <summary>
-        /// Automatic FROST key recovery: if this validator has no local key packages but
-        /// is registered as an active vBTC validator, attempt recovery from peers.
-        /// Delayed 2 minutes to ensure DB_vBTC is initialized, the FROST HTTP server is running,
-        /// and the validator registry has had time to sync from blockchain data.
+        /// Automatic FROST key recovery. While this validator is not active (peers serve backups only to active
+        /// validators, so a rebuilt validator waits for its REGISTER) it checks locally and asks no one. Once active it
+        /// asks its peers and restores every share it does not hold (a share it holds is left as it is), and asks again,
+        /// at most once per <see cref="AutoRecoveryFirstRetry"/> doubling to <see cref="AutoRecoveryMaxRetry"/>, until a
+        /// round in which every peer answered restores nothing new, or <see cref="AutoRecoveryRoundsWithoutNews"/> rounds
+        /// in a row restore nothing new (a peer that never answers does not keep it asking for ever).
         /// </summary>
-        private static async Task AutoRecoverFrostKeysIfNeeded()
+        internal static async Task AutoRecoverFrostKeysIfNeeded()
         {
             try
             {
                 // Wait for chain sync and validator registry to populate
-                await Task.Delay(TimeSpan.FromMinutes(2));
+                await Task.Delay(AutoRecoveryFirstDelay);
 
                 if (!Globals.IsFrostValidator || string.IsNullOrEmpty(Globals.ValidatorAddress))
                     return;
@@ -110,8 +122,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var localKeys = FrostValidatorKeyStore.GetAllKeyPackages();
                 if (localKeys.Count > 0)
                 {
-                    // Has local keys — no recovery needed. Trigger retroactive broadcast instead
-                    // to ensure peers have copies.
+                    // Has local keys: make sure peers have copies of them. Shares it lacks are still asked for below.
                     Console.WriteLine($"[FROST Backup] Auto-check: {localKeys.Count} local key package(s) found. Starting retroactive backup broadcast.");
                     var validators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
                     if (validators != null && validators.Count > 1)
@@ -119,26 +130,45 @@ namespace VerifiedXCore.Bitcoin.FROST
                         await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BroadcastAllExistingBackups(
                             Globals.ValidatorAddress, validators);
                     }
-                    return;
                 }
 
-                // No local keys — check if we're a registered active validator
-                var activeValidators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
-                if (activeValidators == null || activeValidators.Count == 0)
-                    return;
+                var retry = AutoRecoveryFirstRetry;
+                var roundsWithoutNews = 0;
+                while (Globals.IsFrostValidator && !string.IsNullOrEmpty(Globals.ValidatorAddress))
+                {
+                    var activeValidators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
+                    if (activeValidators == null || !activeValidators.Any(v => v.ValidatorAddress == Globals.ValidatorAddress))
+                    {
+                        // Not active yet: peers would refuse. Checked again soon, without asking anyone.
+                        await Task.Delay(AutoRecoveryInactivePoll);
+                        continue;
+                    }
 
-                var isActiveValidator = activeValidators.Any(v => v.ValidatorAddress == Globals.ValidatorAddress);
-                if (!isActiveValidator)
-                    return;
+                    try
+                    {
+                        var result = await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.RecoverKeysFromPeersWithRetry(
+                            Globals.ValidatorAddress, activeValidators, onlyMissing: true);
+                        if (result.Restored > 0)
+                            Console.WriteLine($"[FROST Backup] Auto-recovery: Successfully recovered {result.Restored} FROST key package(s) from peers!");
+                        roundsWithoutNews = result.Restored > 0 ? 0 : roundsWithoutNews + 1;
+                        var everyPeerAnswered = result.PeersFailed == 0 && result.PeersIncomplete.Count == 0;
+                        if (result.Restored == 0 && (everyPeerAnswered || roundsWithoutNews >= AutoRecoveryRoundsWithoutNews))
+                        {
+                            if (FrostValidatorKeyStore.GetAllKeyPackages().Count == 0)
+                                Console.WriteLine("[FROST Backup] Auto-recovery: No backups found on any peer. Keys may need to be regenerated via new DKG ceremonies.");
+                            if (!everyPeerAnswered)
+                                Console.WriteLine($"[FROST Backup] Auto-recovery: {result.PeersFailed} peer(s) still not answering after {roundsWithoutNews} rounds; stopping. Manual recovery can be run at any time.");
+                            return; // nothing it holds for this validator is missing here, or no peer that answers has more
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[FROST Backup] Auto-recovery error: {ex.Message}");
+                    }
 
-                Console.WriteLine("[FROST Backup] Auto-recovery: No local FROST key packages found but this is an active validator. Attempting peer recovery...");
-                var recoveredCount = (await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.RecoverKeysFromPeersWithRetry(
-                    Globals.ValidatorAddress, activeValidators)).Restored;
-
-                if (recoveredCount > 0)
-                    Console.WriteLine($"[FROST Backup] Auto-recovery: Successfully recovered {recoveredCount} FROST key package(s) from peers!");
-                else
-                    Console.WriteLine("[FROST Backup] Auto-recovery: No backups found on any peer. Keys may need to be regenerated via new DKG ceremonies.");
+                    await Task.Delay(retry);
+                    retry = TimeSpan.FromTicks(Math.Min(retry.Ticks * 2, AutoRecoveryMaxRetry.Ticks));
+                }
             }
             catch (Exception ex)
             {
