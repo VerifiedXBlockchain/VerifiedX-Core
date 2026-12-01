@@ -42,7 +42,7 @@ namespace VerifiedXCore.Bitcoin.Services
             int version, string? groupPublicKey, string? plaintextHash, string encryptedBlob)
         {
             // Every field the peer stores is covered: an on-path change to GroupPublicKey (which
-            // gates future overwrites), PlaintextHash (which gates the check-skip) or Version would
+            // gates future overwrites), PlaintextHash (which older owners' check-skip reads) or Version would
             // otherwise ride on a valid signature.
             var blobHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(encryptedBlob ?? string.Empty))).ToLowerInvariant();
             return $"{ownerAddress}.{smartContractUID}.{timestamp}.{version}.{(groupPublicKey ?? string.Empty).Trim().ToLowerInvariant()}.{(plaintextHash ?? string.Empty).Trim().ToLowerInvariant()}.{blobHash}";
@@ -54,7 +54,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Encrypt a FrostValidatorKeyStore into an AES-256-GCM blob.
         /// The encryption key is derived deterministically from the validator's VFX private key.
         /// </summary>
-        /// <returns>(base64EncryptedBlob, sha256PlaintextHash) or (null, null) on failure</returns>
+        /// <returns>
+        /// (base64EncryptedBlob, blobHash) or (null, null) on failure. The second value is a SHA-256 of the encrypted blob,
+        /// sent in the field where builds before this one sent a SHA-256 of the backed-up key package: that gave every peer
+        /// a value derived from the secret share. A hash of the blob tells a peer nothing the blob does not, and peers on
+        /// older builds still find a hash in the field.
+        /// </returns>
         public static (string? encryptedBlob, string? plaintextHash) EncryptKeyPackage(
             string validatorAddress, string smartContractUID, FrostValidatorKeyStore keyStore)
         {
@@ -70,9 +75,6 @@ namespace VerifiedXCore.Bitcoin.Services
                 };
                 var plaintextJson = JsonConvert.SerializeObject(plaintextObj);
                 var plaintextBytes = Encoding.UTF8.GetBytes(plaintextJson);
-
-                // Hash the plaintext for integrity verification
-                var plaintextHash = Convert.ToHexString(SHA256.HashData(plaintextBytes)).ToLower();
 
                 // Derive encryption key from VFX private key
                 var encryptionKey = DeriveEncryptionKey(validatorAddress);
@@ -103,7 +105,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Clear sensitive data
                 Array.Clear(encryptionKey, 0, encryptionKey.Length);
 
-                return (encryptedBlob, plaintextHash);
+                return (encryptedBlob, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(encryptedBlob))).ToLower());
             }
             catch (Exception ex)
             {
@@ -464,8 +466,10 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Smart re-broadcast: check if peer already has the backup before sending full blob.
-        /// Sends a lightweight check probe first, only sends full backup if peer is missing it.
+        /// Periodic re-broadcast to the contract's peers. It used to ask each peer first whether its copy matched a hash
+        /// of the plaintext and skip it if so; no value derived from the plaintext is sent to peers now, and each
+        /// encryption has a fresh nonce, so nothing a peer holds can match: each peer is sent the backup itself (a few
+        /// KB) and keeps it in place of its copy. The skip count stays for callers.
         /// </summary>
         public static async Task<(int successCount, int skipCount, int failCount)> SmartBroadcastBackupToValidators(
             string validatorAddress, string smartContractUID,
@@ -481,7 +485,6 @@ namespace VerifiedXCore.Bitcoin.Services
                     validators = validators.Where(v => snapSet.Contains(v.ValidatorAddress)).ToList();
                 }
 
-                // Encrypt first to get the plaintext hash for the check probe
                 var (encryptedBlob, plaintextHash) = EncryptKeyPackage(validatorAddress, smartContractUID, keyStore);
                 if (string.IsNullOrEmpty(encryptedBlob) || string.IsNullOrEmpty(plaintextHash))
                     return (0, 0, validators.Count);
@@ -509,31 +512,6 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         try
                         {
-                            // Step 1: Check if peer already has this backup
-                            var checkUrl = $"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/backup/check";
-                            var checkPayload = JsonConvert.SerializeObject(new
-                            {
-                                OwnerAddress = validatorAddress,
-                                SmartContractUID = smartContractUID,
-                                PlaintextHash = plaintextHash
-                            });
-                            var checkContent = new StringContent(checkPayload, Encoding.UTF8, "application/json");
-                            var checkResponse = await _backupHttpClient.PostAsync(checkUrl, checkContent);
-
-                            if (checkResponse.IsSuccessStatusCode)
-                            {
-                                var checkBody = await checkResponse.Content.ReadAsStringAsync();
-                                var checkResult = JsonConvert.DeserializeAnonymousType(checkBody,
-                                    new { HasBackup = false, HashMatch = false });
-
-                                if (checkResult?.HasBackup == true && checkResult.HashMatch)
-                                {
-                                    Interlocked.Increment(ref skipCount);
-                                    return; // Peer already has matching backup
-                                }
-                            }
-
-                            // Step 2: Peer doesn't have it or check failed — send full backup
                             var storeUrl = $"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/backup/store";
                             var storePayload = JsonConvert.SerializeObject(new
                             {
@@ -672,26 +650,8 @@ namespace VerifiedXCore.Bitcoin.Services
                             continue;
                         }
 
-                        // Verify plaintext hash if provided
-                        if (!string.IsNullOrEmpty(backup.PlaintextHash))
-                        {
-                            var plaintextJson = JsonConvert.SerializeObject(new
-                            {
-                                plaintext.KeyPackage,
-                                plaintext.PubkeyPackage,
-                                plaintext.GroupPublicKey,
-                                plaintext.ParticipantOrderJson
-                            });
-                            var computedHash = Convert.ToHexString(
-                                SHA256.HashData(Encoding.UTF8.GetBytes(plaintextJson))).ToLower();
-
-                            if (computedHash != backup.PlaintextHash)
-                            {
-                                LogUtility.Log($"[FROST Backup] Plaintext hash mismatch for contract {backup.SmartContractUID} — possible data corruption",
-                                    "FrostKeyBackupService.RecoverKeysFromPeers");
-                                // Continue anyway — GCM already authenticated the data
-                            }
-                        }
+                        // The hash a peer returns with a copy is not compared: GCM has authenticated the data, and the
+                        // hash is a hash of the plaintext only in copies written by builds before this one.
 
                         // Save to local FrostValidatorKeyStore. A share this node did not hold is marked restored: its
                         // signing records were not in the backups, and it gives no share for a payment opened before now.
@@ -869,7 +829,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (item == null || string.IsNullOrEmpty(item.SmartContractUID)) continue;
                         if (item.SmartContractUID.Length > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxIdChars
                             || item.EncryptedBlob.Length > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxBlobChars + RandomNonceBlobPrefix.Length + 64
-                            || item.PlaintextHash.Length > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.PlaintextHashChars) continue;
+                            || (item.PlaintextHash?.Length ?? 0) > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.PlaintextHashChars) continue;
                         if (!seen.Add(item.SmartContractUID)) continue; // one a contract from one peer
                         if (!namesAContract(item.SmartContractUID) && ++unbound > MaxUnboundItemsPerAnswer) continue;
                         items.Add(item);
@@ -974,7 +934,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Periodic re-broadcast loop. Runs every 6 hours to ensure new validators
         /// that joined after original DKG also hold copies of peer backups.
-        /// Uses smart check-before-send to minimize network traffic.
+        /// Each backup is sent in full (see <see cref="SmartBroadcastBackupToValidators"/>).
         /// </summary>
         public static async Task PeriodicRebroadcastLoop()
         {
