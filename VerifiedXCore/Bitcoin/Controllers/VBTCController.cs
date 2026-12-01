@@ -142,7 +142,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     OwnerAddress = ownerAddress,
                     Status = CeremonyStatus.Initiated,
                     InitiatedTimestamp = currentTime,
-                    RequiredThreshold = 51,
+                    RequiredThreshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false),
                     ProgressPercentage = 0,
                     CurrentRound = 0
                 };
@@ -578,7 +578,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     OwnerAddress = ownerAddress,
                     Status = CeremonyStatus.Initiated,
                     InitiatedTimestamp = currentTime,
-                    RequiredThreshold = 51,
+                    RequiredThreshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: forcePublic ? false : Globals.UseS3C),
                     ProgressPercentage = 0,
                     CurrentRound = 0,
                     // S3C §7.1: global config sets the default; companion creation forces public.
@@ -3932,7 +3932,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (rawShortfall != null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = rawShortfall });
 
-                var threshold = 51; // Default base threshold for DKG ceremonies
+                var threshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false); // the percentage the ceremony is asked for
 
                 // Generate session ID and ceremony ID
                 var sessionId = Guid.NewGuid().ToString();
@@ -4049,7 +4049,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     OwnerAddress = payload.OwnerAddress,
                     Status = CeremonyStatus.Initiated,
                     InitiatedTimestamp = TimeUtil.GetTime(),
-                    RequiredThreshold = 51,
+                    RequiredThreshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false),
                     ProgressPercentage = 0,
                     CurrentRound = 0
                 };

@@ -697,6 +697,54 @@ namespace VerifiedXCore.Tests
             return n;
         }
 
+        /// <summary>
+        /// From the key floor's height a public vault's key signs with the re-key count of its holders (67%, never all),
+        /// the count a vault that can back vBTC.b must have; a bare majority was the weakest key in the bridge. Before the
+        /// height a majority is taken as it was, and an S3C vault, which cannot lock for the bridge, keeps its own rule.
+        /// </summary>
+        [Fact]
+        public async Task FromTheKeyFloor_APublicVaultsKeySignsWithTheRekeyCount_AndAnS3CVaultsAsBefore()
+        {
+            var prior = Globals.BridgeVaultKeyFloorHeight;
+            try
+            {
+                foreach (var v in _public) Register(v, isS3C: false, 60);
+                foreach (var v in _s3c) Register(v, isS3C: true, 61);
+                var n = _public.Count;
+                var majority = FrostDkgAttestation.ThresholdFor(n, 51);
+                var floor = FrostDkgAttestation.RekeyThreshold(n);
+                Assert.True(majority < floor);
+
+                Globals.BridgeVaultKeyFloorHeight = 101;                               // the block after the one judged
+                var uid = NewUid();
+                var (ok, why) = await Verify(CreateFor(uid, _public, Proof(uid, _public)));
+                Assert.True(ok, why);
+
+                Globals.BridgeVaultKeyFloorHeight = 100;
+                uid = NewUid();
+                (ok, why) = await Verify(CreateFor(uid, _public, Proof(uid, _public)));
+                Assert.False(ok);
+                Assert.Contains($"signs with {floor} of its {n} holders; this one signs with {majority}", why);
+                uid = NewUid();
+                (ok, why) = await Verify(CreateFor(uid, _public, Proof(uid, _public, threshold: floor)));
+                Assert.True(ok, why);
+
+                uid = NewUid();
+                (ok, why) = await Verify(CreateFor(uid, _s3c, Proof(uid, _s3c), isS3C: true));
+                Assert.True(ok, why);
+
+                // The count the validators make a creation's key with, at the percentage the wallet asks for from the height.
+                Assert.Equal(FrostDkgAttestation.RekeyThresholdPercent, FrostDkgAttestation.CreationThresholdPercent(100, isS3C: false));
+                Assert.Equal(51, FrostDkgAttestation.CreationThresholdPercent(99, isS3C: false));
+                Assert.Equal(51, FrostDkgAttestation.CreationThresholdPercent(100, isS3C: true));
+                foreach (var participants in new[] { 3, 4, 5, 10, 90, 512 })
+                    Assert.Equal(FrostDkgAttestation.RekeyThreshold(participants), FrostDkgAttestation.CeremonyThreshold(participants, FrostDkgAttestation.RekeyThresholdPercent, rekeyOf: null));
+                Assert.Equal(2, FrostDkgAttestation.CeremonyThreshold(3, FrostDkgAttestation.RekeyThresholdPercent, rekeyOf: null)); // never all three
+                Assert.Equal(majority, FrostDkgAttestation.CeremonyThreshold(n, 51, rekeyOf: null));
+            }
+            finally { Globals.BridgeVaultKeyFloorHeight = prior; }
+        }
+
         private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
     }
 }

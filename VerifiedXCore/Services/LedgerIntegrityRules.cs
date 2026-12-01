@@ -962,6 +962,12 @@ namespace VerifiedXCore.Services
                 && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParseProof(feature.DKGProof) is { } proof
                 && proof.Threshold > VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(proof.Participants?.Count ?? 0))
                 return $"A public vault's key signs with at most {VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(proof.Participants?.Count ?? 0)} of its {proof.Participants?.Count ?? 0} holders; this one needs {proof.Threshold}.";
+            // ... and from BridgeVaultKeyFloorHeight with no fewer: a public vault can back vBTC.b, which the Base contract
+            // mints only on two thirds of its validators, and a key a bare majority signs with was the weakest in the bridge.
+            if (VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.KeyFloorActive(height) && feature != null && !feature.IsS3C
+                && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParseProof(feature.DKGProof) is { } floorProof
+                && floorProof.Threshold < VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(floorProof.Participants?.Count ?? 0))
+                return $"A public vault's key signs with {VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(floorProof.Participants?.Count ?? 0)} of its {floorProof.Participants?.Count ?? 0} holders; this one signs with {floorProof.Threshold}.";
             return null;
         }
 
