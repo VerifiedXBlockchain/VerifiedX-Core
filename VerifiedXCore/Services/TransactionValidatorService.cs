@@ -259,6 +259,8 @@ namespace VerifiedXCore.Services
 
         public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
         {
+            // The signatures in it are judged at its block's height (SignatureSpelling).
+            using var spelling = blockHeight is { } judged ? SignatureSpelling.Judging(judged) : null;
             bool txResult = false;
             bool runReserveCheck = true;
             // The time this transaction's rules are judged at: its block's timestamp in block validation from

@@ -656,6 +656,14 @@ namespace VerifiedXCore
         public const long OrphanedPaymentBookingTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
+        /// "1"s in its key, no whitespace or stray bits in its Base64, no longer DER lengths or padded integers. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CanonicalSignatureHeight = long.MaxValue;
+        public const long CanonicalSignatureTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a vault that can lock for the bridge is as strong as the bridge's own rule. Its key signs with
         /// the re-key count (67% of its holders, never all) and a re-key of it takes the same 90% of the eligible validators
         /// a creation does. A public key below that count falls due for replacement, and a bridge lock is refused on a vault

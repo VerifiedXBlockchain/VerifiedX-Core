@@ -58,6 +58,7 @@ namespace VerifiedXCore
             Globals.ExitPartUnpaidRefundHeight = Globals.IsTestNet ? Globals.ExitPartUnpaidRefundTestnetHeight : Globals.ExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
+            Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.BridgeVaultKeyFloorHeight = Globals.IsTestNet ? Globals.BridgeVaultKeyFloorTestnetHeight : Globals.BridgeVaultKeyFloorHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
@@ -261,6 +262,7 @@ namespace VerifiedXCore
             Globals.ExitPartUnpaidRefundHeight = CustomTestNetExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
             Globals.OrphanedPaymentBookingHeight = CustomTestNetDecemberRulesHeight;
+            Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
             Globals.BridgeVaultKeyFloorHeight = CustomTestNetDecemberRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
