@@ -104,6 +104,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var needed = BtcVaultKeys.MinSigners(key);
             var others = BtcVaultKeys.Holders(key).Where(h => !string.Equals(h, Globals.ValidatorAddress, StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
             var peers = VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock?.Height ?? 0).Where(v => others.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress)).ToList();
+            // A holder that has left the active set since (an exit, or no heartbeat) may still run and hold its record: it
+            // is asked at the address this node last knew for it, as the withdrawal signer asks it for its share.
+            foreach (var holder in others.Where(a => peers.All(p => p.ValidatorAddress != a)).OrderBy(a => a, StringComparer.Ordinal))
+                if (Globals.NetworkValidators.TryGetValue(holder, out var known) && !string.IsNullOrEmpty(known.IPAddress))
+                    peers.Add(new VBTCValidator { ValidatorAddress = holder, IPAddress = known.IPAddress, IsActive = true });
             var body = JsonConvert.SerializeObject(new BtcPaymentBookingAttestRequest { SmartContractUID = payment.SmartContractUID, Txid = payment.Txid, RequestHash = requestHash });
             var message = Message(payment.SmartContractUID, payment.Txid, requestHash);
             var answers = await PeerAsk.AskAsync(peers, async (peer, ct) =>

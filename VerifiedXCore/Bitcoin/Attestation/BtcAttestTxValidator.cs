@@ -209,6 +209,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return false;
         }
 
+        /// <summary>Whether a booking of this request's part on the vault is already waiting in this node's mempool.</summary>
+        public static bool BookingOfRequestInMempool(string requestHash, string scUID)
+        {
+            try
+            {
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED).ToList())
+                    if (BtcPaymentBooking.TryParse(held.Data, out var other, out _) && other != null
+                        && string.Equals(other.ContractUID, scUID, StringComparison.Ordinal)
+                        && string.Equals(BtcPaymentBooking.RequestHashOf(other), requestHash, StringComparison.Ordinal))
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
         /// <summary>How old a report's transaction may be when a mempool first takes it, in seconds.</summary>
         public const int MaxAgeAtAdmissionSeconds = 120;
 

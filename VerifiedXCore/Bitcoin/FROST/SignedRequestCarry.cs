@@ -109,20 +109,26 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(height)) return sent;
             foreach (var scUID in VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(request).Select(o => o.ScUid).Distinct(StringComparer.Ordinal))
             {
-                var payment = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayment(request, scUID, height);
-                if (payment == null || VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingInMempool(payment.Id)) continue;
-                var attestations = await VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.GatherAsync(payment, request.Hash);
-                var booking = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, payment.SmartContractUID, payment.Txid, attestations);
-                var (ok, why) = await TransactionValidatorService.VerifyTX(booking);
-                if (!ok)
+                // A booking of this part already waiting: nothing more to send for it now.
+                if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingOfRequestInMempool(request.Hash, scUID)) continue;
+                // Each payment that would pay it, the one this validator signed for it first, until its holders vouch for one.
+                foreach (var payment in VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayments(request, scUID, height))
                 {
-                    LogUtility.Log($"Payment {payment.Txid} of vault {scUID} for withdrawal request {request.Hash} not booked yet: {why}", "SignedRequestCarry.BookAsync()");
-                    continue;
+                    if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingInMempool(payment.Id)) continue; // another request's booking of it waits
+                    var attestations = await VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.GatherAsync(payment, request.Hash);
+                    var booking = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, payment.SmartContractUID, payment.Txid, attestations);
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(booking);
+                    if (!ok)
+                    {
+                        LogUtility.Log($"Payment {payment.Txid} of vault {scUID} for withdrawal request {request.Hash} not booked: {why}", "SignedRequestCarry.BookAsync()");
+                        continue;
+                    }
+                    booking.TransactionRating = await TransactionRatingService.GetTransactionRating(booking);
+                    if (!MempoolEvictionUtility.TryAdmitAndInsert(booking, TransactionData.GetPool(), out _)) break;
+                    try { await Broadcast(booking); } catch (Exception ex) { LogUtility.Log($"Sending payment booking {booking.Hash} on failed: {ex.Message}", "SignedRequestCarry.BookAsync()"); }
+                    sent.Add(booking);
+                    break;
                 }
-                booking.TransactionRating = await TransactionRatingService.GetTransactionRating(booking);
-                if (!MempoolEvictionUtility.TryAdmitAndInsert(booking, TransactionData.GetPool(), out _)) continue;
-                try { await Broadcast(booking); } catch (Exception ex) { LogUtility.Log($"Sending payment booking {booking.Hash} on failed: {ex.Message}", "SignedRequestCarry.BookAsync()"); }
-                sent.Add(booking);
             }
             return sent;
         }

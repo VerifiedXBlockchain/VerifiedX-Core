@@ -238,7 +238,10 @@ namespace VerifiedXCore.Tests
                 AccountData.GetAccounts().InsertSafe(new Account { Address = Signers[0].Address, PublicKey = Signers[0].Pub, PrivateKey = "0" + Signers[0].Key.secret.ToString("x") });
                 Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, request.Hash, txid, Array.Empty<string>()));
                 var holders = new Holders();
-                for (var i = 1; i < Signers.Count; i++)
+                // One holder has left the active set since it signed: it is asked at the address this node last knew for it.
+                holders.At["10.0.7.9"] = Signers[3];
+                Globals.NetworkValidators[Signers[3].Address] = new NetworkValidator { Address = Signers[3].Address, IPAddress = "10.0.7.9" };
+                for (var i = 1; i < 2; i++)                                                  // one other holder still active; one with no address known
                 {
                     var ip = $"10.0.7.{i}";
                     holders.At[ip] = Signers[i];
@@ -249,6 +252,13 @@ namespace VerifiedXCore.Tests
                             Data = JsonConvert.SerializeObject(new { ValidatorAddress = Signers[i].Address, IPAddress = ip, FrostPublicKey = Signers[i].Pub, IsS3C = false }) } },
                     });
                 }
+                // The one that left sent its exit: it is not in the active set any more.
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+                {
+                    Height = Tip + 2, Hash = $"exit-{Guid.NewGuid():N}",
+                    Transactions = new List<VfxTx> { new VfxTx { TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT, FromAddress = Signers[3].Address, ToAddress = Signers[3].Address, Hash = $"exit-{Guid.NewGuid():N}",
+                        Data = JsonConvert.SerializeObject(new { ValidatorAddress = Signers[3].Address }) } },
+                });
                 await Apply(Tip + Signers.Count);                                        // the registrations are below the tip now
                 VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
                 NodeHttp.PeerHandlerForTests = holders;
@@ -270,6 +280,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 NodeHttp.PeerHandlerForTests = null;
+                Globals.NetworkValidators.TryRemove(Signers[3].Address, out _);
                 Globals.ValidatorAddress = priorValidator;
                 Globals.OrphanedPaymentBookingHeight = prior;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.AtNetworkHeight = priorAtHeight;

@@ -242,17 +242,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The kept payment of <paramref name="scUID"/> that pays <paramref name="request"/> and could book it once its
-        /// holders vouch for it, if any: what a validator holding the request after a rewind sends a booking for.
+        /// The kept payments of <paramref name="scUID"/> that pay <paramref name="request"/> and could book it once their
+        /// holders vouch for it: what a validator holding the request after a rewind sends a booking for. The payment this
+        /// validator's own signing record names for the request comes first; two requests for one destination and amount
+        /// match each other's payment too, and only the one the holders signed for it will be vouched for.
         /// </summary>
-        public static VaultPaymentRow? BookablePayment(Transaction request, string scUID, long vfxHeight)
+        public static List<VaultPaymentRow> BookablePayments(Transaction request, string scUID, long vfxHeight)
         {
-            foreach (var payment in BtcAttestStore.PaymentsOf(scUID).Where(p => p.ClaimedByRef == null && !p.Dropped).OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
-            {
-                var booking = new BtcPaymentBooking { ContractUID = scUID, Txid = payment.Txid, Request = JsonConvert.SerializeObject(request) };
-                if (Refusal(booking, vfxHeight, out _, requireAttestations: false) == null) return payment;
-            }
-            return null;
+            var signedHere = FrostSignedWithdrawalEvidence.AllFor(request.Hash)
+                .Where(e => string.Equals(FROST.FrostSigningAuthorization.VaultOf(e.ScUID), scUID, StringComparison.Ordinal))
+                .Select(e => e.BtcTxId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return BtcAttestStore.PaymentsOf(scUID).Where(p => p.ClaimedByRef == null && !p.Dropped)
+                .Where(p => Refusal(new BtcPaymentBooking { ContractUID = scUID, Txid = p.Txid, Request = JsonConvert.SerializeObject(request) }, vfxHeight, out _, requireAttestations: false) == null)
+                .OrderBy(p => signedHere.Contains(p.Txid) ? 0 : 1).ThenBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal)
+                .ToList();
         }
     }
 }
