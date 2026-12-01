@@ -119,28 +119,46 @@ namespace VerifiedXCore.Tests
             Assert.False(SignatureService.VerifySignature(_owner.Address, old.Hash, old.Signature));
         }
 
-        /// <summary>Every signature the node writes is in its one spelling, a key whose first byte is zero included (with or without its "1").</summary>
+        /// <summary>Every signature the node writes is in its one spelling.</summary>
         [Fact]
         public void EverySignatureTheNodeWrites_IsInItsOneSpelling()
         {
             Globals.CanonicalSignatureHeight = 0;
-            var zeroLed = 0;
-            for (var i = 0; i < 600; i++)
+            for (var i = 0; i < 200; i++)
             {
                 var signer = NewKey();
                 var signature = SignatureService.CreateSignature("message " + i, signer.Key, signer.Pub);
                 Assert.True(SignatureSpelling.IsCanonical(Sig(signature), Key(signature)), signature);
                 Assert.True(SignatureService.VerifySignature(signer.Address, "message " + i, signature));
-                if (signer.Pub.StartsWith("0400", StringComparison.Ordinal))
-                {
-                    zeroLed++;
-                    Assert.StartsWith("1", Key(signature));
-                    var withoutTheOne = Sig(signature) + "." + Key(signature)[1..];       // as some wallets write it
-                    Assert.True(SignatureService.VerifySignature(signer.Address, "message " + i, withoutTheOne));
-                    Assert.False(SignatureService.VerifySignature(signer.Address, "message " + i, Sig(signature) + ".1" + Key(signature)));
-                }
             }
-            Assert.True(zeroLed >= 0);
+        }
+
+        /// <summary>
+        /// A key whose first byte is zero is written with one leading "1" by the node, and without it by some wallets; both
+        /// are taken, and no more "1"s than that.
+        /// </summary>
+        [Fact]
+        public void AKeyStartingWithAZeroByte_IsTakenWithOrWithoutItsOne_AndNoMore()
+        {
+            Globals.CanonicalSignatureHeight = 0;
+            // The first secret from a fixed start whose public key begins with a zero byte (about one in 256).
+            var secret = new System.Numerics.BigInteger(1_000_000);
+            PrivateKey key;
+            string pub;
+            do
+            {
+                secret += 1;
+                key = new PrivateKey("secp256k1", secret);
+                pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            } while (!pub.StartsWith("0400", StringComparison.Ordinal));
+            var address = AccountData.GetHumanAddress(pub);
+
+            var signature = SignatureService.CreateSignature("zero-led", key, pub);
+            Assert.StartsWith("1", Key(signature));
+            Assert.False(Key(signature).StartsWith("11", StringComparison.Ordinal));
+            Assert.True(SignatureService.VerifySignature(address, "zero-led", signature));                          // as the node writes it
+            Assert.True(SignatureService.VerifySignature(address, "zero-led", Sig(signature) + "." + Key(signature)[1..]));  // as some wallets do
+            Assert.False(SignatureService.VerifySignature(address, "zero-led", Sig(signature) + ".1" + Key(signature)));     // one "1" more
         }
     }
 }
