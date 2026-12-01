@@ -186,5 +186,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal(4 * FrostServer.AutoRecoveryRoundsWithoutNews, Volatile.Read(ref _asked));
             Assert.True(clock.ElapsedMilliseconds >= 50 + 100 + 5 * 200, $"rounds came {clock.ElapsedMilliseconds} ms apart in all");
         }
+    
+
+        [Fact]
+        public async Task A_share_a_peer_returns_only_on_a_later_round_is_recovered_and_that_round_starts_the_count_again()
+        {
+            Assert.True(FrostValidatorKeyStore.SaveKeyPackage(Share("vault-a:1")));
+            AddBlock(Register(_me));
+            var a = BackupOf("vault-a:1");
+            var b = BackupOf("vault-b:2");
+            int roundsA = 0, callsB = 0;
+            // Peer A answers every time with the share held here. Peer B does not answer for five rounds (each round asks
+            // it twice), answers once with the share missing here, then does not answer again.
+            FrostKeyBackupService.FetchFromPeerForTests = peer =>
+            {
+                if (peer.ValidatorAddress == "xPeerA")
+                {
+                    Interlocked.Increment(ref roundsA);
+                    return Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(new() { a });
+                }
+                return Task.FromResult(Interlocked.Increment(ref callsB) == 11 ? new List<FrostKeyBackupService.BackupRecoveryItem> { b } : null);
+            };
+
+            Assert.True(await Within(StartRecovery(), 15_000));
+
+            Assert.Equal("kp-vault-b:2", FrostValidatorKeyStore.GetKeyPackage("vault-b:2", _me)!.KeyPackage);
+            // Rounds 1-5 ask A twice, round 6 (B answers) once, then 8 more rounds without news twice each: 5*2 + 1 + 8*2.
+            Assert.Equal(5 * 2 + 1 + FrostServer.AutoRecoveryRoundsWithoutNews * 2, Volatile.Read(ref roundsA));
+        }
     }
 }
