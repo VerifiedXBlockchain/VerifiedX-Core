@@ -4169,15 +4169,40 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long At, bool Reclaimable, string Reason)> _reclaimCache = new();
         private const long RECLAIM_CACHE_SECONDS = 60;
+        /// <summary>The reclaim checks under way, one a pin: a request that arrives meanwhile waits for that one's answer.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<(bool Reclaimable, string Reason)>>> _reclaimChecks = new();
+        /// <summary>Asks the Electrum servers whether Bitcoin knows a transaction. Replaceable for tests.</summary>
+        internal static Func<string, Task<VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.TxConfirmationLookup>> ReclaimTxLookup =
+            VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.GetTransactionConfirmationsResilient;
 
-        /// <summary>Full reclaim rule for one pin (cached briefly: the public /frost/pins endpoint calls it too).</summary>
+        /// <summary>
+        /// Full reclaim rule for one pin. The answer is kept briefly, and while it is being worked out every other
+        /// request for the same pin waits for it: the public /frost/pins endpoint calls this too, and each check may ask
+        /// the Electrum servers.
+        /// </summary>
         internal static async Task<(bool Reclaimable, string Reason)> IsPinReclaimableAsync(VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.ContractPinInfo pin)
         {
-            var now = TimeUtil.GetTime();
             var cacheKey = $"{pin.ScUID}:{pin.WithdrawalRequestHash}:{pin.BtcTxId}";
-            if (_reclaimCache.TryGetValue(cacheKey, out var cached) && now - cached.At < RECLAIM_CACHE_SECONDS)
+            if (_reclaimCache.TryGetValue(cacheKey, out var cached) && TimeUtil.GetTime() - cached.At < RECLAIM_CACHE_SECONDS)
                 return (cached.Reclaimable, cached.Reason);
 
+            var check = _reclaimChecks.GetOrAdd(cacheKey, key => new Lazy<Task<(bool Reclaimable, string Reason)>>(async () =>
+            {
+                try
+                {
+                    // A check that ended between this request's look at the kept answers and its turn here left its answer.
+                    if (_reclaimCache.TryGetValue(cacheKey, out var kept) && TimeUtil.GetTime() - kept.At < RECLAIM_CACHE_SECONDS)
+                        return (kept.Reclaimable, kept.Reason);
+                    return await CheckPinReclaimableAsync(pin, cacheKey);
+                }
+                finally { _reclaimChecks.TryRemove(cacheKey, out _); }
+            }));
+            return await check.Value;
+        }
+
+        private static async Task<(bool Reclaimable, string Reason)> CheckPinReclaimableAsync(VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.ContractPinInfo pin, string cacheKey)
+        {
+            var now = TimeUtil.GetTime();
             (bool, string) result;
             var row = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(pin.WithdrawalRequestHash, pin.ScUID);
             var (eligible, why) = IsPinReclaimEligible(row, pin.PinnedAt, now);
@@ -4187,7 +4212,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 result = (false, "pin has no txid to look up");
             else
             {
-                var lookup = await VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.GetTransactionConfirmationsResilient(pin.BtcTxId);
+                var lookup = await ReclaimTxLookup(pin.BtcTxId);
                 result = lookup.Confirmations.HasValue
                     ? (false, $"tx {pin.BtcTxId} is {(lookup.Confirmations > 0 ? "confirmed" : "in a mempool")}")
                     : (true, $"{why}; tx {pin.BtcTxId} unknown to {lookup.ServersTried} Electrum server(s) — withheld");
@@ -4243,7 +4268,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Re-creates pins from durable evidence after a restart; the in-memory pins do not survive one and a signed
         /// transaction stays broadcastable. Withdrawals already completed on chain are skipped; the reconciler releases
-        /// the rest once their transactions resolve.
+        /// the rest once their transactions resolve. No pin is made for a vault the chain watches, as none is when its
+        /// transaction is signed: its coins are held in consensus state.
         /// </summary>
         internal static int RestorePinsFromEvidence()
         {
@@ -4252,6 +4278,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 try
                 {
+                    // Where the chain's record of the vault cannot be read, the pin is made: one too many holds nothing up.
+                    bool watched;
+                    try { watched = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(ev.ScUID) != null; }
+                    catch { watched = false; }
+                    if (watched)
+                        continue;
                     var row = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(ev.WithdrawalRequestHash, ev.ScUID);
                     if (row != null && row.IsCompleted)
                         continue;
