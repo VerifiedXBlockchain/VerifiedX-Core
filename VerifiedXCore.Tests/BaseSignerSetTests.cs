@@ -82,6 +82,7 @@ namespace VerifiedXCore.Tests
             BaseBridgeService.ContractAddress = Proxy;
             BaseBridgeService.BaseChainId = 8453;
             VBTCValidatorRegistry.InvalidateCache();
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
         }
 
         public void Dispose()
@@ -91,6 +92,7 @@ namespace VerifiedXCore.Tests
             System.Threading.SpinWait.SpinUntil(() => ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
             BaseBridgeService.ReadSignerViewForTests = null;
             BaseBridgeService.ReadPendingRemovalForTests = null;
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
             BaseValidatorSyncService.Clock = () => DateTime.UtcNow;
             BaseBridgeService.ContractAddress = _priorContract;
             BaseBridgeService.BaseChainId = _priorChainId;
@@ -377,6 +379,16 @@ namespace VerifiedXCore.Tests
             Contract(8, _me, _seed2, _seed3, seed4, seed5);
             var adds = BaseSignerSetPolicy.ForEpoch(Epoch, new[] { _me.Base, _seed2.Base, _seed3.Base, seed4.Base, seed5.Base })!.Adds.ToArray();
             Assert.Equal(2, adds.Length);
+            // The newcomers answer at their registered addresses; the one the part leaves out is down to start with.
+            var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
+                .Concat(new[] { seed4, seed5 }.Select((v, i) => (v, ip: $"10.0.1.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
+            var network = new ValidatorNetwork(at);
+            var leftOutIp = at.Single(kv => kv.Value.Base == adds[0]).Key;
+            network.Down.Add(leftOutIp);
+            var priorFactory = Globals.HttpClientFactory;
+            Globals.HttpClientFactory = network;
+            try
+            {
 
             // In full: signed, whoever asks.
             SignedBy(_me, await AskSigned(null, "ADD", adds, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(adds, Epoch, 8, 8453, Proxy));
@@ -390,8 +402,28 @@ namespace VerifiedXCore.Tests
             copied.RequesterSignature = overTheFullList;
             Assert.Equal(BaseValidatorSyncService.PartOfTheAdditionsReason, Refusal(await BaseValidatorSyncService.AuthorizeAsync(copied) is var (a, r) && a == null
                 ? (HttpStatusCode.Forbidden, new JObject { ["Message"] = r }) : (HttpStatusCode.OK, new JObject())));
-            // ... at a member's request: signed.
+            // ... at a member's request, the newcomer it leaves out being down: signed.
             SignedBy(_me, await AskSigned(_seed2, "ADD", part, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(part, Epoch, 8, 8453, Proxy));
+
+            // But a newcomer that is there signs its own seat on the full list when this node asks it: a member cannot have
+            // it left out, whoever collects and whichever list would land first.
+            network.Down.Clear();
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
+            var refused = Refusal(await AskSigned(_seed2, "ADD", part, Epoch, 8));
+            Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, refused);
+            Assert.Contains(adds[0], refused);
+
+            // One that takes the request and never answers is absent, and costs this node the short wait only: its
+            // signature still reaches the member that asked within that member's deadline.
+            network.Silent.Add(leftOutIp);
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            SignedBy(_me, await AskSigned(_seed2, "ADD", part, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(part, Epoch, 8, 8453, Proxy));
+            took.Stop();
+            Assert.True(took.Elapsed < BaseValidatorSyncService.LeftOutDeadline + TimeSpan.FromSeconds(2), $"took {took.Elapsed.TotalSeconds:F1} s");
+            Assert.True(took.Elapsed < VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout / 2);
+            }
+            finally { Globals.HttpClientFactory = priorFactory; }
         }
 
         [Fact]
@@ -457,16 +489,22 @@ namespace VerifiedXCore.Tests
         /// <summary>Routes each request to the validator API as the node at that IP answers it; unreachable IPs fail.</summary>
         private sealed class ValidatorNetwork : System.Net.Http.IHttpClientFactory
         {
-            private readonly TestServer _server = new(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            private readonly TestServer _server = new(new WebHostBuilder().UseStartup<StartupP2PCaster>()) { PreserveExecutionContext = true }; // a node that asks another while answering is known to be answering
             private readonly Dictionary<string, V> _at;
             public readonly HashSet<string> Down = new();
             /// <summary>By IP: nodes that take a request and never answer it.</summary>
             public readonly HashSet<string> Silent = new();
             /// <summary>One node answers at a time: each answers as Globals.ValidatorAddress, which the process has one of.</summary>
             private readonly System.Threading.SemaphoreSlim _oneAnswering = new(1, 1);
-            private static int _answering;
+            /// <summary>
+            /// A node that, while answering, asks another (a signer checking a left-out candidate itself) waits for that answer:
+            /// separate processes would answer it at once. Such asks take their own turn, one at a time.
+            /// </summary>
+            private readonly System.Threading.SemaphoreSlim _oneAskedWhileAnswering = new(1, 1);
+            private static readonly System.Threading.AsyncLocal<bool> _answering = new();
+            private static int _answeringCount;
             /// <summary>How many requests the nodes of any such network are still answering.</summary>
-            public static int Answering => System.Threading.Volatile.Read(ref _answering);
+            public static int Answering => System.Threading.Volatile.Read(ref _answeringCount);
             /// <summary>By IP: the form (VbtcbSignatureForms) the node there hands its signatures back in.</summary>
             public readonly Dictionary<string, string> Reencode = new();
             public ValidatorNetwork(Dictionary<string, V> at) => _at = at;
@@ -481,8 +519,10 @@ namespace VerifiedXCore.Tests
                     if (_net.Down.Contains(ip) || !_net._at.TryGetValue(ip, out var v)) throw new System.Net.Http.HttpRequestException("unreachable");
                     if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
                     var body = await request.Content!.ReadAsStringAsync(ct);
-                    await _net._oneAnswering.WaitAsync(ct);
-                    System.Threading.Interlocked.Increment(ref _answering);
+                    var turn = _answering.Value ? _net._oneAskedWhileAnswering : _net._oneAnswering;
+                    await turn.WaitAsync(ct);
+                    _answering.Value = true;
+                    System.Threading.Interlocked.Increment(ref _answeringCount);
                     var caller = Globals.ValidatorAddress;
                     Globals.ValidatorAddress = v.Address;                         // the node at that IP answers
                     try
@@ -508,7 +548,7 @@ namespace VerifiedXCore.Tests
                         }
                         return new System.Net.Http.HttpResponseMessage((HttpStatusCode)ctx.Response.StatusCode) { Content = new System.Net.Http.StringContent(text) };
                     }
-                    finally { Globals.ValidatorAddress = caller; System.Threading.Interlocked.Decrement(ref _answering); _net._oneAnswering.Release(); }
+                    finally { Globals.ValidatorAddress = caller; System.Threading.Interlocked.Decrement(ref _answeringCount); turn.Release(); }
                 }
             }
         }
@@ -1225,6 +1265,15 @@ namespace VerifiedXCore.Tests
                 Assert.Equal("updateCasters", fn);
                 Assert.Empty((List<string>)args[0]);
                 Assert.Equal(new[] { c[3].Base }, (List<string>)args[1]);
+
+                // Once c[4] answers, a member asking for the change without it is refused: c[4] signs its own seat when this
+                // node asks it, so it is not absent.
+                at["10.0.4.5"] = c[4];
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                var withoutIt = BaseValidatorSyncService.SignedRequest("CASTERS", Array.Empty<string>(), new[] { c[3].Base }, boundary, "10");
+                var (ok, why) = await BaseValidatorSyncService.AuthorizeAsync(withoutIt);
+                Assert.Null(ok);
+                Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, why);
             }
             finally
             {
