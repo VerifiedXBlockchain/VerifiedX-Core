@@ -577,7 +577,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void SettleExitPart(VaultWithdrawalRow row, string txid, Transaction report, long vfxHeight, LiteDatabase? db)
         {
-            BtcAttestStore.AddSettledExit(row.SmartContractUID, row.AmountSats, db);
+            // Less the part of its share that goes back to the burner (NoteShareToReturn): it is given back on the part's
+            // locks when it does (ReturnBuriedShares).
+            BtcAttestStore.AddSettledExit(row.SmartContractUID, row.AmountSats - row.ShareReturnSats, db);
             // Bitcoin has left a vault for this burn: it can never back another exit or unlock, whatever happens to the rest.
             VBTCBridgeConsumedBurn.TryMarkConsumed(row.ExitBurnHash, "BTC_EXIT_COMPLETE", report?.Hash ?? "", vfxHeight);
 

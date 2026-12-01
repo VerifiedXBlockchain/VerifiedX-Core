@@ -3194,9 +3194,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     // What is being signed: a wallet rebuilds the hash from these fields and shows the user the Data.
                     Data = tx.Data,
                     // What the vault would pay this request as it stands now, before the Bitcoin fee: less than the
-                    // amount while the vault holds less Bitcoin than its holders are owed. The request is debited in full.
+                    // amount while the vault holds less Bitcoin than its holders are owed. The request is debited in
+                    // full, and the rest comes back as vBTC once the payment is buried on Bitcoin.
                     AmountSats = requestedSats,
                     ExpectedPayoutSats = expectedPayoutSats,
+                    ExpectedReturnSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedReturnSats(requestedSats, expectedPayoutSats, Services.VBTCService.NextBlockHeight),
+                    ReturnAfterBitcoinBlocks = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.ShareReturnBlocks,
                     Message = "Sign the Hash field and submit via SendRawRequestWithdrawalTx."
                 });
             }
@@ -3343,12 +3346,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     IsMultiContract = isMultiShape,
                     Allocations = allocations,
                     // What each vault would pay its part as it stands now, before the Bitcoin fee: less than the part
-                    // while that vault holds less Bitcoin than its holders are owed. Each part is debited in full.
+                    // while that vault holds less Bitcoin than its holders are owed. Each part is debited in full, and
+                    // the rest comes back as vBTC once the payment is buried on Bitcoin.
                     ExpectedPayouts = allocations.Select(a =>
                     {
                         var partSats = (long)(a.Amount * VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.SatsPerBtc);
-                        return new { a.SCUID, AmountSats = partSats, ExpectedPayoutSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedPayoutSats(a.SCUID, partSats, Services.VBTCService.NextBlockHeight) };
+                        var payoutSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedPayoutSats(a.SCUID, partSats, Services.VBTCService.NextBlockHeight);
+                        return new { a.SCUID, AmountSats = partSats, ExpectedPayoutSats = payoutSats, ExpectedReturnSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedReturnSats(partSats, payoutSats, Services.VBTCService.NextBlockHeight) };
                     }).ToList(),
+                    ReturnAfterBitcoinBlocks = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.ShareReturnBlocks,
                     // Each allocated vault is paid out by its OWN Bitcoin transaction, so FeeRate is
                     // charged once per entry here — surfaced so the wallet can show the real cost.
                     BitcoinTransactions = allocations.Count,

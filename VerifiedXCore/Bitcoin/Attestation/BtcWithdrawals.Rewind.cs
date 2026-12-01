@@ -160,11 +160,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.State = VaultWithdrawalState.Pinned;
             row.SettledTxid = null;
             row.ClosedAtVfxHeight = 0;
+            // The part of its share that was to go back: taken out of the record with the settlement, unless it has gone
+            // back already (a reorganisation deeper than the share's wait). Then the row keeps it, and a later settlement
+            // or close counts it as given.
+            var toReturn = row.ShareReturnSats;
+            if (row.ShareReturnedAtVfxHeight == 0)
+            {
+                row.ShareReturnSats = 0;
+                row.ShareReturnDueBitcoinHeight = 0;
+                if (!row.IsBridgeExit && !row.IsSweep && toReturn > 0) BtcAttestStore.AddShareReturn(row.SmartContractUID, -toReturn, db);
+            }
             BtcAttestStore.SaveWithdrawal(row, db);
 
             if (row.IsBridgeExit)
             {
-                BtcAttestStore.AddSettledExit(row.SmartContractUID, -row.AmountSats, db);
+                BtcAttestStore.AddSettledExit(row.SmartContractUID, -(row.AmountSats - toReturn), db);
                 var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
                 if (exit != null && IsPartOf(row, exit) && exit.IsComplete && !exit.IsFailedRecord)
                 {

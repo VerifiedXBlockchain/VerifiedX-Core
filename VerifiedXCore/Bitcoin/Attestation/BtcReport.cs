@@ -72,6 +72,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// (Globals.ExitPartRefundHeight). Counted in Bitcoin blocks, as the burial is, so no state but the part's is read.
         /// </summary>
         public static int ExitPartRefundBlocks => ExitPartRefundBlocksOverride ?? QuietBlocks;
+        /// <summary>
+        /// Bitcoin blocks the transaction that settled a payment must be buried under before the part of the payment's
+        /// shortfall share it did not pay goes back to who asked for it (Globals.VaultShortfallSharedFromStartHeight). A
+        /// reorganisation can undo a settlement; what has gone back, vBTC already spent or a refund minted on Base,
+        /// cannot be taken back.
+        /// </summary>
+        public static int ShareReturnBlocks => ShareReturnBlocksOverride ?? QuietBlocks;
+        /// <summary>Tests only.</summary>
+        internal static int? ShareReturnBlocksOverride;
         /// <summary>Tests only.</summary>
         internal static int? ExitPartRefundBlocksOverride;
         /// <summary>Tests only: a shorter wait, so that a run of a few hundred blocks reaches it.</summary>

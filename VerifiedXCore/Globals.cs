@@ -668,9 +668,13 @@ namespace VerifiedXCore
         /// its payments from the first one: a withdrawal or bridge-exit part fixed or settled at or after it leaves its
         /// share of the shortfall in the vault whatever caused the shortfall (BtcWithdrawals.ShortfallShare). Below it the
         /// share starts only once the vault has paid a sweep's Bitcoin fee, and until then such a vault pays in full in
-        /// the order its holders withdraw. A consensus change to apply: the amount of the transaction the chain fixes for
-        /// a payment changes. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet
-        /// value in GlobalsNetworkHeights.
+        /// the order its holders withdraw. From it, too, what a settled payment left of its share goes back to who asked
+        /// for the payment once its Bitcoin transaction is buried (BtcAttestRules.ShareReturnBlocks): to a withdrawal's
+        /// requester as vBTC, to a bridge exit's burner as a refund on Base under "{burn}#{vault}#share", with the same
+        /// amount given back on the part's locks. Below it the share stays in the owner's figure. A consensus change to
+        /// apply: the amount of the transaction the chain fixes for a payment changes, and so do balances and bridge
+        /// refunds. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in
+        /// GlobalsNetworkHeights.
         /// </summary>
         public static long VaultShortfallSharedFromStartHeight = long.MaxValue;
         public const long VaultShortfallSharedFromStartTestnetHeight = long.MaxValue;

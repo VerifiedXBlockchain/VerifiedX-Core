@@ -47,12 +47,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Everything added back to the owner's ledger figure for Bitcoin that left the vault and was already charged
         /// to somebody on the ledger: what bridge exits paid out (<see cref="SettledExitBtc"/>), and the Bitcoin fees of
-        /// releases, each taken out of its requester's refund.
+        /// releases, each taken out of its requester's refund. Less what settled withdrawals left of their share of a
+        /// shortfall for their requesters (<see cref="VaultDepositTotalRow.ShareReturnSats"/>): each completed withdrawal
+        /// is added back in full elsewhere, and that part of it is not the owner's.
         /// </summary>
         public static decimal OwnerAddBackBtc(string scUID, LiteDatabase? db = null)
         {
             var total = BtcAttestStore.Total(scUID, db);
-            return (total.SettledExitSats + total.ReleaseFeeSats) / SatsPerBtc;
+            return (total.SettledExitSats + total.ReleaseFeeSats - total.ShareReturnSats) / SatsPerBtc;
         }
     }
 }

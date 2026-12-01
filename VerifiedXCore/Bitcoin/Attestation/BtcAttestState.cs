@@ -141,6 +141,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// nobody else was charged for them, so they fall on the owner's figure.
         /// </summary>
         public long SweepFeeSats { get; set; }
+        /// <summary>
+        /// What settled withdrawals of this vault left of their share of its shortfall for their requesters
+        /// (<see cref="VaultWithdrawalRow.ShareReturnSats"/>), in all, waiting or gone back. Taken off the owner's figure:
+        /// a completed withdrawal is added back to it in full, and this part of it is the requester's.
+        /// </summary>
+        public long ShareReturnSats { get; set; }
         public long LastModifiedHeight { get; set; }
 
         /// <summary>What the vault holds on Bitcoin: unspent coins and coins pinned to a withdrawal not yet confirmed.</summary>
@@ -263,6 +269,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long ShortfallShareSats { get; set; }
         /// <summary>
+        /// From Globals.VaultShortfallSharedFromStartHeight: the part of <see cref="ShortfallShareSats"/> the transaction
+        /// that settled this row did not pay, which goes back to who asked for the payment once that transaction is
+        /// buried (BtcWithdrawals.ReturnBuriedShares): to a withdrawal's requester as vBTC, to a bridge exit's burner as
+        /// a refund on Base. 0 when nothing is to go back.
+        /// </summary>
+        public long ShareReturnSats { get; set; }
+        /// <summary>
+        /// The Bitcoin height the chain must have reported through before <see cref="ShareReturnSats"/> goes back: the
+        /// settling transaction's block and <see cref="BtcAttestRules.ShareReturnBlocks"/> more. 0 when nothing is waiting.
+        /// </summary>
+        public long ShareReturnDueBitcoinHeight { get; set; }
+        /// <summary>The block <see cref="ShareReturnSats"/> went back in; 0 while it has not.</summary>
+        public long ShareReturnedAtVfxHeight { get; set; }
+        /// <summary>
         /// A bridge exit part's share of its holder's least payout (Globals.ExitMinPayoutHeight): ceil(minimum x part / exit),
         /// what its first transaction must pay at least and what a fee raise does not go below. 0: none.
         /// </summary>
@@ -366,6 +386,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             withdrawals.EnsureIndex(x => x.RequestHash);
             withdrawals.EnsureIndex(x => x.LastModifiedHeight);
             withdrawals.EnsureIndex(x => x.RequestVfxHeight); // the sweep rate reads the last thousand blocks' requests only
+            withdrawals.EnsureIndex(x => x.ShareReturnDueBitcoinHeight); // the rows with a share waiting to go back are few
             // A vault's rows in one state are read without its rows in every other state, which are never deleted.
             try { withdrawals.EnsureIndex(VaultStateIndexName, VaultStateIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal vault and state index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -504,6 +525,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             total.LastModifiedHeight = StateWriteContext.StampHeight;
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
         }
+
+        public static void AddShareReturn(string scUID, long sats, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var total = Total(scUID, d);
+            total.ShareReturnSats += sats;
+            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
+        }
+
+        /// <summary>Settled rows whose held-back share is due to go back now that Bitcoin is reported through <paramref name="bitcoinHeight"/>.</summary>
+        public static List<VaultWithdrawalRow> ShareReturnsDue(long bitcoinHeight, LiteDatabase? db = null) =>
+            // One range on the indexed field: the rows with nothing waiting (0, nearly all of them) are never read.
+            bitcoinHeight < 1 ? new List<VaultWithdrawalRow>()
+                : (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals)
+                    .Find(LiteDB.Query.Between(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 1L, bitcoinHeight)).ToList();
 
         public static void AddSweepFee(string scUID, long sats, LiteDatabase? db = null)
         {

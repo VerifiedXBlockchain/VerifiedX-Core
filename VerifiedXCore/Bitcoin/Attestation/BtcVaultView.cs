@@ -103,6 +103,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ReleaseFeesSats = total.ReleaseFeeSats,
                 // Bitcoin fees of moving the vault's coins to a new key (plan 8.8); they fall on the owner's figure.
                 SweepFeesSats = total.SweepFeeSats,
+                // What settled withdrawals left unpaid of their share of a shortfall, for their requesters: credited back once each payment is buried.
+                ShareReturnSats = total.ShareReturnSats,
                 // The vault's keys, oldest first: DepositAddress above is the current one. An older address still counts
                 // (what is sent there is credited and moved on) for as long as its key's holders sign.
                 Keys = BtcAttestStore.ScriptRowsForVault(scUID).Select(k => new

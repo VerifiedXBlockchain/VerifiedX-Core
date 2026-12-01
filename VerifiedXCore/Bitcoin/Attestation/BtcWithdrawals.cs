@@ -490,6 +490,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         ExpireExit(row, vfxHeight, db); // an exit is failed as a whole, once
                 }
                 RetryWaitingForTakeover(vfxHeight, db);
+                ReturnBuriedShares(vfxHeight, db); // from Globals.VaultShortfallSharedFromStartHeight
                 RefundUnpaidExitParts(vfxHeight, db); // from Globals.ExitPartRefundHeight
                 RaiseStuckExitFees(vfxHeight, db); // and sweeps' (plan 8.8)
                 PlanAllSweeps(vfxHeight, db);
@@ -640,6 +641,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.State = VaultWithdrawalState.Settled;
             row.SettledTxid = txid;
             row.ClosedAtVfxHeight = vfxHeight;
+            NoteShareToReturn(row, txid, vfxHeight, db);
             BtcAttestStore.SaveWithdrawal(row, db);
             ReleasePinnedCoins(row, db); // those of the request's other transactions; the ones this transaction spent are Spent already
             CloseWhatRestedOnItsOtherTransactions(row, txid, vfxHeight, db);
@@ -699,7 +701,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (request == null)
             {
                 // The row here holds the requester and the amount: the refund does not depend on the other table.
-                var owed = row.AmountSats / BtcAttestBalance.SatsPerBtc;
+                var owed = (row.AmountSats - TakeBackReturnedShare(row, db)) / BtcAttestBalance.SatsPerBtc;
                 var written = StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, row.Requester, owed);
                 ErrorLogUtility.LogError($"Withdrawal {row.Ref} closed ({state}) but its request row is missing; {owed} refunded to {row.Requester} from the attested record ({(written ? "written" : "NOT written")}).", "BtcWithdrawals.Close()");
                 return;
@@ -708,10 +710,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             request.Status = VBTCWithdrawalStatus.Cancelled;
             request.IsCompleted = true;
             VBTCWithdrawalRequest.Save(request, true);
-            if (!StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, request.RequestorAddress, request.Amount))
-                ErrorLogUtility.LogError($"Refund of {request.Amount} to {request.RequestorAddress} on {row.SmartContractUID} could not be written.", "BtcWithdrawals.Close()");
+            // What already went back to the requester of its share (it was settled, the share went back, and a Bitcoin
+            // reorganisation deeper than the share's wait then undid the settlement) is not refunded a second time.
+            var refund = request.Amount - TakeBackReturnedShare(row, db) / BtcAttestBalance.SatsPerBtc;
+            if (refund > 0M && !StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, request.RequestorAddress, refund))
+                ErrorLogUtility.LogError($"Refund of {refund} to {request.RequestorAddress} on {row.SmartContractUID} could not be written.", "BtcWithdrawals.Close()");
             NoteOnLocalRecord(request, completed: false);
-            SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} closed ({state}): {why}. {request.Amount} refunded to {request.RequestorAddress}.", "BtcWithdrawals.Close()");
+            SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} closed ({state}): {why}. {refund} refunded to {request.RequestorAddress}.", "BtcWithdrawals.Close()");
         }
 
         /// <summary>

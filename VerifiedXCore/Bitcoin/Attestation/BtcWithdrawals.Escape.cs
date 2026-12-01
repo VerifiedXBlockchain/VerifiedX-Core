@@ -223,7 +223,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // The row here holds the requester and the amount: the refund does not depend on the other table.
             var feeSats = Math.Min(Math.Max(release.FeeSats, 0), row.AmountSats); // validation holds the fee within the amount
-            var refund = (row.AmountSats - feeSats) / BtcAttestBalance.SatsPerBtc;
+            var refund = Math.Max(0, row.AmountSats - feeSats - TakeBackReturnedShare(row, db)) / BtcAttestBalance.SatsPerBtc; // less a share that already went back
             BtcAttestStore.AddReleaseFee(row.SmartContractUID, feeSats, db);
             if (refund > 0M && !StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, row.Requester, refund))
                 ErrorLogUtility.LogError($"Refund of {refund} to {row.Requester} on {row.SmartContractUID} could not be written.", "BtcWithdrawals.CloseReleased()");
