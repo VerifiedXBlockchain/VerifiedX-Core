@@ -98,6 +98,28 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// A booking of <paramref name="request"/> by a payment the chain keeps for one of its vaults, put in this node's
+        /// mempool and sent on; null when there is none to make (before the booking height, no such payment yet, or it is
+        /// booked already).
+        /// </summary>
+        internal static async Task<Transaction?> BookAsync(Transaction request)
+        {
+            var height = VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight;
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(height)) return null;
+            foreach (var (scUID, _) in VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(request))
+            {
+                var txid = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayment(request, scUID, height);
+                if (txid == null) continue;
+                var booking = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, scUID, txid);
+                var (ok, _) = await TransactionValidatorService.VerifyTX(booking);
+                if (!ok || !MempoolEvictionUtility.TryAdmitAndInsert(booking, TransactionData.GetPool(), out _)) continue;
+                try { await Broadcast(booking); } catch (Exception ex) { LogUtility.Log($"Sending payment booking {booking.Hash} on failed: {ex.Message}", "SignedRequestCarry.BookAsync()"); }
+                return booking;
+            }
+            return null;
+        }
+
+        /// <summary>
         /// One pass over the held requests: one not on this chain is put back in the mempool and sent on; one that stands
         /// on this chain again is let go; one the chain can no longer take (before Globals.VreeActivationHeight, its
         /// timestamp past the age a block accepts; after it, held for <see cref="GiveUpSeconds"/> without being mined) is
@@ -133,6 +155,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (ok)
                 {
                     if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
+                }
+                // Not mined again (its requester no longer holds what it asked for, or it is too old): if the chain keeps
+                // the payment this validator signed for it, the payment is booked against its requester instead.
+                if (!ok && await BookAsync(tx) is { } booked)
+                {
+                    c.Delete(row.Id);
+                    put.Add(booked.Hash);
+                    LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be mined again ({why}); its payment is booked against its requester in {booked.Hash}.", "SignedRequestCarry.ResubmitDueAsync()");
+                    continue;
                 }
                 if (ok)
                 {

@@ -16,7 +16,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     public static class BtcAttestTx
     {
         public static bool IsAttestationType(TransactionType type) =>
-            type == TransactionType.VBTC_V2_BTC_REPORT || type == TransactionType.VBTC_V2_BTC_REORG || type == TransactionType.VBTC_V2_VAULT_REKEY;
+            type == TransactionType.VBTC_V2_BTC_REPORT || type == TransactionType.VBTC_V2_BTC_REORG || type == TransactionType.VBTC_V2_VAULT_REKEY
+            || type == TransactionType.VBTC_V2_PAYMENT_BOOKED;
     }
 
     /// <summary>

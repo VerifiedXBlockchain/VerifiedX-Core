@@ -647,6 +647,15 @@ namespace VerifiedXCore
         public const long BridgeExitFullReferenceTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a vault's Bitcoin payment the chain keeps as made for nothing open can be booked against the
+        /// withdrawal request it was made for (VBTC_V2_PAYMENT_BOOKED): after a rewind removed the request, its requester is
+        /// debited whatever it holds now. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OrphanedPaymentBookingHeight = long.MaxValue;
+        public const long OrphanedPaymentBookingTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

@@ -1,0 +1,239 @@
+using LiteDB;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Bitcoin.Attestation
+{
+    /// <summary>
+    /// The content of a payment booking (<see cref="TransactionType.VBTC_V2_PAYMENT_BOOKED"/>): a vault's Bitcoin payment
+    /// the chain keeps as made for nothing open, and the withdrawal request it was made for.
+    ///
+    /// A withdrawal is signed once its request is deep enough, and the signed Bitcoin transaction is final. A rewind deeper
+    /// than that removes the request with its block while the payment still confirms. The chain then keeps the payment as
+    /// made for nothing (<see cref="VaultPaymentRow"/>) and nobody is debited: the vault's owner carries it. Mining the
+    /// request again books it, but only while its requester can still afford it, and the requester could spend or move what
+    /// it held first. A booking carries the requester's own signed request instead, and books it against its requester
+    /// whatever the requester holds now: the request is recorded and debited as when it was first mined, and settled at once
+    /// by the payment. Its sender is no one and it pays no fee, like the other attestation transactions; its authority is
+    /// the requester's signature on the request, and the payment the chain already holds.
+    /// From <see cref="Globals.OrphanedPaymentBookingHeight"/>.
+    /// </summary>
+    public sealed class BtcPaymentBooking
+    {
+        [JsonProperty(Order = 1)] public int V { get; set; } = 1;
+        /// <summary>The vault that paid.</summary>
+        [JsonProperty(Order = 2)] public string ContractUID { get; set; } = "";
+        /// <summary>The Bitcoin transaction that paid, as the kept payment names it.</summary>
+        [JsonProperty(Order = 3)] public string Txid { get; set; } = "";
+        /// <summary>The withdrawal request the payment was made for: the requester's own signed transaction, as JSON.</summary>
+        [JsonProperty(Order = 4)] public string Request { get; set; } = "";
+
+        private static readonly JsonSerializerSettings Canonical = new()
+        {
+            NullValueHandling = NullValueHandling.Ignore,
+            Formatting = Formatting.None,
+            MissingMemberHandling = MissingMemberHandling.Error,
+        };
+
+        public string ToCanonicalJson() => JsonConvert.SerializeObject(this, Canonical);
+
+        /// <summary>Parses a booking's Data. False unless the text is exactly the canonical form of what it parses to.</summary>
+        public static bool TryParse(string? data, out BtcPaymentBooking? booking, out string? reason)
+        {
+            booking = null;
+            reason = null;
+            if (string.IsNullOrWhiteSpace(data)) { reason = "a payment booking carries no data"; return false; }
+            if (!ConsensusData.TryRead(data, out var token, out var readReason) || token is not JObject)
+            { reason = $"the payment booking does not parse: {readReason ?? "not an object"}"; return false; }
+            try { booking = ConsensusData.ToObject<BtcPaymentBooking>(token); }
+            catch (Exception ex) { reason = $"the payment booking does not parse: {ex.Message}"; return false; }
+            if (booking == null) { reason = "the payment booking does not parse"; return false; }
+            if (!string.Equals(booking.ToCanonicalJson(), data, StringComparison.Ordinal))
+            {
+                booking = null;
+                reason = "the payment booking is not in its canonical form";
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>The kept payment's id, as the payment rows are keyed.</summary>
+        public string PaymentId => VaultPaymentRow.IdOf(Txid, ContractUID);
+
+        /// <summary>A booking of <paramref name="request"/> by the payment <paramref name="txid"/> of <paramref name="scUID"/>, as a transaction.</summary>
+        public static Transaction Create(Transaction request, string scUID, string txid) =>
+            BtcAttestTxValidator.Create(TransactionType.VBTC_V2_PAYMENT_BOOKED,
+                new BtcPaymentBooking { ContractUID = scUID, Txid = txid, Request = JsonConvert.SerializeObject(request) }.ToCanonicalJson());
+
+        /// <summary>What a valid booking books: the request as one vault's request, and the payment that settles it.</summary>
+        public sealed class Plan
+        {
+            public Transaction Request { get; init; } = null!;
+            public VaultPaymentRow Payment { get; init; } = null!;
+            public VaultWithdrawalRow Draft { get; init; } = null!;
+        }
+
+        public static bool Active(long vfxHeight) => vfxHeight >= Globals.OrphanedPaymentBookingHeight;
+
+        /// <summary>
+        /// Why the booking is refused against the state it lands on (before its block at validation, the same state at
+        /// apply), or null with what it books in <paramref name="plan"/>.
+        /// </summary>
+        public static string? Refusal(BtcPaymentBooking booking, long vfxHeight, out Plan? plan, LiteDatabase? db = null)
+        {
+            plan = null;
+            if (!Active(vfxHeight)) return "payment bookings are not accepted before their height";
+            if (booking.V != 1) return "unknown payment booking version";
+            var scUID = booking.ContractUID;
+            if (string.IsNullOrEmpty(scUID) || BtcAttestStore.ScriptRowForVault(scUID, db) is not { } key || !string.Equals(key.SmartContractUID, scUID, StringComparison.Ordinal))
+                return $"no vault {scUID} is watched (a booking names the vault's UID exactly)";
+
+            // The request: the requester's own, signed, for this vault.
+            Transaction? request;
+            if (!ConsensusData.TryRead(booking.Request, out var requestToken, out var requestReason) || requestToken is not JObject)
+                return $"the booked request does not parse: {requestReason ?? "not an object"}";
+            try { request = ConsensusData.ToObject<Transaction>(requestToken); }
+            catch (Exception ex) { return $"the booked request does not parse: {ex.Message}"; }
+            if (request == null || request.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
+                return "a booking carries a withdrawal request";
+            if (string.IsNullOrEmpty(request.Hash) || !string.Equals(request.Hash, request.GetHash(), StringComparison.Ordinal))
+                return "the booked request's hash is not the hash of its content";
+            if (string.IsNullOrEmpty(request.FromAddress) || string.IsNullOrEmpty(request.Signature)
+                || !VerifiedXCore.Services.SignatureService.VerifySignature(request.FromAddress, request.Hash, request.Signature))
+                return "the booked request is not signed by its requester";
+            var one = OneVaultRequest(request, scUID);
+            if (one == null) return $"the booked request does not withdraw from vault {scUID}";
+
+            // Never mined on this chain: booked once, and the request itself is refused after it (its row is there).
+            if (BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, scUID), db) != null || VBTCWithdrawalRequest.GetByTransactionHash(request.Hash, scUID) != null)
+                return $"withdrawal request {request.Hash} on vault {scUID} is already on this chain";
+            if (VBTCWithdrawalRequest.UniqueIdReuseError(request.FromAddress, one.UniqueId, scUID, request.Hash) is { } reused)
+                return reused;
+
+            // The payment: kept by the chain as made for nothing open, not taken since, still within its window.
+            var payment = BtcAttestStore.Payment(booking.Txid, scUID, db);
+            if (payment == null) return $"vault {scUID} has no payment {booking.Txid} made for nothing open";
+            if (payment.ClaimedByRef != null) return $"payment {booking.Txid} already settled {payment.ClaimedByRef}";
+            if (payment.Dropped) return $"payment {booking.Txid} is no longer on Bitcoin's chain";
+            if (payment.SeenAtVfxHeight < vfxHeight - BtcAttestRules.RememberedPaymentBlocks)
+                return $"payment {booking.Txid} was kept longer ago than a payment is booked";
+            // The request was made before Bitcoin showed the payment: it is what the payment was signed for, not a request
+            // written afterwards to match a payment someone saw.
+            if (request.Timestamp > payment.ReportTimestamp)
+                return $"withdrawal request {request.Hash} was made after payment {booking.Txid} was reported";
+
+            // It pays the request: its destination, the amount less what a request there now leaves for the vault's fees.
+            var draft = new VaultWithdrawalRow
+            {
+                Ref = BtcWithdrawals.RefOf(request.Hash, scUID), SmartContractUID = scUID, RequestHash = request.Hash, Requester = request.FromAddress,
+                AmountSats = (long)(one.Amount * BtcAttestBalance.SatsPerBtc), FeeRate = one.FeeRate, RequestVfxHeight = vfxHeight, State = VaultWithdrawalState.Waiting,
+            };
+            if (!BtcCanonicalWithdrawal.TryDestinationScript(one.BtcAddress, out var script))
+                return "the booked request's destination is not a Bitcoin address on this network";
+            draft.DestinationScriptHex = script;
+            draft.ShortfallShareSats = BtcWithdrawals.ShortfallShare(scUID, draft.AmountSats, db);
+            if (BtcWithdrawals.PaidOutput(draft, payment.Outputs, payment.InputSats, vfxHeight, db) == null)
+                return $"payment {booking.Txid} does not pay withdrawal request {request.Hash}'s destination and amount";
+
+            plan = new Plan { Request = one.AsSingle, Payment = payment, Draft = draft };
+            return null;
+        }
+
+        /// <summary>
+        /// Books it: the request is recorded and its requester debited as when a request is mined, whatever the requester
+        /// holds now (a position below zero is the vault owner's to carry, as every negative position is), and settled at
+        /// once by the payment. Judged again against the state it lands on first: a payment an earlier transaction of the
+        /// block took (a bridge exit's part) books nothing.
+        /// </summary>
+        public static void Apply(Transaction tx, long vfxHeight)
+        {
+            if (!TryParse(tx.Data, out var booking, out var reason) || booking == null)
+            {
+                SCLogUtility.Log($"Payment booking {tx.Hash} not applied: {reason}", "BtcPaymentBooking.Apply()");
+                return;
+            }
+            var refusal = Refusal(booking, vfxHeight, out var plan);
+            if (refusal != null || plan == null)
+            {
+                SCLogUtility.Log($"Payment booking {tx.Hash} not applied: {refusal}", "BtcPaymentBooking.Apply()");
+                return;
+            }
+            plan.Request.Height = vfxHeight;
+            Data.StateData.ApplyWithdrawalRequest(plan.Request);
+            var row = BtcAttestStore.Withdrawal(plan.Draft.Ref)
+                ?? throw new IOException($"Payment booking {tx.Hash}: withdrawal request {plan.Request.Hash} was recorded but its row on vault {booking.ContractUID} was not written.");
+            if (!BtcWithdrawals.ClaimNamedPayment(row, plan.Payment, vfxHeight))
+                throw new IOException($"Payment booking {tx.Hash}: payment {booking.Txid} did not settle withdrawal request {plan.Request.Hash} it was judged to pay.");
+            SCLogUtility.Log($"Vault {booking.ContractUID}: payment {booking.Txid} booked against {plan.Request.FromAddress} for withdrawal request {plan.Request.Hash}, which a rewind had removed.",
+                "BtcPaymentBooking.Apply()");
+        }
+
+        /// <summary>One vault's part of a withdrawal request.</summary>
+        private sealed class OneVault
+        {
+            public decimal Amount { get; init; }
+            public string BtcAddress { get; init; } = "";
+            public int FeeRate { get; init; }
+            public string UniqueId { get; init; } = "";
+            /// <summary>The request as a request on this vault alone, with the original's hash, sender, time and signature.</summary>
+            public Transaction AsSingle { get; init; } = null!;
+        }
+
+        private static OneVault? OneVaultRequest(Transaction request, string scUID)
+        {
+            try
+            {
+                if (!ConsensusData.TryRead(request.Data, out var dataToken, out _) || dataToken is not JObject data) return null;
+                var btcAddress = data["BTCAddress"]?.ToObject<string?>();
+                var feeRate = data["FeeRate"]?.ToObject<int?>();
+                if (string.IsNullOrEmpty(btcAddress) || feeRate == null) return null;
+                var uniqueId = data["UniqueId"]?.ToObject<string?>() ?? request.Hash;
+                decimal? amount = null;
+                if (data["Inputs"] is JArray inputs)
+                {
+                    var mine = inputs.Where(i => string.Equals(i["SCUID"]?.ToObject<string?>(), scUID, StringComparison.Ordinal)).ToList();
+                    if (mine.Count != 1) return null;
+                    amount = mine[0]["Amount"]?.ToObject<decimal?>();
+                }
+                else if (string.Equals(data["ContractUID"]?.ToObject<string?>(), scUID, StringComparison.Ordinal))
+                    amount = data["Amount"]?.ToObject<decimal?>();
+                if (amount is not > 0M) return null;
+                var single = new JObject
+                {
+                    ["Function"] = "VBTCWithdrawalRequest()", ["ContractUID"] = scUID, ["BTCAddress"] = btcAddress, ["Amount"] = amount.Value,
+                    ["FeeRate"] = feeRate.Value, ["UniqueId"] = uniqueId,
+                };
+                if (data["OriginalRequestTime"] != null) single["OriginalRequestTime"] = data["OriginalRequestTime"];
+                if (data["OriginalSignature"] != null) single["OriginalSignature"] = data["OriginalSignature"];
+                var asSingle = new Transaction
+                {
+                    Hash = request.Hash, // the request's own hash: its rows and its debit are the request's
+                    FromAddress = request.FromAddress, ToAddress = request.ToAddress, // recorded, never hashed or sent: its VFX amount and fee are not booked
+                    Timestamp = request.Timestamp, TransactionType = request.TransactionType, Signature = request.Signature,
+                    Data = single.ToString(Formatting.None),
+                };
+                return new OneVault { Amount = amount.Value, BtcAddress = btcAddress, FeeRate = feeRate.Value, UniqueId = uniqueId, AsSingle = asSingle };
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// The kept payment of <paramref name="scUID"/> that pays <paramref name="request"/> and could book it now, if any:
+        /// what a validator holding the request after a rewind sends a booking for.
+        /// </summary>
+        public static string? BookablePayment(Transaction request, string scUID, long vfxHeight)
+        {
+            foreach (var payment in BtcAttestStore.PaymentsOf(scUID).Where(p => p.ClaimedByRef == null && !p.Dropped).OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
+            {
+                var booking = new BtcPaymentBooking { ContractUID = scUID, Txid = payment.Txid, Request = JsonConvert.SerializeObject(request) };
+                if (Refusal(booking, vfxHeight, out _) == null) return payment.Txid;
+            }
+            return null;
+        }
+    }
+}
