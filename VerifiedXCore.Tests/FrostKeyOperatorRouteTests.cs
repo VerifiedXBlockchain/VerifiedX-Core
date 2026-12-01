@@ -93,6 +93,7 @@ namespace VerifiedXCore.Tests
                 {
                     c.Request.Method = "POST";
                     c.Request.Path = "/valapi/validator/" + route;
+                    c.Request.Headers[VerifiedXCore.Utilities.OperatorRoutes.TokenHeader] = VerifiedXCore.Utilities.OperatorRoutes.Token;
                     c.Connection.RemoteIpAddress = IPAddress.Parse(remoteIp);
                 });
                 Assert.Equal(403, answered.Response.StatusCode);

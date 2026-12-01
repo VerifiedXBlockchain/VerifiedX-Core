@@ -175,10 +175,15 @@ namespace VerifiedXCore.Tests
                         foreach (var method in methods is { Count: > 0 } ? methods : new[] { "GET", "POST" })
                         {
                             marked.Add($"{name} {method} {path}");
-                            foreach (var (header, value) in new[] { ("Host", "rebound.example"), ("Origin", "https://other.example"), ("Sec-Fetch-Site", "cross-site") })
+                            // Each of the first three carries the node's token, so what refuses it is the sign of a page; the last
+                            // is an ordinary request from this machine with no token, as any program on it could send.
+                            var token = VerifiedXCore.Utilities.OperatorRoutes.Token!;
+                            foreach (var (header, value) in new[] { ("Host", "rebound.example"), ("Origin", "https://other.example"), ("Sec-Fetch-Site", "cross-site"), ("no operator token", "") })
                             {
                                 using var request = new HttpRequestMessage(new HttpMethod(method), path);
-                                if (header == "Host") request.Headers.Host = value; else request.Headers.TryAddWithoutValidation(header, value);
+                                if (header == "Host") request.Headers.Host = value;
+                                else if (value != "") request.Headers.TryAddWithoutValidation(header, value);
+                                if (value != "") request.Headers.TryAddWithoutValidation(VerifiedXCore.Utilities.OperatorRoutes.TokenHeader, token);
                                 using var response = await client.SendAsync(request);
                                 if (response.StatusCode != HttpStatusCode.Forbidden)
                                     answered.Add($"{name} {method} {path} with {header}: {value} answered {(int)response.StatusCode}");
