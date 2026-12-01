@@ -48,8 +48,11 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
+        /// <summary>What a request carries as the operator token: by default this node's own, as its operator would send.</summary>
+        private const string TheNodesToken = "(the node's token)";
+
         private static async Task<HttpStatusCode> Send<TStartup>(string method, string path, string from = "127.0.0.1",
-            string? host = null, string? origin = null, string? secFetchSite = null) where TStartup : class
+            string? host = null, string? origin = null, string? secFetchSite = null, string? token = TheNodesToken) where TStartup : class
         {
             using var server = new TestServer(new WebHostBuilder().UseStartup<TStartup>());
             var context = await server.SendAsync(c =>
@@ -57,6 +60,7 @@ namespace VerifiedXCore.Tests
                 c.Request.Method = method;
                 c.Request.Path = path;
                 c.Connection.RemoteIpAddress = IPAddress.Parse(from);
+                if (token != null) c.Request.Headers[OperatorRoutes.TokenHeader] = token == TheNodesToken ? OperatorRoutes.Token : token;
                 if (host != null) c.Request.Host = new HostString(host);
                 if (origin != null) c.Request.Headers["Origin"] = origin;
                 if (secFetchSite != null) c.Request.Headers["Sec-Fetch-Site"] = secFetchSite;
@@ -116,6 +120,75 @@ namespace VerifiedXCore.Tests
             // A route that changes something is not reached by a GET, which a page can make a browser send with an image tag.
             foreach (var route in new[] { "ClearMembershipRecord", "ClearAttestationGuard", "BootstrapResetForce", "VreeMaintenanceHold/60" })
                 Assert.Equal(HttpStatusCode.MethodNotAllowed, await Send<StartupP2PCaster>("GET", "/valapi/validator/" + route, host: "localhost:7294"));
+        }
+        /// <summary>
+        /// A connection from this machine can be made by any program on it, whichever user runs it. An operator's route
+        /// also needs this node's operator token, which is kept in a file only the node's own user can read.
+        /// </summary>
+        [Fact]
+        public async Task AnOperatorRoute_IsNotRunWithoutTheNodesToken_OnEitherHost()
+        {
+            Assert.True(FrostSignedWithdrawalEvidence.Record(Vault, Reference, Txid, new[] { Txid + ":0" }));
+            var clear = $"/frost/evidence/clear/{Vault}/{Reference}";
+            var token = OperatorRoutes.Token!;
+            var almost = token[..^1] + (token[^1] == '0' ? '1' : '0');
+
+            foreach (var sent in new string?[] { null, "", "not-the-token", almost, token.ToUpperInvariant(), token + "0", " " + token })
+            {
+                Assert.Equal(HttpStatusCode.Forbidden, await Send<FrostStartup>("POST", clear, host: "localhost:7295", token: sent));
+                Assert.Equal(HttpStatusCode.Forbidden, await Send<FrostStartup>("GET", "/frost/keystore", host: "localhost:7295", token: sent));
+                Assert.Equal(HttpStatusCode.Forbidden, await Send<StartupP2PCaster>("POST", "/valapi/validator/ClearAttestationGuard", host: "localhost:7294", token: sent));
+            }
+            Assert.True(Recorded(), "a request without the node's token cleared a signing record");
+
+            Assert.Equal(HttpStatusCode.OK, await Send<FrostStartup>("POST", clear, host: "localhost:7295", token: token));
+            Assert.False(Recorded());
+            Assert.Equal(HttpStatusCode.OK, await Send<StartupP2PCaster>("POST", "/valapi/validator/ClearAttestationGuard", host: "localhost:7294", token: token));
+        }
+
+        /// <summary>The token is 32 random bytes, kept across restarts in a file of the config folder that only the node's user can read.</summary>
+        [Fact]
+        public void TheOperatorToken_IsMadeOnce_KeptInAFileOfItsOwn_AndReadableOnlyByTheNodesUser()
+        {
+            var path = OperatorRoutes.TokenPath;
+            Assert.Equal(Path.Combine(GetPathUtility.GetConfigPath(), "operator.token"), path);
+            Assert.StartsWith(_tempRoot, path);
+            var token = OperatorRoutes.Token!;
+            Assert.Matches("^[0-9a-f]{64}$", token);
+            Assert.Equal(token, File.ReadAllText(path));
+            Assert.Equal(path, OperatorRoutes.EnsureToken());
+
+            // A restart reads the same token; a file that holds something else is not taken as one.
+            Assert.Equal(token, OperatorRoutes.LoadOrCreate(path));
+            File.WriteAllText(path, "let-me-in");
+            var remade = OperatorRoutes.LoadOrCreate(path)!;
+            Assert.Matches("^[0-9a-f]{64}$", remade);
+            Assert.NotEqual(token, remade);
+            Assert.Equal(remade, File.ReadAllText(path));
+
+            // Two nodes do not share one.
+            var other = Path.Combine(_tempRoot, "another-node.token");
+            Assert.NotEqual(remade, OperatorRoutes.LoadOrCreate(other));
+
+            if (OperatingSystem.IsWindows()) AssertOnlyTheUserTheSystemAndAdministrators(path);
+        }
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private static void AssertOnlyTheUserTheSystemAndAdministrators(string path)
+        {
+            var security = new FileInfo(path).GetAccessControl();
+            Assert.True(security.AreAccessRulesProtected, "the token file inherits its folder's access rules");
+            var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+            var allowed = new[]
+            {
+                me,
+                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null),
+                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null),
+            };
+            var rules = security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier));
+            Assert.NotEmpty(rules);
+            foreach (System.Security.AccessControl.FileSystemAccessRule rule in rules)
+                Assert.Contains((System.Security.Principal.SecurityIdentifier)rule.IdentityReference, allowed);
         }
     }
 }

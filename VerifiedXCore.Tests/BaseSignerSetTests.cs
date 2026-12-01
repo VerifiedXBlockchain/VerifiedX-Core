@@ -1483,6 +1483,7 @@ namespace VerifiedXCore.Tests
             {
                 c.Request.Method = "POST";
                 c.Request.Path = "/valapi/validator/SignBaseAdminAction";
+                c.Request.Headers[VerifiedXCore.Utilities.OperatorRoutes.TokenHeader] = VerifiedXCore.Utilities.OperatorRoutes.Token;
                 c.Request.ContentType = "application/json";
                 c.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request)));
                 c.Connection.RemoteIpAddress = IPAddress.Parse(from);
