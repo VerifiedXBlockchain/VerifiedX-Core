@@ -3750,11 +3750,20 @@ namespace VerifiedXCore.Nodes
 
             if (valNodeList == null || valNodeList.Count() == 0) return;
 
-            foreach (var val in valNodeList)
+            // Every caster is sent it at once, each with its own two seconds. Sent one after another, the first caster that
+            // did not answer in time ended the relay there, and the casters after it were never sent the transaction.
+            await Task.WhenAll(valNodeList.Select(async val =>
             {
-                var source = new CancellationTokenSource(2000);
-                await val.Connection.InvokeCoreAsync(method, args: new object?[] { data }, source.Token);
-            }
+                try
+                {
+                    using var source = new CancellationTokenSource(2000);
+                    await val.Connection.InvokeCoreAsync(method, args: new object?[] { data }, source.Token);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Method Failure: {method} to {val.NodeIP} | {ex.Message}", "BlockcasterNode.Broadcast");
+                }
+            }));
         }
 
         #endregion

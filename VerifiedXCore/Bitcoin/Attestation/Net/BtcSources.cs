@@ -16,6 +16,16 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         Block? BlockAt(long height);
     }
 
+    /// <summary>
+    /// A view that can be held still while it is read. A report is planned from many reads of headers and blocks; they
+    /// must all be of one chain, and a view that follows Bitcoin on its own can move to another branch between two of them.
+    /// </summary>
+    public interface IBtcStableView : IBtcChainView
+    {
+        /// <summary>Runs <paramref name="read"/> with no header added to, or taken from, the view while it runs.</summary>
+        T ReadStable<T>(Func<T> read);
+    }
+
     /// <summary>Somewhere headers and blocks come from: a Bitcoin peer, or an explorer as a fallback. Never trusted (plan 2.3).</summary>
     public interface IBtcSource : IDisposable
     {

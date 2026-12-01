@@ -220,6 +220,8 @@ namespace VerifiedXCore.Tests
             public int HeaderRequests;
             public bool Silent;
             public bool NoBlocks;
+            /// <summary>While set, a header request is taken and not answered until this ends.</summary>
+            public Task? Stalled;
 
             public Source(string name, Func<Btc> chain)
             {
@@ -227,9 +229,15 @@ namespace VerifiedXCore.Tests
                 _chain = chain;
             }
 
-            public Task<List<BtcHeader>?> GetHeadersAsync(IReadOnlyList<string> locator, CancellationToken ct)
+            public async Task<List<BtcHeader>?> GetHeadersAsync(IReadOnlyList<string> locator, CancellationToken ct)
             {
                 HeaderRequests++;
+                if (Stalled != null) await Stalled;
+                return await HeadersAsync(locator);
+            }
+
+            private Task<List<BtcHeader>?> HeadersAsync(IReadOnlyList<string> locator)
+            {
                 if (Silent) return Task.FromResult<List<BtcHeader>?>(null);
                 var chain = _chain();
                 foreach (var hash in locator)
@@ -255,6 +263,89 @@ namespace VerifiedXCore.Tests
             }
 
             public void Dispose() { IsAlive = false; }
+        }
+
+        /// <summary>
+        /// The report work of a tick came only after the whole Bitcoin pass, whose sources are asked one after another
+        /// with up to a minute each: a slow peer kept this validator from planning, signing and submitting. A tick now
+        /// waits for the pass only so long and goes on with the view it has; the pass runs to its own end, and the next
+        /// tick does not start a second one beside it.
+        /// </summary>
+        [Fact]
+        public async Task AStalledBitcoinSource_DoesNotHoldTheReportWork_AndItsPassIsNotStartedTwice()
+        {
+            await Start();
+            _btc.MineEmpty(3);
+            var release = new TaskCompletionSource();
+            var stalled = new Source("10.9.0.1:8333", () => _btc) { Stalled = release.Task };
+            using var client = NewClient(new[] { stalled });
+            var priorWait = BtcReportService.BitcoinPassWait;
+            BtcReportService.BitcoinPassWait = TimeSpan.FromMilliseconds(200);
+            try
+            {
+                var steps = 0;
+                Task Gossip(BtcReport report, string hash, BtcReportSignature? mine, CancellationToken ct) { steps++; return Task.CompletedTask; }
+
+                var statusBefore = BtcReportService.Status;
+                var took = System.Diagnostics.Stopwatch.StartNew();
+                await BtcReportService.PassThenStepAsync(client, Gossip, CancellationToken.None);
+                Assert.True(took.Elapsed < TimeSpan.FromSeconds(5), $"the tick took {took.Elapsed.TotalSeconds:F1} s");
+                Assert.NotSame(statusBefore, BtcReportService.Status);                // the report work ran
+                Assert.Equal(1, stalled.HeaderRequests);
+
+                await BtcReportService.PassThenStepAsync(client, Gossip, CancellationToken.None);
+                Assert.Equal(1, stalled.HeaderRequests);                              // the pass still open is the only one
+
+                // The source answers at last: the pass it held finishes, and the next tick sees Bitcoin's headers.
+                var before = client.TipHeight;
+                release.SetResult();
+                for (var i = 0; i < 100 && client.TipHeight == before; i++) await Task.Delay(50);
+                Assert.Equal(_btc.Tip, client.TipHeight);
+                await BtcReportService.PassThenStepAsync(client, Gossip, CancellationToken.None);
+                Assert.True(stalled.HeaderRequests >= 2);                             // a new pass, now the first has ended
+            }
+            finally
+            {
+                BtcReportService.BitcoinPassWait = priorWait;
+                release.TrySetResult();
+            }
+        }
+
+        /// <summary>
+        /// A report is planned from many reads of the view, and the Bitcoin pass may be running beside the plan. While a
+        /// reader holds the view still, the pass adds no header to it (so cannot move it to another branch between two
+        /// reads); it adds them when the reader is done.
+        /// </summary>
+        [Fact]
+        public async Task WhileAReaderHoldsTheViewStill_ThePassAddsNoHeader()
+        {
+            await Start();
+            using var client = NewClient(new[] { new Source("10.9.0.1:8333", () => _btc) });
+            await client.RunOnceAsync(CancellationToken.None);
+            var held = client.TipHeight;
+            _btc.MineEmpty(3);
+
+            var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reader = Task.Run(() => ((IBtcStableView)client).ReadStable(() =>
+            {
+                var first = client.TipHeight;
+                reading.SetResult();
+                done.Task.Wait();
+                return (First: first, Last: client.TipHeight, Tip: client.HeaderAt(client.TipHeight)!.Hash);
+            }));
+            await reading.Task;
+            var pass = Task.Run(() => client.RunOnceAsync(CancellationToken.None));
+            await Task.Delay(500);
+            Assert.False(pass.IsCompleted);                                           // it has the headers and waits to add them
+            Assert.Equal(held, client.TipHeight);
+            done.SetResult();
+
+            var read = await reader;
+            Assert.Equal(held, read.First);
+            Assert.Equal(held, read.Last);                                            // one chain from the first read to the last
+            await pass;
+            Assert.Equal(_btc.Tip, client.TipHeight);
         }
 
         /// <summary>
