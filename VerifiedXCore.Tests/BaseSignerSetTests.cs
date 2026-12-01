@@ -412,6 +412,16 @@ namespace VerifiedXCore.Tests
             var refused = Refusal(await AskSigned(_seed2, "ADD", part, Epoch, 8));
             Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, refused);
             Assert.Contains(adds[0], refused);
+
+            // One that takes the request and never answers is absent, and costs this node the short wait only: its
+            // signature still reaches the member that asked within that member's deadline.
+            network.Silent.Add(leftOutIp);
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            SignedBy(_me, await AskSigned(_seed2, "ADD", part, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(part, Epoch, 8, 8453, Proxy));
+            took.Stop();
+            Assert.True(took.Elapsed < BaseValidatorSyncService.LeftOutDeadline + TimeSpan.FromSeconds(2), $"took {took.Elapsed.TotalSeconds:F1} s");
+            Assert.True(took.Elapsed < VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout / 2);
             }
             finally { Globals.HttpClientFactory = priorFactory; }
         }

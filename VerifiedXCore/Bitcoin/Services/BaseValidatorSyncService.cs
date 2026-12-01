@@ -420,16 +420,25 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const string LeftOutSignsReason =
             "A candidate left out of the epoch's additions signs its own seat on the full list when this node asks it";
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, bool Signs)> _leftOutAnswers = new(StringComparer.Ordinal);
+        /// <summary>
+        /// The longest a signer waits for the candidates it asks: well inside the peer deadline of the member that asked it,
+        /// so a candidate that takes the request and never answers does not make this node's signature arrive too late.
+        /// </summary>
+        internal static TimeSpan LeftOutDeadline = TimeSpan.FromSeconds(4);
+
+        /// <summary>At most this many answers are kept; past it the oldest go.</summary>
+        private const int LeftOutAnswersKept = 1_024;
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, bool Signs, long Epoch)> _leftOutAnswers = new(StringComparer.Ordinal);
 
         /// <summary>
         /// Why this node refuses to sign a part of the epoch's additions, or null. A list is shortened for one reason: a
         /// newcomer that does not sign its own seat. So before signing one, this node asks each candidate left out for its own
-        /// signature over the full list itself, all at once, each within the peer deadline. One that gives it is not absent,
-        /// and the part is refused: a member collecting signatures cannot have honest nodes leave out a candidate that is
-        /// there, and whichever list lands first, none of them names who gets in. A candidate's answer is kept for a minute
-        /// (one that signed, for the epoch and nonce), so a collector asking many nodes does not have each candidate asked
-        /// many times by one node.
+        /// signature over the full list itself, all of them at once, every one to the end of the deadline. One that gives it
+        /// is not absent, and the part is refused: a member collecting signatures cannot have honest nodes leave out a
+        /// candidate that is there, and whichever list lands first, none of them names who gets in. Each answer is kept for
+        /// the list it was given for (its digest is in the key): one that signed, for as long as the epoch; one that did not
+        /// answer, for a minute. So a collector asking many nodes does not have each candidate asked many times by one node.
         /// </summary>
         private static async Task<string?> LeftOutRefusalAsync(string action, IReadOnlyList<string> full, string[] targets, string[]? removes, long epoch,
             BaseBridgeService.SignerView view, byte[] fullDigest)
@@ -437,24 +446,39 @@ namespace VerifiedXCore.Bitcoin.Services
             var leftOut = full.Where(c => !targets.Contains(c, StringComparer.OrdinalIgnoreCase)).Select(c => c.ToLowerInvariant()).Distinct().ToList();
             if (leftOut.Count == 0) return null;
             var nonce = view.AdminNonce.ToString();
-            string Key(string c) => $"{action}|{epoch}|{nonce}|{c}";
+            var list = Convert.ToHexString(fullDigest);
+            string Key(string c) => $"{action}|{epoch}|{nonce}|{list}|{c}";
             var now = DateTime.UtcNow;
-            if (_leftOutAnswers.Count > 1024)
-                foreach (var old in _leftOutAnswers.Where(a => now - a.Value.At > TimeSpan.FromMinutes(1) && !a.Value.Signs).Select(a => a.Key).ToList())
-                    _leftOutAnswers.TryRemove(old, out _);
+            PruneLeftOutAnswers(epoch, now);
             if (leftOut.FirstOrDefault(c => _leftOutAnswers.TryGetValue(Key(c), out var known) && known.Signs) is { } signedBefore)
                 return $"{LeftOutSignsReason}: {signedBefore}";
             var ipOf = AddressesOf(view, epoch, Globals.LastBlock?.Height ?? -1);
             var ask = leftOut.Where(c => !(_leftOutAnswers.TryGetValue(Key(c), out var known) && now - known.At < TimeSpan.FromMinutes(1)) && ipOf.ContainsKey(c)).ToList();
             var fullList = full.ToArray();
+            // Every candidate asked is waited for, to the deadline: a check cut short because another signed first would
+            // be kept as "did not answer", and a member could then leave out only that one.
             var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(ask,
                 (c, ct) => AskAsync(ipOf[c], action, fullList, epoch, nonce, fullDigest, c, removes, ct),
-                signature => signature != null, enough: 1, perPeer: VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);
+                signature => signature != null, enough: ask.Count, perPeer: LeftOutDeadline, grace: TimeSpan.Zero);
             foreach (var c in ask)
-                _leftOutAnswers[Key(c)] = (DateTime.UtcNow, answers.TryGetValue(c, out var signature) && signature != null);
+                _leftOutAnswers[Key(c)] = (DateTime.UtcNow, answers.TryGetValue(c, out var signature) && signature != null, epoch);
             var signs = ask.FirstOrDefault(c => answers.TryGetValue(c, out var signature) && signature != null);
             return signs == null ? null : $"{LeftOutSignsReason}: {signs}";
         }
+
+        /// <summary>Drops the answers of other epochs and the "did not answer" ones past their minute; past the limit, the oldest.</summary>
+        private static void PruneLeftOutAnswers(long epoch, DateTime now)
+        {
+            foreach (var entry in _leftOutAnswers.ToArray())
+                if (entry.Value.Epoch != epoch || (!entry.Value.Signs && now - entry.Value.At > TimeSpan.FromMinutes(1)))
+                    _leftOutAnswers.TryRemove(entry.Key, out _);
+            var over = _leftOutAnswers.Count - LeftOutAnswersKept;
+            if (over > 0)
+                foreach (var entry in _leftOutAnswers.ToArray().OrderBy(e => e.Value.At).Take(over))
+                    _leftOutAnswers.TryRemove(entry.Key, out _);
+        }
+
+        internal static int LeftOutAnswersHeld => _leftOutAnswers.Count;
 
         internal static void ForgetLeftOutAnswers() => _leftOutAnswers.Clear();
 
