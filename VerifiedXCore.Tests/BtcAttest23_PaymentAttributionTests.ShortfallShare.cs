@@ -131,6 +131,33 @@ namespace VerifiedXCore.Tests
             finally { Globals.VaultShortfallSharedFromStartHeight = prior; }
         }
 
+        /// <summary>
+        /// A kept payment that paid less than a waiting request is owed after its share does not settle it: what the
+        /// payment took out of the vault is not counted as part of the shortfall the request shares.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_APaymentSmallerThanARequestIsOwed_DoesNotSettleIt()
+        {
+            var prior = Globals.VaultShortfallSharedFromStartHeight;
+            Globals.VaultShortfallSharedFromStartHeight = 1;
+            try
+            {
+                var vault = await ShortVault();
+                var coin = Assert.Single(BtcAttestStore.FreeCoinsOf(vault.Uid));
+                // Made for a request of 100,000 and its share: 66,666 before the fee. The request that is mined asks 150,000.
+                var forAnother = PaymentOf(new[] { coin.Outpoint }, 200_000, vault.Script, 66_666, feeSats: 1_000);
+                await MineAndReport(forAnother);
+
+                var request = await Mine(RequestTx(vault.Uid, 0.0015M));
+
+                var row = Row(request, vault.Uid);
+                Assert.Equal(VaultWithdrawalState.Pinned, row.State);
+                Assert.Null(row.SettledTxid);
+                Assert.Null(BtcAttestStore.Payment(forAnother.GetHash().ToString(), vault.Uid)!.ClaimedByRef);
+            }
+            finally { Globals.VaultShortfallSharedFromStartHeight = prior; }
+        }
+
         /// <summary>The route that hands a withdrawal request out to be signed says what the vault would pay it as it stands.</summary>
         [Theory]
         [InlineData(true, 100_000)]

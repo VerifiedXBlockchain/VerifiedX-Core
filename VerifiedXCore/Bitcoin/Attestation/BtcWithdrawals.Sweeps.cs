@@ -76,8 +76,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// is paid the same part of its claim. 0 while the owner's figure covers it.
         /// For a payment fixed or settled in a block below <see cref="Globals.VaultShortfallSharedFromStartHeight"/>
         /// (<paramref name="vfxHeight"/> is that block's height), 0 as well until the vault has paid a sweep's fee.
+        /// <paramref name="paidOutSats"/> is Bitcoin that has left the vault in a payment being matched to this very
+        /// withdrawal: until the withdrawal is settled by it the owner's figure carries it as a loss, and it is not one,
+        /// so the share is worked out as if it were still held.
         /// </summary>
-        internal static long ShortfallShare(string scUID, long amountSats, long vfxHeight, LiteDatabase? db = null)
+        internal static long ShortfallShare(string scUID, long amountSats, long vfxHeight, LiteDatabase? db = null, long paidOutSats = 0)
         {
             if (amountSats <= 0) return 0;
             if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight && BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return 0;
@@ -85,8 +88,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (state == null || string.IsNullOrEmpty(state.OwnerAddress)) return 0;
             var owner = VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0));
             if (owner >= 0M) return 0;
-            var shortfall = (long)Math.Ceiling(-owner * BtcAttestBalance.SatsPerBtc);
-            var held = BtcAttestStore.Total(scUID, db).HeldSats;
+            var shortfall = (long)Math.Ceiling(-owner * BtcAttestBalance.SatsPerBtc) - Math.Max(0, paidOutSats);
+            if (shortfall <= 0) return 0;
+            var held = BtcAttestStore.Total(scUID, db).HeldSats + Math.Max(0, paidOutSats);
             var claims = held + shortfall;
             if (claims <= 0) return 0;
             var share = (long)Math.Ceiling((decimal)shortfall * amountSats / claims);
