@@ -119,52 +119,22 @@ namespace VerifiedXCore.Bitcoin.Services
         public static FrostKeyBackupPlaintext? DecryptKeyPackage(
             string validatorAddress, string smartContractUID, string encryptedBlob)
         {
+            // The key a backup is written under now first, then the keys earlier builds wrote it under: a backup a peer
+            // kept from before still opens, whichever way this node's account spells the same private key.
+            var keys = DeriveDecryptionKeys(validatorAddress);
+            if (keys == null)
+            {
+                ErrorLogUtility.LogError("Failed to derive encryption key for decryption", "FrostKeyBackupService.DecryptKeyPackage");
+                return null;
+            }
             try
             {
-                if (encryptedBlob.StartsWith(RandomNonceBlobPrefix, StringComparison.Ordinal))
-                    return DecryptRandomNonceBlob(validatorAddress, smartContractUID, encryptedBlob.Substring(RandomNonceBlobPrefix.Length));
-
-                // A blob of the earlier form: its nonce is derived from the key and the contract UID.
-                var combined = Convert.FromBase64String(encryptedBlob);
-                if (combined.Length < 17) // minimum: 16-byte tag + 1 byte ciphertext
+                foreach (var encryptionKey in keys)
                 {
-                    ErrorLogUtility.LogError("Encrypted blob too short", "FrostKeyBackupService.DecryptKeyPackage");
-                    return null;
+                    try { return DecryptWithKey(encryptionKey, smartContractUID, encryptedBlob); }
+                    catch (CryptographicException) { } // this key does not open it: the next one is tried
                 }
-
-                // Extract tag and ciphertext
-                var tag = new byte[16];
-                var ciphertext = new byte[combined.Length - 16];
-                Buffer.BlockCopy(combined, 0, tag, 0, 16);
-                Buffer.BlockCopy(combined, 16, ciphertext, 0, ciphertext.Length);
-
-                // Derive encryption key from VFX private key
-                var encryptionKey = DeriveEncryptionKey(validatorAddress);
-                if (encryptionKey == null)
-                {
-                    ErrorLogUtility.LogError("Failed to derive encryption key for decryption", "FrostKeyBackupService.DecryptKeyPackage");
-                    return null;
-                }
-
-                // Derive deterministic nonce from encryption key + contract UID
-                var nonce = DeriveNonce(encryptionKey, smartContractUID);
-
-                // Decrypt with AES-256-GCM (will throw if tag doesn't match = tampered data)
-                var plaintext = new byte[ciphertext.Length];
-                VerifiedXCore.Privacy.CrossPlatformAesGcm.Decrypt(encryptionKey, nonce, ciphertext, tag, plaintext, null);
-
-                // Clear sensitive data
-                Array.Clear(encryptionKey, 0, encryptionKey.Length);
-
-                // Deserialize the plaintext
-                var plaintextJson = Encoding.UTF8.GetString(plaintext);
-                var result = JsonConvert.DeserializeObject<FrostKeyBackupPlaintext>(plaintextJson);
-
-                return result;
-            }
-            catch (CryptographicException)
-            {
-                // GCM auth tag mismatch — data was tampered with or wrong key
+                // GCM auth tag mismatch under every key — data was tampered with or wrong key
                 LogUtility.Log("[FROST Backup] Decryption failed: GCM authentication tag mismatch (tampered or wrong key)",
                     "FrostKeyBackupService.DecryptKeyPackage");
                 return null;
@@ -174,13 +144,68 @@ namespace VerifiedXCore.Bitcoin.Services
                 ErrorLogUtility.LogError($"Decryption failed: {ex.Message}", "FrostKeyBackupService.DecryptKeyPackage");
                 return null;
             }
+            finally
+            {
+                foreach (var k in keys) Array.Clear(k, 0, k.Length);
+            }
         }
+
+        /// <summary>Opens a blob of either form under one key; throws <see cref="CryptographicException"/> when the key does not open it.</summary>
+        private static FrostKeyBackupPlaintext? DecryptWithKey(byte[] encryptionKey, string smartContractUID, string encryptedBlob)
+        {
+            if (encryptedBlob.StartsWith(RandomNonceBlobPrefix, StringComparison.Ordinal))
+                return DecryptRandomNonceBlob(encryptionKey, smartContractUID, encryptedBlob.Substring(RandomNonceBlobPrefix.Length));
+
+            // A blob of the earlier form: its nonce is derived from the key and the contract UID.
+            var combined = Convert.FromBase64String(encryptedBlob);
+            if (combined.Length < 17) // minimum: 16-byte tag + 1 byte ciphertext
+            {
+                ErrorLogUtility.LogError("Encrypted blob too short", "FrostKeyBackupService.DecryptKeyPackage");
+                return null;
+            }
+
+            // Extract tag and ciphertext
+            var tag = new byte[16];
+            var ciphertext = new byte[combined.Length - 16];
+            Buffer.BlockCopy(combined, 0, tag, 0, 16);
+            Buffer.BlockCopy(combined, 16, ciphertext, 0, ciphertext.Length);
+
+            // Derive deterministic nonce from encryption key + contract UID
+            var nonce = DeriveNonce(encryptionKey, smartContractUID);
+
+            // Decrypt with AES-256-GCM (will throw if tag doesn't match = tampered data or another key)
+            var plaintext = new byte[ciphertext.Length];
+            VerifiedXCore.Privacy.CrossPlatformAesGcm.Decrypt(encryptionKey, nonce, ciphertext, tag, plaintext, null);
+
+            // Deserialize the plaintext
+            var plaintextJson = Encoding.UTF8.GetString(plaintext);
+            return JsonConvert.DeserializeObject<FrostKeyBackupPlaintext>(plaintextJson);
+        }
+
+        private const string EncryptionKeyDomain = "frost-key-backup-v1";
 
         /// <summary>
         /// Derive AES-256 encryption key from the validator's VFX private key.
-        /// Key = HMAC-SHA256(vfx_private_key_bytes, "frost-key-backup-v1"), truncated to 32 bytes.
+        /// Key = HMAC-SHA256(the key's 32-byte value, "frost-key-backup-v1"). The value is the scalar the node signs with,
+        /// as an export writes it (<see cref="VerifiedXCore.Utilities.KeyParsing.CanonicalKeyHexFromStored"/>), so one
+        /// private key gives one backup key however its account spells it: an HD account stores "00" before the hex, an
+        /// imported key does not, and an account an older wallet mis-imported stores a negative number that its export
+        /// writes reduced.
         /// </summary>
         private static byte[]? DeriveEncryptionKey(string validatorAddress)
+        {
+            var keys = DeriveDecryptionKeys(validatorAddress);
+            if (keys == null) return null;
+            foreach (var older in keys.Skip(1)) Array.Clear(older, 0, older.Length);
+            return keys[0];
+        }
+
+        /// <summary>
+        /// The key backups are written under (first), then each other key an earlier build could have written one under:
+        /// it derived from the stored hex as it was, so every spelling Core stores this private key in is tried. Null when
+        /// the account is not in this wallet or its key cannot be read.
+        /// </summary>
+        private static List<byte[]>? DeriveDecryptionKeys(string validatorAddress)
         {
             try
             {
@@ -192,17 +217,35 @@ namespace VerifiedXCore.Bitcoin.Services
                     return null;
                 }
 
-                // Convert hex private key to bytes
                 var privateKeyHex = account.GetKey;
-                var privateKeyBytes = HexToBytes(privateKeyHex);
+                var value = AccountKeyValue(privateKeyHex);
+                var keys = new List<byte[]> { BackupKeyFrom(value) };
 
-                // HMAC-SHA256 with private key bytes as key and domain separator as data
-                using (var hmac = new HMACSHA256(privateKeyBytes))
+                // An account stores the key's BigInteger hex (no leading zero digits, a "0" before a top digit of 8 or
+                // more, so its length can be odd); an HD account stores "00" and the key's bytes in hex, without leading
+                // zero bytes (BIP32), or as given to it. Earlier builds read each as given, an odd length cut short.
+                var spellings = new List<string> { privateKeyHex };
+                if (value.Length == 32)
                 {
-                    var derivedKey = hmac.ComputeHash(Encoding.UTF8.GetBytes("frost-key-backup-v1"));
-                    Array.Clear(privateKeyBytes, 0, privateKeyBytes.Length);
-                    return derivedKey; // 32 bytes = AES-256 key
+                    var bigIntegerHex = new BigInteger(value, isUnsigned: true, isBigEndian: true).ToString("x");
+                    spellings.Add(bigIntegerHex);
+                    spellings.Add("00" + Convert.ToHexString(value).ToLowerInvariant());
+                    spellings.Add("00" + Convert.ToHexString(value.SkipWhile(b => b == 0).ToArray()).ToLowerInvariant());
+                    spellings.Add("00" + bigIntegerHex);
+                    // An account an older wallet mis-imported stores its secret as a negative number (the key's value
+                    // less the curve order); exported and imported again it is stored as the value.
+                    var curveOrder = VerifiedXCore.Utilities.KeyParsing.CurveOrder;
+                    spellings.Add((new BigInteger(value, isUnsigned: true, isBigEndian: true) - curveOrder).ToString("x"));
                 }
+                foreach (var spelling in spellings)
+                {
+                    var spelled = HexToBytes(spelling);
+                    var legacy = BackupKeyFrom(spelled);
+                    Array.Clear(spelled, 0, spelled.Length);
+                    if (!keys.Any(k => k.AsSpan().SequenceEqual(legacy))) keys.Add(legacy);
+                }
+                Array.Clear(value, 0, value.Length);
+                return keys;
             }
             catch (Exception ex)
             {
@@ -212,6 +255,25 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>HMAC-SHA256 with the key bytes as key and the domain separator as data: 32 bytes, an AES-256 key.</summary>
+        private static byte[] BackupKeyFrom(byte[] keyBytes)
+        {
+            using var hmac = new HMACSHA256(keyBytes);
+            return hmac.ComputeHash(Encoding.UTF8.GetBytes(EncryptionKeyDomain));
+        }
+
+        /// <summary>
+        /// The private key's value as 32 big-endian bytes, whatever the spelling of its hex: the stored hex read as the
+        /// node reads it to sign (a signed number), reduced into [1, n-1].
+        /// </summary>
+        private static byte[] AccountKeyValue(string privateKeyHex)
+        {
+            var hex = privateKeyHex.Trim();
+            if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                hex = hex.Substring(2);
+            return Convert.FromHexString(VerifiedXCore.Utilities.KeyParsing.CanonicalKeyHexFromStored(hex));
+        }
+
         /// <summary>Marks a blob written with a random nonce: <c>v2:</c> then base64 of nonce, tag and ciphertext.</summary>
         public const string RandomNonceBlobPrefix = "v2:";
         private const int NonceBytes = 12;
@@ -219,27 +281,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>What a blob is bound to besides its key: the contract it backs up, so it decrypts under no other UID.</summary>
         private static byte[] BlobBinding(string smartContractUID) => Encoding.UTF8.GetBytes("vfx-frost-backup|" + smartContractUID);
 
-        private static FrostKeyBackupPlaintext? DecryptRandomNonceBlob(string validatorAddress, string smartContractUID, string base64)
+        private static FrostKeyBackupPlaintext? DecryptRandomNonceBlob(byte[] encryptionKey, string smartContractUID, string base64)
         {
             var combined = Convert.FromBase64String(base64);
             if (combined.Length < NonceBytes + 16 + 1) return null;
             var nonce = combined.AsSpan(0, NonceBytes).ToArray();
             var tag = combined.AsSpan(NonceBytes, 16).ToArray();
             var ciphertext = combined.AsSpan(NonceBytes + 16).ToArray();
-            var encryptionKey = DeriveEncryptionKey(validatorAddress);
-            if (encryptionKey == null) return null;
-            try
-            {
-                var plaintext = new byte[ciphertext.Length];
-                VerifiedXCore.Privacy.CrossPlatformAesGcm.Decrypt(encryptionKey, nonce, ciphertext, tag, plaintext, BlobBinding(smartContractUID));
-                return JsonConvert.DeserializeObject<FrostKeyBackupPlaintext>(Encoding.UTF8.GetString(plaintext));
-            }
-            catch (CryptographicException)
-            {
-                LogUtility.Log("[FROST Backup] Decryption failed: GCM authentication tag mismatch (tampered or wrong key)", "FrostKeyBackupService.DecryptKeyPackage");
-                return null;
-            }
-            finally { Array.Clear(encryptionKey, 0, encryptionKey.Length); }
+            var plaintext = new byte[ciphertext.Length];
+            VerifiedXCore.Privacy.CrossPlatformAesGcm.Decrypt(encryptionKey, nonce, ciphertext, tag, plaintext, BlobBinding(smartContractUID));
+            return JsonConvert.DeserializeObject<FrostKeyBackupPlaintext>(Encoding.UTF8.GetString(plaintext));
         }
 
         /// <summary>
