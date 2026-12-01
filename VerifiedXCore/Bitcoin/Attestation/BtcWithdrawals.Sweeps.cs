@@ -68,16 +68,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The sats of a withdrawal or exit part of <paramref name="amountSats"/> that stay in the vault to make good what
-        /// sweeps cost beyond the owner's figure. The owner's figure is what is left of the vault's Bitcoin after every
-        /// other claim; a sweep's fee falls on it, and when the owner holds less than the fees, the vault holds less than
-        /// its holders' claims by the difference (the shortfall). Each payment then leaves its share of the shortfall in
-        /// the vault (its amount over all claims), and its requester's completed withdrawal is added back to the owner's
-        /// figure in full as before, so the shortfall closes as the vault pays out and nobody is left unpaid at the end.
-        /// 0 while the owner's figure covers it (always, unless the owner has given away everything).
+        /// the vault lacks. The owner's figure is what is left of the vault's Bitcoin after every other claim; below zero,
+        /// the vault holds less than its holders' claims by the difference (the shortfall), whether a sweep's fee the
+        /// owner could not carry made it or Bitcoin took a coin or a deposit back. Each payment then leaves its share of
+        /// the shortfall in the vault (its amount over all claims), and its requester's completed withdrawal is added
+        /// back to the owner's figure in full as before, so the shortfall closes as the vault pays out and every holder
+        /// is paid the same part of its claim. 0 while the owner's figure covers it.
+        /// For a payment fixed or settled in a block below <see cref="Globals.VaultShortfallSharedFromStartHeight"/>
+        /// (<paramref name="vfxHeight"/> is that block's height), 0 as well until the vault has paid a sweep's fee.
         /// </summary>
-        internal static long ShortfallShare(string scUID, long amountSats, LiteDatabase? db = null)
+        internal static long ShortfallShare(string scUID, long amountSats, long vfxHeight, LiteDatabase? db = null)
         {
-            if (amountSats <= 0 || BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return 0;
+            if (amountSats <= 0) return 0;
+            if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight && BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return 0;
             var state = SmartContractStateTrei.GetSmartContractState(scUID);
             if (state == null || string.IsNullOrEmpty(state.OwnerAddress)) return 0;
             var owner = VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0));
@@ -89,6 +92,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var share = (long)Math.Ceiling((decimal)shortfall * amountSats / claims);
             return Math.Min(share, shortfall);
         }
+
+        /// <summary>
+        /// What a withdrawal of <paramref name="amountSats"/> from the vault would be paid, before its Bitcoin fee, were it
+        /// fixed in the block at <paramref name="vfxHeight"/>: its amount less its share of the vault's shortfall
+        /// (<see cref="ShortfallShare"/>). The whole amount for a vault the chain does not watch. For a request not yet
+        /// made this is what the vault would pay as it stands now: the share is worked out when the request is fixed.
+        /// </summary>
+        public static long ExpectedPayoutSats(string scUID, long amountSats, long vfxHeight, LiteDatabase? db = null) =>
+            BtcAttestBalance.IsAttestedVault(scUID, db) ? amountSats - ShortfallShare(scUID, amountSats, vfxHeight, db) : amountSats;
 
         /// <summary>Every sweep's reference starts with this, and the signing ceremony is told it as the withdrawal it signs for.</summary>
         public const string SweepPrefix = "sweep:";

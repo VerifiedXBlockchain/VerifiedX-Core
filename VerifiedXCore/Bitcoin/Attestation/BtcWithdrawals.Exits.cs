@@ -308,13 +308,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 string? reason = "the destination is not a Bitcoin address on this network";
                 // As for a withdrawal: not on a key that cannot sign (the exit then fails by rule and its locks are
-                // restored), and leaving its share of a sweep shortfall in the vault.
+                // restored), and leaving its share of the vault's shortfall in the vault.
                 var cannotSign = BtcVaultKeys.CannotSignRefusal(part.SmartContractUID, db);
                 if (cannotSign != null) reason = cannotSign;
                 // Nor to an address of the vault itself (a re-key can give it one after the exit was recorded).
                 var ownVault = cannotSign == null ? OwnVaultDestination(part, vfxHeight, db) : null;
                 if (ownVault != null) reason = ownVault;
-                part.ShortfallShareSats = ShortfallShare(part.SmartContractUID, part.AmountSats, db);
+                part.ShortfallShareSats = ShortfallShare(part.SmartContractUID, part.AmountSats, vfxHeight, db);
                 var tx = string.IsNullOrEmpty(part.DestinationScriptHex) || cannotSign != null || ownVault != null
                     ? null
                     : BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), part.FeeRate, out reason, db);

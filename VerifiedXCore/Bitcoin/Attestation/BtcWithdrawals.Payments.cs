@@ -83,6 +83,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal);
             foreach (var row in open)
             {
+                ShareOfWaiting(row, vfxHeight, db);
                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db);
                 if (paid == null) continue;
                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
@@ -113,12 +114,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// From <see cref="Globals.VaultShortfallSharedFromStartHeight"/>, a waiting row is matched to a payment with the
+        /// share of its vault's shortfall it has now, as it would be fixed: nothing has worked its share out yet, and
+        /// held to its whole amount it would not take the payment made for it, and would be fixed and paid again. A
+        /// fixed row keeps the share it was fixed with. Below the height nothing changes.
+        /// </summary>
+        private static void ShareOfWaiting(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight >= Globals.VaultShortfallSharedFromStartHeight && row.State == VaultWithdrawalState.Waiting && !row.IsSweep)
+                row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, vfxHeight, db);
+        }
+
+        /// <summary>
         /// A waiting row takes the payment a transaction already made for its destination and amount, if the vault has one
         /// kept and still claimable: settled by it, nothing fixed. True when it did.
         /// </summary>
         private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
             if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
+            ShareOfWaiting(row, vfxHeight, db);
             foreach (var payment in BtcAttestStore.PaymentsOf(row.SmartContractUID, db)
                          .Where(p => p.ClaimedByRef == null && !p.Dropped && p.SeenAtVfxHeight >= vfxHeight - BtcAttestRules.RememberedPaymentBlocks)
                          .OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
@@ -142,7 +156,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex) || payment.ClaimedByRef != null || payment.Dropped)
                 return false;
-            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, db);
+            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, vfxHeight, db);
             var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
             if (paid == null) return false;
             payment.ClaimedByRef = row.Ref;

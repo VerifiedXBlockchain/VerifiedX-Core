@@ -155,7 +155,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!BtcCanonicalWithdrawal.TryDestinationScript(one.BtcAddress, out var script))
                 return "the booked request's destination is not a Bitcoin address on this network";
             draft.DestinationScriptHex = script;
-            draft.ShortfallShareSats = BtcWithdrawals.ShortfallShare(scUID, draft.AmountSats, db);
+            draft.ShortfallShareSats = BtcWithdrawals.ShortfallShare(scUID, draft.AmountSats, vfxHeight, db);
             if (BtcWithdrawals.PaidOutput(draft, payment.Outputs, payment.InputSats, vfxHeight, db) == null)
                 return $"payment {booking.Txid} does not pay withdrawal request {request.Hash}'s destination and amount";
 

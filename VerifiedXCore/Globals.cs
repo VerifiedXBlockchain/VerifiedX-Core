@@ -664,6 +664,18 @@ namespace VerifiedXCore
         public const long CanonicalSignatureTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a watched vault that holds less Bitcoin than its holders are owed shares the difference among
+        /// its payments from the first one: a withdrawal or bridge-exit part fixed or settled at or after it leaves its
+        /// share of the shortfall in the vault whatever caused the shortfall (BtcWithdrawals.ShortfallShare). Below it the
+        /// share starts only once the vault has paid a sweep's Bitcoin fee, and until then such a vault pays in full in
+        /// the order its holders withdraw. A consensus change to apply: the amount of the transaction the chain fixes for
+        /// a payment changes. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet
+        /// value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultShortfallSharedFromStartHeight = long.MaxValue;
+        public const long VaultShortfallSharedFromStartTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.
