@@ -71,6 +71,9 @@ namespace VerifiedXCore.Services
         /// <summary>Whether a block is being judged in this flow: committee reads then come from the chain and that block only.</summary>
         public static bool IsJudging => _judged.Value != null;
 
+        /// <summary>The height of the block being judged in this flow, or null.</summary>
+        public static long? JudgedHeight => _judged.Value?.Height;
+
         /// <summary>
         /// Marks this flow as judging <paramref name="block"/> until the result is disposed. Every committee read inside it
         /// (the certificate, the transactions' votes and senders) then reads the chain's record, or the election or reset

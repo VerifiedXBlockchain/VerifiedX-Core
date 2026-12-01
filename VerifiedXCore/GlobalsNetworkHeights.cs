@@ -57,6 +57,7 @@ namespace VerifiedXCore
             Globals.ExitPartRefundHeight = Globals.IsTestNet ? Globals.ExitPartRefundTestnetHeight : Globals.ExitPartRefundHeight;
             Globals.ExitPartUnpaidRefundHeight = Globals.IsTestNet ? Globals.ExitPartUnpaidRefundTestnetHeight : Globals.ExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
+            Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = Globals.IsTestNet ? Globals.WithdrawalOwnScriptAttributionTestnetHeight : Globals.WithdrawalOwnScriptAttributionHeight;
@@ -258,6 +259,7 @@ namespace VerifiedXCore
             Globals.ExitPartRefundHeight = CustomTestNetLateRulesHeight;
             Globals.ExitPartUnpaidRefundHeight = CustomTestNetExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
+            Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;

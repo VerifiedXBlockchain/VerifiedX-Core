@@ -60,6 +60,9 @@ namespace VerifiedXCore.Services
                 var sigScriptArray = sigScript.Split('.', 2);
                 if (sigScriptArray.Length < 2)
                     return false;
+                // From CanonicalSignatureHeight a signature is taken in its one spelling only (SignatureSpelling).
+                if (SignatureSpelling.StrictNow() && !SignatureSpelling.IsCanonical(sigScriptArray[0], sigScriptArray[1]))
+                    return false;
                 var pubKeyDecoded = HexByteUtility.ByteToHex(Base58Utility.Base58Decode(sigScriptArray[1]));
 
                 //This is a patch for sigs with 0000 start point. remove lock after update has been achieved.
@@ -131,6 +134,63 @@ namespace VerifiedXCore.Services
         {
             var account = Globals.AdjudicateAccount;            
             return SignatureService.CreateSignature(message, Globals.AdjudicatePrivateKey, account.PublicKey);
+        }
+    }
+    /// <summary>
+    /// The one spelling of a signature. A signature is "Base64 of its DER (r, s)" "." "Base58 of the signer's 64-byte key",
+    /// and neither the transaction hash nor the block hash covers it. The reader took many spellings of one signature: any
+    /// number of leading "1"s in the key half, whitespace and stray bits in the Base64, longer DER lengths and zero-padded
+    /// integers. Anyone forwarding a block could rewrite them, so nodes stored different bytes under one hash, and a
+    /// transaction padded past the size limit made a certified block's copy invalid where it arrived.
+    ///
+    /// From <see cref="Globals.CanonicalSignatureHeight"/> the verifier takes only the spelling the signer writes: the sig
+    /// half exactly as its decoded DER encodes again, the key half exactly as its key encodes (a key whose first byte is
+    /// zero may also be written without its leading "1", as some wallets do and the verifier has always accepted). The
+    /// height judged is the block's being validated or applied; with none, the next block's. Low s is not required:
+    /// signers outside the node do not all write it, and (r, s) and (r, n - s) are one signature's two forms of nearly one
+    /// length, neither of which changes a hash.
+    /// </summary>
+    public static class SignatureSpelling
+    {
+        private static readonly AsyncLocal<long?> _judgedHeight = new();
+
+        /// <summary>Marks this flow as judging the block at <paramref name="height"/> until the result is disposed.</summary>
+        public static IDisposable Judging(long height)
+        {
+            var prior = _judgedHeight.Value;
+            _judgedHeight.Value = height;
+            return new Restore(prior);
+        }
+
+        private sealed class Restore : IDisposable
+        {
+            private readonly long? _prior;
+            public Restore(long? prior) => _prior = prior;
+            public void Dispose() => _judgedHeight.Value = _prior;
+        }
+
+        /// <summary>The height a signature is judged at in this flow: the block being judged, or the next block.</summary>
+        public static long JudgedHeight() =>
+            _judgedHeight.Value ?? MembershipChain.JudgedHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
+
+        public static bool StrictAt(long height) => height >= Globals.CanonicalSignatureHeight;
+
+        public static bool StrictNow() => StrictAt(JudgedHeight());
+
+        /// <summary>Whether the two halves are the one spelling of what they decode to. Never throws.</summary>
+        public static bool IsCanonical(string sigHalf, string keyHalf)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(sigHalf) || string.IsNullOrEmpty(keyHalf)) return false;
+                if (!string.Equals(Signature.fromBase64(sigHalf).toBase64(), sigHalf, StringComparison.Ordinal)) return false;
+                // Read as written: a leading "1" is a zero byte. The key's 64 bytes, or 63 for a key whose first byte is zero
+                // written without it; nothing longer, and each in the one spelling its bytes have.
+                var key = BoundedDecode.Base58(keyHalf, 64);
+                if (key.Length != 64 && !(key.Length == 63 && key[0] != 0)) return false;
+                return string.Equals(Base58Utility.Base58Encode(key), keyHalf, StringComparison.Ordinal);
+            }
+            catch { return false; }
         }
     }
 }

@@ -260,6 +260,7 @@ namespace VerifiedXCore.Data
 
         public static async Task<bool> UpdateTreis(Block block)
         {
+            using var spelling = Services.SignatureSpelling.Judging(block.Height); // a signature read while applying is judged at the block's height
             Globals.TreisUpdating = true;
             try
             {
