@@ -402,6 +402,23 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>
+        /// The hash of the public key package the holders of the vault's key attested when they made it, when the chain has
+        /// it: the vault still signs with the key it was created with, and that key's proof names the package. Null
+        /// otherwise (an older proof, or a vault that has moved to a later key, whose package this proof does not name).
+        /// </summary>
+        internal static string? AttestedPackageHash(string scUID)
+        {
+            try
+            {
+                var hash = FrostDkgAttestation.ParseProof(VBTCChainView.GetVault(scUID)?.Feature?.DKGProof)?.PublicKeyPackageHash;
+                if (string.IsNullOrEmpty(hash)) return null;
+                var current = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowsForVault(scUID).LastOrDefault(r => r.RetiredAtVfxHeight == 0);
+                return current != null && current.Generation != 0 ? null : hash;
+            }
+            catch { return null; }
+        }
+
         /// <summary>The participants no share can be sealed to: no registered key, or one that does not derive the address.</summary>
         internal static List<string> UnsealableParticipants(IEnumerable<VBTCValidator> validators, Func<string, string?> verifiedKeyOf) =>
             validators.Select(v => v.ValidatorAddress).Where(a => string.IsNullOrEmpty(verifiedKeyOf(a))).Distinct(StringComparer.Ordinal).ToList();
@@ -1847,9 +1864,16 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (string.IsNullOrEmpty(pubkeyPackage))
                 {
                     LogUtility.Log($"[FROST MPC] Tier 5: Fetching pubkey package from validators...", "FrostMPCService.AggregateSignature");
-                    // Every holder is asked at once, each within the share poll's deadline, and the first package given ends
-                    // the wait. Asked one after another, each holder that took the request and did not answer cost the
-                    // client's whole limit, twice (one lookup by the vault, one by the ceremony), before the next was asked.
+                    // Every holder is asked at once, each within the share poll's deadline. Asked one after another, each
+                    // holder that took the request and did not answer cost the client's whole limit, twice (one lookup by
+                    // the vault, one by the ceremony), before the next was asked.
+                    // A package is the key's only when it is the one its holders attested (the hash in the key's proof on
+                    // chain). Where the chain has that hash, the first package that matches it ends the wait, and one that
+                    // does not match is not an answer. Where it has none (an older key), every holder is waited for, the
+                    // first in the list is taken as before, and it is used for this run only: kept, a wrong one would be
+                    // used again on every later run without the holders ever being asked.
+                    var attested = AttestedPackageHash(scUID);
+                    bool IsTheKeys(string? given) => !string.IsNullOrEmpty(given) && (attested == null || FrostDkgAttestation.KeyPackageHash(given) == attested);
                     var asked = validators.ToList();
                     var packages = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked, async (validator, ct) =>
                     {
@@ -1862,7 +1886,9 @@ namespace VerifiedXCore.Bitcoin.Services
                                 using var response = await _httpClient.GetAsync(url, ct);
                                 if (!response.IsSuccessStatusCode) continue;
                                 var pp = JObject.Parse(await response.Content.ReadAsStringAsync(ct))["PubkeyPackage"]?.Value<string>();
-                                if (!string.IsNullOrEmpty(pp)) return pp;
+                                if (IsTheKeys(pp)) return pp;
+                                if (!string.IsNullOrEmpty(pp))
+                                    LogUtility.Log($"[FROST MPC] {validator.ValidatorAddress} gave a pubkey package that is not the one this key's holders attested; not used", "FrostMPCService.AggregateSignature");
                             }
                         }
                         catch (Exception fetchEx) when (!ct.IsCancellationRequested)
@@ -1870,15 +1896,15 @@ namespace VerifiedXCore.Bitcoin.Services
                             LogUtility.Log($"[FROST MPC] Failed to fetch pubkey package from {validator.ValidatorAddress}: {fetchEx.Message}", "FrostMPCService.AggregateSignature");
                         }
                         return null;
-                    }, pp => !string.IsNullOrEmpty(pp), enough: 1, perPeer: SharePollDeadline, grace: TimeSpan.Zero, RunDeadline.Value);
+                    }, pp => !string.IsNullOrEmpty(pp), enough: attested != null ? 1 : asked.Count, perPeer: SharePollDeadline, grace: TimeSpan.Zero, RunDeadline.Value);
                     var from = asked.FirstOrDefault(v => packages.TryGetValue(v, out var given) && !string.IsNullOrEmpty(given));
                     if (from != null)
                     {
                         pubkeyPackage = packages[from];
-                        LogUtility.Log($"[FROST MPC] Found pubkey package from validator {from.ValidatorAddress}", "FrostMPCService.AggregateSignature");
+                        LogUtility.Log($"[FROST MPC] Found pubkey package from validator {from.ValidatorAddress}{(attested != null ? " (the one the key's holders attested)" : " (this key's proof names no package; used for this run only)")}", "FrostMPCService.AggregateSignature");
 
                         // Cache it locally so we don't need to fetch again
-                        try
+                        if (attested != null) try
                         {
                             var localContract = VBTCContractV2.GetContract(scUID);
                             if (localContract != null)
