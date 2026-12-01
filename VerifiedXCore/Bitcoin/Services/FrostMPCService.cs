@@ -1544,14 +1544,17 @@ namespace VerifiedXCore.Bitcoin.Services
                                 // Each validator answers for its own commitment only: one that sent another holder's
                                 // entry could put a commitment that holder never made into the set, so that holder
                                 // refuses Round 2 and is taken for one that withheld its share.
-                                var data = noncesObj[validator.ValidatorAddress]?.Value<string>();
                                 // One the library cannot read is no commitment: sent on, every other holder had to
                                 // refuse the set and was named for withholding its share.
-                                if (IsSigningCommitment(data))
-                                    return (data, false);
-                                // It answered for itself with something else: that holder is named, not taken for slow.
-                                if (data != null)
+                                if (noncesObj.TryGetValue(validator.ValidatorAddress, out var own))
+                                {
+                                    var data = own.Type == JTokenType.String ? own.Value<string>() : null;
+                                    if (IsSigningCommitment(data))
+                                        return (data, false);
+                                    // It answered for itself with anything else (another type, JSON null included): that
+                                    // holder is named, not taken for slow.
                                     return (null, true);
+                                }
                             }
                         }
                     }

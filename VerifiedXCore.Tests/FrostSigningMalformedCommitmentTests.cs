@@ -40,6 +40,8 @@ namespace VerifiedXCore.Tests
         {
             public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC" };
             public readonly Dictionary<string, string> Sent = new();
+            /// <summary>Stands for an own entry sent as JSON null.</summary>
+            public const string NullEntry = "(json null)";
             public readonly List<string> Round2Bodies = new();
             public static readonly string NotAPoint = "{\"header\":{\"version\":0,\"ciphersuite\":\"FROST-secp256k1-SHA256-TR-v1\"},\"hiding\":\"02" + new string('f', 64) + "\",\"binding\":\"02" + new string('f', 64) + "\"}";
 
@@ -57,7 +59,7 @@ namespace VerifiedXCore.Tests
                 var session = path.Split('/').Last();
                 object body = new { Success = true };
                 if (path.StartsWith("/frost/sign/round1/"))
-                    body = new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { [me] = Sent[me] } };
+                    body = new { Success = true, SessionId = session, Nonces = new Dictionary<string, string?> { [me] = Sent[me] == NullEntry ? null : Sent[me] } };
                 else if (path.StartsWith("/frost/sign/round2/"))
                 {
                     var set = await request.Content!.ReadAsStringAsync(ct);
@@ -81,6 +83,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(null)]
         [InlineData("not json at all")]
+        [InlineData(Holders.NullEntry)]
         public async Task ACommitmentThatIsNotAPoint_IsNotSentOn_AndTheHoldersWhoCouldNotUseItAreNotNamed(string? fromB)
         {
             var handler = new Holders(fromB);
