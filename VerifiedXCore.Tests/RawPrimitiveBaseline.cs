@@ -15,6 +15,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Attestation/BtcHeader.cs|hex"] = 1,
             ["Bitcoin/Attestation/BtcLegacyFreeze.cs|json-parse"] = 2,
             ["Bitcoin/Attestation/BtcMerkle.cs|hex"] = 4,
+            ["Bitcoin/Attestation/BtcPaymentBookingAttest.cs|body-read"] = 1,
             ["Bitcoin/Attestation/BtcReport.cs|json-parse"] = 1,
             ["Bitcoin/Attestation/BtcReportService.cs|json-parse"] = 1,
             ["Bitcoin/Attestation/BtcReportService.cs|mempool-add"] = 1,
