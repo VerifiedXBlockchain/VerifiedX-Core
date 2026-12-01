@@ -3663,6 +3663,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // Verify signature: message = "{OwnerAddress}.{SmartContractUID}.{Timestamp}"
+                            // Signature must cover the blob (see FrostKeyBackupService.BuildStoreSignMessage).
+                            // Checked before the contract is read below: reading a contract's snapshot runs its body.
+                            var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildStoreSignMessage(
+                                ownerAddress, smartContractUID, timestamp, version, request["GroupPublicKey"]?.ToString(), plaintextHash, encryptedBlob);
+                            var sigValid = SignatureService.VerifySignature(ownerAddress, signMessage, signature);
+                            if (!sigValid)
+                            {
+                                ErrorLogUtility.LogError($"Invalid signature for backup store from {ownerAddress}", "FrostStartup.BackupStore");
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid signature" }));
+                                return;
+                            }
+
                             // S3C §8: residency — this node stores a backup ONLY for a contract whose
                             // DKG snapshot it belongs to. Enforces "S3C key material lives only on S3C
                             // infra" regardless of who broadcasts. Legacy no-snapshot contracts: accept.
@@ -3678,19 +3692,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "The owner is not in the contract's DKG snapshot; refusing to store backup." }));
-                                return;
-                            }
-
-                            // Verify signature: message = "{OwnerAddress}.{SmartContractUID}.{Timestamp}"
-                            // Signature must cover the blob (see FrostKeyBackupService.BuildStoreSignMessage).
-                            var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildStoreSignMessage(
-                                ownerAddress, smartContractUID, timestamp, version, request["GroupPublicKey"]?.ToString(), plaintextHash, encryptedBlob);
-                            var sigValid = SignatureService.VerifySignature(ownerAddress, signMessage, signature);
-                            if (!sigValid)
-                            {
-                                ErrorLogUtility.LogError($"Invalid signature for backup store from {ownerAddress}", "FrostStartup.BackupStore");
-                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid signature" }));
                                 return;
                             }
 
