@@ -51,6 +51,10 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, string> AddressOf = new();
             public string? Stalls;
             public string? HasNoCommitment;
+            /// <summary>A holder that takes a request for the key's public package and never answers it.</summary>
+            public string? StallsOnThePackage;
+            /// <summary>What the holders that answer give as the key's public package (none by default).</summary>
+            public string? Package;
             public readonly ConcurrentQueue<(string Holder, string Path)> Seen = new();
             private readonly string _commitment = FrostSigningMalformedCommitmentTests.Commitment();
 
@@ -60,8 +64,10 @@ namespace VerifiedXCore.Tests
                 var path = request.RequestUri.AbsolutePath;
                 Seen.Enqueue((me, path));
                 if (me == Stalls && !path.StartsWith("/frost/sign/abort")) await Task.Delay(Timeout.Infinite, ct);
+                if (me == StallsOnThePackage && path.StartsWith("/frost/key/pubkey/")) await Task.Delay(Timeout.Infinite, ct);
                 var session = path.Split('/').Last();
                 object body = new { Success = true };
+                if (path.StartsWith("/frost/key/pubkey/") && Package != null) body = new { Success = true, PubkeyPackage = Package };
                 if (path.StartsWith("/frost/sign/round1/"))
                     body = me == HasNoCommitment ? new { Success = false } : new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { [me] = _commitment } };
                 else if (path.StartsWith("/frost/sign/round2/"))
@@ -129,6 +135,31 @@ namespace VerifiedXCore.Tests
             var tooFew = BitcoinTransactionService.WithoutSlowHolders(validators, Signers.Skip(1).Select(s => s.Address).ToList(), vault.Uid);
             Assert.Same(validators, tooFew);                                                 // never fewer than the key signs with
             Assert.Same(validators, BitcoinTransactionService.WithoutSlowHolders(validators, outcome.SlowHolders, "a-key-with-no-row"));
+        }
+
+        /// <summary>
+        /// A leader without the key's public package asks the holders for it. They were asked one after another, so a
+        /// holder that took the request and never answered held the run for the client's whole limit before the next
+        /// was asked. They are asked together, and the first package given ends the wait.
+        /// </summary>
+        [Fact]
+        public async Task AHolderThatNeverAnswersForTheKeysPackage_DoesNotHoldTheLeaderThatLacksIt()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            var handler = new Holders { StallsOnThePackage = Signers[0].Address, Package = "a-package-the-leader-can-try" };
+            var validators = handler.Validators(Signers.Select(s => s.Address));
+            FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+            FrostMPCService.SigningGrace = TimeSpan.FromMilliseconds(300);
+
+            var watch = Stopwatch.StartNew();
+            var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), vault.Uid, validators, 51);
+            watch.Stop();
+
+            Assert.True(handler.Asked(Signers[0].Address, "/frost/key/pubkey/"));              // the silent one was asked ...
+            Assert.True(handler.Asked(Signers[1].Address, "/frost/key/pubkey/"));              // ... beside the others, not before them
+            Assert.NotEqual(FrostCeremonyFailureCode.PubkeyPackageNotFound, outcome.FailureCode);  // a package was taken
+            Assert.True(watch.Elapsed < FrostMPCService.SharePollDeadline / 2, $"the ceremony took {watch.Elapsed.TotalSeconds:0.0} s");
         }
 
         /// <summary>Only a holder in the Round 1 set can give a share: one with no commitment is not sent Round 2 and not asked for a share.</summary>

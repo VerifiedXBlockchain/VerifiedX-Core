@@ -1847,7 +1847,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (string.IsNullOrEmpty(pubkeyPackage))
                 {
                     LogUtility.Log($"[FROST MPC] Tier 5: Fetching pubkey package from validators...", "FrostMPCService.AggregateSignature");
-                    foreach (var validator in validators)
+                    // Every holder is asked at once, each within the share poll's deadline, and the first package given ends
+                    // the wait. Asked one after another, each holder that took the request and did not answer cost the
+                    // client's whole limit, twice (one lookup by the vault, one by the ceremony), before the next was asked.
+                    var asked = validators.ToList();
+                    var packages = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked, async (validator, ct) =>
                     {
                         try
                         {
@@ -1855,42 +1859,38 @@ namespace VerifiedXCore.Bitcoin.Services
                             foreach (var lookupId in new[] { scUID, ceremonyId }.Where(id => !string.IsNullOrEmpty(id)))
                             {
                                 var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/key/pubkey/{lookupId}";
-                                var response = await _httpClient.GetAsync(url);
-                                if (response.IsSuccessStatusCode)
-                                {
-                                    var responseBody = await response.Content.ReadAsStringAsync();
-                                    var json = JObject.Parse(responseBody);
-                                    var pp = json["PubkeyPackage"]?.Value<string>();
-                                    if (!string.IsNullOrEmpty(pp))
-                                    {
-                                        pubkeyPackage = pp;
-                                        LogUtility.Log($"[FROST MPC] Found pubkey package from validator {validator.ValidatorAddress} (lookup: {lookupId})", "FrostMPCService.AggregateSignature");
-
-                                        // Cache it locally so we don't need to fetch again
-                                        try
-                                        {
-                                            var localContract = VBTCContractV2.GetContract(scUID);
-                                            if (localContract != null)
-                                            {
-                                                localContract.FrostPubkeyPackage = pp;
-                                                VBTCContractV2.UpdateContract(localContract);
-                                                LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
-                                            }
-                                        }
-                                        catch (Exception cacheEx)
-                                        {
-                                            LogUtility.Log($"[FROST MPC] Warning: Failed to cache pubkey package locally: {cacheEx.Message}", "FrostMPCService.AggregateSignature");
-                                        }
-
-                                        break;
-                                    }
-                                }
+                                using var response = await _httpClient.GetAsync(url, ct);
+                                if (!response.IsSuccessStatusCode) continue;
+                                var pp = JObject.Parse(await response.Content.ReadAsStringAsync(ct))["PubkeyPackage"]?.Value<string>();
+                                if (!string.IsNullOrEmpty(pp)) return pp;
                             }
-                            if (!string.IsNullOrEmpty(pubkeyPackage)) break;
                         }
-                        catch (Exception fetchEx)
+                        catch (Exception fetchEx) when (!ct.IsCancellationRequested)
                         {
                             LogUtility.Log($"[FROST MPC] Failed to fetch pubkey package from {validator.ValidatorAddress}: {fetchEx.Message}", "FrostMPCService.AggregateSignature");
+                        }
+                        return null;
+                    }, pp => !string.IsNullOrEmpty(pp), enough: 1, perPeer: SharePollDeadline, grace: TimeSpan.Zero, RunDeadline.Value);
+                    var from = asked.FirstOrDefault(v => packages.TryGetValue(v, out var given) && !string.IsNullOrEmpty(given));
+                    if (from != null)
+                    {
+                        pubkeyPackage = packages[from];
+                        LogUtility.Log($"[FROST MPC] Found pubkey package from validator {from.ValidatorAddress}", "FrostMPCService.AggregateSignature");
+
+                        // Cache it locally so we don't need to fetch again
+                        try
+                        {
+                            var localContract = VBTCContractV2.GetContract(scUID);
+                            if (localContract != null)
+                            {
+                                localContract.FrostPubkeyPackage = pubkeyPackage;
+                                VBTCContractV2.UpdateContract(localContract);
+                                LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
+                            }
+                        }
+                        catch (Exception cacheEx)
+                        {
+                            LogUtility.Log($"[FROST MPC] Warning: Failed to cache pubkey package locally: {cacheEx.Message}", "FrostMPCService.AggregateSignature");
                         }
                     }
                 }
