@@ -121,9 +121,12 @@ The proxy address, balances, used lock ids and validators all stay. Only the imp
    ```
 2. **Sign**: each validator on the contract signs on its own node, which holds the key. The node reads the
    contract's version and admin nonce itself, and returns the implementation's code hash to check against the
-   build reviewed. The route answers localhost only (port 7294 on mainnet, 17294 on testnet):
+   build reviewed. The route answers localhost only (port 7294 on mainnet, 17294 on testnet), and only a request
+   that carries the node's operator token: the contents of the file `operator.token` in the node's config folder
+   (`%LOCALAPPDATA%\RBX\Config` on Windows, `~/.local/share/RBX/Config` on Linux, `~/rbx/Config` on macOS),
+   which only the node's own user can read:
    ```cmd
-   curl -X POST http://127.0.0.1:7294/valapi/Validator/SignBaseAdminAction -H "Content-Type: application/json" -d "{\"Action\":\"UPGRADE\",\"Implementation\":\"0x...\"}"
+   curl -X POST http://127.0.0.1:7294/valapi/Validator/SignBaseAdminAction -H "X-Operator-Token: <contents of operator.token>" -H "Content-Type: application/json" -d "{\"Action\":\"UPGRADE\",\"Implementation\":\"0x...\"}"
    ```
    `UPGRADE` is the V3 message (EIP-191). On V4 the actions are `PROPOSE_UPGRADE` (with `Implementation`),
    `PROPOSE_UPGRADE_DELAY` (`DelaySeconds`), `PROPOSE_REMOVAL` (`Validators` and/or `Casters`, `VfxBlockHeight`) and `CANCEL_PENDING`.

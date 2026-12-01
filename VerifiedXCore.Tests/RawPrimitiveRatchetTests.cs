@@ -52,7 +52,7 @@ namespace VerifiedXCore.Tests
                 "for a route of the operator's, [OperatorRoute] on the action or MapOperatorGet/MapOperatorPost (a connection from this machine is also a web page open on it; the mark checks the Host and the browser's origin too)",
                 "Utilities/OperatorRoutes.cs"),
             new("peer-client", new[] { "HttpClientFactory.CreateClient" },
-                "NodeHttp.PostForShortReplyAsync for one node's short answer, PeerAsk.AskAsync to ask several (each carries a deadline; a client made here waits the HTTP library's 100 seconds unless its call site sets one)",
+                "NodeHttp.PostForShortReplyAsync for one node's short answer, PeerAsk.AskAsync to ask several (each carries a deadline of its own; a client made here has only the factory's 30 seconds for a request unless its call site sets one)",
                 "Utilities/NodeHttp.cs", "Utilities/PeerAsk.cs"),
             new("base-client", new[] { "new Web3", "new RpcClient" },
                 "BaseRpc: an authorizing or an advisory read, or BaseRpc.SenderAsync to send (a client made anywhere else reads Base without the provider checks)",

@@ -647,6 +647,15 @@ namespace VerifiedXCore
         public const long BridgeExitFullReferenceTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a vault's Bitcoin payment the chain keeps as made for nothing open can be booked against the
+        /// withdrawal request it was made for (VBTC_V2_PAYMENT_BOOKED): after a rewind removed the request, its requester is
+        /// debited whatever it holds now. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OrphanedPaymentBookingHeight = long.MaxValue;
+        public const long OrphanedPaymentBookingTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
         /// "1"s in its key, no whitespace or stray bits in its Base64, no longer DER lengths or padded integers. Unset
         /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.

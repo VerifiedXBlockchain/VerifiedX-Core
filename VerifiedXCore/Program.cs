@@ -786,6 +786,10 @@ namespace VerifiedXCore
                 ErrorLogUtility.LogError(openApiRefusal, "Program.Main()");
             }
 
+            // The operator's routes (validator API and signing server) take a request only with this node's operator token.
+            if (VerifiedXCore.Utilities.OperatorRoutes.EnsureToken() is { } operatorTokenPath)
+                LogUtility.Log($"Operator routes need the header {VerifiedXCore.Utilities.OperatorRoutes.TokenHeader} with the token in {operatorTokenPath}", "Program.Main()");
+
             var builder = Host.CreateDefaultBuilder(args)
                 .ConfigureServices((context, services) => { 
 

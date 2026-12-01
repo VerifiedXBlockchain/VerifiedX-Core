@@ -997,6 +997,8 @@ namespace VerifiedXCore.Data
                         VerifiedXCore.Bitcoin.Attestation.BtcAttestApply.ApplyRewind(tx, block.Height);
                     if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)
                         VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.ApplyRekey(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED)
+                        VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Apply(tx, block.Height);
 
                     txTreiUpdateSuccessCount += 1;
                 }
@@ -4574,6 +4576,9 @@ namespace VerifiedXCore.Data
                 ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTCFail error: {ex.Message}", "StateData.ApplyVBTCBridgeExitToBTCFail()");
             }
         }
+
+        /// <summary>A withdrawal request on one vault recorded and debited as when it is mined (a payment booking's request).</summary>
+        internal static void ApplyWithdrawalRequest(Transaction tx) => RequestVBTCV2Withdrawal(tx);
 
         private static void RequestVBTCV2Withdrawal(Transaction tx)
         {
