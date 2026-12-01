@@ -44,11 +44,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// FROST crypto with 85+ participants involves generating 84 secret shares per validator,
         /// which can take significant time. 90-second timeout accommodates this.
         /// </summary>
-        private static readonly HttpClient _ceremonyHttpClient = FrostPeerHttp.ForCeremonies(
-            TimeSpan.FromSeconds(90),
-            // An honest Round 2 output is a few hundred bytes per participant; a larger answer fails its sender, not its
-            // recipients (fifth review, round 13).
-            maxResponseBytes: 64L * 1024 * 1024);
+        // An honest Round 2 output is a few hundred bytes per participant; a larger answer fails its sender, not its
+        // recipients.
+        private static readonly HttpClient _ceremonyHttpClient = FrostPeerHttp.ForCeremonies(TimeSpan.FromSeconds(90));
 
         #region Validator Reachability
 
@@ -56,7 +54,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Dedicated short-timeout HttpClient for health check probes.
         /// Uses a 5-second timeout so we don't wait 30 seconds per offline validator.
         /// </summary>
-        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5));
+        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.AnswerBytes);
 
         /// <summary>
         /// Probe all validators to find which ones are actually reachable on the FROST port.
