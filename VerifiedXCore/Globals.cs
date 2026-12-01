@@ -664,6 +664,16 @@ namespace VerifiedXCore
         public const long CanonicalSignatureTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a vault that can lock for the bridge is as strong as the bridge's own rule. Its key signs with
+        /// the re-key count (67% of its holders, never all) and a re-key of it takes the same 90% of the eligible validators
+        /// a creation does. A public key below that count falls due for replacement, and a bridge lock is refused on a vault
+        /// whose key is below it or due (FrostDkgAttestation.KeyFloorActive, BtcVaultKeys.BridgeLockKeyRefusal). Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeVaultKeyFloorHeight = long.MaxValue;
+        public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

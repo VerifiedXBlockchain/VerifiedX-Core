@@ -175,7 +175,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
                 var healthy = holders.Count(Counts);
-                var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold);
+                var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
+                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold));
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
                 if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince) continue;
@@ -200,6 +201,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var threshold = MinSigners(key);
             return key.HealthyHolders >= threshold ? null
                 : $"Vault {scUID}'s Bitcoin key has {key.HealthyHolders} holders left of the {threshold} it needs to sign; nothing can be paid from it until it is moved to a new key.";
+        }
+
+        /// <summary>
+        /// A public vault's key that signs with fewer than the re-key count of its holders (a key made at 51% before
+        /// <see cref="Globals.BridgeVaultKeyFloorHeight"/>). From that height it is due for replacement, and the re-key
+        /// gives it the count. An S3C vault's key is its owner's matter and is never below it.
+        /// </summary>
+        internal static bool BelowFloor(VaultDepositScriptRow key, int holders, int minSigners) =>
+            minSigners < FrostDkgAttestation.RekeyThreshold(holders) && VBTCChainView.GetVault(key.SmartContractUID) is { } vault && !vault.Feature.IsS3C;
+
+        /// <summary>
+        /// Why a bridge lock on this vault is refused at <paramref name="height"/>: from
+        /// <see cref="Globals.BridgeVaultKeyFloorHeight"/>, vBTC.b is backed only by vaults whose key signs with the re-key
+        /// count and has not thinned out. A vault whose key is below that count, or due for replacement (its holders gone
+        /// past what it can spare), takes no new lock until its new key is in place; a vault the chain watches no key of
+        /// takes none either. The locks it already has stay, and are moved with its coins when it is re-keyed.
+        /// </summary>
+        public static string? BridgeLockKeyRefusal(string? scUID, long height, LiteDatabase? db = null)
+        {
+            if (!FrostDkgAttestation.KeyFloorActive(height)) return null;
+            var key = BtcAttestStore.ScriptRowForVault(scUID, db);
+            if (key == null) return $"Vault {scUID} has no Bitcoin key the chain watches; it takes no bridge lock.";
+            var holders = Holders(key).Count;
+            var threshold = MinSigners(key);
+            if (threshold < FrostDkgAttestation.RekeyThreshold(holders))
+                return $"Vault {scUID}'s Bitcoin key signs with {threshold} of its {holders} holders, fewer than the {FrostDkgAttestation.RekeyThreshold(holders)} a vault backing vBTC.b needs; it takes no bridge lock until it has a new key.";
+            if (key.RekeyDueSinceVfxHeight > 0)
+                return $"Vault {scUID}'s Bitcoin key has been due for replacement since block {key.RekeyDueSinceVfxHeight} (too few of its holders still count); it takes no bridge lock until it has a new key.";
+            return null;
         }
 
         // ── Re-key ───────────────────────────────────────────────────────────────────
@@ -258,7 +288,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // the threshold is the one every re-key uses, and two thirds of the eligible validators suffice.
             var ceremonyError = FrostDkgAttestation.Validate(feature, keyUid, proof.Owner ?? "",
                 () => VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
-                rekeyOf: rekey.ContractUID, requireKeyPackageHash: true);
+                rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight));
             if (ceremonyError != null) return ceremonyError;
 
             string scriptHex;

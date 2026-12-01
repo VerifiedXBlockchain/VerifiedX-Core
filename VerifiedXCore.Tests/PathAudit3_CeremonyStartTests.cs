@@ -480,7 +480,7 @@ namespace VerifiedXCore.Tests
                 var p = "04" + Convert.ToHexString(k.publicKey().toString()).ToLowerInvariant();
                 return (Pub: p, Address: VerifiedXCore.Data.AccountData.GetHumanAddress(p));
             }).OrderBy(k => k.Address, StringComparer.Ordinal).ToList();
-            var r1 = Enumerable.Range(1, 3).Select(i => FrostNative.DKGRound1Generate((ushort)i, 3, 3)).ToList();
+            var r1 = Enumerable.Range(1, 3).Select(i => FrostNative.DKGRound1Generate((ushort)i, 3, 2)).ToList(); // 67% of three, never all three
             Assert.All(r1, r => Assert.Equal(FrostNative.SUCCESS, r.Item3));
             var priorValidator = Globals.ValidatorAddress;
             var priorSynced = Globals.IsChainSynced;

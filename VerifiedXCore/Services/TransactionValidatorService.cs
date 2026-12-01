@@ -4111,6 +4111,10 @@ namespace VerifiedXCore.Services
                     // that bridge exits are paid from (plan 8.8).
                     if (Bitcoin.Attestation.BtcVaultKeys.CannotSignRefusal(lockScState?.SmartContractUID ?? scUID) is { } cannotSign)
                         return (txResult, cannotSign);
+                    // From BridgeVaultKeyFloorHeight (in admission, the block it would enter) a vault backs vBTC.b only while its
+                    // key signs with the re-key count and is not due for replacement.
+                    if (Bitcoin.Attestation.BtcVaultKeys.BridgeLockKeyRefusal(lockScState?.SmartContractUID ?? scUID, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight) is { } weakKey)
+                        return (txResult, weakKey);
 
                     if (txRequest.FromAddress != txRequest.ToAddress)
                         return (txResult, "Bridge lock must be a self-transaction (from == to).");
