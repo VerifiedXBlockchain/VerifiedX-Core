@@ -624,6 +624,17 @@ namespace VerifiedXCore
         public const long ExitPartRefundTestnetHeight = 261_100L;
 
         /// <summary>
+        /// A bridge exit applied at or after this height is named to its vaults' signers by its whole burn id
+        /// ("btcexit_{burn id}_{vault}"); an earlier one keeps the burn's first 16 characters, which two burns can share
+        /// (BtcWithdrawals.ExitSigningReference). No block or transaction changes meaning, but a signer gives a share only
+        /// for the exact reference, so an exit from this height is signed only by key holders that run this rule: set it
+        /// once enough of them do. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeExitFullReferenceHeight = long.MaxValue;
+        public const long BridgeExitFullReferenceTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

@@ -99,10 +99,11 @@ namespace VerifiedXCore.Bitcoin.Models
             if (string.Equals(r, reference.Trim(), StringComparison.OrdinalIgnoreCase)) return true;
             var exit = FROST.FrostSigningAuthorization.BtcExitPrefix;
             if (!r.StartsWith(exit, StringComparison.OrdinalIgnoreCase) || !reference.Trim().StartsWith(exit, StringComparison.OrdinalIgnoreCase)) return false;
-            // A bridge exit is named by its burn hash's prefix (the vault is the record's own): prefixes of one hash overlap.
-            var a = ExitBurnPart(r);
-            var b = ExitBurnPart(reference.Trim());
-            return a.Length > 0 && b.Length > 0 && (a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal));
+            // A bridge exit is named by its burn hash or a prefix of it (the vault is the record's own), and for one of
+            // several burns in a transaction by its position too: prefixes of one hash overlap, at the same position.
+            var (a, aPosition) = Services.BaseBridgeService.SplitBurnId(ExitBurnPart(r));
+            var (b, bPosition) = Services.BaseBridgeService.SplitBurnId(ExitBurnPart(reference.Trim()));
+            return a.Length > 0 && b.Length > 0 && aPosition == bPosition && (a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal));
         }
 
         private static string ExitBurnPart(string reference)
