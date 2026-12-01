@@ -385,17 +385,20 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// A request answered "busy" (503: the session's lock was held past the validator's wait) is asked again twice
         /// before the answer counts against the validator: requests anyone can send can hold that lock a while (fifth
-        /// review, round 16).
+        /// review, round 16). The tries share one deadline, the client's limit for a single request: a validator that
+        /// answered "busy" just inside that limit each time was otherwise waited for three times over, and one that stays
+        /// inside it is never the one left out.
         /// </summary>
-        private static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3)
+        internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3)
         {
+            using var deadline = new CancellationTokenSource(client.Timeout);
             for (var i = 1; ; i++)
             {
                 using var request = make();
-                var response = await client.SendAsync(request);
+                var response = await client.SendAsync(request, deadline.Token);
                 if (response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable || i >= tries) return response;
                 response.Dispose();
-                await Task.Delay(TimeSpan.FromSeconds(2));
+                await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
             }
         }
 
