@@ -121,8 +121,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.BridgeBurnRefundHeight);
             Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.ExitMinPayoutHeight);
             Assert.Equal(Globals.CustomTestNetLateRulesHeight, Globals.ExitPartRefundHeight);
-            // The whole-burn exit reference is a signers' switch: unset until the release that sets it from Marigold's tip.
-            Assert.Equal(long.MaxValue, Globals.BridgeExitFullReferenceHeight);
+            // Added after Marigold passed the late rules' tip: from a later block again.
+            Assert.Equal(60_000L, Globals.CustomTestNetDecemberRulesHeight);
+            Assert.True(Globals.CustomTestNetDecemberRulesHeight > Globals.CustomTestNetLateRulesHeight);
+            Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.BridgeExitFullReferenceHeight);
             Assert.True(Globals.CustomTestNetInputRulesHeight > Globals.CustomTestNetRulesHeight, "rules added while Marigold runs start after its tip, not at 401");
             Assert.True(Globals.CustomTestNetLateRulesHeight > Globals.CustomTestNetInputRulesHeight, "rules added after Marigold passed 8,500 start after its tip then");
             // The Base casters' catch-up rule is judged at epoch boundaries: its own height, on one, past the late rules.

@@ -144,6 +144,13 @@ namespace VerifiedXCore
         public const long CustomTestNetLateRulesHeight = 30_000;
 
         /// <summary>
+        /// Rules added once Marigold had passed <see cref="CustomTestNetLateRulesHeight"/> take effect from this block, for the
+        /// same reason: a rule dated before the tip would judge blocks mined before the nodes ran it. Set on 2026-12-01 with
+        /// Marigold's tip at 51,143, room to upgrade every Marigold node first.
+        /// </summary>
+        public const long CustomTestNetDecemberRulesHeight = 60_000;
+
+        /// <summary>
         /// <see cref="BaseCasterCatchUpHeight"/> on the live testnet: unset until the release that carries it, then the first
         /// epoch boundary (a multiple of 7,200) a couple of days past the tip, so the contract's signers upgrade first.
         /// </summary>
@@ -241,6 +248,7 @@ namespace VerifiedXCore
             Globals.BridgeBurnRefundHeight = CustomTestNetLateRulesHeight;
             Globals.ExitMinPayoutHeight = CustomTestNetLateRulesHeight;
             Globals.ExitPartRefundHeight = CustomTestNetLateRulesHeight;
+            Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;
