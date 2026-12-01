@@ -186,9 +186,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Derive AES-256 encryption key from the validator's VFX private key.
-        /// Key = HMAC-SHA256(the key's 32-byte value, "frost-key-backup-v1"). The value is read as the shielded wallet reads
-        /// it (<see cref="VerifiedXCore.Privacy.ShieldedHdDerivation.NormalizeAccountKey"/>), so one private key gives one
-        /// backup key however its account spells it: an HD account stores "00" before the hex, an imported key does not.
+        /// Key = HMAC-SHA256(the key's 32-byte value, "frost-key-backup-v1"). The value is the scalar the node signs with,
+        /// as an export writes it (<see cref="VerifiedXCore.Utilities.KeyParsing.CanonicalKeyHexFromStored"/>), so one
+        /// private key gives one backup key however its account spells it: an HD account stores "00" before the hex, an
+        /// imported key does not, and an account an older wallet mis-imported stores a negative number that its export
+        /// writes reduced.
         /// </summary>
         private static byte[]? DeriveEncryptionKey(string validatorAddress)
         {
@@ -230,6 +232,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     spellings.Add("00" + Convert.ToHexString(value).ToLowerInvariant());
                     spellings.Add("00" + Convert.ToHexString(value.SkipWhile(b => b == 0).ToArray()).ToLowerInvariant());
                     spellings.Add("00" + bigIntegerHex);
+                    // An account an older wallet mis-imported stores its secret as a negative number (the key's value
+                    // less the curve order); exported and imported again it is stored as the value.
+                    var curveOrder = VerifiedXCore.Utilities.KeyParsing.CurveOrder;
+                    spellings.Add((new BigInteger(value, isUnsigned: true, isBigEndian: true) - curveOrder).ToString("x"));
                 }
                 foreach (var spelling in spellings)
                 {
@@ -256,15 +262,16 @@ namespace VerifiedXCore.Bitcoin.Services
             return hmac.ComputeHash(Encoding.UTF8.GetBytes(EncryptionKeyDomain));
         }
 
-        /// <summary>The private key's value as 32 big-endian bytes, whatever the spelling of its hex.</summary>
+        /// <summary>
+        /// The private key's value as 32 big-endian bytes, whatever the spelling of its hex: the stored hex read as the
+        /// node reads it to sign (a signed number), reduced into [1, n-1].
+        /// </summary>
         private static byte[] AccountKeyValue(string privateKeyHex)
         {
             var hex = privateKeyHex.Trim();
             if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
                 hex = hex.Substring(2);
-            if (hex.Length % 2 != 0)
-                hex = "0" + hex;
-            return VerifiedXCore.Privacy.ShieldedHdDerivation.NormalizeAccountKey(Convert.FromHexString(hex));
+            return Convert.FromHexString(VerifiedXCore.Utilities.KeyParsing.CanonicalKeyHexFromStored(hex));
         }
 
         /// <summary>Marks a blob written with a random nonce: <c>v2:</c> then base64 of nonce, tag and ciphertext.</summary>

@@ -198,6 +198,32 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task An_account_an_older_wallet_mis_imported_recovers_its_backups_after_it_is_exported_and_imported_again()
+        {
+            // An older wallet read a 64-digit key with a top digit of 8 or more as a negative number, and stored it so.
+            var typed = ImportedSpelling(KeyOfShape("topbit")).Substring(1);   // the 64 digits as a user typed them
+            var misImported = new PrivateKey("secp256k1", VerifiedXCore.Utilities.KeyParsing.ParseLegacy(typed));
+            Assert.True(misImported.secret.Sign < 0);
+            var stored = misImported.secret.ToString("x");
+            CreateAccount(misImported, stored);
+            var before = WrittenBeforeThisBuild(stored, "vault-old:1", Share("vault-old:1", _me));
+            var now = WrittenNow("vault-new:2");
+
+            // Exported as the key it signs with, and imported again: the same address, the key stored as its value.
+            var exported = VerifiedXCore.Utilities.KeyParsing.CanonicalKeyHexFromStored(stored);
+            Assert.True(VerifiedXCore.Utilities.KeyParsing.TryParseExternalPrivateKeyHex(exported, out var scalar, out _));
+            var reimported = new PrivateKey("secp256k1", scalar);
+            Assert.Equal(_me, AccountData.GetHumanAddress("04" + Convert.ToHexString(reimported.publicKey().toString()).ToLowerInvariant()));
+            ReimportAs(reimported.secret.ToString("x"));
+
+            var result = await RecoverFromPeersHolding(before, now);
+
+            Assert.Equal(2, result.Restored);
+            Assert.Equal("kp-vault-old:1", FrostValidatorKeyStore.GetKeyPackage("vault-old:1", _me)!.KeyPackage);
+            Assert.Equal("kp-vault-new:2", FrostValidatorKeyStore.GetKeyPackage("vault-new:2", _me)!.KeyPackage);
+        }
+
+        [Fact]
         public async Task A_backup_written_under_another_private_key_is_not_opened_whatever_the_spelling()
         {
             var mine = KeyOfShape("long");
