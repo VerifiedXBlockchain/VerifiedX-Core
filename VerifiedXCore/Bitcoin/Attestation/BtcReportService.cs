@@ -202,10 +202,41 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return;
             }
 
-            await client.RunOnceAsync(ct);
-            await StepAsync(client, GossipOverHttpAsync, ct);
+            await PassThenStepAsync(client, GossipOverHttpAsync, ct);
             Status.BitcoinPeers = client.PeerCount;
             Status.BitcoinProblem = client.LastProblem;
+        }
+
+        /// <summary>How long a tick waits for the Bitcoin pass before it goes on to the report work with the view it has.</summary>
+        internal static TimeSpan BitcoinPassWait = TimeSpan.FromSeconds(20);
+
+        private static Task? _bitcoinPass;
+        private static BtcLightClient? _bitcoinPassClient;
+
+        /// <summary>
+        /// The Bitcoin pass (peers, headers, wanted blocks), then the report work. The pass asks its sources one after
+        /// another, each with a limit of its own (10 seconds a connect, 30 a header source, 60 a block), and the report work
+        /// came only after all of it: slow sources kept this validator from planning, signing and submitting for minutes.
+        /// The pass now runs to its own end, never two at once on a client, and a tick waits for it only so long before
+        /// the report work goes on with what Bitcoin has shown so far. Nothing the pass has begun is cut short.
+        /// </summary>
+        internal static async Task PassThenStepAsync(BtcLightClient client, Func<BtcReport, string, BtcReportSignature?, CancellationToken, Task> gossip, CancellationToken ct)
+        {
+            var pass = _bitcoinPass;
+            if (pass == null || pass.IsCompleted || !ReferenceEquals(_bitcoinPassClient, client))
+            {
+                // A pass an earlier tick stopped waiting for, which then failed: its error is said here, once.
+                if (pass is { IsFaulted: true })
+                    ErrorLogUtility.LogError($"Bitcoin pass: {pass.Exception?.GetBaseException()}", "BtcReportService.PassThenStepAsync()");
+                pass = _bitcoinPass = client.RunOnceAsync(ct);
+                _bitcoinPassClient = client;
+            }
+            if (await Task.WhenAny(pass, Task.Delay(BitcoinPassWait, ct)) == pass)
+            {
+                _bitcoinPass = null;
+                await pass;                                                          // a pass that failed fails the tick, as before
+            }
+            await StepAsync(client, gossip, ct);
         }
 
         /// <summary>
