@@ -312,6 +312,43 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A report is planned from many reads of the view, and the Bitcoin pass may be running beside the plan. While a
+        /// reader holds the view still, the pass adds no header to it (so cannot move it to another branch between two
+        /// reads); it adds them when the reader is done.
+        /// </summary>
+        [Fact]
+        public async Task WhileAReaderHoldsTheViewStill_ThePassAddsNoHeader()
+        {
+            await Start();
+            using var client = NewClient(new[] { new Source("10.9.0.1:8333", () => _btc) });
+            await client.RunOnceAsync(CancellationToken.None);
+            var held = client.TipHeight;
+            _btc.MineEmpty(3);
+
+            var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reader = Task.Run(() => ((IBtcStableView)client).ReadStable(() =>
+            {
+                var first = client.TipHeight;
+                reading.SetResult();
+                done.Task.Wait();
+                return (First: first, Last: client.TipHeight, Tip: client.HeaderAt(client.TipHeight)!.Hash);
+            }));
+            await reading.Task;
+            var pass = Task.Run(() => client.RunOnceAsync(CancellationToken.None));
+            await Task.Delay(500);
+            Assert.False(pass.IsCompleted);                                           // it has the headers and waits to add them
+            Assert.Equal(held, client.TipHeight);
+            done.SetResult();
+
+            var read = await reader;
+            Assert.Equal(held, read.First);
+            Assert.Equal(held, read.Last);                                            // one chain from the first read to the last
+            await pass;
+            Assert.Equal(_btc.Tip, client.TipHeight);
+        }
+
+        /// <summary>
         /// A peer that answers headers but never delivers blocks was never dropped: each wanted block waited on it a
         /// minute before anyone else was asked, on every pass (fifth review, round 22). Two misses running drop it.
         /// </summary>

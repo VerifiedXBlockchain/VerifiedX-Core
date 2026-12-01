@@ -218,7 +218,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// another, each with a limit of its own (10 seconds a connect, 30 a header source, 60 a block), and the report work
         /// came only after all of it: slow sources kept this validator from planning, signing and submitting for minutes.
         /// The pass now runs to its own end, never two at once on a client, and a tick waits for it only so long before
-        /// the report work goes on with what Bitcoin has shown so far. Nothing the pass has begun is cut short.
+        /// the report work goes on with what Bitcoin has shown so far. Nothing the pass has begun is cut short. A plan made
+        /// while the pass runs holds the view still (IBtcStableView), so the pass adds no header in the middle of it.
         /// </summary>
         internal static async Task PassThenStepAsync(BtcLightClient client, Func<BtcReport, string, BtcReportSignature?, CancellationToken, Task> gossip, CancellationToken ct)
         {
@@ -269,7 +270,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // The plan reads state; a block being applied meanwhile would show it half a block.
             if (Globals.TreisUpdating) return;
-            var plan = Planner.Plan(view, tip);
+            // And it reads Bitcoin many times over. The Bitcoin pass may still be running beside this (PassThenStepAsync):
+            // the view is held still for the plan, so its reads are all of one chain.
+            var plan = view is IBtcStableView stable ? stable.ReadStable(() => Planner.Plan(view, tip)) : Planner.Plan(view, tip);
             if (Globals.TreisUpdating || (Globals.LastBlock?.Height ?? 0) != tip)
             {
                 // Only this plan is dropped. The planner's memo (blocks found empty, and how far the backfill sweep has
