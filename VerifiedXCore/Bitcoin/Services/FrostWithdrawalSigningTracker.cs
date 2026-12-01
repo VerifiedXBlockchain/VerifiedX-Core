@@ -76,6 +76,30 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static int MaxRecords = 4_096;
 
+        /// <summary>Held while a record is made or records are dropped to make room: the count is checked and changed by one at a time.</summary>
+        private static readonly object CapacityLock = new();
+
+        /// <summary>
+        /// Runs <paramref name="body"/> under the lock of the record held for <paramref name="key"/>, made if there is none.
+        /// A record dropped to make room is dropped under its own lock, so one taken here is still the one held once its lock
+        /// is had; if it was dropped first, the one held now (or a new one) is taken instead.
+        /// </summary>
+        private static T WithRecord<T>(string key, string scUID, string withdrawalRequestHash, Func<WithdrawalRecord, T> body)
+        {
+            while (true)
+            {
+                var record = _withdrawals.GetOrAdd(key, _ => new WithdrawalRecord { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash });
+                lock (record.Lock)
+                {
+                    if (!_withdrawals.TryGetValue(key, out var held) || !ReferenceEquals(held, record)) continue;
+                    return body(record);
+                }
+            }
+        }
+
+        private static void WithRecord(string key, string scUID, string withdrawalRequestHash, Action<WithdrawalRecord> body) =>
+            WithRecord(key, scUID, withdrawalRequestHash, record => { body(record); return 0; });
+
         public const string NoRoomReason = "This validator holds as many signing records as it keeps, each for a payment still being signed; try again later";
 
         /// <summary>Marker in a refusal caused by a pin; FrostStartup then runs the on-chain release and reclaim checks.</summary>
@@ -270,23 +294,32 @@ namespace VerifiedXCore.Bitcoin.Services
                 return (false, string.Empty); // Non-withdrawal signing, allow (nothing to record)
 
             var key = BuildKey(scUID, withdrawalRequestHash, transactionScope);
-            if (!_withdrawals.ContainsKey(key) && _withdrawals.Count >= MaxRecords && MakeRoom(TimeUtil.GetTime()) == 0 && _withdrawals.Count >= MaxRecords)
-                return (true, NoRoomReason);
-            var made = false;
-            var record = _withdrawals.GetOrAdd(key, _ => { made = true; return new WithdrawalRecord { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash }; });
-            lock (record.Lock) // re-entered by the two calls below (Monitor is re-entrant on this thread)
+            // A start is what makes a record. New ones are made one at a time, so the count is a ceiling.
+            WithdrawalRecord? made = null;
+            if (!_withdrawals.ContainsKey(key))
+                lock (CapacityLock)
+                {
+                    if (!_withdrawals.ContainsKey(key))
+                    {
+                        if (_withdrawals.Count >= MaxRecords && MakeRoom(TimeUtil.GetTime()) == 0 && _withdrawals.Count >= MaxRecords)
+                            return (true, NoRoomReason);
+                        made = new WithdrawalRecord { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash };
+                        if (!_withdrawals.TryAdd(key, made)) made = null;
+                    }
+                }
+            return WithRecord(key, scUID, withdrawalRequestHash, record => // re-entered by the two calls below (Monitor is re-entrant on this thread)
             {
                 var (blocked, reason) = CheckWithdrawalSigning(scUID, withdrawalRequestHash, inputIndex, messageHash, allInputSighashes, txInputOutpoints, reclaimablePins, transactionScope);
                 if (blocked)
                 {
                     // A refused start records nothing, and leaves no empty record behind it either.
-                    if (made && record.Inputs.Count == 0 && record.PinnedSighashes == null)
+                    if (ReferenceEquals(made, record) && record.Inputs.Count == 0 && record.PinnedSighashes == null)
                         _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record));
                     return (true, reason);
                 }
                 RecordSigningStarted(scUID, withdrawalRequestHash, sessionId, inputIndex, messageHash, allInputSighashes, transactionScope, leaderAddress, btcTxId);
                 return (false, string.Empty);
-            }
+            });
         }
 
         /// <summary>
@@ -335,13 +368,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
 
             var key = BuildKey(scUID, withdrawalRequestHash, transactionScope);
-            var record = _withdrawals.GetOrAdd(key, _ => new WithdrawalRecord
-            {
-                ScUID = scUID,
-                WithdrawalRequestHash = withdrawalRequestHash
-            });
-
-            lock (record.Lock)
+            WithRecord(key, scUID, withdrawalRequestHash, record =>
             {
                 record.LastActivity = TimeUtil.GetTime();
 
@@ -377,7 +404,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         SessionByLeader = string.IsNullOrEmpty(transactionScope) ? null : new Dictionary<string, string>(StringComparer.Ordinal) { [leaderAddress ?? sessionId] = sessionId },
                     };
                 }
-            }
+            });
 
             LogUtility.Log($"[FROST Dedup] Recorded signing STARTED for withdrawal {withdrawalRequestHash} input {inputIndex} on contract {scUID}, session {sessionId}",
                 "FrostWithdrawalSigningTracker.RecordSigningStarted");
@@ -398,13 +425,7 @@ namespace VerifiedXCore.Bitcoin.Services
             try { FrostSignedWithdrawalEvidence.Record(scUID, withdrawalRequestHash, btcTxId, txInputOutpoints); } catch { }
 
             var key = BuildKey(scUID, withdrawalRequestHash, transactionScope);
-            var record = _withdrawals.GetOrAdd(key, _ => new WithdrawalRecord
-            {
-                ScUID = scUID,
-                WithdrawalRequestHash = withdrawalRequestHash
-            });
-
-            lock (record.Lock)
+            WithRecord(key, scUID, withdrawalRequestHash, record =>
             {
                 record.LastActivity = TimeUtil.GetTime();
                 if (string.IsNullOrEmpty(record.BtcTxId) && !string.IsNullOrWhiteSpace(btcTxId))
@@ -416,7 +437,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     State = SigningState.Signed,
                     Timestamp = TimeUtil.GetTime()
                 };
-            }
+            });
 
             // Contract-level pin: my key share is now out for this transaction; until it is observed
             // on-chain (confirmed or conflicted away) the rules in CheckWithdrawalSigning apply.
@@ -513,13 +534,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
 
             var key = BuildKey(scUID, withdrawalRequestHash, transactionScope);
-            var record = _withdrawals.GetOrAdd(key, _ => new WithdrawalRecord
-            {
-                ScUID = scUID,
-                WithdrawalRequestHash = withdrawalRequestHash
-            });
-
-            lock (record.Lock)
+            WithRecord(key, scUID, withdrawalRequestHash, record =>
             {
                 record.LastActivity = TimeUtil.GetTime();
 
@@ -557,7 +572,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         Timestamp = TimeUtil.GetTime()
                     };
                 }
-            }
+            });
 
             LogUtility.Log($"[FROST Dedup] Recorded signing FAILED for withdrawal {withdrawalRequestHash} input {inputIndex} on contract {scUID}, session {sessionId}",
                 "FrostWithdrawalSigningTracker.RecordSigningFailed");
@@ -686,37 +701,56 @@ namespace VerifiedXCore.Bitcoin.Services
             paymentFinished ??= PaymentFinishedOnChain;
             var dropped = 0;
             bool Over() => _withdrawals.Count >= MaxRecords;
-            bool Spare(WithdrawalRecord r)
+            bool Spare(WithdrawalRecord r) => r.Inputs.Values.All(i => i.State == SigningState.Failed
+                || (i.State == SigningState.InProgress && now - i.Timestamp > IN_PROGRESS_STALE_SECONDS));
+            // Whether a record may go is judged and acted on under its own lock: a start or a share recorded meanwhile waits,
+            // and then finds the record gone and takes a new one (WithRecord).
+            bool DropIf(string key, WithdrawalRecord record, Func<WithdrawalRecord, bool> mayGo)
             {
-                lock (r.Lock)
-                    return r.Inputs.Values.All(i => i.State == SigningState.Failed
-                        || (i.State == SigningState.InProgress && now - i.Timestamp > IN_PROGRESS_STALE_SECONDS));
+                lock (record.Lock)
+                    return mayGo(record) && _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record));
             }
-            foreach (var (key, record) in _withdrawals.ToArray())
+            lock (CapacityLock)
             {
-                if (!Over()) break;
-                bool finished;
-                try { finished = paymentFinished(record.ScUID, record.WithdrawalRequestHash); } catch { finished = false; }
-                if (finished && _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record))) dropped++;
-            }
-            foreach (var (key, record) in _withdrawals.ToArray().OrderBy(kv => kv.Value.LastActivity))
-            {
-                if (!Over()) break;
-                if (Spare(record) && _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record))) dropped++;
+                foreach (var (key, record) in _withdrawals.ToArray())
+                {
+                    if (!Over()) break;
+                    bool finished;
+                    try { finished = paymentFinished(record.ScUID, record.WithdrawalRequestHash); } catch { finished = false; }
+                    if (finished && DropIf(key, record, _ => true)) dropped++;
+                }
+                foreach (var (key, record) in _withdrawals.ToArray().OrderBy(kv => kv.Value.LastActivity))
+                {
+                    if (!Over()) break;
+                    if (DropIf(key, record, Spare)) dropped++;
+                }
             }
             if (dropped > 0)
                 LogUtility.Log($"[FROST Dedup] Made room among the signing records: {dropped} dropped, {_withdrawals.Count} kept", "FrostWithdrawalSigningTracker.MakeRoom");
             return dropped;
         }
 
-        /// <summary>The chain has finished this withdrawal: completed, cancelled, or its cancellation approved.</summary>
+        /// <summary>
+        /// The chain has finished this payment: a withdrawal completed, cancelled, or its cancellation approved; a bridge
+        /// exit complete; a sweep (or a watched vault's withdrawal row) closed. A payment the chain no longer names is not
+        /// taken as finished.
+        /// </summary>
         private static bool PaymentFinishedOnChain(string scUID, string withdrawalRequestHash)
         {
             var vault = VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.VaultOf(scUID);
+            if (withdrawalRequestHash.StartsWith(VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase))
+                return VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.ResolveBtcExitForContract(withdrawalRequestHash, vault).Exit is { IsComplete: true };
+            if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.IsSweepReference(withdrawalRequestHash))
+                return VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Withdrawal(withdrawalRequestHash) is { } sweep && Closed(sweep.State);
+            if (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Withdrawal(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RefOf(withdrawalRequestHash, vault)) is { } watched && Closed(watched.State))
+                return true;
             if (VBTCWithdrawalCancellation.GetCancellationsFor(withdrawalRequestHash, vault).Any(c => c.IsProcessed && c.IsApproved)) return true;
             var row = VBTCWithdrawalRequest.GetByTransactionHash(withdrawalRequestHash, vault);
             return row != null && (row.IsCompleted || row.Status == VBTCWithdrawalStatus.Completed || row.Status == VBTCWithdrawalStatus.Cancelled);
         }
+
+        private static bool Closed(VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState state) =>
+            state != VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting && state != VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned;
 
         /// <summary>How many signing records this validator holds.</summary>
         internal static int RecordCount => _withdrawals.Count;

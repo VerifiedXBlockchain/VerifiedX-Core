@@ -67,6 +67,24 @@ namespace VerifiedXCore.Tests
             Assert.False(Start("sixth").Blocked);
         }
 
+        /// <summary>Starts for different payments at once: the records made never pass the limit.</summary>
+        [Fact]
+        public void Starts_at_once_never_make_more_records_than_the_limit()
+        {
+            System.Threading.Tasks.Parallel.For(0, 64, i => Start("parallel-" + i));
+            Assert.Equal(4, FrostWithdrawalSigningTracker.RecordCount);
+
+            // A record dropped to make room is taken afresh by the next start for its payment, which then records as before.
+            FrostWithdrawalSigningTracker.ResetForTests();
+            Assert.False(Start("dropped").Blocked);
+            FrostWithdrawalSigningTracker.RecordSigningFailed(Vault, "dropped", "session-dropped", 0);
+            for (var i = 0; i < 3; i++) Assert.False(Start("other-" + i).Blocked);
+            Assert.False(Start("newcomer").Blocked);                                     // the failed one gave way
+            Assert.Equal(4, FrostWithdrawalSigningTracker.RecordCount);
+            FrostWithdrawalSigningTracker.RecordSigningCompleted(Vault, "newcomer", "session-newcomer", 0, "aa11");
+            Assert.True(Start("newcomer", "bb22").Blocked);                              // its signed input holds
+        }
+
         [Fact]
         public void A_refused_start_leaves_no_record_behind()
         {

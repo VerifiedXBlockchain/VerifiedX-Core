@@ -4186,12 +4186,19 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
 
             _reclaimCache[cacheKey] = (now, result.Item1, result.Item2);
-            if (_reclaimCache.Count > ReclaimCacheSweepAt) PruneReclaimCache(now);
+            // Past the mark, the old answers are swept at most once a cache period: while every answer held is still
+            // fresh a sweep finds nothing, and running one on every answer would scan the whole cache each time.
+            if (_reclaimCache.Count > ReclaimCacheSweepAt && now - Interlocked.Read(ref _lastReclaimSweep) >= RECLAIM_CACHE_SECONDS)
+            {
+                Interlocked.Exchange(ref _lastReclaimSweep, now);
+                PruneReclaimCache(now);
+            }
             return result;
         }
 
         /// <summary>Past this many answers the old ones are swept at once, not only by the cleanup loop.</summary>
         private const int ReclaimCacheSweepAt = 1_024;
+        private static long _lastReclaimSweep;
 
         /// <summary>
         /// Drops the answers too old to be used (a read takes one only within <see cref="RECLAIM_CACHE_SECONDS"/>), so no
