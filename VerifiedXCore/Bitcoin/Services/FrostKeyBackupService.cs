@@ -25,7 +25,12 @@ namespace VerifiedXCore.Bitcoin.Services
     /// </summary>
     public static class FrostKeyBackupService
     {
-        private static readonly HttpClient _backupHttpClient = VerifiedXCore.Bitcoin.FROST.FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(15));
+        // A store or check is answered with a few fields; a recovery's answer is read as a stream, to its own limit.
+        private static HttpClient _backupHttpClient = VerifiedXCore.Bitcoin.FROST.FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(15),
+            VerifiedXCore.Bitcoin.FROST.FrostPeerHttp.ShortAnswerBytes);
+
+        /// <summary>Tests only: the client the backup requests go through.</summary>
+        internal static HttpClient BackupHttpForTests { get => _backupHttpClient; set => _backupHttpClient = value; }
 
         /// <summary>Maximum encrypted blob size (16 KB — generous for ~1-2 KB actual data)</summary>
         private const int MAX_BLOB_SIZE = 16 * 1024;
