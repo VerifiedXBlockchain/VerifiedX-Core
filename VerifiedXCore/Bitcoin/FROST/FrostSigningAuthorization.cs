@@ -382,6 +382,18 @@ namespace VerifiedXCore.Bitcoin.FROST
             return NodeNotAtNetworkHeight();
         }
 
+        /// <summary>
+        /// Why this validator opens no signing session now, for a vault of any kind, or null. A Bitcoin transaction it
+        /// helps sign is final, and what it signs for (a pinned withdrawal, an exit's part, a sweep, a request) is read
+        /// from its own chain, which is not: an automatic rewind onto the majority's branch has no depth limit, and takes
+        /// the record with it while the signature stays. So a session is opened only by a node that would also sign a
+        /// mint on Base (<see cref="Services.BaseBridgeAttestationService.NotReadyToAttest"/>): at the network's height,
+        /// not stalled, and not holding another chain than the majority of its peers. A signer of a watched vault used to
+        /// give its share in any of those states. Judged when a session is opened only: a session already open keeps
+        /// <see cref="NotAtNetworkHeightToSign"/> for its share, because a share refused at Round 2 fails the whole ceremony.
+        /// </summary>
+        public static string? NotReadyToStartSigning() => Services.BaseBridgeAttestationService.NotReadyToAttest();
+
         /// <summary>Why this node is not at the network's height (see <see cref="NotAtNetworkHeightToSign"/>), or null.</summary>
         public static string? NodeNotAtNetworkHeight()
         {
