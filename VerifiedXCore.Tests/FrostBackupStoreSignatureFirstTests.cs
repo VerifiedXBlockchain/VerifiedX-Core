@@ -102,15 +102,26 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private async Task<(HttpStatusCode Status, string Body)> StoreAsync(bool signedByOwner, string vault = Vault)
+        /// <summary>A store request signed by its owner, by another key, or carrying a signature that is no signature at all.</summary>
+        public enum Signer { Owner, AnotherKey, Malformed }
+
+        private Task<(HttpStatusCode Status, string Body)> StoreAsync(bool signedByOwner, string vault = Vault) =>
+            StoreAsync(signedByOwner ? Signer.Owner : Signer.Malformed, vault);
+
+        private async Task<(HttpStatusCode Status, string Body)> StoreAsync(Signer signer, string vault = Vault)
         {
             var timestamp = TimeUtil.GetTime();
             var blob = FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(new byte[200]);
             var hash = new string('a', 64);
             var message = FrostKeyBackupService.BuildStoreSignMessage(_owner, vault, timestamp, 1, GroupKey, hash, blob);
-            var signature = signedByOwner
-                ? SignatureService.CreateSignature(message, _ownerKey, _ownerPub)
-                : SignatureService.CreateSignature(message, new PrivateKey("secp256k1"), _ownerPub); // not the owner's signature
+            var other = new PrivateKey("secp256k1");
+            var signature = signer switch
+            {
+                Signer.Owner => SignatureService.CreateSignature(message, _ownerKey, _ownerPub),
+                // A well-formed signature over the same message by another key, with that key's public key.
+                Signer.AnotherKey => SignatureService.CreateSignature(message, other, "04" + Convert.ToHexString(other.publicKey().toString()).ToLowerInvariant()),
+                _ => "not-a-signature",
+            };
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
             var body = JsonConvert.SerializeObject(new
             {
@@ -121,10 +132,12 @@ namespace VerifiedXCore.Tests
             return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
         }
 
-        [Fact]
-        public async Task A_store_request_without_its_owners_signature_is_refused_before_any_contract_runs()
+        [Theory]
+        [InlineData(Signer.AnotherKey)]
+        [InlineData(Signer.Malformed)]
+        public async Task A_store_request_without_its_owners_signature_is_refused_before_any_contract_runs(Signer signer)
         {
-            var (status, body) = await StoreAsync(signedByOwner: false);
+            var (status, body) = await StoreAsync(signer);
 
             Assert.Equal(HttpStatusCode.Forbidden, status);
             Assert.Contains("Invalid signature", body);
