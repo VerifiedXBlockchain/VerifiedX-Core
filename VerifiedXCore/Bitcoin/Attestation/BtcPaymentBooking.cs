@@ -32,6 +32,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [JsonProperty(Order = 3)] public string Txid { get; set; } = "";
         /// <summary>The withdrawal request the payment was made for: the requester's own signed transaction, as JSON.</summary>
         [JsonProperty(Order = 4)] public string Request { get; set; } = "";
+        /// <summary>
+        /// The paying key's holders' word that they signed this payment for this request (<see cref="BtcPaymentBookingAttest"/>):
+        /// as many as the key signs with. A request's own timestamp is the requester's to choose, so it alone cannot show
+        /// which request a payment was for.
+        /// </summary>
+        [JsonProperty(Order = 5)] public List<Attestation> Attestations { get; set; } = new();
+
+        public sealed class Attestation
+        {
+            [JsonProperty(Order = 1)] public string ValidatorAddress { get; set; } = "";
+            [JsonProperty(Order = 2)] public string Signature { get; set; } = "";
+        }
 
         private static readonly JsonSerializerSettings Canonical = new()
         {
@@ -66,9 +78,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string PaymentId => VaultPaymentRow.IdOf(Txid, ContractUID);
 
         /// <summary>A booking of <paramref name="request"/> by the payment <paramref name="txid"/> of <paramref name="scUID"/>, as a transaction.</summary>
-        public static Transaction Create(Transaction request, string scUID, string txid) =>
+        public static Transaction Create(Transaction request, string scUID, string txid, IEnumerable<Attestation>? attestations = null) =>
             BtcAttestTxValidator.Create(TransactionType.VBTC_V2_PAYMENT_BOOKED,
-                new BtcPaymentBooking { ContractUID = scUID, Txid = txid, Request = JsonConvert.SerializeObject(request) }.ToCanonicalJson());
+                new BtcPaymentBooking { ContractUID = scUID, Txid = txid, Request = JsonConvert.SerializeObject(request), Attestations = (attestations ?? Enumerable.Empty<Attestation>()).ToList() }.ToCanonicalJson());
+
+        /// <summary>The hash of the request a booking carries, or null when it does not read.</summary>
+        public static string? RequestHashOf(BtcPaymentBooking booking) =>
+            ConsensusData.TryRead(booking.Request, out var token, out _) && token is JObject request ? request["Hash"]?.ToString() : null;
 
         /// <summary>What a valid booking books: the request as one vault's request, and the payment that settles it.</summary>
         public sealed class Plan
@@ -84,7 +100,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Why the booking is refused against the state it lands on (before its block at validation, the same state at
         /// apply), or null with what it books in <paramref name="plan"/>.
         /// </summary>
-        public static string? Refusal(BtcPaymentBooking booking, long vfxHeight, out Plan? plan, LiteDatabase? db = null)
+        public static string? Refusal(BtcPaymentBooking booking, long vfxHeight, out Plan? plan, LiteDatabase? db = null, bool requireAttestations = true)
         {
             plan = null;
             if (!Active(vfxHeight)) return "payment bookings are not accepted before their height";
@@ -126,6 +142,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // written afterwards to match a payment someone saw.
             if (request.Timestamp > payment.ReportTimestamp)
                 return $"withdrawal request {request.Hash} was made after payment {booking.Txid} was reported";
+            // And the paying key's holders say it was what they signed the payment for.
+            if (requireAttestations && BtcPaymentBookingAttest.Refusal(payment, request.Hash, booking.Attestations, db) is { } unvouched)
+                return unvouched;
 
             // It pays the request: its destination, the amount less what a request there now leaves for the vault's fees.
             var draft = new VaultWithdrawalRow
@@ -223,15 +242,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The kept payment of <paramref name="scUID"/> that pays <paramref name="request"/> and could book it now, if any:
-        /// what a validator holding the request after a rewind sends a booking for.
+        /// The kept payment of <paramref name="scUID"/> that pays <paramref name="request"/> and could book it once its
+        /// holders vouch for it, if any: what a validator holding the request after a rewind sends a booking for.
         /// </summary>
-        public static string? BookablePayment(Transaction request, string scUID, long vfxHeight)
+        public static VaultPaymentRow? BookablePayment(Transaction request, string scUID, long vfxHeight)
         {
             foreach (var payment in BtcAttestStore.PaymentsOf(scUID).Where(p => p.ClaimedByRef == null && !p.Dropped).OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
             {
                 var booking = new BtcPaymentBooking { ContractUID = scUID, Txid = payment.Txid, Request = JsonConvert.SerializeObject(request) };
-                if (Refusal(booking, vfxHeight, out _) == null) return payment.Txid;
+                if (Refusal(booking, vfxHeight, out _, requireAttestations: false) == null) return payment;
             }
             return null;
         }

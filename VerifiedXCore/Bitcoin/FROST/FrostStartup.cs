@@ -143,6 +143,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// is in the stored signer set of the epoch it names, so the route needs no other authentication. The answer
                 /// carries the signatures this node holds for the same report.
                 /// </summary>
+                /// <summary>
+                /// POST /frost/booking/attest - this validator's word, from its own signing record, that the vault's payment
+                /// in the body was signed for the withdrawal request in it (a payment booking carries the paying key's
+                /// threshold of these). It says nothing it did not sign, so the route needs no caller check.
+                /// </summary>
+                endpoints.MapPost("/frost/booking/attest", VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.HandleAsync);
+
                 endpoints.MapPost("/frost/btcreport/signature", async context =>
                 {
                     try

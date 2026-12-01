@@ -1,12 +1,23 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using NBitcoin;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 using BtcTx = NBitcoin.Transaction;
+using VfxBlock = VerifiedXCore.Models.Block;
 using VfxTx = VerifiedXCore.Models.Transaction;
 
 namespace VerifiedXCore.Tests
@@ -15,8 +26,9 @@ namespace VerifiedXCore.Tests
     /// A rewind deeper than the signing wait removed a withdrawal request after its Bitcoin transaction was signed. The
     /// transaction confirms and the chain keeps the payment as made for nothing open; mined again, the request books it,
     /// but only while its requester still holds what it asked for, and a requester who moved its vBTC first kept both.
-    /// From OrphanedPaymentBookingHeight a booking carries the requester's own signed request and books the payment against
-    /// it whatever it holds now, through VerifyTX and UpdateTreis.
+    /// From OrphanedPaymentBookingHeight a booking carries the requester's own signed request, and as many of the paying
+    /// key's holders' word that they signed the payment for it as the key signs with, and books the payment against that
+    /// requester whatever it holds now. Through VerifyTX, UpdateTreis and the carry.
     /// </summary>
     public partial class BtcAttest23_PaymentAttributionTests
     {
@@ -24,17 +36,37 @@ namespace VerifiedXCore.Tests
             SignedBy(_holder, Minter.Address, TransactionType.VBTC_V2_TRANSFER,
                 new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = _holder.Address, ToAddress = Minter.Address, Amount = amount });
 
+        /// <summary>The holders' word that they signed <paramref name="txid"/> of the vault for <paramref name="requestHash"/>.</summary>
+        private static List<BtcPaymentBooking.Attestation> Vouch(string vault, string txid, string requestHash, IEnumerable<V> who) =>
+            who.Select(v => new BtcPaymentBooking.Attestation
+            {
+                ValidatorAddress = v.Address,
+                Signature = SignatureService.CreateSignature(BtcPaymentBookingAttest.Message(vault, txid, requestHash), v.Key, v.Pub),
+            }).ToList();
+
+        /// <summary>A watched vault whose key the four funded validators hold (three sign), funded as the other tests' is.</summary>
+        private async Task<(string Uid, string Address, NBitcoin.Script Script)> StoredChainWithAVaultTheValidatorsHold()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await MineAndReport(Pay(vault.Script, 100_000));
+            await Mine(Transfer(vault.Uid, 0.0005M));
+            foreach (var block in AppliedBlocks) BlockchainData.GetBlocks().InsertSafe(block);
+            StateTreiStatusService.SetSynced(Tip);
+            return vault;
+        }
+
         /// <summary>The requester's request is removed by a rewind, the requester moves its vBTC away, and the signed payment confirms.</summary>
         private async Task<(string Vault, VfxTx Request, string Txid)> APaymentForARequestTheRequesterNoLongerAffords()
         {
-            var vault = await StoredChainWithAFundedVault();
+            var vault = await StoredChainWithAVaultTheValidatorsHold();
             var slot = await Snapshot();
             var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
             var signed = BtcTx.Parse(Assert.Single(Row(request, vault.Uid).Pins).TxHex, Network.Main);
 
             await Restore(slot);
             await Mine(TransferBack(vault.Uid, 0.0005M));                               // all it held on the vault, moved away
-            var (again, why) = await Verify(request, Tip + 1);
+            var (again, _) = await Verify(request, Tip + 1);
             Assert.False(again, "the request was mined again though its requester no longer holds what it asks for");
 
             await MineAndReport(signed);
@@ -50,7 +82,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 var (vault, request, txid) = await APaymentForARequestTheRequesterNoLongerAffords();
-                var booking = BtcPaymentBooking.Create(request, vault, txid);
+                var booking = BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3)));
                 Assert.Equal(0M, await Spendable(vault, _holder));
 
                 // Before the height: refused, and the owner carries the payment as before.
@@ -75,13 +107,18 @@ namespace VerifiedXCore.Tests
 
                 // Once: the request itself is refused now, and so is a second booking of it or of the payment.
                 Assert.False((await Verify(request, Tip + 1)).Item1);
-                Assert.Contains("is already on this chain", (await Verify(BtcPaymentBooking.Create(request, vault, txid), Tip + 1)).Item2);
+                Assert.Contains("is already on this chain", (await Verify(BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3))), Tip + 1)).Item2);
             }
             finally { Globals.OrphanedPaymentBookingHeight = prior; }
         }
 
+        /// <summary>
+        /// A booking names the request its paying key's holders signed for. A request someone writes afterwards to match a
+        /// payment it saw (a throwaway address, its time set back) is not vouched for, nor is one vouched by too few holders,
+        /// nor one signed by someone else.
+        /// </summary>
         [Fact]
-        public async Task ABooking_IsRefused_ForARequestNotTheRequestersOwn_OrMadeAfterThePaymentWasReported_AndOnceABlock()
+        public async Task ABooking_IsRefused_WithoutTheHoldersWord_ForAnotherRequest_OrMadeAfterThePaymentWasReported()
         {
             var prior = Globals.OrphanedPaymentBookingHeight;
             try
@@ -89,45 +126,93 @@ namespace VerifiedXCore.Tests
                 var (vault, request, txid) = await APaymentForARequestTheRequesterNoLongerAffords();
                 Globals.OrphanedPaymentBookingHeight = Tip + 1;
 
+                // Too few of the paying key's holders (three sign), or none.
+                Assert.Contains("2 of the paying key's holders", (await Verify(BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(2))), Tip + 1)).Item2);
+                Assert.Contains("0 of the paying key's holders", (await Verify(BtcPaymentBooking.Create(request, vault, txid), Tip + 1)).Item2);
+                // Others' word does not count: an outsider's signature, however many.
+                Assert.Contains("0 of the paying key's holders", (await Verify(BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, new[] { NewKey(), NewKey(), NewKey() })), Tip + 1)).Item2);
+
+                // A throwaway address's request for the same destination and amount, its time set back before the report:
+                // the holders signed the payment for the real request, so their word does not name this one.
+                var throwaway = NewKey();
+                var fake = new VfxTx
+                {
+                    Timestamp = request.Timestamp - 60, FromAddress = throwaway.Address, ToAddress = throwaway.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                    TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = 0.0003M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }),
+                };
+                fake.Build();
+                fake.Signature = SignatureService.CreateSignature(fake.Hash, throwaway.Key, throwaway.Pub);
+                Assert.Contains("0 of the paying key's holders", (await Verify(BtcPaymentBooking.Create(fake, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3))), Tip + 1)).Item2);
+
                 // Its signature is not the requester's.
                 var forged = JsonConvert.DeserializeObject<VfxTx>(JsonConvert.SerializeObject(request))!;
-                forged.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(forged.Hash, Minter.Key, Minter.Pub);
-                Assert.Contains("not signed by its requester", (await Verify(BtcPaymentBooking.Create(forged, vault, txid), Tip + 1)).Item2);
+                forged.Signature = SignatureService.CreateSignature(forged.Hash, Minter.Key, Minter.Pub);
+                Assert.Contains("not signed by its requester", (await Verify(BtcPaymentBooking.Create(forged, vault, txid, Vouch(vault, txid, forged.Hash, Signers.Take(3))), Tip + 1)).Item2);
 
-                // A request for the same destination and amount written after Bitcoin showed the payment: not what it was signed for.
+                // A request written after Bitcoin showed the payment.
                 var later = RequestTx(vault, 0.0003M);
                 later.Timestamp = BtcAttestStore.Payment(txid, vault)!.ReportTimestamp + 1;
                 later.Build();
-                later.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(later.Hash, _holder.Key, _holder.Pub);
-                Assert.Contains("was made after payment", (await Verify(BtcPaymentBooking.Create(later, vault, txid), Tip + 1)).Item2);
-
-                // A payment that does not pay the request (another amount).
-                var smaller = JsonConvert.DeserializeObject<VfxTx>(JsonConvert.SerializeObject(RequestTx(vault, 0.0001M)))!;
-                smaller.Timestamp = request.Timestamp;
-                smaller.Build();
-                smaller.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(smaller.Hash, _holder.Key, _holder.Pub);
-                Assert.Contains("does not pay withdrawal request", (await Verify(BtcPaymentBooking.Create(smaller, vault, txid), Tip + 1)).Item2);
-
-                // One booking of a payment a block.
-                var state = new BtcAttestBlockRules.State();
-                Assert.True(BtcAttestBlockRules.TryRegister(BtcPaymentBooking.Create(request, vault, txid), state).Ok);
-                Assert.Equal(BtcAttestBlockRules.OneBookingReason, BtcAttestBlockRules.TryRegister(BtcPaymentBooking.Create(request, vault, txid), state).Reason);
+                later.Signature = SignatureService.CreateSignature(later.Hash, _holder.Key, _holder.Pub);
+                Assert.Contains("was made after payment", (await Verify(BtcPaymentBooking.Create(later, vault, txid, Vouch(vault, txid, later.Hash, Signers.Take(3))), Tip + 1)).Item2);
             }
             finally { Globals.OrphanedPaymentBookingHeight = prior; }
         }
+
+        /// <summary>One booking of a payment a block, and a request is not both mined and booked in one block.</summary>
+        [Fact]
+        public async Task ABlock_BooksAPaymentOnce_AndDoesNotBothMineAndBookARequest()
+        {
+            var prior = Globals.OrphanedPaymentBookingHeight;
+            try
+            {
+                var (vault, request, txid) = await APaymentForARequestTheRequesterNoLongerAffords();
+                Globals.OrphanedPaymentBookingHeight = Tip + 1;
+                var booking = BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3)));
+                var again = BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Skip(1).Take(3)));
+
+                var state = new BtcAttestBlockRules.State();
+                Assert.True(BtcAttestBlockRules.TryRegister(booking, state).Ok);
+                Assert.Equal(BtcAttestBlockRules.OneBookingReason, BtcAttestBlockRules.TryRegister(again, state).Reason);
+                Assert.Equal(BtcAttestBlockRules.RequestOnceReason, BtcAttestBlockRules.TryRegister(request, state).Reason);
+
+                state = new BtcAttestBlockRules.State();                                 // in the other order too
+                Assert.True(BtcAttestBlockRules.TryRegister(request, state).Ok);
+                Assert.Equal(BtcAttestBlockRules.RequestOnceReason, BtcAttestBlockRules.TryRegister(booking, state).Reason);
+                // And a proposal keeps one of them.
+                Assert.Single(BtcAttestBlockRules.KeepOnePerBlock(new List<VfxTx> { booking, request, again }));
+            }
+            finally { Globals.OrphanedPaymentBookingHeight = prior; }
+        }
+
+        /// <summary>The key holders answering over HTTP, each signing its word as the validator at its address.</summary>
+        private sealed class Holders : HttpMessageHandler
+        {
+            public readonly Dictionary<string, V> At = new();
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var holder = At[request.RequestUri!.Host];
+                var asked = JObject.Parse(await request.Content!.ReadAsStringAsync(ct));
+                var signature = SignatureService.CreateSignature(BtcPaymentBookingAttest.Message((string)asked["SmartContractUID"]!, (string)asked["Txid"]!, (string)asked["RequestHash"]!), holder.Key, holder.Pub);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(new { Success = true, holder.Address, Signature = signature })) };
+            }
+        }
+
         /// <summary>
         /// The validator that signed holds the request over the rewind (SignedRequestCarry). Its requester has moved what it
-        /// held, so the request is not mined again; once Bitcoin shows the payment, the carry sends a booking of it instead,
-        /// and the booking is mined from the mempool.
+        /// held, so the request is not mined again; once Bitcoin shows the payment, the carry gathers the holders' word, sends
+        /// a booking, and keeps the request until it stands; the booking is mined from the mempool, where it is rated.
         /// </summary>
         [Fact]
-        public async Task TheCarry_BooksThePaymentOfARequestItCannotPutBack()
+        public async Task TheCarry_BooksThePaymentOfARequestItCannotPutBack_WithTheHoldersWord()
         {
             var prior = Globals.OrphanedPaymentBookingHeight;
             var priorAtHeight = VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.AtNetworkHeight;
             var priorBroadcast = VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Broadcast;
             var priorSignedFor = VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.SignedFor;
-            var sent = new System.Collections.Generic.List<VfxTx>();
+            var priorValidator = Globals.ValidatorAddress;
+            var sent = new List<VfxTx>();
             try
             {
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.AtNetworkHeight = () => true;
@@ -135,7 +220,7 @@ namespace VerifiedXCore.Tests
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.SignedFor = _ => true;          // this validator gave a share for it
                 Globals.OrphanedPaymentBookingHeight = 1;
 
-                var vault = await StoredChainWithAFundedVault();
+                var vault = await StoredChainWithAVaultTheValidatorsHold();
                 var slot = await Snapshot();
                 var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
                 var signed = BtcTx.Parse(Assert.Single(Row(request, vault.Uid).Pins).TxHex, Network.Main);
@@ -147,18 +232,45 @@ namespace VerifiedXCore.Tests
                 Assert.Empty(await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync());
 
                 await MineAndReport(signed);
+                var txid = signed.GetHash().ToString();
+                // This validator is a holder with its own record of the share; the others answer at their addresses.
+                Globals.ValidatorAddress = Signers[0].Address;
+                AccountData.GetAccounts().InsertSafe(new Account { Address = Signers[0].Address, PublicKey = Signers[0].Pub, PrivateKey = "0" + Signers[0].Key.secret.ToString("x") });
+                Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, request.Hash, txid, Array.Empty<string>()));
+                var holders = new Holders();
+                for (var i = 1; i < Signers.Count; i++)
+                {
+                    var ip = $"10.0.7.{i}";
+                    holders.At[ip] = Signers[i];
+                    BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+                    {
+                        Height = Tip + i, Hash = $"reg{i}-{Guid.NewGuid():N}",
+                        Transactions = new List<VfxTx> { new VfxTx { TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = Signers[i].Address, ToAddress = Signers[i].Address, Hash = $"reg{i}-{Guid.NewGuid():N}",
+                            Data = JsonConvert.SerializeObject(new { ValidatorAddress = Signers[i].Address, IPAddress = ip, FrostPublicKey = Signers[i].Pub, IsS3C = false }) } },
+                    });
+                }
+                await Apply(Tip + Signers.Count);                                        // the registrations are below the tip now
+                VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
+                NodeHttp.PeerHandlerForTests = holders;
+
                 var put = await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync();
                 var booking = Assert.Single(sent);
                 Assert.Equal(TransactionType.VBTC_V2_PAYMENT_BOOKED, booking.TransactionType);
                 Assert.Equal(new[] { booking.Hash }, put);
-                Assert.DoesNotContain(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Held(), h => h.TxHash == request.Hash);
+                var pooled = TransactionData.GetPool().FindOne(x => x.Hash == booking.Hash)!;
+                Assert.NotNull(pooled.TransactionRating);                                    // rated, so this node proposes it too
+                Assert.Contains(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Held(), h => h.TxHash == request.Hash); // held until it stands
 
-                await Mine(VerifiedXCore.Data.TransactionData.GetPool().FindOne(x => x.Hash == booking.Hash)!);
+                await Mine(pooled);
                 Assert.Equal(VaultWithdrawalState.Settled, Row(request, vault.Uid).State);
-                Assert.Equal(signed.GetHash().ToString(), Row(request, vault.Uid).SettledTxid);
+                Assert.Equal(txid, Row(request, vault.Uid).SettledTxid);
+                Assert.Empty(await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync());
+                Assert.DoesNotContain(VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Held(), h => h.TxHash == request.Hash);
             }
             finally
             {
+                NodeHttp.PeerHandlerForTests = null;
+                Globals.ValidatorAddress = priorValidator;
                 Globals.OrphanedPaymentBookingHeight = prior;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.AtNetworkHeight = priorAtHeight;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Broadcast = priorBroadcast;

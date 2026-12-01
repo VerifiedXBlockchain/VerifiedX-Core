@@ -102,21 +102,29 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// mempool and sent on; null when there is none to make (before the booking height, no such payment yet, or it is
         /// booked already).
         /// </summary>
-        internal static async Task<Transaction?> BookAsync(Transaction request)
+        internal static async Task<List<Transaction>> BookAsync(Transaction request)
         {
+            var sent = new List<Transaction>();
             var height = VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight;
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(height)) return null;
-            foreach (var (scUID, _) in VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(request))
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(height)) return sent;
+            foreach (var scUID in VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(request).Select(o => o.ScUid).Distinct(StringComparer.Ordinal))
             {
-                var txid = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayment(request, scUID, height);
-                if (txid == null) continue;
-                var booking = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, scUID, txid);
-                var (ok, _) = await TransactionValidatorService.VerifyTX(booking);
-                if (!ok || !MempoolEvictionUtility.TryAdmitAndInsert(booking, TransactionData.GetPool(), out _)) continue;
+                var payment = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayment(request, scUID, height);
+                if (payment == null || VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingInMempool(payment.Id)) continue;
+                var attestations = await VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.GatherAsync(payment, request.Hash);
+                var booking = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, payment.SmartContractUID, payment.Txid, attestations);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(booking);
+                if (!ok)
+                {
+                    LogUtility.Log($"Payment {payment.Txid} of vault {scUID} for withdrawal request {request.Hash} not booked yet: {why}", "SignedRequestCarry.BookAsync()");
+                    continue;
+                }
+                booking.TransactionRating = await TransactionRatingService.GetTransactionRating(booking);
+                if (!MempoolEvictionUtility.TryAdmitAndInsert(booking, TransactionData.GetPool(), out _)) continue;
                 try { await Broadcast(booking); } catch (Exception ex) { LogUtility.Log($"Sending payment booking {booking.Hash} on failed: {ex.Message}", "SignedRequestCarry.BookAsync()"); }
-                return booking;
+                sent.Add(booking);
             }
-            return null;
+            return sent;
         }
 
         /// <summary>
@@ -140,11 +148,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                     ErrorLogUtility.LogError($"Held withdrawal request {row.TxHash} could not be read back; it is dropped.", "SignedRequestCarry.ResubmitDueAsync()");
                     continue;
                 }
-                var standing = VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash);
-                if (standing != null && standing.RequestBlockHeight > 0)
+                // Held until it stands on every vault it withdraws from: mined again, or each vault's part booked.
+                var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
+                var standing = vaults.Select(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)).ToList();
+                if (standing.Count > 0 && standing.All(r => r != null && r.RequestBlockHeight > 0))
                 {
                     c.Delete(row.Id);
-                    LogUtility.Log($"Withdrawal request {tx.Hash} stands on this chain again at block {standing.RequestBlockHeight}; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
+                    LogUtility.Log($"Withdrawal request {tx.Hash} stands on this chain again at block {standing.Max(r => r!.RequestBlockHeight)}; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
                     continue;
                 }
                 var pool = TransactionData.GetPool();
@@ -154,15 +164,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var (ok, why) = heldTooLong ? (false, $"held for more than {GiveUpSeconds / 3600} hours without being mined") : await TransactionValidatorService.VerifyTX(tx);
                 if (ok)
                 {
+                    // Rated as the pool rates what it takes, or this node would never propose it.
+                    tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
                     if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
                 }
-                // Not mined again (its requester no longer holds what it asked for, or it is too old): if the chain keeps
-                // the payment this validator signed for it, the payment is booked against its requester instead.
-                if (!ok && await BookAsync(tx) is { } booked)
+                // Not mined again (its requester no longer holds what it asked for, or it is too old): where the chain keeps
+                // the payment this validator signed for a vault's part, the payment is booked against its requester instead.
+                // The request stays held until every part stands, so a part whose payment is reported later is booked then.
+                if (!ok && await BookAsync(tx) is { Count: > 0 } booked)
                 {
-                    c.Delete(row.Id);
-                    put.Add(booked.Hash);
-                    LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be mined again ({why}); its payment is booked against its requester in {booked.Hash}.", "SignedRequestCarry.ResubmitDueAsync()");
+                    put.AddRange(booked.Select(b => b.Hash));
+                    row.Attempts++;
+                    row.LastRefusal = why ?? string.Empty;
+                    c.Update(row);
+                    LogUtility.Log($"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be mined again ({why}); its payment is booked against its requester in {string.Join(", ", booked.Select(b => b.Hash))}.", "SignedRequestCarry.ResubmitDueAsync()");
                     continue;
                 }
                 if (ok)
