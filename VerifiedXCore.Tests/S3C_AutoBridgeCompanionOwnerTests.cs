@@ -137,8 +137,14 @@ namespace VerifiedXCore.Tests
             // A node with no record of its own is refused when the caller names the owner it expects, and answers when it does not.
             VBTCContractV2.DeleteContract(Companion);
             Assert.True((bool)JObject.Parse(await api.GetMPCDepositAddress(Companion, Requester))["NotTheExpectedVault"]!);
-            Assert.Equal(ForeignDeposit, (string)JObject.Parse(await api.GetMPCDepositAddress(Companion))["DepositAddress"]!);
-            Assert.Equal(ForeignDeposit, (string)JObject.Parse(await api.GetMPCDepositAddress(Companion, "xSomeoneElse"))["DepositAddress"]!);
+            // Unchecked, the answer says so and names the owner, so a client depositing for someone can compare it.
+            var unchecked_ = JObject.Parse(await api.GetMPCDepositAddress(Companion));
+            Assert.Equal(ForeignDeposit, (string)unchecked_["DepositAddress"]!);
+            Assert.False((bool)unchecked_["OwnerChecked"]!);
+            Assert.Equal("xSomeoneElse", (string)unchecked_["OwnerAddress"]!);
+            var checked_ = JObject.Parse(await api.GetMPCDepositAddress(Companion, "xSomeoneElse"));
+            Assert.Equal(ForeignDeposit, (string)checked_["DepositAddress"]!);
+            Assert.True((bool)checked_["OwnerChecked"]!);
         }
 
         [Fact]

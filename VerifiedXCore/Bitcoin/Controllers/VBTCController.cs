@@ -1269,7 +1269,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     FrostGroupPublicKey = (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(scUID) is { } currentKey
                         ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(currentKey) : vault.Feature.FrostGroupPublicKey) ?? string.Empty,
                     RequiredThreshold = vault.Feature.RequiredThreshold,
-                    DKGProof = vault.Feature.DKGProof ?? string.Empty
+                    DKGProof = vault.Feature.DKGProof ?? string.Empty,
+                    // Who the vault belongs to, and whether this answer checked it: true only when the node held a record of
+                    // the UID or the caller named the owner it expects. A caller depositing for a given owner compares
+                    // OwnerAddress when it is false.
+                    OwnerAddress = vault.OwnerAddress,
+                    OwnerChecked = localRecord != null || !string.IsNullOrEmpty(expectedOwner)
                 });
             }
             catch (Exception ex)
