@@ -74,9 +74,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static int ExitPartRefundBlocks => ExitPartRefundBlocksOverride ?? QuietBlocks;
         /// <summary>
         /// Bitcoin blocks the transaction that settled a payment must be buried under before the part of the payment's
-        /// shortfall share it did not pay goes back to who asked for it (Globals.VaultShortfallSharedFromStartHeight). A
-        /// reorganisation can undo a settlement; what has gone back, vBTC already spent or a refund minted on Base,
-        /// cannot be taken back.
+        /// shortfall share it did not pay may be paid back to who asked for it (Globals.VaultShortfallSharedFromStartHeight).
+        /// A reorganisation can undo a settlement; what has been paid back, vBTC already spent or a refund minted on
+        /// Base, cannot be taken back.
         /// </summary>
         public static int ShareReturnBlocks => ShareReturnBlocksOverride ?? QuietBlocks;
         /// <summary>Tests only.</summary>

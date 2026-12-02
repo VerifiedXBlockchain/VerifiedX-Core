@@ -222,7 +222,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             // The row here holds the requester and the amount: the refund does not depend on the other table.
-            // What is still held for the request: its amount, less a share of it that already went back to its requester.
+            // What is still held for the request: its amount, less a share of it that was already paid back to its requester.
             // The fee is charged to the requester out of that and no further: only what it was charged is added back to
             // the owner's figure, and the vault bears a fee above it.
             var escrowed = row.AmountSats - TakeBackReturnedShare(row, db);

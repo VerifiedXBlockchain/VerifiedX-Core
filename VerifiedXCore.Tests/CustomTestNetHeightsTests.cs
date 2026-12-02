@@ -127,6 +127,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.BridgeExitFullReferenceHeight);
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.OrphanedPaymentBookingHeight);
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.VaultShortfallSharedFromStartHeight);
+            Assert.True(Globals.ExitPartRefundHeight <= Globals.VaultShortfallSharedFromStartHeight); // an exit names its burner by then
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.CanonicalSignatureHeight);
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.BridgeVaultKeyFloorHeight);
             Assert.True(Globals.CustomTestNetInputRulesHeight > Globals.CustomTestNetRulesHeight, "rules added while Marigold runs start after its tip, not at 401");

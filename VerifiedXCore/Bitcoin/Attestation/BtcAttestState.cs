@@ -142,11 +142,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long SweepFeeSats { get; set; }
         /// <summary>
-        /// What settled withdrawals of this vault left of their share of its shortfall for their requesters
-        /// (<see cref="VaultWithdrawalRow.ShareReturnSats"/>), in all, waiting or gone back. Taken off the owner's figure:
-        /// a completed withdrawal is added back to it in full, and this part of it is the requester's.
+        /// What this vault has paid back to the requesters of settled withdrawals of the share they were not paid
+        /// (<see cref="VaultWithdrawalRow.ShareReturnSats"/>), in all. Taken off the owner's figure: a completed
+        /// withdrawal is added back to it in full, and this part of it went back to the requester.
         /// </summary>
         public long ShareReturnSats { get; set; }
+        /// <summary>
+        /// What this vault's settled payments recorded as owed and have not been paid back
+        /// (<see cref="VaultWithdrawalRow.ShareReturnSats"/> of rows not yet paid back), in all. Taken off what the owner
+        /// can spend: it is the vault's to pay back before any of it is the owner's.
+        /// </summary>
+        public long ShareOwedSats { get; set; }
         public long LastModifiedHeight { get; set; }
 
         /// <summary>What the vault holds on Bitcoin: unspent coins and coins pinned to a withdrawal not yet confirmed.</summary>
@@ -270,17 +276,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long ShortfallShareSats { get; set; }
         /// <summary>
         /// From Globals.VaultShortfallSharedFromStartHeight: the part of <see cref="ShortfallShareSats"/> the transaction
-        /// that settled this row did not pay, which goes back to who asked for the payment once that transaction is
-        /// buried (BtcWithdrawals.ReturnBuriedShares): to a withdrawal's requester as vBTC, to a bridge exit's burner as
-        /// a refund on Base. 0 when nothing is to go back.
+        /// that settled this row did not pay, recorded as owed to who asked for the payment. A claim behind every
+        /// holder's: it is paid back only once the vault holds more than it owes (BtcWithdrawals.PayBackShares), to a
+        /// withdrawal's requester as vBTC, to a bridge exit's burner as a refund on Base. 0 when nothing is owed.
         /// </summary>
         public long ShareReturnSats { get; set; }
         /// <summary>
-        /// The Bitcoin height the chain must have reported through before <see cref="ShareReturnSats"/> goes back: the
-        /// settling transaction's block and <see cref="BtcAttestRules.ShareReturnBlocks"/> more. 0 when nothing is waiting.
+        /// The Bitcoin height the chain must have reported through before <see cref="ShareReturnSats"/> may be paid back:
+        /// the settling transaction's block and <see cref="BtcAttestRules.ShareReturnBlocks"/> more. Also the order they
+        /// are paid back in, oldest first. 0 when nothing is waiting.
         /// </summary>
         public long ShareReturnDueBitcoinHeight { get; set; }
-        /// <summary>The block <see cref="ShareReturnSats"/> went back in; 0 while it has not.</summary>
+        /// <summary>The block <see cref="ShareReturnSats"/> was paid back in; 0 while it has not been.</summary>
         public long ShareReturnedAtVfxHeight { get; set; }
         /// <summary>
         /// A bridge exit part's share of its holder's least payout (Globals.ExitMinPayoutHeight): ceil(minimum x part / exit),
@@ -386,7 +393,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             withdrawals.EnsureIndex(x => x.RequestHash);
             withdrawals.EnsureIndex(x => x.LastModifiedHeight);
             withdrawals.EnsureIndex(x => x.RequestVfxHeight); // the sweep rate reads the last thousand blocks' requests only
-            withdrawals.EnsureIndex(x => x.ShareReturnDueBitcoinHeight); // the rows with a share waiting to go back are few
+            withdrawals.EnsureIndex(x => x.ShareReturnDueBitcoinHeight); // 0 on every row with nothing owed: those are never read
             // A vault's rows in one state are read without its rows in every other state, which are never deleted.
             try { withdrawals.EnsureIndex(VaultStateIndexName, VaultStateIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal vault and state index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -535,7 +542,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
         }
 
-        /// <summary>Settled rows whose held-back share is due to go back now that Bitcoin is reported through <paramref name="bitcoinHeight"/>.</summary>
+        public static void AddShareOwed(string scUID, long sats, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var total = Total(scUID, d);
+            total.ShareOwedSats += sats;
+            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
+        }
+
+        /// <summary>Settled rows with a share recorded as owed whose wait is over now that Bitcoin is reported through <paramref name="bitcoinHeight"/>.</summary>
         public static List<VaultWithdrawalRow> ShareReturnsDue(long bitcoinHeight, LiteDatabase? db = null) =>
             // One range on the indexed field: the rows with nothing waiting (0, nearly all of them) are never read.
             bitcoinHeight < 1 ? new List<VaultWithdrawalRow>()

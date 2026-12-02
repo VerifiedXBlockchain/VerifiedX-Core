@@ -120,6 +120,10 @@ namespace VerifiedXCore
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
+            // A bridge exit names the Base address that burned only from ExitPartRefundHeight, and from
+            // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
+            // never before the first, on any network.
+            Globals.VaultShortfallSharedFromStartHeight = Math.Max(Globals.VaultShortfallSharedFromStartHeight, Globals.ExitPartRefundHeight);
         }
 
         /// <summary>

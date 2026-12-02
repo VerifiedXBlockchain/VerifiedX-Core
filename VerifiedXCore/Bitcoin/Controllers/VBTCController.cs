@@ -3195,11 +3195,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Data = tx.Data,
                     // What the vault would pay this request as it stands now, before the Bitcoin fee: less than the
                     // amount while the vault holds less Bitcoin than its holders are owed. The request is debited in
-                    // full, and the rest comes back as vBTC once the payment is buried on Bitcoin.
+                    // full. The rest is recorded as owed to the requester and comes back as vBTC only if the vault
+                    // later holds more than it owes, no sooner than the payment is buried on Bitcoin.
                     AmountSats = requestedSats,
                     ExpectedPayoutSats = expectedPayoutSats,
-                    ExpectedReturnSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedReturnSats(requestedSats, expectedPayoutSats, Services.VBTCService.NextBlockHeight),
-                    ReturnAfterBitcoinBlocks = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.ShareReturnBlocks,
+                    OwedBackSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedReturnSats(requestedSats, expectedPayoutSats, Services.VBTCService.NextBlockHeight),
+                    OwedBackPaidOnlyFromSurplus = true,
+                    OwedBackNoSoonerThanBitcoinBlocks = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.ShareReturnBlocks,
                     Message = "Sign the Hash field and submit via SendRawRequestWithdrawalTx."
                 });
             }
@@ -3346,15 +3348,17 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     IsMultiContract = isMultiShape,
                     Allocations = allocations,
                     // What each vault would pay its part as it stands now, before the Bitcoin fee: less than the part
-                    // while that vault holds less Bitcoin than its holders are owed. Each part is debited in full, and
-                    // the rest comes back as vBTC once the payment is buried on Bitcoin.
+                    // while that vault holds less Bitcoin than its holders are owed. Each part is debited in full. The
+                    // rest is recorded as owed to the requester and comes back as vBTC only if that vault later holds
+                    // more than it owes, no sooner than the payment is buried on Bitcoin.
                     ExpectedPayouts = allocations.Select(a =>
                     {
                         var partSats = (long)(a.Amount * VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.SatsPerBtc);
                         var payoutSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedPayoutSats(a.SCUID, partSats, Services.VBTCService.NextBlockHeight);
-                        return new { a.SCUID, AmountSats = partSats, ExpectedPayoutSats = payoutSats, ExpectedReturnSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedReturnSats(partSats, payoutSats, Services.VBTCService.NextBlockHeight) };
+                        return new { a.SCUID, AmountSats = partSats, ExpectedPayoutSats = payoutSats, OwedBackSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedReturnSats(partSats, payoutSats, Services.VBTCService.NextBlockHeight) };
                     }).ToList(),
-                    ReturnAfterBitcoinBlocks = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.ShareReturnBlocks,
+                    OwedBackPaidOnlyFromSurplus = true,
+                    OwedBackNoSoonerThanBitcoinBlocks = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.ShareReturnBlocks,
                     // Each allocated vault is paid out by its OWN Bitcoin transaction, so FeeRate is
                     // charged once per entry here — surfaced so the wallet can show the real cost.
                     BitcoinTransactions = allocations.Count,

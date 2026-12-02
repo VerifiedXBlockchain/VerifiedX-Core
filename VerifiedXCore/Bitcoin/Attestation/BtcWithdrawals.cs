@@ -490,7 +490,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         ExpireExit(row, vfxHeight, db); // an exit is failed as a whole, once
                 }
                 RetryWaitingForTakeover(vfxHeight, db);
-                ReturnBuriedShares(vfxHeight, db); // from Globals.VaultShortfallSharedFromStartHeight
+                PayBackShares(vfxHeight, db); // from Globals.VaultShortfallSharedFromStartHeight
                 RefundUnpaidExitParts(vfxHeight, db); // from Globals.ExitPartRefundHeight
                 RaiseStuckExitFees(vfxHeight, db); // and sweeps' (plan 8.8)
                 PlanAllSweeps(vfxHeight, db);
@@ -710,8 +710,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             request.Status = VBTCWithdrawalStatus.Cancelled;
             request.IsCompleted = true;
             VBTCWithdrawalRequest.Save(request, true);
-            // What already went back to the requester of its share (it was settled, the share went back, and a Bitcoin
-            // reorganisation deeper than the share's wait then undid the settlement) is not refunded a second time.
+            // What was already paid back to the requester of its share (it was settled, the share was paid back, and a
+            // Bitcoin reorganisation deeper than the share's wait then undid the settlement) is not refunded a second time.
             var refund = request.Amount - TakeBackReturnedShare(row, db) / BtcAttestBalance.SatsPerBtc;
             if (refund > 0M && !StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, request.RequestorAddress, refund))
                 ErrorLogUtility.LogError($"Refund of {refund} to {request.RequestorAddress} on {row.SmartContractUID} could not be written.", "BtcWithdrawals.Close()");

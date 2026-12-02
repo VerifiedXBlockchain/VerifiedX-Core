@@ -75,9 +75,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the shortfall in the vault (its amount over all claims). 0 while the owner's figure covers it.
         /// For a payment fixed or settled in a block below <see cref="Globals.VaultShortfallSharedFromStartHeight"/>
         /// (<paramref name="vfxHeight"/> is that block's height), 0 as well until the vault has paid a sweep's fee, and
-        /// what a payment leaves is the owner's: the shortfall closes as the vault pays out. From that height what a
-        /// payment leaves goes back to who asked for it once the payment is buried (<see cref="NoteShareToReturn"/>): the
-        /// requester is debited only what it was paid, and keeps its claim on the vault for the rest.
+        /// what a payment leaves is the owner's for good. Either way it counts for the owner's figure, so the shortfall
+        /// closes as the vault pays out and every payment is cut by the same part of its amount, in whatever order
+        /// they are made. From that height what a payment leaves is also recorded as owed to who asked for it
+        /// (<see cref="NoteShareToReturn"/>), a claim that ranks behind every holder's: it is paid back only once the
+        /// vault holds more than it owes (<see cref="PayBackShares"/>).
         /// <paramref name="paidOutSats"/> is Bitcoin that has left the vault in a payment being matched to this very
         /// withdrawal: until the withdrawal is settled by it the owner's figure carries it as a loss, and it is not one,
         /// so the share is worked out as if it were still held.
@@ -86,10 +88,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (amountSats <= 0) return 0;
             if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight && BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return 0;
-            var state = SmartContractStateTrei.GetSmartContractState(scUID);
-            if (state == null || string.IsNullOrEmpty(state.OwnerAddress)) return 0;
-            var owner = VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0));
-            if (owner >= 0M) return 0;
+            if (OwnerFigure(scUID) is not { } owner || owner >= 0M) return 0;
             var shortfall = (long)Math.Ceiling(-owner * BtcAttestBalance.SatsPerBtc) - Math.Max(0, paidOutSats);
             if (shortfall <= 0) return 0;
             var held = BtcAttestStore.Total(scUID, db).HeldSats + Math.Max(0, paidOutSats);
@@ -100,25 +99,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// The owner's figure of a vault, in BTC: what is left of the vault's Bitcoin after every holder's claim, below
+        /// zero when the vault holds less than it owes them. What is recorded as owed back ranks behind those claims and
+        /// is not taken off here, as it is off what the owner can spend. Null for a vault with no state or no owner.
+        /// </summary>
+        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null)
+        {
+            var state = SmartContractStateTrei.GetSmartContractState(scUID);
+            if (state == null || string.IsNullOrEmpty(state.OwnerAddress)) return null;
+            return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0))
+                   + BtcAttestBalance.OwedBackBtc(scUID, db);
+        }
+
+        /// <summary>
         /// What a withdrawal of <paramref name="amountSats"/> from the vault would be paid, before its Bitcoin fee, were it
         /// fixed in the block at <paramref name="vfxHeight"/>: its amount less its share of the vault's shortfall
         /// (<see cref="ShortfallShare"/>). The whole amount for a vault the chain does not watch. For a request not yet
         /// made this is what the vault would pay as it stands now: the share is worked out when the request is fixed.
-        /// The rest of the amount comes back to the requester as vBTC once the payment is buried
-        /// (<see cref="BtcAttestRules.ShareReturnBlocks"/> Bitcoin blocks).
+        /// The rest of the amount is recorded as owed to the requester, and comes back as vBTC if the vault later holds
+        /// more than it owes.
         /// </summary>
         public static long ExpectedPayoutSats(string scUID, long amountSats, long vfxHeight, LiteDatabase? db = null) =>
             BtcAttestBalance.IsAttestedVault(scUID, db) ? amountSats - ShortfallShare(scUID, amountSats, vfxHeight, db) : amountSats;
 
         /// <summary>
-        /// What would come back to the requester of a withdrawal that is paid <paramref name="payoutSats"/> of
+        /// What would be recorded as owed to the requester of a withdrawal that is paid <paramref name="payoutSats"/> of
         /// <paramref name="amountSats"/>: the rest, from <see cref="Globals.VaultShortfallSharedFromStartHeight"/>; nothing
-        /// below it, where what a payment leaves stays in the vault for its owner.
+        /// below it, where what a payment leaves is the owner's for good. It is paid back only if the vault later holds
+        /// more than it owes.
         /// </summary>
         public static long ExpectedReturnSats(long amountSats, long payoutSats, long vfxHeight) =>
             vfxHeight >= Globals.VaultShortfallSharedFromStartHeight ? Math.Max(0, amountSats - payoutSats) : 0;
 
-        /// <summary>The reason of the Base refund of an exit part's returned share, written by the chain under "{burn}#{vault}#share".</summary>
+        /// <summary>The reason of the Base refund of what an exit part was not paid of its share, written by the chain under "{burn}#{vault}#share".</summary>
         public const string ExitPartShareReason = "EXIT_PART_SHARE";
 
         /// <summary>The id of the refund of the share one vault's part of an exit left unpaid: the part's own refund id and "#share".</summary>
@@ -126,15 +139,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// From <see cref="Globals.VaultShortfallSharedFromStartHeight"/>, as a withdrawal or exit part is settled: what
-        /// its transaction did not pay of its amount, up to its share of the vault's shortfall, is recorded on the row to
-        /// go back to who asked for the payment once the transaction is buried (<see cref="ReturnBuriedShares"/>). A
-        /// withdrawal's is taken off the owner's figure now, so the owner never counts it; an exit part's is left out of
-        /// what the exit is counted as having paid (SettleExitPart). Nothing is recorded for a sweep, for an exit with no
-        /// burner to refund (its share stays the owner's, as below the height), or for a row whose share has gone back.
+        /// its transaction did not pay of its amount, up to its share of the vault's shortfall, is recorded on the row as
+        /// owed to who asked for the payment. The part stays in the vault and counts for the owner's figure, so the
+        /// shortfall closes as below the height; but the owner cannot spend it (it is taken off what the owner can spend
+        /// until it is paid back). The record is a claim behind every holder's, paid back by <see cref="PayBackShares"/>.
+        /// Nothing is recorded for a sweep, or for a row whose share has been paid back already.
         /// </summary>
         private static void NoteShareToReturn(VaultWithdrawalRow row, string txid, long vfxHeight, LiteDatabase? db)
         {
-            if (row.ShareReturnedAtVfxHeight > 0) return; // settled again after its share went back: counted as given
+            if (row.ShareReturnedAtVfxHeight > 0) return; // settled again after its share was paid back: counted as given
             row.ShareReturnSats = 0;
             row.ShareReturnDueBitcoinHeight = 0;
             if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight || row.IsSweep || row.ShortfallShareSats <= 0) return;
@@ -142,74 +155,98 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (paid == null) return;
             var back = Math.Min(row.ShortfallShareSats, row.AmountSats - (paid.DestinationSats + paid.FeeSats));
             if (back <= 0) return;
-            if (row.IsBridgeExit && !(VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "") is { } exit && IsPartOf(row, exit) && !string.IsNullOrEmpty(exit.BaseBurner))) return;
+            if (row.IsBridgeExit && !(VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "") is { } exit && IsPartOf(row, exit))) return;
             var settledIn = paid.Inputs.Select(i => BtcAttestStore.Coin(i, db)?.SpentInHeight ?? 0).DefaultIfEmpty(0).Max();
             if (settledIn <= 0) settledIn = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
             row.ShareReturnSats = back;
             row.ShareReturnDueBitcoinHeight = settledIn + BtcAttestRules.ShareReturnBlocks;
-            if (!row.IsBridgeExit) BtcAttestStore.AddShareReturn(row.SmartContractUID, back, db);
+            BtcAttestStore.AddShareOwed(row.SmartContractUID, back, db);
         }
 
         /// <summary>
-        /// Every block from <see cref="Globals.VaultShortfallSharedFromStartHeight"/>: a settled row whose settling
-        /// transaction is buried <see cref="BtcAttestRules.ShareReturnBlocks"/> Bitcoin blocks gives the part of its
-        /// share it recorded back. A withdrawal's requester is credited it as vBTC. A bridge exit's burner is refunded it
-        /// on Base: the chain records the refund under <see cref="ShareRefundId"/> for the validators to sign, and the
-        /// same amount is given back on the part's locks, so what is minted stays backed by vBTC locked for the bridge.
-        /// A function of state and height: every node gives the same shares back in the same block.
+        /// Every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks from <see cref="Globals.VaultShortfallSharedFromStartHeight"/>:
+        /// a vault that holds more than it owes pays back what its settled payments recorded as owed
+        /// (<see cref="NoteShareToReturn"/>), out of that surplus and before any of it is the owner's. Oldest first (by the
+        /// Bitcoin height each was due, then by reference), each in full, and none before its settling transaction is
+        /// buried <see cref="BtcAttestRules.ShareReturnBlocks"/> Bitcoin blocks; it stops at the first the surplus does
+        /// not cover, so a later one is never paid ahead of an earlier one. A withdrawal's requester is credited vBTC. A
+        /// bridge exit's burner is refunded on Base: the chain records the refund under <see cref="ShareRefundId"/> for
+        /// the validators to sign, the same amount is given back on the part's locks so that what is minted stays backed,
+        /// and the exit counts as having paid that much less. An exit recorded without a burner has nobody to refund:
+        /// the amount is given back on its locks alone. Only what its locks can take back is refunded (a lock that is
+        /// gone or out of use takes nothing), and the rest of the record lapses to the owner. What is paid back comes off
+        /// the owner's figure.
+        /// A function of state and height: every node pays the same records back in the same block.
         /// </summary>
-        private static void ReturnBuriedShares(long vfxHeight, LiteDatabase? db)
+        private static void PayBackShares(long vfxHeight, LiteDatabase? db)
         {
-            if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight) return;
+            if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight || vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
-            foreach (var due in BtcAttestStore.ShareReturnsDue(through, db).OrderBy(r => r.Ref, StringComparer.Ordinal))
+            foreach (var vault in BtcAttestStore.ShareReturnsDue(through, db).GroupBy(r => r.SmartContractUID, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
-                var row = BtcAttestStore.Withdrawal(due.Ref, db);
-                if (row == null || row.State != VaultWithdrawalState.Settled || row.ShareReturnedAtVfxHeight > 0 || row.ShareReturnSats <= 0) continue;
-                var back = row.ShareReturnSats;
-                if (row.IsBridgeExit)
+                if (OwnerFigure(vault.Key, db) is not { } owner || owner <= 0M) continue;
+                var surplus = (long)Math.Floor(owner * BtcAttestBalance.SatsPerBtc);
+                foreach (var due in vault.OrderBy(r => r.ShareReturnDueBitcoinHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
                 {
-                    var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
-                    if (exit == null || !IsPartOf(row, exit) || string.IsNullOrEmpty(exit.BaseBurner)) continue;
-                    var left = back;
-                    foreach (var allocation in AllocationsOf(exit).Where(a => VaultOfLock(a) == row.SmartContractUID).OrderBy(a => a.LockId, StringComparer.Ordinal))
+                    var row = BtcAttestStore.Withdrawal(due.Ref, db);
+                    if (row == null || row.State != VaultWithdrawalState.Settled || row.ShareReturnedAtVfxHeight > 0 || row.ShareReturnSats <= 0) continue;
+                    var back = row.ShareReturnSats;
+                    if (back > surplus) break;
+                    if (row.IsBridgeExit)
                     {
-                        var sats = Math.Min(left, SatsOf(allocation.UnlockAmount));
-                        if (sats <= 0) continue;
-                        VBTCBridgeLockState.RestoreUnlock(allocation.LockId, sats / BtcAttestBalance.SatsPerBtc, sats);
-                        left -= sats;
+                        var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
+                        if (exit == null || !IsPartOf(row, exit)) break; // nothing later is paid ahead of it
+                        var restored = 0L;
+                        foreach (var allocation in AllocationsOf(exit).Where(a => VaultOfLock(a) == row.SmartContractUID).OrderBy(a => a.LockId, StringComparer.Ordinal))
+                        {
+                            var held = VBTCBridgeLockState.GetByLockId(allocation.LockId);
+                            if (held == null || held.IsBlacklisted) continue;
+                            var sats = Math.Min(back - restored, Math.Min(SatsOf(allocation.UnlockAmount), held.UnlockedAmountSats));
+                            if (sats <= 0 || !VBTCBridgeLockState.RestoreUnlock(allocation.LockId, sats / BtcAttestBalance.SatsPerBtc, sats)) continue;
+                            restored += sats;
+                        }
+                        if (restored > 0)
+                        {
+                            BtcAttestStore.AddSettledExit(row.SmartContractUID, -restored, db);
+                            if (!string.IsNullOrEmpty(exit.BaseBurner))
+                                VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
+                                {
+                                    RefundId = ShareRefundId(exit.BaseBurnTxHash, row.SmartContractUID),
+                                    BaseBurnTxHash = exit.BaseBurnTxHash,
+                                    BaseBurner = exit.BaseBurner!,
+                                    AmountSats = restored,
+                                    Reason = ExitPartShareReason,
+                                    VfxTxHash = exit.ExitTxHash,
+                                    VfxHeight = vfxHeight,
+                                });
+                        }
+                        surplus -= restored;
+                        SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash}: of the {back} sats its part on vault {row.SmartContractUID} was not paid, {restored} are given back on its locks at block {vfxHeight}" +
+                            (string.IsNullOrEmpty(exit.BaseBurner) || restored <= 0 ? "." : $" and refunded to {exit.BaseBurner}."), "BtcWithdrawals.PayBackShares()");
                     }
-                    VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
+                    else
                     {
-                        RefundId = ShareRefundId(exit.BaseBurnTxHash, row.SmartContractUID),
-                        BaseBurnTxHash = exit.BaseBurnTxHash,
-                        BaseBurner = exit.BaseBurner!,
-                        AmountSats = back,
-                        Reason = ExitPartShareReason,
-                        VfxTxHash = exit.ExitTxHash,
-                        VfxHeight = vfxHeight,
-                    });
-                    SCLogUtility.Log($"Bridge exit for burn {exit.BaseBurnTxHash}: {back} sats its part on vault {row.SmartContractUID} was not paid are refunded to {exit.BaseBurner} at block {vfxHeight}.", "BtcWithdrawals.ReturnBuriedShares()");
-                }
-                else
-                {
-                    var amount = back / BtcAttestBalance.SatsPerBtc;
-                    if (!StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, row.Requester, amount))
-                    {
-                        ErrorLogUtility.LogError($"The {amount} withdrawal {row.Ref} was not paid could not be credited to {row.Requester} on {row.SmartContractUID}.", "BtcWithdrawals.ReturnBuriedShares()");
-                        continue;
+                        var amount = back / BtcAttestBalance.SatsPerBtc;
+                        if (!StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, row.Requester, amount))
+                        {
+                            ErrorLogUtility.LogError($"The {amount} withdrawal {row.Ref} was not paid could not be credited to {row.Requester} on {row.SmartContractUID}.", "BtcWithdrawals.PayBackShares()");
+                            break; // nothing later is paid ahead of it
+                        }
+                        BtcAttestStore.AddShareReturn(row.SmartContractUID, back, db);
+                        surplus -= back;
+                        SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID}: {amount} it was not paid is credited back to {row.Requester} at block {vfxHeight}.", "BtcWithdrawals.PayBackShares()");
                     }
-                    SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID}: {amount} it was not paid is credited back to {row.Requester} at block {vfxHeight}.", "BtcWithdrawals.ReturnBuriedShares()");
+                    BtcAttestStore.AddShareOwed(row.SmartContractUID, -back, db);
+                    row.ShareReturnedAtVfxHeight = vfxHeight;
+                    row.ShareReturnDueBitcoinHeight = 0;
+                    BtcAttestStore.SaveWithdrawal(row, db);
                 }
-                row.ShareReturnedAtVfxHeight = vfxHeight;
-                row.ShareReturnDueBitcoinHeight = 0;
-                BtcAttestStore.SaveWithdrawal(row, db);
             }
         }
 
         /// <summary>
-        /// A withdrawal that is closed unpaid after its share had gone back to its requester: what went back, in sats,
-        /// taken out of the row and of the vault's total as it is counted against the refund. 0 for any other row.
+        /// A withdrawal that is closed unpaid after its share had been paid back to its requester: what was paid back, in
+        /// sats, taken out of the row and of the vault's total as it is counted against the refund. 0 for any other row.
         /// </summary>
         private static long TakeBackReturnedShare(VaultWithdrawalRow row, LiteDatabase? db)
         {
