@@ -78,6 +78,14 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             try
             {
+                // A share still sealed under the wallet password (read while the wallet was locked) is not the share:
+                // backed up, it would be restored as one nothing can sign with.
+                if (VerifiedXCore.Services.KeystoreCrypto.IsSealed(keyStore.KeyPackage))
+                {
+                    ErrorLogUtility.LogError("Key share is sealed (wallet locked); not backed up", "FrostKeyBackupService.EncryptKeyPackage");
+                    return (null, null);
+                }
+
                 // Serialize the key store components to JSON
                 var plaintextObj = new
                 {
