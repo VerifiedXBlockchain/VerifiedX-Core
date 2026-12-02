@@ -215,11 +215,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (spent == null) return null;
             // Every configured host, not only those the pool rates healthy: hosts reporting a high tip would otherwise
             // leave only themselves on the list.
+            // All asked at once, and the first valid copy taken: a host that does not answer costs one timeout per pass,
+            // not one per host. Two ports of one host are one host.
             var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var server in Globals.ClientSettings ?? new List<ClientSettings>())
+            var asking = (Globals.ClientSettings ?? new List<ClientSettings>())
+                .Where(server => hosts.Add((server.Host ?? "").Trim()))
+                .Select(server => FetchRawTx(server, pin.Txid)).ToList();
+            while (asking.Count > 0)
             {
-                if (!hosts.Add((server.Host ?? "").Trim())) continue; // two ports of one host are one host
-                var copy = ValidlySigned(await FetchRawTx(server, pin.Txid), pin.Txid, spent);
+                var answered = await Task.WhenAny(asking);
+                asking.Remove(answered);
+                string? hex;
+                try { hex = await answered; }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Asking an Electrum host for the pinned transaction {pin.Txid} failed: {ex.Message}", "BtcWithdrawalSigner.SignedCopyFromHostsAsync()");
+                    continue;
+                }
+                var copy = ValidlySigned(hex, pin.Txid, spent);
                 if (copy != null) return copy;
             }
             return null;

@@ -139,6 +139,26 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AHostThatDoesNotAnswer_DoesNotHoldUpAValidCopyFromAnother()
+        {
+            var (key, pin, first) = await PinnedOnAKeyHeldHere();
+            var signed = SignedCopy(key, pin);
+            var (silent, answers) = (Host("silent"), Host("answers"));
+            using var hosts = new FakeHosts((silent, null, 0, true), (answers, signed, 0, true));
+            BtcWithdrawalSigner.FetchRawTx = async (server, _) =>
+            {
+                if (server.Host != silent) return signed;
+                await Task.Delay(TimeSpan.FromSeconds(20));
+                return null;
+            };
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+
+            Assert.False(await Leads(first, pin));
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"took {clock.Elapsed.TotalSeconds:0.0} s");
+            Assert.Equal(2, hosts.Sent.Count);
+        }
+
+        [Fact]
         public async Task ItsOwnSignedCopy_IsSentAgainWithNoCeremonyAndNoFetch_UntilTheWithdrawalLeavesPinned()
         {
             var (key, pin, first) = await PinnedOnAKeyHeldHere();
