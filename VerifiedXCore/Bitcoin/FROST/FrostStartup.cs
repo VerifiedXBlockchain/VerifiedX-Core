@@ -1357,6 +1357,17 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = setRefusal }));
                                 return;
                             }
+                            // A participant's commitment is kept as sent until the session is removed: only the library's
+                            // own form is taken, so what is kept is what the ceremony needs and no more.
+                            var notCanonical = (addressCommitments ?? new Dictionary<string, string>())
+                                .Where(kvp => session.ParticipantAddresses.Contains(kvp.Key) && FrostDkgBlame.CanonicalCommitment(kvp.Value) != kvp.Value)
+                                .Select(kvp => kvp.Key).ToList();
+                            if (notCanonical.Count > 0)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"Round 1 commitments not in the library's own form: {string.Join(", ", notCanonical)}" }));
+                                return;
+                            }
                             // Room for what this Round 2 keeps (the participants' commitments, and the shares made from
                             // them) before any of the work: every ceremony here together holds a bounded amount.
                             var round2Bytes = 2L * (addressCommitments ?? new Dictionary<string, string>())

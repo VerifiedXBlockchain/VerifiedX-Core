@@ -66,6 +66,43 @@ namespace VerifiedXCore.Bitcoin.FROST
             catch { return null; }
         }
 
+        /// <summary>
+        /// A Round 1 package as the library makes it, rebuilt from its coefficients (66 hex digits each) and its proof of
+        /// knowledge (128 hex digits) with the fixed header; null when it has none. A participant keeps a dealer's
+        /// commitment from Round 2 until the session is removed, so one in another form (padded, re-ordered, extended)
+        /// held what the sender chose rather than what the ceremony needs.
+        /// </summary>
+        public static string? CanonicalCommitment(string? round1PackageJson)
+        {
+            try
+            {
+                var package = JObject.Parse(round1PackageJson ?? "");
+                if (package["commitment"] is not JArray coefficients || coefficients.Count == 0) return null;
+                var proof = package["proof_of_knowledge"];
+                if (proof?.Type != JTokenType.String) return null;
+                var proofHex = ((string)proof!).ToLowerInvariant();
+                if (!IsHex(proofHex, 128)) return null;
+                var rebuilt = new JArray();
+                foreach (var coefficient in coefficients)
+                {
+                    if (coefficient.Type != JTokenType.String) return null;
+                    var hex = ((string)coefficient!).ToLowerInvariant();
+                    if (!IsHex(hex, 66)) return null;
+                    rebuilt.Add(hex);
+                }
+                return new JObject
+                {
+                    ["header"] = new JObject { ["version"] = 0, ["ciphersuite"] = "FROST-secp256k1-SHA256-TR-v1" },
+                    ["commitment"] = rebuilt,
+                    ["proof_of_knowledge"] = proofHex,
+                }.ToString(Newtonsoft.Json.Formatting.None);
+            }
+            catch { return null; }
+        }
+
+        private static bool IsHex(string value, int length) =>
+            value.Length == length && value.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+
         public static bool ShareMatchesCommitment(string round2PackageJson, string round1PackageJson, string recipientIdentifierHex)
         {
             try
@@ -131,6 +168,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     try
                     {
                         if (!idByAddress.ContainsKey(address)) { invalid.Add(address); continue; }
+                        // Only the library's own form: participants refuse a Round 2 set holding any other, and a padded
+                        // package relayed to them would have the honest participants dropped instead of its sender.
+                        if (CanonicalCommitment(package) != package) { invalid.Add(address); continue; }
                         // Exactly the threshold's number of coefficients (a higher degree needs more signers than attested).
                         if (minSigners >= 2 && !CommitmentHasCoefficients(package, minSigners)) { invalid.Add(address); continue; }
                         parsed[address] = JToken.Parse(package);
