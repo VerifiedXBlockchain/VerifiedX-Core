@@ -62,8 +62,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>An owner's address and a contract or ceremony id are at most as long as a ceremony's ids.</summary>
         public const int MaxIdChars = FrostSessionStorage.MAX_SESSION_ID_LENGTH;
-        /// <summary>The encrypted key package, as the owner's node sends it.</summary>
-        public const int MaxBlobChars = 16 * 1024;
+        /// <summary>
+        /// The encrypted key package, as the owner's node sends it. It holds the key's public shares and its list of
+        /// holders, about 240 characters a holder, so this is room for a key with as many holders as a ceremony takes
+        /// (<see cref="FrostDkgAttestation.MaxParticipants"/>).
+        /// </summary>
+        public const int MaxBlobChars = 160 * 1024;
         /// <summary>The plaintext hash is a SHA-256 in hex.</summary>
         public const int PlaintextHashChars = 64;
         /// <summary>A group public key in hex, compressed or not, as some nodes write it with a 0x in front.</summary>
@@ -79,9 +83,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Rows a recovery answer reads and writes at a time. The answer is written batch by batch, so serving one holds
-        /// at most <see cref="AnswerBatchBytes"/> however many backups the owner has.
+        /// at most <see cref="AnswerBatchBytes"/> however many backups the owner has. Few enough that a batch of the
+        /// longest rows is a small part of what one network may be sent at once (<see cref="AnswersInProgress"/>).
         /// </summary>
-        public const int AnswerBatchRows = 64;
+        public const int AnswerBatchRows = 8;
 
         /// <summary>The most one recovery answer holds at once: a batch of the longest rows, as read and as written.</summary>
         public const long AnswerBatchBytes = 4L * AnswerBatchRows * (MaxBlobChars + 2 * MaxIdChars + PlaintextHashChars + MaxGroupKeyChars + 64);
@@ -153,13 +158,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Why a backup with these fields is not kept, or null. Each field is held to what the owner's node writes: a row
-        /// is then at most about 16 KB, whoever sent it.
+        /// is then at most a little over <see cref="MaxBlobChars"/>, whoever sent it.
         /// </summary>
         public static string? FieldRefusal(string? ownerAddress, string? smartContractUID, string? encryptedBlob, string? plaintextHash, string? groupPublicKey)
         {
             if ((ownerAddress?.Length ?? 0) > MaxIdChars) return $"The owner address is longer than {MaxIdChars} characters.";
             if ((smartContractUID?.Length ?? 0) > MaxIdChars) return $"The contract id is longer than {MaxIdChars} characters.";
-            if ((encryptedBlob?.Length ?? 0) > MaxBlobChars) return "EncryptedBlob exceeds 16 KB limit";
+            if ((encryptedBlob?.Length ?? 0) > MaxBlobChars) return $"EncryptedBlob exceeds {MaxBlobChars / 1024} KB limit";
             if (!string.IsNullOrEmpty(plaintextHash) && (plaintextHash.Length != PlaintextHashChars || !IsHex(plaintextHash)))
                 return "PlaintextHash is not a SHA-256 in hex.";
             if (!string.IsNullOrEmpty(groupPublicKey) && (groupPublicKey.Length > MaxGroupKeyChars
