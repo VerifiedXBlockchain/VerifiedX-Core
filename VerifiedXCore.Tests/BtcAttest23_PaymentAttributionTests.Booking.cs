@@ -182,6 +182,54 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The vault's owner as requester is judged by its own figure, the attested deposit plus its owner ledger, as its
+        /// request is: refused while that is below the request (the payment already lowered the deposit), booked once it
+        /// covers it. Its ledger alone would read nothing either way.
+        /// </summary>
+        [Fact]
+        public async Task AnOwnersBooking_IsJudgedByTheOwnersSpendable_RefusedBelowTheRequest_AndBookedWhenItCovers()
+        {
+            var prior = Globals.OrphanedPaymentBookingHeight;
+            try
+            {
+                var vault = await StoredChainWithAVaultTheValidatorsHold();             // 0.001 deposited, 0.0005 sent to the holder
+                var slot = await Snapshot();
+                var request = await MineStored(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    new { Function = "VBTCWithdrawalRequest()", ContractUID = vault.Uid, BTCAddress = BtcDest, Amount = 0.0003M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }));
+                var signed = BtcTx.Parse(Assert.Single(Row(request, vault.Uid).Pins).TxHex, Network.Main);
+                await Restore(slot);
+                await MineAndReport(signed);
+                var txid = signed.GetHash().ToString();
+                Assert.Null(BtcAttestStore.Payment(txid, vault.Uid)!.ClaimedByRef);
+                Globals.OrphanedPaymentBookingHeight = Tip + 1;
+                var booking = BtcPaymentBooking.Create(request, vault.Uid, txid, Vouch(vault.Uid, txid, request.Hash, Signers.Take(3)));
+
+                // The payment left the vault: the owner's figure is below the 0.0003 it asks for. Refused, and a block that
+                // carries it anyway books nothing.
+                var ownerBefore = await Spendable(vault.Uid, Minter);
+                Assert.True(ownerBefore < 0.0003M, $"owner spendable {ownerBefore}");
+                var (ok, why) = await Verify(booking, Tip + 1);
+                Assert.False(ok);
+                Assert.Contains("less than the 0.0003 it asks for", why);
+                await Apply(Tip + 1, booking);
+                Assert.Null(BtcAttestStore.Payment(txid, vault.Uid)!.ClaimedByRef);
+                Assert.Equal(ownerBefore, await Spendable(vault.Uid, Minter));
+
+                // The holder sends its 0.0005 back: the owner's figure covers the request, while its ledger alone is zero.
+                await Mine(TransferBack(vault.Uid, 0.0005M));
+                Assert.True(await Spendable(vault.Uid, Minter) >= 0.0003M);
+                Assert.Equal(0M, VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(vault.Uid), Minter.Address));
+                await Mine(booking);
+                var row = Row(request, vault.Uid);
+                Assert.Equal(VaultWithdrawalState.Settled, row.State);
+                Assert.Equal(txid, row.SettledTxid);
+                Assert.Equal(Minter.Address, row.Requester);
+                Assert.Equal(row.Ref, BtcAttestStore.Payment(txid, vault.Uid)!.ClaimedByRef);
+            }
+            finally { Globals.OrphanedPaymentBookingHeight = prior; }
+        }
+
+        /// <summary>
         /// A booking's debit keeps the vault's smallest position, as the request's would: one that would leave its requester
         /// holding less than the minimum is refused at admission (so the carry does not send it) and by every block.
         /// </summary>
