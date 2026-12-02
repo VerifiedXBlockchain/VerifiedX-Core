@@ -1686,6 +1686,7 @@ namespace VerifiedXCore.Commands
                             else if (!string.IsNullOrEmpty(password))
                             {
                                 Globals.EncryptPassword = password.ToSecureString();
+                                VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                                 Console.WriteLine("Creating new addresses. Please wait...");
                                 await Keystore.GenerateKeystoreAddresses(false);
                                 var account = await Keystore.GetNextKeystore();

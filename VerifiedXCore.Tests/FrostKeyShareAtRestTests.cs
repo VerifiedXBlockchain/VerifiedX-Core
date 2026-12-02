@@ -202,6 +202,42 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostValidatorKeyStore.UpdateSmartContractUID(other.Id, "sc-real")); // a different share is still refused
         }
 
+        /// <summary>
+        /// Every place that puts a wallet password in memory (the console prompts and commands, the unlock and encrypt
+        /// routes, encpass= at startup) is followed by the seal before the next such place in its file: a share kept in
+        /// the clear while the wallet was locked is otherwise left that way for as long as the validator runs. The
+        /// console paths read the keyboard, so this reads the source.
+        /// </summary>
+        [Fact]
+        public void EveryPlaceThatTakesTheWalletPassword_SealsTheShares()
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir != null && !File.Exists(Path.Combine(dir.FullName, "VerifiedXCore", "VerifiedXCore.csproj")))
+                dir = dir.Parent;
+            var root = Path.Combine(dir!.FullName, "VerifiedXCore");
+            var setsPassword = new System.Text.RegularExpressions.Regex(@"Globals\.EncryptPassword\s*=(?!=)(?>\s*)(?!new\b)");
+            const string seal = "FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked()";
+
+            var places = 0;
+            var missing = new System.Collections.Generic.List<string>();
+            foreach (var file in Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
+                         .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")))
+            {
+                var lines = File.ReadAllLines(file);
+                var sets = Enumerable.Range(0, lines.Length).Where(i => setsPassword.IsMatch(lines[i])).ToList();
+                for (var k = 0; k < sets.Count; k++)
+                {
+                    places++;
+                    var end = k + 1 < sets.Count ? sets[k + 1] : lines.Length;
+                    if (!Enumerable.Range(sets[k] + 1, end - sets[k] - 1).Any(i => lines[i].Contains(seal)))
+                        missing.Add($"{Path.GetRelativePath(root, file)}:{sets[k] + 1}");
+                }
+            }
+
+            Assert.True(places >= 9, $"found only {places} places that set the wallet password");
+            Assert.Empty(missing);
+        }
+
         [Fact]
         public void APeerBackupNeverCarriesASealedShare()
         {
