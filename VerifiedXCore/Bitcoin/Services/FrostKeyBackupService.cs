@@ -632,10 +632,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Recover FROST key packages from peer validators.
         /// Signs a recovery request, sends it to peers, decrypts returned blobs,
-        /// and restores the local FrostValidatorKeyStore records.
+        /// and restores the local FrostValidatorKeyStore records. With <paramref name="onlyMissing"/> a contract whose
+        /// share this node already holds is left as it is, and only the shares it does not hold are restored.
         /// </summary>
         public static async Task<PeerRecoveryResult> RecoverKeysFromPeers(
-            string validatorAddress, List<VBTCValidator> validators)
+            string validatorAddress, List<VBTCValidator> validators, bool onlyMissing = false)
         {
             var result = new PeerRecoveryResult();
             try
@@ -698,6 +699,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var backup in copiesByContract.SelectMany(kv => kv.Value))
                 {
                     if (result.RestoredContracts.Contains(backup.SmartContractUID)) continue;
+                    if (onlyMissing && FrostValidatorKeyStore.GetKeyPackage(backup.SmartContractUID, validatorAddress) != null) continue;
                     try
                     {
                         var plaintext = DecryptKeyPackage(validatorAddress, backup.SmartContractUID, backup.EncryptedBlob);
@@ -764,16 +766,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Recovers as <see cref="RecoverKeysFromPeers"/> does, and asks every peer once more when any did not answer: a
         /// share only that peer holds would otherwise be left unrecovered with nothing said. The result joins both runs.
         /// </summary>
-        public static async Task<PeerRecoveryResult> RecoverKeysFromPeersWithRetry(string validatorAddress, List<VBTCValidator> validators)
+        public static async Task<PeerRecoveryResult> RecoverKeysFromPeersWithRetry(string validatorAddress, List<VBTCValidator> validators, bool onlyMissing = false)
         {
-            var first = await RecoverKeysFromPeers(validatorAddress, validators);
+            var first = await RecoverKeysFromPeers(validatorAddress, validators, onlyMissing);
             if (first.PeersIncomplete.Count > 0)
                 ErrorLogUtility.LogError($"[FROST Backup] {first.PeersIncomplete.Count} peer(s) sent answers longer than any honest one; they were read only in part: {string.Join(", ", first.PeersIncomplete)}",
                     "FrostKeyBackupService.RecoverKeysFromPeersWithRetry");
             if (first.PeersFailed == 0 && first.PeersIncomplete.Count == 0) return first;
             LogUtility.Log($"[FROST Backup] {first.PeersFailed} of {first.PeersAsked} peers did not answer; asking every peer once more",
                 "FrostKeyBackupService.RecoverKeysFromPeersWithRetry");
-            var second = await RecoverKeysFromPeers(validatorAddress, validators);
+            var second = await RecoverKeysFromPeers(validatorAddress, validators, onlyMissing);
             second.RestoredContracts.UnionWith(first.RestoredContracts);
             foreach (var (peer, count) in first.FromPeer) second.FromPeer.TryAdd(peer, count);
             return second;
