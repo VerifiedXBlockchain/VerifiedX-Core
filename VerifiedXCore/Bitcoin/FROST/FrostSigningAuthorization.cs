@@ -435,7 +435,24 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return IsWithdrawalSignable(row, vaultUid).Reason;
             // A vault the chain watches has its own wait, on the pin (BtcWithdrawalSigner.SettleBlocks).
             if (row == null || Attestation.BtcAttestBalance.IsAttestedVault(vaultUid)) return null;
+            if (FrozenWithoutEscrow(row, vaultUid) is { } frozen) return frozen;
             return RequestNotSettled(wrh, row.RequestBlockHeight, Globals.LastBlock?.Height ?? -1, BlockHoldsRequest);
+        }
+
+        /// <summary>
+        /// Why a withdrawal on a vault frozen by <see cref="Attestation.BtcLegacyFreeze"/> (one the chain does not watch) is
+        /// not signed, or null. The chain refuses such a vault's withdrawal completion, and a request mined before <see cref="Globals.WithdrawalEscrowHeight"/>
+        /// took nothing from the requester: its vBTC was to be burned by that completion. Paid now, the requester would keep
+        /// the vBTC, so it stays frozen with the vault instead. A request taken under escrow was debited when it was mined and
+        /// is still signed. A signer's rule, judged for the next block, as the freeze is.
+        /// </summary>
+        public static string? FrozenWithoutEscrow(VBTCWithdrawalRequest row, string vaultUid)
+        {
+            if (!Attestation.BtcLegacyFreeze.Active((Globals.LastBlock?.Height ?? -1) + 1)) return null;
+            if (VBTCWithdrawalRequest.EscrowAppliesTo(row.RequestBlockHeight)) return null;
+            vaultUid = VaultOf(vaultUid);
+            if (Attestation.BtcAttestBalance.IsAttestedVault(vaultUid)) return null;
+            return $"Withdrawal request on vault {vaultUid} took no escrow, and the vault has been frozen since block {Globals.BitcoinAttestationHeight}: its vBTC stays on the vault and it is not signed";
         }
 
         /// <summary>
