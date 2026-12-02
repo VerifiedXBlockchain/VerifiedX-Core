@@ -410,7 +410,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// When every creation's place is taken: the ceremony whose place a start led by <paramref name="leaderAddress"/>
-        /// takes, or null. Places are ranked by what their leader's account holds on chain for each place it holds here,
+        /// takes, or null. Only for a start its leader signed in full (the caller's check): a start signed only over
+        /// "{sessionId}.{leader}.{timestamp}" may carry a signature the leader gave a signing ceremony, and must not end
+        /// another owner's ceremony with the funds of a leader whose key its sender does not hold. Places are ranked by what their leader's account holds on chain for each place it holds here,
         /// read now (funds moved to another key after a start count where they are now); the newcomer takes the lowest if it
         /// holds strictly more for each place it would hold. Ties go to the ceremony that has gone fewest steps, then the
         /// newest. A start's other limits (its leader's places, its network's) are judged before this.
@@ -441,13 +443,36 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return lowest.Session != null && mine > lowest.Each ? lowest.Session : null;
         }
 
+        private static readonly object DkgPlaceGate = new();
+
         /// <summary>
-        /// Gives up the place <see cref="DkgPlaceToTake"/> chose, once the start that takes it is kept, if the creations'
-        /// room is over its places then: keeping the start may have replaced the leader's own earlier session or a copy
-        /// of the same start, and another place may have come free meanwhile. False when nothing was given up.
+        /// Settles the place of <paramref name="kept"/>, a start just kept that found every creation's place taken and
+        /// chose <paramref name="chosen"/> (<see cref="DkgPlaceToTake"/>). One start at a time: if the room is no longer
+        /// over its places (keeping the start replaced its leader's own earlier session or a copy of itself, or a place came
+        /// free), nothing is given up. Otherwise the chosen ceremony is given up, or, when another start took it meanwhile,
+        /// the one ranked lowest now. When none ranks below the kept start, the kept start gives its own place back and
+        /// false is returned: two starts choosing the same place otherwise left the room one over.
+        /// <paramref name="gaveUp"/> is the ceremony given up for it, if any.
         /// </summary>
-        public static bool GiveUpPlace(DKGSession? taken, long nowSeconds) =>
-            taken != null && DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf)) > MAX_DKG_SESSIONS && AbortDkg(taken);
+        public static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, long nowSeconds, out DKGSession? gaveUp)
+        {
+            gaveUp = null;
+            if (chosen == null) return true;
+            lock (DkgPlaceGate)
+            {
+                if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf)) <= MAX_DKG_SESSIONS) return true;
+                var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
+                    : DkgPlaceToTake(DKGSessions.Values.Where(s => !ReferenceEquals(s, kept)), nowSeconds, kept.LeaderAddress);
+                if (victim != null && !ReferenceEquals(victim, kept) && AbortDkg(victim))
+                {
+                    gaveUp = victim;
+                    return true;
+                }
+                AbortDkg(kept);
+                DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
+                return false;
+            }
+        }
 
         private static readonly ConcurrentDictionary<string, (long At, decimal Balance)> LeaderBalances = new(StringComparer.Ordinal);
 

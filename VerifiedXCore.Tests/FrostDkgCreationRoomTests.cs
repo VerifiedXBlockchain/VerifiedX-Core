@@ -79,6 +79,7 @@ namespace VerifiedXCore.Tests
             {
                 SessionId = Guid.NewGuid().ToString(), SmartContractUID = "sc-" + Guid.NewGuid().ToString("N"), LeaderAddress = leader, SourceIp = source,
                 ParticipantAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
+                LeaderSigned = true, Round1SecretPackage = "secret-of-" + leader,
             };
             Assert.True(FrostSessionStorage.DKGSessions.TryAdd(session.SessionId, session));
             _opened.Add(session.SessionId);
@@ -135,6 +136,18 @@ namespace VerifiedXCore.Tests
             Assert.Contains("Maximum concurrent DKG sessions", body);
             Assert.All(fillers, f => Assert.False(f.IsAborted));
 
+            // A start signed only over "{sessionId}.{leader}.{timestamp}" (a form a leader's signing start also takes) takes
+            // nobody's place, whatever its leader holds: its sender may not hold that leader's key.
+            var rich = NewKey();
+            Holds(rich.Address, 1_000M);
+            var borrowed = StartBy(rich);
+            borrowed.BodySignature = null;
+            (status, body) = await Post(client, borrowed);
+            Assert.Equal(HttpStatusCode.TooManyRequests, status);
+            Assert.Contains("Maximum concurrent DKG sessions", body);
+            Assert.All(fillers, f => Assert.False(f.IsAborted));
+            Assert.All(fillers, f => Assert.NotNull(f.Round1SecretPackage));
+
             // An owner holding more takes the place of a leader holding least for each place, and the room stays full.
             var owner = NewKey();
             Holds(owner.Address, 1M);
@@ -160,6 +173,47 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.TooManyRequests, status);
             Assert.Contains("for this leader", body);
             Assert.Equal(given, FrostSessionStorage.DKGSessions.Values.Count(s => s.IsAborted));
+        }
+
+        /// <summary>
+        /// Two starts that chose the same place: the second finds it given up already and takes the one ranked lowest now;
+        /// when none ranks below it, it gives its own place back. The room never ends over its places.
+        /// </summary>
+        [Fact]
+        public void TwoStartsThatChoseOnePlace_DoNotLeaveTheRoomOver()
+        {
+            FrostSessionStorage.DKGSessions.Clear();
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS; i++)
+            {
+                var leader = "xFill" + (i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER);
+                if (i % FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER == 0) Holds(leader, 0.04M);
+                Place(leader, $"10.0.{i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER}.0/24");
+            }
+            var one = NewKey(); var two = NewKey();
+            Holds(one.Address, 1M); Holds(two.Address, 1M);
+            var chosenByOne = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, now, one.Address)!;
+            var chosenByTwo = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, now, two.Address)!;
+            Assert.Same(chosenByOne, chosenByTwo);
+            var keptOne = Place(one.Address, "10.1.0.0/24");
+            var keptTwo = Place(two.Address, "10.2.0.0/24");
+
+            Assert.True(FrostSessionStorage.SettleDkgPlace(chosenByOne, keptOne, now, out var gaveUpForOne));
+            Assert.Same(chosenByOne, gaveUpForOne);
+            Assert.True(FrostSessionStorage.SettleDkgPlace(chosenByTwo, keptTwo, now, out var gaveUpForTwo));
+            Assert.NotNull(gaveUpForTwo);
+            Assert.NotSame(chosenByOne, gaveUpForTwo);
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+
+            // A third that chose a place given up meanwhile, with nobody left ranked below it, gives its own back.
+            var poor = NewKey();
+            Holds(poor.Address, 0.005M);
+            var keptPoor = Place(poor.Address, "10.3.0.0/24");
+            Assert.False(FrostSessionStorage.SettleDkgPlace(chosenByOne, keptPoor, now, out var gaveUpForPoor));
+            Assert.Null(gaveUpForPoor);
+            Assert.True(keptPoor.IsAborted);
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(keptPoor.SessionId));
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
         }
 
         [Fact]
