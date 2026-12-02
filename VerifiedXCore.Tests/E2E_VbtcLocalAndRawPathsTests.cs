@@ -491,6 +491,12 @@ namespace VerifiedXCore.Tests
 
             // The deposit address the API gives is the new key's; the old key's coin is fixed on its way there.
             Assert.Equal(newAddress, (string)JObject.Parse(await _api.GetMPCDepositAddress(ceremony))["DepositAddress"]!);
+            // The wallet that created it still takes it as its own: the key it is checked against is the one it was created
+            // with, which the re-key leaves in place, though the key deposits go to is now another.
+            var local = VBTCContractV2.GetContract(ceremony)!;
+            Assert.NotEqual(local.FrostGroupPublicKey, (string)JObject.Parse(await _api.GetMPCDepositAddress(ceremony))["FrostGroupPublicKey"]!);
+            Assert.Equal(S3CAutoBridgeService.CompanionState.OnChain, S3CAutoBridgeService.StateOf(local, TimeUtil.GetTime()));
+            Assert.Equal(newAddress, await S3CAutoBridgeService.WaitForCompanionOnChain(ceremony, 0, 1, Minter.Address));
             var sweep = Assert.Single(BtcAttestStore.WithdrawalsOf(ceremony, VaultWithdrawalState.Pinned).Where(w => w.IsSweep));
             var ownerBefore = await Balance(Minter.Address, ceremony);
             await ConfirmPinned(sweep.Pins[0]);
