@@ -2517,6 +2517,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "The signing start's timestamp is too far from this validator's clock." }));
                                 return;
                             }
+                            // An earlier build's key recovery signature reads as a leader's signature under this id.
+                            if (string.Equals(request.SessionId, FrostDkgLeaderAuth.LegacyRecoverySessionId, StringComparison.Ordinal))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This session id is reserved." }));
+                                return;
+                            }
                             if (!SignatureService.VerifySignature(request.LeaderAddress, $"{request.SessionId}.{request.LeaderAddress}.{request.Timestamp}", request.LeaderSignature))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -3759,6 +3766,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
 
                             var requesterAddress = request["RequesterAddress"]?.ToString();
+                            var peerAddress = request["PeerAddress"]?.ToString();
                             var timestamp = request["Timestamp"]?.ToObject<long>() ?? 0;
                             var signature = request["Signature"]?.ToString();
 
@@ -3787,8 +3795,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify signature: message = "frost-recovery.{RequesterAddress}.{Timestamp}"
-                            var signMessage = $"frost-recovery.{requesterAddress}.{timestamp}";
+                            // A request names the peer it is for, under a message of its own: one for another peer, or one
+                            // that names none (signed by an earlier build for every peer alike), is not answered here.
+                            if (string.IsNullOrEmpty(peerAddress) || !string.Equals(peerAddress, Globals.ValidatorAddress, StringComparison.Ordinal))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This request is not for this validator" }));
+                                return;
+                            }
+                            var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildRecoverySignMessage(requesterAddress, peerAddress, timestamp);
                             var sigValid = SignatureService.VerifySignature(requesterAddress, signMessage, signature);
                             if (!sigValid)
                             {

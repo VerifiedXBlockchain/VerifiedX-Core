@@ -93,16 +93,23 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static bool IsTagged(string? sessionId) =>
             sessionId != null && sessionId.Length > 17 && sessionId[16] == ':' && sessionId.Take(16).All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
 
+        /// <summary>The session id under which an earlier build's key recovery signature reads as a start's leader signature.</summary>
+        public const string LegacyRecoverySessionId = "frost-recovery";
+
         /// <summary>
         /// Why a start's session id is refused: a tagged id names another leader, or comes without the leader's signature
         /// over the whole start (every tagged id is made on the leader's own node, which always signs: an unsigned copy
         /// under it, carried to a finished ceremony before the leader's start arrived, held the id; fourth review,
         /// round 8), or a re-key's id is not tagged with its leader. Untagged ids (a web wallet's pre-signed creations,
-        /// older coordinators) are taken for creations.
+        /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/>.
         /// </summary>
         public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned)
         {
             var id = sessionId ?? "";
+            // A key recovery request from a build before this one was signed over "frost-recovery.{address}.{timestamp}",
+            // which is also a start's leader message under this id: no ceremony runs under it.
+            if (string.Equals(id, LegacyRecoverySessionId, StringComparison.Ordinal))
+                return "This session id is reserved.";
             var tagged = IsTagged(id);
             if (tagged && !string.Equals(id.Substring(0, 16), LeaderTag(leaderAddress), StringComparison.Ordinal))
                 return "This session id belongs to another leader.";
