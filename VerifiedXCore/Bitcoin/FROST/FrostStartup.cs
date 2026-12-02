@@ -961,6 +961,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash)
                                     && FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) && FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
                                 {
+                                    FrostSessionStorage.KeepsItsPlaceAfterStart(session); // a signed session always stays
+
                                     context.Response.StatusCode = StatusCodes.Status200OK;
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                     {
@@ -986,6 +988,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 {
                                     Success = false,
                                     Message = "Session already exists"
+                                }));
+                                return;
+                            }
+
+                            // A start for this UID that got past the checks above while this one ran: the second kept sees the first.
+                            if (!FrostSessionStorage.KeepsItsPlaceAfterStart(session))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                {
+                                    Success = false,
+                                    Message = "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."
                                 }));
                                 return;
                             }

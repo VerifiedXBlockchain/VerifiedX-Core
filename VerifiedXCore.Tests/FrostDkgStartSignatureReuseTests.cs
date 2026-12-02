@@ -229,6 +229,55 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(signed.SessionId));
         }
 
+        /// <summary>
+        /// The check and the keeping are not one step: the leader's signed start and a carried unsigned start for the same
+        /// UID, sent together, could both pass it. Whichever is kept second sees the other, so only the signed one stays.
+        /// </summary>
+        [Fact]
+        public async Task TheLeadersStart_AndACarriedStartSentTogether_LeaveOnlyTheLeaders()
+        {
+            var client = await Participant();
+            for (var round = 0; round < FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER - 1; round++) // one leader, one place a round
+            {
+                var uid = "vault-" + Guid.NewGuid().ToString("N");
+                var real = LeadersStart(uid);
+                var carriedId = Guid.NewGuid().ToString();
+                var carried = UnsignedStart(carriedId, uid, Leader);
+
+                var answers = await Task.WhenAll(Post(client, real), Post(client, carried));
+
+                Assert.True(answers[0].Status == HttpStatusCode.OK, answers[0].Body);
+                Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(real.SessionId));
+                Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(carriedId), $"round {round}: the carried start was kept beside the leader's ({answers[1].Status})");
+            }
+        }
+
+        [Fact]
+        public void ASessionKeptAfterTheCheck_LooksAgain_AndOnlyTheSignedOneStays()
+        {
+            var now = TimeUtil.GetTime();
+            var uid = "vault-" + Guid.NewGuid().ToString("N");
+            var signed = new DKGSession { SessionId = FrostDkgLeaderAuth.NewSessionId("xLeader"), SmartContractUID = uid, LeaderAddress = "xLeader", StartTimestamp = now, LastProgressTimestamp = now, LeaderSigned = true };
+            var carried = new DKGSession { SessionId = Guid.NewGuid().ToString(), SmartContractUID = uid, LeaderAddress = "xLeader", StartTimestamp = now, LastProgressTimestamp = now };
+            foreach (var s in new[] { signed, carried }) { Assert.True(FrostSessionStorage.DKGSessions.TryAdd(s.SessionId, s)); _opened.Add(s.SessionId); }
+
+            // The carried one, kept second, removes itself.
+            Assert.False(FrostSessionStorage.KeepsItsPlaceAfterStart(carried));
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(carried.SessionId));
+            Assert.True(carried.IsAborted);
+
+            // The signed one, kept second, removes the carried one.
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(carried.SessionId, carried));
+            Assert.True(FrostSessionStorage.KeepsItsPlaceAfterStart(signed));
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(carried.SessionId));
+            Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(signed.SessionId));
+
+            // An unsigned start with no signed ceremony beside it stays.
+            var alone = new DKGSession { SessionId = Guid.NewGuid().ToString(), SmartContractUID = "vault-" + Guid.NewGuid().ToString("N"), LeaderAddress = "xLeader", StartTimestamp = now, LastProgressTimestamp = now };
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(alone.SessionId, alone)); _opened.Add(alone.SessionId);
+            Assert.True(FrostSessionStorage.KeepsItsPlaceAfterStart(alone));
+        }
+
         [Fact]
         public void StartsWithoutTheLeadersFullSignature_DoNotTakeThePlacesItsSignedStartsNeed()
         {

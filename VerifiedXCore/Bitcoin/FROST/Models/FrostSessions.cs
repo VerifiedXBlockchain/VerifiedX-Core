@@ -970,6 +970,24 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                                                && !string.Equals(s.SessionId, exceptSessionId, StringComparison.Ordinal));
         }
 
+        /// <summary>
+        /// Looks again once a start's session is kept. The route's check and the keeping are not one step, so the leader's
+        /// signed start and a start for the same UID without that signature, arriving together, could both pass the check
+        /// and both be kept. Now the signed session removes such sessions once it is kept, and an unsigned one that finds a
+        /// signed session removes itself: whichever is kept second sees the other. False when the session was removed.
+        /// </summary>
+        public static bool KeepsItsPlaceAfterStart(DKGSession session)
+        {
+            if (session.LeaderSigned)
+            {
+                SupersedeOwnDkgSessions(session.SmartContractUID, session.LeaderAddress, session.SessionId, bySignedStart: false);
+                return true;
+            }
+            if (!HasLeaderSignedDkgForContract(session.SmartContractUID, session.LeaderAddress, session.SessionId)) return true;
+            if (DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(session.SessionId, session))) AbortDkg(session);
+            return false;
+        }
+
         /// <summary>Pure cap rule, testable without touching the storage.</summary>
         public static bool LeaderMayOpenDkgSession(int openSessionsForLeader) => openSessionsForLeader < MAX_DKG_SESSIONS_PER_LEADER;
         public static ConcurrentDictionary<string, SigningSession> SigningSessions { get; } = new();
