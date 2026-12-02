@@ -822,7 +822,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // The leader is known now: a start it already used, its own places, and its network's. A re-key's
                             // leader is an active vBTC validator (re-keys have places of their own, which nobody else may take).
                             var dkgLeaderRefusal = (string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.LeaderBalanceRefusal(request.LeaderAddress) : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress))
-                                ?? FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf);
+                                ?? FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart);
                             if (dkgLeaderRefusal != null)
                             {
                                 LogUtility.Log($"[FROST] DKG start refused for leader {request.LeaderAddress} from {dkgSource}: {dkgLeaderRefusal}", "FrostStartup.DKGStart");
@@ -831,6 +831,25 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 {
                                     Success = false,
                                     Message = dkgLeaderRefusal
+                                }));
+                                return;
+                            }
+
+                            // A start the leader did not sign in full is signed only over "{sessionId}.{leader}.{timestamp}", the form a
+                            // signing start's signature also takes. Such a start is not taken under a session id this node holds for
+                            // signing, nor for a UID under which the leader runs a ceremony it signed in full (its own node always
+                            // signs in full): a holder could carry a signing start's signature here as the leader's key ceremony
+                            // start and, through the replacement below, delete the ceremony the leader was running.
+                            if (!leaderSignedStart && (FrostSessionStorage.SigningSessions.ContainsKey(request.SessionId)
+                                || FrostSessionStorage.HasLeaderSignedDkgForContract(request.SmartContractUID, request.LeaderAddress, request.SessionId)))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                {
+                                    Success = false,
+                                    Message = FrostSessionStorage.SigningSessions.ContainsKey(request.SessionId)
+                                        ? "This session id is a signing session's here; a key ceremony does not run under it."
+                                        : "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."
                                 }));
                                 return;
                             }
@@ -921,7 +940,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 }));
                                 return;
                             }
-                            var superseded = FrostSessionStorage.SupersedeOwnDkgSessions(request.SmartContractUID, request.LeaderAddress, request.SessionId);
+                            var superseded = FrostSessionStorage.SupersedeOwnDkgSessions(request.SmartContractUID, request.LeaderAddress, request.SessionId, leaderSignedStart);
                             if (superseded > 0)
                                 LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart");
 
@@ -942,6 +961,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash)
                                     && FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) && FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
                                 {
+                                    FrostSessionStorage.KeepsItsPlaceAfterStart(session); // a signed session always stays
+
                                     context.Response.StatusCode = StatusCodes.Status200OK;
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                     {
@@ -967,6 +988,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 {
                                     Success = false,
                                     Message = "Session already exists"
+                                }));
+                                return;
+                            }
+
+                            // A start for this UID that got past the checks above while this one ran: the second kept sees the first.
+                            if (!FrostSessionStorage.KeepsItsPlaceAfterStart(session))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                {
+                                    Success = false,
+                                    Message = "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."
                                 }));
                                 return;
                             }
