@@ -889,6 +889,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A payment at 19 sat/vB raised to 20 leaves two live transactions, each 99 vB: Bitcoin holds either. A release at
+        /// 21 is short of both; the rate it is told to name replaces the higher one too (23), not only the first found (22).
+        /// </summary>
+        [Fact]
+        public async Task ARefusedRelease_NamesTheRateThatReplacesEveryLiveTransaction()
+        {
+            var prior = Globals.ReplacementRealSizeHeight;
+            Globals.ReplacementRealSizeHeight = 0;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 100_000);
+                await Mine(Transfer(vault.Uid, 0.001M));
+                var request = await Mine(Request(vault.Uid, 0.001M, from: _holder, feeRate: 19));
+                await Mine(Bump(vault.Uid, request.Hash, 20, from: _holder));
+                Assert.Equal(2, Row(request, vault.Uid).Pins.Count(p => !p.Dead));
+
+                await RefusedInBlock(Release(vault.Uid, request.Hash, 21, from: _holder), "Name at least 23 sat/vB");
+                await RefusedInBlock(Release(vault.Uid, request.Hash, 22, from: _holder), "Name at least 23 sat/vB");
+                await Mine(Release(vault.Uid, request.Hash, 23, from: _holder));
+                Assert.True(Row(request, vault.Uid).Pins[^1].IsRelease);
+            }
+            finally { Globals.ReplacementRealSizeHeight = prior; }
+        }
+
+        /// <summary>
         /// The same for a withdrawal fixed on a stopped one's coin: it has a change output and its real size is near the
         /// estimate, so at 11 sat/vB it paid less per byte than the stopped payment's one small output at 10, and Bitcoin
         /// kept that one. From the height it waits instead; one at 15 sat/vB takes the coin.

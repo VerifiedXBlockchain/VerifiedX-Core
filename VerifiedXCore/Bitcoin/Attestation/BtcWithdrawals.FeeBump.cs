@@ -143,7 +143,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static string? OutbidRefusal(BtcCanonicalTx replacement, List<VaultPin> live, long feeRate, long vfxHeight)
         {
             if (BtcCanonicalWithdrawal.NotOutbid(replacement, live, vfxHeight) is not { } kept) return null;
-            return $"At {feeRate} sat/vB this transaction pays less per byte on Bitcoin than the withdrawal's transaction {kept.Txid}, which is smaller; Bitcoin nodes would keep that one. Name at least {BtcCanonicalWithdrawal.LowestOutbiddingRate(replacement, kept)} sat/vB.";
+            // The rate named is the one that outbids every live transaction, not only the first found short of it.
+            var needed = live.Where(p => !BtcCanonicalWithdrawal.Outbids(replacement, p)).Max(p => BtcCanonicalWithdrawal.LowestOutbiddingRate(replacement, p));
+            return $"At {feeRate} sat/vB this transaction pays less per byte on Bitcoin than the withdrawal's transaction {kept.Txid}, which is smaller; Bitcoin nodes would keep that one. Name at least {needed} sat/vB.";
         }
 
         /// <summary>
