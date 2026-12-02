@@ -98,7 +98,8 @@ namespace VerifiedXCore.Tests
         private async Task<HttpResponseMessage> PostRound2(DKGSession session)
         {
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
-            var package = JsonConvert.SerializeObject(new { header = new { version = 0 }, commitment = new[] { new string('0', 66) }, proof_of_knowledge = new string('1', 128) });
+            // In the library's own form, as Round 2 takes only that (the coefficient and proof need not be real here).
+            var package = JsonConvert.SerializeObject(new { header = new { version = 0, ciphersuite = "FROST-secp256k1-SHA256-TR-v1" }, commitment = new[] { new string('0', 66) }, proof_of_knowledge = new string('1', 128) });
             var set = JsonConvert.SerializeObject(new Dictionary<string, string> { ["x1"] = package, ["x2"] = package });
             return await server.CreateClient().PostAsync($"/frost/dkg/round2/{session.SessionId}", new StringContent(set, Encoding.UTF8, "application/json"));
         }

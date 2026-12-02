@@ -504,7 +504,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         LogUtility.Log("[FROST MPC] Round 1 commitment check unavailable (native library); continuing without it.", "FrostMPCService.RunDkgAttempt");
                     else
                         foreach (var address in invalid)
-                            attempt.Failed[address] = "invalid Round 1 commitment (proof of knowledge)";
+                            attempt.Failed[address] = "invalid Round 1 commitment (its form or its proof of knowledge)";
                 }
                 if (attempt.Failed.Count > 0)
                 {

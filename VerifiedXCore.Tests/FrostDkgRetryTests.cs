@@ -190,6 +190,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { participants[2], participants[4], participants[6], participants[7] }.OrderBy(a => a), invalid.OrderBy(a => a));
         }
 
+        /// <summary>
+        /// A participant serves its own Round 1 commitment. One that serves it padded (read the same by the library) is
+        /// named by the leader at Round 1: relayed, the padded package is refused at Round 2 by every participant that
+        /// takes only the library's form, and those honest participants would be dropped instead of its sender.
+        /// </summary>
+        [Fact]
+        public void ARound1PackageNotInTheLibrarysForm_IsNamed_AndOnlyIt()
+        {
+            var (participants, packages) = Round1(5, 3);
+            packages[participants[1]] = packages[participants[1]].Insert(1, new string(' ', 50_000));
+
+            var invalid = FrostDkgBlame.InvalidRound1Packages(packages, participants, 3)!;
+
+            Assert.Equal(new[] { participants[1] }, invalid.ToArray());
+        }
+
         // ── Resolving recipients' reports ────────────────────────────────────────────────────────────────────────
 
         /// <summary>
