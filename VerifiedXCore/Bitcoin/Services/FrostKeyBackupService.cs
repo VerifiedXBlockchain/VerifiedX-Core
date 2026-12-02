@@ -286,7 +286,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var hex = privateKeyHex.Trim();
             if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
                 hex = hex.Substring(2);
-            return Convert.FromHexString(VerifiedXCore.Utilities.KeyParsing.CanonicalKeyHexFromStored(hex));
+            return VerifiedXCore.Utilities.BoundedDecode.Hex(VerifiedXCore.Utilities.KeyParsing.CanonicalKeyHexFromStored(hex), 32);
         }
 
         /// <summary>Marks a blob written with a random nonce: <c>v2:</c> then base64 of nonce, tag and ciphertext.</summary>
