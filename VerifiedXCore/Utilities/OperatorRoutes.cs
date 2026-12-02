@@ -106,8 +106,9 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// Creates the file private from its first moment: no other user can open it at any point, so none can hold it
-        /// open while the token is written. Null when the file exists already.
+        /// Creates the file private, and private before the token is written: on Windows from its first moment, elsewhere
+        /// from the mode open is asked for and then set again with fchmod, which on Apple arm64 is the one that holds.
+        /// Null when the file exists already.
         /// </summary>
         private static FileStream? CreatePrivate(string path)
         {
@@ -125,7 +126,18 @@ namespace VerifiedXCore.Utilities
                     if (errno == EExist) return null;
                     throw new IOException($"the file could not be created (errno {errno})");
                 }
-                return new FileStream(new SafeFileHandle(new IntPtr(fd), ownsHandle: true), FileAccess.Write);
+                var handle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
+                // open's mode is a variadic argument, which a P/Invoke does not pass where Apple's arm64 ABI reads one (on
+                // the stack), so there the file can be made with other bits. fchmod takes the mode as an ordinary argument:
+                // the file is 0600 before the token is written. A file that cannot be made so is not kept.
+                if (FChmod(fd, 0x180) != 0)
+                {
+                    var errno = Marshal.GetLastWin32Error();
+                    handle.Dispose();
+                    File.Delete(path);
+                    throw new IOException($"the new file could not be made private (errno {errno})");
+                }
+                return new FileStream(handle, FileAccess.Write);
             }
             catch (IOException) when (File.Exists(path)) { return null; }
         }
@@ -135,6 +147,9 @@ namespace VerifiedXCore.Utilities
 
         [DllImport("libc", EntryPoint = "open", SetLastError = true)]
         private static extern int Open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, int mode);
+
+        [DllImport("libc", EntryPoint = "fchmod", SetLastError = true)]
+        private static extern int FChmod(int fd, int mode);
 
         [SupportedOSPlatform("windows")]
         private static FileSecurity PrivateRules()

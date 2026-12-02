@@ -171,6 +171,21 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(remade, OperatorRoutes.LoadOrCreate(other));
 
             if (OperatingSystem.IsWindows()) AssertOnlyTheUserTheSystemAndAdministrators(path);
+            // A token file just made (never read back at a start, so never chmod'ed there) is 0600 from its making.
+            else Assert.Equal("600", UnixMode(other));
+        }
+
+        /// <summary>A file's permission bits in octal, as stat prints them (GNU stat on Linux, BSD stat on macOS and FreeBSD).</summary>
+        private static string UnixMode(string path)
+        {
+            var start = new System.Diagnostics.ProcessStartInfo("stat") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var argument in OperatingSystem.IsLinux() ? new[] { "-c", "%a", path } : new[] { "-f", "%Lp", path })
+                start.ArgumentList.Add(argument);
+            using var stat = System.Diagnostics.Process.Start(start)!;
+            var printed = stat.StandardOutput.ReadToEnd().Trim();
+            stat.WaitForExit();
+            Assert.Equal(0, stat.ExitCode);
+            return printed;
         }
 
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
