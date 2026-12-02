@@ -75,7 +75,7 @@ namespace VerifiedXCore.Tests
             .Build();
 
         [Theory]
-        [InlineData("/frost/backup/store", FrostRequestBodyLimits.SmallBodyBytes)]
+        [InlineData("/frost/backup/store", FrostRequestBodyLimits.BackupStoreBodyBytes)]
         [InlineData("/frost/backup/recover", FrostRequestBodyLimits.SmallBodyBytes)]
         [InlineData("/frost/backup/check", FrostRequestBodyLimits.SmallBodyBytes)]
         [InlineData("/frost/sign/abort", FrostRequestBodyLimits.SmallBodyBytes)]
@@ -122,7 +122,7 @@ namespace VerifiedXCore.Tests
                 using var handler = new SocketsHttpHandler();
                 handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true; // the server's certificate is self-signed
                 using var https = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
-                using var refused = await https.PostAsync($"https://127.0.0.1:{port + 1}/frost/backup/store", new StringContent(Json(Small + 1), Encoding.UTF8, "application/json"));
+                using var refused = await https.PostAsync($"https://127.0.0.1:{port + 1}/frost/backup/store", new StringContent(Json(FrostRequestBodyLimits.BackupStoreBodyBytes + 1), Encoding.UTF8, "application/json"));
                 Assert.Equal(HttpStatusCode.RequestEntityTooLarge, refused.StatusCode);
             }
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
@@ -140,12 +140,12 @@ namespace VerifiedXCore.Tests
             {
                 // Just under the route's size (the pieces' own framing is part of what the server reads) the body is
                 // read whole, and the route judges what it says.
-                var answer = await PostInPiecesAsync(port, "/frost/backup/store", Json(Small - 1024), lengthHeader);
+                var answer = await PostInPiecesAsync(port, "/frost/backup/store", Json(FrostRequestBodyLimits.BackupStoreBodyBytes - 1024), lengthHeader);
                 Assert.True(answer.StartsWith("HTTP/1.1 400", StringComparison.Ordinal), FirstLine(answer));
                 Assert.Contains("Missing required fields", answer);
 
                 // Longer, it is not: the route never comes to judge it, and the caller is told why.
-                answer = await PostInPiecesAsync(port, "/frost/backup/store", Json(Small + 16 * 1024), lengthHeader);
+                answer = await PostInPiecesAsync(port, "/frost/backup/store", Json(FrostRequestBodyLimits.BackupStoreBodyBytes + 16 * 1024), lengthHeader);
                 Assert.True(answer.StartsWith("HTTP/1.1 413", StringComparison.Ordinal), FirstLine(answer));
                 Assert.Contains("longer than this route takes", answer);
                 Assert.DoesNotContain("Missing required fields", answer);

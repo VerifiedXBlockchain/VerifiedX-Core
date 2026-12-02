@@ -32,6 +32,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// (about 800 KB for the largest transaction Bitcoin relays), a nonce set one entry a signer.
         /// </summary>
         public const int SigningBodyBytes = 1024 * 1024;
+        /// <summary>The body the key backup store route takes: the longest encrypted blob a peer keeps, and the fields sent with it.</summary>
+        public const int BackupStoreBodyBytes = Models.FrostPeerKeyBackup.MaxBlobChars + 16 * 1024;
         /// <summary>
         /// The body a key ceremony's commitment set and share batch may have, and the server's limit for any body. A
         /// commitment set for 200 participants is about 2 MB.
@@ -71,6 +73,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public static readonly VerifiedXCore.Utilities.JsonShape SmallShape = new(MaxDepth: 16,
             MaxItems: Models.FrostSessionStorage.MAX_PARTICIPANTS + 16, MaxContainers: 1024, MaxStringBytes: SmallBodyBytes, ObjectRoot: true);
+        /// <summary>A key backup to store: a request of a few fields, one of them the encrypted blob.</summary>
+        public static readonly VerifiedXCore.Utilities.JsonShape BackupStoreShape = SmallShape with { MaxStringBytes = BackupStoreBodyBytes };
         /// <summary>A signing start and nonce set: an entry per input of the largest transaction Bitcoin relays.</summary>
         public static readonly VerifiedXCore.Utilities.JsonShape SigningShape = new(MaxDepth: 16,
             MaxItems: 16_384, MaxContainers: 16_448, MaxStringBytes: SigningBodyBytes, ObjectRoot: true);
@@ -95,6 +99,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return CeremonyShape;
             if (path.StartsWithSegments("/frost/sign/start") || path.StartsWithSegments("/frost/sign/round2"))
                 return SigningShape;
+            if (path.StartsWithSegments("/frost/backup/store"))
+                return BackupStoreShape;
             return SmallShape;
         }
 
@@ -152,6 +158,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return LargestBodyBytes;
             if (path.StartsWithSegments("/frost/sign/start") || path.StartsWithSegments("/frost/sign/round2"))
                 return SigningBodyBytes;
+            if (path.StartsWithSegments("/frost/backup/store"))
+                return BackupStoreBodyBytes;
             return SmallBodyBytes;
         }
 

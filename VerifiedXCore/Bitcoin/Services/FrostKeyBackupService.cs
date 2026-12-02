@@ -32,8 +32,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Tests only: the client the backup requests go through.</summary>
         internal static HttpClient BackupHttpForTests { get => _backupHttpClient; set => _backupHttpClient = value; }
 
-        /// <summary>Maximum encrypted blob size (16 KB — generous for ~1-2 KB actual data)</summary>
-        private const int MAX_BLOB_SIZE = 16 * 1024;
+        /// <summary>The longest encrypted blob sent to a peer: what a peer keeps (<see cref="FrostPeerKeyBackup.MaxBlobChars"/>).</summary>
+        private const int MAX_BLOB_SIZE = FrostPeerKeyBackup.MaxBlobChars;
 
         /// <summary>Backup format version</summary>
         private const int BACKUP_VERSION = 1;
@@ -361,6 +361,31 @@ namespace VerifiedXCore.Bitcoin.Services
 
         #region Broadcast
 
+        /// <summary>Whether the chain holds no contract under this id: a ceremony's id before its vault is minted. False when that cannot be read.</summary>
+        private static bool NotOnChainYet(string smartContractUID)
+        {
+            try { return VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractState(smartContractUID) == null; }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// The holders of a key, as its ceremony recorded them with the share. They are who a backup goes to while the
+        /// chain holds no contract for it, and so no snapshot to read: the set the vault's snapshot is made from. Empty
+        /// for a share kept without its holders (an older ceremony's), which is sent as before.
+        /// </summary>
+        private static HashSet<string> KeyHolders(FrostValidatorKeyStore? keyStore)
+        {
+            var holders = new HashSet<string>(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(keyStore?.ParticipantOrderJson)) return holders;
+            try
+            {
+                foreach (var holder in JsonConvert.DeserializeObject<List<string>>(keyStore.ParticipantOrderJson) ?? new List<string>())
+                    if (!string.IsNullOrEmpty(holder)) holders.Add(holder);
+            }
+            catch (JsonException) { }
+            return holders;
+        }
+
         /// <summary>
         /// Encrypt and broadcast a single key package backup to all peer validators.
         /// Called immediately after SaveKeyPackage() and after UpdateSmartContractUID().
@@ -379,6 +404,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     var snapSet = new HashSet<string>(snapAddrs);
                     validators = validators.Where(v => snapSet.Contains(v.ValidatorAddress)).ToList();
+                }
+                else if (NotOnChainYet(smartContractUID) && KeyHolders(keyStore) is { Count: > 0 } holders)
+                {
+                    // A ceremony's backup is sent before its vault is on chain, with no snapshot to go by: only the key's holders.
+                    validators = validators.Where(v => holders.Contains(v.ValidatorAddress)).ToList();
                 }
 
                 // Encrypt the key package
@@ -540,8 +570,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Periodic re-broadcast to the contract's peers. It used to ask each peer first whether its copy matched a hash
         /// of the plaintext and skip it if so; no value derived from the plaintext is sent to peers now, and each
-        /// encryption has a fresh nonce, so nothing a peer holds can match: each peer is sent the backup itself (a few
-        /// KB) and keeps it in place of its copy. The skip count stays for callers.
+        /// encryption has a fresh nonce, so nothing a peer holds can match: each peer is sent the backup itself
+        /// and keeps it in place of its copy. The skip count stays for callers.
         /// </summary>
         public static async Task<(int successCount, int skipCount, int failCount)> SmartBroadcastBackupToValidators(
             string validatorAddress, string smartContractUID,
@@ -556,10 +586,23 @@ namespace VerifiedXCore.Bitcoin.Services
                     var snapSet = new HashSet<string>(snapAddrs);
                     validators = validators.Where(v => snapSet.Contains(v.ValidatorAddress)).ToList();
                 }
+                else if (NotOnChainYet(smartContractUID) && KeyHolders(keyStore) is { Count: > 0 } holders)
+                {
+                    // A ceremony's backup is sent before its vault is on chain, with no snapshot to go by: only the key's holders.
+                    validators = validators.Where(v => holders.Contains(v.ValidatorAddress)).ToList();
+                }
 
                 var (encryptedBlob, plaintextHash) = EncryptKeyPackage(validatorAddress, smartContractUID, keyStore);
                 if (string.IsNullOrEmpty(encryptedBlob) || string.IsNullOrEmpty(plaintextHash))
                     return (0, 0, validators.Count);
+
+                // A blob no peer keeps is not sent, as in the broadcast after a ceremony.
+                if (encryptedBlob.Length > MAX_BLOB_SIZE)
+                {
+                    ErrorLogUtility.LogError($"Encrypted blob for {smartContractUID} exceeds max size: {encryptedBlob.Length} > {MAX_BLOB_SIZE}",
+                        "FrostKeyBackupService.SmartBroadcastBackupToValidators");
+                    return (0, 0, validators.Count);
+                }
 
                 var successCount = 0;
                 var skipCount = 0;
@@ -802,13 +845,13 @@ namespace VerifiedXCore.Bitcoin.Services
         public const int MinItemsPerAnswer = 20_000;
         /// <summary>Bytes read from one peer's answer: at least this, and an honest answer's most at the longest rows.</summary>
         public const long MinAnswerBytes = 32L * 1024 * 1024;
-        private const long MaxItemBytes = 20 * 1024;
+        private const long MaxItemBytes = FrostPeerKeyBackup.MaxBlobChars + 4 * 1024;
         /// <summary>
         /// Bytes the stream may give while one item is read: an honest item is under <see cref="MaxItemBytes"/>, but the
-        /// JSON reader reads ahead to fill a buffer it doubles for the longest token, about 250 KB for an honest 16 KB
-        /// blob. This window is four times that, and is what one item can make the node hold.
+        /// JSON reader reads ahead to fill a buffer it doubles for the longest token, up to about 500 KB for an honest
+        /// blob of the longest length. This window is several times that, and is what one item can make the node hold.
         /// </summary>
-        internal const long ItemWindowBytes = 1024 * 1024;
+        internal const long ItemWindowBytes = 4L * 1024 * 1024;
 
         /// <summary>
         /// The most items an honest answer holds: a peer keeps one backup a contract for an owner, so one for each contract on
@@ -1079,6 +1122,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (validators != null && validators.Count > 0)
                         {
                             var activeAddresses = validators.Select(v => v.ValidatorAddress).ToList();
+                            FrostPeerKeyBackup.DeleteBackupsOutsideSnapshot();
                             var removedCount = FrostPeerKeyBackup.DeleteStaleBackups(activeAddresses);
                             if (removedCount > 0)
                             {

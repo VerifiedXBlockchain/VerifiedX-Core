@@ -3612,7 +3612,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
 
                             // Each field is held to what the owner's node writes, before anything is looked up: what is
-                            // stored, logged and later sent back is then a few KB a backup, whoever sent it.
+                            // stored, logged and later sent back is then no longer than a backup of the largest key, whoever sent it.
                             if (FrostPeerKeyBackup.FieldRefusal(ownerAddress, smartContractUID, encryptedBlob, plaintextHash, request["GroupPublicKey"]?.ToString()) is { } fieldRefusal)
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
