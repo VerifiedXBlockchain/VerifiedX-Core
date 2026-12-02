@@ -81,8 +81,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var (inputs, inputSats) = SpendsOf(spend.Txid, vault, effects);
             var open = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting, db).Concat(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned, db))
                 .OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal);
+            var leftTheVault = LeftTheVault(vault, inputSats, spend.Outputs, db);
             foreach (var row in open)
             {
+                ShareOfWaiting(row, leftTheVault, vfxHeight, db);
                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db);
                 if (paid == null) continue;
                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
@@ -113,6 +115,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// From <see cref="Globals.VaultShortfallSharedFromStartHeight"/>, a waiting row is matched to a payment with the
+        /// share of its vault's shortfall it has now, as it would be fixed: nothing has worked its share out yet, and
+        /// held to its whole amount it would not take the payment made for it, and would be fixed and paid again. A
+        /// fixed row keeps the share it was fixed with. Below the height nothing changes. The payment being matched has
+        /// left the vault and settled nothing yet (<paramref name="leftTheVaultSats"/>): it is not counted as part of the
+        /// shortfall, or a payment smaller than the row is owed would look like enough.
+        /// </summary>
+        private static void ShareOfWaiting(VaultWithdrawalRow row, long leftTheVaultSats, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight >= Globals.VaultShortfallSharedFromStartHeight && row.State == VaultWithdrawalState.Waiting && !row.IsSweep)
+                row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, vfxHeight, db, leftTheVaultSats);
+        }
+
+        /// <summary>What a transaction took out of a vault: the coins it spent less what it paid back to an address of the vault.</summary>
+        private static long LeftTheVault(string vault, long inputSats, IReadOnlyList<BtcTxOutput>? outputs, LiteDatabase? db)
+        {
+            var scripts = BtcAttestStore.ScriptRowsForVault(vault, db).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return Math.Max(0, inputSats - (outputs ?? Array.Empty<BtcTxOutput>()).Where(o => scripts.Contains(o.ScriptHex ?? "")).Sum(o => o.Sats));
+        }
+
+        /// <summary>
         /// A waiting row takes the payment a transaction already made for its destination and amount, if the vault has one
         /// kept and still claimable: settled by it, nothing fixed. True when it did.
         /// </summary>
@@ -123,6 +146,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                          .Where(p => p.ClaimedByRef == null && !p.Dropped && p.SeenAtVfxHeight >= vfxHeight - BtcAttestRules.RememberedPaymentBlocks)
                          .OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
             {
+                ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, payment.InputSats, payment.Outputs, db), vfxHeight, db);
                 var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
                 if (paid == null) continue;
                 payment.ClaimedByRef = row.Ref;
@@ -142,7 +166,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex) || payment.ClaimedByRef != null || payment.Dropped)
                 return false;
-            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, db);
+            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, vfxHeight, db);
             var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
             if (paid == null) return false;
             payment.ClaimedByRef = row.Ref;

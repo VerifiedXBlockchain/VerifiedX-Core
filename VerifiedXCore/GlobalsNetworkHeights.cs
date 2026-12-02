@@ -59,6 +59,7 @@ namespace VerifiedXCore
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
+            Globals.VaultShortfallSharedFromStartHeight = Globals.IsTestNet ? Globals.VaultShortfallSharedFromStartTestnetHeight : Globals.VaultShortfallSharedFromStartHeight;
             Globals.BridgeVaultKeyFloorHeight = Globals.IsTestNet ? Globals.BridgeVaultKeyFloorTestnetHeight : Globals.BridgeVaultKeyFloorHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
@@ -119,6 +120,10 @@ namespace VerifiedXCore
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
+            // A bridge exit names the Base address that burned only from ExitPartRefundHeight, and from
+            // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
+            // never before the first, on any network.
+            Globals.VaultShortfallSharedFromStartHeight = Math.Max(Globals.VaultShortfallSharedFromStartHeight, Globals.ExitPartRefundHeight);
         }
 
         /// <summary>
@@ -263,6 +268,7 @@ namespace VerifiedXCore
             Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
             Globals.OrphanedPaymentBookingHeight = CustomTestNetDecemberRulesHeight;
             Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
+            Globals.VaultShortfallSharedFromStartHeight = CustomTestNetDecemberRulesHeight;
             Globals.BridgeVaultKeyFloorHeight = CustomTestNetDecemberRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;

@@ -110,15 +110,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The addresses that may yet be credited on the vault without a transaction that could be refused: requesters
-        /// of its withdrawals not yet closed (a refund), and owners of its bridge locks not yet unlocked or blacklisted
-        /// (the owner's own unlock). Sweeps and bridge exits escrow nothing and are refunded to nobody.
+        /// of its withdrawals not yet closed (a refund), requesters of settled withdrawals with a part of their share of a
+        /// shortfall still owed to them (<see cref="VaultWithdrawalRow.ShareReturnSats"/>), and owners of its bridge locks
+        /// not yet unlocked or blacklisted (the owner's own unlock). Sweeps and bridge exits escrow nothing and are
+        /// refunded to nobody on the ledger.
         /// </summary>
         public static ISet<string> OpenClaimants(string scUID)
         {
             var claimants = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in BtcAttestStore.Db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Find(x => x.SmartContractUID == scUID))
-                if ((row.State == VaultWithdrawalState.Waiting || row.State == VaultWithdrawalState.Pinned) && !row.IsSweep && !row.IsBridgeExit
-                    && !string.IsNullOrEmpty(row.Requester))
+                if ((row.State == VaultWithdrawalState.Waiting || row.State == VaultWithdrawalState.Pinned
+                        || (row.State == VaultWithdrawalState.Settled && row.ShareReturnSats > 0 && row.ShareReturnedAtVfxHeight == 0))
+                    && !row.IsSweep && !row.IsBridgeExit && !string.IsNullOrEmpty(row.Requester))
                     claimants.Add(row.Requester);
             foreach (var bridgeLock in VBTCBridgeLockState.GetCollection().Find(x => x.SmartContractUID == scUID))
                 if (!bridgeLock.IsUnlocked && !bridgeLock.IsBlacklisted && !string.IsNullOrEmpty(bridgeLock.OwnerAddress))

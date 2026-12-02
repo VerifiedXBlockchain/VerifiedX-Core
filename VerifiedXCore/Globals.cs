@@ -664,6 +664,24 @@ namespace VerifiedXCore
         public const long CanonicalSignatureTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a watched vault that holds less Bitcoin than its holders are owed shares the difference among
+        /// its payments from the first one: a withdrawal or bridge-exit part fixed or settled at or after it leaves its
+        /// share of the shortfall in the vault whatever caused the shortfall (BtcWithdrawals.ShortfallShare). Below it the
+        /// share starts only once the vault has paid a sweep's Bitcoin fee, and until then such a vault pays in full in
+        /// the order its holders withdraw. From it, too, what a settled payment left of its share is recorded as owed to
+        /// who asked for the payment, behind every holder's claim: once the vault holds more than it owes, and the
+        /// payment's Bitcoin transaction is buried (BtcAttestRules.ShareReturnBlocks), it is paid back oldest first, to a
+        /// withdrawal's requester as vBTC, to a bridge exit's burner as a refund on Base under "{burn}#{vault}#share"
+        /// with the same amount given back on the part's locks (BtcWithdrawals.PayBackShares). Below it the share is the
+        /// owner's for good. A bridge exit names its burner only from ExitPartRefundHeight, so this height is never
+        /// before that one (GlobalsNetworkHeights). A consensus change to apply: the amount of the transaction the chain
+        /// fixes for a payment changes, and so do balances and bridge refunds. Unset (long.MaxValue) on mainnet and
+        /// testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultShortfallSharedFromStartHeight = long.MaxValue;
+        public const long VaultShortfallSharedFromStartTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a vault that can lock for the bridge is as strong as the bridge's own rule. Its key signs with
         /// the re-key count (67% of its holders, never all) and a re-key of it takes the same 90% of the eligible validators
         /// a creation does. A public key below that count falls due for replacement, and a bridge lock is refused on a vault
