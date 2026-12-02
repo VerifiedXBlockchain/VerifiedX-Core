@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
             var taken = new List<string>();
             try
             {
-                BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+                BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
                 BtcWithdrawalSigner.SignAndBroadcast = async (row, p) =>
                 {
                     taken.Add(p.Txid);

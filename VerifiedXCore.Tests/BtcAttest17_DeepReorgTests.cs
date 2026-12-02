@@ -37,7 +37,7 @@ namespace VerifiedXCore.Tests
         private readonly V _holder = NewKey();
         private readonly long _priorGuard = Globals.BridgeIntraBlockGuardHeight;
         private readonly Func<VaultWithdrawalRow, VaultPin, Task<(bool, string)>> _realSign = BtcWithdrawalSigner.SignAndBroadcast;
-        private readonly Func<string, Task<bool?>> _realKnown = BtcWithdrawalSigner.KnownOnBitcoin;
+        private readonly Func<VerifiedXCore.Bitcoin.Attestation.VaultPin, Task<NBitcoin.Transaction?>> _realKnown = BtcWithdrawalSigner.SignedCopyOnBitcoin;
 
         private V Caster => Signers[0];
         private static long Tip => Globals.LastBlock.Height;
@@ -58,7 +58,7 @@ namespace VerifiedXCore.Tests
         public override void Dispose()
         {
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _realKnown;
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _realKnown;
             BtcWithdrawalSigner.ForgetAttempts();
             Globals.BootstrapCasterAddresses.Remove(Caster.Address);
             Globals.BridgeIntraBlockGuardHeight = _priorGuard;
@@ -594,7 +594,7 @@ namespace VerifiedXCore.Tests
             // The signers lead the transaction that can be broadcast, not the one whose coin Bitcoin does not have.
             var led = new List<string>();
             BtcWithdrawalSigner.SignAndBroadcast = (_, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             await BtcWithdrawalSigner.TickAsync(Signers[1].Address, Tip + 100);
             Assert.Equal(new[] { firstTx.GetHash().ToString() }, led);
 

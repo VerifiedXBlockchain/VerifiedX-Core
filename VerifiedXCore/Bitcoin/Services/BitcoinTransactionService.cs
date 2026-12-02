@@ -752,8 +752,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Stands in for the Electrum server's broadcast in tests: given the hex, the txid it answers, or its error.</summary>
         internal static Func<string, Task<(string? TxHash, string? Error)>>? BroadcastHexForTests;
 
+        /// <summary>How one Electrum server is sent a signed transaction: the txid it answers, or its error. Replaced in tests.</summary>
+        internal static Func<ClientSettings, string, Task<(string? TxHash, string? Error)>> BroadcastToServer = async (server, txHex) =>
+        {
+            BlockchainTransactionBroadcastResult? answer = null;
+            await ElectrumServerPool.AttemptAsync(server, async c => answer = await c.Broadcast(txHex));
+            return (answer?.TxHash, answer?.ErrorMessage);
+        };
+
         /// <summary>
-        /// Broadcasts a signed Bitcoin transaction to the network. The txid returned is the signed transaction's own hash:
+        /// Broadcasts a signed Bitcoin transaction to every distinct Electrum host, and succeeds when one of them answers
+        /// with it. The txid returned is the signed transaction's own hash:
         /// a server that answers with any other txid has not broadcast this transaction, and the broadcast fails with both
         /// hashes in its error, so no caller records a payment under a txid the server chose.
         /// </summary>
@@ -772,17 +781,23 @@ namespace VerifiedXCore.Bitcoin.Services
                     (echoed, error) = await BroadcastHexForTests(txHex);
                 else
                 {
-                    var client = await GetElectrumClient();
-                    if (client == null)
+                    // Sent to every distinct configured host, not one: a host can take a transaction and never pass it
+                    // on. Not only the hosts the pool rates healthy either, since hosts reporting a high tip would leave
+                    // only themselves. Two ports of one host are one host.
+                    var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var servers = (Globals.ClientSettings ?? new List<ClientSettings>()).Where(s => hosts.Add((s.Host ?? "").Trim())).ToList();
+                    if (servers.Count == 0)
                     {
                         return (false, string.Empty, "No Electrum server available");
                     }
 
-                    using (client)
-                    {
-                        var broadcastResult = await client.Broadcast(txHex);
-                        (echoed, error) = (broadcastResult?.TxHash, broadcastResult?.ErrorMessage);
-                    }
+                    var answers = await Task.WhenAll(servers.Select(s => BroadcastToServer(s, txHex)));
+                    // One host that answers the signed transaction's own txid is enough. Otherwise a host's other txid is
+                    // reported as the mismatch it is, and failing that the hosts' errors.
+                    var answered = answers.FirstOrDefault(a => string.Equals(a.TxHash?.Trim(), txHash, StringComparison.OrdinalIgnoreCase)).TxHash
+                        ?? answers.FirstOrDefault(a => !string.IsNullOrEmpty(a.TxHash)).TxHash;
+                    var errors = servers.Zip(answers).Where(p => !string.IsNullOrEmpty(p.Second.Error)).Select(p => $"{p.First.Host}: {p.Second.Error}").ToList();
+                    (echoed, error) = (answered, errors.Count > 0 ? string.Join("; ", errors) : null);
                 }
 
                 if (!string.IsNullOrEmpty(echoed))

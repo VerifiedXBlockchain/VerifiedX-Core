@@ -37,7 +37,7 @@ namespace VerifiedXCore.Tests
         private readonly V _other = NewKey();
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly Func<VaultWithdrawalRow, VaultPin, Task<(bool, string)>> _realSign = BtcWithdrawalSigner.SignAndBroadcast;
-        private readonly Func<string, Task<bool?>> _realKnown = BtcWithdrawalSigner.KnownOnBitcoin;
+        private readonly Func<VerifiedXCore.Bitcoin.Attestation.VaultPin, Task<NBitcoin.Transaction?>> _realKnown = BtcWithdrawalSigner.SignedCopyOnBitcoin;
 
         public BtcAttest19_EscapeTests() : base(realMainnetRules: false)
         {
@@ -55,7 +55,7 @@ namespace VerifiedXCore.Tests
         {
             FrostWithdrawalSigningTracker.ResetForTests();
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _realKnown;
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _realKnown;
             BtcWithdrawalSigner.ForgetAttempts();
             Globals.BTCNetwork = _priorNetwork;
             base.Dispose();
@@ -241,7 +241,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains("Only the Bitcoin transaction fixed in state", why);
             var led = new List<string>();
             BtcWithdrawalSigner.SignAndBroadcast = (_, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             await BtcWithdrawalSigner.TickAsync(Signers[1].Address, release.PinnedAtVfxHeight + 4 * BtcWithdrawalSigner.TurnBlocks + 100);
             Assert.Equal(new[] { release.Txid }, led);
 

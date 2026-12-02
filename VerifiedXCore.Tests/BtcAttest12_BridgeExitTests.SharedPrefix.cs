@@ -78,7 +78,7 @@ namespace VerifiedXCore.Tests
             // The signer loop leads both parts.
             var led = new List<string>();
             BtcWithdrawalSigner.SignAndBroadcast = (row, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             await BtcWithdrawalSigner.TickAsync(Signers[1].Address, System.Math.Max(pinA.PinnedAtVfxHeight, pinB.PinnedAtVfxHeight) + 4 * BtcWithdrawalSigner.TurnBlocks);
             Assert.Equal(new[] { pinA.Txid, pinB.Txid }.OrderBy(t => t), led.OrderBy(t => t));
         }
@@ -153,7 +153,7 @@ namespace VerifiedXCore.Tests
 
             var led = new List<string>();
             BtcWithdrawalSigner.SignAndBroadcast = (row, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             await BtcWithdrawalSigner.TickAsync(Signers[1].Address, pinB.PinnedAtVfxHeight + 4 * BtcWithdrawalSigner.TurnBlocks);
             Assert.Equal(new[] { pinB.Txid }, led);
         }
@@ -216,7 +216,7 @@ namespace VerifiedXCore.Tests
 
             var led = new List<string>();
             BtcWithdrawalSigner.SignAndBroadcast = (row, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             await BtcWithdrawalSigner.TickAsync(Signers[1].Address, System.Math.Max(pinA.PinnedAtVfxHeight, pinB.PinnedAtVfxHeight) + 4 * BtcWithdrawalSigner.TurnBlocks);
             Assert.Equal(new[] { pinA.Txid, pinB.Txid }.OrderBy(t => t), led.OrderBy(t => t));
         }

@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
     /// The authorization is the one every validator runs before contributing a share (FrostSigningAuthorization).
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest10_PinnedSigningTests : BtcAttestTestBase
+    public partial class BtcAttest10_PinnedSigningTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -51,14 +51,16 @@ namespace VerifiedXCore.Tests
             BtcWithdrawalSigner.CeremonyForTests = null;
             BtcWithdrawalSigner.Reachable = VerifiedXCore.Bitcoin.Services.FrostMPCService.ProbeValidatorReachability;
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _realKnown;
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _realKnown;
             BtcWithdrawalSigner.ForgetAttempts();
+            BtcWithdrawalSigner.ForgetSignedCopies();
+            VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.BroadcastHexForTests = null;
             Globals.BTCNetwork = _priorNetwork;
             base.Dispose();
         }
 
         private readonly Func<VaultWithdrawalRow, VaultPin, Task<(bool, string)>> _realSign = BtcWithdrawalSigner.SignAndBroadcast;
-        private readonly Func<string, Task<bool?>> _realKnown = BtcWithdrawalSigner.KnownOnBitcoin;
+        private readonly Func<VerifiedXCore.Bitcoin.Attestation.VaultPin, Task<NBitcoin.Transaction?>> _realKnown = BtcWithdrawalSigner.SignedCopyOnBitcoin;
         private static long Tip => Globals.LastBlock.Height;
 
         private async Task Report(long bitcoinHeight)
@@ -585,7 +587,7 @@ namespace VerifiedXCore.Tests
             var firstPin = BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(first.Hash, vault.Uid))!.Pins[0];
             var secondPin = BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(second.Hash, vault.Uid))!.Pins[0];
 
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(null);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             BtcWithdrawalSigner.SignAndBroadcast = (row, p) =>
                 row.RequestHash == first.Hash ? throw new ArgumentException("Current block cannot be before last activity block") : Task.FromResult((true, p.Txid));
 
@@ -612,7 +614,9 @@ namespace VerifiedXCore.Tests
             var onBitcoin = false;
             var led = new List<string>();
             var succeed = false;
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(onBitcoin ? true : null);
+            // "On Bitcoin" is a host showing the transaction signed (the real check verifies every input; this one stands in).
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<BtcTx?>(onBitcoin ? BtcTx.Parse(pin.TxHex, Network.Main) : null);
+            VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.BroadcastHexForTests = hex => Task.FromResult<(string?, string?)>((BtcTx.Parse(hex, Network.Main).GetHash().ToString(), null));
             BtcWithdrawalSigner.SignAndBroadcast = (row, p) =>
             {
                 Assert.Equal(pin.Txid, p.Txid);
@@ -653,6 +657,7 @@ namespace VerifiedXCore.Tests
         {
             private readonly List<VerifiedXCore.Bitcoin.ElectrumX.ClientSettings>? _priorServers = Globals.ClientSettings;
             private readonly Func<VerifiedXCore.Bitcoin.ElectrumX.ClientSettings, string, Task<(bool Ok, int Confirms)>> _priorQuery = VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.QueryConfirms;
+            private readonly Func<VerifiedXCore.Bitcoin.ElectrumX.ClientSettings, string, Task<string?>> _priorFetch = BtcWithdrawalSigner.FetchRawTx;
 
             public FakeConfirmations(params (string Host, int Port, bool Ok, int Confirms)[] answers)
             {
@@ -662,11 +667,13 @@ namespace VerifiedXCore.Tests
                     var a = answers.First(x => x.Host == server.Host && x.Port == server.Port);
                     return Task.FromResult((a.Ok, a.Confirms));
                 };
+                BtcWithdrawalSigner.FetchRawTx = (_, _) => Task.FromResult<string?>(null);   // no host has a copy
             }
 
             public void Dispose()
             {
                 VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.QueryConfirms = _priorQuery;
+                BtcWithdrawalSigner.FetchRawTx = _priorFetch;
                 Globals.ClientSettings = _priorServers;
             }
         }
@@ -674,8 +681,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// C-193: a watched vault's signers skipped the ceremony for a pinned transaction whenever one Electrum server said
         /// Bitcoin knew it (in a block, or merely in its mempool), and every signer asks the same servers: one false
-        /// answer stopped the payment network-wide. Two distinct hosts must now know it; sending the pinned transaction
-        /// again is harmless.
+        /// answer stopped the payment network-wide. Two hosts' word is no better: only a validly signed copy stops a
+        /// signer, and with none it leads, whatever the hosts say about confirmations.
         /// </summary>
         [Fact]
         public async Task OneServerSayingItKnowsThePinnedTransaction_DoesNotStopTheSigners()
@@ -688,7 +695,7 @@ namespace VerifiedXCore.Tests
             var addresses = Signers.Select(s => s.Address).ToList();
             var first = addresses.OrderBy(a => BtcWithdrawalSigner.Turn(pin.Txid, a, addresses)).First();
             var led = 0;
-            BtcWithdrawalSigner.KnownOnBitcoin = _realKnown;                     // the production check
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _realKnown;                     // the production check
             BtcWithdrawalSigner.SignAndBroadcast = (row, p) => { led++; return Task.FromResult((false, "validators unreachable")); };
             string Host(string name) => $"{name}-{Guid.NewGuid():N}";
 
@@ -705,7 +712,7 @@ namespace VerifiedXCore.Tests
             Assert.True(await Leads((Host("liar"), 50002, true, 0), (Host("b"), 50002, false, 0), (Host("c"), 50002, false, 0)));   // in its mempool, says one
             var one = Host("one");
             Assert.True(await Leads((one, 50001, true, 0), (one, 50002, true, 0)));                                                    // one host, two ports
-            Assert.False(await Leads((Host("a"), 50002, true, 0), (Host("b"), 50002, true, 1)));                                       // two hosts know it
+            Assert.True(await Leads((Host("a"), 50002, true, 0), (Host("b"), 50002, true, 1)));                                        // two hosts say they know it
         }
 
         /// <summary>
@@ -731,7 +738,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = me;
             Globals.IsChainSynced = true;
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(null);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             BtcWithdrawalSigner.Reachable = list => Task.FromResult(list);
             foreach (var s in Signers)
                 Globals.NetworkValidators[s.Address] = new NetworkValidator { Address = s.Address, IPAddress = "10.0.0.1", PublicKey = s.Pub };
@@ -788,7 +795,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = me;
             Globals.IsChainSynced = true;
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(null);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             BtcWithdrawalSigner.Reachable = list => Task.FromResult(list.Where(v => reachable.Contains(v.ValidatorAddress)).ToList());
             foreach (var s in Signers)
                 Globals.NetworkValidators[s.Address] = new NetworkValidator { Address = s.Address, IPAddress = "10.0.0.1", PublicKey = s.Pub };
@@ -842,7 +849,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = me;
             Globals.IsChainSynced = true;
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(null);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             BtcWithdrawalSigner.Reachable = list => Task.FromResult(list);
             foreach (var s in holders)
                 Globals.NetworkValidators[s.Address] = new NetworkValidator { Address = s.Address, IPAddress = "10.0.0.1", PublicKey = s.Pub };
@@ -902,7 +909,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = me;
             Globals.IsChainSynced = true;
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(null);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             BtcWithdrawalSigner.Reachable = list => Task.FromResult(list.Where(v => reachable.Contains(v.ValidatorAddress)).ToList());
             foreach (var s in holders)
                 Globals.NetworkValidators[s.Address] = new NetworkValidator { Address = s.Address, IPAddress = "10.0.0.1", PublicKey = s.Pub };
@@ -947,7 +954,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = me;
             Globals.IsChainSynced = true;
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(null);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             BtcWithdrawalSigner.Reachable = list => Task.FromResult(list);
             foreach (var s in Signers)
                 Globals.NetworkValidators[s.Address] = new NetworkValidator { Address = s.Address, IPAddress = "10.0.0.1", PublicKey = s.Pub };
@@ -995,7 +1002,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Tip, pinnedAt);
 
             var led = new List<string>();
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(null);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             BtcWithdrawalSigner.SignAndBroadcast = (_, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
             var addresses = Signers.Select(s => s.Address).ToList();
             var first = addresses.OrderBy(a => BtcWithdrawalSigner.Turn(pin.Txid, a, addresses)).First();

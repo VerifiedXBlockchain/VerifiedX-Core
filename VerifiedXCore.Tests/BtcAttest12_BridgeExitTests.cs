@@ -42,7 +42,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorMinPayout = Globals.ExitMinPayoutHeight;
         private readonly long _priorFullReference = Globals.BridgeExitFullReferenceHeight;
         private readonly Func<VaultWithdrawalRow, VaultPin, Task<(bool, string)>> _realSign = BtcWithdrawalSigner.SignAndBroadcast;
-        private readonly Func<string, Task<bool?>> _realKnown = BtcWithdrawalSigner.KnownOnBitcoin;
+        private readonly Func<VerifiedXCore.Bitcoin.Attestation.VaultPin, Task<NBitcoin.Transaction?>> _realKnown = BtcWithdrawalSigner.SignedCopyOnBitcoin;
 
         /// <summary>The caster that sends the exits.</summary>
         private V Caster => Signers[0];
@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
         {
             BtcAttestRules.ExitReopenBurialBlocksOverride = null;
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _realKnown;
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _realKnown;
             BtcWithdrawalSigner.ForgetAttempts();
             Globals.BootstrapCasterAddresses.Remove(Caster.Address);
             Globals.BridgeIntraBlockGuardHeight = _priorGuard;
@@ -3080,7 +3080,7 @@ namespace VerifiedXCore.Tests
             // The signer loop takes the exit's part as it takes a withdrawal.
             var led = new List<(VaultWithdrawalRow Row, VaultPin Pin)>();
             BtcWithdrawalSigner.SignAndBroadcast = (row, p) => { led.Add((row, p)); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             var txids = await BtcWithdrawalSigner.TickAsync(Signers[1].Address, pin.PinnedAtVfxHeight + 4 * BtcWithdrawalSigner.TurnBlocks);
             Assert.Equal(new[] { pin.Txid }, txids);
             var (ledRow, ledPin) = Assert.Single(led);
