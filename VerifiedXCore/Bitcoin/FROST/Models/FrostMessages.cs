@@ -96,12 +96,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>The session id under which an earlier build's key recovery signature reads as a start's leader signature.</summary>
         public const string LegacyRecoverySessionId = "frost-recovery";
 
+        /// <summary>The start of the session ids under which a key ceremony abort's signature reads as a start's leader signature.</summary>
+        public const string AbortSessionIdPrefix = "ABORT.";
+
         /// <summary>
         /// Why a start's session id is refused: a tagged id names another leader, or comes without the leader's signature
         /// over the whole start (every tagged id is made on the leader's own node, which always signs: an unsigned copy
         /// under it, carried to a finished ceremony before the leader's start arrived, held the id; fourth review,
         /// round 8), or a re-key's id is not tagged with its leader. Untagged ids (a web wallet's pre-signed creations,
-        /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/>.
+        /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/> and ids beginning
+        /// <see cref="AbortSessionIdPrefix"/>.
         /// </summary>
         public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned)
         {
@@ -109,6 +113,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             // A key recovery request from a build before this one was signed over "frost-recovery.{address}.{timestamp}",
             // which is also a start's leader message under this id: no ceremony runs under it.
             if (string.Equals(id, LegacyRecoverySessionId, StringComparison.Ordinal))
+                return "This session id is reserved.";
+            // A key ceremony abort is signed over "ABORT.{sessionId}.{leader}.{timestamp}", which is also a start's leader
+            // message under the id "ABORT.{sessionId}": no ceremony runs under such an id.
+            if (id.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal))
                 return "This session id is reserved.";
             var tagged = IsTagged(id);
             if (tagged && !string.Equals(id.Substring(0, 16), LeaderTag(leaderAddress), StringComparison.Ordinal))

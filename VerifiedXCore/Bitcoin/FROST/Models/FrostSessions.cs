@@ -384,7 +384,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// A re-key's start (<paramref name="rekeyOf"/> set) is counted among re-keys only, and not per network: its leader
         /// is a validator, checked by the caller (<see cref="RekeyLeaderRefusal"/>), and validators may share a host.
         /// </remarks>
-        public static string? DkgStartRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? sessionId, long startTimestamp, string? leaderAddress, string? sourceIp, string? rekeyOf = null)
+        public static string? DkgStartRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? sessionId, long startTimestamp, string? leaderAddress, string? sourceIp, string? rekeyOf = null, bool? leaderSigned = null)
         {
             if (Math.Abs(nowSeconds - startTimestamp) > DKG_START_MAX_AGE_SECONDS)
                 return "This ceremony start is not recent. Sign a new one.";
@@ -396,7 +396,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (DkgStartWasSeen(sessionId))
                 return "This ceremony start was used before. Start again under a new session id.";
             var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
-            if (underWay.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal)) >= perLeader)
+            // A leader's signed starts and its unsigned ones have places of their own: an unsigned start's signature may be one
+            // the leader gave for something else, carried here by another, and must not fill the places its own node needs.
+            if (underWay.Count(s => string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal) && (leaderSigned == null || s.LeaderSigned == leaderSigned)) >= perLeader)
                 return $"Too many open DKG sessions for this leader (cap {perLeader}). Finish or abandon them first.";
             if (!rekey && !string.IsNullOrEmpty(sourceIp) && underWay.Count(s => string.Equals(s.SourceIp, sourceIp, StringComparison.Ordinal)) >= MAX_DKG_SESSIONS_PER_SOURCE)
                 return $"Too many key ceremonies under way from this network (cap {MAX_DKG_SESSIONS_PER_SOURCE}). Try again shortly.";
@@ -935,12 +937,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Drops this leader's own earlier in-progress sessions for the contract (its start signature
-        /// has already been verified by the caller). Returns how many were removed.
+        /// has already been verified by the caller). Returns how many were removed. A start without the leader's signature
+        /// over the whole start (<paramref name="bySignedStart"/> false) drops only sessions like it: its signature covers
+        /// "{sessionId}.{leader}.{timestamp}", which a signing start's signature also covers, so a holder could carry one to
+        /// a participant under the UID of the vault the leader was creating and delete the leader's signed ceremony.
         /// </summary>
-        public static int SupersedeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId)
+        public static int SupersedeOwnDkgSessions(string? smartContractUID, string? leaderAddress, string? exceptSessionId, bool bySignedStart)
         {
             if (string.IsNullOrEmpty(smartContractUID) || string.IsNullOrEmpty(leaderAddress)) return 0;
             var stale = DKGSessions.Where(kv => !kv.Value.IsCompleted
+                                                && (bySignedStart || !kv.Value.LeaderSigned)
                                                 && string.Equals(kv.Value.SmartContractUID, smartContractUID, StringComparison.Ordinal)
                                                 && string.Equals(kv.Value.LeaderAddress, leaderAddress, StringComparison.Ordinal)
                                                 && !string.Equals(kv.Key, exceptSessionId, StringComparison.Ordinal))
@@ -948,6 +954,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var removed = 0;
             foreach (var key in stale) if (DKGSessions.TryRemove(key, out _)) removed++;
             return removed;
+        }
+
+        /// <summary>
+        /// True when this leader has a ceremony for the contract that it signed in full. A start for the same UID without that
+        /// signature is then not the leader's: its own node always signs in full, and the start's signature may be one the
+        /// leader gave for something else.
+        /// </summary>
+        public static bool HasLeaderSignedDkgForContract(string? smartContractUID, string? leaderAddress, string? exceptSessionId)
+        {
+            if (string.IsNullOrEmpty(smartContractUID) || string.IsNullOrEmpty(leaderAddress)) return false;
+            return DKGSessions.Values.Any(s => s.LeaderSigned && !s.IsAborted
+                                               && string.Equals(s.SmartContractUID, smartContractUID, StringComparison.Ordinal)
+                                               && string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal)
+                                               && !string.Equals(s.SessionId, exceptSessionId, StringComparison.Ordinal));
         }
 
         /// <summary>Pure cap rule, testable without touching the storage.</summary>
