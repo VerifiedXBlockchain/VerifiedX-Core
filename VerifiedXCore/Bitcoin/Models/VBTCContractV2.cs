@@ -56,6 +56,10 @@ namespace VerifiedXCore.Bitcoin.Models
         // dead one without trusting this node's mempool. Null on records made before this field existed.
         public string? CreateTxHash { get; set; }
         public long? CreateTxTimestamp { get; set; }
+
+        // Set when the vault on chain under this record's UID turned out not to be this wallet's (another owner or another
+        // key): S3C AutoBridge never uses the record again.
+        public bool TakenByAnotherVault { get; set; }
         #endregion
 
         #region Database Methods

@@ -1193,10 +1193,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// Get MPC-generated deposit address for a vBTC V2 contract
         /// </summary>
         /// <param name="scUID">Smart contract UID</param>
+        /// <param name="expectedOwner">Optional: the owner the vault must have; the address is refused if it has another.</param>
         /// <returns>Deposit address and MPC public key data</returns>
         [HttpGet("GetMPCDepositAddress/{scUID}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
-        public async Task<string> GetMPCDepositAddress(string scUID)
+        public async Task<string> GetMPCDepositAddress(string scUID, string? expectedOwner = null)
         {
             try
             {
@@ -1225,6 +1226,28 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     {
                         Success = false,
                         Message = "Contract exists but deposit address has not been generated yet. DKG ceremony may not have completed."
+                    });
+                }
+
+                // The vault on chain must be the one this node's record of the UID describes: the key it was created with,
+                // and, for a vault this wallet created itself, its owner (a holder's record names the minter, and the vault
+                // may have changed hands since). A caller may also name the owner it expects. Otherwise no address is given.
+                var localRecord = VBTCContractV2.GetContract(scUID);
+                var notThisWalletsVault = localRecord != null
+                    && ((!string.IsNullOrEmpty(localRecord.FrostGroupPublicKey) && !string.Equals(vault.Feature.FrostGroupPublicKey, localRecord.FrostGroupPublicKey, StringComparison.OrdinalIgnoreCase))
+                        || (localRecord.CreateTxHash != null && !Services.VBTCChainView.IsVaultOf(vault, localRecord)));
+                var notExpectedOwner = !string.IsNullOrEmpty(expectedOwner) && !string.Equals(vault.OwnerAddress, expectedOwner, StringComparison.Ordinal);
+                if (notThisWalletsVault || notExpectedOwner)
+                {
+                    return JsonConvert.SerializeObject(new
+                    {
+                        Success = false,
+                        NotTheExpectedVault = true,
+                        Message = notThisWalletsVault
+                            ? "DO NOT DEPOSIT: the vault on chain under this UID does not match this node's record of it (its owner or its key differs)."
+                            : "DO NOT DEPOSIT: the vault on chain under this UID has a different owner than expected.",
+                        SmartContractUID = scUID,
+                        OwnerAddress = vault.OwnerAddress
                     });
                 }
 
