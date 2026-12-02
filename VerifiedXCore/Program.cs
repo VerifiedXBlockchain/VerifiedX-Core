@@ -529,6 +529,7 @@ namespace VerifiedXCore
             StartupService.HDWalletCheck();// checks for HD wallet
             StartupService.EncryptedWalletCheck(); //checks if wallet is encrypted
             VerifiedXCore.Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13: e.g. started with encpass=
+            VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
             VerifiedXCore.Services.WalletEncryptionService.RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
 
             // Security-audit replay precondition (VX-01/VX-02 ship ungated): scan every stored block

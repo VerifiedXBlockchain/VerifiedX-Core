@@ -347,6 +347,7 @@ namespace VerifiedXCore.Services
                     {
                         password = "";
                         exit = true;
+                        VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                     }
                     else
                     {
@@ -407,6 +408,7 @@ namespace VerifiedXCore.Services
                         Globals.AdjudicatePrivateKey = privateKey;
                         password = "";
                         exit = true;
+                        VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                     }
                     else
                     {
