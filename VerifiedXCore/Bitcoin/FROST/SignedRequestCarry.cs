@@ -174,8 +174,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
                     if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
                 }
-                // Not mined again (its requester no longer holds what it asked for, or it is too old): where the chain keeps
-                // the payment this validator signed for a vault's part, the payment is booked against its requester instead.
+                // Not mined again (it is too old, say): where the chain keeps the payment this validator signed for a vault's
+                // part, the payment is booked against its requester instead, while the requester still holds what it asked for.
                 // The request stays held until every part stands, so a part whose payment is reported later is booked then.
                 if (!ok && await BookAsync(tx) is { Count: > 0 } booked)
                 {

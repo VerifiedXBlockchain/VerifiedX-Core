@@ -16,11 +16,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// A withdrawal is signed once its request is deep enough, and the signed Bitcoin transaction is final. A rewind deeper
     /// than that removes the request with its block while the payment still confirms. The chain then keeps the payment as
     /// made for nothing (<see cref="VaultPaymentRow"/>) and nobody is debited: the vault's owner carries it. Mining the
-    /// request again books it, but only while its requester can still afford it, and the requester could spend or move what
-    /// it held first. A booking carries the requester's own signed request instead, and books it against its requester
-    /// whatever the requester holds now: the request is recorded and debited as when it was first mined, and settled at once
-    /// by the payment. Its sender is no one and it pays no fee, like the other attestation transactions; its authority is
-    /// the requester's signature on the request, and the payment the chain already holds.
+    /// request again books it, but only while its requester can still afford it and the request itself can still be mined
+    /// (it may be too old, or its sender unable to pay its fee). A booking carries the requester's own signed request
+    /// instead, and books it against its requester while the requester still holds what it asks for, never below zero: the
+    /// request is recorded and debited as when it was first mined, and settled at once by the payment. A payment its
+    /// requester cannot cover stays made for nothing. Its sender is no one and it pays no fee, like the other attestation
+    /// transactions; its authority is the requester's signature on the request, and the payment the chain already holds.
     /// From <see cref="Globals.OrphanedPaymentBookingHeight"/>.
     /// </summary>
     public sealed class BtcPaymentBooking
@@ -97,6 +98,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool Active(long vfxHeight) => vfxHeight >= Globals.OrphanedPaymentBookingHeight;
 
         /// <summary>
+        /// Who a booking debits on its vault and how much, read from its request as <see cref="Refusal"/> reads it; null when
+        /// the request does not read as a withdrawal from that vault.
+        /// </summary>
+        public static (string Requester, decimal Amount)? DebitOf(BtcPaymentBooking booking)
+        {
+            if (!ConsensusData.TryRead(booking.Request, out var token, out _) || token is not JObject) return null;
+            Transaction? request;
+            try { request = ConsensusData.ToObject<Transaction>(token); }
+            catch { return null; }
+            if (request == null || string.IsNullOrEmpty(request.FromAddress)) return null;
+            return OneVaultRequest(request, booking.ContractUID) is { } one ? (request.FromAddress, one.Amount) : null;
+        }
+
+        /// <summary>
         /// Why the booking is refused against the state it lands on (before its block at validation, the same state at
         /// apply), or null with what it books in <paramref name="plan"/>.
         /// </summary>
@@ -159,15 +174,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (BtcWithdrawals.PaidOutput(draft, payment.Outputs, payment.InputSats, vfxHeight, db) == null)
                 return $"payment {booking.Txid} does not pay withdrawal request {request.Hash}'s destination and amount";
 
+            // Its requester holds what the request debits, by the figure a request mined now is judged by: a booking never
+            // takes its requester below zero. A payment its requester cannot cover stays made for nothing, the owner's to carry.
+            var scState = SmartContractStateTrei.GetSmartContractState(scUID);
+            if (scState == null) return $"vault {scUID} has no contract state";
+            var holds = request.FromAddress == scState.OwnerAddress
+                ? VBTCService.AttestedOwnerSpendable(scState, request.FromAddress, vfxHeight)
+                : VaultLedgerStore.Balance(scState, request.FromAddress);
+            if (holds < one.Amount)
+                return $"withdrawal request {request.Hash}'s requester holds {holds} on vault {scUID}, less than the {one.Amount} it asks for";
+
             plan = new Plan { Request = one.AsSingle, Payment = payment, Draft = draft };
             return null;
         }
 
         /// <summary>
-        /// Books it: the request is recorded and its requester debited as when a request is mined, whatever the requester
-        /// holds now (a position below zero is the vault owner's to carry, as every negative position is), and settled at
-        /// once by the payment. Judged again against the state it lands on first: a payment an earlier transaction of the
-        /// block took (a bridge exit's part) books nothing.
+        /// Books it: the request is recorded and its requester debited as when a request is mined, and settled at once by the
+        /// payment. Judged again against the state it lands on first: a payment an earlier transaction of the block took (a
+        /// bridge exit's part), or a requester an earlier transaction left holding less than the request, books nothing.
         /// </summary>
         public static void Apply(Transaction tx, long vfxHeight)
         {
