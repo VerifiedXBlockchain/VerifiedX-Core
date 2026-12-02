@@ -251,8 +251,6 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public ConcurrentDictionary<string, string> Round2Shares { get; set; } = new();
         
         // Final result
-        public string? SchnorrSignature { get; set; }
-        public bool SignatureValid { get; set; }
         public bool IsCompleted { get; set; }
         
         public SigningSession()
