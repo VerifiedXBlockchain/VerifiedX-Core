@@ -107,7 +107,7 @@ namespace VerifiedXCore.Tests
         private FrostValidatorKeyStore Share(string contract) => new()
         {
             SmartContractUID = contract, ValidatorAddress = _me, KeyPackage = "secret-share-of-" + contract, PubkeyPackage = "pkp-" + contract,
-            GroupPublicKey = "02" + new string('c', 64), ParticipantOrderJson = "[\"a\",\"b\"]",
+            GroupPublicKey = "02" + new string('c', 64), ParticipantOrderJson = "[\"xPeerA\",\"xPeerB\"]", // the peers are the key's other holders
         };
 
         /// <summary>The SHA-256 of the backed-up package as builds before this one sent it.</summary>

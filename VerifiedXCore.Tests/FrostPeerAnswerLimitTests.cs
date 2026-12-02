@@ -208,7 +208,7 @@ namespace VerifiedXCore.Tests
         private static readonly FrostValidatorKeyStore Share = new()
         {
             KeyPackage = "{\"signing_share\":\"" + new string('1', 64) + "\"}", PubkeyPackage = "{\"verifying_key\":\"02" + new string('a', 64) + "\"}",
-            GroupPublicKey = "02" + new string('a', 64), ParticipantOrderJson = "[\"a\",\"b\"]",
+            GroupPublicKey = "02" + new string('a', 64), ParticipantOrderJson = "[\"xP1\",\"xP2\"]", // the peers are the key's other holders
         };
 
         private static List<VBTCValidator> Peers() => new()

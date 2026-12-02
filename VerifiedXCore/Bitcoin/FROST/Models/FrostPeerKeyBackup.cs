@@ -91,6 +91,53 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>The most one recovery answer holds at once: a batch of the longest rows, as read and as written.</summary>
         public const long AnswerBatchBytes = 4L * AnswerBatchRows * (MaxBlobChars + 2 * MaxIdChars + PlaintextHashChars + MaxGroupKeyChars + 64);
 
+        /// <summary>
+        /// Whether this node is outside the key ceremony snapshot of the contract <paramref name="smartContractUID"/> names.
+        /// A backup filed under an id that names no contract yet (a ceremony's, sent before its vault is on chain) is
+        /// taken from any active validator, as nothing says then who may hold it. Once the id names a contract, a copy on
+        /// a node outside its snapshot is one the store route refuses, so it is not kept or sent back either. False
+        /// while the id names no contract, for a contract without a snapshot or one that cannot be read, and on a node
+        /// with no validator address.
+        /// </summary>
+        public static bool OutsideSnapshot(string smartContractUID)
+        {
+            if (string.IsNullOrEmpty(Globals.ValidatorAddress)) return false;
+            try
+            {
+                var snapshot = VerifiedXCore.Bitcoin.Services.VBTCService.ResolveContractSnapshot(smartContractUID);
+                return snapshot.Count > 0 && !snapshot.Contains(Globals.ValidatorAddress);
+            }
+            catch { return false; } // a contract that cannot be read decides nothing: the copy is kept
+        }
+
+        /// <summary>
+        /// Removes every backup this node holds outside its contract's snapshot (<see cref="OutsideSnapshot"/>), whenever
+        /// it was stored; each contract is read once. Called periodically. Returns how many were removed.
+        /// </summary>
+        public static int DeleteBackupsOutsideSnapshot()
+        {
+            try
+            {
+                var db = GetDb();
+                var outside = new Dictionary<string, bool>(StringComparer.Ordinal);
+                var removed = 0;
+                foreach (var row in db.Query().Select(x => new { x.Id, x.SmartContractUID }).ToList())
+                {
+                    if (!outside.TryGetValue(row.SmartContractUID, out var isOutside))
+                        outside[row.SmartContractUID] = isOutside = OutsideSnapshot(row.SmartContractUID);
+                    if (isOutside && db.Delete(row.Id)) removed++;
+                }
+                if (removed > 0)
+                    LogUtility.Log($"[FROST Backup] Removed {removed} backup(s) of contracts whose snapshot this node is not in.", "FrostPeerKeyBackup.DeleteBackupsOutsideSnapshot");
+                return removed;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Removing FROST peer backups held outside their contracts' snapshots failed: {ex.Message}", "FrostPeerKeyBackup.DeleteBackupsOutsideSnapshot");
+                return 0;
+            }
+        }
+
         /// <summary>The ids of the owner's backups, read without the backups themselves being kept.</summary>
         public static List<long> GetBackupIdsForOwner(string ownerAddress)
         {
@@ -114,6 +161,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 var backup = db.FindById(id);
                 if (backup == null) continue;
+                // Taken before its id named a contract: by now the contract may say this node is not to hold it.
+                if (backup.Unbound && OutsideSnapshot(backup.SmartContractUID))
+                {
+                    try { db.Delete(backup.Id); }
+                    catch (Exception ex) { ErrorLogUtility.LogError($"Deleting a FROST peer backup held outside its contract's snapshot failed: {ex.Message}", "FrostPeerKeyBackup.GetBackupsWithinLimits"); }
+                    continue;
+                }
                 if (!ExceedsLengths(backup)) { kept.Add(backup); continue; }
                 try { db.Delete(backup.Id); }
                 catch (Exception ex) { ErrorLogUtility.LogError($"Deleting an over-long FROST peer backup failed: {ex.Message}", "FrostPeerKeyBackup.GetBackupsWithinLimits"); }
@@ -242,7 +296,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// After an unbound backup is stored: the owner's unbound backups beyond <see cref="MaxUnboundBackupsPerOwner"/>
-        /// are removed, oldest first, except one whose id has since come to name a contract (<paramref name="namesAContract"/>).
+        /// are removed, oldest first, except one whose id has since come to name a contract (<paramref name="namesAContract"/>)
+        /// whose snapshot this node is in (<see cref="OutsideSnapshot"/>).
         /// Returns how many were removed.
         /// </summary>
         public static int TrimUnbound(string ownerAddress, Func<string, bool> namesAContract)
@@ -255,7 +310,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var removed = 0;
                 foreach (var old in unbound.Skip(MaxUnboundBackupsPerOwner))
                 {
-                    if (namesAContract(old.SmartContractUID))
+                    if (namesAContract(old.SmartContractUID) && !OutsideSnapshot(old.SmartContractUID))
                     {
                         old.Unbound = false;
                         db.UpdateSafe(old);

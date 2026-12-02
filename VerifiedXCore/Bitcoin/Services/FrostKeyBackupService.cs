@@ -361,6 +361,31 @@ namespace VerifiedXCore.Bitcoin.Services
 
         #region Broadcast
 
+        /// <summary>Whether the chain holds no contract under this id: a ceremony's id before its vault is minted. False when that cannot be read.</summary>
+        private static bool NotOnChainYet(string smartContractUID)
+        {
+            try { return VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractState(smartContractUID) == null; }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// The holders of a key, as its ceremony recorded them with the share. They are who a backup goes to while the
+        /// chain holds no contract for it, and so no snapshot to read: the set the vault's snapshot is made from. Empty
+        /// for a share kept without its holders (an older ceremony's), which is sent as before.
+        /// </summary>
+        private static HashSet<string> KeyHolders(FrostValidatorKeyStore? keyStore)
+        {
+            var holders = new HashSet<string>(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(keyStore?.ParticipantOrderJson)) return holders;
+            try
+            {
+                foreach (var holder in JsonConvert.DeserializeObject<List<string>>(keyStore.ParticipantOrderJson) ?? new List<string>())
+                    if (!string.IsNullOrEmpty(holder)) holders.Add(holder);
+            }
+            catch (JsonException) { }
+            return holders;
+        }
+
         /// <summary>
         /// Encrypt and broadcast a single key package backup to all peer validators.
         /// Called immediately after SaveKeyPackage() and after UpdateSmartContractUID().
@@ -379,6 +404,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     var snapSet = new HashSet<string>(snapAddrs);
                     validators = validators.Where(v => snapSet.Contains(v.ValidatorAddress)).ToList();
+                }
+                else if (NotOnChainYet(smartContractUID) && KeyHolders(keyStore) is { Count: > 0 } holders)
+                {
+                    // A ceremony's backup is sent before its vault is on chain, with no snapshot to go by: only the key's holders.
+                    validators = validators.Where(v => holders.Contains(v.ValidatorAddress)).ToList();
                 }
 
                 // Encrypt the key package
@@ -555,6 +585,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     var snapSet = new HashSet<string>(snapAddrs);
                     validators = validators.Where(v => snapSet.Contains(v.ValidatorAddress)).ToList();
+                }
+                else if (NotOnChainYet(smartContractUID) && KeyHolders(keyStore) is { Count: > 0 } holders)
+                {
+                    // A ceremony's backup is sent before its vault is on chain, with no snapshot to go by: only the key's holders.
+                    validators = validators.Where(v => holders.Contains(v.ValidatorAddress)).ToList();
                 }
 
                 var (encryptedBlob, plaintextHash) = EncryptKeyPackage(validatorAddress, smartContractUID, keyStore);
@@ -1087,6 +1122,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (validators != null && validators.Count > 0)
                         {
                             var activeAddresses = validators.Select(v => v.ValidatorAddress).ToList();
+                            FrostPeerKeyBackup.DeleteBackupsOutsideSnapshot();
                             var removedCount = FrostPeerKeyBackup.DeleteStaleBackups(activeAddresses);
                             if (removedCount > 0)
                             {
