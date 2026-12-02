@@ -29,7 +29,7 @@ namespace VerifiedXCore.Tests
         private const string BalanceReply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"confirmed\":150000000,\"unconfirmed\":0}}\n";
 
         private readonly Dictionary<FieldInfo, object?> _priorFields;
-        private readonly List<ClientSettings> _priorClientSettings = Globals.ClientSettings;
+        private readonly Dictionary<PropertyInfo, object?> _priorProperties;
         private readonly StunServer[] _priorStun = Globals.STUNServers.ToArray();
 
         public ElectrumCertificateTests()
@@ -37,13 +37,18 @@ namespace VerifiedXCore.Tests
             _priorFields = typeof(Globals).GetFields(BindingFlags.Public | BindingFlags.Static)
                 .Where(f => !f.IsLiteral && !f.IsInitOnly)
                 .ToDictionary(f => f, f => f.GetValue(null));
+            // ProcessConfig also sets properties (the server list, the Bitcoin network and its address formats).
+            _priorProperties = typeof(Globals).GetProperties(BindingFlags.Public | BindingFlags.Static)
+                .Where(p => p.CanRead && p.CanWrite && p.GetIndexParameters().Length == 0)
+                .ToDictionary(p => p, p => p.GetValue(null));
         }
 
         public void Dispose()
         {
             foreach (var (field, value) in _priorFields)
                 field.SetValue(null, value);
-            Globals.ClientSettings = _priorClientSettings;
+            foreach (var (property, value) in _priorProperties)
+                property.SetValue(null, value);
             Globals.STUNServers = new ConcurrentBag<StunServer>(_priorStun);
         }
 
