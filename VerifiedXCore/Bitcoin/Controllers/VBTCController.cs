@@ -1270,11 +1270,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(currentKey) : vault.Feature.FrostGroupPublicKey) ?? string.Empty,
                     RequiredThreshold = vault.Feature.RequiredThreshold,
                     DKGProof = vault.Feature.DKGProof ?? string.Empty,
-                    // Who the vault belongs to, and whether this answer checked it: true only when the node held a record of
-                    // the UID or the caller named the owner it expects. A caller depositing for a given owner compares
-                    // OwnerAddress when it is false.
+                    // Who the vault belongs to, and whether this answer compared it: true only when the caller named the
+                    // owner it expects or this wallet created a vault under the UID (a holder's record checks only the key).
+                    // A caller depositing for a given owner compares OwnerAddress when it is false.
                     OwnerAddress = vault.OwnerAddress,
-                    OwnerChecked = localRecord != null || !string.IsNullOrEmpty(expectedOwner)
+                    OwnerChecked = !string.IsNullOrEmpty(expectedOwner) || localRecord?.CreateTxHash != null
                 });
             }
             catch (Exception ex)

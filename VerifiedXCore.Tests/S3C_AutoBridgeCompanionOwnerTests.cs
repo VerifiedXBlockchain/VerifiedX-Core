@@ -156,7 +156,10 @@ namespace VerifiedXCore.Tests
             VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = Companion, OwnerAddress = "xMinter", DepositAddress = Deposit, FrostGroupPublicKey = OwnKey });
             OnChain("xNewOwner", OwnKey, Deposit);
 
-            Assert.Equal(Deposit, (string)JObject.Parse(await api.GetMPCDepositAddress(Companion))["DepositAddress"]!);
+            var holder = JObject.Parse(await api.GetMPCDepositAddress(Companion));
+            Assert.Equal(Deposit, (string)holder["DepositAddress"]!);
+            Assert.False((bool)holder["OwnerChecked"]!);                         // the owner was not compared
+            Assert.Equal("xNewOwner", (string)holder["OwnerAddress"]!);
             // The key is still checked for such a record.
             const string other = "6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c:1790800000";
             VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = other, OwnerAddress = "xMinter", DepositAddress = Deposit, FrostGroupPublicKey = OwnKey });
@@ -177,6 +180,7 @@ namespace VerifiedXCore.Tests
             var answer = JObject.Parse(await api.GetMPCDepositAddress(Companion));
             Assert.True((bool)answer["Success"]!);
             Assert.Equal(Deposit, (string)answer["DepositAddress"]!);
+            Assert.True((bool)answer["OwnerChecked"]!);                          // this wallet created it: its owner was compared
             Assert.Equal(Deposit, (string)JObject.Parse(await api.GetMPCDepositAddress(Companion, Requester))["DepositAddress"]!);
         }
     }
