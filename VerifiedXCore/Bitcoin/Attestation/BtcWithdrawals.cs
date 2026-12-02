@@ -43,9 +43,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Why a withdrawal transaction is refused on a vault the chain watches; null when it is not refused here
-        /// (other vaults, other types, or a transaction these rules allow).
+        /// (other vaults, other types, or a transaction these rules allow). Judged for the block at <paramref name="atHeight"/>,
+        /// the next one when not given.
         /// </summary>
-        public static string? Refusal(Transaction tx)
+        public static string? Refusal(Transaction tx, long? atHeight = null)
         {
             try
             {
@@ -103,7 +104,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     case TransactionType.VBTC_V2_WITHDRAWAL_VOTE:
                         return IsWatched(tx) ? "Withdrawals from this vault are not cancelled by vote." : null;
                     case TransactionType.VBTC_V2_COIN_PIN:
-                        return FeeBumpRefusal(tx, out _, out _, out _, out _);
+                        return FeeBumpRefusal(tx, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1, out _, out _, out _, out _);
                     case TransactionType.VBTC_V2_WITHDRAWAL_CANCEL:
                     {
                         if (!IsWatched(tx)) return null;
