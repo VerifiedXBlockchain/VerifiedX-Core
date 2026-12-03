@@ -2430,7 +2430,21 @@ namespace VerifiedXCore.Nodes
         /// <param name="approveCertifiedAt">During this caster's fork recovery, the height it rolled back: the block fetched
         /// there is checked for a valid committee certificate and, with one, becomes the approved hash before it is validated
         /// (as for a fork correction), so it is adopted rather than left pending without an approval.</param>
-        private static async Task SyncHeightWithPeersAsync(long? approveCertifiedAt = null)
+        /// <summary>The longest one catch-up takes before this caster goes back to its rounds.</summary>
+        internal static readonly TimeSpan CatchUpDeadline = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// The height to catch up to from the heights the casters answered with: the highest one that a majority of them
+        /// have reached (<see cref="ConsensusQuorum.Required"/> of the answers). Zero answers give zero.
+        /// </summary>
+        internal static long CatchUpTarget(IReadOnlyList<long> heights)
+        {
+            if (heights.Count == 0) return 0;
+            var need = ConsensusQuorum.Required(heights.Count);
+            return heights.OrderByDescending(x => x).ElementAt(Math.Min(need, heights.Count) - 1);
+        }
+
+        internal static async Task SyncHeightWithPeersAsync(long? approveCertifiedAt = null)
         {
             try
             {
@@ -2449,16 +2463,10 @@ namespace VerifiedXCore.Nodes
                     {
                         try
                         {
-                            using var client = Globals.HttpClientFactory.CreateClient();
-                            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                             var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHeight";
-                            var resp = await client.GetAsync(uri, cts.Token);
-                            if (resp.IsSuccessStatusCode)
-                            {
-                                var body = await resp.Content.ReadAsStringAsync();
-                                if (long.TryParse(body, out var peerHeight))
-                                    return (ip: caster.PeerIP!, height: peerHeight);
-                            }
+                            var body = await NodeHttp.GetForShortReplyAsync(uri, default, TimeSpan.FromSeconds(3));
+                            if (long.TryParse(body, out var peerHeight))
+                                return (ip: caster.PeerIP!, height: peerHeight);
                         }
                         catch { }
                         return (ip: "", height: 0L);
@@ -2466,18 +2474,16 @@ namespace VerifiedXCore.Nodes
                     .ToList();
 
                 var results = await Task.WhenAll(tasks);
-                foreach (var r in results)
+                // The height to catch up to is one a majority of the casters that answered have reached: a single caster's
+                // claim decides nothing. One caster answering the largest number there is held this caster in the loop below
+                // for as long as it went on answering.
+                var answered = results.Where(r => !string.IsNullOrEmpty(r.ip)).ToList();
+                var target = CatchUpTarget(answered.Select(r => r.height).ToList());
+                if (target > maxPeerHeight)
                 {
-                    if (r.height > maxPeerHeight)
-                    {
-                        maxPeerHeight = r.height;
-                        peersAtMaxHeight.Clear();
-                        peersAtMaxHeight.Add(r.ip);
-                    }
-                    else if (r.height == maxPeerHeight && !string.IsNullOrEmpty(r.ip))
-                    {
-                        peersAtMaxHeight.Add(r.ip);
-                    }
+                    maxPeerHeight = target;
+                    // Sources nearest the target first: a caster claiming far more than the others is asked last.
+                    peersAtMaxHeight.AddRange(answered.Where(r => r.height >= target).OrderBy(r => r.height).Select(r => r.ip));
                 }
 
                 // If we're behind, fetch and apply missing blocks
@@ -2485,81 +2491,84 @@ namespace VerifiedXCore.Nodes
                 {
                     var bestPeerIP = peersAtMaxHeight.First();
                     ConsoleWriterService.OutputValCaster($"\r\n[HeightSync] Behind by {maxPeerHeight - myHeight} block(s). Catching up from {bestPeerIP} (+ {peersAtMaxHeight.Count - 1} cross-validation peers)...");
+                    using var catchUpDeadline = new CancellationTokenSource(CatchUpDeadline);
                     for (long h = myHeight + 1; h <= maxPeerHeight; h++)
                     {
+                        if (catchUpDeadline.IsCancellationRequested)
+                        {
+                            ConsoleWriterService.OutputValCaster($"[HeightSync] Catch-up stopped at {h - 1} after {CatchUpDeadline.TotalSeconds:0} s; the next round goes on.");
+                            break;
+                        }
                         try
                         {
-                            using var client = Globals.HttpClientFactory.CreateClient();
-                            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                             var uri = $"http://{bestPeerIP.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlock/{h}";
-                            var resp = await client.GetAsync(uri, cts.Token);
-                            if (resp.IsSuccessStatusCode)
+                            var json = await NodeHttp.GetForShortReplyAsync(uri, catchUpDeadline.Token, TimeSpan.FromSeconds(5), NodeHttp.MaxBlockAnswerBytes);
+                            // No block for a height the source said it holds: it has nothing more to give this time.
+                            if (string.IsNullOrEmpty(json) || json == "0")
                             {
-                                var json = await resp.Content.ReadAsStringAsync();
-                                if (!string.IsNullOrEmpty(json) && json != "0")
+                                ConsoleWriterService.OutputValCaster($"[HeightSync] {bestPeerIP} has no block {h}. Stopping catch-up.");
+                                break;
+                            }
+                            var block = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(json);
+                            if (block != null)
+                            {
+                                // FIX (Issue 3): Cross-validate block hash against other peers
+                                // before accepting. If multiple peers are available, verify at
+                                // least one other peer reports the same hash.
+                                if (peersAtMaxHeight.Count > 1)
                                 {
-                                    var block = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(json);
-                                    if (block != null)
+                                    bool crossValidated = false;
+                                    foreach (var crossPeerIP in peersAtMaxHeight.Skip(1).Take(2)) // Check up to 2 other peers
                                     {
-                                        // FIX (Issue 3): Cross-validate block hash against other peers
-                                        // before accepting. If multiple peers are available, verify at
-                                        // least one other peer reports the same hash.
-                                        if (peersAtMaxHeight.Count > 1)
+                                        try
                                         {
-                                            bool crossValidated = false;
-                                            foreach (var crossPeerIP in peersAtMaxHeight.Skip(1).Take(2)) // Check up to 2 other peers
+                                            using var xClient = Globals.HttpClientFactory.CreateClient();
+                                            using var xCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                                            var xUri = $"http://{crossPeerIP.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{h}";
+                                            var xResp = await xClient.GetAsync(xUri, xCts.Token);
+                                            if (xResp.IsSuccessStatusCode)
                                             {
-                                                try
+                                                var xBody = await xResp.Content.ReadAsStringAsync();
+                                                if (!string.IsNullOrEmpty(xBody) && xBody != "0")
                                                 {
-                                                    using var xClient = Globals.HttpClientFactory.CreateClient();
-                                                    using var xCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                                                    var xUri = $"http://{crossPeerIP.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{h}";
-                                                    var xResp = await xClient.GetAsync(xUri, xCts.Token);
-                                                    if (xResp.IsSuccessStatusCode)
+                                                    var peerResult = JsonConvert.DeserializeAnonymousType(xBody, new { Hash = "", Validator = "", Height = 0L });
+                                                    if (peerResult != null && peerResult.Hash == block.Hash)
                                                     {
-                                                        var xBody = await xResp.Content.ReadAsStringAsync();
-                                                        if (!string.IsNullOrEmpty(xBody) && xBody != "0")
-                                                        {
-                                                            var peerResult = JsonConvert.DeserializeAnonymousType(xBody, new { Hash = "", Validator = "", Height = 0L });
-                                                            if (peerResult != null && peerResult.Hash == block.Hash)
-                                                            {
-                                                                crossValidated = true;
-                                                                break;
-                                                            }
-                                                        }
+                                                        crossValidated = true;
+                                                        break;
                                                     }
                                                 }
-                                                catch { /* cross-validation peer unreachable, try next */ }
-                                            }
-
-                                            if (!crossValidated)
-                                            {
-                                                CasterLogUtility.Log(
-                                                    $"[HeightSync] Block {h} from {bestPeerIP} failed cross-validation — no other peer confirmed hash {block.Hash?[..Math.Min(12, block.Hash?.Length ?? 0)]}. Skipping.",
-                                                    "HEIGHTSYNC");
-                                                // Try next peer as primary source
-                                                if (peersAtMaxHeight.Count > 1)
-                                                {
-                                                    bestPeerIP = peersAtMaxHeight[1];
-                                                    continue; // Retry this height with a different peer
-                                                }
-                                                break;
                                             }
                                         }
-
-                                        if (approveCertifiedAt == block.Height)
-                                            ForkRecoveryUtility.ApproveIfCertified(block);
-                                        var result = await BlockValidatorService.ValidateBlock(block, true, false, false, true, source: $"HeightSync:{bestPeerIP}");
-                                        if (result)
-                                        {
-                                            ConsoleWriterService.OutputValCaster($"[HeightSync] Applied block {h}.");
-                                        }
-                                        else
-                                        {
-                                            ConsoleWriterService.OutputValCaster($"[HeightSync] Block {h} validation failed. Stopping catch-up.");
-                                            break;
-                                        }
+                                        catch { /* cross-validation peer unreachable, try next */ }
                                     }
+
+                                    if (!crossValidated)
+                                    {
+                                        CasterLogUtility.Log(
+                                            $"[HeightSync] Block {h} from {bestPeerIP} failed cross-validation — no other peer confirmed hash {block.Hash?[..Math.Min(12, block.Hash?.Length ?? 0)]}. Skipping.",
+                                            "HEIGHTSYNC");
+                                        // Try next peer as primary source
+                                        if (peersAtMaxHeight.Count > 1)
+                                        {
+                                            bestPeerIP = peersAtMaxHeight[1];
+                                            continue; // Retry this height with a different peer
+                                        }
+                                        break;
+                                    }
+                                }
+
+                                if (approveCertifiedAt == block.Height)
+                                    ForkRecoveryUtility.ApproveIfCertified(block);
+                                var result = await BlockValidatorService.ValidateBlock(block, true, false, false, true, source: $"HeightSync:{bestPeerIP}");
+                                if (result)
+                                {
+                                    ConsoleWriterService.OutputValCaster($"[HeightSync] Applied block {h}.");
+                                }
+                                else
+                                {
+                                    ConsoleWriterService.OutputValCaster($"[HeightSync] Block {h} validation failed. Stopping catch-up.");
+                                    break;
                                 }
                             }
                         }
