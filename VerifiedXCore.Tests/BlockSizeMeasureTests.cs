@@ -82,7 +82,7 @@ namespace VerifiedXCore.Tests
             // The whole text is some 90 MB, and several times that in memory; nothing near it is allocated.
             Assert.True(allocated < 40_000_000, $"allocated {allocated} bytes");
 
-            Assert.True(BlockStaging.QueueCost(block) > Globals.MaxBufferCostPerIP);
+            Assert.Equal(int.MaxValue, BlockStaging.QueueCost(block));
             Assert.False(BlockStaging.PassesGossipPreChecks(block, out var reason));
             Assert.Contains("exceeds", reason);
             Assert.False(InputValidationHelper.ValidateBlockSize(block).IsValid);
@@ -100,6 +100,9 @@ namespace VerifiedXCore.Tests
             Globals.MaxBlockSizeBytes = 1_000_000;
             var capped = BlockStaging.LocalSize(block);
             Assert.InRange(capped, 1_000_001, whole - 1);
+            // Counting stopped under the queue's per-peer budget; the block still costs more than the budget holds.
+            Assert.True(capped < Globals.MaxBufferCostPerIP);
+            Assert.Equal(int.MaxValue, BlockStaging.QueueCost(block));
         }
     }
 }

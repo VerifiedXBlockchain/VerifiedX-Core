@@ -101,8 +101,16 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>Queue cost for a received block (local size, clamped to int, at least 1 KB).</summary>
-        public static int QueueCost(Block? block) => (int)Math.Min(int.MaxValue, Math.Max(1024, LocalSize(block)));
+        /// <summary>
+        /// Queue cost for a received block (local size, clamped to int, at least 1 KB). A block past the size limit was
+        /// not measured to its end, so it costs more than any budget holds and is not queued.
+        /// </summary>
+        public static int QueueCost(Block? block)
+        {
+            var size = LocalSize(block);
+            if (size > (Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760)) return int.MaxValue;
+            return (int)Math.Max(1024, size);
+        }
 
         /// <summary>
         /// Checks for an unsolicited block before it is staged. Consensus rules that ValidateBlock also enforces
