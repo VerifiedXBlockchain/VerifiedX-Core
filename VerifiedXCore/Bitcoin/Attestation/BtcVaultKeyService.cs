@@ -100,6 +100,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         internal static void ForgetAttempts() => Attempts.Clear();
 
+        /// <summary>
+        /// Whether <paramref name="leader"/> holds the turn for this vault's due key at <paramref name="tip"/>: the turns go
+        /// round the eligible validators in their order for this key (<see cref="Turn"/>), <see cref="TurnBlocks"/> blocks
+        /// each, so exactly one validator holds it at a time, from the block the key fell due. Read from committed state
+        /// only. False for a vault whose key is not due.
+        /// </summary>
+        public static bool HoldsTurn(string? vaultUid, string? leader, long tip)
+        {
+            if (string.IsNullOrEmpty(vaultUid) || string.IsNullOrEmpty(leader)) return false;
+            var key = BtcAttestStore.ScriptRowForVault(vaultUid);
+            if (key == null || key.RetiredAtVfxHeight != 0 || key.RekeyDueSinceVfxHeight <= 0 || tip < key.RekeyDueSinceVfxHeight) return false;
+            var eligible = Eligible(tip);
+            if (eligible.Count == 0 || !eligible.Contains(leader, StringComparer.Ordinal)) return false;
+            var window = (tip - key.RekeyDueSinceVfxHeight) / TurnBlocks;
+            return Turn(key, leader, eligible) == (int)(window % eligible.Count);
+        }
+
         private static async Task<(bool Ok, string Detail)> LeadRekeyWithFrostAsync(string vaultUid, VaultDepositScriptRow key, string me)
         {
             var tip = Globals.LastBlock?.Height ?? 0;

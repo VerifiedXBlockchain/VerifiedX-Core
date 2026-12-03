@@ -305,9 +305,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// says is due, led by a validator that may hold a key share (active, its stake bonded for two days), at most
         /// <see cref="MAX_REKEY_DKG_SESSIONS_PER_LEADER"/> a leader. There is no limit per vault: a limit of two let one
         /// validator restarting its own two starts keep every other leader off a vault (fourth review). Filling every
-        /// place takes fifty such validators.
+        /// place takes fifty such validators. When they are all taken, the leader whose turn it is for a due vault's key
+        /// takes the place of a ceremony whose leader's turn it is not (<see cref="RekeyPlaceToTake"/>): fifty validators
+        /// renewing starts kept every re-key out, for every vault.
         /// </summary>
         public const int MAX_REKEY_DKG_SESSIONS = 100;
+
+        /// <summary>The refusal when every re-key's place is taken and the start's leader does not hold its vault's turn.</summary>
+        public const string RekeyRoomFullReason = "Maximum concurrent re-key ceremonies reached. Try again later.";
 
         /// <summary>Re-key ceremonies under way that one leader may have started here (an attempt and its retry).</summary>
         public const int MAX_REKEY_DKG_SESSIONS_PER_LEADER = 2;
@@ -406,7 +411,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var rekey = !string.IsNullOrEmpty(rekeyOf);
             var underWay = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
             if (countRoom && underWay.Count >= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS))
-                return rekey ? "Maximum concurrent re-key ceremonies reached. Try again later." : DkgRoomFullReason;
+                return rekey ? RekeyRoomFullReason : DkgRoomFullReason;
             if (string.IsNullOrEmpty(leaderAddress)) return null;
             if (DkgStartWasSeen(sessionId))
                 return "This ceremony start was used before. Start again under a new session id.";
@@ -455,11 +460,30 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return lowest.Session != null && mine > lowest.Each ? lowest.Session : null;
         }
 
+        /// <summary>
+        /// Whether a re-key's leader holds its vault's turn now (BtcVaultKeyService.HoldsTurn at this node's tip). Replaceable
+        /// for tests.
+        /// </summary>
+        internal static Func<DKGSession, bool> RekeyLeaderHoldsTurn = s =>
+            VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(s.RekeyOf, s.LeaderAddress, Globals.LastBlock?.Height ?? 0);
+
+        /// <summary>
+        /// When every re-key's place is taken: the ceremony whose place a start by the leader holding its vault's turn takes,
+        /// or null. Only a ceremony whose own leader does not hold its vault's turn gives its place up; of those, the one
+        /// that has gone fewest steps, then the newest. The turns go round the eligible validators (BtcVaultKeyService), one
+        /// at a time a vault, so the room needs at most one such place for each due vault, and keeping the room full takes
+        /// holding the turn. A start's other limits (its leader's two places) are judged before this.
+        /// </summary>
+        public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds) =>
+            sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && !string.IsNullOrEmpty(s.RekeyOf) && !RekeyLeaderHoldsTurn(s))
+                .OrderBy(s => s.Stage).ThenByDescending(s => s.StartTimestamp).ThenBy(s => s.SessionId, StringComparer.Ordinal)
+                .FirstOrDefault();
+
         private static readonly object DkgPlaceGate = new();
 
         /// <summary>
-        /// Settles the place of <paramref name="kept"/>, a start just kept that found every creation's place taken and
-        /// chose <paramref name="chosen"/> (<see cref="DkgPlaceToTake"/>). One start at a time: if the room is no longer
+        /// Settles the place of <paramref name="kept"/>, a start just kept that found every place of its room (creations' or
+        /// re-keys') taken and chose <paramref name="chosen"/> (<see cref="DkgPlaceToTake"/>, <see cref="RekeyPlaceToTake"/>). One start at a time: if the room is no longer
         /// over its places (keeping the start replaced its leader's own earlier session or a copy of itself, or a place came
         /// free), nothing is given up. Otherwise the chosen ceremony is given up, or, when another start took it meanwhile,
         /// the one ranked lowest now. When none ranks below the kept start, the kept start gives its own place back and
@@ -472,9 +496,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (chosen == null) return true;
             lock (DkgPlaceGate)
             {
-                if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf)) <= MAX_DKG_SESSIONS) return true;
+                var rekey = !string.IsNullOrEmpty(kept.RekeyOf);
+                if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey)
+                    <= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS)) return true;
+                var others = DKGSessions.Values.Where(s => !ReferenceEquals(s, kept));
                 var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
-                    : DkgPlaceToTake(DKGSessions.Values.Where(s => !ReferenceEquals(s, kept)), nowSeconds, kept.LeaderAddress);
+                    : rekey ? RekeyPlaceToTake(others, nowSeconds) : DkgPlaceToTake(others, nowSeconds, kept.LeaderAddress);
                 if (victim != null && !ReferenceEquals(victim, kept) && AbortDkg(victim))
                 {
                     gaveUp = victim;
