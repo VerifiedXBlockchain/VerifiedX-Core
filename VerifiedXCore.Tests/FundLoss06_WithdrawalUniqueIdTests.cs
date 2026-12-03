@@ -209,6 +209,30 @@ namespace VerifiedXCore.Tests
             finally { Globals.DataDatesAsTextHeight = prior; }
         }
 
+        /// <summary>A withdrawal row rebuilt from the chain keeps a date-shaped UniqueId as the text the apply stored, from the height.</summary>
+        [Fact]
+        public void ARebuiltRequestRow_KeepsADateShapedUniqueIdAsTheApplyStoresIt()
+        {
+            const string dated = "2026-11-18T12:00:00+00:00";
+            var prior = Globals.DataDatesAsTextHeight;
+            try
+            {
+                Globals.DataDatesAsTextHeight = Gate;
+                var tx = Request(dated, 0.0001M);
+                tx.Height = Gate;
+                Assert.True(VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.TryBuildRequestRows(tx, out var rows));
+                Assert.Equal(dated, Assert.Single(rows!).OriginalUniqueId);
+
+                Assert.True(VBTCWithdrawalRequest.Save(rows![0]));
+                Assert.NotNull(VBTCWithdrawalRequest.UniqueIdReuseError(_holder.Address, dated, _vault, "HNEW")); // found under its text
+
+                tx.Height = Gate - 1; // below: read as a date in this node's time zone, as the apply read it then
+                Assert.True(VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.TryBuildRequestRows(tx, out var below));
+                Assert.NotEqual(dated, Assert.Single(below!).OriginalUniqueId);
+            }
+            finally { Globals.DataDatesAsTextHeight = prior; }
+        }
+
         [Fact]
         public async Task BlockPath_JudgesAtTheBlocksHeight()
         {

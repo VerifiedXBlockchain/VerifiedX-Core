@@ -104,7 +104,6 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Services/VBTCService.cs|mempool-add"] = 10,
             ["Bitcoin/Services/VBTCValidatorRegistry.cs|json-parse"] = 4,
             ["Bitcoin/Services/VBTCWithdrawalStoreRebuildService.cs|contract-state"] = 1,
-            ["Bitcoin/Services/VBTCWithdrawalStoreRebuildService.cs|json-parse"] = 5,
             ["Bitcoin/Services/ValidatorEthKeyService.cs|hex"] = 3,
             ["Bitcoin/Services/VbtcbTypedData.cs|hex"] = 1,
             ["Bitcoin/Utilities/NodeFinder.cs|port-probe"] = 5,
