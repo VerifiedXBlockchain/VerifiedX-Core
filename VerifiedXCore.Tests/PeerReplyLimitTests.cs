@@ -164,7 +164,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void EveryHubConnectionTheNodeBuilds_BoundsItsReplies()
         {
-            var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "VerifiedXCore"));
+            var root = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "VerifiedXCore");
             var files = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
                 .Where(f => !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar) && !f.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar))
                 .ToList();
@@ -178,5 +178,7 @@ namespace VerifiedXCore.Tests
             Assert.NotEmpty(files);
             Assert.Empty(unbounded);
         }
+
+        private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
     }
 }
