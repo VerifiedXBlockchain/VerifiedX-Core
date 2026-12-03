@@ -678,6 +678,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var dkgNow = TimeUtil.GetTime();
                             var dkgSource = VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress);
                             var dkgRoomRefusal = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, null, null, request.RekeyOf);
+                            // Every creation's place taken: judged again once the leader's signature is checked, for a start
+                            // signed in full whose leader holds a creation's fee (one read here), since it may take the place of
+                            // one that holds less.
+                            if (dkgRoomRefusal == FrostSessionStorage.DkgRoomFullReason && !string.IsNullOrEmpty(request.BodySignature)
+                                && FrostSessionStorage.LeaderBalanceRefusal(request.LeaderAddress) == null)
+                                dkgRoomRefusal = null;
                             if (dkgRoomRefusal != null)
                             {
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -823,6 +829,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // leader is an active vBTC validator (re-keys have places of their own, which nobody else may take).
                             var dkgLeaderRefusal = (string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.LeaderBalanceRefusal(request.LeaderAddress) : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress))
                                 ?? FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart);
+                            // Every creation's place taken: for a start its leader signed in full, its own limits as if there
+                            // were room, then the place of the leader that holds least on chain for each place, if this leader
+                            // holds more. Given up once this start's session is kept.
+                            DKGSession? dkgPlaceTaken = null;
+                            if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
+                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false)
+                                    ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.DkgRoomFullReason : null);
                             if (dkgLeaderRefusal != null)
                             {
                                 LogUtility.Log($"[FROST] DKG start refused for leader {request.LeaderAddress} from {dkgSource}: {dkgLeaderRefusal}", "FrostStartup.DKGStart");
@@ -962,6 +975,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     && FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) && FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
                                 {
                                     FrostSessionStorage.KeepsItsPlaceAfterStart(session); // a signed session always stays
+                                    if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
+                                    {
+                                        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSessionStorage.DkgRoomFullReason }));
+                                        return;
+                                    }
 
                                     context.Response.StatusCode = StatusCodes.Status200OK;
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -1001,6 +1020,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     Success = false,
                                     Message = "This leader runs a ceremony for this UID that it signed in full; a start for it without that signature is not the leader's."
                                 }));
+                                return;
+                            }
+
+                            if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSessionStorage.DkgRoomFullReason }));
                                 return;
                             }
 
@@ -4283,6 +4309,20 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// persists the key package, and marks the session as completed.
         /// Returns true if finalization succeeded.
         /// </summary>
+        /// <summary>
+        /// Settles the place a kept start took in a full room of creations (FrostSessionStorage.SettleDkgPlace) and says so.
+        /// False when there was none to take after all: the start's session is given up and the start refused.
+        /// </summary>
+        private static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, string leaderAddress)
+        {
+            var settled = FrostSessionStorage.SettleDkgPlace(chosen, kept, TimeUtil.GetTime(), out var gaveUp);
+            if (gaveUp != null)
+                LogUtility.Log($"[FROST] Every creation's place was taken: start {kept.SessionId} of {leaderAddress} takes the place of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, which holds less on chain for each place.", "FrostStartup.DKGStart");
+            else if (!settled)
+                LogUtility.Log($"[FROST] Every creation's place was taken: start {kept.SessionId} of {leaderAddress} found none left to take and is refused.", "FrostStartup.DKGStart");
+            return settled;
+        }
+
         /// <summary>This validator's signature on its report about a dealer's share; null when it cannot sign (the report then drops nobody).</summary>
         private static string? SignedReport(string? myAddress, DKGSession session, string accused)
         {

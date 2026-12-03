@@ -273,8 +273,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// minutes (its few steps are each taken once), and one leader and one network (a /24 or /64) each hold only a
         /// few. 50 places with none of that were filled, for fifteen minutes at a time, by thirteen made-up leader keys
         /// from one machine (third pass, 14 October 2026). Re-keys do not use these places (<see cref="MAX_REKEY_DKG_SESSIONS"/>).
+        /// When they are all taken, a start whose leader holds more on chain for each place than another leader does takes
+        /// that leader's place (<see cref="DkgPlaceToTake"/>).
         /// </summary>
         public const int MAX_DKG_SESSIONS = 200;
+
+        /// <summary>The refusal when every creation's place is taken and the start's leader holds no more than the leader it would displace.</summary>
+        public const string DkgRoomFullReason = "Maximum concurrent DKG sessions reached. Try again later.";
 
         /// <summary>A ceremony that has gone no step further here for this long no longer holds a place (it goes on if its leader comes back).</summary>
         public const int DKG_UNPROGRESSED_SECONDS = 120;
@@ -382,14 +387,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// A re-key's start (<paramref name="rekeyOf"/> set) is counted among re-keys only, and not per network: its leader
         /// is a validator, checked by the caller (<see cref="RekeyLeaderRefusal"/>), and validators may share a host.
         /// </remarks>
-        public static string? DkgStartRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? sessionId, long startTimestamp, string? leaderAddress, string? sourceIp, string? rekeyOf = null, bool? leaderSigned = null)
+        public static string? DkgStartRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? sessionId, long startTimestamp, string? leaderAddress, string? sourceIp, string? rekeyOf = null, bool? leaderSigned = null, bool countRoom = true)
         {
             if (Math.Abs(nowSeconds - startTimestamp) > DKG_START_MAX_AGE_SECONDS)
                 return "This ceremony start is not recent. Sign a new one.";
             var rekey = !string.IsNullOrEmpty(rekeyOf);
             var underWay = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf) != rekey).ToList();
-            if (underWay.Count >= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS))
-                return rekey ? "Maximum concurrent re-key ceremonies reached. Try again later." : "Maximum concurrent DKG sessions reached. Try again later.";
+            if (countRoom && underWay.Count >= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS))
+                return rekey ? "Maximum concurrent re-key ceremonies reached. Try again later." : DkgRoomFullReason;
             if (string.IsNullOrEmpty(leaderAddress)) return null;
             if (DkgStartWasSeen(sessionId))
                 return "This ceremony start was used before. Start again under a new session id.";
@@ -402,6 +407,90 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return $"Too many key ceremonies under way from this network (cap {MAX_DKG_SESSIONS_PER_SOURCE}). Try again shortly.";
             return null;
         }
+
+        /// <summary>
+        /// When every creation's place is taken: the ceremony whose place a start led by <paramref name="leaderAddress"/>
+        /// takes, or null. Only for a start its leader signed in full (the caller's check): a start signed only over
+        /// "{sessionId}.{leader}.{timestamp}" may carry a signature the leader gave a signing ceremony, and must not end
+        /// another owner's ceremony with the funds of a leader whose key its sender does not hold. Places are ranked by what their leader's account holds on chain for each place it holds here,
+        /// read now (funds moved to another key after a start count where they are now); the newcomer takes the lowest if it
+        /// holds strictly more for each place it would hold. Ties go to the ceremony that has gone fewest steps, then the
+        /// newest. A start's other limits (its leader's places, its network's) are judged before this.
+        /// <para>
+        /// Without it the places went to whoever came first: fresh keys holding one creation's fee each, from 25 networks,
+        /// filled them and renewed them every two minutes, and a vault creation that needs nine in ten validators (or every
+        /// member of an S3C pool) found enough of them full. Now keeping an owner out takes holding more than that owner,
+        /// for each of the 200 places, for as long as it lasts; nothing is charged, and an owner kept out can hold more.
+        /// </para>
+        /// </summary>
+        public static DKGSession? DkgPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds, string? leaderAddress, Func<string, decimal>? balanceOf = null)
+        {
+            if (string.IsNullOrEmpty(leaderAddress)) return null;
+            var read = balanceOf ?? (a => LeaderBalanceNow(a, nowSeconds));
+            var places = sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf)).ToList();
+            var held = places.GroupBy(s => s.LeaderAddress ?? "", StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            var balances = new Dictionary<string, decimal>(StringComparer.Ordinal);
+            decimal Each(string leader, int count)
+            {
+                if (!balances.TryGetValue(leader, out var balance)) balances[leader] = balance = leader.Length == 0 ? 0M : read(leader);
+                return balance / Math.Max(1, count);
+            }
+            var mine = Each(leaderAddress, (held.TryGetValue(leaderAddress, out var own) ? own : 0) + 1);
+            var lowest = places.Where(s => !string.Equals(s.LeaderAddress, leaderAddress, StringComparison.Ordinal))
+                .Select(s => (Session: s, Each: Each(s.LeaderAddress ?? "", held[s.LeaderAddress ?? ""])))
+                .OrderBy(x => x.Each).ThenBy(x => x.Session.Stage).ThenByDescending(x => x.Session.StartTimestamp).ThenBy(x => x.Session.SessionId, StringComparer.Ordinal)
+                .FirstOrDefault();
+            return lowest.Session != null && mine > lowest.Each ? lowest.Session : null;
+        }
+
+        private static readonly object DkgPlaceGate = new();
+
+        /// <summary>
+        /// Settles the place of <paramref name="kept"/>, a start just kept that found every creation's place taken and
+        /// chose <paramref name="chosen"/> (<see cref="DkgPlaceToTake"/>). One start at a time: if the room is no longer
+        /// over its places (keeping the start replaced its leader's own earlier session or a copy of itself, or a place came
+        /// free), nothing is given up. Otherwise the chosen ceremony is given up, or, when another start took it meanwhile,
+        /// the one ranked lowest now. When none ranks below the kept start, the kept start gives its own place back and
+        /// false is returned: two starts choosing the same place otherwise left the room one over.
+        /// <paramref name="gaveUp"/> is the ceremony given up for it, if any.
+        /// </summary>
+        public static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, long nowSeconds, out DKGSession? gaveUp)
+        {
+            gaveUp = null;
+            if (chosen == null) return true;
+            lock (DkgPlaceGate)
+            {
+                if (DKGSessions.Values.Count(s => DkgIsUnderWay(s, nowSeconds) && string.IsNullOrEmpty(s.RekeyOf)) <= MAX_DKG_SESSIONS) return true;
+                var victim = DkgIsUnderWay(chosen, nowSeconds) ? chosen
+                    : DkgPlaceToTake(DKGSessions.Values.Where(s => !ReferenceEquals(s, kept)), nowSeconds, kept.LeaderAddress);
+                if (victim != null && !ReferenceEquals(victim, kept) && AbortDkg(victim))
+                {
+                    gaveUp = victim;
+                    return true;
+                }
+                AbortDkg(kept);
+                DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(kept.SessionId, kept));
+                return false;
+            }
+        }
+
+        private static readonly ConcurrentDictionary<string, (long At, decimal Balance)> LeaderBalances = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// What a leader's account holds on chain, read at most every five seconds a leader: ranking a full room reads every
+        /// leader holding a place, and starts can come many a second.
+        /// </summary>
+        private static decimal LeaderBalanceNow(string leader, long nowSeconds)
+        {
+            if (LeaderBalances.TryGetValue(leader, out var known) && nowSeconds - known.At < 5) return known.Balance;
+            if (LeaderBalances.Count > 4_096) LeaderBalances.Clear();
+            var balance = VerifiedXCore.Data.StateData.GetSpecificAccountStateTrei(leader)?.Balance ?? 0M;
+            LeaderBalances[leader] = (nowSeconds, balance);
+            return balance;
+        }
+
+        /// <summary>Tests only.</summary>
+        internal static void ForgetLeaderBalances() => LeaderBalances.Clear();
 
         /// <summary>
         /// What a vault's key ceremony leader holds on chain: the fee of the largest vault creation its owner then sends.
