@@ -85,7 +85,7 @@ namespace VerifiedXCore.Beacon
         }
 
         /// <summary>The client asset downloads use (<see cref="NewBeaconHandler"/>).</summary>
-        internal static readonly HttpClient AssetDownloadClient = new(NewBeaconHandler());
+        internal static HttpClient AssetDownloadClient = new(NewBeaconHandler());
 
         /// <summary>
         /// Receive the asset that is tied to the NFT
@@ -427,20 +427,7 @@ namespace VerifiedXCore.Beacon
 
         }
 
-        private static bool CheckExtension(string fileName)
-        {
-            bool output = false;
-
-            string ext = Path.GetExtension(fileName);
-
-            if (!string.IsNullOrEmpty(ext))
-            {
-                var rejectedExtList = Globals.RejectAssetExtensionTypes;
-                var exist = rejectedExtList.Contains(ext);
-                if (!exist)
-                    output = true;
-            }
-            return output;
-        }
+        /// <summary>The recipient's check is the beacon's own (<see cref="BeaconPaths.ExtensionAllowed"/>): the reject list, whatever the case of the extension.</summary>
+        private static bool CheckExtension(string fileName) => BeaconPaths.ExtensionAllowed(fileName);
     }
 }
