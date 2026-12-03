@@ -86,7 +86,6 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Services/FrostMPCService.cs|contract-state"] = 2,
             ["Bitcoin/Services/FrostMPCService.cs|hex"] = 1,
             ["Bitcoin/Services/FrostMPCService.cs|json-parse"] = 18,
-            ["Bitcoin/Services/S3CAutoBridgeService.cs|contract-state"] = 1,
             ["Bitcoin/Services/S3CAutoBridgeService.cs|json-parse"] = 4,
             ["Bitcoin/Services/TokenizationService.cs|contract-state"] = 5,
             ["Bitcoin/Services/TokenizationService.cs|json-parse"] = 3,
