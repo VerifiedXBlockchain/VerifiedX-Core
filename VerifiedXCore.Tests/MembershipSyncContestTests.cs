@@ -205,6 +205,27 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void ASiblingThatAdoptionMayRefuse_DoesNotHideSuccessorsOfTheHeldHead()
+        {
+            TipAt(Effective + 500);
+            var two = new CasterMembershipRecord { RecordSeq = HeadSeq - 1, EffectiveFromHeight = 300, PrevRecordHash = "older", ChangeType = "Promotion", Casters = _head.Casters.ToList() };
+            two.RecordHash = CasterMembershipStore.ComputeRecordHash(two);
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Insert(two.RecordSeq, two);
+            CasterMembershipStore.InvalidateCache();
+
+            // One responder offers a valid sibling of the head and, after it, a successor of the head this node holds; the
+            // other offers a different successor of the held head. Adoption may keep the held head, so the two conflict.
+            var sibling = Next(two, 401, _head.Casters, "Rotation");
+            var a = Successor(Effective, demoted: 2);
+            var b = Successor(Effective, demoted: 1);
+            var responses = new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", sibling, a), From("10.0.0.3", b) };
+
+            Assert.Equal(HeadSeq + 1, CasterDiscoveryService.ContestedSeq(HeadSeq, responses));
+            CasterDiscoveryService.AdoptResponses(HeadSeq, responses);
+            Assert.Equal(HeadSeq, CasterMembershipStore.GetCurrent()!.RecordSeq);
+        }
+
+        [Fact]
         public void ADisagreementAtOrBelowOurHead_IsNotAContest()
         {
             var sibling = new CasterMembershipRecord { RecordSeq = HeadSeq, RecordHash = "sibling" };

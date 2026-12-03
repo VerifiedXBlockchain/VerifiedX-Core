@@ -2319,45 +2319,45 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The records of one responder that adoption could follow, each verified as the successor of the one before: from
-        /// this node's head as it is when the answers are judged (a record adopted while the pull waited moves it), and
-        /// starting, as adoption may, from a valid record of the responder's at the head's own seq in place of the head (a
-        /// sibling), so the successors it names are counted too. With no head, the run from a valid genesis.
+        /// The records of one responder that adoption could follow, each verified as the successor of the one before, from
+        /// this node's head as it is when the answers are judged (a record adopted while the pull waited moves it). Both
+        /// paths adoption may take are read: the successors of the head this node holds, and, when the responder offers a
+        /// valid record at the head's own seq (a sibling, which may replace the head), that record and its successors.
+        /// With no head, the run from a valid genesis.
         /// </summary>
         private static List<CasterMembershipRecord> VerifiedRun(List<CasterMembershipRecord>? records)
         {
-            var run = new List<CasterMembershipRecord>();
-            if (records == null || records.Count == 0) return run;
+            if (records == null || records.Count == 0) return new List<CasterMembershipRecord>();
             var offered = new Dictionary<long, CasterMembershipRecord>();
             foreach (var r in records)
                 if (r != null && !offered.ContainsKey(r.RecordSeq)) offered[r.RecordSeq] = r;
 
-            var head = CasterMembershipStore.GetCurrent();
-            CasterMembershipRecord? prev = head == null ? null : CasterMembershipStore.GetBySeq(head.RecordSeq - 1);
-            var seq = head?.RecordSeq ?? 0;
-            if (head != null && head.RecordSeq > 0 && prev == null)
+            // The run that follows prev from seq on, each record judged against the one before.
+            List<CasterMembershipRecord> Follow(CasterMembershipRecord? prev, long seq)
             {
-                // A head kept without its predecessor cannot be replaced: the run starts above it.
-                prev = head;
-                seq = head.RecordSeq + 1;
-            }
-            CasterMembershipRecord? BySeq(long s) => run.FirstOrDefault(x => x.RecordSeq == s) ?? CasterMembershipStore.GetBySeq(s);
-            for (; ; seq++)
-            {
-                var atHead = head != null && seq == head.RecordSeq;
-                if (!offered.TryGetValue(seq, out var next)
-                    || (atHead && string.Equals(next.RecordHash, head!.RecordHash, StringComparison.Ordinal))
-                    || !CasterMembershipStore.ValidateSuccessor(prev, next, out _, termEnded: true, bySeq: BySeq))
+                var run = new List<CasterMembershipRecord>();
+                CasterMembershipRecord? BySeq(long s) => run.FirstOrDefault(x => x.RecordSeq == s) ?? CasterMembershipStore.GetBySeq(s);
+                for (; offered.TryGetValue(seq, out var next); seq++)
                 {
-                    // At the head's seq, a responder that holds the head, or nothing valid in its place, goes on from the head.
-                    if (!atHead) break;
-                    prev = head;
-                    continue;
+                    if (!CasterMembershipStore.ValidateSuccessor(prev, next, out _, termEnded: true, bySeq: BySeq)) break;
+                    run.Add(next);
+                    prev = next;
                 }
-                run.Add(next);
-                prev = next;
+                return run;
             }
-            return run;
+
+            var head = CasterMembershipStore.GetCurrent();
+            if (head == null) return Follow(null, 0);
+
+            var verified = Follow(head, head.RecordSeq + 1);
+            var predecessor = head.RecordSeq > 0 ? CasterMembershipStore.GetBySeq(head.RecordSeq - 1) : null;
+            if (offered.TryGetValue(head.RecordSeq, out var sibling)
+                && !string.Equals(sibling.RecordHash, head.RecordHash, StringComparison.Ordinal)
+                && (head.RecordSeq == 0 || predecessor != null))
+            {
+                verified.AddRange(Follow(predecessor, head.RecordSeq));
+            }
+            return verified;
         }
 
         /// <summary>
