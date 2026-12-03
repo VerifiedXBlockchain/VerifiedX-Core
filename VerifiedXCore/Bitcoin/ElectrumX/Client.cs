@@ -6,6 +6,9 @@ using VerifiedXCore.Bitcoin.ElectrumX.Response;
 using VerifiedXCore.Bitcoin.ElectrumX.Results;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
@@ -17,6 +20,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         protected readonly string Host;
         protected readonly int Port;
         protected readonly bool UseSsl;
+        protected readonly string? CertSha256;
         protected TcpClient? TcpClient;
         protected Stream? Stream;
         private const int MaxResponseSize = 10 * 1024 * 1024; // 10 MB max response size
@@ -55,15 +59,16 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
         public string ServerLabel => $"{Host}:{Port}";
 
-        public Client(string host, int port, bool useSsl = false)
+        public Client(string host, int port, bool useSsl = false, string? certSha256 = null)
         {
             Host = host;
             Port = port;
             UseSsl = useSsl;
+            CertSha256 = certSha256;
             Network = Globals.BTCNetwork;
         }
 
-        public Client(ClientSettings settings) : this(settings.Host, settings.Port, settings.UseSsl) { }
+        public Client(ClientSettings settings) : this(settings.Host, settings.Port, settings.UseSsl, settings.CertSha256) { }
 
         #endregion
 
@@ -88,15 +93,48 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             await tcp.ConnectAsync(Host, Port, token);
             if (UseSsl)
             {
-                var ssl = new SslStream(tcp.GetStream(), false, (sender, certificate, chan, sslPolicy) => true);
+                string? presented = null;
+                var accepted = false;
+                var ssl = new SslStream(tcp.GetStream(), false, (sender, certificate, chain, errors) =>
+                {
+                    presented = Fingerprint(certificate);
+                    return accepted = CertificateAccepted(CertSha256, presented, errors);
+                });
                 Stream = ssl;
-                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = Host }, token);
+                try
+                {
+                    await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = Host }, token);
+                }
+                catch (AuthenticationException ex) when (presented != null && !accepted)
+                {
+                    throw new AuthenticationException(
+                        $"certificate not trusted (sha256 {presented}); a server with a self-signed certificate needs that fingerprint after its port in ElectrumServers", ex);
+                }
             }
             else
             {
                 Stream = tcp.GetStream();
             }
         }
+
+        /// <summary>
+        /// A server's certificate is accepted when the system trust store and the host name vouch for it, or when it
+        /// is exactly the certificate pinned for that server (how a self-signed server is trusted).
+        /// </summary>
+        internal static bool CertificateAccepted(string? pinnedSha256, string? presentedSha256, SslPolicyErrors errors)
+        {
+            if (errors == SslPolicyErrors.None)
+                return true;
+            var pin = NormalizeFingerprint(pinnedSha256);
+            return pin.Length == 64 && presentedSha256 != null && pin == presentedSha256;
+        }
+
+        /// <summary>Lowercase hex of a fingerprint written with or without colons or spaces.</summary>
+        internal static string NormalizeFingerprint(string? fingerprint) =>
+            (fingerprint ?? "").Replace(":", "").Replace(" ", "").Trim().ToLowerInvariant();
+
+        private static string? Fingerprint(X509Certificate? certificate) =>
+            certificate == null ? null : Convert.ToHexString(SHA256.HashData(certificate.GetRawCertData())).ToLowerInvariant();
 
         /// <summary>One request, one answer, then the connection is closed. Empty string on any failure (LastFailure says why).</summary>
         private async Task<string> Exchange(byte[] requestData)

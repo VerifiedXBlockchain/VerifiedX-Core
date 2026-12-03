@@ -7,6 +7,12 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         public string Host { get; set; }
         public int Port { get; set; }
         public bool UseSsl { get; set; }
+
+        /// <summary>
+        /// SHA-256 fingerprint (hex) of the one certificate this server is trusted to present when the system trust
+        /// store does not vouch for it, as with a self-signed certificate. Null: normal validation only.
+        /// </summary>
+        public string? CertSha256 { get; set; }
         public ulong Count { get; set; }
 
         /// <summary>Consecutive failed attempts; reset by the next success. Drives the cooldown (see ElectrumServerPool).</summary>
