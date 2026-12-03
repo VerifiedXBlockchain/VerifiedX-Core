@@ -248,6 +248,8 @@ namespace VerifiedXCore.Data
             // every row ever written (fifth review, round 28).
             rsrvTransactions.EnsureIndexSafe(x => x.ReserveTransactionStatus);
             rsrvTransactions.EnsureIndexSafe(x => x.FromAddress);
+            // The snapshot reads the rows changed since a slot's height.
+            rsrvTransactions.EnsureIndexSafe(x => x.LastModifiedHeight);
             try { rsrvTransactions.EnsureIndex(ReserveTransactions.DueIndexName, ReserveTransactions.DueIndexExpression); } // round 34
             catch (Exception ex) { ErrorLogUtility.LogError($"Reserve due index: {ex.Message}", "DbContext.Initialize()"); }
             // Withdrawal requests had no index: every request, settlement, owner balance and vault creation read every

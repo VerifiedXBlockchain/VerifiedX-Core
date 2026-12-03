@@ -26,6 +26,13 @@ namespace VerifiedXCore.Models
         public TransactionType TransactionType { get; set; }
         public ReserveTransactionStatus ReserveTransactionStatus { get; set; }
 
+        /// <summary>
+        /// Block height at which this row was last written. Stamped by the typed overloads in
+        /// <see cref="Extensions.StateTreiStampExtensions"/> and used by StateSnapshotService to copy only changed rows
+        /// into snapshot slots. A row written before the field existed reads as 0.
+        /// </summary>
+        public long LastModifiedHeight { get; set; }
+
 
         #region Get ReserveTransactions DB
         /// <summary>
