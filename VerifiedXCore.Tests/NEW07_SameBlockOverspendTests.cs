@@ -506,5 +506,86 @@ namespace VerifiedXCore.Tests
             Assert.False(Block(pay, pay).Ok);
             Assert.True(Block(pay).Ok);
         }
+
+        // ── Debits that add up past the largest decimal ─────────────────────────────────────
+
+        /// <summary>The holder's token balance becomes the largest a decimal holds, so each burn below is valid on its own.</summary>
+        private void HolderHoldsTheLargestBalance()
+        {
+            var accounts = StateData.GetAccountStateTrei();
+            var holder = accounts.FindOne(x => x.Key == _holder.Address);
+            holder.TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(Tok, "T", "T", decimal.MaxValue, 2) };
+            accounts.UpdateSafe(holder);
+        }
+
+        private const decimal OverHalf = 40_000_000_000_000_000_000_000_000_000M; // two of them are past decimal.MaxValue
+
+        [Fact]
+        public void TwoDebitsThatAddUpPastTheLargestDecimal_AreRefusedAsAnOverspend_NotThrown()
+        {
+            HolderHoldsTheLargestBalance();
+            Assert.True(Block(TokenBurn(OverHalf)).Ok);
+
+            var (ok, reason) = Block(TokenBurn(OverHalf, 0), TokenBurn(OverHalf, 1));
+
+            Assert.False(ok);
+            Assert.StartsWith(SameBlockDebitGuard.ReasonPrefix, reason);
+        }
+
+        [Fact]
+        public void Proposal_KeepsTheFirstDebit_AndDropsTheOneThatTakesTheTotalPastTheLargestDecimal()
+        {
+            HolderHoldsTheLargestBalance();
+            var first = TokenBurn(OverHalf, 0);
+            var second = TokenBurn(OverHalf, 1);
+            var unrelated = new Transaction { FromAddress = _other.Address, ToAddress = _owner.Address, TransactionType = TransactionType.TX, Amount = 1M, Fee = 0.00001M, Nonce = 0, Hash = "unrelated" };
+
+            var kept = SameBlockDebitGuard.DropSameBlockOverspends(new List<Transaction> { first, second, unrelated });
+
+            Assert.Equal(new[] { first.Hash, unrelated.Hash }, kept.Select(t => t.Hash).ToArray());
+        }
+
+        [Fact]
+        public void Admission_RefusesADebitThatTakesThePendingTotalPastTheLargestDecimal()
+        {
+            HolderHoldsTheLargestBalance();
+            var pending = TokenBurn(OverHalf, 0);
+
+            var (ok, reason) = SameBlockDebitGuard.CheckAgainstPending(TokenBurn(OverHalf, 1), new[] { pending });
+
+            Assert.False(ok);
+            Assert.StartsWith(SameBlockDebitGuard.ReasonPrefix, reason);
+        }
+
+        [Fact]
+        public void ATransactionRefusedOnOneOfItsDebits_ChangesNoTotal_EvenWhereNoBalanceIsKnown()
+        {
+            // No balance is known, so nothing is refused before the totals are worked out. Each burn debits its fee in
+            // VFX and its amount in the token; the second burn's token total is past the largest decimal.
+            var state = new SameBlockDebitGuard.State(_ => null) { BlockHeight = null };
+            Assert.True(SameBlockDebitGuard.TryRegister(TokenBurn(OverHalf, 0), state).Ok);
+            var spent = state.Spent.ToDictionary(e => e.Key, e => e.Value);
+            var count = state.Count.ToDictionary(e => e.Key, e => e.Value);
+            Assert.Equal(2, spent.Count); // the fee and the token
+
+            Assert.False(SameBlockDebitGuard.TryRegister(TokenBurn(OverHalf, 1), state).Ok);
+
+            Assert.Equal(spent, state.Spent);
+            Assert.Equal(count, state.Count);
+        }
+
+        [Fact]
+        public void ARefusedTransaction_LeavesNoneOfItsDebitsBehind()
+        {
+            HolderHoldsTheLargestBalance();
+            var state = new SameBlockDebitGuard.State { BlockHeight = null };
+            Assert.True(SameBlockDebitGuard.TryRegister(TokenBurn(OverHalf, 0), state).Ok);
+            Assert.False(SameBlockDebitGuard.TryRegister(TokenBurn(OverHalf, 1), state).Ok);
+
+            // Only the first burn counts: a third of the balance more still fits, and the same again does not.
+            const decimal third = 26_000_000_000_000_000_000_000_000_000M;
+            Assert.True(SameBlockDebitGuard.TryRegister(TokenBurn(third, 2), state).Ok);
+            Assert.False(SameBlockDebitGuard.TryRegister(TokenBurn(third, 3), state).Ok);
+        }
     }
 }
