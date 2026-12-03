@@ -2150,8 +2150,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The address list whose sorted order gives each signer its DKG identifier. Prefers the coordinator's stored
         /// DKG order, then the contract's DKG participants, then the reachable signers (only correct when every DKG
-        /// participant is among them). Contract participants are used only when their count matches the pubkey
-        /// package's verifying shares, so a snapshot that differs from the DKG set never replaces the old behaviour.
+        /// participant is among them). Contract participants, each counted once, are used only when their count matches
+        /// the pubkey package's verifying shares, so a snapshot that differs from the DKG set never replaces the old behaviour.
         /// </summary>
         internal static List<string> ResolveAggregationOrder(
             List<string>? storedOrder,
@@ -2165,6 +2165,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 source = "stored DKG order";
                 return storedOrder;
             }
+
+            // A contract's snapshot is checked against its DKG proof as a set (FrostDkgAttestation.Canonical), so it may
+            // repeat an address. The participants are that set: each address once.
+            if (contractParticipants != null && FrostDkgAttestation.Canonical(contractParticipants) is var distinct && distinct.Count != contractParticipants.Count)
+                contractParticipants = distinct;
 
             if (contractParticipants != null && contractParticipants.Count > 0)
             {
