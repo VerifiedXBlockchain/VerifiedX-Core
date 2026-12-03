@@ -4,6 +4,8 @@ using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 using System.Globalization;
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace VerifiedXCore.Services
 {
@@ -14,7 +16,7 @@ namespace VerifiedXCore.Services
             try
             {                
                 //1. Get signature with message and private key
-                Signature signature = Ecdsa.sign(message, PrivKey);
+                Signature signature = SignDeterministic(message, PrivKey);
 
                 //2. Base64 the outputted signature
                 var sigBase64 = signature.toBase64();
@@ -47,6 +49,45 @@ namespace VerifiedXCore.Services
             {
                 ErrorLogUtility.LogError($"Error with sig signing. Message: {ex.ToString()}", "SignatureService.CreateSignature");
                 return "ERROR";
+            }
+        }
+
+        /// <summary>
+        /// ECDSA over SHA-256 of the UTF-8 message, the same digest <see cref="Ecdsa.verify"/> checks, signed by libsecp256k1's
+        /// constant-time code with an RFC 6979 nonce. s is the low form; verifiers take either form. The key is used as
+        /// <see cref="Ecdsa.sign"/> uses it, reduced modulo the curve order.
+        /// </summary>
+        public static Signature SignDeterministic(string message, PrivateKey privKey)
+        {
+            if (privKey.curve != Curves.secp256k1)
+                throw new ArgumentException("only secp256k1 keys are signed here");
+
+            var secret = EllipticCurve.Integer.modulo(privKey.secret, privKey.curve.N);
+            if (secret.IsZero)
+                throw new ArgumentException("private key is zero modulo the curve order");
+
+            var digest = SHA256.HashData(Encoding.UTF8.GetBytes(message));
+            var secretBytes = secret.ToByteArray(isUnsigned: true, isBigEndian: true);
+            var key32 = new byte[32];
+            try
+            {
+                secretBytes.CopyTo(key32, 32 - secretBytes.Length);
+                if (!NBitcoin.Secp256k1.ECPrivKey.TryCreate(key32, out var key) || key == null)
+                    throw new ArgumentException("private key is out of range");
+                using (key)
+                {
+                    var sig = key.SignECDSARFC6979(digest);
+                    var compact = new byte[64];
+                    sig.WriteCompactToSpan(compact);
+                    var r = new BigInteger(compact.AsSpan(0, 32), isUnsigned: true, isBigEndian: true);
+                    var s = new BigInteger(compact.AsSpan(32, 32), isUnsigned: true, isBigEndian: true);
+                    return new Signature(r, s);
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key32);
+                CryptographicOperations.ZeroMemory(secretBytes);
             }
         }
 
