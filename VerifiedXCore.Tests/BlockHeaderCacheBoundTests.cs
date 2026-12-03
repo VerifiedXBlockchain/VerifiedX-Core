@@ -56,6 +56,19 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void BlocksArrivingTogether_DoNotTakeTheCachePastItsLimit()
+        {
+            var run = Guid.NewGuid().ToString();
+            for (var i = 0; i < InputValidationHelper.MAX_RECENT_BLOCKS - 8; i++)
+                InputValidationHelper.ValidateBlockHeaders(HeaderOnly(Hash(run + i)), "10.0.0.1");
+
+            System.Threading.Tasks.Parallel.For(0, 400, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 16 },
+                i => Assert.True(InputValidationHelper.ValidateBlockHeaders(HeaderOnly(Hash(run + "together" + i)), "10.0.0.2").IsValid));
+
+            Assert.Equal(InputValidationHelper.MAX_RECENT_BLOCKS, InputValidationHelper.RecentlySeenBlockCount);
+        }
+
+        [Fact]
         public void TheCacheStopsGrowingAtItsLimit_AndBlocksStillPass()
         {
             var run = Guid.NewGuid().ToString();

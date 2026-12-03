@@ -45,6 +45,8 @@ namespace VerifiedXCore.Utilities
         private static readonly ConcurrentDictionary<string, long> _recentlySeenBlocks = new ConcurrentDictionary<string, long>();
         private static readonly object _cacheCleanupLock = new object();
         private static DateTime _lastCacheCleanup = DateTime.UtcNow;
+        private static readonly object _cacheAddLock = new object();
+        private static long _lastFullCacheSweep;
 
         internal static int RecentlySeenBlockCount => _recentlySeenBlocks.Count;
         internal static void ClearRecentlySeenBlocksForTests() => _recentlySeenBlocks.Clear();
@@ -296,15 +298,24 @@ namespace VerifiedXCore.Utilities
             if (string.IsNullOrWhiteSpace(blockHash))
                 return;
 
-            if (_recentlySeenBlocks.Count >= MAX_RECENT_BLOCKS)
-            {
-                RemoveExpiredRecentlySeenBlocks();
-                if (_recentlySeenBlocks.Count >= MAX_RECENT_BLOCKS)
-                    return;
-            }
-
             var currentTime = TimeUtil.GetTime();
-            _recentlySeenBlocks.TryAdd(blockHash, currentTime);
+            // The room check and the insert are one step, so calls arriving together cannot pass the limit between them.
+            lock (_cacheAddLock)
+            {
+                if (_recentlySeenBlocks.Count >= MAX_RECENT_BLOCKS)
+                {
+                    // A full cache is swept for expired entries at most once a second.
+                    if (currentTime != _lastFullCacheSweep)
+                    {
+                        _lastFullCacheSweep = currentTime;
+                        RemoveExpiredRecentlySeenBlocks();
+                    }
+                    if (_recentlySeenBlocks.Count >= MAX_RECENT_BLOCKS)
+                        return;
+                }
+
+                _recentlySeenBlocks.TryAdd(blockHash, currentTime);
+            }
         }
 
         /// <summary>
