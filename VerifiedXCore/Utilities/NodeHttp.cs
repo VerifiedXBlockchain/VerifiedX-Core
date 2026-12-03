@@ -56,6 +56,13 @@ namespace VerifiedXCore.Utilities
         /// <summary>The most bytes of another node's short answer (a signature, a refusal with its reason) that are read.</summary>
         public const int MaxPeerReplyBytes = 16 * 1024;
 
+        /// <summary>
+        /// The most bytes of another node's answer that carries one block: the largest block this node takes, and room
+        /// for its certificate. A node that sends more is not read further.
+        /// </summary>
+        public static int MaxBlockAnswerBytes =>
+            (int)Math.Min(int.MaxValue - 1L, (Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760L) + 256 * 1024);
+
         /// <summary>Tests only: the handler requests to other nodes go through.</summary>
         internal static HttpMessageHandler? PeerHandlerForTests;
 
