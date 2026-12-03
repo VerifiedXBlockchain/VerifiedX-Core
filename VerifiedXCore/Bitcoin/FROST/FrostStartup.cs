@@ -3045,16 +3045,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Auto-store this validator's nonce commitment
                             signingSession.Round1Nonces.TryAdd(myAddr, nonceCommitment);
 
-                            if (!FrostSessionStorage.SigningSessions.TryAdd(request.SessionId, signingSession))
+                            // Kept only if its room still has the place the check above saw: concurrent starts passed that
+                            // check together and were all kept, past the room's bounds.
+                            if (FrostSessionStorage.TryKeepSigningSession(signingSession, out var idTaken) is { } notKept)
                             {
-                                // The session is someone else's (the leader's own, a copy of its start sent again): nothing of
-                                // it is touched. Recording a failure here under its id dropped the leader's open session from
-                                // the tracker, and its Round 2 was refused (fifth review, round 17).
-                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                // An id taken is someone else's session (the leader's own, a copy of its start sent again):
+                                // nothing of it is touched. Recording a failure here under its id dropped the leader's open
+                                // session from the tracker, and its Round 2 was refused (fifth review, round 17).
+                                context.Response.StatusCode = idTaken ? StatusCodes.Status409Conflict : StatusCodes.Status429TooManyRequests;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
                                     Success = false,
-                                    Message = "Signing session already exists"
+                                    Message = notKept
                                 }));
                                 return;
                             }
