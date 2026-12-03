@@ -44,5 +44,40 @@ namespace VerifiedXCore.Utilities
 
             return (false, skip, "FAIL", "FAIL", scDataArray);
         }
+
+        /// <summary>
+        /// What <see cref="GetSCTXFunctionAndUID"/> and the Data object of a transaction read, kept for one pass over a
+        /// block: a check that compares each transaction with its sender's others reads every Data once, not once per
+        /// pair. Both are pure readings of the transaction's own Data, so a kept reading is the reading.
+        /// </summary>
+        internal sealed class ScDataOnce
+        {
+            private readonly Dictionary<Transaction, (bool, bool, string, string, JArray?)> _info = new(ReferenceEqualityComparer.Instance);
+            private readonly Dictionary<Transaction, JObject> _object = new(ReferenceEqualityComparer.Instance);
+
+            /// <summary>How many times a transaction's Data was parsed.</summary>
+            public int Reads { get; private set; }
+
+            public (bool, bool, string, string, JArray?) Info(Transaction tx)
+            {
+                if (!_info.TryGetValue(tx, out var known))
+                {
+                    Reads++;
+                    _info[tx] = known = GetSCTXFunctionAndUID(tx);
+                }
+                return known;
+            }
+
+            /// <summary><c>JObject.Parse(tx.Data)</c>; a Data that does not parse throws each time, as the parse does.</summary>
+            public JObject Object(Transaction tx)
+            {
+                if (!_object.TryGetValue(tx, out var known))
+                {
+                    Reads++;
+                    _object[tx] = known = JObject.Parse(tx.Data);
+                }
+                return known;
+            }
+        }
     }
 }
