@@ -151,9 +151,46 @@ namespace VerifiedXCore.Services
             return Globals.NetworkValidators.IsEmpty && Globals.BlockCasters.IsEmpty;
         }
 
+        /// <summary>
+        /// The most entries a staged block's certificate keeps: well above any committee (at most five casters, or the
+        /// seeds), far below what fills a block store document.
+        /// </summary>
+        public const int MaxCertificateEntries = 64;
+
+        /// <summary>The longest caster address an entry may name (an address is 34 characters).</summary>
+        public const int MaxAttestationAddressChars = 64;
+
+        /// <summary>The longest signature an entry may carry (a signature and its public key are about 190 characters).</summary>
+        public const int MaxAttestationSignatureChars = 512;
+
+        /// <summary>
+        /// Cuts a block's certificate down to entries that could count: named and signed, no longer than an address and a
+        /// signature can be, one per address, at most <see cref="MaxCertificateEntries"/>. The certificate is not covered by the block's hash, so whoever passes a block
+        /// on can add to it; a copy with a few hundred thousand empty entries still verified, and was too large to store.
+        /// An honest certificate (one attestation per committee member) is left as it is.
+        /// </summary>
+        public static void TrimCertificate(Block? block)
+        {
+            var entries = block?.ConsensusCertificate?.Attestations;
+            if (entries == null) return;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var kept = new List<CasterAttestation>(Math.Min(entries.Count, MaxCertificateEntries));
+            foreach (var a in entries)
+            {
+                if (kept.Count >= MaxCertificateEntries) break;
+                if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)
+                    || a.CasterAddress.Length > MaxAttestationAddressChars || a.Signature.Length > MaxAttestationSignatureChars
+                    || !seen.Add(a.CasterAddress)) continue;
+                kept.Add(a);
+            }
+            if (kept.Count != entries.Count)
+                block!.ConsensusCertificate!.Attestations = kept;
+        }
+
         /// <summary>Stages an unsolicited block that passed <see cref="PassesGossipPreChecks"/>, within the gossip caps.</summary>
         public static bool TryStageGossip(Block block, string sourceIp)
         {
+            TrimCertificate(block);
             var size = LocalSize(block);
             lock (_lock)
             {
@@ -171,6 +208,7 @@ namespace VerifiedXCore.Services
         public static bool Stage(Block block, string sourceIp)
         {
             if (block == null || string.IsNullOrEmpty(block.Hash)) return false;
+            TrimCertificate(block);
             lock (_lock)
             {
                 EvictStaleLocked();
