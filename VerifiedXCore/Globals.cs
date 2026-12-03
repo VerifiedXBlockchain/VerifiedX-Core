@@ -664,6 +664,15 @@ namespace VerifiedXCore
         public const long CanonicalSignatureTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a Bitcoin transaction the chain fixes in place of others on the same coins (a release, a fee
+        /// raise, a withdrawal or sweep taking a stopped withdrawal's coins) must pay a higher fee rate than each of them by
+        /// their real signed sizes, as Bitcoin nodes judge a replacement (BtcCanonicalWithdrawal.Outbids). Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ReplacementRealSizeHeight = long.MaxValue;
+        public const long ReplacementRealSizeTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a watched vault that holds less Bitcoin than its holders are owed shares the difference among
         /// its payments from the first one: a withdrawal or bridge-exit part fixed or settled at or after it leaves its
         /// share of the shortfall in the vault whatever caused the shortfall (BtcWithdrawals.ShortfallShare). Below it the
