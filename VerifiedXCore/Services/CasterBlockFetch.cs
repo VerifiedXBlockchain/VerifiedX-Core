@@ -20,6 +20,18 @@ namespace VerifiedXCore.Services
         public static readonly TimeSpan FallbackDeadline = TimeSpan.FromSeconds(30);
 
         /// <summary>
+        /// One caster's share of a round's <see cref="FallbackDeadline"/>: an even part for each of the round's
+        /// <paramref name="casters"/>, and never past the round's own deadline. A caster that never answers spends its share
+        /// only, so the casters after it are still asked.
+        /// </summary>
+        public static CancellationTokenSource ShareOf(CancellationToken round, int casters)
+        {
+            var share = CancellationTokenSource.CreateLinkedTokenSource(round);
+            share.CancelAfter(TimeSpan.FromTicks(FallbackDeadline.Ticks / Math.Max(1, casters)));
+            return share;
+        }
+
+        /// <summary>
         /// Fetches a block from a peer caster. Retries up to 3 times with 1-second delays
         /// to allow the winning caster's consensus loop time to craft and store the block.
         /// The RequestBlock endpoint only returns cached blocks (never crafts independently)

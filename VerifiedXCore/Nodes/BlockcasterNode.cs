@@ -1964,7 +1964,8 @@ namespace VerifiedXCore.Nodes
                                                     if (fallbackDeadline.IsCancellationRequested) break;
                                                     try
                                                     {
-                                                        block = await CasterBlockFetch.TryFetchBlockAsync(caster, finalizedWinner.BlockHeight, terminalWinner, fallbackDeadline.Token);
+                                                        using var casterShare = CasterBlockFetch.ShareOf(fallbackDeadline.Token, Globals.BlockCasters.Count);
+                                                        block = await CasterBlockFetch.TryFetchBlockAsync(caster, finalizedWinner.BlockHeight, terminalWinner, casterShare.Token);
                                                         if (block != null && block.Validator == terminalWinner)
                                                         {
                                                             failedToReachConsensus = false;
@@ -3013,7 +3014,8 @@ namespace VerifiedXCore.Nodes
                                             foreach (var casters in Globals.BlockCasters)
                                             {
                                                 if (fallbackDeadline.IsCancellationRequested) break;
-                                                block = await CasterBlockFetch.TryFetchBlockAsync(casters, finalizedWinner.BlockHeight, terminalWinner, fallbackDeadline.Token);
+                                                using (var casterShare = CasterBlockFetch.ShareOf(fallbackDeadline.Token, Globals.BlockCasters.Count))
+                                                    block = await CasterBlockFetch.TryFetchBlockAsync(casters, finalizedWinner.BlockHeight, terminalWinner, casterShare.Token);
                                                 if (block == null)
                                                 {
                                                     failedToReachConsensus = true;

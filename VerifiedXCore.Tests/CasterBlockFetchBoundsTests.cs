@@ -90,6 +90,43 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ACasterThatNeverAnswers_SpendsOnlyItsShare_AndTheNextCasterIsStillAsked()
+        {
+            var json = Newtonsoft.Json.JsonConvert.SerializeObject(new Block { Height = Height, Validator = "xWinner", Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
+            var asked = new System.Collections.Concurrent.ConcurrentBag<string>();
+            NodeHttp.PeerHandlerForTests = new ByHost(asked, json);
+
+            using var round = new CancellationTokenSource(CasterBlockFetch.FallbackDeadline);
+            var watch = Stopwatch.StartNew();
+            Block? block = null;
+            foreach (var caster in new[] { new Peers { PeerIP = "10.0.0.8" }, new Peers { PeerIP = "10.0.0.9" } })
+            {
+                using var share = CasterBlockFetch.ShareOf(round.Token, 6); // a share of five seconds each
+                block = await CasterBlockFetch.TryFetchBlockAsync(caster, Height, "xWinner", share.Token);
+                if (block != null) break;
+            }
+            watch.Stop();
+
+            Assert.Equal(Height, block?.Height);
+            Assert.Contains("10.0.0.9", asked);
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), $"took {watch.Elapsed}");
+        }
+
+        /// <summary>10.0.0.8 takes the request and never answers; any other host answers with the block.</summary>
+        private sealed class ByHost : HttpMessageHandler
+        {
+            private readonly System.Collections.Concurrent.ConcurrentBag<string> _asked;
+            private readonly string _block;
+            public ByHost(System.Collections.Concurrent.ConcurrentBag<string> asked, string block) { _asked = asked; _block = block; }
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+            {
+                _asked.Add(request.RequestUri!.Host);
+                if (request.RequestUri.Host == "10.0.0.8") await Task.Delay(Timeout.Infinite, cancel);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_block, Encoding.UTF8, "application/json") };
+            }
+        }
+
+        [Fact]
         public async Task AnAnswerLargerThanAnyBlock_IsNotRead()
         {
             var big = new string('x', NodeHttp.MaxBlockAnswerBytes + 1024);
