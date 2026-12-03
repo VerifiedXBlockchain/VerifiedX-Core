@@ -190,6 +190,10 @@ namespace VerifiedXCore.Services
             return (function, uid);
         }
 
+        /// <summary>Whether Data starts or ends with a character <see cref="string.Trim()"/> removes (what a trimming store drops).</summary>
+        public static bool DataHasEdgeWhitespace(string? data) =>
+            !string.IsNullOrEmpty(data) && (char.IsWhiteSpace(data[0]) || char.IsWhiteSpace(data[^1]));
+
         /// <summary>
         /// Whether a transaction's Data, read as JSON, carries a comment. The rules here read Data with JToken.Parse,
         /// which returns a leading comment as the root, while the code that runs a call skips it: such Data reads as no

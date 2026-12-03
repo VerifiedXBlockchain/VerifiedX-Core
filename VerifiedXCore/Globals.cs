@@ -673,6 +673,15 @@ namespace VerifiedXCore
         public const long ReplacementRealSizeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a block may not carry a transaction whose Data starts or ends with whitespace (admission refuses one
+        /// at any height): the block store trimmed text before the store kept it as given, so such a block failed its hash on every
+        /// node that took it from a peer's store.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DataEdgeWhitespaceHeight = long.MaxValue;
+        public const long DataEdgeWhitespaceTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a watched vault that holds less Bitcoin than its holders are owed shares the difference among
         /// its payments from the first one: a withdrawal or bridge-exit part fixed or settled at or after it leaves its
         /// share of the shortfall in the vault whatever caused the shortfall (BtcWithdrawals.ShortfallShare). Below it the

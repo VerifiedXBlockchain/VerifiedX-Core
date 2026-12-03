@@ -32,6 +32,9 @@ namespace VerifiedXCore.Data
         private static BsonMapper CreateDbMapper()
         {
             var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance);
+            // Text is stored as given. The mapper's default trims it, and a transaction's hash covers its Data verbatim: a
+            // block whose Data ended in a space was valid as received and failed its hash as read back and served.
+            mapper.TrimWhitespace = false;
             mapper.RegisterType<DateTime>(
                 value => value.ToString("o", CultureInfo.InvariantCulture),
                 bson => DateTime.ParseExact(bson, "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
