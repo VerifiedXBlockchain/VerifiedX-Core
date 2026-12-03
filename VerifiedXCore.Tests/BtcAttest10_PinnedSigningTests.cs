@@ -421,6 +421,7 @@ namespace VerifiedXCore.Tests
         public async Task AnOldVaultsSigningStart_OverAnUnconfirmedCoin_IsRefused()
         {
             var legacy = await CreateVault(H1 - 50, keyHolders: Signers);
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // a rule behind the refusal of unwatched vaults (reset by the base class)
             await Start();
             using var electrum = new FakeElectrum(("a", true, 1M));
             var tx = new VfxTx
@@ -491,7 +492,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AnOldVault_KeepsItsOwnerLedSigning()
+        public async Task AnOldVault_IsNotSigned_AndBehindThatKeepsItsOwnerLedRule()
         {
             var legacy = await CreateVault(H1 - 50, keyHolders: Signers);
             await Start();
@@ -512,11 +513,21 @@ namespace VerifiedXCore.Tests
             built.Inputs.Add(new TxIn(new OutPoint(new uint256(RandomUtils.GetBytes(32)), 0)));
             built.Outputs.Add(Money.Satoshis(50_000 - VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.WithdrawalFeeSats(1, 10)), BitcoinAddress.Create(BtcDest, Network.Main).ScriptPubKey);
             built.Outputs.Add(Money.Satoshis(77_777 - 50_000), legacy.Script);   // as the builder makes it: the fee out of the payout
+            // A vault the chain does not watch is frozen: nothing of it is signed, whoever leads.
             var (ok, why) = FrostSigningAuthorization.Authorize(Announce(legacy.Uid, legacy.Script, tx.Hash, built, Minter.Address));
+            Assert.False(ok);
+            Assert.Contains("is not watched by the chain", why);
+            (ok, why) = FrostSigningAuthorization.Authorize(Announce(legacy.Uid, legacy.Script, tx.Hash, built, Signers[0].Address));
+            Assert.False(ok);
+            Assert.Contains("is not watched by the chain", why);
+            // Behind that refusal its owner is still its only leader.
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true;
+            (ok, why) = FrostSigningAuthorization.Authorize(Announce(legacy.Uid, legacy.Script, tx.Hash, built, Minter.Address));
             Assert.True(ok, why);
             (ok, why) = FrostSigningAuthorization.Authorize(Announce(legacy.Uid, legacy.Script, tx.Hash, built, Signers[0].Address));
             Assert.False(ok);
             Assert.Contains("led by the withdrawal owner", why);
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
 
             // Its owner is its only leader, and holds no share of its key: its place in the signing room is its vault's,
             // as a requester's on a watched vault is, and no other vault's (rounds 24 and 25).
@@ -537,6 +548,7 @@ namespace VerifiedXCore.Tests
         public async Task AnOldVaultsTransaction_PaysTheBuildersFee_OutOfTheWholeAmount()
         {
             var legacy = await CreateVault(H1 - 50, keyHolders: Signers);
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // a rule behind the refusal of unwatched vaults (reset by the base class)
             await Start();
             using var electrum = new FakeElectrum(("a", true, 1M));
             var tx = new VfxTx

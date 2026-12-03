@@ -45,6 +45,7 @@ namespace VerifiedXCore.Tests
 
         public BridgeExitSigningDepthTests()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the rules behind the refusal of unwatched vaults
             _tempRoot = Path.Combine(Path.GetTempPath(), $"exitdepth_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             _priorCustomPath = Globals.CustomPath;
@@ -102,6 +103,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             try { DbContext.CloseDB(); } catch { }
             Globals.BootstrapCasterAddresses.Remove(_leader);
             FrostSigningAuthorization.BlockHoldsRequest = _priorHolds;

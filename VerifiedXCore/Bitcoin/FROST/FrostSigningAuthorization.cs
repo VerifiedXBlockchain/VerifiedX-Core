@@ -45,6 +45,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (request.Prevouts == null || request.Prevouts.Count == 0) return (false, "Prevouts required");
                 if (request.AllInputSighashes == null || request.AllInputSighashes.Count == 0) return (false, "AllInputSighashes required");
                 if (string.IsNullOrWhiteSpace(request.LeaderAddress)) return (false, "LeaderAddress required");
+                if (UnwatchedVaultRefusal(request.SmartContractUID) is { } unwatched) return (false, unwatched);
 
                 // ── 1. Parse the transaction and bind the announced sighashes to it ────────────
                 NBitcoin.Transaction tx;
@@ -433,26 +434,41 @@ namespace VerifiedXCore.Bitcoin.FROST
             var row = VBTCWithdrawalRequest.GetByTransactionHash(wrh, vaultUid);
             if (row != null && (row.IsCompleted || row.Status == VBTCWithdrawalStatus.Completed || row.Status == VBTCWithdrawalStatus.Cancelled))
                 return IsWithdrawalSignable(row, vaultUid).Reason;
+            if (UnwatchedVaultRefusal(vaultUid) is { } unwatched) return unwatched;
             // A vault the chain watches has its own wait, on the pin (BtcWithdrawalSigner.SettleBlocks).
             if (row == null || Attestation.BtcAttestBalance.IsAttestedVault(vaultUid)) return null;
-            if (FrozenWithoutEscrow(row, vaultUid) is { } frozen) return frozen;
             return RequestNotSettled(wrh, row.RequestBlockHeight, Globals.LastBlock?.Height ?? -1, BlockHoldsRequest);
         }
 
         /// <summary>
-        /// Why a withdrawal on a vault frozen by <see cref="Attestation.BtcLegacyFreeze"/> (one the chain does not watch) is
-        /// not signed, or null. The chain refuses such a vault's withdrawal completion, and a request mined before <see cref="Globals.WithdrawalEscrowHeight"/>
-        /// took nothing from the requester: its vBTC was to be burned by that completion. Paid now, the requester would keep
-        /// the vBTC, so it stays frozen with the vault instead. A request taken under escrow was debited when it was mined and
-        /// is still signed. A signer's rule, judged for the next block, as the freeze is.
+        /// For tests of the rules that sit behind <see cref="UnwatchedVaultRefusal"/> (reference spellings, the signed txid,
+        /// an exit's state, Round 2 readiness), written over vaults the chain does not watch: such a vault is judged by them
+        /// as before. Never set outside tests.
         /// </summary>
-        public static string? FrozenWithoutEscrow(VBTCWithdrawalRequest row, string vaultUid)
+        internal static bool UnwatchedVaultsSignedForTests;
+
+        /// <summary>
+        /// Why this validator signs nothing for <paramref name="uid"/>, a vault the chain does not watch (no key of it is in
+        /// <see cref="Attestation.BtcVaultKeys"/>), or null for a watched vault or key. Such a vault has been frozen since
+        /// <see cref="Globals.BitcoinAttestationHeight"/>: the chain completes none of its withdrawals and records none of its
+        /// exits, and no transaction is fixed in state for it, so a share given for one would pay out Bitcoin the chain does
+        /// not settle. No withdrawal or exit of it is signed, at sign/start or before Round 2, and no ceremony is started for
+        /// one. A store that cannot be read refuses as well.
+        /// </summary>
+        public static string? UnwatchedVaultRefusal(string? uid)
         {
-            if (!Attestation.BtcLegacyFreeze.Active((Globals.LastBlock?.Height ?? -1) + 1)) return null;
-            if (VBTCWithdrawalRequest.EscrowAppliesTo(row.RequestBlockHeight)) return null;
-            vaultUid = VaultOf(vaultUid);
-            if (Attestation.BtcAttestBalance.IsAttestedVault(vaultUid)) return null;
-            return $"Withdrawal request on vault {vaultUid} took no escrow, and the vault has been frozen since block {Globals.BitcoinAttestationHeight}: its vBTC stays on the vault and it is not signed";
+            const string Refused = "is not watched by the chain; this validator signs no withdrawal or exit for it";
+            if (string.IsNullOrWhiteSpace(uid)) return "No vault named; this validator signs no withdrawal or exit for it";
+            if (UnwatchedVaultsSignedForTests) return null;
+            try
+            {
+                return Attestation.BtcVaultKeys.KeyRow(uid) != null ? null : $"Vault {uid} {Refused}";
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Watched-vault lookup for {uid} failed: {ex.Message}", "FrostSigningAuthorization.UnwatchedVaultRefusal");
+                return $"Whether vault {uid} is watched could not be read; this validator signs nothing for it now";
+            }
         }
 
         /// <summary>
@@ -683,6 +699,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (exit == null) return reason;
             if (exit.IsFailedRecord) return "Bridge exit has failed";
             if (exit.IsComplete) return "Bridge exit already completed";
+            if (UnwatchedVaultRefusal(scUID) is { } unwatched) return unwatched;
             // A vault the chain watches has its own wait, on the pin (BtcWithdrawalSigner.SettleBlocks).
             return Attestation.BtcAttestBalance.IsAttestedVault(scUID) ? null : ExitNotSettled(exit);
         }

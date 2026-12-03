@@ -18,10 +18,9 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// A vault the chain does not watch is frozen from the attestation height, and from then its withdrawal completion is
-    /// refused. A request mined before the escrow height took nothing from the requester (its vBTC was to be burned by
-    /// that completion), so it is not signed and no ceremony is started for it: paid, the requester would keep the vBTC.
-    /// A request taken under escrow was debited when it was mined and is still signed and paid. Driven through the
-    /// signer's authorization (sign/start) and the coordinator's CompleteWithdrawal.
+    /// refused. None of its withdrawals is signed and no ceremony is started for one, whether or not the request took
+    /// escrow, and whatever the height. Driven through the signer's authorization (sign/start) and the coordinator's
+    /// CompleteWithdrawal.
     /// </summary>
     [Collection("DbContextSequential")]
     public class FrozenLegacyWithdrawalSigningTests : IDisposable
@@ -35,7 +34,7 @@ namespace VerifiedXCore.Tests
         private const string PreEscrowWrh = "withdrawal-request-before-escrow";
         private const string EscrowedWrh = "withdrawal-request-under-escrow";
         private const decimal Amount = 0.5M;
-        private const string FrozenRefusal = "took no escrow";
+        private const string FrozenRefusal = "is not watched by the chain";
 
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
@@ -125,19 +124,21 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void ASigner_StillSignsAFrozenVaultsRequestTakenUnderEscrow()
+        public void ASigner_RefusesAFrozenVaultsRequestTakenUnderEscrow_Too()
         {
             var (ok, reason) = FrostSigningAuthorization.Authorize(SigningStart(EscrowedWrh));
-            Assert.True(ok, reason);
-            Assert.Null(FrostSigningAuthorization.WithdrawalNoLongerSignable(EscrowedWrh, _vault));
+            Assert.False(ok);
+            Assert.Contains(FrozenRefusal, reason);
+            Assert.Contains(FrozenRefusal, FrostSigningAuthorization.WithdrawalNoLongerSignable(EscrowedWrh, _vault));
         }
 
         [Fact]
-        public void BeforeTheFreeze_ARequestThatTookNoEscrowIsSignedAsBefore()
+        public void BeforeTheFreeze_AnUnwatchedVaultsRequestIsRefusedAsWell()
         {
             Globals.BitcoinAttestationHeight = TipHeight + 2; // the next block is not frozen yet
             var (ok, reason) = FrostSigningAuthorization.Authorize(SigningStart(PreEscrowWrh));
-            Assert.True(ok, reason);
+            Assert.False(ok);
+            Assert.Contains(FrozenRefusal, reason);
         }
 
         [Fact]
@@ -152,12 +153,12 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task TheCoordinator_GoesOnToSign_AFrozenVaultsRequestTakenUnderEscrow()
+        public async Task TheCoordinator_StartsNoCeremony_ForAFrozenVaultsRequestTakenUnderEscrow()
         {
-            // No validator is registered here, so it stops where the ceremony gathers its signers: past the refusal.
-            var (success, _, _, error, _) = await VBTCService.CompleteWithdrawal(_vault, EscrowedWrh);
+            var (success, _, _, error, ceremony) = await VBTCService.CompleteWithdrawal(_vault, EscrowedWrh);
             Assert.False(success);
-            Assert.Equal("No active validators in registry for FROST signing", error);
+            Assert.Contains(FrozenRefusal, error);
+            Assert.Null(ceremony);
         }
     }
 }
