@@ -3321,42 +3321,38 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            if (addressNonces != null && addressNonces.Count > 0 && session.SignerAddresses != null && session.SignerAddresses.Count > 0)
-                            {
                             // Use stored participant order from DKG if available, otherwise fall back to sorted order
                             var addressListForMapping = session.StoredParticipantOrder ?? session.SignerAddresses;
                             var signerAddrToId = BuildAddressToIdentifierMap(addressListForMapping);
-                                var noncesBTreeMap = new Newtonsoft.Json.Linq.JObject();
+                            var noncesBTreeMap = new Newtonsoft.Json.Linq.JObject();
 
-                                foreach (var kvp in addressNonces)
-                                {
-                                    try
-                                    {
-                                        var nonceToken = Newtonsoft.Json.Linq.JToken.Parse(kvp.Value);
-                                        if (signerAddrToId.TryGetValue(kvp.Key, out var frostId))
-                                        {
-                                            noncesBTreeMap[frostId] = nonceToken;
-                                        }
-                                        else
-                                        {
-                                            LogUtility.Log($"[FROST] WARNING: Signer address '{kvp.Key}' not found in signer list, skipping nonce", "FrostStartup.SignRound2");
-                                        }
-                                    }
-                                    catch (Exception parseEx)
-                                    {
-                                        LogUtility.Log($"[FROST] Failed to parse nonce for '{kvp.Key}': {parseEx.Message}", "FrostStartup.SignRound2");
-                                    }
-                                }
-
-                                remappedNoncesJson = noncesBTreeMap.ToString(Newtonsoft.Json.Formatting.None);
-                                LogUtility.Log($"[FROST] Sign Round 2: Remapped {noncesBTreeMap.Count} nonces from VFX addresses to FROST Identifiers for session {sessionId}", "FrostStartup.SignRound2");
-                            }
-                            else
+                            // RFC 9591 section 5.2: the share is made over the set the leader sent or not at all. An entry
+                            // that does not map, or a set smaller than the key's threshold, is refused with the nonce kept.
+                            string? setRefusal = null;
+                            foreach (var kvp in addressNonces!)
                             {
-                                // Fallback: pass body as-is (shouldn't happen in normal flow)
-                                remappedNoncesJson = body;
-                                LogUtility.Log($"[FROST] WARNING: Sign Round 2 could not remap nonces - using raw body. SignerAddresses count: {session.SignerAddresses?.Count ?? 0}", "FrostStartup.SignRound2");
+                                if (!signerAddrToId.TryGetValue(kvp.Key, out var frostId))
+                                {
+                                    setRefusal = $"Posted nonce set names {kvp.Key}, which has no identifier in this key's participant order";
+                                    break;
+                                }
+                                noncesBTreeMap[frostId] = Newtonsoft.Json.Linq.JToken.Parse(kvp.Value);
                             }
+                            var keyMinSigners = session.KeyMinSigners();
+                            if (setRefusal == null && keyMinSigners <= 0)
+                                setRefusal = "This validator's key package does not say how many signers its key needs";
+                            if (setRefusal == null && noncesBTreeMap.Count < keyMinSigners)
+                                setRefusal = $"Posted nonce set has {noncesBTreeMap.Count} commitments for a key that needs {keyMinSigners} signers";
+                            if (setRefusal != null)
+                            {
+                                ErrorLogUtility.LogError($"FROST Sign Round 2 REFUSED for session {sessionId}: {setRefusal}", "FrostStartup.SignRound2");
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = setRefusal }));
+                                return;
+                            }
+
+                            remappedNoncesJson = noncesBTreeMap.ToString(Newtonsoft.Json.Formatting.None);
+                            LogUtility.Log($"[FROST] Sign Round 2: Remapped {noncesBTreeMap.Count} nonces from VFX addresses to FROST Identifiers for session {sessionId}", "FrostStartup.SignRound2");
 
                             // Fund-loss audit item 7: the share is produced here, so the tracker's decision is re-checked
                             // here - this session must be the ceremony this validator accepted for the withdrawal input,

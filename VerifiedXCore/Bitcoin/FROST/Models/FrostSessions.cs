@@ -203,11 +203,23 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>The longest one holder's Round 1 commitment may be in a posted set (a real one is about 230 characters).</summary>
         public const int MaxCommitmentChars = 1024;
 
-        private HashSet<string> KnownSigners()
+        /// <summary>
+        /// The addresses a Round 2 entry may name: the list Round 2 numbers FROST identifiers from (the key ceremony's
+        /// participant order, or the signer list when this validator's share has none). An entry outside it has no
+        /// identifier, and a share made without it is over a set the leader did not send.
+        /// </summary>
+        private HashSet<string> KnownSigners() =>
+            new HashSet<string>(StoredParticipantOrder ?? SignerAddresses ?? new List<string>(), StringComparer.Ordinal);
+
+        /// <summary>How many signers this validator's key needs (the key package's min_signers); 0 when the package does not say.</summary>
+        public int KeyMinSigners()
         {
-            var known = new HashSet<string>(SignerAddresses ?? new List<string>(), StringComparer.Ordinal);
-            if (StoredParticipantOrder != null) known.UnionWith(StoredParticipantOrder);
-            return known;
+            try
+            {
+                var minSigners = Newtonsoft.Json.Linq.JObject.Parse(MyKeyPackage ?? "")["min_signers"];
+                return minSigners?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (int)minSigners : 0;
+            }
+            catch { return 0; }
         }
 
         /// <summary>The longest a Round 2 body of this session can honestly be: one bounded entry per signer.</summary>
