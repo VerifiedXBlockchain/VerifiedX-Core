@@ -1958,11 +1958,13 @@ namespace VerifiedXCore.Nodes
                                             if (!blockFound)
                                             {
                                                 CasterRoundAudit.AddStep($"Direct validator fetch failed. Trying peer casters as fallback.", true);
+                                                using var fallbackDeadline = new CancellationTokenSource(CasterBlockFetch.FallbackDeadline);
                                                 foreach (var caster in Globals.BlockCasters.ToList())
                                                 {
+                                                    if (fallbackDeadline.IsCancellationRequested) break;
                                                     try
                                                     {
-                                                        block = await CasterBlockFetch.TryFetchBlockAsync(caster, finalizedWinner.BlockHeight, terminalWinner);
+                                                        block = await CasterBlockFetch.TryFetchBlockAsync(caster, finalizedWinner.BlockHeight, terminalWinner, fallbackDeadline.Token);
                                                         if (block != null && block.Validator == terminalWinner)
                                                         {
                                                             failedToReachConsensus = false;
@@ -2998,9 +3000,11 @@ namespace VerifiedXCore.Nodes
                                         try
                                         {
                                             CasterRoundAudit.AddStep($"Requesting block from Casters.", true);
+                                            using var fallbackDeadline = new CancellationTokenSource(CasterBlockFetch.FallbackDeadline);
                                             foreach (var casters in Globals.BlockCasters)
                                             {
-                                                block = await CasterBlockFetch.TryFetchBlockAsync(casters, finalizedWinner.BlockHeight, terminalWinner);
+                                                if (fallbackDeadline.IsCancellationRequested) break;
+                                                block = await CasterBlockFetch.TryFetchBlockAsync(casters, finalizedWinner.BlockHeight, terminalWinner, fallbackDeadline.Token);
                                                 if (block == null)
                                                 {
                                                     failedToReachConsensus = true;

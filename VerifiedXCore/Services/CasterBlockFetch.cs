@@ -9,6 +9,16 @@ namespace VerifiedXCore.Services
 {
     public static class CasterBlockFetch
     {
+        /// <summary>The longest one request to a caster for a block takes, its answer included.</summary>
+        public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// The longest a round asks the casters, one after another, for the block it could not get from the winner. Without
+        /// it each caster could hold the round for three requests of the client's whole timeout, and a caster that took
+        /// requests and never answered stopped the round for minutes.
+        /// </summary>
+        public static readonly TimeSpan FallbackDeadline = TimeSpan.FromSeconds(30);
+
         /// <summary>
         /// Fetches a block from a peer caster. Retries up to 3 times with 1-second delays
         /// to allow the winning caster's consensus loop time to craft and store the block.
@@ -18,7 +28,8 @@ namespace VerifiedXCore.Services
         /// FIX: Reduced from 5×2s to 3×1s because blocks typically arrive via broadcast
         /// within seconds. Also short-circuits if block arrives via broadcast during retries.
         /// </summary>
-        public static async Task<Block?> TryFetchBlockAsync(Peers caster, long blockHeight, string winnerAddress)
+        /// <param name="cancel">The round's deadline for asking casters (<see cref="FallbackDeadline"/>): nothing more is asked once it passes.</param>
+        public static async Task<Block?> TryFetchBlockAsync(Peers caster, long blockHeight, string winnerAddress, CancellationToken cancel = default)
         {
             if (caster == null || string.IsNullOrEmpty(caster.PeerIP))
                 return null;
@@ -31,7 +42,7 @@ namespace VerifiedXCore.Services
             var baseUri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/";
 
             if (Globals.IsBootstrapMode)
-                return await GetBlockLegacyAsync(baseUri, blockHeight).ConfigureAwait(false);
+                return await GetBlockLegacyAsync(baseUri, blockHeight, cancel).ConfigureAwait(false);
 
             var acc = AccountData.GetLocalValidator();
             if (acc == null || acc.GetPrivKey == null)
@@ -45,11 +56,14 @@ namespace VerifiedXCore.Services
             for (int attempt = 0; attempt < maxRetries; attempt++)
             {
                 // FIX: Check if block arrived via broadcast before each retry
-                if (Globals.LastBlock.Height >= blockHeight)
+                if (Globals.LastBlock.Height >= blockHeight || cancel.IsCancellationRequested)
                     return null;
 
                 if (attempt > 0)
-                    await Task.Delay(retryDelayMs).ConfigureAwait(false);
+                {
+                    try { await Task.Delay(retryDelayMs, cancel).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return null; }
+                }
 
                 // Re-sign each attempt with fresh timestamp to pass the 90-second window check
                 var ts = TimeUtil.GetTime();
@@ -69,15 +83,11 @@ namespace VerifiedXCore.Services
 
                 try
                 {
-                    using var client = Globals.HttpClientFactory.CreateClient();
-                    using var content = new StringContent(JsonConvert.SerializeObject(req), Encoding.UTF8, "application/json");
-                    using var resp = await client.PostAsync(baseUri + "RequestBlock", content).ConfigureAwait(false);
-                    if (!resp.IsSuccessStatusCode)
-                        continue; // retry — peer may not be ready yet
-
-                    var responseBody = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    // One deadline for the request and its answer, and no more read than a block can be.
+                    var responseBody = await NodeHttp.PostForShortReplyAsync(baseUri + "RequestBlock", JsonConvert.SerializeObject(req), cancel,
+                        RequestTimeout, NodeHttp.MaxBlockAnswerBytes).ConfigureAwait(false);
                     if (string.IsNullOrEmpty(responseBody) || responseBody == "0")
-                        continue; // block not ready yet — retry
+                        continue; // not ready yet, refused or too large: retry
 
                     var block = JsonConvert.DeserializeObject<Block>(responseBody);
                     if (block != null)
@@ -92,15 +102,11 @@ namespace VerifiedXCore.Services
             return null;
         }
 
-        private static async Task<Block?> GetBlockLegacyAsync(string baseUri, long blockHeight)
+        private static async Task<Block?> GetBlockLegacyAsync(string baseUri, long blockHeight, CancellationToken cancel)
         {
             try
             {
-                using var client = Globals.HttpClientFactory.CreateClient();
-                using var resp = await client.GetAsync(baseUri + $"GetBlock/{blockHeight}").ConfigureAwait(false);
-                if (!resp.IsSuccessStatusCode)
-                    return null;
-                var responseBody = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var responseBody = await NodeHttp.GetForShortReplyAsync(baseUri + $"GetBlock/{blockHeight}", cancel, RequestTimeout, NodeHttp.MaxBlockAnswerBytes).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(responseBody) || responseBody == "0")
                     return null;
                 return JsonConvert.DeserializeObject<Block>(responseBody);
