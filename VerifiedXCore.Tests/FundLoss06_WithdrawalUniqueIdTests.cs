@@ -11,6 +11,7 @@ using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -229,6 +230,28 @@ namespace VerifiedXCore.Tests
                 tx.Height = Gate - 1; // below: read as a date in this node's time zone, as the apply read it then
                 Assert.True(VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.TryBuildRequestRows(tx, out var below));
                 Assert.NotEqual(dated, Assert.Single(below!).OriginalUniqueId);
+            }
+            finally { Globals.DataDatesAsTextHeight = prior; }
+        }
+
+        /// <summary>
+        /// The reader from DataDatesAsTextHeight refuses and accepts what JObject.Parse does: text after the object throws, a
+        /// trailing comment does not. Only dates differ.
+        /// </summary>
+        [Theory]
+        [InlineData("{\"a\":1} junk", false)]
+        [InlineData("{\"a\":1} {\"b\":2}", false)]
+        [InlineData("{\"a\":1} /* note */", true)]
+        [InlineData("{\"a\":1}", true)]
+        public void TheDatesReader_RefusesWhatJObjectParseRefuses(string data, bool accepted)
+        {
+            static bool Reads(Func<JObject> read) { try { read(); return true; } catch (JsonReaderException) { return false; } }
+            Assert.Equal(accepted, Reads(() => JObject.Parse(data)));
+            var prior = Globals.DataDatesAsTextHeight;
+            try
+            {
+                Globals.DataDatesAsTextHeight = 0; // the reader with dates kept as text
+                Assert.Equal(accepted, Reads(() => ConsensusData.ParseObjectNoDates(data, 1)));
             }
             finally { Globals.DataDatesAsTextHeight = prior; }
         }
