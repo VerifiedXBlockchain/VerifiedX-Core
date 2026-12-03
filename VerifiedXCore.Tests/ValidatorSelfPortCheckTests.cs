@@ -85,6 +85,33 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task Heartbeats_StopWhileThePortsReadClosed_AndGoOnWhenTheyOpenAgain()
+        {
+            var priorLibrary = Globals.FrostFFIAvailable;
+            Globals.FrostFFIAvailable = true;
+            try
+            {
+                // A heartbeat of this validator is already waiting in the pool, which is as far as a send goes when
+                // nothing stops it: it answers that the heartbeat is taken care of.
+                TransactionData.GetPool().InsertSafe(new Transaction
+                {
+                    Hash = "waiting-heartbeat", FromAddress = Address, ToAddress = "Validator_Base",
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, Data = "{}",
+                });
+
+                Globals.PortsOpened = true;
+                Assert.True(await VBTCValidatorHeartbeatService.SendHeartbeatTransaction());
+
+                Globals.PortsOpened = false;
+                Assert.False(await VBTCValidatorHeartbeatService.SendHeartbeatTransaction());
+
+                Globals.PortsOpened = true;
+                Assert.True(await VBTCValidatorHeartbeatService.SendHeartbeatTransaction());
+            }
+            finally { Globals.FrostFFIAvailable = priorLibrary; }
+        }
+
+        [Fact]
         public async Task ThePassThatFindsThePortsOpenAgain_CarriesOn()
         {
             var passes = 0;
