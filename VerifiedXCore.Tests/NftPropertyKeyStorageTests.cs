@@ -62,6 +62,8 @@ namespace VerifiedXCore.Tests
                 ["_id"] = "an id",
                 ["$type"] = "dollar",
                 ["_types"] = "plural",
+                ["_keysPrefixed"] = "a key named as the marker",
+                ["=color"] = "a key that starts as the prefix",
             };
             SmartContractMain.SmartContractData.SaveSmartContract(Nft("ordinary:1", new Dictionary<string, string> { ["color"] = "blue" }), null);
             SmartContractMain.SmartContractData.SaveSmartContract(Nft("awkward:1", awkward), null);
@@ -113,13 +115,40 @@ namespace VerifiedXCore.Tests
             raw.Insert(new BsonDocument
             {
                 ["_id"] = 1L, ["SmartContractUID"] = "old:1", ["Name"] = "old", ["Description"] = "d", ["MinterAddress"] = "xMinter", ["MinterName"] = "m",
-                ["Properties"] = new BsonDocument { ["_type"] = "System.Text.StringBuilder", ["color"] = "red" },
+                ["Properties"] = new BsonDocument
+                {
+                    ["_type"] = "System.Text.StringBuilder", ["__type"] = "two underscores", ["=color"] = "starts as the prefix",
+                    ["_keysPrefixed"] = "true", ["color"] = "red",
+                },
             });
             Reopen();
 
+            // Every key the row has is read as that key: nothing in it marks it as one written with prefixed keys.
             var row = Assert.Single(SmartContractMain.SmartContractData.GetSmartContractList()!);
-            Assert.Equal("System.Text.StringBuilder", row.Properties!["_type"]);
-            Assert.Equal("red", row.Properties["color"]);
+            Assert.Equal(new Dictionary<string, string>
+            {
+                ["_type"] = "System.Text.StringBuilder", ["__type"] = "two underscores", ["=color"] = "starts as the prefix",
+                ["_keysPrefixed"] = "true", ["color"] = "red",
+            }, row.Properties);
+
+            // And it stays whole through an update of the row.
+            row.IsPublished = true;
+            SmartContractMain.SmartContractData.UpdateSmartContract(row);
+            Reopen();
+            Assert.Equal(5, SmartContractMain.SmartContractData.GetSmartContract("old:1")!.Properties!.Count);
+            Assert.Equal("two underscores", SmartContractMain.SmartContractData.GetSmartContract("old:1")!.Properties!["__type"]);
+        }
+
+        [Fact]
+        public void MapWithATypeKey_IsStoredWithNoFieldOfThatName()
+        {
+            SmartContractMain.SmartContractData.SaveSmartContract(Nft("marked:1", new Dictionary<string, string> { ["_type"] = "x", ["color"] = "red" }), null);
+
+            var stored = DbContext.DB_Assets.GetCollection(DbContext.RSRV_ASSETS).FindAll().Single()["Properties"].AsDocument;
+
+            Assert.DoesNotContain("_type", stored.Keys);
+            Assert.True(stored["_keysPrefixed"].IsBoolean && stored["_keysPrefixed"].AsBoolean);
+            Assert.Equal(new[] { "=_type", "=color", "_keysPrefixed" }, stored.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray());
         }
 
         [Fact]
