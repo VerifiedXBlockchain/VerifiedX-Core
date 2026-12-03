@@ -56,6 +56,7 @@ namespace VerifiedXCore.Models
 		[Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
 		public string? VrfMix { get; set; }
 
+		[System.Text.Json.Serialization.JsonConverter(typeof(VerifiedXCore.Utilities.PeerReplyLimits.BlockTransactionList))]
 		[VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.BlockTransactions)]
 		public IList<Transaction> Transactions { get; set; }
 		//Methods

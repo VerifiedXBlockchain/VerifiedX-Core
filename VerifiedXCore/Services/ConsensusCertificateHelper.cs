@@ -64,22 +64,8 @@ namespace VerifiedXCore.Services
             var msg = ConsensusMessageFormatter.FormatAttestationV1(height, blockHash, winner, prevHash);
             var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
 
-            void MergeVerified(IEnumerable<CasterAttestation>? list)
-            {
-                if (list == null) return;
-                foreach (var a in list)
-                {
-                    if (string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature))
-                        continue;
-                    if (merged.ContainsKey(a.CasterAddress))
-                        continue;
-                    if (!attestorSet.Contains(a.CasterAddress))
-                        continue;
-                    if (!SignatureService.VerifySignature(a.CasterAddress, msg, a.Signature))
-                        continue;
-                    merged[a.CasterAddress] = a;
-                }
-            }
+            void MergeVerified(IEnumerable<CasterAttestation>? list) =>
+                ConsensusCertificateVerifier.CountAttestations(list, attestorSet, msg, need, merged);
 
             MergeVerified(ConsensusAttestationStore.GetForHeight(height));
             if (merged.Count >= need)
@@ -130,10 +116,15 @@ namespace VerifiedXCore.Services
 
             VreeElection.AttachRecord(block);
 
-            if (block.ConsensusCertificate != null && block.ConsensusCertificate.Attestations?.Count > 0)
+            // A certificate the block already carries is complete only for the attestations in it that count: its entries
+            // are not covered by the block's hash, and any number of them can come from made-up keys.
+            if (block.ConsensusCertificate?.Attestations?.Count > 0)
             {
-                var have = ConsensusCertificateVerifier.RequiredAttestationsForHeight(block.Height);
-                if (block.ConsensusCertificate.Attestations.Count >= have)
+                var have = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
+                var carried = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                ConsensusCertificateVerifier.CountAttestations(block.ConsensusCertificate.Attestations, ConsensusCertificateVerifier.AttestorSetFor(block),
+                    ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash), have, carried);
+                if (carried.Count >= have)
                     return true;
             }
 
@@ -215,7 +206,8 @@ namespace VerifiedXCore.Services
                 catch { }
             }
 
-            var needCount = ConsensusCertificateVerifier.RequiredAttestationsForHeight(block.Height);
+            var needCount = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
+            var attestors = ConsensusCertificateVerifier.AttestorSetFor(block);
             var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal)
             {
                 [acc.Address] = new CasterAttestation { CasterAddress = acc.Address, Signature = sig, Timestamp = TimeUtil.GetTime() }
@@ -236,18 +228,7 @@ namespace VerifiedXCore.Services
                         if (!resp.IsSuccessStatusCode)
                             continue;
                         var body = await resp.Content.ReadAsStringAsync();
-                        var list = JsonConvert.DeserializeObject<List<CasterAttestation>>(body);
-                        if (list == null)
-                            continue;
-                        foreach (var a in list)
-                        {
-                            if (string.IsNullOrEmpty(a.CasterAddress))
-                                continue;
-                            var m = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
-                            if (!SignatureService.VerifySignature(a.CasterAddress, m, a.Signature))
-                                continue;
-                            merged[a.CasterAddress] = a;
-                        }
+                        ConsensusCertificateVerifier.CountAttestations(JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestors, msg, needCount, merged);
                     }
                     catch { }
                 }
@@ -286,30 +267,17 @@ namespace VerifiedXCore.Services
                     || !ConsensusCertificateRules.SupportsConsensusCertificate(block.Version))
                     return;
 
-                var need = ConsensusCertificateVerifier.RequiredAttestationsForHeight(block.Height);
-                if (block.ConsensusCertificate?.Attestations?.Count >= need)
-                    return;
-
-                var attestorSet = ConsensusCertificateVerifier.AttestorSetForHeight(block.Height);
+                var need = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
+                var attestorSet = ConsensusCertificateVerifier.AttestorSetFor(block);
                 var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
                 var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
 
-                foreach (var a in block.ConsensusCertificate?.Attestations ?? new List<CasterAttestation>())
-                {
-                    if (string.IsNullOrEmpty(a.CasterAddress) || merged.ContainsKey(a.CasterAddress)) continue;
-                    if (!attestorSet.Contains(a.CasterAddress)) continue;
-                    if (!SignatureService.VerifySignature(a.CasterAddress, msg, a.Signature)) continue;
-                    merged[a.CasterAddress] = a;
-                }
+                // The carried certificate is complete only for the attestations in it that count, not for its length.
+                ConsensusCertificateVerifier.CountAttestations(block.ConsensusCertificate?.Attestations, attestorSet, msg, need, merged);
+                if (merged.Count >= need)
+                    return;
 
-                foreach (var a in ConsensusAttestationStore.GetForHeight(block.Height))
-                {
-                    if (merged.Count >= need) break;
-                    if (string.IsNullOrEmpty(a.CasterAddress) || merged.ContainsKey(a.CasterAddress)) continue;
-                    if (!attestorSet.Contains(a.CasterAddress)) continue;
-                    if (!SignatureService.VerifySignature(a.CasterAddress, msg, a.Signature)) continue;
-                    merged[a.CasterAddress] = a;
-                }
+                ConsensusCertificateVerifier.CountAttestations(ConsensusAttestationStore.GetForHeight(block.Height), attestorSet, msg, need, merged);
 
                 if (merged.Count < need)
                 {
@@ -325,16 +293,7 @@ namespace VerifiedXCore.Services
                             using var resp = await client.GetAsync(uri).WaitAsync(TimeSpan.FromSeconds(3));
                             if (!resp.IsSuccessStatusCode) continue;
                             var body = await resp.Content.ReadAsStringAsync();
-                            var list = JsonConvert.DeserializeObject<List<CasterAttestation>>(body);
-                            if (list == null) continue;
-                            foreach (var a in list)
-                            {
-                                if (merged.Count >= need) break;
-                                if (string.IsNullOrEmpty(a.CasterAddress) || merged.ContainsKey(a.CasterAddress)) continue;
-                                if (!attestorSet.Contains(a.CasterAddress)) continue;
-                                if (!SignatureService.VerifySignature(a.CasterAddress, msg, a.Signature)) continue;
-                                merged[a.CasterAddress] = a;
-                            }
+                            ConsensusCertificateVerifier.CountAttestations(JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestorSet, msg, need, merged);
                         }
                         catch { }
                     }

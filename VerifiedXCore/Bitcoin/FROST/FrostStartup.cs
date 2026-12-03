@@ -684,6 +684,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                             if (dkgRoomRefusal == FrostSessionStorage.DkgRoomFullReason && !string.IsNullOrEmpty(request.BodySignature)
                                 && FrostSessionStorage.LeaderBalanceRefusal(request.LeaderAddress) == null)
                                 dkgRoomRefusal = null;
+                            // Every re-key's place taken: judged again once the signature is checked, for a start whose leader
+                            // holds its vault's turn (read from committed state here), since it may take the place of one that
+                            // does not.
+                            if (dkgRoomRefusal == FrostSessionStorage.RekeyRoomFullReason && !string.IsNullOrEmpty(request.BodySignature)
+                                && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0))
+                                dkgRoomRefusal = null;
                             if (dkgRoomRefusal != null)
                             {
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -836,6 +842,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
                                 dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false)
                                     ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.DkgRoomFullReason : null);
+                            // Every re-key's place taken: a start by the leader holding its vault's turn takes the place of a
+                            // ceremony whose leader does not hold its own vault's turn, if there is one.
+                            else if (dkgLeaderRefusal == FrostSessionStorage.RekeyRoomFullReason && leaderSignedStart
+                                && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0))
+                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false)
+                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(FrostSessionStorage.DKGSessions.Values, dkgNow)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
                             if (dkgLeaderRefusal != null)
                             {
                                 LogUtility.Log($"[FROST] DKG start refused for leader {request.LeaderAddress} from {dkgSource}: {dkgLeaderRefusal}", "FrostStartup.DKGStart");
@@ -978,7 +990,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
                                     {
                                         context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSessionStorage.DkgRoomFullReason }));
+                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
                                         return;
                                     }
 
@@ -1026,7 +1038,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
                             {
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSessionStorage.DkgRoomFullReason }));
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
                                 return;
                             }
 
@@ -3838,55 +3850,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                 });
 
                 /// <summary>
-                /// POST /frost/backup/check — Lightweight probe to check if a backup already exists.
-                /// Used by the periodic smart re-broadcast to avoid sending full blobs unnecessarily.
+                /// POST /frost/backup/check — answers every caller that it holds no backup. Owners on older builds ask here
+                /// before their periodic re-broadcast and send the backup itself on this answer, so their copy is replaced
+                /// as before; owners on this build never ask. The route takes no signature, so it says nothing about what
+                /// this node keeps for whom.
                 /// </summary>
                 endpoints.MapPost("/frost/backup/check", async context =>
                 {
-                    try
-                    {
-                        using (var reader = new StreamReader(context.Request.Body))
-                        {
-                            var body = await reader.ReadToEndAsync();
-                            var request = JsonConvert.DeserializeObject<Newtonsoft.Json.Linq.JObject>(body);
-
-                            if (request == null)
-                            {
-                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { HasBackup = false, HashMatch = false }));
-                                return;
-                            }
-
-                            var ownerAddress = request["OwnerAddress"]?.ToString();
-                            var smartContractUID = request["SmartContractUID"]?.ToString();
-                            var plaintextHash = request["PlaintextHash"]?.ToString();
-
-                            if (string.IsNullOrEmpty(ownerAddress) || string.IsNullOrEmpty(smartContractUID))
-                            {
-                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { HasBackup = false, HashMatch = false }));
-                                return;
-                            }
-
-                            var existing = FrostPeerKeyBackup.GetBackup(ownerAddress, smartContractUID);
-                            var hasBackup = existing != null;
-                            var hashMatch = hasBackup && !string.IsNullOrEmpty(plaintextHash)
-                                && existing!.PlaintextHash == plaintextHash;
-
-                            context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                            {
-                                HasBackup = hasBackup,
-                                HashMatch = hashMatch
-                            }));
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        ErrorLogUtility.LogError($"Backup check error: {ex.Message}", "FrostStartup.BackupCheck");
-                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { HasBackup = false, HashMatch = false }));
-                    }
+                    context.Response.StatusCode = StatusCodes.Status200OK;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { HasBackup = false, HashMatch = false }));
                 });
 
                 #endregion
@@ -4306,16 +4279,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Returns true if finalization succeeded.
         /// </summary>
         /// <summary>
-        /// Settles the place a kept start took in a full room of creations (FrostSessionStorage.SettleDkgPlace) and says so.
-        /// False when there was none to take after all: the start's session is given up and the start refused.
+        /// Settles the place a kept start took in a full room of creations or re-keys (FrostSessionStorage.SettleDkgPlace) and
+        /// says so. False when there was none to take after all: the start's session is given up and the start refused.
         /// </summary>
         private static bool SettleDkgPlace(DKGSession? chosen, DKGSession kept, string leaderAddress)
         {
             var settled = FrostSessionStorage.SettleDkgPlace(chosen, kept, TimeUtil.GetTime(), out var gaveUp);
+            var room = string.IsNullOrEmpty(kept.RekeyOf) ? "creation's" : "re-key's";
+            var why = string.IsNullOrEmpty(kept.RekeyOf) ? "which holds less on chain for each place" : "whose leader does not hold its vault's turn";
             if (gaveUp != null)
-                LogUtility.Log($"[FROST] Every creation's place was taken: start {kept.SessionId} of {leaderAddress} takes the place of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, which holds less on chain for each place.", "FrostStartup.DKGStart");
+                LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} takes the place of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, {why}.", "FrostStartup.DKGStart");
             else if (!settled)
-                LogUtility.Log($"[FROST] Every creation's place was taken: start {kept.SessionId} of {leaderAddress} found none left to take and is refused.", "FrostStartup.DKGStart");
+                LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} found none left to take and is refused.", "FrostStartup.DKGStart");
             return settled;
         }
 

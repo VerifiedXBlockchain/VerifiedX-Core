@@ -145,6 +145,36 @@ namespace VerifiedXCore.Tests
             Assert.Equal("contract DKG participants", source);
         }
 
+        [Theory]
+        [InlineData("xAlpha")]     // the first of the participants repeated
+        [InlineData("xBravo")]     // the one that is not among the signers
+        [InlineData("xEcho")]
+        public void ResolveOrder_CountsARepeatedAddressOnce_AndAggregationSucceeds(string repeated)
+        {
+            var (_, pubkeyPackage) = RealDkg();
+            var snapshot = DkgParticipants.Append(repeated).Append(repeated).Append("").ToList();
+
+            var order = FrostMPCService.ResolveAggregationOrder(null, snapshot, pubkeyPackage, SignersWithoutBravo, out var source);
+
+            Assert.Equal("contract DKG participants", source);
+            Assert.Equal(DkgParticipants.OrderBy(a => a, StringComparer.Ordinal), order);
+            // With a participant unreachable, the signers still get the identifiers the DKG gave them.
+            Assert.Equal(FrostNative.SUCCESS, SignAndAggregate(SignersWithoutBravo, order));
+        }
+
+        [Fact]
+        public void ResolveOrder_ARepeatedAddressDoesNotHideAnExtraOne()
+        {
+            var (_, pubkeyPackage) = RealDkg();
+            // Five entries, as many as the key has shares, but only four of the participants and one repeated.
+            var snapshot = DkgParticipants.Take(4).Append(DkgParticipants[0]).ToList();
+
+            var order = FrostMPCService.ResolveAggregationOrder(null, snapshot, pubkeyPackage, SignersWithoutBravo, out var source);
+
+            Assert.Same(SignersWithoutBravo, order);
+            Assert.StartsWith("signer addresses", source);
+        }
+
         [Fact]
         public void ResolveOrder_KeepsTheSigners_WhenTheContractListDoesNotMatchTheDkg()
         {

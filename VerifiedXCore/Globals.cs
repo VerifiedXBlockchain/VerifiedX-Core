@@ -673,6 +673,15 @@ namespace VerifiedXCore
         public const long ReplacementRealSizeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a block certificate is judged by at most one entry for each committee member, and only until enough
+        /// have verified (ConsensusCertificateVerifier.CountAttestations), in block validation and in fork choice: a certificate
+        /// padded with entries for a member cost one signature check each.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CertificateCheckBoundHeight = long.MaxValue;
+        public const long CertificateCheckBoundTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a vault's retired keys are looked at with its current one while they still hold coins: a retired
         /// key too few of whose holders count to sign is marked stranded (BtcVaultKeys.CheckHealth), its coins stop backing the
         /// vault's vBTC (BtcAttestBalance.DepositBtc), and the vault takes no new bridge lock (BtcVaultKeys.StrandedLockRefusal).

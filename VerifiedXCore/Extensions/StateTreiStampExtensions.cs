@@ -5,7 +5,8 @@ using VerifiedXCore.Models;
 namespace VerifiedXCore.Extensions
 {
     /// <summary>
-    /// Typed overloads of the DbExtensions *Safe write methods for the two diff-tracked state treis.
+    /// Typed overloads of the DbExtensions *Safe write methods for the two diff-tracked state treis and the reserve
+    /// transaction rows.
     /// C# overload resolution prefers a non-generic method over a generic one, so EVERY existing
     /// and future call site that writes an AccountStateTrei or SmartContractStateTrei through the
     /// *Safe extensions automatically lands here and gets its <c>LastModifiedHeight</c> stamped
@@ -29,6 +30,22 @@ namespace VerifiedXCore.Extensions
         {
             entity.LastModifiedHeight = StateWriteContext.StampHeight;
             return entity;
+        }
+
+        private static ReserveTransactions Stamp(ReserveTransactions entity)
+        {
+            entity.LastModifiedHeight = StateWriteContext.StampHeight;
+            return entity;
+        }
+
+        private static IEnumerable<ReserveTransactions> Stamp(IEnumerable<ReserveTransactions> entities)
+        {
+            var h = StateWriteContext.StampHeight;
+            foreach (var e in entities)
+            {
+                e.LastModifiedHeight = h;
+                yield return e;
+            }
         }
 
         private static IEnumerable<AccountStateTrei> Stamp(IEnumerable<AccountStateTrei> entities)
@@ -130,5 +147,43 @@ namespace VerifiedXCore.Extensions
 
         public static Task<bool> UpsertSafeAsync(this ILiteCollection<SmartContractStateTrei> col, SmartContractStateTrei entity)
             => DbExtensions.UpsertSafeAsync<SmartContractStateTrei>(col, Stamp(entity));
+
+        // ── ReserveTransactions (rows are never deleted one at a time, so no deletion records) ──
+
+        public static BsonValue InsertSafe(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
+            => DbExtensions.InsertSafe<ReserveTransactions>(col, Stamp(entity));
+
+        public static int InsertSafe(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities)
+            => DbExtensions.InsertSafe<ReserveTransactions>(col, Stamp(entities));
+
+        public static int InsertBulkSafe(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities, int batchSize = 5000)
+            => DbExtensions.InsertBulkSafe<ReserveTransactions>(col, Stamp(entities), batchSize);
+
+        public static bool UpdateSafe(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
+            => DbExtensions.UpdateSafe<ReserveTransactions>(col, Stamp(entity));
+
+        public static int UpdateSafe(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities)
+            => DbExtensions.UpdateSafe<ReserveTransactions>(col, Stamp(entities));
+
+        public static bool UpsertSafe(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
+            => DbExtensions.UpsertSafe<ReserveTransactions>(col, Stamp(entity));
+
+        public static Task<BsonValue> InsertSafeAsync(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
+            => DbExtensions.InsertSafeAsync<ReserveTransactions>(col, Stamp(entity));
+
+        public static Task<int> InsertSafeAsync(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities)
+            => DbExtensions.InsertSafeAsync<ReserveTransactions>(col, Stamp(entities));
+
+        public static Task<int> InsertBulkSafeAsync(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities, int batchSize = 5000)
+            => DbExtensions.InsertBulkSafeAsync<ReserveTransactions>(col, Stamp(entities), batchSize);
+
+        public static Task<bool> UpdateSafeAsync(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
+            => DbExtensions.UpdateSafeAsync<ReserveTransactions>(col, Stamp(entity));
+
+        public static Task<int> UpdateSafeAsync(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities)
+            => DbExtensions.UpdateSafeAsync<ReserveTransactions>(col, Stamp(entities));
+
+        public static Task<bool> UpsertSafeAsync(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
+            => DbExtensions.UpsertSafeAsync<ReserveTransactions>(col, Stamp(entity));
     }
 }

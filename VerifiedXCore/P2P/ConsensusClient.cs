@@ -129,7 +129,7 @@ namespace VerifiedXCore.P2P
                 if (!IsConnectingDict.TryAdd(IPAddress, true))
                     return Globals.Nodes[IPAddress].IsConnected;
 
-                var hubConnection = new HubConnectionBuilder()                
+                var hubConnection = new HubConnectionBuilder().WithBoundedReplies()                
                 .WithUrl(url, options => {
                     options.Headers.Add("address", address);
                     options.Headers.Add("time", time);

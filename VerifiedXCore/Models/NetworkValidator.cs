@@ -584,8 +584,7 @@ namespace VerifiedXCore.Models
                 if (kvp.Key == Globals.ValidatorAddress)
                     continue;
 
-                var ip = kvp.Value.IPAddress?.Replace("::ffff:", "");
-                if (string.IsNullOrEmpty(ip))
+                if (!TryGetLivenessTarget(kvp.Value.IPAddress, out var ip))
                 {
                     toRemove.Add(kvp.Key);
                     continue;
@@ -642,26 +641,41 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>
+        /// The address a liveness check dials for a validator: true when the advertised text is an IPv4 address and
+        /// nothing else (<see cref="InputValidationHelper.TryGetPeerIP"/>) and that address is a public one
+        /// (<see cref="InputValidationHelper.ValidateValidatorIPAddress"/>, the rule validator addresses already meet for
+        /// FROST): never this machine, a private or link-local network, or an unspecified, multicast or reserved
+        /// address. The same on every network.
+        /// </summary>
+        internal static bool TryGetLivenessTarget(string? ipAddress, out string ip)
+        {
+            if (!InputValidationHelper.TryGetPeerIP(ipAddress, out ip))
+                return false;
+            if (LivenessDialsLocalAddressesForTests || InputValidationHelper.ValidateValidatorIPAddress(ip, out _))
+                return true;
+            ip = "";
+            return false;
+        }
+
+        /// <summary>Tests only: liveness checks also dial a test's own listener on this machine.</summary>
+        internal static bool LivenessDialsLocalAddressesForTests;
+
+        /// <summary>
         /// Perform a single-validator liveness + version check. Returns true if the validator
         /// is reachable and running a compatible version. Used by P2P gossip to gate new additions.
         /// </summary>
         public static async Task<bool> CheckValidatorLiveness(string ipAddress)
         {
-            if (!InputValidationHelper.TryGetPeerIP(ipAddress, out var ip))
+            if (!TryGetLivenessTarget(ipAddress, out var ip))
                 return false;
 
             try
             {
-                using var client = VerifiedXCore.Utilities.NodeHttp.NewClient();
-                client.Timeout = TimeSpan.FromSeconds(3);
-                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
                 var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetWalletVersion";
-                var resp = await client.GetAsync(uri, cts.Token);
-
-                if (!resp.IsSuccessStatusCode)
+                var peerVersion = await VerifiedXCore.Utilities.NodeHttp.GetForShortReplyAsync(uri, timeout: TimeSpan.FromMilliseconds(1500));
+                if (peerVersion == null)
                     return false;
 
-                var peerVersion = await resp.Content.ReadAsStringAsync();
                 if (!string.IsNullOrEmpty(peerVersion))
                 {
                     var cleanVersion = peerVersion.Trim().Trim('"');
