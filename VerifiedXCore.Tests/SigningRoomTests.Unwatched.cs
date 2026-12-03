@@ -359,6 +359,49 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ACeremonyOpenedBeforeTheRule_GetsNoShareAtRoundTwo()
+        {
+            var legacy = await LegacyVaultWithAWithdrawal();
+            // A session this validator kept under the earlier rules (as a node not yet upgraded did).
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true;
+            var start = await Taken(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false));
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
+
+            var (code, body) = await Round2(start, Minter);
+            Assert.True(code == HttpStatusCode.Conflict, $"{(int)code} {body}");
+            Assert.Contains(NotWatched, body);
+            Assert.False(FrostSessionStorage.SigningSessions[start.SessionId].NonceConsumed);
+            Assert.Empty(FrostSessionStorage.SigningSessions[start.SessionId].Round2Shares);
+        }
+
+        [Fact]
+        public void WhetherAVaultIsWatched_UnreadAsAnswer_RefusesIt()
+        {
+            var store = VerifiedXCore.Data.DbContext.DB_BtcAttest;
+            try
+            {
+                VerifiedXCore.Data.DbContext.DB_BtcAttest = null!;
+                Assert.Contains("could not be read", FrostSigningAuthorization.UnwatchedVaultRefusal("any-vault"));
+            }
+            finally { VerifiedXCore.Data.DbContext.DB_BtcAttest = store; }
+        }
+
+        [Fact]
+        public async Task TheRawWithdrawalBuilders_BuildNothingForAnUnwatchedVault()
+        {
+            var legacy = await LegacyVaultWithAWithdrawal();
+            var api = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+            var prepared = Newtonsoft.Json.Linq.JObject.Parse(await api.PrepareCompleteWithdrawalRaw(new VerifiedXCore.Bitcoin.Controllers.PrepareCompleteWithdrawalRawPayload
+                { OwnerAddress = Minter.Address, SmartContractUID = legacy.Uid, WithdrawalRequestHash = legacy.Request }));
+            Assert.False((bool)prepared["Success"]!);
+            Assert.Contains(NotWatched, (string)prepared["Message"]!);
+            var raw = Newtonsoft.Json.Linq.JObject.Parse(await api.GetRawCompleteWithdrawalTxData(new VerifiedXCore.Bitcoin.Controllers.RawCompleteWithdrawalTxPayload
+                { SmartContractUID = legacy.Uid, FromAddress = Minter.Address, WithdrawalRequestHash = legacy.Request, BTCTransactionHash = new string('e', 64), Amount = 0.0005M, BTCDestination = BtcDest }));
+            Assert.False((bool)raw["Success"]!);
+            Assert.Contains(NotWatched, (string)raw["Message"]!);
+        }
+
+        [Fact]
         public async Task AWatchedVaultsPinnedWithdrawal_IsStillSignedThroughRoundTwo()
         {
             await Start();

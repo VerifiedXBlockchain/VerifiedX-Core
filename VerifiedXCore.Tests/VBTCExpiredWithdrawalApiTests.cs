@@ -12,7 +12,6 @@ using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 using VerifiedXCore.Bitcoin.FROST;
-using VerifiedXCore.Bitcoin.FROST.Models;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -45,6 +44,7 @@ namespace VerifiedXCore.Tests
 
         public VBTCExpiredWithdrawalApiTests()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the vault is unwatched; the answers behind its refusal are under test
             _tempRoot = Path.Combine(Path.GetTempPath(), $"vbtcexpired_test_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             _priorCustomPath = Globals.CustomPath;
@@ -71,6 +71,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             try { DbContext.CloseDB(); } catch { }
             Globals.WithdrawalEscrowHeight = _priorEscrowHeight;
             Globals.LastBlock = _priorLastBlock;
@@ -121,12 +122,7 @@ namespace VerifiedXCore.Tests
         public async Task CompleteWithdrawal_Unpayable_AnswersBeforeAnyCeremony()
         {
             // No validator registry in this test: without the early answer this fails on "No active validators".
-            // The vault here is one the chain does not watch; the answer behind its refusal is the one under test.
-            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true;
-            (bool Success, string VfxTx, string BtcTx, string Error, FrostCeremonyOutcome? Ceremony) answer;
-            try { answer = await VBTCService.CompleteWithdrawal(Vault, RequestHash); }
-            finally { FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false; }
-            var (success, _, _, error, ceremony) = answer;
+            var (success, _, _, error, ceremony) = await VBTCService.CompleteWithdrawal(Vault, RequestHash);
 
             Assert.False(success);
             Assert.StartsWith(VBTCService.UnpayableWithdrawalMarker, error);
