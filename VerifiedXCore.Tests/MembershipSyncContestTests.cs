@@ -119,6 +119,40 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void AMadeUpRecordFromOnePeer_DoesNotContestTheRecordTheOthersHold()
+        {
+            TipAt(Effective + 50);
+            var record = Successor(Effective);
+            var junk = new CasterMembershipRecord { RecordSeq = HeadSeq + 1, RecordHash = "junk", PrevRecordHash = _head.RecordHash };
+            var responses = new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", record), From("10.0.0.3", junk) };
+
+            Assert.Null(CasterDiscoveryService.ContestedSeq(HeadSeq, responses));
+            Assert.Equal(1, CasterDiscoveryService.AdoptResponses(HeadSeq, responses));
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        [Fact]
+        public void ARecordSignedByKeysOffTheCommittee_DoesNotContestTheRecordTheOthersHold()
+        {
+            TipAt(Effective + 50);
+            var record = Successor(Effective);
+            var forged = Successor(Effective, demoted: 1);
+            forged.Signatures.Clear();
+            var payload = CasterMembershipStore.CanonicalPayload(forged);
+            for (var i = 0; i < 2; i++)
+            {
+                var key = new PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                forged.Signatures.Add(new RecordSignature { SignerAddress = AccountData.GetHumanAddress(pub), Signature = SignatureService.CreateSignature(payload, key, pub) });
+            }
+            var responses = new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", record), From("10.0.0.3", forged), From("10.0.0.4", record) };
+
+            Assert.Null(CasterDiscoveryService.ContestedSeq(HeadSeq, responses));
+            Assert.Equal(1, CasterDiscoveryService.AdoptResponses(HeadSeq, responses));
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        [Fact]
         public void ADisagreementAtOrBelowOurHead_IsNotAContest()
         {
             var sibling = new CasterMembershipRecord { RecordSeq = HeadSeq, RecordHash = "sibling" };
