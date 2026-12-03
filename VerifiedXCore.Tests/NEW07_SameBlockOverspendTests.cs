@@ -558,6 +558,23 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void ATransactionRefusedOnOneOfItsDebits_ChangesNoTotal_EvenWhereNoBalanceIsKnown()
+        {
+            // No balance is known, so nothing is refused before the totals are worked out. Each burn debits its fee in
+            // VFX and its amount in the token; the second burn's token total is past the largest decimal.
+            var state = new SameBlockDebitGuard.State(_ => null) { BlockHeight = null };
+            Assert.True(SameBlockDebitGuard.TryRegister(TokenBurn(OverHalf, 0), state).Ok);
+            var spent = state.Spent.ToDictionary(e => e.Key, e => e.Value);
+            var count = state.Count.ToDictionary(e => e.Key, e => e.Value);
+            Assert.Equal(2, spent.Count); // the fee and the token
+
+            Assert.False(SameBlockDebitGuard.TryRegister(TokenBurn(OverHalf, 1), state).Ok);
+
+            Assert.Equal(spent, state.Spent);
+            Assert.Equal(count, state.Count);
+        }
+
+        [Fact]
         public void ARefusedTransaction_LeavesNoneOfItsDebitsBehind()
         {
             HolderHoldsTheLargestBalance();
