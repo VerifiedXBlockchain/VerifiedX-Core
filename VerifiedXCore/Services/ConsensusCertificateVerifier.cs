@@ -60,6 +60,28 @@ namespace VerifiedXCore.Services
             return AttestorSetForHeight(block.Height);
         }
 
+        /// <summary>
+        /// Adds to <paramref name="counted"/> the attestations of one list (a certificate, a peer's answer, the local store)
+        /// that count: an attestor's, named once, with a signature over <paramref name="message"/> that verifies. Only an
+        /// attestor's first entry in the list is looked at, and the list is read only until <paramref name="need"/> are
+        /// counted, so a list costs at most one signature check per attestor however long it is. A list is not trusted for
+        /// its length: entries from made-up keys, repeats and empty entries count for nothing and cost nothing.
+        /// </summary>
+        public static void CountAttestations(IEnumerable<CasterAttestation>? list, HashSet<string> attestors, string message, int need,
+            IDictionary<string, CasterAttestation> counted)
+        {
+            if (list == null) return;
+            var looked = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var a in list)
+            {
+                if (counted.Count >= need) return;
+                if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)) continue;
+                if (counted.ContainsKey(a.CasterAddress) || !attestors.Contains(a.CasterAddress) || !looked.Add(a.CasterAddress)) continue;
+                if (SignatureService.VerifySignature(a.CasterAddress, message, a.Signature))
+                    counted[a.CasterAddress] = a;
+            }
+        }
+
         /// <summary>The attestations this block needs, for the attestors of <see cref="AttestorSetFor"/>.</summary>
         public static int RequiredAttestationsFor(Block block) =>
             VreeElection.CarriedCommittee(block) is { } carried ? ConsensusQuorum.Required(carried.Count) : RequiredAttestationsForHeight(block.Height);
@@ -112,6 +134,16 @@ namespace VerifiedXCore.Services
 
             if (cert.Attestations == null)
                 return false;
+
+            // From the height: one signature check per committee member at most, stopping once enough have verified. Before
+            // it, every entry naming a member was checked, so a copy padded with that member's name cost a check per entry.
+            if (block.Height >= Globals.CertificateCheckBoundHeight)
+            {
+                var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                CountAttestations(cert.Attestations, casterSet,
+                    ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash), need, counted);
+                return counted.Count >= need;
+            }
 
             foreach (var a in cert.Attestations)
             {

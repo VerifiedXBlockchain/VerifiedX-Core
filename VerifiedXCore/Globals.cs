@@ -673,6 +673,15 @@ namespace VerifiedXCore
         public const long ReplacementRealSizeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a block certificate is judged by at most one entry for each committee member, and only until enough
+        /// have verified (ConsensusCertificateVerifier.CountAttestations), in block validation and in fork choice: a certificate
+        /// padded with entries for a member cost one signature check each.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CertificateCheckBoundHeight = long.MaxValue;
+        public const long CertificateCheckBoundTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a block may not carry a transaction whose Data starts or ends with whitespace (admission refuses one
         /// at any height): the block store trimmed text before the store kept it as given, so such a block failed its hash on every
         /// node that took it from a peer's store.

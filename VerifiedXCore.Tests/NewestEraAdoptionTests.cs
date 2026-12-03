@@ -168,6 +168,12 @@ namespace VerifiedXCore.Tests
             var b = SignedGenesis(2_000);
             b.ChangedAddress = "another-restart";
             b.RecordHash = CasterMembershipStore.ComputeRecordHash(b);
+            // Signed again over what it now says: a contest is between records that verify.
+            var payload = CasterMembershipStore.CanonicalPayload(b);
+            b.Signatures = _seedSigners
+                .Select(s => new RecordSignature { SignerAddress = s.Address, Signature = SignatureService.CreateSignature(payload, s.Key, s.Pub) })
+                .ToList();
+            Assert.True(CasterMembershipStore.ValidateSuccessor(null, b, out var why), why);
             var responses = new List<(string Ip, long HeadSeq, List<CasterMembershipRecord> Records)>
             {
                 (OldEraPeer, 0, new List<CasterMembershipRecord> { a }),
