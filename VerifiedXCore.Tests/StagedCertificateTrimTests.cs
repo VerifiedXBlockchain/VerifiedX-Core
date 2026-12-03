@@ -51,6 +51,21 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void AnEntryLongerThanAnAddressOrASignatureCanBe_IsCut()
+        {
+            var entries = Real();
+            entries.Add(new CasterAttestation { CasterAddress = "xStranger", Signature = new string('s', 20_000_000) });
+            entries.Add(new CasterAttestation { CasterAddress = new string('a', 20_000_000), Signature = "s" });
+            var block = BlockWith(entries);
+
+            Assert.True(BlockStaging.Stage(block, "10.0.0.9"));
+
+            var staged = Staged(block.Hash)!;
+            Assert.Equal(Real().Select(a => a.CasterAddress), staged.ConsensusCertificate!.Attestations.Select(a => a.CasterAddress));
+            Assert.True(CertificateBytes(staged) < 4 * 1024);
+        }
+
+        [Fact]
         public void RepeatsAndStrangersBeyondTheLimit_AreCut_AndAnHonestCertificateIsLeftAsItIs()
         {
             var entries = Real();
