@@ -2174,6 +2174,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, string.Empty, string.Empty, $"Withdrawal request already completed: {withdrawalRequestHash}", null);
                 }
 
+                // The signers refuse a frozen vault's request that took no escrow; no ceremony is started for it. A row this
+                // node does not hold says nothing of its escrow and is left to the signers, who hold it.
+                if (!isTransientRequest && FROST.FrostSigningAuthorization.FrozenWithoutEscrow(withdrawalRequest, scUID) is { } frozen)
+                {
+                    SCLogUtility.Log($"Withdrawal {withdrawalRequestHash} on {scUID} is not signed: {frozen}", "VBTCService.CompleteWithdrawal()");
+                    return (false, string.Empty, string.Empty, frozen, null);
+                }
+
                 await FROST.FrostSigningAuthorization.WaitForRequestToSettleAsync(withdrawalRequest.RequestBlockHeight);
 
                 // Reclaim deferral (VbtcWithdrawalConcurrencyHeight): this withdrawal's tx took back coins of a
