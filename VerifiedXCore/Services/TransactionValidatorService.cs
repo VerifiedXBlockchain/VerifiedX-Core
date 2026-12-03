@@ -427,7 +427,7 @@ namespace VerifiedXCore.Services
             // Only from the recording height (no vault is watched before it): both read the transaction's data first and
             // refuse what they cannot read, which older builds did not do for historical blocks (fourth review, round 4).
             var watchedWithdrawalRefusal = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
-                ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.Refusal(txRequest) ?? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(txRequest)
+                ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.Refusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) ?? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(txRequest)
                 : null;
             if (watchedWithdrawalRefusal != null)
                 return (false, watchedWithdrawalRefusal);

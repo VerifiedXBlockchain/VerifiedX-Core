@@ -68,7 +68,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// transaction it would pin, and <paramref name="isRelease"/> which of the two it is (one transaction type, two
         /// functions: both fix one more Bitcoin transaction on the withdrawal's own coins, at its requester's wish).
         /// </summary>
-        private static string? FeeBumpRefusal(Transaction tx, out VaultWithdrawalRow? row, out BtcCanonicalTx? replacement, out long feeRate, out bool isRelease, LiteDatabase? db = null)
+        private static string? FeeBumpRefusal(Transaction tx, long vfxHeight, out VaultWithdrawalRow? row, out BtcCanonicalTx? replacement, out long feeRate, out bool isRelease, LiteDatabase? db = null)
         {
             row = null;
             replacement = null;
@@ -123,14 +123,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Its fee comes out of the refund.
                 if (replacement.FeeSats > row.AmountSats)
                     return $"At {feeRate} sat/vB the release costs {replacement.FeeSats} sats of Bitcoin fee, more than the {row.AmountSats} sats the withdrawal is for; the fee is taken out of the refund.";
-                return null;
+                return OutbidRefusal(replacement, live, feeRate, vfxHeight);
             }
 
             if (live.Any(p => p.IsRelease))
                 return "This withdrawal is being released back to the vault; its payment is not raised any more. A release at a higher fee rate is accepted.";
             replacement = BtcCanonicalWithdrawal.BuildReplacement(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), feeRate, newest.Inputs, row.Ref, out var reason, db);
             if (replacement == null) return $"The replacement cannot be built: {reason}.";
-            return null;
+            return OutbidRefusal(replacement, live, feeRate, vfxHeight);
+        }
+
+        /// <summary>
+        /// Why <paramref name="replacement"/> is not fixed in place of the withdrawal's live transactions, or null: from
+        /// <see cref="Globals.ReplacementRealSizeHeight"/> it pays a higher rate than each by real signed sizes. A release
+        /// returns everything to the vault in one output, and is larger than a payment with one small output: at a named
+        /// rate above the payment's it could pay less per byte, Bitcoin kept the payment, and the release still took one of
+        /// the withdrawal's release slots. Each live one, not only the newest: whichever of them Bitcoin holds is replaced.
+        /// </summary>
+        private static string? OutbidRefusal(BtcCanonicalTx replacement, List<VaultPin> live, long feeRate, long vfxHeight)
+        {
+            if (BtcCanonicalWithdrawal.NotOutbid(replacement, live, vfxHeight) is not { } kept) return null;
+            // The rate named is the one that outbids every live transaction, not only the first found short of it.
+            var needed = live.Where(p => !BtcCanonicalWithdrawal.Outbids(replacement, p)).Max(p => BtcCanonicalWithdrawal.LowestOutbiddingRate(replacement, p));
+            return $"At {feeRate} sat/vB this transaction pays less per byte on Bitcoin than the withdrawal's transaction {kept.Txid}, which is smaller; Bitcoin nodes would keep that one. Name at least {needed} sat/vB.";
         }
 
         /// <summary>
@@ -141,7 +156,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             try
             {
-                var refusal = FeeBumpRefusal(tx, out var row, out var replacement, out var feeRate, out var isRelease, db);
+                var refusal = FeeBumpRefusal(tx, vfxHeight, out var row, out var replacement, out var feeRate, out var isRelease, db);
                 if (refusal != null || row == null || replacement == null)
                 {
                     ErrorLogUtility.LogError($"Fee bump {tx.Hash} was mined but changed nothing: {refusal}", "BtcWithdrawals.ApplyFeeBump()");
