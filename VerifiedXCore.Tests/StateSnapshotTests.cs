@@ -829,8 +829,9 @@ namespace VerifiedXCore.Tests
             var before = raw.FindAll().OrderBy(d => d["Hash"].AsString).Select(d => d.ToString()).ToList();
             var rolled = StateSnapshotService.GetSlots().Single(x => x.Height == 70);
 
+            // As a restore does: the live table is emptied, then the slot is copied back by the node's own restore.
             raw.DeleteAll();
-            _snap.GetCollection($"s{rolled.SlotId}_rsrvtx").FindAll().ToList().ForEach(d => raw.Insert(d));
+            Assert.True(StateSnapshotService.RestoreSlotToLive(rolled.SlotId));
 
             Assert.Equal(29, before.Count);
             Assert.Equal(before, raw.FindAll().OrderBy(d => d["Hash"].AsString).Select(d => d.ToString()).ToList());
