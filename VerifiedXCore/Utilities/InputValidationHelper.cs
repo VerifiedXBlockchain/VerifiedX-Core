@@ -32,6 +32,10 @@ namespace VerifiedXCore.Utilities
         // HAL-20 Fix: Block validation configuration
         public const int MAX_TIMESTAMP_DRIFT_SECONDS = 300; // 5 minutes
         public const int RECENT_BLOCKS_CACHE_RETENTION_SECONDS = 600; // 10 minutes
+        /// <summary>A block hash is a SHA-256 in hex; a block carrying a longer one is refused before its hash is remembered.</summary>
+        public const int MAX_BLOCK_HASH_LENGTH = 64;
+        /// <summary>The most block hashes remembered at once. A full cache remembers no more until entries expire.</summary>
+        public const int MAX_RECENT_BLOCKS = 4096;
         
         #endregion
 
@@ -41,6 +45,9 @@ namespace VerifiedXCore.Utilities
         private static readonly ConcurrentDictionary<string, long> _recentlySeenBlocks = new ConcurrentDictionary<string, long>();
         private static readonly object _cacheCleanupLock = new object();
         private static DateTime _lastCacheCleanup = DateTime.UtcNow;
+
+        internal static int RecentlySeenBlockCount => _recentlySeenBlocks.Count;
+        internal static void ClearRecentlySeenBlocksForTests() => _recentlySeenBlocks.Clear();
         
         #endregion
 
@@ -170,6 +177,14 @@ namespace VerifiedXCore.Utilities
                     return result;
                 }
 
+                if (block.Hash != null && block.Hash.Length > MAX_BLOCK_HASH_LENGTH)
+                {
+                    result.IsValid = false;
+                    result.ErrorMessage = $"Block hash is {block.Hash.Length} characters, longer than a block hash is";
+                    ErrorLogUtility.LogError($"HAL-20 Security: {result.ErrorMessage} from {sourceIP}", "InputValidationHelper.ValidateBlockHeaders()");
+                    return result;
+                }
+
                 // 2. Timestamp drift validation
                 var currentTime = TimeUtil.GetTime();
                 var timeDrift = Math.Abs(currentTime - block.Timestamp);
@@ -281,6 +296,13 @@ namespace VerifiedXCore.Utilities
             if (string.IsNullOrWhiteSpace(blockHash))
                 return;
 
+            if (_recentlySeenBlocks.Count >= MAX_RECENT_BLOCKS)
+            {
+                RemoveExpiredRecentlySeenBlocks();
+                if (_recentlySeenBlocks.Count >= MAX_RECENT_BLOCKS)
+                    return;
+            }
+
             var currentTime = TimeUtil.GetTime();
             _recentlySeenBlocks.TryAdd(blockHash, currentTime);
         }
@@ -299,6 +321,11 @@ namespace VerifiedXCore.Utilities
                 _lastCacheCleanup = DateTime.UtcNow;
             }
 
+            RemoveExpiredRecentlySeenBlocks();
+        }
+
+        private static void RemoveExpiredRecentlySeenBlocks()
+        {
             var currentTime = TimeUtil.GetTime();
             var expiredKeys = _recentlySeenBlocks
                 .Where(kvp => currentTime - kvp.Value > RECENT_BLOCKS_CACHE_RETENTION_SECONDS)
