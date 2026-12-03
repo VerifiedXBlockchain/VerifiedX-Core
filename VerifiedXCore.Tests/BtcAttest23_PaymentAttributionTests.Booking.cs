@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
     /// but only while its requester still holds what it asked for, and a requester who moved its vBTC first kept both.
     /// From OrphanedPaymentBookingHeight a booking carries the requester's own signed request, and as many of the paying
     /// key's holders' word that they signed the payment for it as the key signs with, and books the payment against that
-    /// requester whatever it holds now. Through VerifyTX, UpdateTreis and the carry.
+    /// requester while it holds what the request asks for, never below zero. Through VerifyTX, UpdateTreis and the carry.
     /// </summary>
     public partial class BtcAttest23_PaymentAttributionTests
     {
@@ -75,8 +75,13 @@ namespace VerifiedXCore.Tests
             return (vault.Uid, request, txid);
         }
 
+        /// <summary>
+        /// A booking debits its requester as a request mined now would, and never below zero: while the requester holds less
+        /// than the request, the booking is refused, and the payment stays made for nothing, the owner's to carry, as before
+        /// booking existed. Once the requester holds it, the same booking is accepted and debited.
+        /// </summary>
         [Fact]
-        public async Task APaymentForARequestARewindRemoved_IsBookedAgainstItsRequester_WhateverItHoldsNow()
+        public async Task ABooking_IsRefusedWhileItsRequesterHoldsLessThanTheRequest_AndBookedOnceItHoldsIt()
         {
             var prior = Globals.OrphanedPaymentBookingHeight;
             try
@@ -84,6 +89,7 @@ namespace VerifiedXCore.Tests
                 var (vault, request, txid) = await APaymentForARequestTheRequesterNoLongerAffords();
                 var booking = BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3)));
                 Assert.Equal(0M, await Spendable(vault, _holder));
+                var ownerBefore = await Spendable(vault, Minter);
 
                 // Before the height: refused, and the owner carries the payment as before.
                 Globals.OrphanedPaymentBookingHeight = Tip + 2;
@@ -91,8 +97,25 @@ namespace VerifiedXCore.Tests
                 Assert.False(ok);
                 Assert.Contains("not accepted before their height", why);
 
-                // From it: booked. The request stands, settled by that payment; its requester is debited below what it holds.
+                // From it, with the requester holding nothing: refused by validation, and a block that carries it anyway
+                // books nothing. The payment stays made for nothing and nobody's position goes below zero.
                 Globals.OrphanedPaymentBookingHeight = Tip + 1;
+                (ok, why) = await Verify(booking, Tip + 1);
+                Assert.False(ok);
+                Assert.Contains("less than the 0.0003 it asks for", why);
+                await Apply(Tip + 1, booking);
+                Assert.Null(BtcAttestStore.Payment(txid, vault)!.ClaimedByRef);
+                Assert.Null(BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, vault)));
+                Assert.Null(VBTCWithdrawalRequest.GetByTransactionHash(request.Hash, vault));
+                Assert.Equal(0M, await Spendable(vault, _holder));
+                Assert.Equal(ownerBefore, await Spendable(vault, Minter));
+
+                // Holding some of it is not enough either.
+                await Mine(Transfer(vault, 0.0002M));
+                Assert.Contains("less than the 0.0003 it asks for", (await Verify(booking, Tip + 1)).Why);
+
+                // Holding all of it: booked. The request stands, settled by that payment, and its requester is debited.
+                await Mine(Transfer(vault, 0.0002M));
                 await Mine(booking);
                 var row = Row(request, vault);
                 Assert.Equal(VaultWithdrawalState.Settled, row.State);
@@ -100,9 +123,6 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VBTCWithdrawalStatus.Completed, Request(request, vault).Status);
                 Assert.Equal(row.Ref, BtcAttestStore.Payment(txid, vault)!.ClaimedByRef);
                 Assert.Equal(_holder.Address, row.Requester);
-
-                // What it receives on the vault from now on pays that debit off first.
-                await Mine(Transfer(vault, 0.0004M));
                 Assert.Equal(0.0001M, await Spendable(vault, _holder));
 
                 // Once: the request itself is refused now, and so is a second booking of it or of the payment.
@@ -110,6 +130,136 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("is already on this chain", (await Verify(BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3))), Tip + 1)).Item2);
             }
             finally { Globals.OrphanedPaymentBookingHeight = prior; }
+        }
+
+        /// <summary>
+        /// A booking's debit counts with the block's other debits of its requester: validated alone against the state before
+        /// the block, a booking and a transfer away that together take more than the requester holds do not share a block,
+        /// in either order. And a booking is judged again against the state it lands on: it books nothing when an earlier
+        /// transaction of the block left the requester holding less.
+        /// </summary>
+        [Fact]
+        public async Task ABooking_AndAnotherDebitOfItsRequester_CannotTogetherTakeMoreThanItHolds_InOneBlock()
+        {
+            var prior = Globals.OrphanedPaymentBookingHeight;
+            try
+            {
+                var (vault, request, txid) = await APaymentForARequestTheRequesterNoLongerAffords();
+                Globals.OrphanedPaymentBookingHeight = Tip + 1;
+                await Mine(Transfer(vault, 0.0004M));
+                var booking = BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3)));
+                var moveAway = TransferBack(vault, 0.0002M);
+                Assert.True((await Verify(booking, Tip + 1)).Ok);
+                Assert.True((await Verify(moveAway, Tip + 1)).Ok);
+
+                // Block validation's running debits refuse the second of the two, whichever comes first.
+                foreach (var (first, second) in new[] { (booking, moveAway), (moveAway, booking) })
+                {
+                    var block = new SameBlockDebitGuard.State { BlockHeight = Tip + 1 };
+                    Assert.True(SameBlockDebitGuard.TryRegister(first, block).Ok);
+                    var (ok, why) = SameBlockDebitGuard.TryRegister(second, block);
+                    Assert.False(ok);
+                    Assert.StartsWith(SameBlockDebitGuard.ReasonPrefix, why);
+                }
+                // Each alone is within what the requester holds.
+                Assert.True(SameBlockDebitGuard.TryRegister(booking, new SameBlockDebitGuard.State { BlockHeight = Tip + 1 }).Ok);
+
+                // The debit is read from the request as the booking rule reads it, whatever shape the requester signed: here
+                // its vault's part is in Inputs while its ContractUID names another vault.
+                var oddShape = SignedBy(_holder, _holder.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    new { Function = "VBTCWithdrawalRequest()", ContractUID = "another-vault", Inputs = new[] { new { SCUID = vault, Amount = 0.0003M } }, BTCAddress = BtcDest, Amount = 0.0003M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") });
+                var oddBlock = new SameBlockDebitGuard.State { BlockHeight = Tip + 1 };
+                Assert.True(SameBlockDebitGuard.TryRegister(BtcPaymentBooking.Create(oddShape, vault, txid), oddBlock).Ok);
+                Assert.StartsWith(SameBlockDebitGuard.ReasonPrefix, SameBlockDebitGuard.TryRegister(moveAway, oddBlock).Reason);
+
+                // Applied after the transfer, the booking books nothing.
+                await Apply(Tip + 1, moveAway, booking);
+                Assert.Null(BtcAttestStore.Payment(txid, vault)!.ClaimedByRef);
+                Assert.Null(BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, vault)));
+                Assert.Equal(0.0002M, await Spendable(vault, _holder));
+            }
+            finally { Globals.OrphanedPaymentBookingHeight = prior; }
+        }
+
+        /// <summary>
+        /// The vault's owner as requester is judged by its own figure, the attested deposit plus its owner ledger, as its
+        /// request is: refused while that is below the request (the payment already lowered the deposit), booked once it
+        /// covers it. Its ledger alone would read nothing either way.
+        /// </summary>
+        [Fact]
+        public async Task AnOwnersBooking_IsJudgedByTheOwnersSpendable_RefusedBelowTheRequest_AndBookedWhenItCovers()
+        {
+            var prior = Globals.OrphanedPaymentBookingHeight;
+            try
+            {
+                var vault = await StoredChainWithAVaultTheValidatorsHold();             // 0.001 deposited, 0.0005 sent to the holder
+                var slot = await Snapshot();
+                var request = await MineStored(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    new { Function = "VBTCWithdrawalRequest()", ContractUID = vault.Uid, BTCAddress = BtcDest, Amount = 0.0003M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }));
+                var signed = BtcTx.Parse(Assert.Single(Row(request, vault.Uid).Pins).TxHex, Network.Main);
+                await Restore(slot);
+                await MineAndReport(signed);
+                var txid = signed.GetHash().ToString();
+                Assert.Null(BtcAttestStore.Payment(txid, vault.Uid)!.ClaimedByRef);
+                Globals.OrphanedPaymentBookingHeight = Tip + 1;
+                var booking = BtcPaymentBooking.Create(request, vault.Uid, txid, Vouch(vault.Uid, txid, request.Hash, Signers.Take(3)));
+
+                // The payment left the vault: the owner's figure is below the 0.0003 it asks for. Refused, and a block that
+                // carries it anyway books nothing.
+                var ownerBefore = await Spendable(vault.Uid, Minter);
+                Assert.True(ownerBefore < 0.0003M, $"owner spendable {ownerBefore}");
+                var (ok, why) = await Verify(booking, Tip + 1);
+                Assert.False(ok);
+                Assert.Contains("less than the 0.0003 it asks for", why);
+                await Apply(Tip + 1, booking);
+                Assert.Null(BtcAttestStore.Payment(txid, vault.Uid)!.ClaimedByRef);
+                Assert.Equal(ownerBefore, await Spendable(vault.Uid, Minter));
+
+                // The holder sends its 0.0005 back: the owner's figure covers the request, while its ledger alone is zero.
+                await Mine(TransferBack(vault.Uid, 0.0005M));
+                Assert.True(await Spendable(vault.Uid, Minter) >= 0.0003M);
+                Assert.Equal(0M, VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(vault.Uid), Minter.Address));
+                await Mine(booking);
+                var row = Row(request, vault.Uid);
+                Assert.Equal(VaultWithdrawalState.Settled, row.State);
+                Assert.Equal(txid, row.SettledTxid);
+                Assert.Equal(Minter.Address, row.Requester);
+                Assert.Equal(row.Ref, BtcAttestStore.Payment(txid, vault.Uid)!.ClaimedByRef);
+            }
+            finally { Globals.OrphanedPaymentBookingHeight = prior; }
+        }
+
+        /// <summary>
+        /// A booking's debit keeps the vault's smallest position, as the request's would: one that would leave its requester
+        /// holding less than the minimum is refused at admission (so the carry does not send it) and by every block.
+        /// </summary>
+        [Fact]
+        public async Task ABooking_ThatLeavesItsRequesterBelowTheVaultsMinimumPosition_IsRefusedAtAdmissionAndInABlock()
+        {
+            var prior = Globals.OrphanedPaymentBookingHeight;
+            var gate = Globals.VaultMinimumPositionHeight;
+            try
+            {
+                var (vault, request, txid) = await APaymentForARequestTheRequesterNoLongerAffords();
+                Globals.OrphanedPaymentBookingHeight = Tip + 1;
+                Globals.VaultMinimumPositionHeight = Tip + 1;
+                await Mine(Transfer(vault, 0.00035M));                                     // 0.0003 asked, 0.00005 would be left
+                var booking = BtcPaymentBooking.Create(request, vault, txid, Vouch(vault, txid, request.Hash, Signers.Take(3)));
+
+                var (ok, why) = await TransactionValidatorService.VerifyTX(booking);
+                Assert.False(ok);
+                Assert.StartsWith(SameBlockDebitGuard.MinimumPositionPrefix, why);
+                Assert.StartsWith(SameBlockDebitGuard.MinimumPositionPrefix, SameBlockDebitGuard.TryRegister(booking, new SameBlockDebitGuard.State { BlockHeight = Tip + 1 }).Reason);
+
+                // Holding enough that nothing or the minimum is left, it is admitted.
+                await Mine(Transfer(vault, 0.00005M));
+                Assert.True((await TransactionValidatorService.VerifyTX(booking)).Item1);
+            }
+            finally
+            {
+                Globals.OrphanedPaymentBookingHeight = prior;
+                Globals.VaultMinimumPositionHeight = gate;
+            }
         }
 
         /// <summary>
@@ -186,6 +336,18 @@ namespace VerifiedXCore.Tests
             finally { Globals.OrphanedPaymentBookingHeight = prior; }
         }
 
+        /// <summary>A plain VFX payment of everything <paramref name="who"/> holds, less its fee, to the minter.</summary>
+        private VfxTx SpendAllVfx(V who)
+        {
+            var balance = StateData.GetSpecificAccountStateTrei(who.Address)!.Balance;
+            var tx = new VfxTx { Timestamp = TimeUtil.GetTime(), FromAddress = who.Address, ToAddress = Minter.Address, Amount = balance, Fee = 0M, Nonce = 0, TransactionType = TransactionType.TX };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Amount = balance - tx.Fee;
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, who.Key, who.Pub);
+            return tx;
+        }
+
         /// <summary>The key holders answering over HTTP, each signing its word as the validator at its address.</summary>
         private sealed class Holders : HttpMessageHandler
         {
@@ -201,8 +363,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The validator that signed holds the request over the rewind (SignedRequestCarry). Its requester has moved what it
-        /// held, so the request is not mined again; once Bitcoin shows the payment, the carry gathers the holders' word, sends
-        /// a booking, and keeps the request until it stands; the booking is mined from the mempool, where it is rated.
+        /// held, so the request is not mined again, and once Bitcoin shows the payment nothing is booked either: the requester
+        /// cannot cover it. When the requester holds what it asked for again but can no longer pay the request's fee, the
+        /// carry gathers the holders' word, sends a booking, and keeps the request until it stands; the booking is mined from
+        /// the mempool, where it is rated.
         /// </summary>
         [Fact]
         public async Task TheCarry_BooksThePaymentOfARequestItCannotPutBack_WithTheHoldersWord()
@@ -262,6 +426,19 @@ namespace VerifiedXCore.Tests
                 await Apply(Tip + Signers.Count);                                        // the registrations are below the tip now
                 VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
                 NodeHttp.PeerHandlerForTests = holders;
+
+                // Its requester holds nothing on the vault: the carry books nothing, and the payment stays made for nothing.
+                Assert.Empty(await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync());
+                Assert.Empty(sent);
+                Assert.Null(BtcAttestStore.Payment(txid, vault.Uid)!.ClaimedByRef);
+
+                // It spends all its VFX, so the request cannot pay its fee and is not mined again, and it holds what the
+                // request asks for on the vault again: now the payment is booked.
+                await Mine(SpendAllVfx(_holder));
+                await Mine(Transfer(vault.Uid, 0.0004M));
+                var (requestOk, requestWhy) = await Verify(request, Tip + 1);
+                Assert.False(requestOk);
+                Assert.Contains("balance of this account is less", requestWhy);
 
                 var put = await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync();
                 var booking = Assert.Single(sent);
