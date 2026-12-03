@@ -410,9 +410,23 @@ namespace VerifiedXCore.Beacon
                         return new BeaconResponse { Status = -1, Description = "Failed" };
                     }
 
+                    // The start of the file says what it is, whatever its name: an image of a kind that is not kept is never written.
+                    using var content = await response.Content.ReadAsStreamAsync();
+                    var head = new byte[16];
+                    var read = 0;
+                    while (read < head.Length)
+                    {
+                        var n = await content.ReadAsync(head.AsMemory(read));
+                        if (n == 0) break;
+                        read += n;
+                    }
+                    if (ImageKindRefusal(head.AsSpan(0, read)) is { } refusal)
+                        return new BeaconResponse { Status = -1, Description = refusal };
+
                     using (var fileStream = new FileStream(saveArea, FileMode.Create))
                     {
-                        await response.Content.CopyToAsync(fileStream);
+                        await fileStream.WriteAsync(head.AsMemory(0, read));
+                        await content.CopyToAsync(fileStream);
                     }
 
                     Console.WriteLine("File downloaded successfully!");
@@ -425,6 +439,24 @@ namespace VerifiedXCore.Beacon
                 return new BeaconResponse { Status = -1, Description = "Fail" };
             }
 
+        }
+
+        private static readonly byte[] Riff = { (byte)'R', (byte)'I', (byte)'F', (byte)'F' };
+        private static readonly byte[] WebP = { (byte)'W', (byte)'E', (byte)'B', (byte)'P' };
+        private static readonly byte[] Vp8Lossy = { (byte)'V', (byte)'P', (byte)'8', (byte)' ' };
+
+        /// <summary>
+        /// Why a downloaded file is not kept, from its first bytes, or null. A WebP image is kept only in its plain lossy
+        /// form (a RIFF/WEBP file whose first chunk is "VP8 "): the lossless, alpha, animated and extended forms are
+        /// decoded by code that wallets displaying the asset may ship in a version that mishandles a crafted file, and
+        /// the node downloads assets without being asked. Files that are not WebP are not judged here.
+        /// </summary>
+        internal static string? ImageKindRefusal(ReadOnlySpan<byte> head)
+        {
+            var isWebP = head.Length >= 12 && head.Slice(0, 4).SequenceEqual(Riff) && head.Slice(8, 4).SequenceEqual(WebP);
+            if (!isWebP) return null;
+            var plainLossy = head.Length >= 16 && head.Slice(12, 4).SequenceEqual(Vp8Lossy);
+            return plainLossy ? null : "WebP image of a kind that is not downloaded (lossless, alpha, animated or extended)";
         }
 
         /// <summary>The recipient's check is the beacon's own (<see cref="BeaconPaths.ExtensionAllowed"/>): the reject list, whatever the case of the extension.</summary>
