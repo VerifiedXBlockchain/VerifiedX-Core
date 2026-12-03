@@ -302,10 +302,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// signers sorted by a hash of the transaction id and their address, so it differs for every withdrawal and
         /// nobody is first every time.
         /// </summary>
-        public static int Turn(string txid, string signer, IReadOnlyCollection<string> signers)
+        public static int Turn(string txid, string signer, IReadOnlyCollection<string> signers) => Order(txid, signers).IndexOf(signer);
+
+        /// <summary>The signers in their line for one transaction (<see cref="Turn"/>), sorted once.</summary>
+        public static List<string> Order(string txid, IReadOnlyCollection<string> signers)
         {
             string Key(string address) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(txid + "|" + address)));
-            return signers.OrderBy(Key, StringComparer.Ordinal).ToList().IndexOf(signer);
+            return signers.OrderBy(Key, StringComparer.Ordinal).ToList();
         }
 
         internal static void ForgetAttempts() => Attempts.Clear();
