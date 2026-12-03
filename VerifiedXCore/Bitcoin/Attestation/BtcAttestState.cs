@@ -65,9 +65,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The block from which the key had too few healthy holders to be kept (a re-key may be made); 0 while it has enough.</summary>
         public long RekeyDueSinceVfxHeight { get; set; }
         /// <summary>
-        /// For a retired key, from <see cref="Globals.RetiredKeyHealthHeight"/>: the block from which it still held coins and
-        /// fewer of its holders counted than sign with it, so its coins could not be moved; 0 while they can, or once it
-        /// holds none. Its coins do not back the vault's vBTC meanwhile (<see cref="BtcAttestBalance.DepositBtc"/>).
+        /// For a retired key, from <see cref="Globals.RetiredKeyHealthHeight"/>: the block from which fewer of its holders
+        /// counted than sign with it, so coins under it cannot be moved; 0 while enough count. Coins under it, the ones it
+        /// held and any paid to its address since, do not back the vault's vBTC meanwhile (<see cref="BtcVaultKeys.BackingSats"/>).
         /// </summary>
         public long StrandedSinceVfxHeight { get; set; }
         public long LastModifiedHeight { get; set; }

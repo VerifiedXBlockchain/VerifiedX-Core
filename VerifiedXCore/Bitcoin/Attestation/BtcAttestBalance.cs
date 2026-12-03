@@ -36,7 +36,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <remarks>Less the coins under a retired key that too few of its holders are left to move (<see cref="BtcVaultKeys.StrandedSats"/>,
         /// from <see cref="Globals.RetiredKeyHealthHeight"/>): they back nothing while they cannot be signed out.</remarks>
         public static decimal DepositBtc(string scUID, LiteDatabase? db = null) =>
-            (BtcAttestStore.Total(scUID, db).HeldSats - BtcVaultKeys.StrandedSats(scUID, db)) / SatsPerBtc;
+            BtcVaultKeys.BackingSats(scUID, db) / SatsPerBtc;
 
         /// <summary>
         /// What the vault has paid out for bridge exits, in BTC: part of its owner's ledger figure. A lock for the bridge

@@ -188,9 +188,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its key (generation {key.Generation}) still count; {threshold} sign. A new key is due.", "BtcVaultKeys.CheckHealth()");
             }
 
-            // From the height, a retired key is looked at too while it still holds coins (its sweep not yet spent, or a
-            // payment made to its address since): retired, it was no longer counted, and its coins went on backing the
-            // vault's vBTC after too few of its holders were left to move them.
+            // From the height retired keys are counted too: retired, a key kept the count it had, and the coins under it (its
+            // sweep not yet spent, or a payment made to its address since) went on backing the vault's vBTC after too few of
+            // its holders were left to move them. The mark does not depend on the coins, so a payment to an emptied key is
+            // left out from the block it is credited in.
             if (vfxHeight < Globals.RetiredKeyHealthHeight) return;
             foreach (var key in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
                          .Find(x => x.RetiredAtVfxHeight > 0).OrderBy(x => x.ScriptHex, StringComparer.Ordinal).ToList())
@@ -198,9 +199,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var holders = Holders(key);
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
-                var holdsCoins = HeldUnder(key, db) > 0;
-                var healthy = holdsCoins ? holders.Count(Counts) : key.HealthyHolders;
-                var stranded = holdsCoins && healthy < threshold;
+                var healthy = holders.Count(Counts);
+                var stranded = healthy < threshold;
                 var since = stranded ? (key.StrandedSinceVfxHeight > 0 ? key.StrandedSinceVfxHeight : vfxHeight) : 0;
                 if (key.HealthyHolders == healthy && key.StrandedSinceVfxHeight == since) continue;
                 key.HealthyHolders = healthy;
@@ -208,28 +208,54 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 key.StrandedSinceVfxHeight = since;
                 BtcAttestStore.SaveScript(key, db);
                 if (stranded)
-                    SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its retired key (generation {key.Generation}) still count; {threshold} sign. Its coins no longer back the vault's vBTC.", "BtcVaultKeys.CheckHealth()");
+                    SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its retired key (generation {key.Generation}) still count; {threshold} sign. Coins under it no longer back the vault's vBTC.", "BtcVaultKeys.CheckHealth()");
             }
+        }
+
+        /// <summary>
+        /// The vault's held sats (unspent or pinned) under each of the given keys, from one read of the vault's coins that
+        /// are still held: unspent ones by their index, pinned ones by status.
+        /// </summary>
+        private static Dictionary<string, long> HeldByKey(string scUID, IReadOnlyCollection<VaultDepositScriptRow> keys, LiteDatabase? db)
+        {
+            var wanted = keys.Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal);
+            var coins = (db ?? BtcAttestStore.Db).GetCollection<VaultCoinRow>(BtcAttestStore.Coins);
+            var held = coins.Find(c => c.FreeOf == scUID).Concat(coins.Find(c => c.SmartContractUID == scUID && c.Status == VaultCoinStatus.Pinned))
+                .Where(c => c.SmartContractUID == scUID && (c.Status == VaultCoinStatus.Unspent || c.Status == VaultCoinStatus.Pinned))
+                .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First());
+            var byKey = new Dictionary<string, long>(StringComparer.Ordinal);
+            foreach (var coin in held)
+            {
+                var script = BtcAttestStore.ScriptRowOfCoin(coin, db)?.ScriptHex;
+                if (script == null || !wanted.Contains(script)) continue;
+                byKey[script] = (byKey.TryGetValue(script, out var sum) ? sum : 0) + coin.ValueSats;
+            }
+            return byKey;
         }
 
         /// <summary>Sats in the coins held under this key (unspent or pinned), the coins the chain counts for its vault.</summary>
         public static long HeldUnder(VaultDepositScriptRow key, LiteDatabase? db = null) =>
-            (db ?? BtcAttestStore.Db).GetCollection<VaultCoinRow>(BtcAttestStore.Coins)
-                .Find(c => c.SmartContractUID == key.SmartContractUID)
-                .Where(c => (c.Status == VaultCoinStatus.Unspent || c.Status == VaultCoinStatus.Pinned)
-                    && string.Equals(BtcAttestStore.ScriptRowOfCoin(c, db)?.ScriptHex, key.ScriptHex, StringComparison.Ordinal))
-                .Sum(c => c.ValueSats);
+            HeldByKey(key.SmartContractUID, new[] { key }, db).TryGetValue(key.ScriptHex, out var sats) ? sats : 0;
 
         /// <summary>
         /// Sats of the vault held under a retired key that is stranded (<see cref="VaultDepositScriptRow.StrandedSinceVfxHeight"/>):
-        /// coins too few of their key's holders are left to move. 0 for a vault with none, as on every vault before
-        /// <see cref="Globals.RetiredKeyHealthHeight"/>.
+        /// coins too few of their key's holders are left to move. 0, with no coin read, for a vault with no stranded key, as
+        /// every vault is before <see cref="Globals.RetiredKeyHealthHeight"/>.
         /// </summary>
         public static long StrandedSats(string? scUID, LiteDatabase? db = null)
         {
+            if (string.IsNullOrEmpty(scUID)) return 0;
             var stranded = BtcAttestStore.ScriptRowsForVault(scUID, db).Where(r => r.StrandedSinceVfxHeight > 0).ToList();
-            return stranded.Sum(k => HeldUnder(k, db));
+            return stranded.Count == 0 ? 0 : HeldByKey(scUID, stranded, db).Values.Sum();
         }
+
+        /// <summary>
+        /// The vault's Bitcoin that backs its vBTC, in sats: what it holds (<see cref="VaultDepositTotalRow.HeldSats"/>) less
+        /// what is under a stranded retired key (<see cref="StrandedSats"/>). The one figure the vault's attested Bitcoin and
+        /// its shortfall share are worked out from.
+        /// </summary>
+        public static long BackingSats(string scUID, LiteDatabase? db = null) =>
+            BtcAttestStore.Total(scUID, db).HeldSats - StrandedSats(scUID, db);
 
         /// <summary>
         /// Why nothing new may be debited for the vault's Bitcoin now: its current key had fewer holders that count than
@@ -282,9 +308,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static string? StrandedLockRefusal(string? scUID, long height, LiteDatabase? db = null)
         {
             if (height < Globals.RetiredKeyHealthHeight) return null;
-            var stranded = BtcAttestStore.ScriptRowsForVault(scUID, db).FirstOrDefault(r => r.StrandedSinceVfxHeight > 0);
-            return stranded == null ? null
-                : $"Vault {scUID} holds Bitcoin under its retired key (generation {stranded.Generation}) that too few of the key's holders are left to sign out, since block {stranded.StrandedSinceVfxHeight}; it takes no bridge lock while it does.";
+            if (string.IsNullOrEmpty(scUID) || StrandedSats(scUID, db) <= 0) return null;
+            var stranded = BtcAttestStore.ScriptRowsForVault(scUID, db).First(r => r.StrandedSinceVfxHeight > 0);
+            return $"Vault {scUID} holds Bitcoin under its retired key (generation {stranded.Generation}) that too few of the key's holders are left to sign out, since block {stranded.StrandedSinceVfxHeight}; it takes no bridge lock while it does.";
         }
 
         // ── Re-key ───────────────────────────────────────────────────────────────────

@@ -50,6 +50,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(0M, BtcAttestBalance.DepositBtc(vault));
                 Assert.Contains("retired key", BtcVaultKeys.StrandedLockRefusal(vault, Tip + 1) ?? "");
                 Assert.Contains("retired key", BtcVaultKeys.BridgeLockKeyRefusal(vault, Tip + 1) ?? "");
+                Assert.Equal(0, BtcVaultKeys.BackingSats(vault)); // the figure the shortfall share is worked out from too
             }
             finally { Globals.RetiredKeyHealthHeight = prior; }
         }
