@@ -26,12 +26,14 @@ namespace VerifiedXCore.Data
             // DateTime/DateTimeOffset RegisterType handlers to Global — most databases rely on
             // LiteDB's default DateTime handling and changing it would alter their on-disk format.
             BsonMapper.Global = new BsonMapper(null, LegacyTypeNameBinder.Instance);
+            StringMapBson.Register(BsonMapper.Global);
         }
 
         /// <summary>Mapper for the DBs that need ISO-8601 DateTime round-tripping; includes the legacy type-name binder.</summary>
         private static BsonMapper CreateDbMapper()
         {
             var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance);
+            StringMapBson.Register(mapper);
             mapper.RegisterType<DateTime>(
                 value => value.ToString("o", CultureInfo.InvariantCulture),
                 bson => DateTime.ParseExact(bson, "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
