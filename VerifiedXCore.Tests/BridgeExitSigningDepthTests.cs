@@ -169,5 +169,26 @@ namespace VerifiedXCore.Tests
             Assert.Contains("no longer in block", AuthorizeExit().Reason);
             Assert.Contains("no longer in block", FrostSigningAuthorization.BridgeExitNoLongerSignable(ExitReference, _vault)!);
         }
+        [Fact]
+        public void AnUnwatchedVaultsExit_IsSignedBeforeTheFreeze_AndRefusedFromIt()
+        {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false; // the refusal itself is under test here
+            var priorFreeze = Globals.BitcoinAttestationHeight;
+            try
+            {
+                Globals.LastBlock = new Block { Height = AppliedAt + FrostSigningAuthorization.WithdrawalSigningDepth };
+                Globals.BitcoinAttestationHeight = Globals.LastBlock.Height + 2; // the next block is not frozen yet
+                var (ok, reason) = AuthorizeExit();
+                Assert.True(ok, reason);
+                Assert.Null(FrostSigningAuthorization.BridgeExitNoLongerSignable(ExitReference, _vault));
+
+                Globals.BitcoinAttestationHeight = Globals.LastBlock.Height + 1; // frozen from the next block
+                (ok, reason) = AuthorizeExit();
+                Assert.False(ok);
+                Assert.Contains("is not watched by the chain", reason);
+                Assert.Contains("is not watched by the chain", FrostSigningAuthorization.BridgeExitNoLongerSignable(ExitReference, _vault)!);
+            }
+            finally { Globals.BitcoinAttestationHeight = priorFreeze; }
+        }
     }
 }

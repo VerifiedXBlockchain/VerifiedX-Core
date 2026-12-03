@@ -18,8 +18,8 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// A vault the chain does not watch is frozen from the attestation height, and from then its withdrawal completion is
-    /// refused. None of its withdrawals is signed and no ceremony is started for one, whether or not the request took
-    /// escrow, and whatever the height. Driven through the signer's authorization (sign/start) and the coordinator's
+    /// refused. From then none of its withdrawals is signed and no ceremony is started for one, whether or not the request
+    /// took escrow; before it (the migration window) they are signed as before. Driven through the signer's authorization (sign/start) and the coordinator's
     /// CompleteWithdrawal.
     /// </summary>
     [Collection("DbContextSequential")]
@@ -133,12 +133,14 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void BeforeTheFreeze_AnUnwatchedVaultsRequestIsRefusedAsWell()
+        public void BeforeTheFreeze_AnUnwatchedVaultsRequestIsSignedAsBefore()
         {
-            Globals.BitcoinAttestationHeight = TipHeight + 2; // the next block is not frozen yet
+            Globals.BitcoinAttestationHeight = TipHeight + 2; // the next block is not frozen yet: the migration window
             var (ok, reason) = FrostSigningAuthorization.Authorize(SigningStart(PreEscrowWrh));
-            Assert.False(ok);
-            Assert.Contains(FrozenRefusal, reason);
+            Assert.True(ok, reason);
+            (ok, reason) = FrostSigningAuthorization.Authorize(SigningStart(EscrowedWrh));
+            Assert.True(ok, reason);
+            Assert.Null(FrostSigningAuthorization.WithdrawalNoLongerSignable(EscrowedWrh, _vault));
         }
 
         [Fact]

@@ -16,8 +16,8 @@ using BtcTx = NBitcoin.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// A vault the chain does not watch (created before the recording height, so no key of it is held in state) has been
-    /// frozen since the attestation height, and no transaction is fixed in state for it. Its signers give no share for any
+    /// A vault the chain does not watch (created before the recording height, so no key of it is held in state) is frozen
+    /// from the attestation height, and no transaction is fixed in state for it. From then its signers give no share for any
     /// of its withdrawals or exits: <c>/frost/sign/start</c> refuses before any other work is done for the start (no
     /// Electrum lookup, no session, no record in the signing tracker, no pin), Round 2 refuses again, and
     /// <see cref="VBTCService.CompleteWithdrawal"/> starts no ceremony. Every rule that judged such a vault's transactions
@@ -38,10 +38,14 @@ namespace VerifiedXCore.Tests
             var request = RequestTx(legacy.Uid, LegacyAmountSats / 100_000_000M, Minter);
             await Apply(Tip + 1, request);
             Assert.NotNull(VBTCWithdrawalRequest.GetByTransactionHash(request.Hash, legacy.Uid));
+            Freeze();
             HoldShare(legacy.Uid);
             Serve();
             return (legacy.Uid, legacy.Script, request.Hash);
         }
+
+        /// <summary>The attestation height is the next block: vaults the chain does not watch are frozen from it (restored by the base class).</summary>
+        private static void Freeze() => Globals.BitcoinAttestationHeight = Tip + 1;
 
         /// <summary>
         /// A payout as the earlier rules for such a vault accepted it: <paramref name="inputs"/> coins of the vault in, the
@@ -254,7 +258,9 @@ namespace VerifiedXCore.Tests
         {
             var legacy = await LegacyVaultWithAWithdrawal();
             var second = RequestTx(legacy.Uid, LegacyAmountSats / 100_000_000M, Minter);
+            Globals.BitcoinAttestationHeight = long.MaxValue; // a second request, mined before the freeze
             await Apply(Tip + 1, second);
+            Freeze();
             var a = LegacyPayout(legacy.Script);
             var b = LegacyPayout(legacy.Script, shape: tx => tx.Inputs[0].PrevOut = a.Inputs[0].PrevOut);
             await Task.WhenAll(
@@ -359,13 +365,13 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ACeremonyOpenedBeforeTheRule_GetsNoShareAtRoundTwo()
+        public async Task ACeremonyOpenedBeforeTheFreeze_GetsNoShareAtRoundTwoFromIt()
         {
             var legacy = await LegacyVaultWithAWithdrawal();
-            // A session this validator kept under the earlier rules (as a node not yet upgraded did).
-            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true;
+            // A session this validator kept before the freeze, under the earlier rules; the freeze comes before its Round 2.
+            Globals.BitcoinAttestationHeight = long.MaxValue;
             var start = await Taken(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false));
-            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
+            Freeze();
 
             var (code, body) = await Round2(start, Minter);
             Assert.True(code == HttpStatusCode.Conflict, $"{(int)code} {body}");
@@ -380,6 +386,7 @@ namespace VerifiedXCore.Tests
             var store = VerifiedXCore.Data.DbContext.DB_BtcAttest;
             try
             {
+                Freeze();
                 VerifiedXCore.Data.DbContext.DB_BtcAttest = null!;
                 Assert.Contains("could not be read", FrostSigningAuthorization.UnwatchedVaultRefusal("any-vault"));
             }
@@ -399,6 +406,16 @@ namespace VerifiedXCore.Tests
                 { SmartContractUID = legacy.Uid, FromAddress = Minter.Address, WithdrawalRequestHash = legacy.Request, BTCTransactionHash = new string('e', 64), Amount = 0.0005M, BTCDestination = BtcDest }));
             Assert.False((bool)raw["Success"]!);
             Assert.Contains(NotWatched, (string)raw["Message"]!);
+        }
+
+        [Fact]
+        public async Task BeforeTheFreeze_AnUnwatchedVaultsWithdrawalIsStillSignedThroughRoundTwo()
+        {
+            var legacy = await LegacyVaultWithAWithdrawal();
+            Globals.BitcoinAttestationHeight = Tip + 2; // the migration window: the next block is not frozen yet
+            Assert.Null(FrostSigningAuthorization.UnwatchedVaultRefusal(legacy.Uid));
+            var start = await Taken(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false));
+            await ShareGiven(start, Minter);
         }
 
         [Fact]

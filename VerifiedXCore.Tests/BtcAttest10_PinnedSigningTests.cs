@@ -513,7 +513,8 @@ namespace VerifiedXCore.Tests
             built.Inputs.Add(new TxIn(new OutPoint(new uint256(RandomUtils.GetBytes(32)), 0)));
             built.Outputs.Add(Money.Satoshis(50_000 - VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.WithdrawalFeeSats(1, 10)), BitcoinAddress.Create(BtcDest, Network.Main).ScriptPubKey);
             built.Outputs.Add(Money.Satoshis(77_777 - 50_000), legacy.Script);   // as the builder makes it: the fee out of the payout
-            // A vault the chain does not watch is frozen: nothing of it is signed, whoever leads.
+            // From the freeze, a vault the chain does not watch is signed for by nobody, whoever leads.
+            Globals.BitcoinAttestationHeight = Tip + 1; // restored by the base class
             var (ok, why) = FrostSigningAuthorization.Authorize(Announce(legacy.Uid, legacy.Script, tx.Hash, built, Minter.Address));
             Assert.False(ok);
             Assert.Contains("is not watched by the chain", why);
