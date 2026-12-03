@@ -123,7 +123,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void TheReKeyPlaceGivenUp_IsOneWhoseLeaderDoesNotHoldItsTurn_AndNoneWhenAllDo()
         {
-            var prior = FrostSessionStorage.RekeyLeaderHoldsTurn;
+            var prior = FrostSessionStorage.RekeyTurnHolderForTests;
             try
             {
                 var now = TimeUtil.GetTime();
@@ -137,13 +137,49 @@ namespace VerifiedXCore.Tests
                 var newer = Rekey("xB", 0, 5);
                 var further = Rekey("xC", 2, 1);
                 var creation = new DKGSession { SessionId = "c", LeaderAddress = "xD", StartTimestamp = now, LastProgressTimestamp = now };
-                FrostSessionStorage.RekeyLeaderHoldsTurn = s => s.LeaderAddress == "xTurn";
+                FrostSessionStorage.RekeyTurnHolderForTests = _ => "xTurn";
 
                 Assert.Same(newer, FrostSessionStorage.RekeyPlaceToTake(new[] { onTurn, older, newer, further, creation }, now));
                 Assert.Same(further, FrostSessionStorage.RekeyPlaceToTake(new[] { onTurn, further, creation }, now));
                 Assert.Null(FrostSessionStorage.RekeyPlaceToTake(new[] { onTurn, creation }, now));
             }
-            finally { FrostSessionStorage.RekeyLeaderHoldsTurn = prior; }
+            finally { FrostSessionStorage.RekeyTurnHolderForTests = prior; }
+        }
+
+        [Fact]
+        public async Task TheAutomaticLoop_LeadsInItsOwnTurnWindow_WhateverItTriedBefore_AndOnceAWindow()
+        {
+            var priorEligible = BtcVaultKeyService.Eligible;
+            var priorLead = BtcVaultKeyService.LeadRekey;
+            try
+            {
+                var (vault, key, order) = await DueVaultWithTurns();
+                var led = new List<(string Vault, string Leader, long Tip)>();
+                long tipNow = 0;
+                BtcVaultKeyService.LeadRekey = (v, k, me) => { led.Add((v, me, tipNow)); return Task.FromResult((false, "the room was full")); };
+                BtcVaultKeyService.ForgetAttempts();
+                var due = key.RekeyDueSinceVfxHeight;
+                var second = order[1];
+
+                // Long after the key fell due every validator's turn has come: the second in line leads off its window and
+                // starts its half hour.
+                tipNow = due + 3 * BtcVaultKeyService.TurnBlocks + 1;   // window 3: the first in line holds it (three eligible)
+                Assert.Equal(new[] { vault }, await BtcVaultKeyService.TickAsync(second, tipNow));
+                Assert.Empty(await BtcVaultKeyService.TickAsync(second, tipNow + 5));
+
+                // Minutes later its own window opens: it leads again, once.
+                tipNow = due + 4 * BtcVaultKeyService.TurnBlocks + 1;   // window 4: the second in line holds it
+                Assert.True(BtcVaultKeyService.HoldsTurn(vault, second, tipNow));
+                Assert.Equal(new[] { vault }, await BtcVaultKeyService.TickAsync(second, tipNow));
+                Assert.Empty(await BtcVaultKeyService.TickAsync(second, tipNow + 5));
+                Assert.Equal(2, led.Count);
+            }
+            finally
+            {
+                BtcVaultKeyService.Eligible = priorEligible;
+                BtcVaultKeyService.LeadRekey = priorLead;
+                BtcVaultKeyService.ForgetAttempts();
+            }
         }
 
         private V Signer(string address) => Signers.Single(s => s.Address == address);

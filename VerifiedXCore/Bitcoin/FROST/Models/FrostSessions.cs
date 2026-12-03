@@ -460,12 +460,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return lowest.Session != null && mine > lowest.Each ? lowest.Session : null;
         }
 
-        /// <summary>
-        /// Whether a re-key's leader holds its vault's turn now (BtcVaultKeyService.HoldsTurn at this node's tip). Replaceable
-        /// for tests.
-        /// </summary>
-        internal static Func<DKGSession, bool> RekeyLeaderHoldsTurn = s =>
-            VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(s.RekeyOf, s.LeaderAddress, Globals.LastBlock?.Height ?? 0);
+        /// <summary>Tests only: the turn holder of a vault's due key, in place of BtcVaultKeyService.TurnHolder.</summary>
+        internal static Func<string, string?>? RekeyTurnHolderForTests;
 
         /// <summary>
         /// When every re-key's place is taken: the ceremony whose place a start by the leader holding its vault's turn takes,
@@ -474,10 +470,24 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// at a time a vault, so the room needs at most one such place for each due vault, and keeping the room full takes
         /// holding the turn. A start's other limits (its leader's two places) are judged before this.
         /// </summary>
-        public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds) =>
-            sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && !string.IsNullOrEmpty(s.RekeyOf) && !RekeyLeaderHoldsTurn(s))
+        public static DKGSession? RekeyPlaceToTake(IEnumerable<DKGSession> sessions, long nowSeconds)
+        {
+            // The eligible validators are read once, and each vault's turn holder once, however many places name it.
+            var tip = Globals.LastBlock?.Height ?? 0;
+            List<string>? eligible = null;
+            var holders = new Dictionary<string, string?>(StringComparer.Ordinal);
+            string? HolderOf(string vault)
+            {
+                if (!holders.TryGetValue(vault, out var holder))
+                    holders[vault] = holder = RekeyTurnHolderForTests != null ? RekeyTurnHolderForTests(vault)
+                        : VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.TurnHolder(vault, tip, eligible ??= VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.Eligible(tip));
+                return holder;
+            }
+            return sessions.Where(s => DkgIsUnderWay(s, nowSeconds) && !string.IsNullOrEmpty(s.RekeyOf)
+                    && !string.Equals(HolderOf(s.RekeyOf!), s.LeaderAddress, StringComparison.Ordinal))
                 .OrderBy(s => s.Stage).ThenByDescending(s => s.StartTimestamp).ThenBy(s => s.SessionId, StringComparer.Ordinal)
                 .FirstOrDefault();
+        }
 
         private static readonly object DkgPlaceGate = new();
 

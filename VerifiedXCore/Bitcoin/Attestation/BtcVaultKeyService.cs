@@ -26,6 +26,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>When this node last led a re-key for a key (its script), so a failure is not retried at once.</summary>
         private static readonly ConcurrentDictionary<string, DateTime> Attempts = new(StringComparer.Ordinal);
 
+        /// <summary>The turn window (<see cref="HoldsTurn"/>) in which this node last led a re-key for a key it held the turn of.</summary>
+        private static readonly ConcurrentDictionary<string, long> TurnAttempts = new(StringComparer.Ordinal);
+
         /// <summary>Runs one key ceremony for a vault and submits the re-key. Replaceable for tests.</summary>
         internal static Func<string, VaultDepositScriptRow, string, Task<(bool Ok, string Detail)>> LeadRekey = LeadRekeyWithFrostAsync;
 
@@ -71,10 +74,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 try
                 {
-                    if (tipHeight < key.RekeyDueSinceVfxHeight + (long)Turn(key, me, eligible) * TurnBlocks) continue;
+                    // In its own turn window (the one in which a full re-key room gives it a place) a validator leads once,
+                    // whatever it tried before; otherwise once its turn has come, then not again for half an hour.
+                    var holdsTurn = string.Equals(TurnHolder(key, tipHeight, eligible), me, StringComparison.Ordinal);
+                    var window = (tipHeight - key.RekeyDueSinceVfxHeight) / TurnBlocks;
+                    if (!holdsTurn && tipHeight < key.RekeyDueSinceVfxHeight + (long)Turn(key, me, eligible) * TurnBlocks) continue;
                     if (BtcAttestTxValidator.RekeyInMempool(key.SmartContractUID)) continue;
-                    if (Attempts.TryGetValue(key.ScriptHex, out var at) && DateTime.UtcNow - at < TimeSpan.FromMinutes(30)) continue;
+                    if (holdsTurn ? TurnAttempts.TryGetValue(key.ScriptHex, out var tried) && tried == window
+                                  : Attempts.TryGetValue(key.ScriptHex, out var at) && DateTime.UtcNow - at < TimeSpan.FromMinutes(30)) continue;
                     Attempts[key.ScriptHex] = DateTime.UtcNow;
+                    if (holdsTurn) TurnAttempts[key.ScriptHex] = window;
 
                     var (ok, detail) = await LeadRekey(key.SmartContractUID, key, me);
                     led.Add(key.SmartContractUID);
@@ -98,7 +107,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static int Turn(VaultDepositScriptRow key, string validator, IReadOnlyCollection<string> eligible) =>
             BtcWithdrawalSigner.Turn($"{key.ScriptHex}|{key.RekeyDueSinceVfxHeight}", validator, eligible);
 
-        internal static void ForgetAttempts() => Attempts.Clear();
+        internal static void ForgetAttempts() { Attempts.Clear(); TurnAttempts.Clear(); }
 
         /// <summary>
         /// Whether <paramref name="leader"/> holds the turn for this vault's due key at <paramref name="tip"/>: the turns go
@@ -106,15 +115,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// each, so exactly one validator holds it at a time, from the block the key fell due. Read from committed state
         /// only. False for a vault whose key is not due.
         /// </summary>
-        public static bool HoldsTurn(string? vaultUid, string? leader, long tip)
+        public static bool HoldsTurn(string? vaultUid, string? leader, long tip) =>
+            !string.IsNullOrEmpty(leader) && string.Equals(TurnHolder(vaultUid, tip), leader, StringComparison.Ordinal);
+
+        /// <summary>
+        /// The validator holding the turn for this vault's due key at <paramref name="tip"/> (<see cref="HoldsTurn"/>); null
+        /// when its key is not due or no validator is eligible. <paramref name="eligible"/> is read when not given.
+        /// </summary>
+        public static string? TurnHolder(string? vaultUid, long tip, IReadOnlyCollection<string>? eligible = null)
         {
-            if (string.IsNullOrEmpty(vaultUid) || string.IsNullOrEmpty(leader)) return false;
+            if (string.IsNullOrEmpty(vaultUid)) return null;
             var key = BtcAttestStore.ScriptRowForVault(vaultUid);
-            if (key == null || key.RetiredAtVfxHeight != 0 || key.RekeyDueSinceVfxHeight <= 0 || tip < key.RekeyDueSinceVfxHeight) return false;
-            var eligible = Eligible(tip);
-            if (eligible.Count == 0 || !eligible.Contains(leader, StringComparer.Ordinal)) return false;
+            return key == null || key.RetiredAtVfxHeight != 0 ? null : TurnHolder(key, tip, eligible ?? Eligible(tip));
+        }
+
+        /// <summary>The validator holding the turn for a due key at <paramref name="tip"/>, among <paramref name="eligible"/>.</summary>
+        public static string? TurnHolder(VaultDepositScriptRow key, long tip, IReadOnlyCollection<string> eligible)
+        {
+            if (key.RekeyDueSinceVfxHeight <= 0 || tip < key.RekeyDueSinceVfxHeight || eligible.Count == 0) return null;
             var window = (tip - key.RekeyDueSinceVfxHeight) / TurnBlocks;
-            return Turn(key, leader, eligible) == (int)(window % eligible.Count);
+            return BtcWithdrawalSigner.Order($"{key.ScriptHex}|{key.RekeyDueSinceVfxHeight}", eligible)[(int)(window % eligible.Count)];
         }
 
         private static async Task<(bool Ok, string Detail)> LeadRekeyWithFrostAsync(string vaultUid, VaultDepositScriptRow key, string me)
