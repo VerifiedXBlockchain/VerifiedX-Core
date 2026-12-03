@@ -80,6 +80,57 @@ namespace VerifiedXCore.Tests
             Assert.False(File.Exists(path));
         }
 
+        /// <summary>A body that counts what is read from it.</summary>
+        private sealed class CountingContent : HttpContent
+        {
+            private readonly byte[] _file;
+            public long Served;
+            public CountingContent(byte[] file) => _file = file;
+            protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            {
+                for (var at = 0; at < _file.Length; at += 4096)
+                {
+                    var n = Math.Min(4096, _file.Length - at);
+                    await stream.WriteAsync(_file.AsMemory(at, n));
+                    Served += n;
+                }
+            }
+            protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new CountingStream(this));
+            protected override bool TryComputeLength(out long length) { length = _file.Length; return true; }
+
+            private sealed class CountingStream : MemoryStream
+            {
+                private readonly CountingContent _owner;
+                public CountingStream(CountingContent owner) : base(owner._file, writable: false) => _owner = owner;
+                public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                {
+                    var n = await base.ReadAsync(buffer, cancellationToken);
+                    _owner.Served += n;
+                    return n;
+                }
+            }
+        }
+
+        private sealed class CountingBeacon : HttpMessageHandler
+        {
+            public readonly CountingContent Content;
+            public CountingBeacon(byte[] file) => Content = new CountingContent(file);
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = Content });
+        }
+
+        [Fact]
+        public async Task RefusedWebP_IsNotDownloadedPastItsFirstBytes()
+        {
+            var beacon = new CountingBeacon(WebP("VP8L", payload: 5_000_000));
+            BeaconClient.AssetDownloadClient = new HttpClient(beacon);
+
+            var answer = await BeaconClient.Receive_New("art.webp", "203.0.113.9", 13338, Guid.NewGuid().ToString("N") + ":1790000000");
+
+            Assert.Equal(-1, answer.Status);
+            Assert.True(beacon.Content.Served <= 16, $"{beacon.Content.Served} bytes were read from the beacon");
+        }
+
         [Fact]
         public async Task WebPCutShortBeforeItsFirstChunk_IsNotWritten()
         {

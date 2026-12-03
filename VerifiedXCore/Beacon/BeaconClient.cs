@@ -402,7 +402,8 @@ namespace VerifiedXCore.Beacon
 
                     string url = $"http://{serverIpAddress}:{serverPort}/download/{scUID}/{fileName}";
 
-                    var response = await client.GetAsync(url);
+                    // The body is read as it arrives, so a file refused at its first bytes is not downloaded any further.
+                    using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
 
                     if (!response.IsSuccessStatusCode)
                     {
