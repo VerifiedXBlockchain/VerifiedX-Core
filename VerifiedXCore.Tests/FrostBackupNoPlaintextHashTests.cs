@@ -195,6 +195,47 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task The_unsigned_check_route_says_nothing_of_a_kept_copy_and_an_older_owner_still_replaces_it()
+        {
+            // A copy kept as an older build sent it: with the hash of its key package, which a peer's check compared.
+            var share = Share("vault-nohash:5");
+            var (blob, _) = FrostKeyBackupService.EncryptKeyPackage(_me, share.SmartContractUID, share);
+            var secretHash = PlaintextHashOf(share);
+            string StoreRequest(string encryptedBlob)
+            {
+                var timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime();
+                var message = FrostKeyBackupService.BuildStoreSignMessage(_me, share.SmartContractUID, timestamp, 1, share.GroupPublicKey, secretHash, encryptedBlob);
+                return JsonConvert.SerializeObject(new
+                {
+                    OwnerAddress = _me, SmartContractUID = share.SmartContractUID, EncryptedBlob = encryptedBlob, PlaintextHash = secretHash,
+                    Version = 1, GroupPublicKey = share.GroupPublicKey, Timestamp = timestamp,
+                    Signature = VerifiedXCore.Services.SignatureService.CreateSignature(message, _key, _pub),
+                });
+            }
+            Assert.Equal(HttpStatusCode.OK, await StoreAtPeer(StoreRequest(blob!)));
+            Assert.Equal(secretHash, FrostPeerKeyBackup.GetBackup(_me, share.SmartContractUID)!.PlaintextHash);
+
+            // Anyone may ask, unsigned, with the owner, the contract and the right hash: the answer is the one a node
+            // holding nothing gives, so an older owner's re-broadcast never skips this peer on its word.
+            using (var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>()))
+            {
+                var check = await server.CreateClient().PostAsync("/frost/backup/check", new StringContent(JsonConvert.SerializeObject(new
+                {
+                    OwnerAddress = _me, SmartContractUID = share.SmartContractUID, PlaintextHash = secretHash,
+                }), Encoding.UTF8, "application/json"));
+                Assert.Equal(HttpStatusCode.OK, check.StatusCode);
+                var answer = JObject.Parse(await check.Content.ReadAsStringAsync());
+                Assert.False(answer["HasBackup"]!.Value<bool>());
+                Assert.False(answer["HashMatch"]!.Value<bool>());
+            }
+
+            // The older owner then sends the backup itself, which the peer keeps in place of its copy.
+            var (fresh, _) = FrostKeyBackupService.EncryptKeyPackage(_me, share.SmartContractUID, share);
+            Assert.Equal(HttpStatusCode.OK, await StoreAtPeer(StoreRequest(fresh!)));
+            Assert.Equal(fresh, FrostPeerKeyBackup.GetBackup(_me, share.SmartContractUID)!.EncryptedBlob);
+        }
+
+        [Fact]
         public async Task A_copy_kept_with_no_hash_is_in_the_peers_answer_and_recovered()
         {
             // A store request with no hash at all, signed so: the peer keeps the copy, and an empty string comes back
