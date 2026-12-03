@@ -698,6 +698,146 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        // ── Reserve transaction rows: copied by stamp ───────────────────────────────────────
+
+        private static ILiteCollection<ReserveTransactions> ReserveRows() => ReserveTransactions.GetReserveTransactionsDb()!;
+
+        private static ReserveTransactions ReserveRow(string hash, ReserveTransactionStatus status = ReserveTransactionStatus.Pending) => new()
+        {
+            Id = Guid.NewGuid(), Hash = hash, FromAddress = "xRBXreserve", ToAddress = "xTo", Amount = 1m, Fee = 0.00001m,
+            Data = new string('d', 2_000), Signature = "sig", ConfirmTimestamp = 1_000, ReserveTransactionStatus = status,
+        };
+
+        /// <summary>A reserve row's status in a slot, or null when the slot does not hold the row.</summary>
+        private string? SlotReserveStatus(int slotId, string hash) =>
+            _snap.GetCollection($"s{slotId}_rsrvtx").FindOne("$.Hash = @0", hash)?["ReserveTransactionStatus"].AsString;
+
+        private void WriteAt(long height, Action write)
+        {
+            StateWriteContext.SetHeight(height);
+            try { write(); }
+            finally { StateWriteContext.Clear(); }
+        }
+
+        /// <summary>A cycle at a block the store holds, so the slot is anchored and its next cycle copies by stamp.</summary>
+        private async Task AnchoredCycle(long height)
+        {
+            _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Insert(new Block { Height = height, Hash = $"canon-{height}", Transactions = new List<Transaction>() });
+            await StateSnapshotService.UpdateCycleAsync(height, $"canon-{height}");
+        }
+
+        [Fact]
+        public async Task ReserveRows_AreStampedByEveryWriteTheNodeMakes()
+        {
+            var row = ReserveRow("stamped");
+            WriteAt(41, () => ReserveRows().InsertSafe(row));
+            Assert.Equal(41, ReserveRows().FindOne(x => x.Hash == "stamped").LastModifiedHeight);
+
+            row.ReserveTransactionStatus = ReserveTransactionStatus.Confirmed;
+            StateWriteContext.SetHeight(47);
+            try { Assert.True(await ReserveRows().UpdateSafeAsync(row)); }
+            finally { StateWriteContext.Clear(); }
+            Assert.Equal(47, ReserveRows().FindOne(x => x.Hash == "stamped").LastModifiedHeight);
+
+            // With no block being applied the stamp is past the tip: copied again, never missed.
+            row.ReserveTransactionStatus = ReserveTransactionStatus.CalledBack;
+            Assert.True(ReserveRows().UpdateSafe(row));
+            Assert.Equal(Globals.LastBlock.Height + 1, ReserveRows().FindOne(x => x.Hash == "stamped").LastModifiedHeight);
+        }
+
+        [Fact]
+        public async Task UpdateCycle_CopiesOnlyTheReserveRowsChangedSinceTheSlot_AndTheSlotHoldsThemAll()
+        {
+            var priorBlocks = DbContext.DB;
+            DbContext.DB = _live;
+            try { await Body(); } finally { DbContext.DB = priorBlocks; }
+
+            async Task Body()
+            {
+            WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("settles-later")));
+            WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("untouched")));
+            // A row from a build before rows were stamped: it carries no stamp at all.
+            var legacy = BsonMapper.Global.ToDocument(ReserveRow("written-before-stamps"));
+            legacy.Remove("LastModifiedHeight");
+            _live.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS).Insert(legacy);
+
+            await AnchoredCycle(40);
+            await AnchoredCycle(50);
+            await AnchoredCycle(60);
+            Assert.All(StateSnapshotService.GetSlots().Where(x => x.Height > 0), slot =>
+            {
+                Assert.Equal("Pending", SlotReserveStatus(slot.SlotId, "settles-later"));
+                Assert.Equal("Pending", SlotReserveStatus(slot.SlotId, "written-before-stamps"));
+            });
+
+            // Block 65 settles one row and adds another.
+            WriteAt(65, () =>
+            {
+                var settled = ReserveRows().FindOne(x => x.Hash == "settles-later");
+                settled.ReserveTransactionStatus = ReserveTransactionStatus.Confirmed;
+                Assert.True(ReserveRows().UpdateSafe(settled));
+                ReserveRows().InsertSafe(ReserveRow("sent-at-65"));
+            });
+            // Tell a copied row from one left in place: mark the untouched one in the slot that is about to roll.
+            var oldest = StateSnapshotService.GetSlots().Single(x => x.Height == 40);
+            var inSlot = _snap.GetCollection($"s{oldest.SlotId}_rsrvtx");
+            var marked = inSlot.FindOne("$.Hash = @0", "untouched");
+            marked["Signature"] = "left in place";
+            inSlot.Update(marked);
+
+            await AnchoredCycle(70);
+
+            var rolled = StateSnapshotService.GetSlots().Single(x => x.Height == 70);
+            var stale = StateSnapshotService.GetSlots().Single(x => x.Height == 50);
+            Assert.Equal(oldest.SlotId, rolled.SlotId);
+            Assert.Equal("Confirmed", SlotReserveStatus(rolled.SlotId, "settles-later"));
+            Assert.Equal("Pending", SlotReserveStatus(rolled.SlotId, "sent-at-65"));
+            Assert.Equal("Pending", SlotReserveStatus(rolled.SlotId, "written-before-stamps"));
+            Assert.Equal("left in place", inSlot.FindOne("$.Hash = @0", "untouched")["Signature"].AsString); // not copied again
+            Assert.Equal(4, inSlot.Count());
+            // The slot that did not roll still holds block 50's rows.
+            Assert.Equal("Pending", SlotReserveStatus(stale.SlotId, "settles-later"));
+            Assert.Null(SlotReserveStatus(stale.SlotId, "sent-at-65"));
+            }
+        }
+
+        [Fact]
+        public async Task ASlotRolledForwardByStamp_RestoresTheReserveRowsAsTheyAre()
+        {
+            var priorBlocks = DbContext.DB;
+            DbContext.DB = _live;
+            try { await Body(); } finally { DbContext.DB = priorBlocks; }
+
+            async Task Body()
+            {
+            for (var i = 0; i < 20; i++)
+                WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("row-" + i)));
+            await AnchoredCycle(40);
+            await AnchoredCycle(50);
+            await AnchoredCycle(60);
+            for (var h = 61; h <= 69; h++)
+                WriteAt(h, () =>
+                {
+                    var row = ReserveRows().FindOne(x => x.Hash == "row-" + (h - 60));
+                    row.ReserveTransactionStatus = ReserveTransactionStatus.Confirmed;
+                    Assert.True(ReserveRows().UpdateSafe(row));
+                    ReserveRows().InsertSafe(ReserveRow("late-" + h));
+                });
+            await AnchoredCycle(70);
+
+            var raw = _live.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS);
+            var before = raw.FindAll().OrderBy(d => d["Hash"].AsString).Select(d => d.ToString()).ToList();
+            var rolled = StateSnapshotService.GetSlots().Single(x => x.Height == 70);
+
+            // As a restore does: the live table is emptied, then the slot is copied back by the node's own restore.
+            raw.DeleteAll();
+            Assert.True(StateSnapshotService.RestoreSlotToLive(rolled.SlotId));
+
+            Assert.Equal(29, before.Count);
+            Assert.Equal(before, raw.FindAll().OrderBy(d => d["Hash"].AsString).Select(d => d.ToString()).ToList());
+            }
+        }
+
         private decimal SlotBalance(int slotId, string key)
         {
             var col = _snap.GetCollection($"s{slotId}_astate");
