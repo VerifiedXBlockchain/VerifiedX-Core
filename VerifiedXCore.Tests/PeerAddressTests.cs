@@ -450,7 +450,9 @@ namespace VerifiedXCore.Tests
             Assert.Empty(_listener.Requests);
 
             Globals.ValAPIPort = _listener.Port;
-            await NetworkValidator.CheckValidatorLiveness("127.0.0.1");
+            NetworkValidator.LivenessDialsLocalAddressesForTests = true; // the listener is on this machine
+            try { await NetworkValidator.CheckValidatorLiveness("127.0.0.1"); }
+            finally { NetworkValidator.LivenessDialsLocalAddressesForTests = false; }
             Assert.Equal("GET /valapi/validator/GetWalletVersion HTTP/1.1", Assert.Single(_listener.Requests));
         }
 
