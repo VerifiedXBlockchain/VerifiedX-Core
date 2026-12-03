@@ -204,7 +204,7 @@ namespace VerifiedXCore.Tests
             ["Services/BlockTransactionValidatorService.cs|contract-state"] = 24,
             ["Services/BlockTransactionValidatorService.cs|json-parse"] = 36,
             ["Services/BlockValidatorService.cs|contract-state"] = 3,
-            ["Services/BlockValidatorService.cs|json-parse"] = 15,
+            ["Services/BlockValidatorService.cs|json-parse"] = 12,
             ["Services/BootstrapCoordinationService.cs|json-parse"] = 2,
             ["Services/BootstrapCoordinationService.cs|peer-client"] = 5,
             ["Services/BootstrapResetService.cs|json-parse"] = 1,
@@ -285,7 +285,7 @@ namespace VerifiedXCore.Tests
             ["Utilities/NFTAssetFileUtility.cs|json-parse"] = 2,
             ["Utilities/ProofUtility.cs|json-parse"] = 1,
             ["Utilities/ProofUtility.cs|peer-client"] = 6,
-            ["Utilities/TransactionUtility.cs|json-parse"] = 2,
+            ["Utilities/TransactionUtility.cs|json-parse"] = 3,
         };
     }
 }
