@@ -3713,7 +3713,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
                             if (backup.Unbound)
+                            {
                                 FrostPeerKeyBackup.TrimUnbound(ownerAddress, uid => !string.IsNullOrEmpty(FrostDkgGuard.ResolveOnChainGroupPublicKey(uid)));
+                                // The owner already has as many recent backups awaiting a contract as are kept: this one was not.
+                                if (FrostPeerKeyBackup.GetBackup(ownerAddress, smartContractUID) == null)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Too many recent backups of this owner await a contract; not stored. Send it again later, or once its contract is on chain." }));
+                                    return;
+                                }
+                            }
 
                             // Compute hash of stored blob for verification by sender
                             var storedHash = Convert.ToHexString(
