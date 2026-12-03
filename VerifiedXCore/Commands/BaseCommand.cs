@@ -311,7 +311,7 @@ namespace VerifiedXCore.Commands
                     else
                     {
                         var repl = new TrilliumRepl();
-                        var result = repl.Run(commandParameter);
+                        var result = repl.RunConsoleCommand(commandParameter);
                     }
                     Globals.StopConsoleOutput = false;
                     break;
