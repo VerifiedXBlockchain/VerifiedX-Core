@@ -131,6 +131,70 @@ namespace VerifiedXCore.Tests
             Assert.True(beacon.Content.Served <= 16, $"{beacon.Content.Served} bytes were read from the beacon");
         }
 
+        /// <summary>A body that gives its first bytes and then breaks off, or never gives another byte.</summary>
+        private sealed class BrokenBody : HttpContent
+        {
+            private readonly byte[] _start;
+            private readonly bool _stall;
+            public BrokenBody(byte[] start, bool stall) { _start = start; _stall = stall; }
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => throw new IOException("the connection broke off");
+            protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new Body(_start, _stall));
+            protected override bool TryComputeLength(out long length) { length = _start.Length + 1_000_000; return true; }
+
+            private sealed class Body : MemoryStream
+            {
+                private readonly bool _stall;
+                public Body(byte[] start, bool stall) : base(start, writable: false) => _stall = stall;
+                public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                {
+                    var n = await base.ReadAsync(buffer, cancellationToken);
+                    if (n > 0) return n;
+                    if (!_stall) throw new IOException("the connection broke off");
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                    return 0;
+                }
+                public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken) => CopyAsync(destination, cancellationToken);
+                private async Task CopyAsync(Stream destination, CancellationToken cancellationToken)
+                {
+                    var buffer = new byte[4096];
+                    int n;
+                    while ((n = await ReadAsync(buffer, cancellationToken)) > 0)
+                        await destination.WriteAsync(buffer.AsMemory(0, n), cancellationToken);
+                }
+            }
+        }
+
+        private sealed class BrokenBeacon : HttpMessageHandler
+        {
+            private readonly bool _stall;
+            public BrokenBeacon(bool stall) => _stall = stall;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new BrokenBody(Encoding.ASCII.GetBytes(new string('p', 3000)), _stall) });
+        }
+
+        [Theory]
+        [InlineData(false)] // the connection breaks off part way
+        [InlineData(true)]  // the beacon stops sending and holds the connection open
+        public async Task DownloadThatDoesNotFinish_LeavesNoFile_AndEndsWithinTheClientsTimeout(bool stall)
+        {
+            BeaconClient.AssetDownloadClient = new HttpClient(new BrokenBeacon(stall)) { Timeout = TimeSpan.FromSeconds(2) };
+            var contract = Guid.NewGuid().ToString("N") + ":1790000000";
+
+            var download = BeaconClient.Receive_New("art.png", "203.0.113.9", 13338, contract);
+            Assert.Same(download, await Task.WhenAny(download, Task.Delay(TimeSpan.FromSeconds(20))));
+
+            Assert.Equal(-1, (await download).Status);
+            var path = NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract);
+            Assert.False(File.Exists(path));
+            Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(path)!));
+
+            // The asset is not taken for downloaded: the next try fetches it.
+            _file = new byte[] { 1, 2, 3 };
+            BeaconClient.AssetDownloadClient = new HttpClient(new Beacon(() => _file));
+            Assert.Equal(1, (await BeaconClient.Receive_New("art.png", "203.0.113.9", 13338, contract)).Status);
+            Assert.Equal(_file, File.ReadAllBytes(path));
+        }
+
         [Fact]
         public async Task WebPCutShortBeforeItsFirstChunk_IsNotWritten()
         {

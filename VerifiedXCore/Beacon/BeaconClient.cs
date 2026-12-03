@@ -403,7 +403,10 @@ namespace VerifiedXCore.Beacon
                     string url = $"http://{serverIpAddress}:{serverPort}/download/{scUID}/{fileName}";
 
                     // The body is read as it arrives, so a file refused at its first bytes is not downloaded any further.
-                    using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+                    // One deadline covers the request and every read of the body, as the client's timeout did for both.
+                    using var deadline = client.Timeout > TimeSpan.Zero && client.Timeout != Timeout.InfiniteTimeSpan
+                        ? new CancellationTokenSource(client.Timeout) : new CancellationTokenSource();
+                    using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -412,22 +415,32 @@ namespace VerifiedXCore.Beacon
                     }
 
                     // The start of the file says what it is, whatever its name: an image of a kind that is not kept is never written.
-                    using var content = await response.Content.ReadAsStreamAsync();
+                    using var content = await response.Content.ReadAsStreamAsync(deadline.Token);
                     var head = new byte[16];
                     var read = 0;
                     while (read < head.Length)
                     {
-                        var n = await content.ReadAsync(head.AsMemory(read));
+                        var n = await content.ReadAsync(head.AsMemory(read), deadline.Token);
                         if (n == 0) break;
                         read += n;
                     }
                     if (ImageKindRefusal(head.AsSpan(0, read)) is { } refusal)
                         return new BeaconResponse { Status = -1, Description = refusal };
 
-                    using (var fileStream = new FileStream(saveArea, FileMode.Create))
+                    // Written beside its place and moved there whole: a download that breaks off leaves no file that reads as the asset.
+                    var partial = saveArea + ".part";
+                    try
                     {
-                        await fileStream.WriteAsync(head.AsMemory(0, read));
-                        await content.CopyToAsync(fileStream);
+                        using (var fileStream = new FileStream(partial, FileMode.Create))
+                        {
+                            await fileStream.WriteAsync(head.AsMemory(0, read), deadline.Token);
+                            await content.CopyToAsync(fileStream, deadline.Token);
+                        }
+                        File.Move(partial, saveArea, overwrite: true);
+                    }
+                    finally
+                    {
+                        if (File.Exists(partial)) File.Delete(partial);
                     }
 
                     Console.WriteLine("File downloaded successfully!");
