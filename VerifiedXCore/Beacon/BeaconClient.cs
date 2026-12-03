@@ -427,20 +427,24 @@ namespace VerifiedXCore.Beacon
                     if (ImageKindRefusal(head.AsSpan(0, read)) is { } refusal)
                         return new BeaconResponse { Status = -1, Description = refusal };
 
-                    // Written beside its place and moved there whole: a download that breaks off leaves no file that reads as the asset.
-                    var partial = saveArea + ".part";
+                    // Written beside its place under a name of this download's own and moved there whole: a download that
+                    // breaks off leaves no file that reads as the asset, and no other asset's file is touched.
+                    var partial = saveArea + "." + Guid.NewGuid().ToString("N") + ".part";
+                    var created = false;
                     try
                     {
-                        using (var fileStream = new FileStream(partial, FileMode.Create))
+                        using (var fileStream = new FileStream(partial, FileMode.CreateNew))
                         {
+                            created = true;
                             await fileStream.WriteAsync(head.AsMemory(0, read), deadline.Token);
                             await content.CopyToAsync(fileStream, deadline.Token);
                         }
                         File.Move(partial, saveArea, overwrite: true);
+                        created = false;
                     }
                     finally
                     {
-                        if (File.Exists(partial)) File.Delete(partial);
+                        if (created) File.Delete(partial);
                     }
 
                     Console.WriteLine("File downloaded successfully!");

@@ -196,6 +196,23 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ADownload_TouchesNoOtherAssetOfTheContract_HoweverItIsNamed()
+        {
+            var contract = Guid.NewGuid().ToString("N") + ":1790000000";
+            _file = new byte[] { 9, 9, 9 };
+            Assert.Equal(1, (await BeaconClient.Receive_New("art.png.part", "203.0.113.9", 13338, contract)).Status);
+            var other = NFTAssetFileUtility.CreateNFTAssetPath("art.png.part", contract);
+
+            _file = new byte[] { 1, 2, 3 };
+            Assert.Equal(1, (await BeaconClient.Receive_New("art.png", "203.0.113.9", 13338, contract)).Status);
+            BeaconClient.AssetDownloadClient = new HttpClient(new BrokenBeacon(stall: false)) { Timeout = TimeSpan.FromSeconds(2) };
+            Assert.Equal(-1, (await BeaconClient.Receive_New("art2.png", "203.0.113.9", 13338, contract)).Status);
+
+            Assert.Equal(new byte[] { 9, 9, 9 }, File.ReadAllBytes(other));
+            Assert.Equal(new[] { "art.png", "art.png.part" }, Directory.EnumerateFiles(Path.GetDirectoryName(other)!).Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal));
+        }
+
+        [Fact]
         public async Task WebPCutShortBeforeItsFirstChunk_IsNotWritten()
         {
             var (answer, path) = await Download("art.webp", WebP("VP8 ").Take(14).ToArray());
