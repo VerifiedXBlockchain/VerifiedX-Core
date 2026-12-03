@@ -2298,16 +2298,16 @@ namespace VerifiedXCore.Services
         /// when the responders disagree at a seq, that node cannot tell which record its peers hold.
         /// </summary>
         /// <remarks>
-        /// Only records that verify count: each responder's records are read as the run that extends this node's head (or,
-        /// with no head, the run from a valid genesis), every one signed as the successor of the one before. A record that
-        /// is unsigned, signed by others or not a successor is no evidence that the peers disagree; counted, one peer's
-        /// made-up hash at the next seq kept this node from adopting the record every other peer held.
+        /// Only records that verify count: each responder's records are read as the run adoption could follow from this
+        /// node's head as it is now (<see cref="VerifiedRun"/>), every one signed as the successor of the one before. A
+        /// record that is unsigned, signed by others or not a successor is no evidence that the peers disagree; counted,
+        /// one peer's made-up hash at the next seq kept this node from adopting the record every other peer held.
         /// </remarks>
         internal static long? ContestedSeq(long localHeadSeq, IEnumerable<(string Ip, long HeadSeq, List<CasterMembershipRecord> Records)> responses)
         {
             long? lowest = null;
             foreach (var group in responses
-                         .SelectMany(r => VerifiedRun(localHeadSeq, r.Records))
+                         .SelectMany(r => VerifiedRun(r.Records))
                          .Where(rec => rec != null && rec.RecordSeq > localHeadSeq)
                          .GroupBy(rec => rec.RecordSeq))
             {
@@ -2319,22 +2319,41 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The records of one responder that verify above <paramref name="localHeadSeq"/>: the run that extends this node's
-        /// head, or with no head the run from a valid genesis, each judged as the successor of the one before.
+        /// The records of one responder that adoption could follow, each verified as the successor of the one before: from
+        /// this node's head as it is when the answers are judged (a record adopted while the pull waited moves it), and
+        /// starting, as adoption may, from a valid record of the responder's at the head's own seq in place of the head (a
+        /// sibling), so the successors it names are counted too. With no head, the run from a valid genesis.
         /// </summary>
-        private static List<CasterMembershipRecord> VerifiedRun(long localHeadSeq, List<CasterMembershipRecord>? records)
+        private static List<CasterMembershipRecord> VerifiedRun(List<CasterMembershipRecord>? records)
         {
-            if (records == null || records.Count == 0) return new List<CasterMembershipRecord>();
-            if (localHeadSeq >= 0)
-                return CasterMembershipStore.GetCurrent()?.RecordSeq == localHeadSeq
-                    ? CasterMembershipStore.ValidRunFromHead(records) : new List<CasterMembershipRecord>();
             var run = new List<CasterMembershipRecord>();
-            var bySeq = records.Where(r => r != null).GroupBy(r => r.RecordSeq).ToDictionary(g => g.Key, g => g.First());
-            CasterMembershipRecord? prev = null;
-            for (long seq = 0; bySeq.TryGetValue(seq, out var next); seq++)
+            if (records == null || records.Count == 0) return run;
+            var offered = new Dictionary<long, CasterMembershipRecord>();
+            foreach (var r in records)
+                if (r != null && !offered.ContainsKey(r.RecordSeq)) offered[r.RecordSeq] = r;
+
+            var head = CasterMembershipStore.GetCurrent();
+            CasterMembershipRecord? prev = head == null ? null : CasterMembershipStore.GetBySeq(head.RecordSeq - 1);
+            var seq = head?.RecordSeq ?? 0;
+            if (head != null && head.RecordSeq > 0 && prev == null)
             {
-                if (!CasterMembershipStore.ValidateSuccessor(prev, next, out _, termEnded: true,
-                        bySeq: s => run.FirstOrDefault(x => x.RecordSeq == s))) break;
+                // A head kept without its predecessor cannot be replaced: the run starts above it.
+                prev = head;
+                seq = head.RecordSeq + 1;
+            }
+            CasterMembershipRecord? BySeq(long s) => run.FirstOrDefault(x => x.RecordSeq == s) ?? CasterMembershipStore.GetBySeq(s);
+            for (; ; seq++)
+            {
+                var atHead = head != null && seq == head.RecordSeq;
+                if (!offered.TryGetValue(seq, out var next)
+                    || (atHead && string.Equals(next.RecordHash, head!.RecordHash, StringComparison.Ordinal))
+                    || !CasterMembershipStore.ValidateSuccessor(prev, next, out _, termEnded: true, bySeq: BySeq))
+                {
+                    // At the head's seq, a responder that holds the head, or nothing valid in its place, goes on from the head.
+                    if (!atHead) break;
+                    prev = head;
+                    continue;
+                }
                 run.Add(next);
                 prev = next;
             }

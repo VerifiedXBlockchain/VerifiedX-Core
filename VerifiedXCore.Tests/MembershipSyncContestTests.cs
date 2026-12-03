@@ -152,6 +152,58 @@ namespace VerifiedXCore.Tests
             Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
         }
 
+        /// <summary>A record at <paramref name="seq"/> after <paramref name="prev"/>, naming <paramref name="casters"/>, signed by a majority of prev's set.</summary>
+        private CasterMembershipRecord Next(CasterMembershipRecord prev, long effective, List<CasterInfo> casters, string change)
+        {
+            var r = new CasterMembershipRecord
+            {
+                RecordSeq = prev.RecordSeq + 1, EffectiveFromHeight = effective, PrevRecordHash = prev.RecordHash, ChangeType = change,
+                Casters = casters.OrderBy(c => c.Address, StringComparer.Ordinal).ToList(),
+            };
+            r.RecordHash = CasterMembershipStore.ComputeRecordHash(r);
+            var payload = CasterMembershipStore.CanonicalPayload(r);
+            foreach (var m in _members.Where(m => prev.Casters.Any(c => c.Address == m.Address)).Take(prev.Casters.Count / 2 + 1))
+                r.Signatures.Add(new RecordSignature { SignerAddress = m.Address, Signature = SignatureService.CreateSignature(payload, m.Key, m.Pub) });
+            return r;
+        }
+
+        [Fact]
+        public void TwoValidRecordsAboveAHeadAdoptedWhileThePullWaited_StillContestTheirSeq()
+        {
+            TipAt(Effective + 500);
+            var four = Successor(Effective);
+            Assert.True(CasterMembershipStore.TryAppend(four, out var why, fromSync: true), why);
+            var a = Next(four, Effective + 10, four.Casters, "Promotion");
+            var b = Next(four, Effective + 20, four.Casters, "Promotion");
+            var responses = new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", four, a), From("10.0.0.3", four, b) };
+
+            // The pull began at seq 3; seq 4 was adopted from an announcement while it waited.
+            Assert.Equal(HeadSeq + 2, CasterDiscoveryService.ContestedSeq(HeadSeq, responses));
+            Assert.Equal(0, CasterDiscoveryService.AdoptResponses(HeadSeq, responses));
+            Assert.Equal(HeadSeq + 1, CasterMembershipStore.GetCurrent()!.RecordSeq);
+        }
+
+        [Fact]
+        public void DifferentSuccessorsOfARecordThatMayReplaceOurHead_ContestTheirSeq()
+        {
+            TipAt(Effective + 500);
+            // The head's predecessor is held, so a valid record at the head's seq may take the head's place.
+            var two = new CasterMembershipRecord { RecordSeq = HeadSeq - 1, EffectiveFromHeight = 300, PrevRecordHash = "older", ChangeType = "Promotion", Casters = _head.Casters.ToList() };
+            two.RecordHash = CasterMembershipStore.ComputeRecordHash(two);
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Insert(two.RecordSeq, two);
+            CasterMembershipStore.InvalidateCache();
+
+            var sibling = Next(two, 401, _head.Casters, "Rotation");
+            Assert.NotEqual(_head.RecordHash, sibling.RecordHash);
+            var a = Next(sibling, Effective, sibling.Casters.Take(2).ToList(), "Demotion");
+            var b = Next(sibling, Effective, sibling.Casters.Skip(1).ToList(), "Demotion");
+            var responses = new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", sibling, a), From("10.0.0.3", sibling, b) };
+
+            Assert.Equal(HeadSeq + 1, CasterDiscoveryService.ContestedSeq(HeadSeq, responses));
+            CasterDiscoveryService.AdoptResponses(HeadSeq, responses);
+            Assert.Equal(HeadSeq, CasterMembershipStore.GetCurrent()!.RecordSeq);
+        }
+
         [Fact]
         public void ADisagreementAtOrBelowOurHead_IsNotAContest()
         {
