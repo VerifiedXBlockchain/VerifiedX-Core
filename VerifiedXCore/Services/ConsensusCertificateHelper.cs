@@ -206,8 +206,8 @@ namespace VerifiedXCore.Services
                 catch { }
             }
 
-            var needCount = ConsensusCertificateVerifier.RequiredAttestationsForHeight(block.Height);
-            var attestors = ConsensusCertificateVerifier.AttestorSetForHeight(block.Height);
+            var needCount = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
+            var attestors = ConsensusCertificateVerifier.AttestorSetFor(block);
             var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal)
             {
                 [acc.Address] = new CasterAttestation { CasterAddress = acc.Address, Signature = sig, Timestamp = TimeUtil.GetTime() }
@@ -267,8 +267,8 @@ namespace VerifiedXCore.Services
                     || !ConsensusCertificateRules.SupportsConsensusCertificate(block.Version))
                     return;
 
-                var need = ConsensusCertificateVerifier.RequiredAttestationsForHeight(block.Height);
-                var attestorSet = ConsensusCertificateVerifier.AttestorSetForHeight(block.Height);
+                var need = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
+                var attestorSet = ConsensusCertificateVerifier.AttestorSetFor(block);
                 var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
                 var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
 
