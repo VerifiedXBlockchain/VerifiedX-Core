@@ -88,6 +88,13 @@ namespace VerifiedXCore.Utilities
                 return 0;
             var attestorSet = ConsensusCertificateVerifier.AttestorSetFor(block);
             var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            // From the height, as block validation counts it: one check per committee member at most.
+            if (block.Height >= Globals.CertificateCheckBoundHeight)
+            {
+                var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                ConsensusCertificateVerifier.CountAttestations(block.ConsensusCertificate.Attestations, attestorSet, msg, int.MaxValue, counted);
+                return counted.Count;
+            }
             var signers = new HashSet<string>(StringComparer.Ordinal);
             foreach (var a in block.ConsensusCertificate.Attestations)
             {

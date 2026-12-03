@@ -135,6 +135,16 @@ namespace VerifiedXCore.Services
             if (cert.Attestations == null)
                 return false;
 
+            // From the height: one signature check per committee member at most, stopping once enough have verified. Before
+            // it, every entry naming a member was checked, so a copy padded with that member's name cost a check per entry.
+            if (block.Height >= Globals.CertificateCheckBoundHeight)
+            {
+                var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                CountAttestations(cert.Attestations, casterSet,
+                    ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash), need, counted);
+                return counted.Count >= need;
+            }
+
             foreach (var a in cert.Attestations)
             {
                 if (string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature))

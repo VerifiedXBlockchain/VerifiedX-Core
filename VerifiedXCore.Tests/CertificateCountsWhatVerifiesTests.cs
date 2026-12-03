@@ -119,6 +119,62 @@ namespace VerifiedXCore.Tests
             Assert.True(ConsensusCertificateHelper.TryAttachCertificateAsync(real).GetAwaiter().GetResult());
         }
 
+        /// <summary><paramref name="padding"/> entries naming member 0 with a signature that does not verify.</summary>
+        private List<CasterAttestation> Padding(int padding)
+        {
+            var bad = SignatureService.CreateSignature("not this block's attestation", _members[0].Key, _members[0].Pub);
+            return Enumerable.Range(0, padding).Select(_ => new CasterAttestation { CasterAddress = _members[0].Address, Signature = bad }).ToList();
+        }
+
+        [Fact]
+        public void FromTheHeight_AMembersNamePaddedIntoACertificate_CostsOneCheck_AndAGenuineCertificateStillVerifies()
+        {
+            var prior = Globals.CertificateCheckBoundHeight;
+            try
+            {
+                Globals.CertificateCheckBoundHeight = Height;
+
+                // Padding ahead of the real attestations: one check for member 0, so the copy is judged at once. Without
+                // member 0 it is short of a quorum, as a copy whose certificate was stripped is; the node takes another copy.
+                var padded = NewBlock();
+                var entries = Padding(2_000);
+                entries.AddRange(_members.Select(m => Signed(padded, m)));
+                padded.ConsensusCertificate = Cert(padded, entries);
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                Assert.False(ConsensusCertificateVerifier.VerifyOrNotRequired(padded));
+                Assert.Equal(2, ForkChoiceUtility.CountValidCertWeight(padded));
+                watch.Stop();
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+
+                // A genuine certificate verifies; padding after its quorum is never read.
+                var genuine = NewBlock();
+                var real = _members.Select(m => Signed(genuine, m)).ToList();
+                genuine.ConsensusCertificate = Cert(genuine, real.Concat(Padding(2_000)));
+                watch.Restart();
+                Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(genuine));
+                Assert.Equal(3, ForkChoiceUtility.CountValidCertWeight(genuine));
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+            }
+            finally { Globals.CertificateCheckBoundHeight = prior; }
+        }
+
+        [Fact]
+        public void BelowTheHeight_ACertificateIsJudgedAsBefore()
+        {
+            var prior = Globals.CertificateCheckBoundHeight;
+            try
+            {
+                Globals.CertificateCheckBoundHeight = Height + 1;
+                var block = NewBlock();
+                var entries = Padding(3);
+                entries.AddRange(_members.Select(m => Signed(block, m)));
+                block.ConsensusCertificate = Cert(block, entries);
+                Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(block));
+                Assert.Equal(3, ForkChoiceUtility.CountValidCertWeight(block));
+            }
+            finally { Globals.CertificateCheckBoundHeight = prior; }
+        }
+
         [Fact]
         public void ACommitteeMembersEntries_CostOneCheckEach_AndRepeatsAndStrangersCountForNothing()
         {
