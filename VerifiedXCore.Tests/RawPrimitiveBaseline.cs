@@ -230,7 +230,7 @@ namespace VerifiedXCore.Tests
             ["Services/KeystoreCrypto.cs|base64"] = 1,
             ["Services/LedgerIntegrityRules.cs|base64"] = 3,
             ["Services/LedgerIntegrityRules.cs|contract-state"] = 9,
-            ["Services/LedgerIntegrityRules.cs|json-parse"] = 17,
+            ["Services/LedgerIntegrityRules.cs|json-parse"] = 15,
             ["Services/MonitoringService.cs|log-write"] = 1,
             ["Services/NetworkStallSurvey.cs|peer-client"] = 1,
             ["Services/PasswordKeyWrap.cs|base64"] = 2,
