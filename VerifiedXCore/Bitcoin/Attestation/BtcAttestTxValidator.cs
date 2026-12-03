@@ -136,6 +136,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var refusal = BtcPaymentBooking.Refusal(booking, height, out _);
                     if (refusal != null)
                         return (false, $"Payment booking refused: {refusal}");
+                    // At admission, the smallest-position rule every block applies to the booking's debit.
+                    if (admission && SameBlockDebitGuard.MinimumPositionRefusal(tx) is { } position)
+                        return (false, position);
                     if (admission && BookingInMempool(booking.PaymentId, tx.Hash))
                         return (false, "A booking of this payment is already in the mempool.");
                     return (true, "Transaction has been verified.");

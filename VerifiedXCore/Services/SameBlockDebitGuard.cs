@@ -119,6 +119,16 @@ namespace VerifiedXCore.Services
                         return debits;
                     }
 
+                    case TransactionType.VBTC_V2_PAYMENT_BOOKED:
+                    {
+                        // A booking debits its booked request's requester on the vault it names, as the request would.
+                        if (Bitcoin.Attestation.BtcPaymentBooking.Active(judged)
+                            && Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _) && booking != null
+                            && Bitcoin.Attestation.BtcPaymentBooking.DebitOf(booking) is { } booked)
+                            debits.Add((new DebitKey(LedgerKind.VbtcV2, booking.ContractUID, booked.Requester), booked.Amount));
+                        return debits;
+                    }
+
                     case TransactionType.VBTC_V2_BRIDGE_LOCK:
                     {
                         var jobj = JObject.Parse(tx.Data);

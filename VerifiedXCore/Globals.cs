@@ -649,7 +649,7 @@ namespace VerifiedXCore
         /// <summary>
         /// From this height a vault's Bitcoin payment the chain keeps as made for nothing open can be booked against the
         /// withdrawal request it was made for (VBTC_V2_PAYMENT_BOOKED): after a rewind removed the request, its requester is
-        /// debited whatever it holds now. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// debited, never below zero. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
         /// Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long OrphanedPaymentBookingHeight = long.MaxValue;
