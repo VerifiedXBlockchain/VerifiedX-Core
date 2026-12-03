@@ -588,6 +588,11 @@ namespace VerifiedXCore.Services
 
         private const int MAX_PORT_CHECK_RETRIES = 3;
 
+        /// <summary>How the validator loop checks one of its own ports, and how long it waits: at its start, after a failed check, and between passes.</summary>
+        internal static Func<string, int, bool> SelfPortCheck = PortUtility.IsPortOpen;
+        internal static (TimeSpan Start, TimeSpan AfterFailedCheck, TimeSpan BetweenPasses) StartupWaits =
+            (TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(15));
+
         /// <summary>
         /// Target number of validator SignalR connections to maintain.
         /// The loop will keep trying to connect until this many active connections exist.
@@ -750,7 +755,7 @@ namespace VerifiedXCore.Services
         internal static async Task StartupValidators()
         {
             //wait 5 seconds
-            await Task.Delay(new TimeSpan(0,0,5));
+            await Task.Delay(StartupWaits.Start);
             int portFailCount = 0;
 
             while (true)
@@ -767,9 +772,9 @@ namespace VerifiedXCore.Services
                     continue;
                 }
 
-                Globals.IsValidatorPortOpen = PortUtility.IsPortOpen(myIP, Globals.ValPort);
-                Globals.IsValidatorAPIPortOpen = PortUtility.IsPortOpen(myIP, Globals.ValAPIPort);
-                Globals.IsFROSTAPIPortOpen = PortUtility.IsPortOpen(myIP, Globals.FrostValidatorPort);
+                Globals.IsValidatorPortOpen = SelfPortCheck(myIP, Globals.ValPort);
+                Globals.IsValidatorAPIPortOpen = SelfPortCheck(myIP, Globals.ValAPIPort);
+                Globals.IsFROSTAPIPortOpen = SelfPortCheck(myIP, Globals.FrostValidatorPort);
 
                 if(!Globals.IsFROSTAPIPortOpen || !Globals.IsValidatorAPIPortOpen || !Globals.IsValidatorPortOpen)
                 {
@@ -782,33 +787,34 @@ namespace VerifiedXCore.Services
                     AnsiConsole.WriteLine("Validator API Port (" + Globals.ValAPIPort + "): " + (Globals.IsValidatorAPIPortOpen ? "[green]Open[/]" : "[red]Closed[/]"));
                     AnsiConsole.WriteLine("Frost API Port (" + Globals.FrostValidatorPort + "): " + (Globals.IsFROSTAPIPortOpen ? "[green]Open[/]" : "[red]Closed[/]"));
 
-                    if (portFailCount >= MAX_PORT_CHECK_RETRIES)
+                    // The check is this node reaching its own address, which a slow or busy path fails for a while. The
+                    // validator is not stopped for it: while the ports read closed it sends no heartbeat (PortsOpened) and
+                    // opens no new validator connections, and it goes on from the next pass that finds them open.
+                    if (portFailCount == MAX_PORT_CHECK_RETRIES)
                     {
                         Console.WriteLine("============================================================");
-                        Console.WriteLine("VALIDATOR STOPPED: Required ports are not reachable after " + MAX_PORT_CHECK_RETRIES + " attempts.");
+                        Console.WriteLine("VALIDATOR PORTS UNREACHABLE: Required ports are not reachable after " + MAX_PORT_CHECK_RETRIES + " attempts.");
                         Console.WriteLine("Please ensure your firewall/router has the following ports open:");
                         Console.WriteLine($"  Validator Port:     {Globals.ValPort}");
                         Console.WriteLine($"  Validator API Port: {Globals.ValAPIPort}");
                         Console.WriteLine($"  FROST API Port:     {Globals.FrostValidatorPort}");
-                        Console.WriteLine("Fix your port configuration and restart the wallet to try again.");
+                        Console.WriteLine("The ports are checked again every " + (int)StartupWaits.AfterFailedCheck.TotalSeconds + " seconds. No heartbeat is sent until they are reachable.");
                         Console.WriteLine("============================================================");
-                        LogUtility.Log($"Validator stopped due to unreachable ports after {MAX_PORT_CHECK_RETRIES} attempts. ValPort={Globals.ValPort} open={Globals.IsValidatorPortOpen}, ValAPIPort={Globals.ValAPIPort} open={Globals.IsValidatorAPIPortOpen}, FrostPort={Globals.FrostValidatorPort} open={Globals.IsFROSTAPIPortOpen}",
+                        ErrorLogUtility.LogError($"Validator ports not reachable after {MAX_PORT_CHECK_RETRIES} attempts on IP {myIP}. ValPort={Globals.ValPort} open={Globals.IsValidatorPortOpen}, ValAPIPort={Globals.ValAPIPort} open={Globals.IsValidatorAPIPortOpen}, FrostPort={Globals.FrostValidatorPort} open={Globals.IsFROSTAPIPortOpen}. Checking again every {(int)StartupWaits.AfterFailedCheck.TotalSeconds} seconds.",
                             "ValidatorService.StartupValidators()");
-                        ErrorLogUtility.LogError($"Validator stopped: required ports not reachable after {MAX_PORT_CHECK_RETRIES} attempts on IP {myIP}.",
-                            "ValidatorService.StartupValidators()");
-                        await DoMasterNodeStop();
-                        return;
                     }
 
-                    await Task.Delay(new TimeSpan(0, 0, 30));
+                    await Task.Delay(StartupWaits.AfterFailedCheck);
                     continue;
                 }
 
                 // All ports verified open — update global flag and reset fail counter
+                if (portFailCount >= MAX_PORT_CHECK_RETRIES)
+                    LogUtility.Log("Validator ports are reachable again.", "ValidatorService.StartupValidators()");
                 portFailCount = 0;
                 Globals.PortsOpened = true;
 
-                var delay = new TimeSpan(0,0,15);
+                var delay = StartupWaits.BetweenPasses;
 
                 try
                 {
