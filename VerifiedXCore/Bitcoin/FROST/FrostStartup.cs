@@ -3400,9 +3400,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Store this validator's signature share
-                            session.Round2Shares.TryAdd(myAddr, signatureShare);
-
                             // FIND-028: Record signing completed for withdrawal dedup tracking.
                             // After generating a signature share, this validator has committed its key
                             // share to THIS transaction for this withdrawal input. Re-signing the same
@@ -3410,13 +3407,22 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // and the tx's input outpoints are pinned contract-wide so a different
                             // withdrawal can only sign a CONFLICTING tx until this one is observed
                             // on-chain.
-                            if (!string.IsNullOrEmpty(session.WithdrawalRequestHash))
-                            {
-                                VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker
+                            // The share leaves only with its durable record written: without it nothing here would refuse a
+                            // second transaction for the payment after a restart, the in-memory expiry or a rollback.
+                            if (!string.IsNullOrEmpty(session.WithdrawalRequestHash)
+                                && !VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker
                                     .RecordSigningCompleted(session.SmartContractUID, session.WithdrawalRequestHash, sessionId,
                                         session.InputIndex, session.MessageHash, session.TxInputOutpoints, session.BtcTxId,
-                                        FrostSigningAuthorization.SigningScope(session.SmartContractUID, session.BtcTxId));
+                                        FrostSigningAuthorization.SigningScope(session.SmartContractUID, session.BtcTxId)))
+                            {
+                                ErrorLogUtility.LogError($"FROST Sign Round 2 REFUSED for session {sessionId}: the signing record could not be written; no share is given.", "FrostStartup.SignRound2");
+                                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This validator could not record the signing; no share is given" }));
+                                return;
                             }
+
+                            // Store this validator's signature share
+                            session.Round2Shares.TryAdd(myAddr, signatureShare);
 
                             LogUtility.Log($"[FROST] Signing Round 2 signature share generated via native library for session {sessionId}", "FrostStartup.SignRound2");
 
@@ -3937,7 +3943,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             if (share == null || share.RestoredFromPeersAt <= 0) return null;
             if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) != null) return null; // its transactions are fixed in state
-            if (VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(scUID, paymentReference).Any(e => !string.IsNullOrEmpty(e.BtcTxId)))
+            if (VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(scUID, paymentReference, throwIfUnreadable: true).Any(e => !string.IsNullOrEmpty(e.BtcTxId)))
                 return null; // it has signed for this payment since, and its records say what
             var opened = PaymentOpenedAt(scUID, paymentReference);
             if (opened.HasValue && opened.Value >= share.RestoredFromPeersAt) return null;
@@ -3962,7 +3968,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 // Every record for this payment, under whatever spelling of its reference it was signed under (several
                 // can share one stored reference). A new transaction is signed only once every other one can never confirm.
-                var allRecords = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(scUID, withdrawalRequestHash);
+                var allRecords = VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(scUID, withdrawalRequestHash, throwIfUnreadable: true);
                 // A bridge exit's reference keeps a prefix of its burn, and burns can share one: a record of a transaction
                 // state holds for another of those exits is that exit's, and is not judged against this payment. A record
                 // from before exact spellings stays until its operator releases it: it may be the only trace of a second
