@@ -81,6 +81,7 @@ namespace VerifiedXCore.Tests
             Globals.ValAPIPort = _peer.Port;
             Globals.Port = _peer.Port;
             Globals.HttpClientFactory = StartupClients();
+            NetworkValidator.LivenessDialsLocalAddressesForTests = true; // the peer listens on this machine
             AttestationGuard.ResetForTests();
         }
 
@@ -89,6 +90,7 @@ namespace VerifiedXCore.Tests
             foreach (var host in _hosts) { try { host.Dispose(); } catch { } }
             _peer.Dispose();
             _elsewhere.Dispose();
+            NetworkValidator.LivenessDialsLocalAddressesForTests = false;
             AttestationGuard.ResetForTests();
             Globals.ReleaseSignerAddresses = _priorSigners;
             Globals.GitHubLatestReleaseAssetsDict.Clear();

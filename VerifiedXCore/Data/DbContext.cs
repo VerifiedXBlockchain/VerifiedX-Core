@@ -26,12 +26,14 @@ namespace VerifiedXCore.Data
             // DateTime/DateTimeOffset RegisterType handlers to Global — most databases rely on
             // LiteDB's default DateTime handling and changing it would alter their on-disk format.
             BsonMapper.Global = new BsonMapper(null, LegacyTypeNameBinder.Instance);
+            StringMapBson.Register(BsonMapper.Global);
         }
 
         /// <summary>Mapper for the DBs that need ISO-8601 DateTime round-tripping; includes the legacy type-name binder.</summary>
         private static BsonMapper CreateDbMapper()
         {
             var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance);
+            StringMapBson.Register(mapper);
             // Text is stored as given. The mapper's default trims it, and a transaction's hash covers its Data verbatim: a
             // block whose Data ended in a space was valid as received and failed its hash as read back and served.
             mapper.TrimWhitespace = false;
@@ -251,6 +253,8 @@ namespace VerifiedXCore.Data
             // every row ever written (fifth review, round 28).
             rsrvTransactions.EnsureIndexSafe(x => x.ReserveTransactionStatus);
             rsrvTransactions.EnsureIndexSafe(x => x.FromAddress);
+            // The snapshot reads the rows changed since a slot's height.
+            rsrvTransactions.EnsureIndexSafe(x => x.LastModifiedHeight);
             try { rsrvTransactions.EnsureIndex(ReserveTransactions.DueIndexName, ReserveTransactions.DueIndexExpression); } // round 34
             catch (Exception ex) { ErrorLogUtility.LogError($"Reserve due index: {ex.Message}", "DbContext.Initialize()"); }
             // Withdrawal requests had no index: every request, settlement, owner balance and vault creation read every

@@ -3838,55 +3838,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                 });
 
                 /// <summary>
-                /// POST /frost/backup/check — Lightweight probe to check if a backup already exists.
-                /// Used by the periodic smart re-broadcast to avoid sending full blobs unnecessarily.
+                /// POST /frost/backup/check — answers every caller that it holds no backup. Owners on older builds ask here
+                /// before their periodic re-broadcast and send the backup itself on this answer, so their copy is replaced
+                /// as before; owners on this build never ask. The route takes no signature, so it says nothing about what
+                /// this node keeps for whom.
                 /// </summary>
                 endpoints.MapPost("/frost/backup/check", async context =>
                 {
-                    try
-                    {
-                        using (var reader = new StreamReader(context.Request.Body))
-                        {
-                            var body = await reader.ReadToEndAsync();
-                            var request = JsonConvert.DeserializeObject<Newtonsoft.Json.Linq.JObject>(body);
-
-                            if (request == null)
-                            {
-                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { HasBackup = false, HashMatch = false }));
-                                return;
-                            }
-
-                            var ownerAddress = request["OwnerAddress"]?.ToString();
-                            var smartContractUID = request["SmartContractUID"]?.ToString();
-                            var plaintextHash = request["PlaintextHash"]?.ToString();
-
-                            if (string.IsNullOrEmpty(ownerAddress) || string.IsNullOrEmpty(smartContractUID))
-                            {
-                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { HasBackup = false, HashMatch = false }));
-                                return;
-                            }
-
-                            var existing = FrostPeerKeyBackup.GetBackup(ownerAddress, smartContractUID);
-                            var hasBackup = existing != null;
-                            var hashMatch = hasBackup && !string.IsNullOrEmpty(plaintextHash)
-                                && existing!.PlaintextHash == plaintextHash;
-
-                            context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                            {
-                                HasBackup = hasBackup,
-                                HashMatch = hashMatch
-                            }));
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        ErrorLogUtility.LogError($"Backup check error: {ex.Message}", "FrostStartup.BackupCheck");
-                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { HasBackup = false, HashMatch = false }));
-                    }
+                    context.Response.StatusCode = StatusCodes.Status200OK;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { HasBackup = false, HashMatch = false }));
                 });
 
                 #endregion

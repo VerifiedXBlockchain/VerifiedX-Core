@@ -189,6 +189,10 @@ namespace VerifiedXCore.Services
                 // A validator that cannot take part in a ceremony does not announce itself (FrostLibraryGate).
                 if (!Bitcoin.FROST.FrostLibraryGate.Ready)
                     return false;
+                // A validator whose own ports read closed does not announce itself as active; it does again from the
+                // heartbeat after the validator loop finds them open (ValidatorService.StartupValidators).
+                if (!Globals.PortsOpened)
+                    return false;
 
                 // Guard: Check if there's already a pending heartbeat TX in the mempool
                 var mempool = TransactionData.GetPool();

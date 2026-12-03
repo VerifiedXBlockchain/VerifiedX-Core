@@ -23,7 +23,7 @@ namespace VerifiedXCore.P2P
                 var password = Globals.MotherPassword != null ? Globals.MotherPassword.ToUnsecureString() : null;
                 if(password != null)
                 {
-                    hubMotherConnection = new HubConnectionBuilder()
+                    hubMotherConnection = new HubConnectionBuilder().WithBoundedReplies()
                     .WithUrl(url, options => {
                         options.Headers.Add("password", password);
                         options.Headers.Add("walver", Globals.CLIVersion);

@@ -1364,6 +1364,9 @@ namespace VerifiedXCore.Services
                             return known;
                         }
 
+                        // Each sibling's contract call is read once for the block, not once per pair of one sender's transactions.
+                        var siblingCalls = new TransactionUtility.ScDataOnce();
+
                         var heldBeforeTransactions = HeldRecord(); // before any transaction's committee is read
                         foreach (Transaction blkTransaction in orderedTransactions)
                         {
@@ -1540,10 +1543,10 @@ namespace VerifiedXCore.Services
                                                                             scUID = (string?)scData["ContractUID"];
                                                                             if (otx.Data != null)
                                                                             {
-                                                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
+                                                                                var memscInfo = siblingCalls.Info(otx);
                                                                                 if (memscInfo.Item2)
                                                                                 {
-                                                                                    var ottxDataArray = JsonConvert.DeserializeObject<JArray>(otx.Data);
+                                                                                    var ottxDataArray = memscInfo.Item5;
                                                                                     if (ottxDataArray != null)
                                                                                     {
                                                                                         var ottxData = ottxDataArray[0];
@@ -1586,10 +1589,10 @@ namespace VerifiedXCore.Services
                                                                             scUID = (string?)scData["ContractUID"];
                                                                             if (otx.Data != null)
                                                                             {
-                                                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
+                                                                                var memscInfo = siblingCalls.Info(otx);
                                                                                 if (memscInfo.Item2)
                                                                                 {
-                                                                                    var ottxDataArray = JsonConvert.DeserializeObject<JArray>(otx.Data);
+                                                                                    var ottxDataArray = memscInfo.Item5;
                                                                                     if (ottxDataArray != null)
                                                                                     {
                                                                                         var ottxData = ottxDataArray[0];
@@ -1637,10 +1640,10 @@ namespace VerifiedXCore.Services
                                                                         {
                                                                             if (otx.Data != null)
                                                                             {
-                                                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
+                                                                                var memscInfo = siblingCalls.Info(otx);
                                                                                 if (!memscInfo.Item2 && memscInfo.Item1)
                                                                                 {
-                                                                                    var jobj = JObject.Parse(otx.Data);
+                                                                                    var jobj = siblingCalls.Object(otx);
                                                                                     var otscUID = jobj["ContractUID"]?.ToObject<string?>();
                                                                                     var otFunction = jobj["Function"]?.ToObject<string?>();
 

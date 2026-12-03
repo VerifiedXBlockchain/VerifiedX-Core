@@ -37,16 +37,80 @@ namespace VerifiedXCore.Services
         // hash -> (added unix time, locally measured size, source)
         private static readonly ConcurrentDictionary<string, (long AddedAt, long Size, string Source)> _meta = new(StringComparer.Ordinal);
 
-        /// <summary>Locally measured serialized size — never the wire Size field.</summary>
+        /// <summary>
+        /// Locally measured serialized size — never the wire Size field. The bytes are counted as they are written and
+        /// never kept, and counting stops once the block is larger than any block may be: the figure is then just past
+        /// that limit, not the full size, so measuring costs no more than the largest valid block does.
+        /// </summary>
         public static long LocalSize(Block? block)
         {
             if (block == null) return 0;
-            try { return Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(block)); }
-            catch { return long.MaxValue; }
+            var counter = new ByteCounter(Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760);
+            try
+            {
+                using var json = new JsonTextWriter(counter) { CloseOutput = false };
+                JsonSerializer.CreateDefault().Serialize(json, block);
+                json.Flush();
+                return counter.Finish();
+            }
+            catch { return counter.Count > counter.Limit ? counter.Count : long.MaxValue; }
         }
 
-        /// <summary>Queue cost for a received block (local size, clamped to int, at least 1 KB).</summary>
-        public static int QueueCost(Block? block) => (int)Math.Min(int.MaxValue, Math.Max(1024, LocalSize(block)));
+        /// <summary>Counts the UTF-8 bytes of what is written to it and keeps none of them.</summary>
+        private sealed class ByteCounter : TextWriter
+        {
+            public sealed class PastLimit : Exception { }
+
+            private bool _pendingHigh; // a high surrogate whose other half may come with the next write
+            public long Limit { get; }
+            public long Count { get; private set; }
+
+            public ByteCounter(long limit) : base(System.Globalization.CultureInfo.InvariantCulture) { Limit = limit; }
+
+            public override Encoding Encoding => Encoding.UTF8;
+
+            public override void Write(char value) => Write(stackalloc char[] { value });
+            public override void Write(char[] buffer, int index, int count) => Write(buffer.AsSpan(index, count));
+            public override void Write(string? value) => Write(value.AsSpan());
+
+            public override void Write(ReadOnlySpan<char> chars)
+            {
+                long bytes = 0;
+                foreach (var c in chars)
+                {
+                    if (_pendingHigh)
+                    {
+                        _pendingHigh = false;
+                        if (char.IsLowSurrogate(c)) { bytes += 4; continue; }
+                        bytes += 3; // unpaired: written as the replacement character
+                    }
+                    if (c < 0x80) bytes += 1;
+                    else if (c < 0x800) bytes += 2;
+                    else if (char.IsHighSurrogate(c)) _pendingHigh = true;
+                    else bytes += 3;
+                }
+                Count += bytes;
+                if (Count > Limit) throw new PastLimit();
+            }
+
+            /// <summary>The total, counting a surrogate left unpaired at the end as an encoder writes it.</summary>
+            public long Finish()
+            {
+                if (_pendingHigh) { _pendingHigh = false; Count += 3; }
+                return Count;
+            }
+        }
+
+        /// <summary>
+        /// Queue cost for a received block (local size, clamped to int, at least 1 KB). A block past the size limit was
+        /// not measured to its end, so it costs more than any budget holds and is not queued.
+        /// </summary>
+        public static int QueueCost(Block? block)
+        {
+            var size = LocalSize(block);
+            if (size > (Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760)) return int.MaxValue;
+            return (int)Math.Max(1024, size);
+        }
 
         /// <summary>
         /// Checks for an unsolicited block before it is staged. Consensus rules that ValidateBlock also enforces

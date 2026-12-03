@@ -383,6 +383,13 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state)
         {
+            // Debits that add up past the largest decimal are more than any balance holds: an overspend, refused like one.
+            try { return Register(tx, state); }
+            catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more within block than a balance can hold."); }
+        }
+
+        private static (bool Ok, string Reason) Register(Transaction tx, State state)
+        {
             if (tx == null || state == null)
                 return (true, "");
             // NEW-24: the same signed transaction may appear only once in a block - nothing refused a repeat, so a producer
@@ -467,12 +474,13 @@ namespace VerifiedXCore.Services
                 }
             }
 
-            foreach (var (key, sum, n) in byKey)
+            // Every new total is worked out before any is kept, so a transaction that is refused leaves none behind.
+            var totals = byKey.Select(d => (d.Key, Spent: (state.Spent.TryGetValue(d.Key, out var spent) ? spent : 0M) + d.Sum,
+                Count: (state.Count.TryGetValue(d.Key, out var count) ? count : 0) + d.N)).ToList();
+            foreach (var (key, spent, count) in totals)
             {
-                state.Spent.TryGetValue(key, out var spent);
-                state.Count.TryGetValue(key, out var count);
-                state.Spent[key] = spent + sum;
-                state.Count[key] = count + n;
+                state.Spent[key] = spent;
+                state.Count[key] = count;
             }
             state.Senders.Add(sender);
             if (isSweep) state.Swept.Add(sender);
@@ -597,6 +605,12 @@ namespace VerifiedXCore.Services
         /// holder's balance? (Siblings are taken from the same sender; the proposal and block checks cover the rest.)
         /// </summary>
         public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
+        {
+            try { return AgainstPending(tx, pendingFromSameSender); }
+            catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more than a balance can hold."); }
+        }
+
+        private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
         {
             var debits = GetDebits(tx); // admission: judged at the tip + 1
             if (debits.Count == 0)
