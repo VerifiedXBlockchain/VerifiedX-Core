@@ -673,6 +673,15 @@ namespace VerifiedXCore
         public const long ReplacementRealSizeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a vault's retired keys are looked at with its current one while they still hold coins: a retired
+        /// key too few of whose holders count to sign is marked stranded (BtcVaultKeys.CheckHealth), its coins stop backing the
+        /// vault's vBTC (BtcAttestBalance.DepositBtc), and the vault takes no new bridge lock (BtcVaultKeys.StrandedLockRefusal).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RetiredKeyHealthHeight = long.MaxValue;
+        public const long RetiredKeyHealthTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a watched vault that holds less Bitcoin than its holders are owed shares the difference among
         /// its payments from the first one: a withdrawal or bridge-exit part fixed or settled at or after it leaves its
         /// share of the shortfall in the vault whatever caused the shortfall (BtcWithdrawals.ShortfallShare). Below it the
