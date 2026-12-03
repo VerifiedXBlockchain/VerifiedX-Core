@@ -180,6 +180,35 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain("cannot be reused", fresh);
         }
 
+        /// <summary>
+        /// From DataDatesAsTextHeight a date-shaped UniqueId is read as the text it is. Read as a date it was turned into this
+        /// node's local time and back into text, so the same request was a reuse in one time zone and not in another.
+        /// </summary>
+        [Fact]
+        public async Task FromTheDatesHeight_ADateShapedUniqueId_IsJudgedAsTheTextItIs()
+        {
+            const string dated = "2026-11-18T12:00:00+00:00";
+            Assert.True(VBTCWithdrawalRequest.Save(MinedRow(dated, "HD", 1.0M, Gate - 10, VBTCWithdrawalStatus.Completed)));
+            var prior = Globals.DataDatesAsTextHeight;
+            try
+            {
+                Globals.LastBlock = new Block { Height = Gate + 9 }; // judged for Gate + 10
+
+                Globals.DataDatesAsTextHeight = Gate + 10;
+                var (ok, msg) = await TransactionValidatorService.VerifyTX(Request(dated, 0.0001M));
+                Assert.False(ok);
+                Assert.Contains("cannot be reused", msg); // the very text of the mined key: a reuse, in every time zone
+                Assert.Equal(dated, ConsensusData.ParseObjectNoDates("{\"UniqueId\":\"" + dated + "\"}", Gate + 10)["UniqueId"]!.ToObject<string>());
+
+                // Below the height it was read as a date in this node's time zone, and so was other text than the key.
+                Globals.DataDatesAsTextHeight = Gate + 11;
+                var (_, below) = await TransactionValidatorService.VerifyTX(Request(dated, 0.0001M));
+                Assert.DoesNotContain("cannot be reused", below);
+                Assert.NotEqual(dated, ConsensusData.ParseObjectNoDates("{\"UniqueId\":\"" + dated + "\"}", Gate + 10)["UniqueId"]!.ToObject<string>());
+            }
+            finally { Globals.DataDatesAsTextHeight = prior; }
+        }
+
         [Fact]
         public async Task BlockPath_JudgesAtTheBlocksHeight()
         {
