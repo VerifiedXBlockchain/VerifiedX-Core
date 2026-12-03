@@ -872,8 +872,11 @@ namespace VerifiedXCore.Bitcoin.Services
         public sealed record RecoveryAnswer(List<BackupRecoveryItem> Items, bool Complete);
         /// <summary>How long one peer has to answer in full: the request, and every read of its body.</summary>
         public static readonly TimeSpan AnswerDeadline = TimeSpan.FromSeconds(60);
-        /// <summary>Items one answer may carry under ids that name no contract on chain (a ceremony's id before its vault exists).</summary>
-        public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsPerOwner;
+        /// <summary>
+        /// Items one answer may carry under ids that name no contract on chain (a ceremony's id before its vault exists):
+        /// as many as a peer keeps for one owner.
+        /// </summary>
+        public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace;
 
         /// <summary>
         /// A recovery request signed now for one peer, which it names (<see cref="BuildRecoverySignMessage"/>); null when
