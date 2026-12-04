@@ -390,8 +390,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 BtcReportSignatures.NotePlanned(hash);
                 var mine = SignAsThisValidator(report, hash, tip);
                 await gossip(report, hash, mine, ct);
+                // The report signed last, whatever came before it: a report is planned under the epoch of the tip, so after the
+                // chain has moved back the newest signature replaces one of an epoch the chain no longer reaches.
                 var endorsed = mine?.Signature ?? SignWhileBenched(report, hash);
-                if (endorsed != null && (LatestEndorsement == null || LatestEndorsement.Epoch <= report.SignerEpoch))
+                if (endorsed != null)
                     LatestEndorsement = new BtcSignerAttendance.Endorsement { Epoch = report.SignerEpoch, ReportHash = hash, Signature = endorsed };
 
                 // What this node was sent, and what members endorsed on chain: both are signatures the report can carry.

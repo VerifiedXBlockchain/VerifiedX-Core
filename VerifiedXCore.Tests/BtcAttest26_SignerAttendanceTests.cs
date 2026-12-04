@@ -187,6 +187,25 @@ namespace VerifiedXCore.Tests
             Assert.Contains(Signers[2].Address, carried!.Signatures!.Select(s => s.ValidatorAddress));
         }
 
+        /// <summary>
+        /// After the chain moves back, the endorsement this node keeps for its heartbeat may be of an epoch the chain no longer
+        /// reaches: the next report it signs replaces it.
+        /// </summary>
+        [Fact]
+        public async Task TheNextReportSigned_ReplacesAnEndorsementOfAnEpochTheChainNoLongerReaches()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            typeof(BtcReportService).GetProperty(nameof(BtcReportService.LatestEndorsement))!
+                .SetValue(null, new BtcSignerAttendance.Endorsement { Epoch = Epoch + 3, ReportHash = new string('f', 64), Signature = "x.y" });
+            BtcReportService.SubmitWaitOverride = TimeSpan.FromHours(1);
+            await StepAs(Signers[1], new View(_btc));
+            Assert.Equal(Epoch, BtcReportService.LatestEndorsement!.Epoch);
+            Assert.NotEqual(new string('f', 64), BtcReportService.LatestEndorsement.ReportHash);
+        }
+
         /// <summary>Nobody can endorse for another: an endorsement not signed by its heartbeat's sender, or from outside the set, is not recorded.</summary>
         [Fact]
         public async Task AnEndorsementIsTakenOnlyFromItsSigner_AndOnlyFromTheSetOrTheBenched()
