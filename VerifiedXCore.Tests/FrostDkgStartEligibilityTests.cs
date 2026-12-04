@@ -112,11 +112,59 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
         }
 
+        /// <summary>The bond's rules apply to the next block, and each validator's stake has been funded since the height given for it.</summary>
+        private void BondsFundedSince(Func<V, long> fundedSince)
+        {
+            Globals.ValidatorBondHeight = (Globals.LastBlock?.Height ?? 0) + 1;
+            var rows = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db.GetCollection<VerifiedXCore.Services.ValidatorBondRow>(VerifiedXCore.Services.ValidatorBond.Collection);
+            foreach (var signer in Signers)
+                rows.Upsert(new VerifiedXCore.Services.ValidatorBondRow { Address = signer.Address, BondedAtHeight = fundedSince(signer), FundedSinceHeight = fundedSince(signer) });
+        }
+
+        /// <summary>The latest height a stake may have been funded at to count in the next block.</summary>
+        private static long AgedSince => (Globals.LastBlock?.Height ?? 0) + 1 - VerifiedXCore.Services.ValidatorBond.CeremonyAgeBlocks;
+
         [Fact]
-        public async Task FromTheBondHeight_AStartNamingValidatorsWhoseStakeHasNotAged_IsNotJoined()
+        public async Task FromTheBondHeight_AStartWhoseParticipantsStakesHaveAllAged_IsJoined()
         {
             var client = await Participant();
-            // The bond's rules apply to the next block and no validator here has a stake locked for the minimum age.
+            BondsFundedSince(_ => AgedSince);
+            Assert.Equal(Signers.Select(s => s.Address).OrderBy(a => a), FrostDkgAttestation.EligibleAtTip().Select(v => v.ValidatorAddress).OrderBy(a => a));
+            var start = LeadersStart(Signers);
+
+            var (status, body) = await Post(client, start);
+
+            Assert.True(status == HttpStatusCode.OK, body);
+            Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
+        }
+
+        [Fact]
+        public async Task FromTheBondHeight_AStartNamingAValidatorWhoseStakeIsABlockShortOfTheAge_IsNotJoined()
+        {
+            var client = await Participant();
+            var young = Signers[3];
+            BondsFundedSince(signer => signer == young ? AgedSince + 1 : AgedSince);
+            Assert.DoesNotContain(FrostDkgAttestation.EligibleAtTip(), v => v.ValidatorAddress == young.Address);
+            Assert.Equal(Signers.Count - 1, FrostDkgAttestation.EligibleAtTip().Count);
+            var start = LeadersStart(Signers);
+
+            var (status, body) = await Post(client, start);
+
+            Assert.Equal(HttpStatusCode.Forbidden, status);
+            Assert.Contains(young.Address, body);
+            Assert.Contains("counts for a key ceremony", body);
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(start.SessionId));
+
+            // The same start without it is joined.
+            var without = LeadersStart(Signers.Where(s => s != young));
+            var (withoutStatus, withoutBody) = await Post(client, without);
+            Assert.True(withoutStatus == HttpStatusCode.OK, withoutBody);
+        }
+
+        [Fact]
+        public async Task FromTheBondHeight_AStartNamingAValidatorWithNoStakeOnRecord_IsNotJoined()
+        {
+            var client = await Participant();
             Globals.ValidatorBondHeight = (Globals.LastBlock?.Height ?? 0) + 1;
             Assert.Empty(FrostDkgAttestation.EligibleAtTip());
             var start = LeadersStart(Signers);
