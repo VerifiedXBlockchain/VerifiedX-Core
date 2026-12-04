@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -45,7 +46,26 @@ namespace VerifiedXCore.Tests
         {
             BeaconClient.AssetDownloadClient = _priorClient;
             Globals.CustomPath = _priorCustomPath;
+            RemoveContractFolders();
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        // The asset folder is under the node's own data folder whatever CustomPath says, so each contract a test
+        // makes up is remembered and its folder removed afterwards.
+        private readonly List<string> _contracts = new();
+        private string Contract()
+        {
+            var contract = Guid.NewGuid().ToString("N") + ":1790000000";
+            _contracts.Add(contract);
+            return contract;
+        }
+        private void RemoveContractFolders()
+        {
+            foreach (var contract in _contracts)
+            {
+                if (!NFTAssetFileUtility.TryResolveAssetPath("x", contract, false, out var path)) continue;
+                try { Directory.Delete(Path.GetDirectoryName(path)!, recursive: true); } catch { }
+            }
         }
 
         /// <summary>A RIFF/WEBP file whose first chunk is <paramref name="chunk"/>, followed by some payload.</summary>
@@ -58,7 +78,7 @@ namespace VerifiedXCore.Tests
         private async Task<(BeaconResponse Answer, string Path)> Download(string fileName, byte[] file)
         {
             _file = file;
-            var contract = Guid.NewGuid().ToString("N") + ":1790000000";
+            var contract = Contract();
             var answer = await BeaconClient.Receive_New(fileName, "203.0.113.9", 13338, contract);
             return (answer, NFTAssetFileUtility.CreateNFTAssetPath(fileName, contract));
         }
@@ -125,7 +145,7 @@ namespace VerifiedXCore.Tests
             var beacon = new CountingBeacon(WebP("VP8L", payload: 5_000_000));
             BeaconClient.AssetDownloadClient = new HttpClient(beacon);
 
-            var answer = await BeaconClient.Receive_New("art.webp", "203.0.113.9", 13338, Guid.NewGuid().ToString("N") + ":1790000000");
+            var answer = await BeaconClient.Receive_New("art.webp", "203.0.113.9", 13338, Contract());
 
             Assert.Equal(-1, answer.Status);
             Assert.True(beacon.Content.Served <= 16, $"{beacon.Content.Served} bytes were read from the beacon");
@@ -178,7 +198,7 @@ namespace VerifiedXCore.Tests
         public async Task DownloadThatDoesNotFinish_LeavesNoFile_AndEndsWithinTheClientsTimeout(bool stall)
         {
             BeaconClient.AssetDownloadClient = new HttpClient(new BrokenBeacon(stall)) { Timeout = TimeSpan.FromSeconds(2) };
-            var contract = Guid.NewGuid().ToString("N") + ":1790000000";
+            var contract = Contract();
 
             var download = BeaconClient.Receive_New("art.png", "203.0.113.9", 13338, contract);
             Assert.Same(download, await Task.WhenAny(download, Task.Delay(TimeSpan.FromSeconds(20))));
@@ -198,7 +218,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ADownload_TouchesNoOtherAssetOfTheContract_HoweverItIsNamed()
         {
-            var contract = Guid.NewGuid().ToString("N") + ":1790000000";
+            var contract = Contract();
             _file = new byte[] { 9, 9, 9 };
             Assert.Equal(1, (await BeaconClient.Receive_New("art.png.part", "203.0.113.9", 13338, contract)).Status);
             var other = NFTAssetFileUtility.CreateNFTAssetPath("art.png.part", contract);
@@ -210,6 +230,18 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new byte[] { 9, 9, 9 }, File.ReadAllBytes(other));
             Assert.Equal(new[] { "art.png", "art.png.part" }, Directory.EnumerateFiles(Path.GetDirectoryName(other)!).Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal));
+        }
+
+        [Fact]
+        public async Task AnAssetWhoseNameIsAsLongAsAFileNameMayBe_IsSaved()
+        {
+            var contract = Contract();
+            var name = new string('a', 251) + ".png"; // 255 bytes: the most one file name holds on the usual file systems
+            _file = new byte[] { 4, 5, 6 };
+
+            Assert.Equal(1, (await BeaconClient.Receive_New(name, "203.0.113.9", 13338, contract)).Status);
+
+            Assert.Equal(_file, File.ReadAllBytes(NFTAssetFileUtility.CreateNFTAssetPath(name, contract)));
         }
 
         [Fact]

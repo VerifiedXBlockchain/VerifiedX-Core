@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
@@ -54,10 +55,28 @@ namespace VerifiedXCore.Tests
             BeaconClient.AssetDownloadClient = _priorClient;
             Globals.RejectAssetExtensionTypes = _priorRejected;
             Globals.CustomPath = _priorCustomPath;
+            RemoveContractFolders();
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private static string Contract() => Guid.NewGuid().ToString("N") + ":1790000000";
+        // The asset folder is under the node's own data folder whatever CustomPath says, so each contract a test
+        // makes up is remembered and its folder removed afterwards.
+        private readonly List<string> _contracts = new();
+        private string Contract()
+        {
+            var contract = Guid.NewGuid().ToString("N") + ":1790000000";
+            _contracts.Add(contract);
+            return contract;
+        }
+        private void RemoveContractFolders()
+        {
+            foreach (var contract in _contracts)
+            {
+                if (!NFTAssetFileUtility.TryResolveAssetPath("x", contract, false, out var path)) continue;
+                try { Directory.Delete(Path.GetDirectoryName(path)!, recursive: true); } catch { }
+            }
+        }
+
 
         [Theory]
         [InlineData("sample.exe")]

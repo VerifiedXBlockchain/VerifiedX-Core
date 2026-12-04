@@ -84,7 +84,7 @@ namespace VerifiedXCore.Beacon
             throw last ?? new HttpRequestException("No address to connect to.");
         }
 
-        /// <summary>The client asset downloads use (<see cref="NewBeaconHandler"/>).</summary>
+        /// <summary>The client asset downloads use (<see cref="NewBeaconHandler"/>). Settable only so tests can stand in a beacon; production code never replaces it.</summary>
         internal static HttpClient AssetDownloadClient = new(NewBeaconHandler());
 
         /// <summary>
@@ -428,8 +428,9 @@ namespace VerifiedXCore.Beacon
                         return new BeaconResponse { Status = -1, Description = refusal };
 
                     // Written beside its place under a name of this download's own and moved there whole: a download that
-                    // breaks off leaves no file that reads as the asset, and no other asset's file is touched.
-                    var partial = saveArea + "." + Guid.NewGuid().ToString("N") + ".part";
+                    // breaks off leaves no file that reads as the asset, and no other asset's file is touched. The name
+                    // does not carry the asset's, so an asset whose name is as long as the file system allows still saves.
+                    var partial = Path.Combine(Path.GetDirectoryName(saveArea)!, "." + Guid.NewGuid().ToString("N") + ".part");
                     var created = false;
                     try
                     {
