@@ -2994,12 +2994,15 @@ namespace VerifiedXCore.Tests
                 }
 
                 var owner = Signers[1];
-                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsPerOwner + 5; i++)
+                // Made-up ids are kept up to a bound: past it the newcomer is refused, and what is held stays.
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
                     Assert.Equal(System.Net.HttpStatusCode.OK, await Store(owner, $"made-up-{i}"));
+                for (var i = FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + 5; i++)
+                    Assert.Equal((System.Net.HttpStatusCode)429, await Store(owner, $"made-up-{i}"));
                 var kept = FrostPeerKeyBackup.GetBackupsForOwner(owner.Address);
-                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsPerOwner, kept.Count(b => b.Unbound));
-                Assert.DoesNotContain(kept, b => b.SmartContractUID == "made-up-0");          // the oldest made way
-                Assert.Contains(kept, b => b.SmartContractUID == $"made-up-{FrostPeerKeyBackup.MaxUnboundBackupsPerOwner + 4}");
+                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace, kept.Count(b => b.Unbound));
+                Assert.Contains(kept, b => b.SmartContractUID == "made-up-0");
+                Assert.DoesNotContain(kept, b => b.SmartContractUID == $"made-up-{FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + 4}");
 
                 Assert.Equal(System.Net.HttpStatusCode.OK, await Store(owner, vault.Uid));      // a contract it holds a share of
                 Assert.False(Assert.Single(FrostPeerKeyBackup.GetBackupsForOwner(owner.Address), b => b.SmartContractUID == vault.Uid).Unbound);
