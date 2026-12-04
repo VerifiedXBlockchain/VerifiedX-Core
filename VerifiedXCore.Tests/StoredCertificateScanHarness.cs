@@ -19,7 +19,7 @@ namespace VerifiedXCore.Tests
     ///
     /// Inert unless CERT_SCAN_DB names a database folder. Reads the block store and the membership records only, each
     /// opened READ-ONLY and never disposed (disposing a read-only database with a write-ahead log tries to checkpoint it).
-    /// CERT_SCAN_OUT names the report folder (default: the database folder).
+    /// CERT_SCAN_OUT names the report folder (default: the database folder); CERT_SCAN_TESTNET=1 for a testnet or devnet store.
     /// </summary>
     public class StoredCertificateScanHarness
     {
@@ -33,13 +33,22 @@ namespace VerifiedXCore.Tests
             Directory.CreateDirectory(outDir);
             var from = long.Parse(Environment.GetEnvironmentVariable("CERT_SCAN_FROM") ?? "0", CultureInfo.InvariantCulture);
 
-            // The network the store is from, as a node starts on it (addresses are checked with its prefix).
-            var testNetName = Environment.GetEnvironmentVariable("CERT_SCAN_TESTNET_NAME");
-            Globals.IsTestNet = true;
-            Globals.IsCustomTestNet = false;
-            Globals.ApplyNetworkHeights();
-            Config.Config.ProcessConfig(new Config.Config { TestNet = true, TestNetName = string.IsNullOrWhiteSpace(testNetName) ? null : testNetName });
+            // A signer's address is rebuilt from its key with the network's prefix: the testnet's for a testnet or devnet store
+            // (CERT_SCAN_TESTNET=1). Nothing else of the process is changed, and the prefix is put back however the scan ends.
+            var priorPrefix = Globals.AddressPrefix;
+            try
+            {
+                if (Environment.GetEnvironmentVariable("CERT_SCAN_TESTNET") == "1") Globals.AddressPrefix = 0x89;
+                Scan(dbDir, outDir, from);
+            }
+            finally
+            {
+                Globals.AddressPrefix = priorPrefix;
+            }
+        }
 
+        private static void Scan(string dbDir, string outDir, long from)
+        {
             var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance) { TrimWhitespace = false };
             mapper.RegisterType<DateTime>(
                 value => value.ToString("o", CultureInfo.InvariantCulture),
