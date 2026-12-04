@@ -18,6 +18,15 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>Public accessor so block validation can hold off while a restore is in progress.</summary>
         public static bool IsRestoreRunning => _isRestoreRunning;
+
+        private static long _restoresStarted;
+
+        /// <summary>
+        /// How many restores have begun in this process. A reader that must not act on state read while a restore emptied
+        /// and refilled it compares this before and after its read: <see cref="IsRestoreRunning"/> alone misses a restore
+        /// that began and ended in between.
+        /// </summary>
+        public static long RestoresStarted => Interlocked.Read(ref _restoresStarted);
         internal static void SetRestoreRunningForTests(bool running) => _isRestoreRunning = running;
 
         private static volatile bool _stateDestroyed = false;
@@ -91,6 +100,7 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
 
+            Interlocked.Increment(ref _restoresStarted);
             _isRestoreRunning = true;
             await VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.WaitUntilStoppedAsync();
             var wasResyncing = Globals.IsResyncing;

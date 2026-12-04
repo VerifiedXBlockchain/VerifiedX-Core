@@ -458,6 +458,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             && status.RestoreDestroyed != true && status.RebuildInProgress != true && status.IncompleteApply != true;
 
         /// <summary>
+        /// How many snapshot restores and state rebuilds have begun in this process. The sweep reads it before and after
+        /// it reads the chain: one that began and ended in between leaves <see cref="StateIsWhole"/> true at both ends.
+        /// Replaceable for tests.
+        /// </summary>
+        internal static Func<long> StateRewritesStarted = () => SnapshotRestoreUtility.RestoresStarted + BlockRollbackUtility.ResetsStarted;
+
+        /// <summary>
         /// Whether an id names something on chain a share is filed under: a contract (in state, or in this node's own
         /// contract records), a key of a vault the chain watches, or the UID the chain fixed for a due key's successor.
         /// Throws when state cannot be read. Replaceable for tests.
@@ -505,7 +512,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </para>
         /// <para>
         /// Nothing is stamped or removed unless the state is whole before and after the chain is read
-        /// (<see cref="StateIsWhole"/>) and every read succeeded: the records are all judged first and changed after.
+        /// (<see cref="StateIsWhole"/>), no restore or rebuild began in between (<see cref="StateRewritesStarted"/>) and
+        /// every read succeeded: the records are all judged first and changed after.
         /// A record with no group key is never removed. Returns how many records were removed.
         /// </para>
         /// </summary>
@@ -514,6 +522,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var removed = 0;
             try
             {
+                // The count first: a restore that begins after it and before the check below is seen by one or the other.
+                var rewritesBefore = StateRewritesStarted();
                 if (!StateIsWhole()) return 0;
                 var now = nowUnix ?? TimeUtil.GetTime();
                 var db = GetDb();
@@ -533,7 +543,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         named[r.SmartContractUID] = isNamed = NamesAContractOrKey(r.SmartContractUID);
                     claimed[r.Id] = isNamed || (onChain ??= GroupKeysOnChain()).Contains(FrostKeyShareBinding.NormalizeKey(r.GroupPublicKey));
                 }
-                if (!StateIsWhole()) return 0; // a restore or rebuild began while the chain was read: nothing read then is used
+                // A restore or rebuild ran, or runs, while the chain was read: nothing read then is used.
+                if (!StateIsWhole() || StateRewritesStarted() != rewritesBefore) return 0;
 
                 foreach (var r in records)
                 {

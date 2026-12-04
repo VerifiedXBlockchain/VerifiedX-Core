@@ -279,9 +279,24 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, Sweep(Now + 400 * Day));
             Assert.Equal(2, asked);
 
+            // Whole at both ends, and a restore began and ended while the chain was read.
+            FrostValidatorKeyStore.StateIsWhole = () => true;
+            var prior = FrostValidatorKeyStore.StateRewritesStarted;
+            try
+            {
+                var rewrites = 7L;
+                FrostValidatorKeyStore.StateRewritesStarted = () => rewrites;
+                FrostValidatorKeyStore.NamesAContractOrKey = _ => { rewrites = 8; return false; };
+                Assert.Equal(0, Sweep(Now + 400 * Day));
+            }
+            finally { FrostValidatorKeyStore.StateRewritesStarted = prior; }
+
             Assert.True(Held("abandoned"));
             Assert.Equal(Now, Stamp("abandoned"));
             Assert.Equal(0, Stamp("unseen"));
+
+            // The count is the real one: every restore and rebuild that begins moves it.
+            Assert.Equal(VerifiedXCore.Utilities.SnapshotRestoreUtility.RestoresStarted + VerifiedXCore.Utilities.BlockRollbackUtility.ResetsStarted, prior());
         }
 
         [Fact]

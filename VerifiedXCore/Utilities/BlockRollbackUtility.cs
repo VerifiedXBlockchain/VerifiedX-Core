@@ -15,6 +15,11 @@ namespace VerifiedXCore.Utilities
         /// <summary>Public accessor so other services can check if a full state rebuild is in progress.</summary>
         public static bool IsResetTreisRunning => _isResetTreisRunning;
 
+        private static long _resetsStarted;
+
+        /// <summary>How many state rebuilds have begun in this process (as <see cref="SnapshotRestoreUtility.RestoresStarted"/>).</summary>
+        public static long ResetsStarted => Interlocked.Read(ref _resetsStarted);
+
         /// <summary>The last WipeChainDerivedState wiped the vBTC withdrawal store (its replay then rebuilt it from the chain).</summary>
         public static bool WithdrawalStoreWiped { get; private set; }
 
@@ -669,6 +674,7 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
 
+            Interlocked.Increment(ref _resetsStarted);
             _isResetTreisRunning = true;
             await VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.WaitUntilStoppedAsync();
             // CRITICAL FIX: Set IsResyncing to block ALL block validation during the entire
