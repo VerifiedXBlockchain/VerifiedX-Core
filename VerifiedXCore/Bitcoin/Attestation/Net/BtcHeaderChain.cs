@@ -183,7 +183,8 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                 for (var i = start; i < notYet; i++)
                 {
                     height++;
-                    var refusal = _rules.Validate(run[i], height, Lookup);
+                    var refusal = _rules.Validate(run[i], height, Lookup)
+                        ?? (run[i].Version < BtcChainRules.MinVersion ? $"header at {height} has version {run[i].Version}; Bitcoin requires {BtcChainRules.MinVersion} or more" : null);
                     if (refusal != null)
                     {
                         reason = refusal;

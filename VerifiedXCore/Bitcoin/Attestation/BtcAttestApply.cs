@@ -98,8 +98,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Where(a => !string.IsNullOrEmpty(a))
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
+            if (vfxHeight >= Globals.SignerSetCapHeight && addresses.Count > BtcAttestRules.MaxSignerSet)
+                addresses = DrawSeats(addresses, BtcAttestRules.MaxSignerSet, SeatSeed(vfxHeight));
             BtcAttestStore.SaveSignerSet(new AttestationSignerSetRow { Epoch = BtcAttestRules.EpochOf(vfxHeight), AtVfxHeight = vfxHeight, Addresses = addresses }, db);
         }
+
+        /// <summary>
+        /// What an epoch's seats are drawn by when more validators are eligible than the set holds: the chain's VRF mix as
+        /// the block before the epoch left it (a producer can withhold its block but not choose that value), or the block's
+        /// hash where the chain has no mix. Not known until that block, two days after every eligible stake was locked, so
+        /// keys made to score well in an epoch cannot be funded and aged for it in time.
+        /// </summary>
+        internal static string SeatSeed(long vfxHeight)
+        {
+            var before = BlockchainData.GetBlockByHeight(vfxHeight - 1);
+            return before?.VrfMix ?? before?.Hash ?? "";
+        }
+
+        /// <summary>
+        /// <paramref name="seats"/> of <paramref name="eligible"/>, each ranked by SHA-256 of the seed and its address, the
+        /// lowest taken; returned in address order. The same on every node; every eligible validator has the same chance.
+        /// </summary>
+        internal static List<string> DrawSeats(IReadOnlyCollection<string> eligible, int seats, string seed) =>
+            eligible
+                .OrderBy(a => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(seed + "|" + a))), StringComparer.Ordinal)
+                .ThenBy(a => a, StringComparer.Ordinal)
+                .Take(seats)
+                .OrderBy(a => a, StringComparer.Ordinal)
+                .ToList();
 
         /// <summary>
         /// Registers a newly created vault's deposit script so its Bitcoin is watched. Called when a contract creation
@@ -167,7 +193,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (!BtcReport.TryParse(tx?.Data, out var report, out var parseReason) || report == null)
                 return BtcReportOutcome.Fail(parseReason ?? "the Bitcoin report does not parse");
-            var outcome = BtcReportVerifier.Verify(report, vfxHeight, db);
+            var outcome = BtcReportVerifier.Verify(report, vfxHeight, tx!.Timestamp, db);
             if (!outcome.Ok)
             {
                 ErrorLogUtility.LogError($"Bitcoin report {tx!.Hash} at block {vfxHeight} was not applied: {outcome.Error}", "BtcAttestApply.ApplyReport()");
@@ -276,7 +302,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (!BtcReport.TryParse(tx?.Data, out var report, out var parseReason) || report == null)
                 return BtcReportOutcome.Fail(parseReason ?? "the Bitcoin rewind does not parse");
-            var outcome = BtcReportVerifier.VerifyRewind(report, vfxHeight, db);
+            var outcome = BtcReportVerifier.VerifyRewind(report, vfxHeight, tx!.Timestamp, db);
             if (!outcome.Ok)
             {
                 ErrorLogUtility.LogError($"Bitcoin rewind {tx!.Hash} at block {vfxHeight} was not applied: {outcome.Error}", "BtcAttestApply.ApplyRewind()");
