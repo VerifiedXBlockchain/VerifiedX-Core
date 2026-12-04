@@ -4117,6 +4117,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker
                         .ClearContractPin(scUID, pin.WithdrawalRequestHash, $"a pinned input is spent by a confirmed tx ({detail}); the pinned tx can never confirm");
+                    // Durably: a pin cleared in memory alone came back from the signing record at the next restart.
+                    VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.NotePinReleased(scUID, pin.WithdrawalRequestHash, pin.BtcTxId);
                     return;
                 }
                 utxoCheckDetail = $"spendcheck={verdict} ({detail})";
@@ -4263,9 +4265,13 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Re-creates pins from durable evidence after a restart; the in-memory pins do not survive one and a signed
-        /// transaction stays broadcastable. Withdrawals already completed on chain are skipped; the reconciler releases
-        /// the rest once their transactions resolve. No pin is made for a vault the chain watches, as none is when its
-        /// transaction is signed: its coins are held in consensus state.
+        /// transaction stays broadcastable. Payments already completed on chain are skipped (a withdrawal by its request
+        /// row, a bridge exit by its exit record), and so are records whose pin the reconciler released on proof that
+        /// their transaction can never confirm; the reconciler releases the rest once their transactions resolve. No pin
+        /// is made for a vault the chain watches, as none is when its transaction is signed: its coins are held in
+        /// consensus state. That includes every sweep, which is signed only for a watched vault. Exits and sweeps used to
+        /// be made pins again at every restart, all of them ever signed, each checked against Electrum every five
+        /// minutes (ChainSecurity #509).
         /// </summary>
         internal static int RestorePinsFromEvidence()
         {
@@ -4274,15 +4280,27 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 try
                 {
+                    if (ev.PinReleasedAt > 0)
+                        continue;
+                    if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.IsSweepReference(ev.WithdrawalRequestHash))
+                        continue;
                     // Where the chain's record of the vault cannot be read, the pin is made: one too many holds nothing up.
                     bool watched;
                     try { watched = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(ev.ScUID) != null; }
                     catch { watched = false; }
                     if (watched)
                         continue;
-                    var row = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(ev.WithdrawalRequestHash, ev.ScUID);
-                    if (row != null && row.IsCompleted)
-                        continue;
+                    if (ev.WithdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (BridgeExitCompletedOnChain(ev.WithdrawalRequestHash, ev.ScUID))
+                            continue;
+                    }
+                    else
+                    {
+                        var row = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(ev.WithdrawalRequestHash, ev.ScUID);
+                        if (row != null && row.IsCompleted)
+                            continue;
+                    }
                     if (VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.RestorePin(ev.ScUID, ev.WithdrawalRequestHash, ev.BtcTxId, ev.Outpoints, ev.Timestamp))
                         restored++;
                 }
@@ -4291,6 +4309,33 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (restored > 0)
                 LogUtility.Log($"[FROST Dedup] Restored {restored} outpoint pin(s) from signed evidence after startup", "FrostStartup.RestorePinsFromEvidence");
             return restored;
+        }
+
+        /// <summary>
+        /// Whether every exit a bridge exit's signing reference can name on this vault is completed on chain: paid on
+        /// Bitcoin and closed, not failed (a failed exit paid nothing, and a transaction signed for it may still pay).
+        /// False when none is found or the records cannot be read: the pin is then made.
+        /// </summary>
+        internal static bool BridgeExitCompletedOnChain(string reference, string scUID)
+        {
+            try
+            {
+                var parts = reference.Substring(FrostSigningAuthorization.BtcExitPrefix.Length).Split('_');
+                if (parts.Length != 2 || string.IsNullOrWhiteSpace(parts[0])) return false;
+                var vault = FrostSigningAuthorization.VaultOf(scUID);
+                // Every exit of the burn part that names the vault, by its own contract or a part of its plan (the cap a
+                // signing is held to is not asked: it reads the locks, which a completed exit may no longer hold).
+                bool NamesVault(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState e)
+                {
+                    if (string.Equals(e.SmartContractUID, vault, StringComparison.Ordinal)) return true;
+                    if (string.IsNullOrWhiteSpace(e.AllocationsJson)) return false;
+                    var plan = JsonConvert.DeserializeObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(e.AllocationsJson);
+                    return plan != null && plan.Any(a => a != null && string.Equals(a.SmartContractUID, vault, StringComparison.Ordinal));
+                }
+                var exits = VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.FindByBurnHashPrefix(parts[0]).Where(NamesVault).ToList();
+                return exits.Count > 0 && exits.All(e => e.IsComplete && !e.IsFailedRecord);
+            }
+            catch { return false; }
         }
 
         /// persists the key package, and marks the session as completed.

@@ -52,6 +52,47 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Coins, pin.Outpoints);
         }
 
+        /// <summary>
+        /// ChainSecurity #509 (VerifiedX-Issues#663): every bridge exit and sweep ever signed used to be made a pin again at
+        /// each restart (only a completed withdrawal row was skipped), and a pin the reconciler proved released came back
+        /// too. Now a completed exit, a sweep and a released pin are not made again; an open or failed exit still is.
+        /// </summary>
+        [Fact]
+        public async Task ARestart_MakesNoPinForACompletedExit_ASweep_OrAPinAlreadyReleased()
+        {
+            await Start();
+            var exits = VBTCBridgeBtcExitState.GetCollection();
+            VBTCBridgeBtcExitState Exit(string burn, bool complete, bool failed) => new()
+            {
+                BaseBurnTxHash = burn, SmartContractUID = Unwatched, Amount = 0.001M, AmountSats = 100_000, BtcDestination = "tb1qrdch62tavgpq7jc6zx096mltyfuxkl4rptxuqx",
+                IsComplete = complete, BtcTxHash = failed ? VBTCBridgeBtcExitState.FailedMarkerPrefix + "expired" : complete ? new string('e', 64) : null,
+            };
+            var paid = new string('1', 64);
+            var open = new string('2', 64);
+            var failedBurn = new string('3', 64);
+            exits.Insert(Exit(paid, complete: true, failed: false));
+            exits.Insert(Exit(open, complete: false, failed: false));
+            exits.Insert(Exit(failedBurn, complete: true, failed: true));
+            string Ref(string burn) => $"btcexit_{burn[..16]}_{Unwatched[..8]}";
+
+            Assert.True(FrostSignedWithdrawalEvidence.Record(Unwatched, Ref(paid), new string('b', 64), Coins));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(Unwatched, Ref(open), new string('c', 64), Coins));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(Unwatched, Ref(failedBurn), new string('d', 64), Coins));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(Unwatched, "sweep:" + Unwatched + ":1", new string('f', 64), Coins));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(Unwatched, "request-released", new string('9', 64), Coins));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(Unwatched, "request-still-open", new string('8', 64), Coins));
+            // The reconciler proved request-released's transaction can never confirm (only that transaction's record).
+            Assert.Equal(1, FrostSignedWithdrawalEvidence.NotePinReleased(Unwatched, "request-released", new string('9', 64)));
+            Assert.Equal(0, FrostSignedWithdrawalEvidence.NotePinReleased(Unwatched, "request-still-open", new string('7', 64)));
+
+            Assert.Equal(3, FrostStartup.RestorePinsFromEvidence());
+            Assert.Equal(new[] { Ref(open), Ref(failedBurn), "request-still-open" },
+                FrostWithdrawalSigningTracker.GetContractPins(Unwatched).Select(p => p.WithdrawalRequestHash).OrderBy(r => r, StringComparer.Ordinal));
+            // The records themselves are kept: they still answer for the signing.
+            Assert.NotNull(FrostSignedWithdrawalEvidence.Get(Unwatched, "request-released"));
+            Assert.NotNull(FrostSignedWithdrawalEvidence.Get(Unwatched, Ref(paid)));
+        }
+
         /// <summary>An open withdrawal signed an hour ago: past the grace, so whether its transaction is known decides.</summary>
         private static FrostWithdrawalSigningTracker.ContractPinInfo OldPin(string request)
         {
