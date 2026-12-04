@@ -252,6 +252,22 @@ namespace VerifiedXCore.Tests
             Assert.True(Handle(hash, Signers[2], hash, "198.51.100.7").Value<bool>("Success"));
         }
 
+        /// <summary>The members' registered addresses are read from the registry once per tip, however many posts ask.</summary>
+        [Fact]
+        public async Task TheSignatureRoute_ReadsTheMembersAddressesOncePerTip()
+        {
+            await Start();
+            var now = 11_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            var hash = new string('d', 64);
+            BtcReportSignatures.NotePlanned(hash);
+            var before = BtcReportSignatureBudget.RegistryReadsForTests;
+            for (var i = 0; i < 200; i++)                                          // past every budget: refused, still asking
+                Handle(hash, Signers[0], i.ToString("x").PadLeft(64, 'e'), $"2001:db8:bbbb:{i:x}::1");
+            Assert.True(Handle(hash, Signers[1], hash, "10.0.0.1").Value<bool>("Success"));
+            Assert.Equal(1, BtcReportSignatureBudget.RegistryReadsForTests - before);
+        }
+
         /// <summary>A member's own budget is its alone: another member's address posting under its name takes the shared one.</summary>
         [Fact]
         public async Task TheSignatureRoute_AMembersBudget_IsTakenOnlyFromTheAddressItIsRegisteredAt()

@@ -166,12 +166,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: the address a member is registered at (default: the validator registry at the tip).</summary>
         internal static Func<string, long, string?>? RegisteredIpForTests;
 
+        /// <summary>Each active validator's registered address, as read at one tip (its height and block hash).</summary>
+        private sealed record RegisteredIps(long Height, string Hash, Dictionary<string, string> ByMember);
+        private static RegisteredIps? _registeredIps; // a reference: read and replaced atomically
+
+        /// <summary>Tests only: how many times the registry was read for the members' addresses.</summary>
+        internal static int RegistryReadsForTests;
+
         private static string? RegisteredIp(string member, long tip)
         {
             if (RegisteredIpForTests != null) return RegisteredIpForTests(member, tip);
-            var ip = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
-                .FirstOrDefault(v => string.Equals(v.ValidatorAddress, member, StringComparison.Ordinal))?.IPAddress;
-            return string.IsNullOrWhiteSpace(ip) ? null : ip.Trim().Replace("::ffff:", "");
+            // Read once per tip: every post on the route asks, refused ones included, and reading the registry copies
+            // every validator.
+            var last = Globals.LastBlock;
+            var hash = last != null && last.Height == tip ? last.Hash : null;
+            var held = _registeredIps;
+            if (held == null || hash == null || held.Height != tip || !string.Equals(held.Hash, hash, StringComparison.Ordinal))
+            {
+                System.Threading.Interlocked.Increment(ref RegistryReadsForTests);
+                var byMember = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var v in VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(tip))
+                    if (!string.IsNullOrWhiteSpace(v.ValidatorAddress) && !string.IsNullOrWhiteSpace(v.IPAddress))
+                        byMember[v.ValidatorAddress] = v.IPAddress.Trim().Replace("::ffff:", "");
+                held = new RegisteredIps(tip, hash ?? "", byMember);
+                if (hash != null) _registeredIps = held;
+            }
+            return held.ByMember.TryGetValue(member, out var ip) ? ip : null;
         }
 
         /// <summary>
@@ -228,6 +248,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void Clear()
         {
             lock (Used) Used.Clear();
+            _registeredIps = null;
         }
     }
 
