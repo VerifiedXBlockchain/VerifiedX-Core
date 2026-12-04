@@ -279,6 +279,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? Waiting { get; set; }
         /// <summary>Set when this validator is a report signer of the epoch but its own Bitcoin view is behind the chain's.</summary>
         public string? SignerWarning { get; set; }
+        /// <summary>Set while the backfill sweep's position cannot be saved: a restart then may not offer a backfill still owed.</summary>
+        public string? SweepPositionProblem { get; set; }
         public List<object> Offered { get; set; } = new();
         public string? LastSubmitted { get; set; }
         public long UpdatedAt { get; set; }
@@ -449,6 +451,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return;
             }
             status.Waiting = plan.Waiting;
+            status.SweepPositionProblem = Planner.PositionProblem;
 
             foreach (var planned in plan.Reports)
             {
