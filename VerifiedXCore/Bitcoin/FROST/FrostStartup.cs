@@ -2418,10 +2418,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This session's result is already being asked for; wait for that answer." }));
                             return;
                         }
-                        int resultStatus;
-                        string resultAnswer;
+                        // The request keeps its place until its answer is written: one that is not read still counts.
                         try
                         {
+                        int resultStatus;
+                        string resultAnswer;
                         if (!await session.Gate.WaitAsync(TimeSpan.FromSeconds(30))) // not while a share batch is being taken (round 11); bounded (round 12)
                         {
                             context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
@@ -2432,11 +2433,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // its answer would otherwise keep the gate, and the share batch waiting for it would time out.
                         try { (resultStatus, resultAnswer) = DkgResultAnswer(session, sessionId); }
                         finally { session.Gate.Release(); }
-                        }
-                        finally { session.LeaveResultAsk(resultSource); }
 
                         context.Response.StatusCode = resultStatus;
                         await context.Response.WriteAsync(resultAnswer);
+                        }
+                        finally { session.LeaveResultAsk(resultSource); }
                     }
                     catch (Exception ex)
                     {

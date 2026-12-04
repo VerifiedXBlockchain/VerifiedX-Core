@@ -90,6 +90,38 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ARequestWhoseAnswerIsNotRead_KeepsItsPlace_UntilTheAnswerIsWritten()
+        {
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            var session = Held();
+            var bodies = Enumerable.Range(0, DKGSession.MAX_RESULT_ASKS_PER_SOURCE).Select(_ => new UnreadBody()).ToList();
+
+            var unread = bodies.Select(body => server.SendAsync(context =>
+            {
+                context.Request.Method = "GET";
+                context.Request.Path = $"/frost/dkg/result/{session.SessionId}";
+                context.Response.Body = body;
+            })).ToList();
+            foreach (var body in bodies) await body.WriteBegan.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            try
+            {
+                // Both answers are made and neither is read: the network has no place left, and the gate is free.
+                Assert.Equal(DKGSession.MAX_RESULT_ASKS_PER_SOURCE, session.ResultAsksInFlight(null));
+                var over = await client.GetAsync($"/frost/dkg/result/{session.SessionId}").WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(HttpStatusCode.TooManyRequests, over.StatusCode);
+                Assert.True(await session.Gate.WaitAsync(TimeSpan.FromSeconds(2)));
+                session.Gate.Release();
+            }
+            finally { foreach (var body in bodies) body.Read.TrySetResult(); }
+
+            foreach (var request in unread) Assert.Equal(StatusCodes.Status202Accepted, (await request).Response.StatusCode);
+            Assert.True(SpinWait.SpinUntil(() => session.ResultAsksInFlight(null) == 0, TimeSpan.FromSeconds(5)));
+            Assert.Equal(HttpStatusCode.Accepted, (await client.GetAsync($"/frost/dkg/result/{session.SessionId}")).StatusCode);
+        }
+
+        [Fact]
         public async Task OneNetworksRequestsForASessionsResult_AreAnsweredAFewAtATime()
         {
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
@@ -98,7 +130,8 @@ namespace VerifiedXCore.Tests
 
             await session.Gate.WaitAsync(); // a share batch being taken: every request waits for it
             var waiting = Enumerable.Range(0, DKGSession.MAX_RESULT_ASKS_PER_SOURCE).Select(_ => client.GetAsync($"/frost/dkg/result/{session.SessionId}")).ToList();
-            await Task.Delay(300);
+            // Both have their places before the next is sent.
+            Assert.True(SpinWait.SpinUntil(() => session.ResultAsksInFlight(null) == DKGSession.MAX_RESULT_ASKS_PER_SOURCE, TimeSpan.FromSeconds(10)));
             Assert.All(waiting, w => Assert.False(w.IsCompleted));
 
             // One more from the same network is refused at once and waits for nothing.
@@ -109,6 +142,7 @@ namespace VerifiedXCore.Tests
             foreach (var w in waiting) Assert.Equal(HttpStatusCode.Accepted, (await w).StatusCode);
 
             // Their places are given back: the next request is answered.
+            Assert.True(SpinWait.SpinUntil(() => session.ResultAsksInFlight(null) == 0, TimeSpan.FromSeconds(5)));
             Assert.Equal(HttpStatusCode.Accepted, (await client.GetAsync($"/frost/dkg/result/{session.SessionId}")).StatusCode);
         }
 

@@ -72,6 +72,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return false;
         }
 
+        /// <summary>How many result requests from <paramref name="source"/> hold a place now.</summary>
+        internal int ResultAsksInFlight(string? source) => _resultAsks.TryGetValue(source ?? "", out var n) ? n : 0;
+
         /// <summary>Gives back the place <see cref="EnterResultAsk"/> took.</summary>
         public void LeaveResultAsk(string? source)
         {
