@@ -21,7 +21,7 @@ namespace VerifiedXCore.Tests
     /// signatures and the real record store; one process stands in for many nodes through the seams of VreeService.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class VreeElectionTests : IDisposable
+    public partial class VreeElectionTests : IDisposable
     {
         private const long SeedHeight = 1_000;
         private const long H = 20_000;
@@ -39,6 +39,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorCertEnforce = Globals.CertEnforceHeight;
         private readonly long _priorSeedHeight = Globals.VrfSeedHeight;
         private readonly long _priorActivation = Globals.VreeActivationHeight;
+        private readonly long _priorRungReplace = Globals.VreeRungReplaceHeight;
         private readonly string _priorChainRef = BlockchainData.ChainRef;
         private readonly Func<long, string?> _priorHashAt = VrfSeed.BlockHashAt;
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
@@ -107,6 +108,7 @@ namespace VerifiedXCore.Tests
             Globals.CertEnforceHeight = _priorCertEnforce;
             Globals.VrfSeedHeight = _priorSeedHeight;
             Globals.VreeActivationHeight = _priorActivation;
+            Globals.VreeRungReplaceHeight = _priorRungReplace;
             Globals.BlockCasters = _priorBag;
             BlockchainData.ChainRef = _priorChainRef;
             VrfSeed.BlockHashAt = _priorHashAt;

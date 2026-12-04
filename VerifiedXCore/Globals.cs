@@ -673,6 +673,26 @@ namespace VerifiedXCore
         public const long ReplacementRealSizeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height, where the membership chain judges a block's height (MembershipChain), a block taken by download behind
+        /// the tip needs its committee certificate, as the next block on a synced node does (BlockValidatorService.DownloadNeedsCertificate).
+        /// The committee there is read from the blocks below the block, the same on every node, so a node catching up no longer takes
+        /// a block no committee signed from the peer it syncs from.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DownloadCertificateHeight = long.MaxValue;
+        public const long DownloadCertificateTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a later rung of an election keeps the members of the rung before it and replaces only those its electors
+        /// found unreachable (VreeElection.Composition): the record names them (Replaced), and every elector that signs it has found
+        /// each one down by its own probe. A rung no longer draws a fresh window of the ranking, so an elector who withholds its
+        /// signature can delay an election but not choose who sits.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VreeRungReplaceHeight = long.MaxValue;
+        public const long VreeRungReplaceTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a block certificate is judged by at most one entry for each committee member, and only until enough
         /// have verified (ConsensusCertificateVerifier.CountAttestations), in block validation and in fork choice: a certificate
         /// padded with entries for a member cost one signature check each.
