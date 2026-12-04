@@ -74,6 +74,55 @@ namespace VerifiedXCore.Tests
             finally { Globals.BridgeVaultKeyFloorHeight = prior; }
         }
 
+        /// <summary>
+        /// From VaultKeyPairHeight the floor a key backing vBTC.b must sign with is the pair's 55%, not the re-key's 67%: a
+        /// key of five that signs with three is refused a lock under the floor alone and not under the pair. A re-key from
+        /// the height signs at the pair's count, and a proof naming any other count is refused for the 55%.
+        /// </summary>
+        [Fact]
+        public async Task FromTheVaultKeyPair_AKeyAt55PercentBacksTheBridge_AndARekeySignsAtThePairsCount()
+        {
+            var (priorFloor, priorPair) = (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 300_000);
+
+                // A key of five holders that signs with three: 55% of five is three, 67% is four. The fifth holder has gone.
+                var key = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                key.Holders = Signers.Select(s => s.Address).Append(NewKey().Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                key.MinSigners = 3;
+                BtcAttestStore.SaveScript(key);
+                Assert.Equal((3, 4), (FrostDkgAttestation.PairThreshold(5), FrostDkgAttestation.RekeyThreshold(5)));
+
+                // Under the floor alone it is below the count, and the next count finds it due.
+                Globals.BridgeVaultKeyFloorHeight = Tip + 1;
+                await Refused(LockTx(vault.Uid), "fewer than the 4 a vault backing vBTC.b needs");
+                // Under the pair its count is enough.
+                Globals.VaultKeyPairHeight = Tip + 1;
+                Assert.Null(BtcVaultKeys.BridgeLockKeyRefusal(vault.Uid, Tip + 1));
+                var (_, underPair) = await Verify(LockTx(vault.Uid), Tip + 1);
+                Assert.DoesNotContain(TakesNoLock, underPair ?? "");
+
+                // A re-key from the height: due once a second holder is gone, it signs at the pair's count of its four.
+                await ToNextEpoch(Signers.Take(3), leaving: Signers.Skip(3));
+                Assert.True(BtcAttestStore.ScriptRowForVault(vault.Uid)!.RekeyDueSinceVfxHeight > 0);
+                Assert.Null(BtcVaultKeys.RekeyCeremonyRefusal(vault.Uid, FrostDkgAttestation.PairThresholdPercent));
+                Assert.Contains("uses a threshold of 55%", BtcVaultKeys.RekeyCeremonyRefusal(vault.Uid, FrostDkgAttestation.RekeyThresholdPercent));
+                var participants = Signers.Take(3).ToList();
+                var pair = FrostDkgAttestation.PairThreshold(participants.Count);
+                await Refused(RekeyTx(vault.Uid, Ceremony(vault.Uid, participants, participants.Count, Signers[0].Address).Proof),
+                    $"signs with {pair} of its {participants.Count} holders (55%); this one names {participants.Count}");
+                var rekey = RekeyTx(vault.Uid, Ceremony(vault.Uid, participants, pair, Signers[0].Address).Proof);
+                var (ok, why) = await Verify(rekey, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, rekey);
+                Assert.Equal(pair, BtcAttestStore.ScriptRowForVault(vault.Uid)!.MinSigners);
+            }
+            finally { (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight) = (priorFloor, priorPair); }
+        }
+
         /// <summary>A key at the count whose holders have thinned past what it can spare is due, and takes no lock until replaced.</summary>
         [Fact]
         public async Task FromTheKeyFloor_ADueKeyTakesNoBridgeLock()
