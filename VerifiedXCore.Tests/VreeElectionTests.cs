@@ -2245,6 +2245,45 @@ namespace VerifiedXCore.Tests
             Assert.Equal(23, tip.ConsensusCertificate!.Attestations.Count);        // the block keeps what it holds
         }
 
+        /// <summary>
+        /// Before the certificate check is bounded, a member's entry counts when its signature verifies, wherever it stands:
+        /// a stored certificate can name each member first with a signature that does not verify and then with its own. The
+        /// probe carries those later entries, as the block was counted, and every validator acknowledges.
+        /// </summary>
+        [Fact]
+        public async Task APaddedCertificate_WhoseMembersSignLaterInIt_IsProbedWithTheirSignatures_BeforeTheCheckIsBounded()
+        {
+            Assert.True(H < Globals.CertificateCheckBoundHeight);
+            var tip = CertifiedTipOf(_committee, H, 5);
+            var stored = tip.ConsensusCertificate!;
+            var msg = ConsensusMessageFormatter.FormatAttestationV1(tip.Height, tip.Hash, tip.Validator, tip.PrevHash);
+            var badFirst = new List<CasterAttestation>();
+            for (var i = 0; i < 7; i++)
+                foreach (var signed in stored.Attestations)
+                {
+                    var madeUp = new PrivateKey("secp256k1");
+                    var pub = "04" + Convert.ToHexString(madeUp.publicKey().toString()).ToLowerInvariant();
+                    badFirst.Add(new CasterAttestation { CasterAddress = signed.CasterAddress, Signature = SignatureService.CreateSignature(msg, madeUp, pub) });
+                }
+            stored.Attestations.InsertRange(0, badFirst);
+            Assert.Equal(24, stored.Attestations.Count);
+            Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(tip));     // the block's verifier counts the later entries
+
+            var carried = new List<int>();
+            RouteProbes();
+            var answer = VreeService.HttpPost;
+            VreeService.HttpPost = (ip, path, json) =>
+            {
+                lock (carried) carried.Add(JsonConvert.DeserializeObject<VreeProbe>(json)!.Certificate!.Attestations.Count);
+                return answer(ip, path, json);
+            };
+            Globals.IsBlockCaster = true;
+            await VreeService.ProbeOnceAsync(tip, CommitteeSet(), _committee[0].Address, TimeUtil.GetTime());
+
+            Assert.Equal(12, VreeService.Status().AckCount);
+            Assert.All(carried, n => Assert.Equal(3, n));
+        }
+
         [Fact]
         public async Task AnAcknowledgementCountsOnlyWithItsValidatorsSignature_OnThisTip()
         {

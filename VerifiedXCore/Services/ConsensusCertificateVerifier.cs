@@ -82,6 +82,32 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Adds to <paramref name="counted"/> the attestations of <paramref name="list"/> that count for <paramref name="block"/>
+        /// as its verifier counts them at its height, until <paramref name="need"/> are counted. From
+        /// <see cref="Globals.CertificateCheckBoundHeight"/> that is <see cref="CountAttestations"/>; before it, an attestor's
+        /// entry counts when its signature verifies, wherever it stands in the list.
+        /// </summary>
+        public static void CountAttestationsAsAt(Block block, IEnumerable<CasterAttestation>? list, int need, IDictionary<string, CasterAttestation> counted)
+        {
+            var attestors = AttestorSetFor(block);
+            var message = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            if (block.Height >= Globals.CertificateCheckBoundHeight)
+            {
+                CountAttestations(list, attestors, message, need, counted);
+                return;
+            }
+            if (list == null) return;
+            foreach (var a in list)
+            {
+                if (counted.Count >= need) return;
+                if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)) continue;
+                if (counted.ContainsKey(a.CasterAddress) || !attestors.Contains(a.CasterAddress)) continue;
+                if (SignatureService.VerifySignature(a.CasterAddress, message, a.Signature))
+                    counted[a.CasterAddress] = a;
+            }
+        }
+
         /// <summary>The attestations this block needs, for the attestors of <see cref="AttestorSetFor"/>.</summary>
         public static int RequiredAttestationsFor(Block block) =>
             VreeElection.CarriedCommittee(block) is { } carried ? ConsensusQuorum.Required(carried.Count) : RequiredAttestationsForHeight(block.Height);

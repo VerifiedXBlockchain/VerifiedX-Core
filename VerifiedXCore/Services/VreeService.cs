@@ -717,8 +717,8 @@ namespace VerifiedXCore.Services
         /// The certificate a probe of <paramref name="block"/> carries, or null when it has none to carry. A certificate of at
         /// most <see cref="MaxProbeAttestations"/> entries goes as it is stored. A longer one (a copy a peer padded, kept as
         /// received because enough of it verified) is refused by every validator as oversized, which would cost this caster
-        /// its acknowledgements: it goes with only the entries that count here (committee members, once each, signatures that
-        /// verify), at most that many. Only the probe changes; the stored block and the certificate it serves do not.
+        /// its acknowledgements: it goes with only the entries that count here as the block's verifier counts them at its height
+        /// (committee members, once each, signatures that verify), at most that many. Only the probe changes; the stored block and the certificate it serves do not.
         /// </summary>
         internal static ConsensusCertificate? ProbeCertificate(Block block)
         {
@@ -727,8 +727,7 @@ namespace VerifiedXCore.Services
             if (certificate.Attestations.Count <= MaxProbeAttestations) return certificate;
 
             var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-            ConsensusCertificateVerifier.CountAttestations(certificate.Attestations, ConsensusCertificateVerifier.AttestorSetFor(block),
-                ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash), MaxProbeAttestations, counted);
+            ConsensusCertificateVerifier.CountAttestationsAsAt(block, certificate.Attestations, MaxProbeAttestations, counted);
             if (counted.Count == 0) return null;
             return new ConsensusCertificate
             {
