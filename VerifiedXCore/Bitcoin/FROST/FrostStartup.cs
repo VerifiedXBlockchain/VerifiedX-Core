@@ -140,8 +140,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// <summary>
                 /// POST /frost/btcreport/signature - one validator hands another its signature over a Bitcoin report hash
                 /// (docs/PLAN-vBTC-Bitcoin-Attestation.md, 3.4). The signature is kept only when it is valid and its signer
-                /// is in the stored signer set of the epoch it names, so the route needs no other authentication. The answer
-                /// carries the signatures this node holds for the same report.
+                /// is in the stored signer set of the epoch it names, so the route needs no other authentication; the checks
+                /// it makes are budgeted per member and for every other caller together (BtcReportSignatureBudget). The
+                /// answer carries the signatures this node holds for the same report.
                 /// </summary>
                 /// <summary>
                 /// POST /frost/booking/attest - this validator's word, from its own signing record, that the vault's payment
@@ -170,8 +171,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
                         var message = JsonConvert.DeserializeObject<VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureMessage>(new string(buffer, 0, read));
                         context.Response.StatusCode = StatusCodes.Status200OK;
-                        var source = VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress, v4Bits: 32) ?? "unknown";
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(VerifiedXCore.Bitcoin.Attestation.BtcReportService.HandleSignature(message, source)));
+                        await context.Response.WriteAsync(JsonConvert.SerializeObject(VerifiedXCore.Bitcoin.Attestation.BtcReportService.HandleSignature(message, context.Connection.RemoteIpAddress)));
                     }
                     catch
                     {
