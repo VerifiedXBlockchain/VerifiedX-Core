@@ -178,7 +178,8 @@ namespace VerifiedXCore.Tests
             var hash = new string('e', 64);
             var good = SignatureService.CreateSignature(BtcReport.SigningMessage(hash), Signers[0].Key, Signers[0].Pub);
             Assert.True(BtcReportSignatures.Accept(hash, 0, Signers[0].Address, good, Tip).Ok);
-            var (ok, why) = BtcReportSignatures.Accept(hash, 0, Signers[0].Address, "not a signature at all", Tip);
+            var otherHash = SignatureService.CreateSignature(BtcReport.SigningMessage(new string('f', 64)), Signers[0].Key, Signers[0].Pub);
+            var (ok, why) = BtcReportSignatures.Accept(hash, 0, Signers[0].Address, otherHash, Tip);
             Assert.True(ok);
             Assert.Equal("held", why);
             Assert.Equal(good, Assert.Single(BtcReportSignatures.For(hash, 0)).Signature);
@@ -230,7 +231,8 @@ namespace VerifiedXCore.Tests
                 using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
                 var client = server.CreateClient();
                 var hash = new string('e', 64);
-                // A listed signer's address with a signature whose key half is not Base58: the verifier throws and logs.
+                // A listed signer's address with a signature whose key half is not Base58: the verifier would throw and log,
+                // but it is not in the one spelling a signer writes, so it is refused before the verifier.
                 var body = JsonConvert.SerializeObject(new BtcReportSignatureMessage
                 {
                     ReportHash = hash, SignerEpoch = 0, ValidatorAddress = Signers[0].Address, Signature = "AAAA.0OIl",
@@ -254,9 +256,7 @@ namespace VerifiedXCore.Tests
                     lines = again;
                 }
 
-                Assert.Contains(lines, l => l.Contains("Error with sig verify"));
-                Assert.InRange(lines.Count(l => l.Contains("Error with sig verify")), 1, VerifiedXCore.Utilities.LogFile.MaxLinesPerSourceAMinute);
-                Assert.Single(lines, l => l.Contains("counted and not written"));
+                Assert.DoesNotContain(lines, l => l.Contains("Error with sig verify"));
             }
             finally { VerifiedXCore.Utilities.LogFile.Clock = clock; }
         }

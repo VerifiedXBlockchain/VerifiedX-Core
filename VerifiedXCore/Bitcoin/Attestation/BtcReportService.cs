@@ -61,6 +61,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return (false, "not a report hash");
             if (string.IsNullOrEmpty(address) || string.IsNullOrEmpty(signature) || signature.Length > 512)
                 return (false, "no signature");
+            // Only the spelling a signer writes, whatever the height: a report carries the signatures held here, and the
+            // mempool takes a report's signatures only in that spelling (BtcAttestTxValidator.AdmissionSignatureShapeError).
+            // A respelled copy held first would keep the real one out.
+            var halves = signature.Split('.', 2);
+            if (halves.Length != 2 || !VerifiedXCore.Services.SignatureSpelling.IsCanonical(halves[0], halves[1]))
+                return (false, "the signature is not in its one spelling");
             var current = BtcAttestRules.EpochOf(tipHeight);
             if (epoch < 0 || (epoch != current && epoch != current - 1))
                 return (false, $"epoch {epoch} is not the current epoch ({current}) or the one before it");
