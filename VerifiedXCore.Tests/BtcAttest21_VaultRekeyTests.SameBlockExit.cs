@@ -18,9 +18,11 @@ namespace VerifiedXCore.Tests
     public partial class BtcAttest21_VaultRekeyTests
     {
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task AParticipantsExitEarlierInTheBlock_DoesNotUndoTheReKey(bool fromTheHeight)
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task AParticipantsExitEarlierInTheBlock_DoesNotUndoTheReKey(bool fromTheHeight, bool andAHeartbeatAfterIt)
         {
             var priorRule = Globals.RekeyEligibleBeforeBlockHeight;
             var priorBond = Globals.ValidatorBondHeight;
@@ -52,10 +54,22 @@ namespace VerifiedXCore.Tests
                 var (ok, why) = await Verify(rekey, Tip + 1);
                 Assert.True(ok, why);
 
-                // The producer puts one participant's exit before the re-key in the same block.
+                // The producer puts one participant's exit before the re-key in the same block, and maybe a heartbeat of it
+                // after the exit, which closes the exited span and starts its age again.
                 var block = Tip + 1;
-                await Apply(block, Lifecycle(stillHere[2], TransactionType.VBTC_V2_VALIDATOR_EXIT, block), rekey);
-                Assert.Equal(block, ValidatorBond.Row(stillHere[2].Address)!.ExitHeight);
+                var exit = Lifecycle(stillHere[2], TransactionType.VBTC_V2_VALIDATOR_EXIT, block);
+                if (andAHeartbeatAfterIt)
+                {
+                    await Apply(block, exit, Lifecycle(stillHere[2], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, block), rekey);
+                    var row = ValidatorBond.Row(stillHere[2].Address)!;
+                    Assert.Equal(0, row.FundedSinceHeight);
+                    Assert.Equal(block, Assert.Single(row.ClosedSpans!).ExitHeight);
+                }
+                else
+                {
+                    await Apply(block, exit, rekey);
+                    Assert.Equal(block, ValidatorBond.Row(stillHere[2].Address)!.ExitHeight);
+                }
 
                 var keys = BtcAttestStore.ScriptRowsForVault(vault.Uid);
                 if (fromTheHeight)

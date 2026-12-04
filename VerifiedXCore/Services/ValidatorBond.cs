@@ -355,10 +355,18 @@ namespace VerifiedXCore.Services
             return Active(height) ? funded.Where(v => AgedNotExitedBefore(Row(v.ValidatorAddress, db), height)).ToList() : funded;
         }
 
-        /// <summary>Aged at <paramref name="height"/>, and not exited by a block below it (an exit at the height itself does not count).</summary>
+        /// <summary>
+        /// Aged at <paramref name="height"/>, and not exited by a block below it: an exit at the height itself does not count,
+        /// and neither does a registration or heartbeat after it in the same block, which closed that span into
+        /// <see cref="ValidatorBondRow.ClosedSpans"/> and started the age again.
+        /// </summary>
         private static bool AgedNotExitedBefore(ValidatorBondRow? row, long height) =>
-            row != null && !row.Released && row.FundedSinceHeight != 0 && height - row.FundedSinceHeight >= CeremonyAgeBlocks
-            && (row.ExitHeight == 0 || row.ExitHeight >= height);
+            row != null
+            && ((!row.Released && AgedThrough(row.FundedSinceHeight, row.ExitHeight, height))
+                || (row.ClosedSpans?.Any(s => AgedThrough(s.FundedSinceHeight, s.ExitHeight, height)) ?? false));
+
+        private static bool AgedThrough(long fundedSinceHeight, long exitHeight, long height) =>
+            fundedSinceHeight != 0 && height - fundedSinceHeight >= CeremonyAgeBlocks && (exitHeight == 0 || exitHeight >= height);
 
         /// <summary>
         /// The validators whose signatures count for the Bitcoin reports of the epoch that starts at
