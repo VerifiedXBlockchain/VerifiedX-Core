@@ -136,6 +136,44 @@ namespace VerifiedXCore.Tests
             finally { Globals.BtcHeaderLimitsHeight = prior; }
         }
 
+        /// <summary>With the rule in force, an honest report (headers of version 4 and up, timed before it) is accepted.</summary>
+        [Fact]
+        public async Task WithTheHeaderLimitsInForce_AnHonestReportIsAccepted()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                var tx = Signed(Forward(at));
+                await Accepted(tx, H1 + 2);
+                Assert.True((await TransactionValidatorService.VerifyTX(tx)).Item1);
+                await Apply(H1 + 2, tx);
+                Assert.Equal(50_000, BtcAttestStore.Total(vault.Uid).HeldSats);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
+        /// <summary>The two limits at their edges: version 4 is taken and 3 is not; two hours after the report's time is taken, a second more is not.</summary>
+        [Fact]
+        public void TheHeaderLimits_AtTheirEdges()
+        {
+            var header = _btc.Header(_btc.Tip);
+            Assert.True(header.Version >= BtcChainRules.MinVersion);
+            Assert.Null(BtcChainRules.LimitsRefusal(header, _btc.Tip, header.Time - VerifiedXCore.Bitcoin.Attestation.Net.BtcHeaderChain.MaxFutureSeconds));
+            Assert.Contains("more than two hours after", BtcChainRules.LimitsRefusal(header, _btc.Tip, header.Time - VerifiedXCore.Bitcoin.Attestation.Net.BtcHeaderChain.MaxFutureSeconds - 1));
+
+            _btc.Version = 4;
+            _btc.MineEmpty(1);
+            Assert.Null(BtcChainRules.LimitsRefusal(_btc.Header(_btc.Tip), _btc.Tip, _btc.Header(_btc.Tip).Time));
+            _btc.Version = 3;
+            _btc.MineEmpty(1);
+            Assert.Contains("has version 3", BtcChainRules.LimitsRefusal(_btc.Header(_btc.Tip), _btc.Tip, _btc.Header(_btc.Tip).Time));
+        }
+
         [Fact]
         public async Task AHeaderTimedMoreThanTwoHoursAfterTheReport_IsRefused_FromItsHeight()
         {
