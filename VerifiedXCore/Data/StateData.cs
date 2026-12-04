@@ -574,7 +574,7 @@ namespace VerifiedXCore.Data
                             {
                                 if (!skip)
                                 {
-                                    var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
+                                    var scDataArray = ConsensusData.ParseArrayNoDates(tx.Data, block.Height);
                                     scData = scDataArray[0];
 
                                     function = (string?)scData["Function"];
@@ -588,7 +588,7 @@ namespace VerifiedXCore.Data
                             {
                                 if (!skip)
                                 {
-                                    var jobj = JObject.Parse(tx.Data);
+                                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, block.Height);
                                     scUID = jobj["ContractUID"]?.ToObject<string?>();
                                     function = jobj["Function"]?.ToObject<string?>();
                                 }
@@ -687,7 +687,7 @@ namespace VerifiedXCore.Data
                             var txData = tx.Data;
                             if (!string.IsNullOrWhiteSpace(txData))
                             {
-                                var jobj = JObject.Parse(txData);
+                                var jobj = ConsensusData.ParseObjectNoDates(txData, block.Height);
                                 var function = (string?)jobj["Function"];
                                 if (!string.IsNullOrWhiteSpace(function))
                                 {
@@ -720,7 +720,7 @@ namespace VerifiedXCore.Data
                             var txData = tx.Data;
                             if (!string.IsNullOrWhiteSpace(txData))
                             {
-                                var jobj = JObject.Parse(txData);
+                                var jobj = ConsensusData.ParseObjectNoDates(txData, block.Height);
                                 var function = (string?)jobj["Function"];
                                 if (!string.IsNullOrWhiteSpace(function))
                                 {
@@ -756,7 +756,7 @@ namespace VerifiedXCore.Data
                             var txData = tx.Data;
                             if (!string.IsNullOrWhiteSpace(txData))
                             {
-                                var jobj = JObject.Parse(txData);
+                                var jobj = ConsensusData.ParseObjectNoDates(txData, block.Height);
                                 if (jobj != null)
                                 {
                                     var function = (string)jobj["Function"];
@@ -780,7 +780,7 @@ namespace VerifiedXCore.Data
                             var txData = tx.Data;
                             if (!string.IsNullOrWhiteSpace(txData))
                             {
-                                var jobj = JObject.Parse(txData);
+                                var jobj = ConsensusData.ParseObjectNoDates(txData, block.Height);
                                 if (jobj != null)
                                 {
                                     var function = (string)jobj["Function"];
@@ -814,7 +814,7 @@ namespace VerifiedXCore.Data
                             var txData = tx.Data;
                             if (!string.IsNullOrWhiteSpace(txData))
                             {
-                                var jobj = JObject.Parse(txData);
+                                var jobj = ConsensusData.ParseObjectNoDates(txData, block.Height);
                                 var function = (string?)jobj["Function"];
                                 if (!string.IsNullOrWhiteSpace(function))
                                 {
@@ -874,7 +874,7 @@ namespace VerifiedXCore.Data
                             // run a binary that knows this Function before the first multi request
                             // is mined; an older binary rejects the shape and forks.
                             string? vbtcWdFn = null;
-                            try { vbtcWdFn = JObject.Parse(tx.Data)["Function"]?.ToObject<string?>(); } catch { }
+                            try { vbtcWdFn = ConsensusData.ParseObjectNoDates(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch { }
 
                             if (vbtcWdFn == Bitcoin.Services.VBTCService.MultiWithdrawalFunction)
                                 RequestVBTCV2WithdrawalMulti(tx);
@@ -944,7 +944,7 @@ namespace VerifiedXCore.Data
                             var txData = tx.Data;
                             if (!string.IsNullOrWhiteSpace(txData))
                             {
-                                var jobj = JObject.Parse(txData);
+                                var jobj = ConsensusData.ParseObjectNoDates(txData, block.Height);
                                 var function = (string?)jobj["Function"];
                                 if (!string.IsNullOrWhiteSpace(function))
                                 {
@@ -1169,7 +1169,7 @@ namespace VerifiedXCore.Data
                         }
                         else
                         {
-                            var scDataArray = JsonConvert.DeserializeObject<JArray>(rtx.Data);
+                            var scDataArray = ConsensusData.ParseArrayNoDates(rtx.Data, asOf?.Height ?? StateWriteContext.StampHeight);
                             var scData = scDataArray[0];
                             function = (string?)scData["Function"];
                             scUID = (string?)scData["ContractUID"];
@@ -1247,7 +1247,7 @@ namespace VerifiedXCore.Data
                         decimal? vbtcAmount = null;
                         try
                         {
-                            var vbtcData = JObject.Parse(rtx.Data);
+                            var vbtcData = ConsensusData.ParseObjectNoDates(rtx.Data, asOf?.Height ?? StateWriteContext.StampHeight);
                             vbtcScUID = vbtcData["ContractUID"]?.ToObject<string?>();
                             vbtcAmount = vbtcData["Amount"]?.ToObject<decimal?>();
                         }
@@ -1365,7 +1365,7 @@ namespace VerifiedXCore.Data
             {
                 if (tx.Data != null)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                     if (jobj != null)
                     {
                         var recoveryAddress = (string?)jobj["RecoveryAddress"];
@@ -1533,7 +1533,7 @@ namespace VerifiedXCore.Data
                             }
                             else
                             {
-                                var scDataArray = JsonConvert.DeserializeObject<JArray>(rTX.Data);
+                                var scDataArray = ConsensusData.ParseArrayNoDates(rTX.Data, StateWriteContext.StampHeight);
                                 var scData = scDataArray[0];
                                 function = (string?)scData["Function"];
                                 scUID = (string?)scData["ContractUID"];
@@ -1763,7 +1763,7 @@ namespace VerifiedXCore.Data
                             }
                             else
                             {
-                                var scDataArray = JsonConvert.DeserializeObject<JArray>(rTX.Data);
+                                var scDataArray = ConsensusData.ParseArrayNoDates(rTX.Data, StateWriteContext.StampHeight);
                                 var scData = scDataArray[0];
                                 var function = (string?)scData["Function"];
                                 scUID = (string?)scData["ContractUID"];
@@ -1803,7 +1803,7 @@ namespace VerifiedXCore.Data
                                 var recoveryAddress = stateTreiFrom?.RecoveryAccount;
                                 if (recoveryAddress != null && rTX.Data != null)
                                 {
-                                    var vbtcData = JObject.Parse(rTX.Data);
+                                    var vbtcData = ConsensusData.ParseObjectNoDates(rTX.Data, StateWriteContext.StampHeight);
                                     var vbtcScUID = vbtcData["ContractUID"]?.ToObject<string?>();
                                     var vbtcAmount = vbtcData["Amount"]?.ToObject<decimal?>();
                                     if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
@@ -1957,7 +1957,7 @@ namespace VerifiedXCore.Data
             {
                 if (tx.Data != null)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                     if (jobj != null)
                     {
                         DecShop? decshop = jobj["DecShop"]?.ToObject<DecShop>();
@@ -1982,7 +1982,7 @@ namespace VerifiedXCore.Data
             {
                 if (tx.Data != null)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                     if (jobj != null)
                     {
                         DecShop? decshop = jobj["DecShop"]?.ToObject<DecShop>();
@@ -2007,7 +2007,7 @@ namespace VerifiedXCore.Data
             {
                 if (tx.Data != null)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                     if(jobj != null)
                     {
                         var uId = (string?)jobj["UniqueId"];
@@ -2032,7 +2032,7 @@ namespace VerifiedXCore.Data
         {
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var name = (string?)jobj["Name"];
                 var btcAddress = (string?)jobj["BTCAddress"];
 
@@ -2072,7 +2072,7 @@ namespace VerifiedXCore.Data
             try
             {
                 if (tx.Data == null) return;
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var BTCToAddress = (string?)jobj["BTCToAddress"];
                 var BTCFromAddress = (string?)jobj["BTCFromAddress"];
 
@@ -2123,7 +2123,7 @@ namespace VerifiedXCore.Data
             {
                 if(tx.Data != null)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                     var BTCFromAddress = (string?)jobj["BTCFromAddress"];
                     if (height >= Globals.BtcNameOneRecordPerAddressHeight)
                         BitcoinAdnr.DeleteAdnr(BTCFromAddress, tx.FromAddress);
@@ -2170,7 +2170,7 @@ namespace VerifiedXCore.Data
         {
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var name = (string?)jobj["Name"];
                 Adnr adnr = new Adnr();
 
@@ -2238,7 +2238,7 @@ namespace VerifiedXCore.Data
             {
                 if (!skip)
                 {
-                    var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
+                    var scDataArray = ConsensusData.ParseArrayNoDates(tx.Data, StateWriteContext.StampHeight);
                     scData = scDataArray[0];
                     function = (string?)scData["Function"];
                     data = (string?)scData["Data"];
@@ -2253,7 +2253,7 @@ namespace VerifiedXCore.Data
             {
                 if (!skip)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                     function = jobj["Function"]?.ToObject<string?>();
                     data = jobj["Data"]?.ToObject<string?>();
                     scUID = jobj["ContractUID"]?.ToObject<string?>();
@@ -3042,7 +3042,7 @@ namespace VerifiedXCore.Data
             try
             {
                 var txData = tx.Data;
-                var jobj = JObject.Parse(txData);
+                var jobj = ConsensusData.ParseObjectNoDates(txData, StateWriteContext.StampHeight);
 
                 var function = (string?)jobj["Function"];
 
@@ -3070,7 +3070,7 @@ namespace VerifiedXCore.Data
             try
             {
                 var txData = tx.Data;
-                var jobj = JObject.Parse(txData);
+                var jobj = ConsensusData.ParseObjectNoDates(txData, StateWriteContext.StampHeight);
 
                 var function = (string?)jobj["Function"];
 
@@ -3135,7 +3135,7 @@ namespace VerifiedXCore.Data
             SmartContractStateTrei scST = new SmartContractStateTrei();
             var txData = tx.Data;
 
-            var jobj = JObject.Parse(txData);
+            var jobj = ConsensusData.ParseObjectNoDates(txData, StateWriteContext.StampHeight);
             var function = (string?)jobj["Function"];
 
             var scUID = jobj["ContractUID"]?.ToObject<string?>();
@@ -3168,7 +3168,7 @@ namespace VerifiedXCore.Data
 
             var txData = tx.Data;
 
-            var jobj = JObject.Parse(txData);
+            var jobj = ConsensusData.ParseObjectNoDates(txData, StateWriteContext.StampHeight);
             var function = (string?)jobj["Function"];
 
             var scUID = jobj["ContractUID"]?.ToObject<string?>();
@@ -3372,7 +3372,7 @@ namespace VerifiedXCore.Data
             SmartContractStateTrei scST = new SmartContractStateTrei();
             var txData = tx.Data;
 
-            var jobj = JObject.Parse(txData);
+            var jobj = ConsensusData.ParseObjectNoDates(txData, StateWriteContext.StampHeight);
             var function = (string?)jobj["Function"];
 
             var scUID = jobj["ContractUID"]?.ToObject<string?>();
@@ -3418,7 +3418,7 @@ namespace VerifiedXCore.Data
 
             try
             {
-                var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
+                var scDataArray = ConsensusData.ParseArrayNoDates(tx.Data, StateWriteContext.StampHeight);
                 scData = scDataArray[0];
 
                 function = (string?)scData["Function"];
@@ -3432,7 +3432,7 @@ namespace VerifiedXCore.Data
             {
                 if (!skip)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                     scUID = jobj["ContractUID"]?.ToObject<string?>();
                     function = jobj["Function"]?.ToObject<string?>();
                     amountVal = jobj["Amount"]?.ToObject<decimal?>();
@@ -3472,7 +3472,7 @@ namespace VerifiedXCore.Data
         private static void TransferCoinMulti(Transaction tx)
         {
             var txData = tx.Data;
-            var jobj = JObject.Parse(txData);
+            var jobj = ConsensusData.ParseObjectNoDates(txData, StateWriteContext.StampHeight);
 
             var function = (string?)jobj["Function"];
 
@@ -3522,7 +3522,7 @@ namespace VerifiedXCore.Data
 
             try
             {
-                var scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
+                var scDataArray = ConsensusData.ParseArrayNoDates(tx.Data, StateWriteContext.StampHeight);
                 scData = scDataArray[0];
 
                 function = (string?)scData["Function"];
@@ -3536,7 +3536,7 @@ namespace VerifiedXCore.Data
             {
                 if (!skip)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                     scUID = jobj["ContractUID"]?.ToObject<string?>();
                     function = jobj["Function"]?.ToObject<string?>();
                     amountVal = jobj["Amount"]?.ToObject<decimal?>();
@@ -3582,7 +3582,7 @@ namespace VerifiedXCore.Data
         private static void TransferVBTCMulti(Transaction tx)
         {
             var txData = tx.Data;
-            var jobj = JObject.Parse(txData);
+            var jobj = ConsensusData.ParseObjectNoDates(txData, StateWriteContext.StampHeight);
 
             var function = (string?)jobj["Function"];
 
@@ -3877,7 +3877,7 @@ namespace VerifiedXCore.Data
                     return;
                 }
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var scUID = jobj["ContractUID"]?.ToObject<string?>();
                 var lockId = jobj["LockId"]?.ToObject<string?>();
                 var amount = jobj["Amount"]?.ToObject<decimal?>();
@@ -3958,7 +3958,7 @@ namespace VerifiedXCore.Data
                     return;
                 }
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var scUID = jobj["ContractUID"]?.ToObject<string?>();
                 var lockId = jobj["LockId"]?.ToObject<string?>();
                 var amount = jobj["Amount"]?.ToObject<decimal?>();
@@ -4109,7 +4109,7 @@ namespace VerifiedXCore.Data
                     return;
                 }
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var totalAmount = jobj["TotalAmount"]?.ToObject<decimal?>();
                 var totalAmountSats = jobj["TotalAmountSats"]?.ToObject<long?>();
                 // The address credited: from Globals.PoolUnlockCreditsAddressHeight the VfxCreditAddress resolved when the
@@ -4239,7 +4239,7 @@ namespace VerifiedXCore.Data
             {
                 if (tx.FromAddress != tx.ToAddress)
                     return;
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var totalAmount = jobj["TotalAmount"]?.ToObject<decimal?>();
                 var totalAmountSats = jobj["TotalAmountSats"]?.ToObject<long?>();
                 var btcDestination = jobj["BtcDestination"]?.ToObject<string>();
@@ -4450,7 +4450,7 @@ namespace VerifiedXCore.Data
                 // An exit on watched vaults is completed by the Bitcoin report that shows its last transaction.
                 if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx) != null)
                     return;
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var baseBurnTxHash = jobj["BaseBurnTxHash"]?.ToObject<string>();
                 var btcTxHash = jobj["BtcTxHash"]?.ToObject<string>();
                 if (string.IsNullOrEmpty(baseBurnTxHash) || string.IsNullOrEmpty(btcTxHash))
@@ -4479,7 +4479,7 @@ namespace VerifiedXCore.Data
                 if (tx.FromAddress != tx.ToAddress)
                     return;
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var baseBurnTxHash = jobj["BaseBurnTxHash"]?.ToObject<string>();
                 var exitTxHash = jobj["ExitTxHash"]?.ToObject<string>();
                 var reason = jobj["Reason"]?.ToObject<string>() ?? "Unknown";
@@ -4585,7 +4585,7 @@ namespace VerifiedXCore.Data
             try
             {
                 // Parse transaction data
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var scUID = jobj["ContractUID"]?.ToObject<string?>();
                 var btcAddress = jobj["BTCAddress"]?.ToObject<string?>();
                 var amount = jobj["Amount"]?.ToObject<decimal?>();
@@ -4713,7 +4713,7 @@ namespace VerifiedXCore.Data
         {
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var btcAddress = jobj["BTCAddress"]?.ToObject<string?>();
                 var feeRate = jobj["FeeRate"]?.ToObject<int?>();
                 var uniqueId = jobj["UniqueId"]?.ToObject<string?>() ?? tx.Hash;
@@ -4813,7 +4813,7 @@ namespace VerifiedXCore.Data
                     return;
 
                 // Parse transaction data
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var scUID = jobj["ContractUID"]?.ToObject<string?>();
                 var withdrawalRequestHash = jobj["WithdrawalRequestHash"]?.ToObject<string?>();
                 var btcTxHash = jobj["BTCTransactionHash"]?.ToObject<string?>();
@@ -4950,7 +4950,7 @@ namespace VerifiedXCore.Data
                     return;
                 }
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var scUID = jobj["ContractUID"]?.ToObject<string?>();
                 var withdrawalRequestHash = jobj["WithdrawalRequestHash"]?.ToObject<string?>();
                 var failureProof = jobj["FailureProof"]?.ToObject<string?>() ?? "";
@@ -5095,7 +5095,7 @@ namespace VerifiedXCore.Data
                     return;
                 }
 
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var cancellationUID = jobj["CancellationUID"]?.ToObject<string?>();
                 var approve = jobj["Approve"]?.ToObject<bool?>() ?? false;
 

@@ -382,7 +382,7 @@ namespace VerifiedXCore.Services
             if (tx == null || height < Globals.PathAuditRulesHeight || !ContractFunctionTypes.Contains(tx.TransactionType) || string.IsNullOrEmpty(tx.Data))
                 return null;
             JObject j;
-            try { j = JObject.Parse(tx.Data); }
+            try { j = ConsensusData.ParseObjectNoDates(tx.Data, height); } // a date's text length must not follow the time zone
             catch { return null; } // not an object: the type's own rules judge it
             static T? Read<T>(Func<T?> field) where T : class { try { return field(); } catch { return null; } }
             var function = Read(() => j["Function"]?.ToString());
@@ -1812,13 +1812,16 @@ namespace VerifiedXCore.Services
 
         public const string TokenVotedTwiceInBlock = "A block carries one token vote per holder and topic";
 
-        /// <summary>The (holder, topic) a TokenVoteTopicCast() votes for, read as its apply reads it; null for any other transaction.</summary>
-        public static string? TokenVoteKey(Transaction tx)
+        /// <summary>
+        /// The (holder, topic) a TokenVoteTopicCast() votes for, read as its apply reads it at <paramref name="height"/> (a
+        /// date-shaped topic id as its text from DataDatesAsTextHeight); null for any other transaction.
+        /// </summary>
+        public static string? TokenVoteKey(Transaction tx, long height)
         {
             if (tx?.Data == null || !ContractFunctionTypes.Contains(tx.TransactionType)) return null;
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, height);
                 if ((string?)jobj["Function"] != "TokenVoteTopicCast()") return null;
                 var holder = jobj["FromAddress"]?.ToObject<string?>();
                 var topic = jobj["TopicUID"]?.ToObject<string?>();
@@ -1842,7 +1845,7 @@ namespace VerifiedXCore.Services
             // From VoteTopicRulesHeight one TokenVoteTopicCast() per (holder, topic) in a block: each was judged against
             // the votes stored before the block, and the apply counts every one, so two raised the tally by two while one
             // vote row was kept.
-            if (height >= Globals.VoteTopicRulesHeight && TokenVoteKey(tx) is { } voteKey)
+            if (height >= Globals.VoteTopicRulesHeight && TokenVoteKey(tx, height) is { } voteKey)
                 return state.TokenVotes.Add(voteKey) ? null : $"{TokenVotedTwiceInBlock}: {voteKey.Replace('\u001d', '/')}";
             // From TokenMintRulesHeight one TokenMint() per contract in a block: each is judged against the supply and
             // balance before the block, so a second could overflow at apply after the first (balance written, supply not).

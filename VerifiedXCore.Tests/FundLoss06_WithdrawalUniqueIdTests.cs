@@ -11,6 +11,7 @@ using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -178,6 +179,81 @@ namespace VerifiedXCore.Tests
 
             var (_, fresh) = await TransactionValidatorService.VerifyTX(Request(Guid.NewGuid().ToString("N"), 0.0001M));
             Assert.DoesNotContain("cannot be reused", fresh);
+        }
+
+        /// <summary>
+        /// From DataDatesAsTextHeight a date-shaped UniqueId is read as the text it is. Read as a date it was turned into this
+        /// node's local time and back into text, so the same request was a reuse in one time zone and not in another.
+        /// </summary>
+        [Fact]
+        public async Task FromTheDatesHeight_ADateShapedUniqueId_IsJudgedAsTheTextItIs()
+        {
+            const string dated = "2026-11-18T12:00:00+00:00";
+            Assert.True(VBTCWithdrawalRequest.Save(MinedRow(dated, "HD", 1.0M, Gate - 10, VBTCWithdrawalStatus.Completed)));
+            var prior = Globals.DataDatesAsTextHeight;
+            try
+            {
+                Globals.LastBlock = new Block { Height = Gate + 9 }; // judged for Gate + 10
+
+                Globals.DataDatesAsTextHeight = Gate + 10;
+                var (ok, msg) = await TransactionValidatorService.VerifyTX(Request(dated, 0.0001M));
+                Assert.False(ok);
+                Assert.Contains("cannot be reused", msg); // the very text of the mined key: a reuse, in every time zone
+                Assert.Equal(dated, ConsensusData.ParseObjectNoDates("{\"UniqueId\":\"" + dated + "\"}", Gate + 10)["UniqueId"]!.ToObject<string>());
+
+                // Below the height it was read as a date in this node's time zone, and so was other text than the key.
+                Globals.DataDatesAsTextHeight = Gate + 11;
+                var (_, below) = await TransactionValidatorService.VerifyTX(Request(dated, 0.0001M));
+                Assert.DoesNotContain("cannot be reused", below);
+                Assert.NotEqual(dated, ConsensusData.ParseObjectNoDates("{\"UniqueId\":\"" + dated + "\"}", Gate + 10)["UniqueId"]!.ToObject<string>());
+            }
+            finally { Globals.DataDatesAsTextHeight = prior; }
+        }
+
+        /// <summary>A withdrawal row rebuilt from the chain keeps a date-shaped UniqueId as the text the apply stored, from the height.</summary>
+        [Fact]
+        public void ARebuiltRequestRow_KeepsADateShapedUniqueIdAsTheApplyStoresIt()
+        {
+            const string dated = "2026-11-18T12:00:00+00:00";
+            var prior = Globals.DataDatesAsTextHeight;
+            try
+            {
+                Globals.DataDatesAsTextHeight = Gate;
+                var tx = Request(dated, 0.0001M);
+                tx.Height = Gate;
+                Assert.True(VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.TryBuildRequestRows(tx, out var rows));
+                Assert.Equal(dated, Assert.Single(rows!).OriginalUniqueId);
+
+                Assert.True(VBTCWithdrawalRequest.Save(rows![0]));
+                Assert.NotNull(VBTCWithdrawalRequest.UniqueIdReuseError(_holder.Address, dated, _vault, "HNEW")); // found under its text
+
+                tx.Height = Gate - 1; // below: read as a date in this node's time zone, as the apply read it then
+                Assert.True(VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.TryBuildRequestRows(tx, out var below));
+                Assert.NotEqual(dated, Assert.Single(below!).OriginalUniqueId);
+            }
+            finally { Globals.DataDatesAsTextHeight = prior; }
+        }
+
+        /// <summary>
+        /// The reader from DataDatesAsTextHeight refuses and accepts what JObject.Parse does: text after the object throws, a
+        /// trailing comment does not. Only dates differ.
+        /// </summary>
+        [Theory]
+        [InlineData("{\"a\":1} junk", false)]
+        [InlineData("{\"a\":1} {\"b\":2}", false)]
+        [InlineData("{\"a\":1} /* note */", true)]
+        [InlineData("{\"a\":1}", true)]
+        public void TheDatesReader_RefusesWhatJObjectParseRefuses(string data, bool accepted)
+        {
+            static bool Reads(Func<JObject> read) { try { read(); return true; } catch (JsonReaderException) { return false; } }
+            Assert.Equal(accepted, Reads(() => JObject.Parse(data)));
+            var prior = Globals.DataDatesAsTextHeight;
+            try
+            {
+                Globals.DataDatesAsTextHeight = 0; // the reader with dates kept as text
+                Assert.Equal(accepted, Reads(() => ConsensusData.ParseObjectNoDates(data, 1)));
+            }
+            finally { Globals.DataDatesAsTextHeight = prior; }
         }
 
         [Fact]
