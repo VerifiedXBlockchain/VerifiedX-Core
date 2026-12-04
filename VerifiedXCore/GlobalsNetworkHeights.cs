@@ -61,6 +61,7 @@ namespace VerifiedXCore
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
             Globals.CertificateCheckBoundHeight = Globals.IsTestNet ? Globals.CertificateCheckBoundTestnetHeight : Globals.CertificateCheckBoundHeight;
+            Globals.RetiredKeyHealthHeight = Globals.IsTestNet ? Globals.RetiredKeyHealthTestnetHeight : Globals.RetiredKeyHealthHeight;
             Globals.VaultShortfallSharedFromStartHeight = Globals.IsTestNet ? Globals.VaultShortfallSharedFromStartTestnetHeight : Globals.VaultShortfallSharedFromStartHeight;
             Globals.BridgeVaultKeyFloorHeight = Globals.IsTestNet ? Globals.BridgeVaultKeyFloorTestnetHeight : Globals.BridgeVaultKeyFloorHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
@@ -272,6 +273,7 @@ namespace VerifiedXCore
             Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
             Globals.ReplacementRealSizeHeight = CustomTestNetDecemberRulesHeight;
             Globals.CertificateCheckBoundHeight = CustomTestNetDecemberRulesHeight;
+            Globals.RetiredKeyHealthHeight = CustomTestNetDecemberRulesHeight;
             Globals.VaultShortfallSharedFromStartHeight = CustomTestNetDecemberRulesHeight;
             Globals.BridgeVaultKeyFloorHeight = CustomTestNetDecemberRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;

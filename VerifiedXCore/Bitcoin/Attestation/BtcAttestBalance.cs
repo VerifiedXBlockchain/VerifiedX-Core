@@ -33,8 +33,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The vault's attested Bitcoin, in BTC: its unspent coins, and its coins pinned to a withdrawal that has not
         /// confirmed yet (that withdrawal is already debited on the ledger, so the coin counts until it is spent).
         /// </summary>
+        /// <remarks>Less the coins under a retired key that too few of its holders are left to move (<see cref="BtcVaultKeys.StrandedSats"/>,
+        /// from <see cref="Globals.RetiredKeyHealthHeight"/>): they back nothing while they cannot be signed out.</remarks>
         public static decimal DepositBtc(string scUID, LiteDatabase? db = null) =>
-            BtcAttestStore.Total(scUID, db).HeldSats / SatsPerBtc;
+            BtcVaultKeys.BackingSats(scUID, db) / SatsPerBtc;
 
         /// <summary>
         /// What the vault has paid out for bridge exits, in BTC: part of its owner's ledger figure. A lock for the bridge
