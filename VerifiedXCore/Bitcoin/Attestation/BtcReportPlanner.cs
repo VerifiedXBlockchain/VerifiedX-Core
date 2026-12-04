@@ -99,6 +99,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private readonly Func<string?>? _positionFile;
         private bool _positionRead;
         private string? _positionWritten;
+        private DateTime _positionFailureLogged = DateTime.MinValue;
+        /// <summary>How many times a failure to save the position was logged.</summary>
+        internal int PositionFailuresLogged { get; private set; }
 
         public BtcReportPlanner(Func<string?>? positionFile = null)
         {
@@ -146,7 +149,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 File.Move(path + ".new", path, overwrite: true);
                 _positionWritten = line;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // Said, at most once an hour: while it lasts, a restart looks back the fixed distance only.
+                if (DateTime.UtcNow - _positionFailureLogged < TimeSpan.FromHours(1)) return;
+                _positionFailureLogged = DateTime.UtcNow;
+                PositionFailuresLogged++;
+                VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The report planner's backfill sweep position could not be saved: {ex.Message}. Until it can, a backfill still owed may not be offered again after a restart.", "BtcReportPlanner.WritePosition()");
+            }
         }
 
         public void Reset()

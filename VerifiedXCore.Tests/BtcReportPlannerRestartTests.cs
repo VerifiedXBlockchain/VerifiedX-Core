@@ -177,6 +177,23 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task WhenThePositionCannotBeSaved_ThePlannerGoesOn_AndSaysSoOnce()
+        {
+            await Start();
+            var view = new View(_btc);
+            // The position's place is taken by a folder: every save fails.
+            var blocked = Path.Combine(Globals.CustomPath!, "blocked-position");
+            Directory.CreateDirectory(Path.Combine(blocked, "BtcReportSweep.txt"));
+            var planner = new BtcReportPlanner(() => Path.Combine(blocked, "BtcReportSweep.txt"));
+            var (b, _) = await AVaultOwedABackfill(planner, view);
+
+            Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(planner, view));
+            Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
+            for (var i = 0; i < 5; i++) planner.Plan(view, Tip);
+            Assert.Equal(1, planner.PositionFailuresLogged); // logged, and not on every pass
+        }
+
+        [Fact]
         public async Task ThePositionIsKeptBesideTheNodesDatabases_AndAPlannerGivenNoFileWritesNone()
         {
             await Start();
