@@ -94,6 +94,67 @@ namespace VerifiedXCore.Tests
             Assert.Equal(4, BtcAttestStore.SignerSet(0)!.Addresses.Count); // the earlier epoch's set is a record, not rewritten
         }
 
+        /// <summary>
+        /// #646: every eligible validator was a report signer, with no limit. Above about 1,200 a full report part and the
+        /// two thirds of signatures it needs no longer fit one transaction, and reporting stopped for good. From
+        /// SignerSetCapHeight the set holds at most MaxSignerSet; when more are eligible the seats are drawn by the VRF mix
+        /// of the block before the epoch, every eligible validator with the same chance. Below the cap nothing changes.
+        /// </summary>
+        [Fact]
+        public async Task AboveTheCap_TheSignerSetIsDrawnByTheChainsVrfMix_AndBelowTheHeightItIsEveryone()
+        {
+            var priorHeight = Globals.SignerSetCapHeight;
+            var priorCap = BtcAttestRules.MaxSignerSetOverride;
+            try
+            {
+                Globals.SignerSetCapHeight = H1 + 1;
+                BtcAttestRules.MaxSignerSetOverride = 3;
+                await Start();
+                Assert.Equal(4, BtcAttestStore.SignerSet(0)!.Addresses.Count);                 // epoch 0 is below the height
+
+                var next = H1 + BtcAttestRules.EpochBlocks;
+                var mix = string.Concat(Enumerable.Repeat("5e", 32));
+                BlockchainData.GetBlocks().InsertSafe(new VerifiedXCore.Models.Block { Height = next - 1, Hash = $"h{next - 1}", VrfMix = mix, Transactions = new List<VfxTx>() });
+                await Apply(next);
+
+                string Rank(string address) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(mix + "|" + address)));
+                var drawn = Signers.Select(v => v.Address).OrderBy(Rank, StringComparer.Ordinal).Take(3).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                Assert.Equal(drawn, BtcAttestStore.SignerSet(1)!.Addresses);
+                Assert.Equal(drawn, BtcAttestApply.DrawSeats(Signers.Select(v => v.Address).Reverse().ToList(), 3, mix)); // whatever order they come in
+                Assert.Equal(3, BtcAttestRules.RequiredSignatures(3));
+            }
+            finally
+            {
+                Globals.SignerSetCapHeight = priorHeight;
+                BtcAttestRules.MaxSignerSetOverride = priorCap;
+            }
+        }
+
+        /// <summary>
+        /// The cap is what keeps a report mineable: a part as large as a report can carry (500 headers, the largest coinbase
+        /// proof, the largest event) signed by every member of a full set still fits the report transaction's size cap.
+        /// </summary>
+        [Fact]
+        public void APartAsLargeAsItGets_SignedByAFullSet_FitsOneTransaction()
+        {
+            var signature = Sign(Signers[0], new BtcReport { BlockHeight = 1 });
+            var report = new BtcReport
+            {
+                BlockHeight = 900_000, BlockHash = new string('a', 64), SignerEpoch = 9,
+                Headers = Enumerable.Range(0, BtcAttestRules.MaxHeaders).Select(_ => new string('b', 160)).ToList(),
+                CoinbaseTxHex = new string('c', BtcAttestRules.MaxCoinbaseProofBytes * 2),
+                CoinbaseBranch = Enumerable.Range(0, 24).Select(_ => new string('d', 64)).ToList(),
+                Events = new List<BtcReportEvent> { new() { Position = 1, TxHex = new string('e', BtcTxInclusion.MaxTxBytes * 2), Branch = Enumerable.Range(0, 24).Select(_ => new string('f', 64)).ToList() } },
+                Signatures = Enumerable.Range(0, BtcAttestRules.MaxSignerSet).Select(i => new BtcReportSignature { ValidatorAddress = Signers[i % Signers.Count].Address, Signature = signature.Signature }).ToList(),
+            };
+            var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_REPORT, report.ToCanonicalJson());
+            Assert.True(TransactionValidatorService.VerifyTXSize(tx, BtcAttestRules.MaxReportTxBytes),
+                $"{System.Text.Encoding.UTF8.GetByteCount(Newtonsoft.Json.JsonConvert.SerializeObject(tx))} bytes");
+            // Twice as many signers would not fit: the cap, not the room, is what held it.
+            report.Signatures = Enumerable.Range(0, 2 * BtcAttestRules.MaxSignerSet).Select(i => new BtcReportSignature { ValidatorAddress = Signers[i % Signers.Count].Address, Signature = signature.Signature }).ToList();
+            Assert.False(TransactionValidatorService.VerifyTXSize(BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_REPORT, report.ToCanonicalJson()), BtcAttestRules.MaxReportTxBytes));
+        }
+
         [Fact]
         public async Task BeforeTheRecordingHeight_AReportIsRefused()
         {
