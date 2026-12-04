@@ -115,11 +115,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static bool OutsideSnapshot(string smartContractUID)
         {
-            if (string.IsNullOrEmpty(Globals.ValidatorAddress)) return false;
+            var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current;
+            if (string.IsNullOrEmpty(me)) return false;
             try
             {
                 var snapshot = VerifiedXCore.Bitcoin.Services.VBTCService.ResolveContractSnapshot(smartContractUID);
-                return snapshot.Count > 0 && !snapshot.Contains(Globals.ValidatorAddress);
+                return snapshot.Count > 0 && !snapshot.Contains(me);
             }
             catch { return false; } // a contract that cannot be read decides nothing: the copy is kept
         }

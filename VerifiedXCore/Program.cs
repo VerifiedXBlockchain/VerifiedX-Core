@@ -870,6 +870,13 @@ namespace VerifiedXCore
                 //_ = ValidatorService.StartupValidators();
                 //_ = Task.Run(ValidatorService.BlockHeightCheckLoop);
             }
+            else if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsLiveKey(VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current))
+            {
+                // Not validating, but holding a share of a recorded key that still holds coins: its holders must still sign
+                // (a replaced key's sweep, withdrawals pinned under it), so the signing server runs for them.
+                Globals.IsFrostValidator = true;
+                _ = VerifiedXCore.Bitcoin.FROST.FrostServer.Start();
+            }
             
             Globals.StopAllTimers = true;
             _ = Task.Run(BlockHeightCheckLoop);

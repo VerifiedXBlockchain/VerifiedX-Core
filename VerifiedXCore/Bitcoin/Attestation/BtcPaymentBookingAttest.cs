@@ -57,7 +57,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static BtcPaymentBooking.Attestation? Mine(string scUID, string txid, string requestHash)
         {
-            var me = Globals.ValidatorAddress;
+            var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current;     // a holder that has stopped validating keeps its record
             if (string.IsNullOrEmpty(me)) return null;
             var signed = FrostSignedWithdrawalEvidence.AllFor(requestHash).Any(e =>
                 string.Equals(FROST.FrostSigningAuthorization.VaultOf(e.ScUID), scUID, StringComparison.Ordinal)
@@ -102,13 +102,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var key = PayingKey(payment);
             if (key == null) return found;
             var needed = BtcVaultKeys.MinSigners(key);
-            var others = BtcVaultKeys.Holders(key).Where(h => !string.Equals(h, Globals.ValidatorAddress, StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
+            var others = BtcVaultKeys.Holders(key).Where(h => !string.Equals(h, VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current, StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
             var peers = VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock?.Height ?? 0).Where(v => others.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress)).ToList();
             // A holder that has left the active set since (an exit, or no heartbeat) may still run and hold its record: it
             // is asked at the address this node last knew for it, as the withdrawal signer asks it for its share.
-            foreach (var holder in others.Where(a => peers.All(p => p.ValidatorAddress != a)).OrderBy(a => a, StringComparer.Ordinal))
-                if (Globals.NetworkValidators.TryGetValue(holder, out var known) && !string.IsNullOrEmpty(known.IPAddress))
-                    peers.Add(new VBTCValidator { ValidatorAddress = holder, IPAddress = known.IPAddress, IsActive = true });
+            VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.Note(peers);
+            peers.AddRange(VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.OfInactive(others, peers));
             var body = JsonConvert.SerializeObject(new BtcPaymentBookingAttestRequest { SmartContractUID = payment.SmartContractUID, Txid = payment.Txid, RequestHash = requestHash });
             var message = Message(payment.SmartContractUID, payment.Txid, requestHash);
             var answers = await PeerAsk.AskAsync(peers, async (peer, ct) =>

@@ -540,7 +540,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             return;
                         }
 
-                        var myAddr = Globals.ValidatorAddress;
+                        var myAddr = FrostHolderIdentity.For(scUID, null) ?? Globals.ValidatorAddress;
                         string? pubkeyPackage = null;
 
                         if (!string.IsNullOrEmpty(myAddr))
@@ -2855,7 +2855,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
 
                             // FIND-024 Fix: Load this validator's key package and generate nonces
-                            var myAddr = Globals.ValidatorAddress;
+                            // As the holder the leader named: a holder that has stopped validating still holds its share,
+                            // filed under the address it validated as (FrostHolderIdentity).
+                            var myAddr = FrostHolderIdentity.For(request.SmartContractUID, FrostDkgGuard.ResolveOnChainGroupPublicKey(request.SmartContractUID), request.SignerAddresses)
+                                ?? Globals.ValidatorAddress;
 
                             // The contract's on-chain vault key. Any key package we use or relabel for this
                             // contract MUST carry this group key; otherwise a leader could steer us onto a
@@ -3045,6 +3048,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 StartMessage = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(request.SmartContractUID) != null ? FrostDkgLeaderAuth.SigningStartMessage(request) : null,
                                 WithdrawalRequestHash = request.WithdrawalRequestHash,  // FIND-028
                                 SignerAddresses = request.SignerAddresses,
+                                HolderAddress = myAddr,
                                 RequiredThreshold = request.RequiredThreshold,
                                 StartTimestamp = TimeUtil.GetTime(),
                                 MyKeyPackage = keyStore.KeyPackage,
@@ -3233,7 +3237,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         {
                             var body = round2Body; // read before the leader check (round 18)
                             
-                            var myAddr = Globals.ValidatorAddress ?? "";
+                            var myAddr = session.HolderAddress ?? Globals.ValidatorAddress ?? ""; // the holder the session was started as
 
                             // SINGLE-SHOT: a signature share is produced at most once per session. If we
                             // already produced one, return it (idempotent for coordinator retries) and
@@ -3592,7 +3596,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            var myAddr = Globals.ValidatorAddress ?? "";
+                            var myAddr = session.HolderAddress ?? Globals.ValidatorAddress ?? ""; // the holder the session was started as
                             var shareGenerated = session.Round2Shares.ContainsKey(myAddr);
 
                             FrostSessionStorage.SigningSessions.TryRemove(request.SessionId, out _);
@@ -3682,9 +3686,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify owner is a registered active validator
+                            // Verify owner is a registered active validator, or holds a share of a recorded key that still
+                            // holds coins (a holder that has stopped validating must still keep its share backed up).
                             var ownerValidator = Services.VBTCValidatorRegistry.GetValidator(ownerAddress);
-                            if (ownerValidator == null || !ownerValidator.IsActive)
+                            if ((ownerValidator == null || !ownerValidator.IsActive) && !FrostHolderIdentity.HoldsLiveKey(ownerAddress))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Owner is not a registered active validator" }));
@@ -3709,7 +3714,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // DKG snapshot it belongs to. Enforces "S3C key material lives only on S3C
                             // infra" regardless of who broadcasts. Legacy no-snapshot contracts: accept.
                             var storeSnapshot = Services.VBTCService.ResolveContractSnapshot(smartContractUID);
-                            if (storeSnapshot.Count > 0 && !storeSnapshot.Contains(Globals.ValidatorAddress))
+                            if (storeSnapshot.Count > 0 && !storeSnapshot.Contains(FrostHolderIdentity.Current))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This node is not in the contract's DKG snapshot; refusing to store backup." }));
@@ -3816,9 +3821,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // Verify requester is a registered active validator
+                            // Verify requester is a registered active validator, or a holder of a recorded key that still
+                            // holds coins (it must be able to get its share back after it has stopped validating).
                             var requesterValidator = Services.VBTCValidatorRegistry.GetValidator(requesterAddress);
-                            if (requesterValidator == null || !requesterValidator.IsActive)
+                            if ((requesterValidator == null || !requesterValidator.IsActive) && !FrostHolderIdentity.HoldsLiveKey(requesterAddress))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Requester is not a registered active validator" }));
@@ -3827,7 +3833,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // A request names the peer it is for, under a message of its own: one for another peer, or one
                             // that names none (signed by an earlier build for every peer alike), is not answered here.
-                            if (string.IsNullOrEmpty(peerAddress) || !string.Equals(peerAddress, Globals.ValidatorAddress, StringComparison.Ordinal))
+                            if (string.IsNullOrEmpty(peerAddress) || !string.Equals(peerAddress, FrostHolderIdentity.Current, StringComparison.Ordinal))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This request is not for this validator" }));

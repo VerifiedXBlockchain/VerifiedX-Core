@@ -390,6 +390,24 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
+        /// Where each share is filed (its contract, the address it is held under, its group key), with no share opened:
+        /// what is needed to tell which address this node holds a key under, without the cost of opening sealed shares.
+        /// </summary>
+        public static List<(string SmartContractUID, string ValidatorAddress, string GroupPublicKey)> Filings()
+        {
+            try
+            {
+                return GetDb().FindAll().Where(r => !string.IsNullOrEmpty(r.KeyPackage) && !string.IsNullOrEmpty(r.ValidatorAddress))
+                    .Select(r => (r.SmartContractUID ?? "", r.ValidatorAddress, r.GroupPublicKey ?? "")).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to read FROST key filings: {ex.Message}", "FrostValidatorKeyStore.Filings");
+                return new();
+            }
+        }
+
+        /// <summary>
         /// Get all key packages stored locally (for retroactive backup broadcast)
         /// </summary>
         public static List<FrostValidatorKeyStore> GetAllKeyPackages()

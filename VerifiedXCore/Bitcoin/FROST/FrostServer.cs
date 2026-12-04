@@ -116,7 +116,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // Wait for chain sync and validator registry to populate
                 await Task.Delay(AutoRecoveryFirstDelay);
 
-                if (!Globals.IsFrostValidator || string.IsNullOrEmpty(Globals.ValidatorAddress))
+                // As a key holder: a holder that has stopped validating still recovers and backs up its shares.
+                var me = FrostHolderIdentity.Current;
+                if (!Globals.IsFrostValidator || string.IsNullOrEmpty(me))
                     return;
 
                 var localKeys = FrostValidatorKeyStore.GetAllKeyPackages();
@@ -128,16 +130,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                     if (validators != null && validators.Count > 1)
                     {
                         await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BroadcastAllExistingBackups(
-                            Globals.ValidatorAddress, validators);
+                            me, validators);
                     }
                 }
 
                 var retry = AutoRecoveryFirstRetry;
                 var roundsWithoutNews = 0;
-                while (Globals.IsFrostValidator && !string.IsNullOrEmpty(Globals.ValidatorAddress))
+                while (Globals.IsFrostValidator && !string.IsNullOrEmpty(me = FrostHolderIdentity.Current))
                 {
                     var activeValidators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
-                    if (activeValidators == null || !activeValidators.Any(v => v.ValidatorAddress == Globals.ValidatorAddress))
+                    if (activeValidators == null || (!activeValidators.Any(v => v.ValidatorAddress == me) && !FrostHolderIdentity.HoldsLiveKey(me)))
                     {
                         // Not active yet: peers would refuse. Checked again soon, without asking anyone.
                         await Task.Delay(AutoRecoveryInactivePoll);
@@ -147,7 +149,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     try
                     {
                         var result = await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.RecoverKeysFromPeersWithRetry(
-                            Globals.ValidatorAddress, activeValidators, onlyMissing: true);
+                            me, activeValidators, onlyMissing: true);
                         if (result.Restored > 0)
                             Console.WriteLine($"[FROST Backup] Auto-recovery: Successfully recovered {result.Restored} FROST key package(s) from peers!");
                         roundsWithoutNews = result.Restored > 0 ? 0 : roundsWithoutNews + 1;
