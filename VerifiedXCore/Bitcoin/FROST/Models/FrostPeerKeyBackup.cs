@@ -48,11 +48,25 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public bool Unbound { get; set; }
 
         /// <summary>
-        /// Most unbound backups one owner keeps on this node; storing another removes the owner's oldest. Each contract on
+        /// Most unbound backups one owner keeps on this node once they are past <see cref="UnboundGraceSeconds"/>; storing
+        /// another then removes the owner's oldest. Each contract on
         /// chain holds one backup per owner, but ids that name no contract were unlimited: one registered validator could
         /// fill every peer's store with made-up ones (#274, C-162). An owner's ceremonies under way are far fewer.
         /// </summary>
         public const int MaxUnboundBackupsPerOwner = 16;
+
+        /// <summary>
+        /// How long an unbound backup is kept whatever is stored after it. A ceremony's backup is unbound until its
+        /// vault is minted, which follows the ceremony closely; in that time later backups of the same owner, which
+        /// anyone leading a ceremony with that validator can cause, must not push it out.
+        /// </summary>
+        public const long UnboundGraceSeconds = 3600;
+
+        /// <summary>
+        /// Most unbound backups of one owner kept while they are within <see cref="UnboundGraceSeconds"/>. One stored
+        /// past this is not kept: it is the newcomer that gives way, not a backup already held.
+        /// </summary>
+        public const int MaxUnboundBackupsWithinGrace = 32;
 
         /// <summary>
         /// How long an owner may be absent from the active set before its backups are deleted. A backup exists for the
@@ -295,31 +309,44 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
-        /// After an unbound backup is stored: the owner's unbound backups beyond <see cref="MaxUnboundBackupsPerOwner"/>
-        /// are removed, oldest first, except one whose id has since come to name a contract (<paramref name="namesAContract"/>)
-        /// whose snapshot this node is in (<see cref="OutsideSnapshot"/>).
+        /// After an unbound backup is stored, the owner's unbound backups are brought within their bounds:
+        /// those past <see cref="UnboundGraceSeconds"/> are kept only while the owner has no more than
+        /// <see cref="MaxUnboundBackupsPerOwner"/> unbound backups in all, the oldest going first; those within it are
+        /// kept up to <see cref="MaxUnboundBackupsWithinGrace"/>, the newest going first. A backup about to be removed
+        /// whose id has since come to name a contract (<paramref name="namesAContract"/>) whose snapshot this node is
+        /// in (<see cref="OutsideSnapshot"/>) is kept as that contract's instead.
         /// Returns how many were removed.
         /// </summary>
-        public static int TrimUnbound(string ownerAddress, Func<string, bool> namesAContract)
+        public static int TrimUnbound(string ownerAddress, Func<string, bool> namesAContract) =>
+            TrimUnbound(ownerAddress, namesAContract, TimeUtil.GetTime());
+
+        internal static int TrimUnbound(string ownerAddress, Func<string, bool> namesAContract, long now)
         {
             try
             {
                 var db = GetDb();
                 var unbound = db.Find(x => x.OwnerAddress == ownerAddress && x.Unbound)
                     .OrderByDescending(x => x.StoredTimestamp).ThenByDescending(x => x.Id).ToList();
+                var young = unbound.Where(x => now - x.StoredTimestamp < UnboundGraceSeconds).ToList();
+                var old = unbound.Where(x => now - x.StoredTimestamp >= UnboundGraceSeconds).ToList();
+
+                // Newest first in both lists: the old ones past what the cap leaves them, and the young ones stored last.
+                var giveWay = old.Skip(Math.Max(0, MaxUnboundBackupsPerOwner - young.Count))
+                    .Concat(young.Take(Math.Max(0, young.Count - MaxUnboundBackupsWithinGrace)));
+
                 var removed = 0;
-                foreach (var old in unbound.Skip(MaxUnboundBackupsPerOwner))
+                foreach (var row in giveWay)
                 {
-                    if (namesAContract(old.SmartContractUID) && !OutsideSnapshot(old.SmartContractUID))
+                    if (namesAContract(row.SmartContractUID) && !OutsideSnapshot(row.SmartContractUID))
                     {
-                        old.Unbound = false;
-                        db.UpdateSafe(old);
+                        row.Unbound = false;
+                        db.UpdateSafe(row);
                         continue;
                     }
-                    if (db.Delete(old.Id)) removed++;
+                    if (db.Delete(row.Id)) removed++;
                 }
                 if (removed > 0)
-                    LogUtility.Log($"[FROST Backup] Removed {removed} oldest backup(s) of {ownerAddress} filed under ids that name no contract (cap {MaxUnboundBackupsPerOwner}).", "FrostPeerKeyBackup.TrimUnbound");
+                    LogUtility.Log($"[FROST Backup] Removed {removed} backup(s) of {ownerAddress} filed under ids that name no contract (cap {MaxUnboundBackupsPerOwner}, {MaxUnboundBackupsWithinGrace} within {UnboundGraceSeconds}s).", "FrostPeerKeyBackup.TrimUnbound");
                 return removed;
             }
             catch (Exception ex)
