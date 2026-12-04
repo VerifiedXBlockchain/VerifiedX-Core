@@ -122,6 +122,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? FreeOf { get; set; }
         /// <summary>The deposit script the coin pays (which of the vault's keys signs for it). Null: the vault's first script.</summary>
         public string? ScriptHex { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.DepositMaturityHeight"/>: the VFX block that credited the coin; 0 for a coin credited before.
+        /// Such a coin counts toward what its vault's owner can spend only once it is buried as deep as its value asks
+        /// (<see cref="BtcDepositMaturity"/>).
+        /// </summary>
+        public long CreditedAtVfxHeight { get; set; }
+        /// <summary>
+        /// Paid by a transaction that also spent a coin of the same vault: a withdrawal's change, a sweep's output. Only the
+        /// vault's signers could make it, so nobody outside can double spend it, and it counts at the usual depth.
+        /// </summary>
+        public bool VaultMade { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 

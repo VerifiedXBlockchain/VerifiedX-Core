@@ -766,6 +766,15 @@ namespace VerifiedXCore
         public const long RewindMustDivergeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a credited Bitcoin coin counts toward what its vault's owner can spend only once buried as deep as its
+        /// block's credits ask (BtcDepositMaturity): the usual depth up to 10 BTC a block, then 12, 36 and 144 blocks, a coinbase 100.
+        /// A deposit of any size was spendable after the usual depth, so a large one made a Bitcoin double spend worth more than it cost.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DepositMaturityHeight = long.MaxValue;
+        public const long DepositMaturityTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

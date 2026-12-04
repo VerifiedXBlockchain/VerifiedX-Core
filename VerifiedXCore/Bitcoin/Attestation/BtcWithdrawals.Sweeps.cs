@@ -108,8 +108,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var state = SmartContractStateTrei.GetSmartContractState(scUID);
             if (state == null || string.IsNullOrEmpty(state.OwnerAddress)) return null;
+            // A coin not yet deep enough is the vault's all the same: it waits to be spent by its owner, it is no shortfall.
             return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0))
-                   + BtcAttestBalance.OwedBackBtc(scUID, db);
+                   + BtcAttestBalance.OwedBackBtc(scUID, db) + BtcAttestBalance.YoungBtc(scUID, db);
         }
 
         /// <summary>

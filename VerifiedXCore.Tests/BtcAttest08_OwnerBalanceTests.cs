@@ -123,6 +123,148 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        // ── Deposit maturity (#652, #648) ───────────────────────────────────────────────────────────────────
+
+        private const long Btc = 100_000_000L;
+
+        /// <summary>Reports Bitcoin blocks, each with a small deposit, until the chain's events-through height has moved past <paramref name="bitcoinHeight"/>.</summary>
+        private async Task MoveBitcoinPast(NBitcoin.Script vault, long bitcoinHeight)
+        {
+            while (BtcAttestStore.GetMeta()!.EventsThroughHeight < bitcoinHeight)
+                await Deposit(vault, 1_000);
+        }
+
+        /// <summary>
+        /// A deposit was spendable once buried under the usual depth, whatever its size, so for a large one a Bitcoin double
+        /// spend deeper than that was worth more than it cost, and other holders carried the loss. From
+        /// DepositMaturityHeight a block that credits vaults more than 10 BTC is spendable only deeper: 12 blocks up to 100
+        /// BTC. The coin counts as held at once; its owner can transfer, withdraw or lock it only once it is deep enough.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ALargeDeposit_IsSpendableOnlyOnceBuriedDeepEnoughForItsValue(bool fromTheHeight)
+        {
+            var prior = Globals.DepositMaturityHeight;
+            Globals.DepositMaturityHeight = fromTheHeight ? 1 : long.MaxValue;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = _btc.Mine(Pay(vault.Script, 50 * Btc));
+                await Report(at);
+                Assert.Equal(50 * Btc, BtcAttestStore.Total(vault.Uid).HeldSats);            // held, and backing its vBTC, at once
+                var coin = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(_btc.Block(at).Transactions[1].GetHash().ToString(), 0))!;
+                Assert.Equal(12, BtcDepositMaturity.RequiredDepth(coin));                        // 50 BTC in one block
+
+                if (!fromTheHeight)
+                {
+                    Assert.Equal(50M, BtcAttestBalance.DepositBtc(vault.Uid));
+                    await InBlock(Transfer(vault.Uid, 1M), accepted: true);
+                    return;
+                }
+                Assert.Equal(0M, BtcAttestBalance.DepositBtc(vault.Uid));
+                await InBlock(Transfer(vault.Uid, 1M), accepted: false, "Insufficient vBTC balance");
+                await InBlock(Withdrawal(vault.Uid, 1M), accepted: false);
+                await InBlock(BridgeLock(vault.Uid, 1M), accepted: false);
+                // A young coin is the vault's all the same: it is no shortfall, and withdrawals are not cut for it.
+                Assert.Equal(0, BtcWithdrawals.ShortfallShare(vault.Uid, 1_000_000, Tip + 1));
+
+                await MoveBitcoinPast(vault.Script, at + 12 - BtcAttestRules.Depth);
+                Assert.True(BtcAttestBalance.DepositBtc(vault.Uid) >= 50M);
+                await InBlock(Transfer(vault.Uid, 1M), accepted: true);
+            }
+            finally { Globals.DepositMaturityHeight = prior; }
+        }
+
+        /// <summary>An ordinary deposit waits no longer than it did; one split into many outputs waits as the whole it is.</summary>
+        [Fact]
+        public async Task ASmallDeposit_IsSpendableAtOnce_AndASplitOneWaitsAsTheWhole()
+        {
+            var prior = Globals.DepositMaturityHeight;
+            Globals.DepositMaturityHeight = 1;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 1 * Btc);
+                Assert.Equal(1M, BtcAttestBalance.DepositBtc(vault.Uid));
+                await InBlock(Transfer(vault.Uid, 1M), accepted: true);
+
+                var split = _btc.Mine(Pay(null, Enumerable.Range(0, 20).Select(_ => (vault.Script, 1 * Btc)).ToArray()));
+                await Report(split);
+                Assert.Equal(20 * Btc, BtcDepositMaturity.BlockCreditSats(split));
+                Assert.Equal(21 * Btc, BtcAttestStore.Total(vault.Uid).HeldSats);
+                Assert.Equal(1M, BtcAttestBalance.DepositBtc(vault.Uid));                     // the twenty wait together
+            }
+            finally { Globals.DepositMaturityHeight = prior; }
+        }
+
+        /// <summary>A coinbase output to a vault waits Bitcoin's own 100 blocks before its owner can spend it, as it must before it can be spent at all.</summary>
+        [Fact]
+        public async Task ACoinbaseDeposit_IsSpendableOnlyAfter100Blocks()
+        {
+            var prior = Globals.DepositMaturityHeight;
+            Globals.DepositMaturityHeight = 1;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var at = _btc.MineWithCoinbase(new[] { (vault.Script, 1 * Btc) });
+                await Report(at);
+                Assert.Equal(1 * Btc, BtcAttestStore.Total(vault.Uid).HeldSats);
+                Assert.Equal(0M, BtcAttestBalance.DepositBtc(vault.Uid));
+                await MoveBitcoinPast(vault.Script, at + 99 - BtcAttestRules.Depth);
+                Assert.Equal(0M, BtcAttestBalance.DepositBtc(vault.Uid) - BtcAttestStore.Total(vault.Uid).HeldSats / (decimal)Btc + 1M);
+                await MoveBitcoinPast(vault.Script, at + 100 - BtcAttestRules.Depth);
+                Assert.Equal(BtcAttestStore.Total(vault.Uid).HeldSats / (decimal)Btc, BtcAttestBalance.DepositBtc(vault.Uid));
+            }
+            finally { Globals.DepositMaturityHeight = prior; }
+        }
+
+        /// <summary>
+        /// A coin the vault's own signers made (a withdrawal's change, a sweep) cannot be double spent by anybody outside:
+        /// it counts at the usual depth whatever its size, and it does not count toward what its block credited.
+        /// </summary>
+        [Fact]
+        public async Task TheVaultsOwnChange_IsSpendableAtOnce_AndIsNoCredit()
+        {
+            var prior = Globals.DepositMaturityHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var big = await Deposit(vault.Script, 60 * Btc);                              // credited before the height
+                Globals.DepositMaturityHeight = Tip + 1;
+                var at = _btc.Mine(Pay(new[] { new OutPoint(big.GetHash(), 0) }, (Elsewhere(), 1 * Btc), (vault.Script, 59 * Btc - 10_000)));
+                await Report(at);
+                var change = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(_btc.Block(at).Transactions[1].GetHash().ToString(), 1))!;
+                Assert.True(change.VaultMade);
+                Assert.True(change.CreditedAtVfxHeight > 0);
+                Assert.Equal(0, BtcDepositMaturity.BlockCreditSats(at));
+                Assert.Equal((59 * Btc - 10_000) / (decimal)Btc, BtcAttestBalance.DepositBtc(vault.Uid));
+            }
+            finally { Globals.DepositMaturityHeight = prior; }
+        }
+
+        /// <summary>Every copy of a coin row carries every field: a field one of them leaves out is lost the first time the coin changes.</summary>
+        [Fact]
+        public void EveryCopyOfACoinRow_CarriesEveryField()
+        {
+            var original = new VaultCoinRow
+            {
+                Outpoint = "o", SmartContractUID = "v", ValueSats = 7, Status = VaultCoinStatus.Pinned, CreatedInHeight = 9, IsCoinbase = true,
+                SpentByTxid = "s", SpentInHeight = 11, PinnedToRef = "p", AlsoPinnedTo = new List<string> { "q" }, FreeOf = "f", ScriptHex = "h",
+                LastModifiedHeight = 13, CreditedAtVfxHeight = 15, VaultMade = true,
+            };
+            foreach (var (type, name) in new[] { (typeof(BtcAttestApply), "Clone"), (typeof(BtcWithdrawals), "Copy") })
+            {
+                var copy = (VaultCoinRow)type.GetMethod(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, new[] { typeof(VaultCoinRow) })!.Invoke(null, new object[] { original })!;
+                foreach (var property in typeof(VaultCoinRow).GetProperties().Where(p => p.Name != nameof(VaultCoinRow.FreeOf))) // FreeOf is set from the status on save
+                    Assert.True(JsonConvert.SerializeObject(property.GetValue(original)) == JsonConvert.SerializeObject(property.GetValue(copy)), $"{type.Name}.{name} leaves out {property.Name}");
+            }
+        }
+
         [Fact]
         public async Task ABlock_CannotCarryAnOwnerSpendingMoreThanTheVaultHolds()
         {
