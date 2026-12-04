@@ -3845,9 +3845,10 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // Retrieve all stored backups for this owner
                             // Room for the answer is taken before anything is read for it. The answer is read and written a
-                            // batch at a time, so it holds one batch however many backups the owner has.
-                            using var answerPlace = FrostPeerKeyBackup.AnswersInProgress.Hold(
-                                VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", FrostPeerKeyBackup.AnswerBatchBytes, null);
+                            // batch at a time, so it holds one batch however many backups the owner has. The room is the
+                            // requesting validator's own, whose signature has just been checked: counted by the network a
+                            // request came from, one validator asking from several networks held every validator's room.
+                            using var answerPlace = FrostPeerKeyBackup.AnswersInProgress.Hold(requesterAddress, FrostPeerKeyBackup.AnswerBatchBytes, null);
                             if (!answerPlace.Granted)
                             {
                                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;

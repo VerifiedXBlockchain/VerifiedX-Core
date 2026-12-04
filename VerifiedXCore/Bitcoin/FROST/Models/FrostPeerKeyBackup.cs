@@ -88,17 +88,18 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public const int MaxGroupKeyChars = 132;
 
         /// <summary>
-        /// Recovery answers this node is sending at once, each counted at <see cref="AnswerBatchBytes"/>, for the network
-        /// the request came from and for the node. A request signed once could be sent many times at once, each answer
-        /// held while a slow reader took it. One that does not fit is answered 503 before anything is read for it, and
-        /// may be asked again; an answer for one network never waits on another's.
+        /// Recovery answers this node is sending at once, each counted at <see cref="AnswerBatchBytes"/>, for the
+        /// validator that asked (the request is signed by it) and for the node. A request signed once could be sent many
+        /// times at once, each answer held while a slow reader took it. One that does not fit is answered 503 before
+        /// anything is read for it, and may be asked again. A validator's answers never wait on another validator's, and
+        /// no one validator holds more than a quarter of the node's room, from however many networks it asks.
         /// </summary>
         internal static readonly BoundedJsonBodies.BodiesInProgress AnswersInProgress = new(perSource: 32L * 1024 * 1024, total: 128L * 1024 * 1024);
 
         /// <summary>
         /// Rows a recovery answer reads and writes at a time. The answer is written batch by batch, so serving one holds
         /// at most <see cref="AnswerBatchBytes"/> however many backups the owner has. Few enough that a batch of the
-        /// longest rows is a small part of what one network may be sent at once (<see cref="AnswersInProgress"/>).
+        /// longest rows is a small part of what one validator may be sent at once (<see cref="AnswersInProgress"/>).
         /// </summary>
         public const int AnswerBatchRows = 8;
 

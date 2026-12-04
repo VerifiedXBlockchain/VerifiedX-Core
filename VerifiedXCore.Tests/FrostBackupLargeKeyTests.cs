@@ -239,13 +239,13 @@ namespace VerifiedXCore.Tests
                     OwnerAddress = _me, SmartContractUID = "vault-many:" + i, EncryptedBlob = blob, PlaintextHash = new string('a', 64), GroupPublicKey = "02" + Hex(9, 64),
                 }));
 
-            // Other recoveries from the same network are being answered: as many as fit beside one more.
+            // Other recoveries of the same validator are being answered: as many as fit beside one more.
             var others = new List<IDisposable>();
             try
             {
                 for (var i = 0; i < 3; i++)
                 {
-                    var place = FrostPeerKeyBackup.AnswersInProgress.Hold("", FrostPeerKeyBackup.AnswerBatchBytes, null);
+                    var place = FrostPeerKeyBackup.AnswersInProgress.Hold(_me, FrostPeerKeyBackup.AnswerBatchBytes, null);
                     Assert.True(place.Granted);
                     others.Add(place);
                 }
@@ -266,6 +266,85 @@ namespace VerifiedXCore.Tests
                 Assert.All(read.Items, item => Assert.Equal(FrostPeerKeyBackup.MaxBlobChars, item.EncryptedBlob.Length));
             }
             finally { foreach (var place in others) place.Dispose(); }
+        }
+
+        private string SignedRecovery()
+        {
+            var timestamp = TimeUtil.GetTime();
+            return JsonConvert.SerializeObject(new
+            {
+                RequesterAddress = _me, PeerAddress = Peer, Timestamp = timestamp,
+                Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, Peer, timestamp), _key, _pub),
+            });
+        }
+
+        /// <summary>A signed recovery request arriving from an address of the network given.</summary>
+        private async Task<int> RecoverFrom(string remoteIp)
+        {
+            var body = Encoding.UTF8.GetBytes(SignedRecovery());
+            var context = await _peer.SendAsync(c =>
+            {
+                c.Connection.RemoteIpAddress = System.Net.IPAddress.Parse(remoteIp);
+                c.Request.Method = "POST";
+                c.Request.Path = "/frost/backup/recover";
+                c.Request.ContentType = "application/json";
+                c.Request.ContentLength = body.Length;
+                c.Request.Body = new MemoryStream(body);
+            });
+            return context.Response.StatusCode;
+        }
+
+        /// <summary>
+        /// The room for recovery answers is the requesting validator's own. A validator whose answers in progress fill its
+        /// room is told to ask again from whatever network it asks, and what it holds leaves the node's room for others.
+        /// </summary>
+        [Fact]
+        public async Task A_validators_recovery_answers_are_bounded_for_that_validator_from_whatever_network_it_asks()
+        {
+            Assert.True(FrostPeerKeyBackup.SaveBackup(new FrostPeerKeyBackup
+            {
+                OwnerAddress = _me, SmartContractUID = "vault-one:1", EncryptedBlob = "blob", PlaintextHash = new string('a', 64), GroupPublicKey = "02" + Hex(9, 64),
+            }));
+            var answers = FrostPeerKeyBackup.AnswersInProgress;
+            var before = answers.Held;
+            var held = new List<IDisposable>();
+            try
+            {
+                // Every network this validator might ask from already has answers in progress of its own (other
+                // validators' recoveries from the same networks): this validator is still answered.
+                foreach (var network in new[] { "", "198.51.100.0/24", "203.0.113.0/24" })
+                {
+                    var place = answers.Hold(network, FrostPeerKeyBackup.AnswerBatchBytes, null);
+                    Assert.True(place.Granted);
+                    held.Add(place);
+                }
+                Assert.Equal(200, await RecoverFrom("198.51.100.7"));
+
+                // The validator's own answers in progress, as many as its room holds: the answers it would be holding
+                // open by not reading them.
+                var own = 0;
+                while (true)
+                {
+                    var place = answers.Hold(_me, FrostPeerKeyBackup.AnswerBatchBytes, null);
+                    if (!place.Granted) break;
+                    held.Add(place);
+                    own++;
+                }
+                Assert.InRange(own, 4, 16);
+
+                // Its next request is told to ask again, from every network it tries.
+                foreach (var ip in new[] { "198.51.100.7", "203.0.113.7", "192.0.2.7", "100.64.3.7", "45.33.1.7" })
+                    Assert.Equal(503, await RecoverFrom(ip));
+
+                // What it holds is at most a quarter of the node's room, and another validator is given its place.
+                Assert.True(own * FrostPeerKeyBackup.AnswerBatchBytes <= 32L * 1024 * 1024);
+                var another = answers.Hold("xAnotherValidator", FrostPeerKeyBackup.AnswerBatchBytes, null);
+                held.Add(another);
+                Assert.True(another.Granted);
+            }
+            finally { foreach (var place in held) place.Dispose(); }
+            Assert.Equal(before, answers.Held);
+            Assert.Equal(200, await RecoverFrom("198.51.100.7")); // its room given back, it is answered again
         }
     }
 }
