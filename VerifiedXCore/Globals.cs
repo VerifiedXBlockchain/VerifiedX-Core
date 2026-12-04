@@ -829,6 +829,15 @@ namespace VerifiedXCore
         public const long SignerSetCapTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a Bitcoin report signer endorses, in its heartbeat, the report it signed last, and members that neither
+        /// signed a mined report nor endorsed a mined or majority-endorsed one sit out later epochs until they do, at most a third of the
+        /// eligible (BtcSignerAttendance). Seats kept by heartbeats alone could withhold, unseen, and a third of them stalled attestation.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SignerEndorsementHeight = long.MaxValue;
+        public const long SignerEndorsementTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

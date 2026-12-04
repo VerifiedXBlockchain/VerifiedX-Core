@@ -123,6 +123,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// #655: from SignerEndorsementHeight a signer's heartbeat carries its signature over the report it signed last, an
+        /// endorsement the chain takes from it; before the height the heartbeat is as it always was.
+        /// </summary>
+        [Fact]
+        public async Task ASignersHeartbeat_EndorsesTheReportItSignedLast_FromTheHeight()
+        {
+            var prior = Globals.SignerEndorsementHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                _btc.Mine(Pay(vault.Script, 150_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                BtcReportService.ForgetEndorsementForTests();
+                BtcReportService.SubmitWaitOverride = TimeSpan.FromHours(1);
+                await StepAs(Signers[1], new View(_btc));
+                var signed = BtcReportService.LatestEndorsement!;
+                Assert.Equal(BtcReportSignatures.For(signed.ReportHash, signed.Epoch).Single(s => s.ValidatorAddress == Signers[1].Address).Signature, signed.Signature);
+
+                Globals.SignerEndorsementHeight = long.MaxValue;
+                Assert.DoesNotContain(BtcSignerAttendance.HeartbeatField, VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = Signers[1].Address }, Tip + 1));
+                Globals.SignerEndorsementHeight = 1;
+                var data = VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = Signers[1].Address }, Tip + 1);
+                Assert.True(BtcSignerAttendance.TryRead(data, Tip + 1, out var carried));
+                Assert.Equal(signed.ReportHash, carried.ReportHash);
+                Assert.Null(BtcSignerAttendance.Refusal(Signers[1].Address, carried, Tip + 1));
+            }
+            finally { Globals.SignerEndorsementHeight = prior; }
+        }
+
+        /// <summary>
         /// #655: a report carries only the quorum's signatures (a mempool rule keeps copies from being padded), so the chain
         /// does not show which other members signed. Each validator receives every signature that is exchanged, and its
         /// report status now names, for each report it offers, the members it has no signature from: a seat that never
