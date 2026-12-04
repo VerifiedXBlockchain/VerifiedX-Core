@@ -217,6 +217,26 @@ namespace VerifiedXCore.Tests
             Assert.Empty(nobody);
         }
 
+        /// <summary>
+        /// A participant's Round 1 commitment is its own text. One that is not a package of the shape a commitment has
+        /// (far too many entries here) is not read, and the participant's proof is judged as one that does not match it.
+        /// </summary>
+        [Fact]
+        public void ACommitmentThatIsNotAPackagesShape_IsNotRead_AndItsParticipantsProofDoesNotStand()
+        {
+            var holder = _holders[0].Address;
+            var proof = FrostDkgAttestation.SignPossession(_secrets[holder], Uid, _owner, _groupKey)!;
+            Assert.Null(FrostMPCService.PossessionProofRefusal(proof, Uid, _owner, _groupKey, _commitments[holder]));
+
+            var real = JObject.Parse(_commitments[holder]);
+            var term = (string)((JArray)real["commitment"]!)[0]!;
+            var wide = new JObject(real) { ["commitment"] = new JArray(Enumerable.Repeat(term, 5_000).Cast<object>().ToArray()) }.ToString(Formatting.None);
+            Assert.NotNull(VerifiedXCore.Utilities.BoundedJson.Refusal(wide, FrostRequestBodyLimits.PackageShape));
+
+            Assert.Contains("not the one its Round 1 commitment names", FrostMPCService.PossessionProofRefusal(proof, Uid, _owner, _groupKey, wide));
+            Assert.Contains("not the one its Round 1 commitment names", FrostMPCService.PossessionProofRefusal(proof, Uid, _owner, _groupKey, "not json"));
+        }
+
         [Fact]
         public async Task ACreationThatNeedsNoProof_IsNotFailedByOne_AndCarriesProofsOnlyWhenAllHold()
         {

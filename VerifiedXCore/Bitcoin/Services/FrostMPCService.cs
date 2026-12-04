@@ -1140,7 +1140,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 return "returned a proof of holding its part of the key that does not verify for this vault";
             if (round1Commitment == null) return null;
             string? term = null;
-            try { term = (JObject.Parse(round1Commitment)["commitment"] as JArray)?[0]?.Value<string>(); } catch { }
+            // The commitment is a participant's own text: read within the bounds a package is held to.
+            try { term = (VerifiedXCore.Utilities.BoundedJson.Parse(round1Commitment, FrostRequestBodyLimits.PackageShape)["commitment"] as JArray)?[0]?.Value<string>(); } catch { }
             return string.Equals(term, proof.ConstantTerm, StringComparison.OrdinalIgnoreCase) ? null
                 : "returned a proof of holding a key part that is not the one its Round 1 commitment names";
         }
