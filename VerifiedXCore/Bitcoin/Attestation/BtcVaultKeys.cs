@@ -391,6 +391,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Why a re-key is refused for the ceremony time in its new key's UID, against the time of the transaction that
+        /// carries it; null when the time stands, and before <see cref="Globals.RekeyCeremonyTimeHeight"/>. The time must
+        /// read as a number and not lie ahead of the transaction's own by more than the skew a transaction's time is
+        /// allowed. A time nothing bounds from above could be chosen to pass, or to escape, the check that the ceremony
+        /// ran after the key fell due (<see cref="Refusal"/>). Reads the transaction and the height only.
+        /// </summary>
+        public static string? CeremonyTimeRefusal(BtcRekey rekey, long txTimestamp, long vfxHeight)
+        {
+            if (vfxHeight < Globals.RekeyCeremonyTimeHeight) return null;
+            var keyUid = FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID ?? "";
+            if (!long.TryParse(KeyUidTime(keyUid), out var made))
+                return "the new key's UID carries no ceremony time that can be read";
+            if (made > txTimestamp + Globals.MaxFutureSkewSeconds)
+                return "the new key's ceremony time is later than its re-key";
+            return null;
+        }
+
+        /// <summary>
         /// Why a validator does not join a re-key's ceremony for this vault now; null when it may. The vault's current key
         /// must be due at the tip and the vault not an S3C vault, and the threshold the one every re-key uses.
         /// </summary>
@@ -493,7 +511,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ErrorLogUtility.LogError($"Re-key {tx?.Hash} at block {vfxHeight} was not applied: {parseReason}", "BtcVaultKeys.ApplyRekey()");
                 return;
             }
-            var refusal = Refusal(rekey, vfxHeight, out var newKey, db);
+            var refusal = Refusal(rekey, vfxHeight, out var newKey, db) ?? CeremonyTimeRefusal(rekey, tx!.Timestamp, vfxHeight);
             if (refusal != null || newKey == null)
             {
                 ErrorLogUtility.LogError($"Re-key {tx!.Hash} of vault {rekey.ContractUID} at block {vfxHeight} was not applied: {refusal}", "BtcVaultKeys.ApplyRekey()");

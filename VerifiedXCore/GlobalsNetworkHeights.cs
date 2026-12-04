@@ -66,6 +66,7 @@ namespace VerifiedXCore
             Globals.DataDatesAsTextHeight = Globals.IsTestNet ? Globals.DataDatesAsTextTestnetHeight : Globals.DataDatesAsTextHeight;
             Globals.VaultShortfallSharedFromStartHeight = Globals.IsTestNet ? Globals.VaultShortfallSharedFromStartTestnetHeight : Globals.VaultShortfallSharedFromStartHeight;
             Globals.BridgeVaultKeyFloorHeight = Globals.IsTestNet ? Globals.BridgeVaultKeyFloorTestnetHeight : Globals.BridgeVaultKeyFloorHeight;
+            Globals.RekeyCeremonyTimeHeight = Globals.IsTestNet ? Globals.RekeyCeremonyTimeTestnetHeight : Globals.RekeyCeremonyTimeHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = Globals.IsTestNet ? Globals.WithdrawalOwnScriptAttributionTestnetHeight : Globals.WithdrawalOwnScriptAttributionHeight;
@@ -209,6 +210,12 @@ namespace VerifiedXCore
         public const long CustomTestNetExitPartUnpaidRefundHeight = 72_000;
 
         /// <summary>
+        /// <see cref="RekeyCeremonyTimeHeight"/> on Marigold. Unset: Marigold is past the heights its other rules share,
+        /// so this one takes a height of its own, chosen when the build that carries it is rolled out there.
+        /// </summary>
+        public const long CustomTestNetRekeyCeremonyTimeHeight = long.MaxValue;
+
+        /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
         /// Program.cs and the Warden first apply the heights, so it applies them again once it has.
         /// </summary>
@@ -280,6 +287,7 @@ namespace VerifiedXCore
             Globals.DataDatesAsTextHeight = CustomTestNetDecemberRulesHeight;
             Globals.VaultShortfallSharedFromStartHeight = CustomTestNetDecemberRulesHeight;
             Globals.BridgeVaultKeyFloorHeight = CustomTestNetDecemberRulesHeight;
+            Globals.RekeyCeremonyTimeHeight = CustomTestNetRekeyCeremonyTimeHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;

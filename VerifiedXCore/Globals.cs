@@ -737,6 +737,16 @@ namespace VerifiedXCore
         public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a re-key is refused unless the ceremony time in its new key's UID can be read as a number and
+        /// is not later than the re-key transaction's own time plus the clock skew every transaction is allowed
+        /// (BtcVaultKeys.CeremonyTimeRefusal). Before it, a time too large to read is not judged at all and a time may lie
+        /// any distance ahead. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyCeremonyTimeHeight = long.MaxValue;
+        public const long RekeyCeremonyTimeTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

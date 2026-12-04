@@ -122,7 +122,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!BtcRekey.TryParse(tx.Data, out var rekey, out var parseReason) || rekey == null)
                         return (false, parseReason ?? "The re-key does not parse.");
-                    var refusal = BtcVaultKeys.Refusal(rekey, height, out _);
+                    var refusal = BtcVaultKeys.Refusal(rekey, height, out _) ?? BtcVaultKeys.CeremonyTimeRefusal(rekey, tx.Timestamp, height);
                     if (refusal != null)
                         return (false, $"Re-key refused: {refusal}");
                     if (admission && RekeyInMempool(rekey.ContractUID, tx.Hash))
