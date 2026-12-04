@@ -220,6 +220,8 @@ namespace VerifiedXCore.Tests
             public int HeaderRequests;
             public bool Silent;
             public bool NoBlocks;
+            /// <summary>The most headers one answer holds: 2,000 as a Bitcoin peer sends, 12 as an explorer, 200 as a validator.</summary>
+            public int AnswerCap = 2000;
             /// <summary>While set, a header request is taken and not answered until this ends.</summary>
             public Task? Stalled;
 
@@ -243,7 +245,7 @@ namespace VerifiedXCore.Tests
                 foreach (var hash in locator)
                     for (var h = chain.Tip; h >= Checkpoint - 11; h--)
                         if (chain.Header(h).Hash == hash)
-                            return Task.FromResult<List<BtcHeader>?>(Enumerable.Range(1, (int)Math.Min(2000, chain.Tip - h)).Select(i => chain.Header(h + i)).ToList());
+                            return Task.FromResult<List<BtcHeader>?>(Enumerable.Range(1, (int)Math.Min(AnswerCap, chain.Tip - h)).Select(i => chain.Header(h + i)).ToList());
                 // Knows none of them: answers from its own start, as a Bitcoin node does.
                 return Task.FromResult<List<BtcHeader>?>(Enumerable.Range(0, 5).Select(i => chain.Header(Checkpoint - 11 + i)).ToList());
             }
@@ -380,6 +382,33 @@ namespace VerifiedXCore.Tests
                 discover: _ => Task.FromResult(endpoints.ToList()),
                 fallbacks: fallbacks ?? new List<IBtcSource>(),
                 validators: validators);
+        }
+
+        /// <summary>
+        /// The node follows a branch its only peer shows it. Bitcoin's branch from the same point carries more work, but
+        /// a source that answers 12 headers at a time never shows enough of it at once to outweigh the branch held, and
+        /// each answer alone was dropped as a side branch. The branch is now kept for the source's turn and asked on.
+        /// </summary>
+        [Fact]
+        public async Task AHeavierBranchLongerThanOneAnswer_IsFollowed_ThoughEachAnswerAloneIsLighter()
+        {
+            _btc.MineEmpty(2);
+            var fork = _btc.Tip;
+            var shown = _btc.ForkAfter(fork);
+            shown.MineEmpty(20);
+            _btc.MineEmpty(25);
+            var other = new Source("validator-b", () => _btc) { AnswerCap = 12 };
+            using var client = NewClient(new[] { new Source("10.9.0.1:8333", () => shown) }, validators: () => new List<IBtcSource> { other });
+            client.ValidatorRound = TimeSpan.Zero;
+
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(_btc.Header(fork + 1).Hash, client.HeaderAt(fork + 1)!.Hash);
+            Assert.True(client.TipHeight > fork + 20);
+
+            for (var i = 0; i < 3 && client.TipHeight < _btc.Tip; i++) await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(_btc.Tip, client.TipHeight);
+            Assert.Equal(_btc.Header(_btc.Tip).Hash, client.HeaderAt(_btc.Tip)!.Hash);
+            Assert.Equal(1, client.PeerCount); // the peer showing the lighter branch is kept: that is not an offence
         }
 
         // ── Other validators as a source of headers ─────────────────────────────────────────────────────────
