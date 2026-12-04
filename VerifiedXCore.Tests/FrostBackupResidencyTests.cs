@@ -188,6 +188,45 @@ namespace VerifiedXCore.Tests
             Assert.Equal((4, 0), (sent, failed));
         }
 
+        /// <summary>
+        /// A backup sent before its vault is on chain is held by peers as unbound, where junk ceremonies of the same owner
+        /// can push it out. The owner's node sends it again as soon as the vault is on chain, when peers hold it as the
+        /// vault's, not at the next six-hourly re-broadcast. Driven through the look the node's loop runs.
+        /// </summary>
+        [Fact]
+        public async Task A_share_saved_before_its_vault_is_on_chain_is_sent_again_as_soon_as_the_vault_is_minted()
+        {
+            var priorFrost = Globals.IsFrostValidator;
+            Globals.IsFrostValidator = true;
+            FrostKeyBackupService.ResetAwaitingVaultForTests();
+            try
+            {
+                var share = Share("vault-minted-later:1", _me, HolderA, HolderB);
+                Assert.True(FrostValidatorKeyStore.SaveKeyPackage(share));
+                await Until(() => _peers.SentTo().Length >= 2);
+                await Task.Delay(300);
+                lock (_peers.Stored) _peers.Stored.Clear();
+
+                // Not on chain yet: nothing is sent again.
+                Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                Assert.Empty(_peers.SentTo());
+
+                // Minted: the next look sends it to the vault's snapshot, once.
+                Mint(share.SmartContractUID, _me, HolderA, HolderB);
+                Assert.Equal(1, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                Assert.Equal(new[] { HolderA, HolderB }, _peers.SentTo());
+
+                lock (_peers.Stored) _peers.Stored.Clear();
+                Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                Assert.Empty(_peers.SentTo());
+            }
+            finally
+            {
+                Globals.IsFrostValidator = priorFrost;
+                FrostKeyBackupService.ResetAwaitingVaultForTests();
+            }
+        }
+
         // ---- a peer ----
 
         /// <summary>A store request from the owner for <paramref name="contract"/>, at the real route of this node, which is <paramref name="peer"/>.</summary>

@@ -406,6 +406,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
+        /// <summary>The ids this node holds shares under, read without opening any share.</summary>
+        internal static List<string> HeldContractUids()
+        {
+            try
+            {
+                return GetDb().FindAll().Select(r => r.SmartContractUID).Where(u => !string.IsNullOrEmpty(u)).Distinct(StringComparer.Ordinal).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to list FROST key package ids: {ex.Message}", "FrostValidatorKeyStore.HeldContractUids");
+                return new List<string>();
+            }
+        }
+
         /// <summary>
         /// Delete key packages for a contract (e.g., if DKG needs to be re-run)
         /// </summary>

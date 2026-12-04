@@ -1109,6 +1109,66 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>How often a key's backup is checked for a vault that has come on chain (<see cref="SendBackupsOfVaultsNowOnChainAsync"/>).</summary>
+        internal const int OnChainCheckSeconds = 120;
+
+        /// <summary>Ids of this node's shares last seen with no contract on chain: a ceremony's key whose vault is not minted yet.</summary>
+        private static readonly ConcurrentDictionary<string, byte> _awaitingVault = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// One look over this node's shares. A share whose id names no contract on chain is remembered; one remembered that
+        /// has since come on chain has its backup sent now, to its vault's snapshot, rather than at the next six-hourly
+        /// re-broadcast. A peer holds a backup sent before the mint as unbound, where junk ceremonies of the same owner can
+        /// push it out (FrostPeerKeyBackup.TrimUnbound); one sent after the mint it holds as the vault's, outside those limits.
+        /// A backup nobody took is tried again at the next look. Returns how many were sent.
+        /// </summary>
+        internal static async Task<int> SendBackupsOfVaultsNowOnChainAsync()
+        {
+            if (!Globals.IsFrostValidator || string.IsNullOrEmpty(Globals.ValidatorAddress)) return 0;
+            var held = FrostValidatorKeyStore.HeldContractUids();
+            var cameOnChain = new List<string>();
+            foreach (var uid in held)
+            {
+                if (NotOnChainYet(uid)) _awaitingVault.TryAdd(uid, 0);
+                else if (_awaitingVault.ContainsKey(uid)) cameOnChain.Add(uid);
+            }
+            var heldSet = new HashSet<string>(held, StringComparer.Ordinal);
+            foreach (var gone in _awaitingVault.Keys.Where(u => !heldSet.Contains(u)).ToList())
+                _awaitingVault.TryRemove(gone, out _);
+            if (cameOnChain.Count == 0) return 0;
+
+            var validators = VBTCValidatorRegistry.GetActiveValidators();
+            if (validators == null || validators.Count <= 1) return 0;
+            var sent = 0;
+            foreach (var uid in cameOnChain)
+            {
+                var keyStore = FrostValidatorKeyStore.GetKeyPackage(uid, Globals.ValidatorAddress);
+                if (keyStore == null) { _awaitingVault.TryRemove(uid, out _); continue; }
+                var (success, _, fail) = await SmartBroadcastBackupToValidators(Globals.ValidatorAddress, uid, keyStore, validators);
+                if (success > 0 || fail == 0) _awaitingVault.TryRemove(uid, out _);
+                if (success > 0) sent++;
+                LogUtility.Log($"[FROST Backup] {uid} is now on chain: its backup was sent to {success} peer(s), {fail} failed.",
+                    "FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync");
+            }
+            return sent;
+        }
+
+        /// <summary>Sends a key's backup again as soon as its vault is on chain (<see cref="SendBackupsOfVaultsNowOnChainAsync"/>).</summary>
+        public static async Task SendBackupsOnceVaultsAreOnChainLoop()
+        {
+            while (true)
+            {
+                try { await SendBackupsOfVaultsNowOnChainAsync(); }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"On-chain backup send error: {ex.Message}", "FrostKeyBackupService.SendBackupsOnceVaultsAreOnChainLoop");
+                }
+                await Task.Delay(TimeSpan.FromSeconds(OnChainCheckSeconds));
+            }
+        }
+
+        internal static void ResetAwaitingVaultForTests() => _awaitingVault.Clear();
+
         /// <summary>
         /// Periodic cleanup loop. Runs every 24 hours to remove backups for validators
         /// no longer in the active set, preventing unbounded storage growth.

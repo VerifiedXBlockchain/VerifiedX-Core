@@ -41,6 +41,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // Start FROST key backup background services
                     _ = Task.Run(async () => await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.PeriodicRebroadcastLoop());
                     _ = Task.Run(async () => await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.StaleBackupCleanupLoop());
+                    _ = Task.Run(async () => await VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.SendBackupsOnceVaultsAreOnChainLoop());
 
                     // Auto-recovery: once this validator is active, restore from peers any share it does not hold
                     // (see AutoRecoverFrostKeysIfNeeded). Delayed to allow validator registry sync to complete.
