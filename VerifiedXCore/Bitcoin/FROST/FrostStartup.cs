@@ -170,7 +170,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
                         var message = JsonConvert.DeserializeObject<VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureMessage>(new string(buffer, 0, read));
                         context.Response.StatusCode = StatusCodes.Status200OK;
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(VerifiedXCore.Bitcoin.Attestation.BtcReportService.HandleSignature(message)));
+                        var source = VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress, v4Bits: 32) ?? "unknown";
+                        await context.Response.WriteAsync(JsonConvert.SerializeObject(VerifiedXCore.Bitcoin.Attestation.BtcReportService.HandleSignature(message, source)));
                     }
                     catch
                     {
