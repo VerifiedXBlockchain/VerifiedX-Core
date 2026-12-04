@@ -55,7 +55,12 @@ namespace VerifiedXCore.Tests
             Assert.Contains("replaces nobody", VreeElection.ReplacedRefusal(Twenty, 1, Array.Empty<string>()));
             Assert.Contains("rank order", VreeElection.ReplacedRefusal(Twenty, 1, new[] { "a03", "a01" }));
             Assert.Contains("rank order", VreeElection.ReplacedRefusal(Twenty, 1, new[] { "a01", "a01" }));
-            Assert.Contains("could not have sat", VreeElection.ReplacedRefusal(Twenty, 1, new[] { "a09" }));
+            Assert.Contains("did not sit", VreeElection.ReplacedRefusal(Twenty, 1, new[] { "a09" }));
+            // The sixth replaced while the first five all still sit: it never sat in the rung.
+            Assert.Contains("did not sit", VreeElection.ReplacedRefusal(Twenty, 1, new[] { "a05" }));
+            Assert.Null(VreeElection.ReplacedRefusal(Twenty, 1, new[] { "a00", "a05" }));
+            Assert.Contains("did not sit", VreeElection.ReplacedRefusal(Twenty, 1, new[] { "a01", "a06" }));
+            Assert.Null(VreeElection.ReplacedRefusal(Twenty, 1, new[] { "a01", "a05", "a06" }));
             Assert.Contains("not a candidate", VreeElection.ReplacedRefusal(Twenty, 1, new[] { "zz" }));
             Assert.Contains("more than", VreeElection.ReplacedRefusal(Twenty, 1, Twenty.Take(6).ToList()));
             Assert.Contains("too few", VreeElection.ReplacedRefusal(Twenty.Take(5).ToList(), 1, new[] { "a00" }));

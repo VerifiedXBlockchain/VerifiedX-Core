@@ -163,8 +163,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Why <paramref name="replaced"/> cannot be the replaced members of scheme-2 rung <paramref name="rung"/>, or null.
         /// Rung 0 replaces nobody and every later rung somebody: a rung whose members all answer is not followed by another.
-        /// Each replaced member is a candidate that some rung could have seated (within the first five plus the replaced),
-        /// named once, in rank order, at most five a rung, and five candidates must be left to sit.
+        /// Each replaced member is a candidate, named once, in rank order, that sat in the rung when it was replaced (the list
+        /// is one some sequence of replacements gives); at most five a rung, and five candidates must be left to sit.
         /// </summary>
         public static string? ReplacedRefusal(IReadOnlyList<string> ranked, int rung, IReadOnlyList<string>? replaced)
         {
@@ -176,12 +176,16 @@ namespace VerifiedXCore.Services
             if (ranked.Count - replaced.Count < Math.Min(RungSize, ranked.Count)) return "too few candidates are left to fill the rung";
             var place = new Dictionary<string, int>(StringComparer.Ordinal);
             for (var i = 0; i < ranked.Count; i++) place[ranked[i]] = i;
+            // The j-th replaced member in rank order sat in the rung only if fewer than five members not replaced rank above
+            // it: its place is below five plus the j replaced above it. That holds for every entry exactly when the list is one
+            // a sequence of replacements, each of a member then sitting, can give.
             var last = -1;
-            foreach (var a in replaced)
+            for (var j = 0; j < replaced.Count; j++)
             {
+                var a = replaced[j];
                 if (a == null || !place.TryGetValue(a, out var p)) return $"{a} is not a candidate of this election";
                 if (p <= last) return "the replaced members are not distinct and in rank order";
-                if (p >= RungSize + replaced.Count) return $"{a} could not have sat in any rung of this election";
+                if (p >= RungSize + j) return $"{a} did not sit in the rung it is replaced from";
                 last = p;
             }
             return null;
