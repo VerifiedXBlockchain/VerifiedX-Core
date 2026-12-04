@@ -561,6 +561,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                             continue;
                         if (remove)
                         {
+                            // Asked again at the delete itself: a restore or rebuild that began since the chain was
+                            // read ends the sweep, with this share and the rest left for the next.
+                            if (!StateIsWhole() || StateRewritesStarted() != rewritesBefore) return removed;
                             if (!db.Delete(r.Id)) continue;
                         }
                         else

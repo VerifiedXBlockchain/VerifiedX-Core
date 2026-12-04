@@ -295,6 +295,17 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Now, Stamp("abandoned"));
             Assert.Equal(0, Stamp("unseen"));
 
+            // Whole while the chain was read, and a restore begins before the first share is removed: the sweep ends there.
+            Chain();
+            Share("abandoned-too", Key('d'), Now);
+            Sweep(Now);
+            var checks = 0;
+            FrostValidatorKeyStore.StateIsWhole = () => ++checks <= 2;
+            Assert.Equal(0, Sweep(Now + 400 * Day));
+            Assert.Equal(3, checks);
+            Assert.True(Held("abandoned"));
+            Assert.True(Held("abandoned-too"));
+
             // The count is the real one: every restore and rebuild that begins moves it.
             Assert.Equal(VerifiedXCore.Utilities.SnapshotRestoreUtility.RestoresStarted + VerifiedXCore.Utilities.BlockRollbackUtility.ResetsStarted, prior());
         }
