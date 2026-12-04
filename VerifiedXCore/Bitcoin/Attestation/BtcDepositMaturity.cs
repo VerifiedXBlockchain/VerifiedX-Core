@@ -33,11 +33,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 : MostRequired);
 
         /// <summary>The depth <paramref name="coin"/> needs before its owner can spend it.</summary>
-        public static int RequiredDepth(VaultCoinRow coin, LiteDatabase? db = null)
+        public static int RequiredDepth(VaultCoinRow coin, LiteDatabase? db = null, Dictionary<long, long>? credits = null)
         {
             if (coin.IsCoinbase) return Math.Max(BtcAttestRules.Depth, BtcAttestRules.CoinbaseMaturity);
             if (coin.VaultMade) return BtcAttestRules.Depth;
-            return ForCredit(BlockCreditSats(coin.CreatedInHeight, db));
+            long credit;
+            if (credits == null) credit = BlockCreditSats(coin.CreatedInHeight, db);
+            else if (!credits.TryGetValue(coin.CreatedInHeight, out credit)) credits[coin.CreatedInHeight] = credit = BlockCreditSats(coin.CreatedInHeight, db);
+            return ForCredit(credit);
         }
 
         /// <summary>What the Bitcoin block at <paramref name="bitcoinHeight"/> credited to every vault, its vaults' own change left out.</summary>
@@ -51,9 +54,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the usual depth (the attested headers bury every reported block that deep): it only moves back in a rewind,
         /// which takes the coins above it back anyway.
         /// </summary>
-        public static bool Mature(VaultCoinRow coin, AttestationMetaRow? meta, LiteDatabase? db = null) =>
+        public static bool Mature(VaultCoinRow coin, AttestationMetaRow? meta, LiteDatabase? db = null, Dictionary<long, long>? credits = null) =>
             coin.CreditedAtVfxHeight == 0 || meta == null
-            || meta.EventsThroughHeight + BtcAttestRules.Depth - coin.CreatedInHeight >= RequiredDepth(coin, db);
+            || meta.EventsThroughHeight + BtcAttestRules.Depth - coin.CreatedInHeight >= RequiredDepth(coin, db, credits);
 
         /// <summary>
         /// Sats of the vault's held coins (unspent or pinned) not yet buried as deep as they need. Only recent coins are
@@ -66,12 +69,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) return 0;
             var now = meta.EventsThroughHeight + BtcAttestRules.Depth;
+            var credits = new Dictionary<long, long>();                                    // each block's credits read once
             long young = 0;
             foreach (var coin in Coins(db).Find(c => c.CreatedInHeight > now - MostRequired))
             {
                 if (!string.Equals(coin.SmartContractUID, scUID, StringComparison.Ordinal) || coin.CreditedAtVfxHeight == 0) continue;
                 if (coin.Status != VaultCoinStatus.Unspent && coin.Status != VaultCoinStatus.Pinned) continue;
-                if (Mature(coin, meta, db)) continue;
+                if (Mature(coin, meta, db, credits)) continue;
                 if (BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0) continue;
                 young += coin.ValueSats;
             }
