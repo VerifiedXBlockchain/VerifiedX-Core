@@ -4,10 +4,12 @@ using System.Linq;
 using System.Threading.Tasks;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Attestation.Net;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using Xunit;
+using BtcBlock = NBitcoin.Block;
 using BtcTx = NBitcoin.Transaction;
 using VfxBlock = VerifiedXCore.Models.Block;
 using VfxTx = VerifiedXCore.Models.Transaction;
@@ -34,6 +36,16 @@ namespace VerifiedXCore.Tests
             Assert.True(k0.RekeyDueSinceVfxHeight > 0);
             var ceremonies = Enumerable.Range(0, count).Select(i => Ceremony(vault.Uid, stillHere, 2, stillHere[i % 3].Address)).ToList();
             return (vault.Uid, k0, deposit, ceremonies);
+        }
+
+        /// <summary>A validator's view of Bitcoin: every block of the test chain, fetched.</summary>
+        private sealed class ChainView : IBtcChainView
+        {
+            private readonly Btc _chain;
+            public ChainView(Btc chain) { _chain = chain; }
+            public long TipHeight => _chain.Tip;
+            public BtcHeader? HeaderAt(long height) => height >= Checkpoint - 11 && height <= _chain.Tip ? _chain.Header(height) : null;
+            public BtcBlock? BlockAt(long height) => height >= Checkpoint - 11 && height <= _chain.Tip ? _chain.Block(height) : null;
         }
 
         private static OutPoint OutputTo(BtcTx tx, NBitcoin.Script script) =>
@@ -91,11 +103,21 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(k2.KeyUid, BtcAttestStore.ScriptRowForVault(vault)!.KeyUID); // the current key is still K2
                 Assert.Equal(k0.KeyUID, recorded[0].KeyUID);                              // and the first still K0
 
-                // The payment to it is reported, and swept to the current key.
-                var backfill = Signed(Assert.Single(BtcBlockScanner.BuildBackfill(_btc.Block(paidAt), paidAt, vault, BtcAttestRules.EpochOf(Tip + 1))));
-                var (ok, why) = await Verify(backfill, Tip + 1);
-                Assert.True(ok, why);
-                await Apply(Tip + 1, backfill);
+                // A validator that starts now (its planner's first run) offers the payment to it, which is reported and swept
+                // to the current key.
+                var planner = new BtcReportPlanner();
+                var offered = new List<string>();
+                for (var i = 0; i < 20 && !offered.Contains(BtcPlannedReport.Backfill); i++)
+                {
+                    var plan = planner.Plan(new ChainView(_btc), Tip);
+                    if (plan.Reports.Count == 0) break;
+                    var report = Signed(plan.Reports[0].Report);
+                    var (ok, why) = await Verify(report, Tip + 1);
+                    Assert.True(ok, why);
+                    await Apply(Tip + 1, report);
+                    offered.Add(plan.Reports[0].Kind);
+                }
+                Assert.Contains(BtcPlannedReport.Backfill, offered);
                 Assert.Equal(199_000, BtcAttestStore.Total(vault).HeldSats);
                 Assert.Equal(ownerBefore - 1_000 / BtcAttestBalance.SatsPerBtc, await Spendable(vault, Minter));
                 var sweep = Assert.Single(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned).Where(w => w.IsSweep && w.SweepFromScriptHex == sibling.ScriptHex));

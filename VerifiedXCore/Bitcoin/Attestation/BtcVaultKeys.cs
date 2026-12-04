@@ -397,8 +397,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // could be paid to it before: its ceremony ran after that (checked above), and a block mined later is attested later.
             if (siblingOf != null && meta != null)
             {
+                // Read by the write stamp's index: a header is stamped when it is attested and only ever written again
+                // later, so every header attested since the due block is among those stamped since it.
+                var due = siblingOf.RekeyDueSinceVfxHeight;
                 var firstSinceDue = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers)
-                    .Find(x => x.AttestedAtVfxHeight >= siblingOf.RekeyDueSinceVfxHeight).Select(x => x.Height).DefaultIfEmpty(long.MaxValue).Min();
+                    .Find(x => x.LastModifiedHeight >= due).Where(x => x.AttestedAtVfxHeight >= due).Select(x => x.Height).DefaultIfEmpty(long.MaxValue).Min();
                 watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, firstSinceDue));
             }
             newKey = new VaultDepositScriptRow
