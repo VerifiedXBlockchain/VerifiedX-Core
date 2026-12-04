@@ -691,6 +691,15 @@ namespace VerifiedXCore
         public const long RetiredKeyHealthTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a block may not carry a transaction whose Data starts or ends with whitespace (admission refuses one
+        /// at any height): the block store trimmed text before the store kept it as given, so such a block failed its hash on every
+        /// node that took it from a peer's store.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DataEdgeWhitespaceHeight = long.MaxValue;
+        public const long DataEdgeWhitespaceTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height the remaining rules and state steps that read a transaction's Data through JObject keep date-shaped
         /// text as the text it is (ConsensusData.ParseObjectNoDates): JObject.Parse read an ISO 8601 date with an offset in the
         /// node's own time zone, so nodes in different time zones could judge one block differently.

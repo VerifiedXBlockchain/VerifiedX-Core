@@ -297,6 +297,12 @@ namespace VerifiedXCore.Services
             if ((blockHeight == null || blockHeight >= Globals.JsonCommentDataRuleHeight) && LedgerIntegrityRules.DataHasJsonComment(txRequest.Data))
                 return (false, "A transaction's Data may not carry a JSON comment.");
 
+            // Data that starts or ends with whitespace was stored without it by nodes whose block store trims text, so a block
+            // carrying it failed its hash wherever it was served from storage: refused at admission always, in a block from
+            // DataEdgeWhitespaceHeight.
+            if ((blockHeight == null || blockHeight >= Globals.DataEdgeWhitespaceHeight) && LedgerIntegrityRules.DataHasEdgeWhitespace(txRequest.Data))
+                return (false, "A transaction's Data may not start or end with whitespace.");
+
             // From StrictDataReaderHeight Data that is a JSON object or array is read by one strict reader in validation
             // and in state application; Data that reader refuses is refused here, before any rule reads it, on admission
             // and in a block.
