@@ -191,6 +191,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Makes <paramref name="txid"/>, spending <paramref name="inputs"/>, the transaction a withdrawal is paid by before it
+        /// is settled: the row is pinned to those coins, as one of its own transactions is, and its transactions on other
+        /// coins are given up (never signed for this payment, or they would pay it twice). A rewind that drops the payment
+        /// finds the row through those coins and opens it again (TakeBack); a settlement written without them stayed settled.
+        /// </summary>
+        private static void HoldItsPaymentsCoins(VaultWithdrawalRow row, string txid, IReadOnlyCollection<string> inputs, LiteDatabase? db)
+        {
+            foreach (var pin in row.Pins.Where(p => p.Txid != txid && !p.Dead && !p.Inputs.Any(inputs.Contains)))
+                pin.Dead = true; // on other coins: it was never signed for this payment, or it would pay it twice; nobody signs it now
+            foreach (var pin in row.Pins.Where(p => p.Txid == txid))
+                pin.Dead = false;
+            row.State = VaultWithdrawalState.Pinned;
+            BtcAttestStore.SaveWithdrawal(row, db);
+            foreach (var outpoint in inputs)
+            {
+                var coin = BtcAttestStore.Coin(outpoint, db);
+                if (coin == null || RefsOn(coin).Contains(row.Ref, StringComparer.Ordinal)) continue;
+                var held = Copy(coin);
+                if (held.PinnedToRef == null) held.PinnedToRef = row.Ref;
+                else held.AlsoPinnedTo = (held.AlsoPinnedTo ?? new List<string>()).Append(row.Ref).ToList();
+                BtcAttestStore.SaveCoin(held, coin, db);
+            }
+        }
+
+        /// <summary>
         /// Settles a row by a transaction state had not fixed for it. The transaction goes on the row as a pin and the row is
         /// written as a holder of the coins it spent (Spent already), so that <see cref="TakeBack"/> reopens the row should
         /// Bitcoin drop the transaction's block, exactly as for a fixed transaction.
@@ -204,20 +229,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Txid = txid, TxHex = txHex, Inputs = inputs, DestinationSats = paid.Sats, ChangeSats = change, FeeSats = inputSats - outputs.Sum(o => o.Sats),
                 FeeRate = row.FeeRate, PinnedAtVfxHeight = vfxHeight,
             });
-            foreach (var pin in row.Pins.Where(p => p.Txid != txid && !p.Dead && !p.Inputs.Any(inputs.Contains)))
-                pin.Dead = true; // on other coins: it was never signed for this payment, or it would pay it twice; nobody signs it now
             var wasWaiting = row.State == VaultWithdrawalState.Waiting;
-            row.State = VaultWithdrawalState.Pinned;
-            BtcAttestStore.SaveWithdrawal(row, db);
-            foreach (var outpoint in inputs)
-            {
-                var coin = BtcAttestStore.Coin(outpoint, db);
-                if (coin == null || RefsOn(coin).Contains(row.Ref, StringComparer.Ordinal)) continue;
-                var held = Copy(coin);
-                if (held.PinnedToRef == null) held.PinnedToRef = row.Ref;
-                else held.AlsoPinnedTo = (held.AlsoPinnedTo ?? new List<string>()).Append(row.Ref).ToList();
-                BtcAttestStore.SaveCoin(held, coin, db);
-            }
+            HoldItsPaymentsCoins(row, txid, inputs, db);
             SCLogUtility.Log($"{(row.IsBridgeExit ? $"Bridge exit {row.ExitBurnHash}'s part" : $"vBTC withdrawal {row.RequestHash}")} on {row.SmartContractUID} is paid by Bitcoin transaction {txid}, which the chain had not fixed for it{(wasWaiting ? "" : " (its fixed transaction is given up)")}: {paid.Sats} sats to its destination.",
                 "BtcWithdrawals.SettleByPayment()");
             Settle(row, txid, report!, vfxHeight, db);
