@@ -223,7 +223,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
     public static class BtcReportService
     {
         private const int LoopSeconds = 6;
-        private static readonly BtcReportPlanner Planner = new();
+        private static readonly BtcReportPlanner Planner = new(SweepPositionFile);
+
+        /// <summary>The file the planner keeps its backfill sweep's position in, beside this node's databases.</summary>
+        internal static string SweepPositionFile() => Path.Combine(GetPathUtility.GetDatabasePath(), "BtcReportSweep.txt");
         private static readonly HttpClient Http = VerifiedXCore.Bitcoin.FROST.FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(6));
         private static readonly ConcurrentDictionary<string, DateTime> FirstReady = new(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, DateTime> Submitted = new(StringComparer.Ordinal);
