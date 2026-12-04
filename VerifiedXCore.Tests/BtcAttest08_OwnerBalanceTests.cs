@@ -269,7 +269,6 @@ namespace VerifiedXCore.Tests
                 await Report(spend);
                 var change = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(_btc.Block(spend).Transactions[1].GetHash().ToString(), 1))!;
                 Assert.True(change.VaultMade);
-                Assert.Equal(at + BtcDepositMaturity.MostRequired, change.SpendableFromBitcoinHeight);
                 Assert.Equal(at + BtcDepositMaturity.MostRequired, BtcDepositMaturity.SpendableFrom(change));
                 Assert.Equal(0M, BtcAttestBalance.DepositBtc(vault.Uid));                      // still waiting, as the deposit would
                 await InBlock(Transfer(vault.Uid, 1M), accepted: false, "Insufficient vBTC balance");
@@ -310,6 +309,42 @@ namespace VerifiedXCore.Tests
             finally { Globals.DepositMaturityHeight = prior; }
         }
 
+        /// <summary>
+        /// A backfill can add to an older block's credits after change was made from that block's deposits: the change's
+        /// wait is worked out when read, so it grows with them. Block H pays vault A 100 BTC and an address that is not a
+        /// vault yet 1,000 BTC; a later block spends A's deposit back to A; then the address becomes vault B and its backfill
+        /// credits H with the 1,000 BTC.
+        /// </summary>
+        [Fact]
+        public async Task ChangeFromAnOlderBlock_WaitsLongerWhenABackfillAddsToThatBlocksCredits()
+        {
+            var prior = Globals.DepositMaturityHeight;
+            Globals.DepositMaturityHeight = 1;
+            try
+            {
+                await Start();
+                var a = await CreateVault(H1 + 1);
+                var bAddress = NewTaprootAddress();
+                var deposit = Pay(a.Script, 100 * Btc);
+                var h = _btc.Mine(deposit, Pay(ScriptOf(bAddress), 1_000 * Btc));
+                await Report(h);
+                Assert.Equal(100 * Btc, BtcDepositMaturity.BlockCreditSats(h));
+
+                var j = _btc.Mine(Pay(new[] { new OutPoint(deposit.GetHash(), 0) }, (Elsewhere(), 1 * Btc), (a.Script, 99 * Btc - 10_000)));
+                await Report(j);
+                var change = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(_btc.Block(j).Transactions[1].GetHash().ToString(), 1))!;
+                Assert.True(change.VaultMade);
+                Assert.Equal(h + 12, BtcDepositMaturity.SpendableFrom(change));                // 100 BTC in H: twelve blocks
+
+                var b = await CreateVault(Tip + 1, bAddress);
+                Assert.True(BtcAttestStore.ScriptRowForVault(b.Uid)!.WatchFromBitcoinHeight <= h);
+                await Apply(Tip + 1, Signed(Assert.Single(BtcBlockScanner.BuildBackfill(_btc.Block(h), h, b.Uid, 0))));
+                Assert.Equal(1_100 * Btc, BtcDepositMaturity.BlockCreditSats(h));
+                Assert.Equal(h + BtcDepositMaturity.MostRequired, BtcDepositMaturity.SpendableFrom(BtcAttestStore.Coin(change.Outpoint)!));
+            }
+            finally { Globals.DepositMaturityHeight = prior; }
+        }
+
         /// <summary>Every copy of a coin row carries every field: a field one of them leaves out is lost the first time the coin changes.</summary>
         [Fact]
         public void EveryCopyOfACoinRow_CarriesEveryField()
@@ -318,7 +353,7 @@ namespace VerifiedXCore.Tests
             {
                 Outpoint = "o", SmartContractUID = "v", ValueSats = 7, Status = VaultCoinStatus.Pinned, CreatedInHeight = 9, IsCoinbase = true,
                 SpentByTxid = "s", SpentInHeight = 11, PinnedToRef = "p", AlsoPinnedTo = new List<string> { "q" }, FreeOf = "f", ScriptHex = "h",
-                LastModifiedHeight = 13, CreditedAtVfxHeight = 15, VaultMade = true, SpendableFromBitcoinHeight = 17,
+                LastModifiedHeight = 13, CreditedAtVfxHeight = 15, VaultMade = true,
             };
             foreach (var (type, name) in new[] { (typeof(BtcAttestApply), "Clone"), (typeof(BtcWithdrawals), "Copy") })
             {

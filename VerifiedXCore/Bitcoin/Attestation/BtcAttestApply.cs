@@ -259,13 +259,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            // A coin the vault made from coins still waiting waits as long as they would. Worked out once every coin of the
-            // report is saved, and again for every coin the vault made in the same Bitcoin block: a block's credits, which
-            // set how long a deposit waits, are complete only when its last part is applied. Repeated until nothing changes,
-            // so change made from change in the same block carries the wait on.
-            foreach (var bitcoinHeight in outcome.Effects.Where(e => !e.IsSpend && !e.IsFreeze).Select(e => e.BitcoinHeight).Distinct())
-                InheritWaits(bitcoinHeight, db);
-
             meta.TipHeight = outcome.NewTipHeight;
             meta.TipHash = outcome.NewTipHash;
             if (outcome.QuietThroughHeight > 0)
@@ -340,55 +333,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return outcome;
         }
 
-        /// <summary>
-        /// Sets <see cref="VaultCoinRow.SpendableFromBitcoinHeight"/> on every coin the vault made in the Bitcoin block at
-        /// <paramref name="bitcoinHeight"/>: the latest height from which the coins its transaction spent (all spent in that
-        /// block) could be spent by their owner.
-        /// </summary>
-        private static void InheritWaits(long bitcoinHeight, LiteDatabase? db)
-        {
-            var coins = (db ?? BtcAttestStore.Db).GetCollection<VaultCoinRow>(BtcAttestStore.Coins);
-            // The block's coins, read once: those it created, and those it spent grouped by the transaction and vault that spent them.
-            var rows = coins.Find(c => c.CreatedInHeight == bitcoinHeight).ToDictionary(c => c.Outpoint, StringComparer.Ordinal);
-            var made = rows.Values.Where(c => c.VaultMade && c.CreditedAtVfxHeight > 0).Select(c => c.Outpoint).OrderBy(o => o, StringComparer.Ordinal).ToList();
-            if (made.Count == 0) return;
-            var inputs = new Dictionary<(string Txid, string Vault), List<string>>();
-            foreach (var spent in coins.Find(c => c.SpentInHeight == bitcoinHeight))
-            {
-                rows[spent.Outpoint] = spent;
-                if (spent.SpentByTxid == null) continue;
-                var key = (spent.SpentByTxid, spent.SmartContractUID);
-                if (!inputs.TryGetValue(key, out var list)) inputs[key] = list = new List<string>();
-                list.Add(spent.Outpoint);
-            }
-            var credits = new Dictionary<long, long>();
-            for (var pass = 0; pass <= made.Count; pass++)
-            {
-                var changed = false;
-                foreach (var outpoint in made)
-                {
-                    var coin = rows[outpoint];
-                    var key = (coin.Outpoint[..coin.Outpoint.LastIndexOf(':')], coin.SmartContractUID);
-                    var from = inputs.TryGetValue(key, out var spentBy)
-                        ? spentBy.Select(o => BtcDepositMaturity.SpendableFrom(rows[o], db, credits)).DefaultIfEmpty(0).Max()
-                        : 0;
-                    if (from == coin.SpendableFromBitcoinHeight) continue;
-                    var waiting = Clone(coin);
-                    waiting.SpendableFromBitcoinHeight = from;
-                    BtcAttestStore.SaveCoin(waiting, coin, db);
-                    rows[outpoint] = waiting;                                                   // a later coin made from this one reads its wait
-                    changed = true;
-                }
-                if (!changed) return;
-            }
-        }
-
         private static VaultCoinRow Clone(VaultCoinRow c) => new()
         {
             Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, SpendableFromBitcoinHeight = c.SpendableFromBitcoinHeight,
+            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade,
         };
     }
 }

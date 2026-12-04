@@ -133,12 +133,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// vault's signers could make it, so nobody outside can double spend it, and it counts at the usual depth.
         /// </summary>
         public bool VaultMade { get; set; }
-        /// <summary>
-        /// For a coin the vault made: the Bitcoin height from which the coins it was made from could all be spent by their
-        /// owner (0 when they could already). Change made from a young deposit waits as that deposit would have: spending
-        /// it in the vault's own transaction does not make it spendable sooner.
-        /// </summary>
-        public long SpendableFromBitcoinHeight { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
