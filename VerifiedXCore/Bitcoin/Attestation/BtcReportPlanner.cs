@@ -73,6 +73,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const int ServedBlocks = 288;
 
         /// <summary>
+        /// On a first run, a key made on another branch recorded within this many VFX blocks is swept from its first watched
+        /// block, wherever that is (about four days: longer than a validator puts a re-key back for, SignedRequestCarry).
+        /// </summary>
+        public const int SiblingSweepVfxBlocks = 30_000;
+
+        /// <summary>
         /// The buried blocks found to hold no vault event, each with what it was found empty against: its hash, the newest
         /// block that made a key row, and the block of the last Bitcoin report applied. Only those can give an empty block
         /// an event: an output counts when a key row watches its script, an input when it spends a coin that is recorded
@@ -256,7 +262,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             // ── 3a. Something unrecorded in a block already reported ────────────────────────────────────────
-            PlanBackfill(plan, view, meta, epoch, scripts, coins, reported, db);
+            PlanBackfill(plan, view, meta, epoch, tipHeight, scripts, coins, reported, db);
             WritePosition();
 
             // ── 3b. The first buried block above the events-through height with a vault event ───────────────
@@ -372,7 +378,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// spend may sit in a later reported block). A block that is no longer held is queued and the sweep goes on
         /// from it next time; it never holds up the forward report.
         /// </summary>
-        private void PlanBackfill(BtcPlan plan, IBtcChainView view, AttestationMetaRow meta, long epoch, long scripts, long coins, long reported, LiteDatabase db)
+        private void PlanBackfill(BtcPlan plan, IBtcChainView view, AttestationMetaRow meta, long epoch, long tipHeight, long scripts, long coins, long reported, LiteDatabase db)
         {
             var floor = Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - SweepBack);
             if (_sweepFrom < 0)
@@ -385,6 +391,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var reach = Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - ServedBlocks + 1);
                 foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.WatchFromBitcoinHeight >= reach && x.WatchFromBitcoinHeight < floor))
                     _sweepFrom = Math.Min(_sweepFrom, row.WatchFromBitcoinHeight);
+                // A key made on another branch is watched from when the key it replaced fell due, which can be further back
+                // than a pruned peer serves (BtcVaultKeys.Refusal): one recorded lately is swept from there too.
+                var since = tipHeight - SiblingSweepVfxBlocks;
+                foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.SiblingOfScriptHex != null && x.CreatedAtVfxHeight > since))
+                    _sweepFrom = Math.Min(_sweepFrom, Math.Max(row.WatchFromBitcoinHeight, meta.CheckpointHeight + 1));
             }
             else
             {

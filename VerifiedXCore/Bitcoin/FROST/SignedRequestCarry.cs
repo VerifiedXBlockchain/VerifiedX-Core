@@ -18,6 +18,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// node ends up on, or its escrow is given back as if nothing had been paid. The request is the requester's own
     /// signed transaction; it is put back in the mempool, as a node does with what a replaced block held, and mined
     /// again by the ordinary rules. A validator's rule, not a block's: a node that gave no share holds nothing.
+    /// A vault's re-key goes the same way on every validator: Bitcoin may already have been paid to the key it made (a
+    /// sweep, a fee bump's change, a released coin), and only a chain that records that key can move it again.
     /// </summary>
     public static class SignedRequestCarry
     {
@@ -82,6 +84,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 foreach (var tx in block.Transactions ?? new List<Transaction>())
                 {
+                    if (tx?.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && !string.IsNullOrEmpty(tx.Hash) && !string.IsNullOrEmpty(Globals.ValidatorAddress))
+                    {
+                        var kept = c.FindOne(x => x.TxHash == tx.Hash) ?? new Carried { TxHash = tx.Hash, HeldAt = TimeUtil.GetTime() };
+                        kept.TxJson = JsonConvert.SerializeObject(tx);
+                        kept.RemovedAtHeight = block.Height;
+                        if (kept.Id == 0) c.Insert(kept); else c.Update(kept);
+                        held++;
+                        LogUtility.Log($"Vault re-key {tx.Hash} in block {block.Height} goes with the block; it is held to be put back in the mempool.", "SignedRequestCarry.Hold()");
+                        continue;
+                    }
                     if (tx?.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Hash)) continue;
                     if (!SignedFor(tx.Hash)) continue;
                     var row = c.FindOne(x => x.TxHash == tx.Hash) ?? new Carried { TxHash = tx.Hash, HeldAt = TimeUtil.GetTime() };
@@ -154,6 +166,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                     ErrorLogUtility.LogError($"Held withdrawal request {row.TxHash} could not be read back; it is dropped.", "SignedRequestCarry.ResubmitDueAsync()");
                     continue;
                 }
+                if (tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY)
+                {
+                    if (await ResubmitRekeyAsync(c, row, tx) is { } sent) put.Add(sent);
+                    continue;
+                }
                 // Held until it stands on every vault it withdraws from: mined again, or each vault's part booked.
                 var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
                 var standing = vaults.Select(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)).ToList();
@@ -209,6 +226,56 @@ namespace VerifiedXCore.Bitcoin.FROST
                 LogUtility.Log($"Withdrawal request {tx.Hash} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
             }
             return put;
+        }
+
+        /// <summary>
+        /// A held re-key: let go once the key it made is recorded on this chain (mined again, or recorded beside the current
+        /// key as made on another branch, Globals.SiblingKeyHeight), otherwise put back in the mempool and sent on until it
+        /// is, for <see cref="GiveUpSeconds"/>. It names no sender and carries no fee, and its ceremony proof is what it is
+        /// judged by, so it is sent again under a new time: the mempool and blocks refuse a transaction past the age limit.
+        /// Returns the hash put back, or null.
+        /// </summary>
+        private static async Task<string?> ResubmitRekeyAsync(ILiteCollection<Carried> c, Carried row, Transaction held)
+        {
+            var keyUid = VerifiedXCore.Bitcoin.Attestation.BtcRekey.TryParse(held.Data, out var rekey, out _) && rekey != null
+                ? FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID : null;
+            var scripts = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db?.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
+            if (string.IsNullOrEmpty(keyUid) || scripts?.Exists(x => x.KeyUID == keyUid) == true)
+            {
+                c.Delete(row.Id);
+                LogUtility.Log($"Vault re-key {held.Hash} (removed with block {row.RemovedAtHeight}): its key {keyUid} is recorded on this chain; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
+                return null;
+            }
+            if (TimeUtil.GetTime() - row.HeldAt > GiveUpSeconds)
+            {
+                c.Delete(row.Id);
+                var line = $"Vault re-key {held.Hash} of {rekey!.ContractUID} (removed with block {row.RemovedAtHeight}) could not be recorded on this chain ({row.LastRefusal}). Bitcoin paid to its key {keyUid} is not the vault's here. Operator attention required.";
+                ErrorLogUtility.LogError(line, "SignedRequestCarry.ResubmitDueAsync()");
+                ConsoleWriterService.Output(line);
+                return null;
+            }
+            var pool = TransactionData.GetPool();
+            var data = held.Data;
+            if (pool.Exists(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && x.Data == data)) return null;
+
+            var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, data);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            if (ok)
+            {
+                tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+                if (!MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason)) { why = reason; ok = false; }
+            }
+            if (!ok)
+            {
+                row.Attempts++;
+                row.LastRefusal = why ?? string.Empty;
+                c.Update(row);
+                LogUtility.Log($"Vault re-key {held.Hash} not put back yet ({why}); attempt {row.Attempts}.", "SignedRequestCarry.ResubmitDueAsync()");
+                return null;
+            }
+            try { await Broadcast(tx); } catch (Exception ex) { LogUtility.Log($"Sending held vault re-key {tx.Hash} on failed: {ex.Message}", "SignedRequestCarry.ResubmitDueAsync()"); }
+            LogUtility.Log($"Vault re-key {held.Hash} (removed with block {row.RemovedAtHeight}) is back in the mempool as {tx.Hash}.", "SignedRequestCarry.ResubmitDueAsync()");
+            return tx.Hash;
         }
     }
 }
