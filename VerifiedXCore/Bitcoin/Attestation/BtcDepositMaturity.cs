@@ -75,9 +75,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (reading.Known.TryGetValue(coin.Outpoint, out var known)) return known;
             reading.Known[coin.Outpoint] = 0;                                                  // a coin cannot be its own input
             var from = coin.CreatedInHeight + RequiredDepth(coin, reading.Db, reading.Credits);
+            // No coin waits past its own block plus MostRequired, so an input whose block is that far below what this coin
+            // waits for already cannot add to it: the walk back through earlier change stops there.
             if (coin.VaultMade)
                 foreach (var input in InputsOf(coin, reading))
-                    from = Math.Max(from, SpendableFrom(input, reading));
+                    if (input.CreatedInHeight + MostRequired > from)
+                        from = Math.Max(from, SpendableFrom(input, reading));
             reading.Known[coin.Outpoint] = from;
             return from;
         }
