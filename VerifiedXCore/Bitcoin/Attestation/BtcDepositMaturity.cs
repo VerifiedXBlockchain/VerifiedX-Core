@@ -32,7 +32,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 : sats <= 1_000 * SatsPerBtc ? 36
                 : MostRequired);
 
-        /// <summary>The depth <paramref name="coin"/> needs before its owner can spend it.</summary>
+        /// <summary>The depth <paramref name="coin"/> needs before its owner can spend it, by its own kind and its block's credits.</summary>
         public static int RequiredDepth(VaultCoinRow coin, LiteDatabase? db = null, Dictionary<long, long>? credits = null)
         {
             if (coin.IsCoinbase) return Math.Max(BtcAttestRules.Depth, BtcAttestRules.CoinbaseMaturity);
@@ -42,6 +42,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             else if (!credits.TryGetValue(coin.CreatedInHeight, out credit)) credits[coin.CreatedInHeight] = credit = BlockCreditSats(coin.CreatedInHeight, db);
             return ForCredit(credit);
         }
+
+        /// <summary>
+        /// The Bitcoin height (as events-through plus the usual depth) from which the coin's owner can spend it: its block
+        /// plus the depth it needs, and for a coin the vault made from waiting coins, no sooner than they could be spent.
+        /// 0 for a coin credited before <see cref="Globals.DepositMaturityHeight"/>.
+        /// </summary>
+        public static long SpendableFrom(VaultCoinRow coin, LiteDatabase? db = null, Dictionary<long, long>? credits = null) =>
+            coin.CreditedAtVfxHeight == 0 ? 0
+            : Math.Max(coin.CreatedInHeight + RequiredDepth(coin, db, credits), coin.VaultMade ? coin.SpendableFromBitcoinHeight : 0);
 
         /// <summary>What the Bitcoin block at <paramref name="bitcoinHeight"/> credited to every vault, its vaults' own change left out.</summary>
         public static long BlockCreditSats(long bitcoinHeight, LiteDatabase? db = null) =>
@@ -56,11 +65,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static bool Mature(VaultCoinRow coin, AttestationMetaRow? meta, LiteDatabase? db = null, Dictionary<long, long>? credits = null) =>
             coin.CreditedAtVfxHeight == 0 || meta == null
-            || meta.EventsThroughHeight + BtcAttestRules.Depth - coin.CreatedInHeight >= RequiredDepth(coin, db, credits);
+            || meta.EventsThroughHeight + BtcAttestRules.Depth >= SpendableFrom(coin, db, credits);
 
         /// <summary>
         /// Sats of the vault's held coins (unspent or pinned) not yet buried as deep as they need. Only recent coins are
-        /// read (none waits more than <see cref="MostRequired"/> blocks). A coin under a stranded retired key is left out:
+        /// read: none waits more than <see cref="MostRequired"/> blocks past its own block, change included (it waits for
+        /// coins older than itself). A coin under a stranded retired key is left out:
         /// it is taken off the vault's backing already (<see cref="BtcVaultKeys.StrandedSats"/>).
         /// </summary>
         public static long YoungSats(string? scUID, LiteDatabase? db = null)

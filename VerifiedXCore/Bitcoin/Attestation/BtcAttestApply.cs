@@ -228,6 +228,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         CreditedAtVfxHeight = vfxHeight >= Globals.DepositMaturityHeight ? vfxHeight : 0,
                         VaultMade = outcome.Effects.Any(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID),
                     };
+                    // Made from coins that were still waiting: it waits as long as they would have.
+                    if (created.VaultMade && created.CreditedAtVfxHeight > 0)
+                        created.SpendableFromBitcoinHeight = outcome.Effects
+                            .Where(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID)
+                            .Select(e => BtcAttestStore.Coin(e.Outpoint, db) is { } spent ? BtcDepositMaturity.SpendableFrom(spent, db) : 0)
+                            .DefaultIfEmpty(0).Max();
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db);
                 }
@@ -312,7 +318,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade,
+            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, SpendableFromBitcoinHeight = c.SpendableFromBitcoinHeight,
         };
     }
 }

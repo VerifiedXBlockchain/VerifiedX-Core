@@ -247,6 +247,36 @@ namespace VerifiedXCore.Tests
             finally { Globals.DepositMaturityHeight = prior; }
         }
 
+        /// <summary>
+        /// Change made by the vault's own transaction from a deposit that is still waiting waits as that deposit would have:
+        /// a withdrawal paid from a young 2,000 BTC coin does not turn the rest of it into change its owner can spend at once.
+        /// </summary>
+        [Fact]
+        public async Task ChangeMadeFromAYoungDeposit_WaitsAsTheDepositWould()
+        {
+            var prior = Globals.DepositMaturityHeight;
+            Globals.DepositMaturityHeight = 1;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var big = Pay(vault.Script, 2_000 * Btc);
+                var at = _btc.Mine(big);
+                await Report(at);
+                Assert.Equal(0M, BtcAttestBalance.DepositBtc(vault.Uid));
+
+                var spend = _btc.Mine(Pay(new[] { new OutPoint(big.GetHash(), 0) }, (Elsewhere(), 1 * Btc), (vault.Script, 1_999 * Btc - 10_000)));
+                await Report(spend);
+                var change = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(_btc.Block(spend).Transactions[1].GetHash().ToString(), 1))!;
+                Assert.True(change.VaultMade);
+                Assert.Equal(at + BtcDepositMaturity.MostRequired, change.SpendableFromBitcoinHeight);
+                Assert.Equal(at + BtcDepositMaturity.MostRequired, BtcDepositMaturity.SpendableFrom(change));
+                Assert.Equal(0M, BtcAttestBalance.DepositBtc(vault.Uid));                      // still waiting, as the deposit would
+                await InBlock(Transfer(vault.Uid, 1M), accepted: false, "Insufficient vBTC balance");
+            }
+            finally { Globals.DepositMaturityHeight = prior; }
+        }
+
         /// <summary>Every copy of a coin row carries every field: a field one of them leaves out is lost the first time the coin changes.</summary>
         [Fact]
         public void EveryCopyOfACoinRow_CarriesEveryField()
@@ -255,7 +285,7 @@ namespace VerifiedXCore.Tests
             {
                 Outpoint = "o", SmartContractUID = "v", ValueSats = 7, Status = VaultCoinStatus.Pinned, CreatedInHeight = 9, IsCoinbase = true,
                 SpentByTxid = "s", SpentInHeight = 11, PinnedToRef = "p", AlsoPinnedTo = new List<string> { "q" }, FreeOf = "f", ScriptHex = "h",
-                LastModifiedHeight = 13, CreditedAtVfxHeight = 15, VaultMade = true,
+                LastModifiedHeight = 13, CreditedAtVfxHeight = 15, VaultMade = true, SpendableFromBitcoinHeight = 17,
             };
             foreach (var (type, name) in new[] { (typeof(BtcAttestApply), "Clone"), (typeof(BtcWithdrawals), "Copy") })
             {
