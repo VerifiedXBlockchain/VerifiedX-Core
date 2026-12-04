@@ -52,6 +52,34 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         [Newtonsoft.Json.JsonIgnore]
         public SemaphoreSlim Gate { get; } = new(1, 1);
 
+        /// <summary>How many requests for this session's result are being answered at once, by the network they come from.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        private readonly ConcurrentDictionary<string, int> _resultAsks = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// How many requests for a session's result one network may have in flight: a coordinator asks once and waits for
+        /// the answer. Each request takes the session's <see cref="Gate"/> in turn, so more of them only stand in the way
+        /// of the share batch that takes it too.
+        /// </summary>
+        public const int MAX_RESULT_ASKS_PER_SOURCE = 2;
+
+        /// <summary>Takes a place among the result requests in flight from <paramref name="source"/>. False when it has none left.</summary>
+        public bool EnterResultAsk(string? source)
+        {
+            var taken = _resultAsks.AddOrUpdate(source ?? "", 1, (_, n) => n + 1);
+            if (taken <= MAX_RESULT_ASKS_PER_SOURCE) return true;
+            LeaveResultAsk(source);
+            return false;
+        }
+
+        /// <summary>Gives back the place <see cref="EnterResultAsk"/> took.</summary>
+        public void LeaveResultAsk(string? source)
+        {
+            var key = source ?? "";
+            if (_resultAsks.AddOrUpdate(key, 0, (_, n) => n - 1) <= 0)
+                _resultAsks.TryRemove(new KeyValuePair<string, int>(key, 0));
+        }
+
         /// <summary>The one-time key each of this validator's shares was sealed with, by recipient identifier (revealed only to settle that recipient's signed report).</summary>
         [Newtonsoft.Json.JsonIgnore]
         public ConcurrentDictionary<string, string> SealEphemerals { get; set; } = new();
