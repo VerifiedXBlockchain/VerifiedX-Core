@@ -149,7 +149,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// stays far below it. A source is an IPv4 address or an IPv6 /64.
     /// <para>
     /// A budget per source alone is no bound: a party holding many addresses (one IPv6 /48 is 65,536 /64s) gets one
-    /// for each (ChainSecurity #505). So a signature posted from the address its member is registered at is counted
+    /// for each. So a signature posted from the address its member is registered at is counted
     /// against that member alone, and every other caller's are also counted against one budget they share
     /// (<see cref="ChecksAMinuteFromOthers"/>). The checks a node makes a minute are then bounded by its signer set's
     /// size, whatever the number of callers. A member posting from another address only shares the others' budget,

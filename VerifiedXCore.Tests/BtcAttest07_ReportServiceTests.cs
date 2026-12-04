@@ -222,7 +222,7 @@ namespace VerifiedXCore.Tests
             }, IPAddress.Parse(caller)));
 
         /// <summary>
-        /// ChainSecurity #505 (VerifiedX-Issues#659): a budget per source is no bound for a party with many addresses
+        /// A budget per source is no bound for a party with many addresses
         /// (one IPv6 /48 holds 65,536 /64s). Callers that are not the named member at its registered address share one
         /// budget, so new addresses buy no more checks; a member posting from its own address keeps its budget.
         /// </summary>
