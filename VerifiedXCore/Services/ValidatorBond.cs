@@ -343,6 +343,32 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// <see cref="CeremonyEligible"/> with an exit mined in the block at <paramref name="height"/> itself not counted
+        /// against a validator: aged at that height, as <see cref="IsAged"/> judges it (so the validators a ceremony picks
+        /// for the next block are the ones it accepts), and not exited before it. A transaction judged in block validation
+        /// against the state before the block, and again at apply after the block's earlier transactions, then gets the
+        /// same answer both times. (The stake is held by the bond, so within a block only an exit changes who is eligible.)
+        /// </summary>
+        public static List<VBTCValidator> CeremonyEligibleBefore(IEnumerable<VBTCValidator> active, long height, LiteDatabase? db = null)
+        {
+            var funded = VBTCValidatorRegistry.FundedOnly(active);
+            return Active(height) ? funded.Where(v => AgedNotExitedBefore(Row(v.ValidatorAddress, db), height)).ToList() : funded;
+        }
+
+        /// <summary>
+        /// Aged at <paramref name="height"/>, and not exited by a block below it: an exit at the height itself does not count,
+        /// and neither does a registration or heartbeat after it in the same block, which closed that span into
+        /// <see cref="ValidatorBondRow.ClosedSpans"/> and started the age again.
+        /// </summary>
+        private static bool AgedNotExitedBefore(ValidatorBondRow? row, long height) =>
+            row != null
+            && ((!row.Released && AgedThrough(row.FundedSinceHeight, row.ExitHeight, height))
+                || (row.ClosedSpans?.Any(s => AgedThrough(s.FundedSinceHeight, s.ExitHeight, height)) ?? false));
+
+        private static bool AgedThrough(long fundedSinceHeight, long exitHeight, long height) =>
+            fundedSinceHeight != 0 && height - fundedSinceHeight >= CeremonyAgeBlocks && (exitHeight == 0 || exitHeight >= height);
+
+        /// <summary>
         /// The validators whose signatures count for the Bitcoin reports of the epoch that starts at
         /// <paramref name="height"/>, out of those given (the active set): holding the validator balance now and, from
         /// the bond height, with a stake locked for the minimum age (owner decision, 13 October 2026). A validator

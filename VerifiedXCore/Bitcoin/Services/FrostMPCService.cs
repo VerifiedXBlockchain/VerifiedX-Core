@@ -1135,6 +1135,10 @@ namespace VerifiedXCore.Bitcoin.Services
             return outcome;
         }
 
+        /// <summary>Where a holder ranks for Round 2 in a session: by the session id and its address, the same on every look.</summary>
+        internal static string SigningRank(string sessionId, string address) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(sessionId + "|" + address)));
+
         /// <summary>
         /// How many holders' answers let a phase go on without waiting for the rest. For a key the chain holds a row
         /// for: the ceremony's count, and never fewer than the key signs with (a share set smaller than that cannot be
@@ -1269,6 +1273,18 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 // Phase 3: Signing Round 2 - Signature shares
+                // For a key the chain records, exactly as many as it signs with go on to Round 2: every share is made over
+                // the whole commitment set, so each holder past that number only adds a way for the session to fail (and
+                // the commitments each is sent grow with the square of the set). They are ranked by the session id, new for
+                // every attempt, so which holders sign rotates and answering first buys no place. The rest are told the
+                // session is over below.
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) is { } signingKey
+                    && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(signingKey) is var signsWith && signsWith > 0
+                    && round1Nonces.Count > signsWith)
+                {
+                    var chosen = round1Nonces.Keys.OrderBy(a => SigningRank(sessionId, a), StringComparer.Ordinal).Take(signsWith).ToHashSet(StringComparer.Ordinal);
+                    round1Nonces = round1Nonces.Where(kv => chosen.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
+                }
                 var committed = asked.Where(v => round1Nonces.ContainsKey(v.ValidatorAddress)).ToList();
                 // A holder that took the start and is not in the commitment set is sent no Round 2: it is told the session
                 // is over, or the session it opened would keep one of this leader's places there until it lapsed.
@@ -1306,7 +1322,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // FIND-026 Fix: Pass scUID and ordered signer addresses for correct pubkey package lookup
                 // and FROST Identifier remapping
                 var signerAddresses = validators.Select(v => v.ValidatorAddress).ToList();
-                var (signingResult, aggCode, aggDetail, invalidShareHolders) = await AggregateSignature(sessionId, messageHash, scUID, signerAddresses, committed, threshold, round2Shares, round1Nonces, ceremonyId); // a package this node lacks is asked of the holders that answered
+                var (signingResult, aggCode, aggDetail, invalidShareHolders) = await AggregateSignature(sessionId, messageHash, scUID, signerAddresses, asked, threshold, round2Shares, round1Nonces, ceremonyId); // a package this node lacks is asked of every holder that took the start (it is public, and the more asked the likelier an answer)
                 if (signingResult != null)
                 {
                     LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=agg — ceremony completed successfully", "FrostMPCService.CoordinateSigningCeremony");

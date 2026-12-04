@@ -133,6 +133,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Signatures needed from a set of this size: two thirds, rounded up, and never fewer than <see cref="MinSigners"/>.</summary>
         public static int RequiredSignatures(int setSize) => Math.Max(MinSigners, (2 * setSize + 2) / 3);
+
+        /// <summary>
+        /// The most validators in one epoch's signer set (from <see cref="Globals.SignerSetCapHeight"/>). Every signature of
+        /// a full set (about 270 characters each), with the largest part a report can carry, fits in
+        /// <see cref="MaxReportTxBytes"/>: a report signed by the whole set can always be mined. Without a cap, above about
+        /// 1,200 signers even the two thirds required no longer fit beside a full part, and reporting stopped for good.
+        /// When more validators are eligible, the seats are drawn (<see cref="BtcAttestApply.DrawSeats"/>).
+        /// </summary>
+        public static int MaxSignerSet => MaxSignerSetOverride ?? 600;
+        internal static int? MaxSignerSetOverride;
     }
 
     public sealed class BtcReportSignature

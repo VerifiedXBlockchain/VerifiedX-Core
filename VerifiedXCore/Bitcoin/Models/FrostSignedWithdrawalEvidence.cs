@@ -25,6 +25,13 @@ namespace VerifiedXCore.Bitcoin.Models
         public long FirstSignedAt { get; set; }
         /// <summary>An operator confirmed that nothing signed for this withdrawal before exact spellings can still pay (see <see cref="NeedsOperatorRelease"/>).</summary>
         public bool OperatorReleased { get; set; }
+        /// <summary>
+        /// When this validator proved the transaction of this record can never confirm (one of its coins is spent by a
+        /// confirmed transaction) and cleared its pin; 0 while it has not. The pin is not made again from this record after
+        /// a restart: pins live in memory, and one made again was checked against Electrum every five minutes for nothing
+        ///. The record itself is kept: it still answers for the signing.
+        /// </summary>
+        public long PinReleasedAt { get; set; }
 
         public const string CollectionName = "rsrv_frost_signed_evidence";
 
@@ -202,6 +209,36 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public bool NeedsOperatorRelease(long? exactSince) =>
             !OperatorReleased && (FirstSignedAt == 0 || (exactSince.HasValue && FirstSignedAt < exactSince.Value));
+
+        /// <summary>
+        /// Notes, on this validator's records of <paramref name="btcTxId"/> for one payment of a vault (every record of the
+        /// payment when no transaction is named), that its pin was cleared on proof that the transaction can never confirm.
+        /// Returns how many records were marked.
+        /// </summary>
+        public static int NotePinReleased(string scUID, string withdrawalRequestHash, string? btcTxId)
+        {
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash)) return 0;
+            try
+            {
+                var c = Coll();
+                if (c == null) return 0;
+                var txid = (btcTxId ?? string.Empty).Trim();
+                var n = 0;
+                foreach (var r in c.Find(x => x.ScUID == scUID && x.WithdrawalRequestHash == withdrawalRequestHash).ToList())
+                {
+                    if (txid.Length > 0 && !string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (r.PinReleasedAt > 0) continue;
+                    r.PinReleasedAt = TimeUtil.GetTime();
+                    if (c.Update(r)) n++;
+                }
+                return n;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"FrostSignedWithdrawalEvidence.NotePinReleased failed for {scUID}/{withdrawalRequestHash}: {ex.Message}", "FrostSignedWithdrawalEvidence");
+                return 0;
+            }
+        }
 
         /// <summary>Marks every record this validator holds for one payment as released by its operator; returns how many.</summary>
         public static int ReleaseByOperator(string scUID, string reference)

@@ -436,6 +436,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         ErrorLogUtility.LogError($"Withdrawal {row.Ref} on {row.SmartContractUID} is paid by its earlier transaction {spend.Txid}, voided before by a spend Bitcoin no longer contains; its other transactions are given up.",
                             "BtcWithdrawals.ShownWithoutAHolder()");
+                        // Held by its payment's coins as a settlement through them is, so that a rewind dropping this
+                        // transaction too opens it again (from ShownPaymentHoldsItsCoinsHeight; before it, it stayed settled).
+                        if (vfxHeight >= Globals.ShownPaymentHoldsItsCoinsHeight)
+                            HoldItsPaymentsCoins(row, spend.Txid, pin.Inputs, db);
                         Settle(row, spend.Txid, report, vfxHeight, db);
                         continue;
                     }
@@ -806,6 +810,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
+            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade,
         };
     }
 }
