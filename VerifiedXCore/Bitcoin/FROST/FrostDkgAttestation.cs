@@ -159,6 +159,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                 ? null : "The participants' constant terms do not sum to the vault's group key: they do not hold it.";
         }
 
+        /// <summary>
+        /// Whether one participant's possession proof stands for this vault: its constant term is a point and its signature
+        /// is the term's over this vault's possession message (the per-participant part of <see cref="KeyPossessionRefusal"/>).
+        /// </summary>
+        public static bool PossessionProofHolds(Round1Proof? round1, string contractUid, string owner, string groupPublicKey) =>
+            round1 != null && PossessionSignatureHolds(round1, PossessionMessage(contractUid, owner, groupPublicKey), out _);
+
+        /// <summary>
+        /// Whether a creation judged in the next block must show that its participants hold its key: an S3C vault's, from
+        /// the rules' height (as <see cref="CeremonyResultError"/> and block validation ask it).
+        /// </summary>
+        public static bool PossessionRequiredAtTip(bool isS3C, string? rekeyOf) =>
+            isS3C && string.IsNullOrEmpty(rekeyOf) && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight;
+
         private static bool PossessionSignatureHolds(Round1Proof round1, byte[] message, out NBitcoin.Secp256k1.ECPubKey? term)
         {
             term = null;

@@ -527,7 +527,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Results: every participant must have finished with the same key and attested it.
                 progressCallback?.Invoke(3, 85);
-                attempt.Result = await AggregateDKGResult(sessionId, contractUid, validators, threshold, leaderAddress, attempt.Failed, rekeyOf);
+                attempt.Result = await AggregateDKGResult(sessionId, contractUid, validators, threshold, leaderAddress, attempt.Failed, rekeyOf,
+                    requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments);
                 if (attempt.Result == null)
                     await AbortDkgAttempt(sessionId, leaderAddress, validators, preSignedAuth);
                 if (attempt.Result == null)
@@ -980,15 +981,23 @@ namespace VerifiedXCore.Bitcoin.Services
         /// key and to have returned a valid attestation (NEW-26 consensus); participants that did not finish, report a
         /// different key than the majority, or attest invalidly are added to <paramref name="failed"/> and no result is
         /// returned. The Taproot address must be the group key's (FrostDkgAttestation.DeriveTaprootAddress).
+        ///
+        /// Where the vault's creation must show that its participants hold the key (<paramref name="requirePossession"/>:
+        /// FrostDkgAttestation.PossessionRequiredAtTip), each participant's possession proof is checked as it is collected,
+        /// the way block validation will check it: a participant that returned none, one that does not verify for this
+        /// vault, or one for another constant term than its own Round 1 commitment's is added to
+        /// <paramref name="failed"/>. Stored unchecked, one such proof failed the vault's creation with nobody named.
         /// </summary>
-        private static async Task<FrostDKGResult?> AggregateDKGResult(
+        internal static async Task<FrostDKGResult?> AggregateDKGResult(
             string sessionId,
             string contractUid,
             List<VBTCValidator> validators,
             int threshold,
             string leaderAddress,
             Dictionary<string, string> failed,
-            string? rekeyOf = null)
+            string? rekeyOf = null,
+            bool requirePossession = false,
+            IReadOnlyDictionary<string, string>? round1Commitments = null)
         {
             LogUtility.Log($"[FROST MPC] Collecting DKG results from {validators.Count} validators...", "FrostMPCService.AggregateDKGResult");
 
@@ -1045,6 +1054,17 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var r in results.Where(r => !failed.ContainsKey(r.Key) && r.Value.KeyPackageHash != keyPackageHashOfAll))
                 failed[r.Key] = "finished with a different public key package (it was given other commitments)";
 
+            // A possession proof is judged per participant, against the key the majority finished with. Where the
+            // creation needs none, a proof that does not hold is left out, as a missing one is.
+            foreach (var v in validators.Where(v => !failed.ContainsKey(v.ValidatorAddress)))
+            {
+                var refusal = PossessionProofRefusal(possession.TryGetValue(v.ValidatorAddress, out var held) ? held : null, contractUid, leaderAddress, groupPublicKey,
+                    round1Commitments != null && round1Commitments.TryGetValue(v.ValidatorAddress, out var commitment) ? commitment : null);
+                if (refusal == null) continue;
+                possession.TryRemove(v.ValidatorAddress, out _);
+                if (requirePossession) failed[v.ValidatorAddress] = refusal;
+            }
+
             // NEW-26: the address must be the group key's Taproot address (consensus derives it the same way).
             try
             {
@@ -1084,6 +1104,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // participants hold the key (consensus asks it of an S3C vault; rounds 11-12). A re-key's proof needs none.
             var round1Proofs = rekeyOf == null && participants.All(p => possession.ContainsKey(p))
                 ? participants.ToDictionary(p => p, p => possession[p], StringComparer.Ordinal) : null;
+            // Every proof holds on its own; together they must be the group key's, as block validation will ask.
+            if (requirePossession && FrostDkgAttestation.KeyPossessionRefusal(new FrostDkgAttestation.Proof { Round1Proofs = round1Proofs }, participants, groupPublicKey, contractUid, leaderAddress) is { } possessionRefusal)
+            {
+                ErrorLogUtility.LogError($"FROST DKG: the participants' possession proofs for {contractUid} do not stand together: {possessionRefusal}", "FrostMPCService.AggregateDKGResult");
+                return null;
+            }
             var dkgProof = FrostDkgAttestation.BuildProof(contractUid, groupPublicKey, taprootAddress, leaderAddress, signingThreshold, participants, attestations, keyPackageHashOfAll, round1Proofs);
             LogUtility.Log($"[FROST MPC] DKG aggregation complete. GroupPubKey: {groupPublicKey.Substring(0, 16)}..., Address: {taprootAddress}",
                 "FrostMPCService.AggregateDKGResult");
@@ -1099,6 +1125,24 @@ namespace VerifiedXCore.Bitcoin.Services
                 ParticipantAddresses = validators.Select(v => v.ValidatorAddress).ToList(),
                 Threshold = threshold
             };
+        }
+
+        /// <summary>
+        /// Why one participant's possession proof does not stand for this vault, or null: it is there, its signature is its
+        /// constant term's over this vault's possession message, and the term is the first coefficient of the Round 1
+        /// commitment the participant gave this ceremony (when the coordinator holds it).
+        /// </summary>
+        internal static string? PossessionProofRefusal(FrostDkgAttestation.Round1Proof? proof, string contractUid, string owner, string groupPublicKey, string? round1Commitment)
+        {
+            if (proof == null)
+                return "returned no proof that it holds its part of the key";
+            if (!FrostDkgAttestation.PossessionProofHolds(proof, contractUid, owner, groupPublicKey))
+                return "returned a proof of holding its part of the key that does not verify for this vault";
+            if (round1Commitment == null) return null;
+            string? term = null;
+            try { term = (JObject.Parse(round1Commitment)["commitment"] as JArray)?[0]?.Value<string>(); } catch { }
+            return string.Equals(term, proof.ConstantTerm, StringComparison.OrdinalIgnoreCase) ? null
+                : "returned a proof of holding a key part that is not the one its Round 1 commitment names";
         }
 
         #endregion
