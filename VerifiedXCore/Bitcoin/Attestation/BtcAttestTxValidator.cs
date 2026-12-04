@@ -98,7 +98,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // timestamp: anyone can wrap a report waiting to be mined anew, and each copy's signatures cost a check.
                     if (admission && CopyInMempool(tx, report.Hash(), height))
                         return (false, "This Bitcoin report is already in the mempool.");
-                    var outcome = BtcReportVerifier.Verify(report, height);
+                    var outcome = BtcReportVerifier.Verify(report, height, tx.Timestamp);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin report refused: {outcome.Error}");
                     if (admission) DropOtherCopies(tx, outcome.ReportHash);
@@ -114,7 +114,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // cost a full check of its signatures and up to 500 headers.
                     if (admission && CopyInMempool(tx, rewind.Hash(), height))
                         return (false, "This Bitcoin rewind is already in the mempool.");
-                    var outcome = BtcReportVerifier.VerifyRewind(rewind, height);
+                    var outcome = BtcReportVerifier.VerifyRewind(rewind, height, tx.Timestamp);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin rewind refused: {outcome.Error}");
                     if (admission) DropOtherCopies(tx, outcome.ReportHash);
@@ -127,7 +127,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var refusal = BtcVaultKeys.Refusal(rekey, height, out _);
                     if (refusal != null)
                         return (false, $"Re-key refused: {refusal}");
-                    if (admission && RekeyInMempool(rekey.ContractUID, tx.Hash))
+                    if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
                         return (false, "A re-key of this vault is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
@@ -225,14 +225,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Whether a re-key of this vault (any one: several leaders may have finished a ceremony) is already waiting in
         /// this node's mempool. The first kept is the one mined; a later one would be refused in its block anyway.
+        /// A held one counts only while it is still valid at <paramref name="height"/> (the height it would be mined
+        /// at): one that became invalid while it waited cannot be mined, and must not hold a good one out.
         /// </summary>
-        public static bool RekeyInMempool(string vaultUid, string? exceptHash = null)
+        public static bool RekeyInMempool(string vaultUid, long height, string? exceptHash = null)
         {
             try
             {
                 foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY).ToList())
                     if (held.Hash != exceptHash && BtcRekey.TryParse(held.Data, out var other, out _) && other != null
-                        && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal))
+                        && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal)
+                        && BtcVaultKeys.Refusal(other, height, out _) == null)
                         return true;
             }
             catch { }

@@ -330,7 +330,12 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                     var headers = await source.GetHeadersAsync(locator, timeout.Token);
                     if (headers == null)
                     {
-                        if (IsPeer(source)) Drop(source, "no answer to a header request", TimeSpan.FromMinutes(10));
+                        if (IsPeer(source))
+                        {
+                            // A peer that broke the protocol is avoided as one serving headers that are not Bitcoin.
+                            if (source.Offence is { } offence) Drop(source, offence, TimeSpan.FromHours(6));
+                            else Drop(source, "no answer to a header request", TimeSpan.FromMinutes(10));
+                        }
                         // A validator that does not answer, or answers with more than an answer holds, is not asked
                         // again for ten minutes (it may only be restarting).
                         else if (fromValidators.Contains(source)) _avoidUntil[source.Name] = DateTime.UtcNow + TimeSpan.FromMinutes(10);

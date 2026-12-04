@@ -79,7 +79,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var holdsTurn = string.Equals(TurnHolder(key, tipHeight, eligible), me, StringComparison.Ordinal);
                     var window = (tipHeight - key.RekeyDueSinceVfxHeight) / TurnBlocks;
                     if (!holdsTurn && tipHeight < key.RekeyDueSinceVfxHeight + (long)Turn(key, me, eligible) * TurnBlocks) continue;
-                    if (BtcAttestTxValidator.RekeyInMempool(key.SmartContractUID)) continue;
+                    if (BtcAttestTxValidator.RekeyInMempool(key.SmartContractUID, tipHeight + 1)) continue;
                     if (holdsTurn ? TurnAttempts.TryGetValue(key.ScriptHex, out var tried) && tried == window
                                   : Attempts.TryGetValue(key.ScriptHex, out var at) && DateTime.UtcNow - at < TimeSpan.FromMinutes(30)) continue;
                     Attempts[key.ScriptHex] = DateTime.UtcNow;
