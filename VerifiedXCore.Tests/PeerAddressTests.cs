@@ -198,19 +198,113 @@ namespace VerifiedXCore.Tests
 
         // ── The rule ─────────────────────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// Runs as a node does: the test assembly lets its made-up peers have addresses on this machine and on private
+        /// networks (TestPeerAddresses), and the tests of the rule itself turn that off.
+        /// </summary>
+        private static async Task AsANodeJudgesIt(Func<Task> test)
+        {
+            var prior = InputValidationHelper.PeersOnLocalAddressesForTests;
+            InputValidationHelper.PeersOnLocalAddressesForTests = false;
+            try { await test(); }
+            finally { InputValidationHelper.PeersOnLocalAddressesForTests = prior; }
+        }
+
+        private static void AsANodeJudgesIt(Action test) => AsANodeJudgesIt(() => { test(); return Task.CompletedTask; }).GetAwaiter().GetResult();
+
         [Theory]
         [InlineData("203.0.113.9", "203.0.113.9")]
-        [InlineData("10.0.0.1", "10.0.0.1")]
-        [InlineData("127.0.0.1", "127.0.0.1")]
+        [InlineData("8.8.8.8", "8.8.8.8")]
+        [InlineData("172.15.255.255", "172.15.255.255")]   // just outside 172.16.0.0/12
+        [InlineData("172.32.0.1", "172.32.0.1")]
+        [InlineData("169.253.1.1", "169.253.1.1")]
+        [InlineData("223.255.255.254", "223.255.255.254")]
         [InlineData("::ffff:203.0.113.9", "203.0.113.9")]
         [InlineData("3405803785", "203.0.113.9")]
         [InlineData("0xcb.0.113.9", "203.0.113.9")]
-        public void AnIPv4Address_IsAPeerAddress_ReadInDottedForm(string address, string dotted)
+        public void APublicIPv4Address_IsAPeerAddress_ReadInDottedForm(string address, string dotted) => AsANodeJudgesIt(() =>
         {
             Assert.True(InputValidationHelper.IsPeerIPAddress(address));
             Assert.True(InputValidationHelper.TryGetPeerIP(address, out var ip));
             Assert.Equal(dotted, ip);
+        });
+
+        /// <summary>
+        /// A peer's address is where this node sends its attestation and membership requests. One that names this
+        /// machine or a host on its own network is not a peer's: loopback, private, link-local, unspecified, multicast
+        /// and reserved addresses are refused, however they are written.
+        /// </summary>
+        [Theory]
+        [InlineData("127.0.0.1")]
+        [InlineData("127.255.255.254")]
+        [InlineData("::ffff:127.0.0.1")]
+        [InlineData("2130706433")]          // 127.0.0.1 as one number
+        [InlineData("0x7f.0.0.1")]
+        [InlineData("10.0.0.1")]
+        [InlineData("10.255.255.255")]
+        [InlineData("::ffff:10.0.0.3")]
+        [InlineData("167772163")]           // 10.0.0.3 as one number
+        [InlineData("172.16.0.1")]
+        [InlineData("172.31.255.255")]
+        [InlineData("192.168.0.1")]
+        [InlineData("192.168.255.255")]
+        [InlineData("169.254.0.1")]
+        [InlineData("169.254.169.254")]
+        [InlineData("0.0.0.0")]
+        [InlineData("0.1.2.3")]
+        [InlineData("224.0.0.1")]
+        [InlineData("239.255.255.255")]
+        [InlineData("240.0.0.1")]
+        [InlineData("255.255.255.255")]
+        public void AnAddressOfThisMachineOrItsOwnNetwork_IsNotAPeerAddress(string address) => AsANodeJudgesIt(() =>
+        {
+            Assert.False(InputValidationHelper.IsPeerIPAddress(address));
+            Assert.False(InputValidationHelper.TryGetPeerIP(address, out var ip));
+            Assert.Equal("", ip);
+        });
+
+        [Fact]
+        public void TheSwitchThatLetsLocalPeersThrough_IsOffOnANode_AndOnOnlyForTheTestAssembly()
+        {
+            Assert.True(InputValidationHelper.PeersOnLocalAddressesForTests); // set by TestPeerAddresses for the made-up peers of other tests
+            var declared = typeof(InputValidationHelper).GetField(nameof(InputValidationHelper.PeersOnLocalAddressesForTests), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.True(declared.IsAssembly);  // nothing outside the node and its tests can set it
         }
+
+        /// <summary>A promotion that lists a caster at this machine, or on its network, is refused whole: nothing is sent there.</summary>
+        [Theory]
+        [InlineData("127.0.0.1")]
+        [InlineData("::ffff:127.0.0.1")]
+        [InlineData("10.0.0.3")]
+        [InlineData("192.168.1.20")]
+        [InlineData("169.254.169.254")]
+        [InlineData("0.0.0.0")]
+        public Task APromotionWhoseListHoldsAnAddressOfThisMachineOrItsNetwork_IsRefused_AndNothingIsSentThere(string address) => AsANodeJudgesIt(async () =>
+        {
+            Globals.ValAPIPort = _listener.Port; // a request to 127.0.0.1 would reach the listener
+            var before = Globals.BlockCasters;
+            var promotion = PromotionFromB(Member(_b, "203.0.113.2"), Member(_me, "203.0.113.1"), Member(_c, address));
+
+            var answer = await CasterDiscoveryService.HandlePromotion(promotion);
+
+            Assert.Contains("not an IP address", answer);
+            Assert.Same(before, Globals.BlockCasters);
+            Assert.False(Globals.IsBlockCaster);
+            Assert.False(await _listener.SawARequest(500));
+        });
+
+        [Fact]
+        public void AnEntryForTheLiveList_AtThisMachineOrOnItsNetwork_IsRefused_AndAPublicOneAdded() => AsANodeJudgesIt(() =>
+        {
+            Globals.BlockCasters = new ConcurrentBag<Peers>();
+
+            foreach (var local in new[] { "127.0.0.1", "::ffff:127.0.0.1", "10.0.0.3", "172.16.4.4", "192.168.1.20", "169.254.1.1", "0.0.0.0", "224.0.0.1" })
+                Assert.False(CasterDiscoveryService.AddBlockCasterIfRoomAndUnique(new Peers { ValidatorAddress = _c.Address, PeerIP = local }), local);
+            Assert.Empty(Globals.BlockCasters);
+
+            Assert.True(CasterDiscoveryService.AddBlockCasterIfRoomAndUnique(new Peers { ValidatorAddress = _c.Address, PeerIP = "::ffff:203.0.113.3" }));
+            Assert.Equal("203.0.113.3", Globals.BlockCasters.Single().PeerIP);
+        });
 
         [Theory]
         [InlineData(null)]

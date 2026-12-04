@@ -701,9 +701,13 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>
         /// Reads the address another node gave for a caster or validator: true, with <paramref name="ip"/> in dotted
-        /// form, when the text is an IPv4 address and nothing else once a leading "::ffff:" is dropped. The address is
-        /// written between "http://" and the port of the requests this node sends that peer, so a host name, a port, a
-        /// path or any other text is not one this node stores or dials. An address read from a connection reads as itself.
+        /// form, when the text is an IPv4 address and nothing else once a leading "::ffff:" is dropped, and the address
+        /// is a public one (<see cref="ValidateValidatorIPAddress"/>, the rule a validator's liveness check already
+        /// holds its address to): never this machine, a private or link-local network, or an unspecified, multicast or
+        /// reserved address. The address is written between "http://" and the port of the requests this node sends that
+        /// peer, so a host name, a port, a path or any other text is not one this node stores or dials, and neither is
+        /// an address that would send those requests to this node's own services or to a host on its own network.
+        /// The same on every network. An address read from a connection reads as itself.
         /// </summary>
         public static bool TryGetPeerIP(string? peerIP, out string ip)
         {
@@ -717,8 +721,17 @@ namespace VerifiedXCore.Utilities
                 return false;
             }
             ip = parsed.ToString();
-            return true;
+            if (PeersOnLocalAddressesForTests || ValidateValidatorIPAddress(ip, out _))
+                return true;
+            ip = "";
+            return false;
         }
+
+        /// <summary>
+        /// Tests only: a peer's address may also be this machine or a private network. Tests give made-up casters and
+        /// validators such addresses, and some listen on this machine as one.
+        /// </summary>
+        internal static bool PeersOnLocalAddressesForTests;
 
         /// <summary>Whether <see cref="TryGetPeerIP"/> reads the text as an address.</summary>
         public static bool IsPeerIPAddress(string? peerIP) => TryGetPeerIP(peerIP, out _);
