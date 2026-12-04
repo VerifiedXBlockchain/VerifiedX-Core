@@ -109,6 +109,179 @@ namespace VerifiedXCore.Tests
 
         // ── Deposits and spends ─────────────────────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// Bitcoin Core refuses a header below version 4 and one timed more than two hours ahead of its clock. The header
+        /// rules a report is judged by left both out, so signers with some hashpower could time headers ahead before a
+        /// retarget. From BtcHeaderLimitsHeight a report's headers meet both, the time read against the report
+        /// transaction's own time; below the height they are judged as before.
+        /// </summary>
+        [Fact]
+        public async Task AHeaderBelowVersion4_IsRefused_FromItsHeight()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            _btc.Version = 3;
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.Version = 0x20000000;
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                await Refused(Signed(Forward(at)), H1 + 2, $"header at {at} has version 3; Bitcoin requires 4 or more");
+                Assert.False((await TransactionValidatorService.VerifyTX(Signed(Forward(at)))).Item1);
+                Globals.BtcHeaderLimitsHeight = H1 + 3;
+                await Accepted(Signed(Forward(at)), H1 + 2);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
+        /// <summary>With the rule in force, an honest report (headers of version 4 and up, timed before it) is accepted.</summary>
+        [Fact]
+        public async Task WithTheHeaderLimitsInForce_AnHonestReportIsAccepted()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                var tx = Signed(Forward(at));
+                await Accepted(tx, H1 + 2);
+                Assert.True((await TransactionValidatorService.VerifyTX(tx)).Item1);
+                await Apply(H1 + 2, tx);
+                Assert.Equal(50_000, BtcAttestStore.Total(vault.Uid).HeldSats);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
+        /// <summary>The two limits at their edges: version 4 is taken and 3 is not; two hours after the report's time is taken, a second more is not.</summary>
+        [Fact]
+        public void TheHeaderLimits_AtTheirEdges()
+        {
+            var header = _btc.Header(_btc.Tip);
+            Assert.True(header.Version >= BtcChainRules.MinVersion);
+            Assert.Null(BtcChainRules.LimitsRefusal(header, _btc.Tip, header.Time - VerifiedXCore.Bitcoin.Attestation.Net.BtcHeaderChain.MaxFutureSeconds));
+            Assert.Contains("more than two hours after", BtcChainRules.LimitsRefusal(header, _btc.Tip, header.Time - VerifiedXCore.Bitcoin.Attestation.Net.BtcHeaderChain.MaxFutureSeconds - 1));
+
+            _btc.Version = 4;
+            _btc.MineEmpty(1);
+            Assert.Null(BtcChainRules.LimitsRefusal(_btc.Header(_btc.Tip), _btc.Tip, _btc.Header(_btc.Tip).Time));
+            _btc.Version = 3;
+            _btc.MineEmpty(1);
+            Assert.Contains("has version 3", BtcChainRules.LimitsRefusal(_btc.Header(_btc.Tip), _btc.Tip, _btc.Header(_btc.Tip).Time));
+        }
+
+        [Fact]
+        public async Task AHeaderTimedMoreThanTwoHoursAfterTheReport_IsRefused_FromItsHeight()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.Skip((uint)(VerifiedXCore.Utilities.TimeUtil.GetTime() - _btc.Header(at).Time) + 3 * 3600); // the next headers are timed three hours from now
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                await Refused(Signed(Forward(at)), H1 + 2, "more than two hours after the report's own time");
+                Globals.BtcHeaderLimitsHeight = H1 + 3;
+                await Accepted(Signed(Forward(at)), H1 + 2);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
+        /// <summary>
+        /// A report proves a transaction is in a buried block, not that the block is valid. A block with real work and a
+        /// transaction Bitcoin refuses on its own could pay a vault any amount, and the vault's total could pass what a
+        /// long holds. From BtcTxMoneyRangeHeight a reported transaction must pass Bitcoin's own transaction rules, and no
+        /// vault may hold more than 21 million BTC; the light client does not hold such a block, so it is never reported.
+        /// </summary>
+        [Fact]
+        public async Task ATransactionBitcoinRefusesOnItsOwn_CreditsNothing_AndNoVaultHoldsMoreThanCanExist()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var prior = Globals.BtcTxMoneyRangeHeight;
+            try
+            {
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+                var tooMuch = _btc.Mine(Pay(vault.Script, BtcTxRules.MaxMoney + 1));
+                var together = _btc.Mine(Pay(null, (vault.Script, BtcTxRules.MaxMoney), (Elsewhere(), 1)));
+                var spentTwice = new OutPoint(new uint256(RandomUtils.GetBytes(32)), 0);
+                var twice = _btc.Mine(Pay(new[] { spentTwice, spentTwice }, (vault.Script, 50_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+
+                await Refused(Signed(Forward(tooMuch)), H1 + 2, "is not valid Bitcoin: an output pays more than");
+                await Refused(Signed(Forward(together)), H1 + 2, "is not valid Bitcoin: the outputs together pay more than");
+                await Refused(Signed(Forward(twice)), H1 + 2, "is not valid Bitcoin: the transaction spends one coin twice");
+                Assert.False((await TransactionValidatorService.VerifyTX(Signed(Forward(tooMuch)))).Item1);
+                // The light client does not hold these blocks, so no validator builds their reports.
+                foreach (var block in new[] { tooMuch, together, twice })
+                    Assert.Contains("is not valid Bitcoin", VerifiedXCore.Bitcoin.Attestation.Net.BtcBlockCheck.Verify(_btc.Block(block), _btc.Header(block), Network.Main));
+                Assert.Equal(0, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                // Below the height, judged as before: the amount was credited as it came.
+                Globals.BtcTxMoneyRangeHeight = H1 + 3;
+                await Accepted(Signed(Forward(tooMuch)), H1 + 2);
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+
+                // Every coin within the rules, but together more than can exist in one vault.
+                var allTx = Pay(vault.Script, BtcTxRules.MaxMoney);
+                var all = _btc.Mine(allTx);
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 2, Signed(Forward(all)));
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+                var oneMore = _btc.Mine(Pay(vault.Script, 1));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Refused(Signed(Forward(oneMore)), H1 + 3, $"would hold more than {BtcTxRules.MaxMoney} satoshis");
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                // What it holds is followed through the report: spending all of it and paying the change back counts once.
+                var toItself = _btc.Mine(Pay(new[] { new OutPoint(allTx.GetHash(), 0) }, (vault.Script, BtcTxRules.MaxMoney - 1_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Accepted(Signed(Forward(toItself)), H1 + 3);
+            }
+            finally { Globals.BtcTxMoneyRangeHeight = prior; }
+        }
+
+        /// <summary>
+        /// A coin frozen by a spend too large to carry already counts for nothing in what its vault holds. A transaction
+        /// spending it again (in a block Bitcoin refuses) and paying the vault frees no room: the bound follows each coin as
+        /// applying does, and does not take the frozen coin off a second time.
+        /// </summary>
+        [Fact]
+        public async Task SpendingAFrozenCoinAgain_FreesNoRoomUnderTheBound()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var prior = Globals.BtcTxMoneyRangeHeight;
+            try
+            {
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+                var coin = Pay(vault.Script, 1_000_000);
+                var at = _btc.Mine(coin);
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 2, Signed(Forward(at)));
+                var tooLarge = _btc.Mine(Pay(new[] { new OutPoint(coin.GetHash(), 0) }, Enumerable.Range(0, 3_300).Select(_ => (Elsewhere(), 1_000L)).ToArray()));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 3, Signed(Forward(tooLarge)));
+                Assert.Equal(VaultCoinStatus.Frozen, BtcAttestStore.Coin(Outpoint(coin, 0))!.Status);
+                var full = _btc.Mine(Pay(vault.Script, BtcTxRules.MaxMoney));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 4, Signed(Forward(full)));
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                var again = _btc.Mine(Pay(new[] { new OutPoint(coin.GetHash(), 0) }, (vault.Script, 1_000_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Refused(Signed(Forward(again)), H1 + 5, $"would hold more than {BtcTxRules.MaxMoney} satoshis");
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+            }
+            finally { Globals.BtcTxMoneyRangeHeight = prior; }
+        }
+
         [Fact]
         public async Task ADeposit_IsCounted_OnceItsBlockIsProvenAndBuried()
         {

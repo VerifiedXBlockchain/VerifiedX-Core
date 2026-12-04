@@ -77,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// </summary>
     public static class BtcReportVerifier
     {
-        public static BtcReportOutcome Verify(BtcReport report, long vfxHeight, LiteDatabase? db = null)
+        public static BtcReportOutcome Verify(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null)
         {
             db ??= BtcAttestStore.Db;
             if (report == null) return BtcReportOutcome.Fail("no report");
@@ -164,7 +164,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!BtcHeader.TryParse(hex, out var header) || header == null || !string.Equals(header.Hex, hex, StringComparison.Ordinal))
                     return BtcReportOutcome.Fail("a header is not 80 bytes of lowercase hex");
                 height++;
-                var reason = rules.Validate(header, height, Lookup);
+                var reason = rules.Validate(header, height, Lookup)
+                    ?? (vfxHeight >= Globals.BtcHeaderLimitsHeight ? BtcChainRules.LimitsRefusal(header, height, reportTime) : null);
                 if (reason != null) return BtcReportOutcome.Fail(reason);
                 accepted[height] = header;
                 newHeaders.Add((height, header));
@@ -291,6 +292,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var inclusion = BtcTxInclusion.Verify(blockHeader, ev.TxHex, ev.Position, ev.Branch, depth, out var tx, out var id);
                 if (inclusion != null) return BtcReportOutcome.Fail($"event at position {ev.Position}: {inclusion}");
                 var txid = id!;
+                // A transaction Bitcoin refuses on its own sits only in a block Bitcoin refuses, however much work is on it.
+                if (vfxHeight >= Globals.BtcTxMoneyRangeHeight && BtcTxRules.Refusal(tx!) is { } refused)
+                    return BtcReportOutcome.Fail($"transaction {txid} is not valid Bitcoin: {refused}");
                 var isCoinbase = tx!.IsCoinBase;
                 if (isCoinbase != (ev.Position == 0)) return BtcReportOutcome.Fail("only the transaction at position 0 is a coinbase");
                 var spends = isCoinbase ? new List<string>() : tx.Inputs.Select(i => BtcAttestStore.OutpointKey(i.PrevOut.Hash.ToString(), i.PrevOut.N)).ToList();
@@ -299,6 +303,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var added = DeriveEffects(txid, isCoinbase, spends, outputs, block, scopedVault?.SmartContractUID, overlay, effects, db, ev.TxHex);
                 if (added == 0)
                     return BtcReportOutcome.Fail($"transaction {txid} touches no vault coin{(scopedVault != null ? " of " + scopedVault.SmartContractUID : "")}; a report carries only transactions that do");
+            }
+
+            // No vault holds more than can exist: its totals stay within a long, and no credit is unbounded. What it holds is
+            // followed through the effects in order, so a payment that spends its coins and returns change counts once.
+            if (vfxHeight >= Globals.BtcTxMoneyRangeHeight)
+            {
+                var held = new Dictionary<string, long>(StringComparer.Ordinal);
+                var status = new Dictionary<string, VaultCoinStatus?>(StringComparer.Ordinal); // each coin as this report leaves it so far
+                foreach (var effect in effects)
+                {
+                    if (!held.TryGetValue(effect.SmartContractUID, out var sats)) sats = BtcAttestStore.Total(effect.SmartContractUID, db).HeldSats;
+                    // As applying moves the totals (SaveCoin): a new coin counts; a spent or frozen one stops counting only if
+                    // it counted (unspent or pinned), not when it was frozen already. Each is at most MaxMoney, so no step overflows.
+                    if (effect.IsSpend || effect.IsFreeze)
+                    {
+                        var before = status.TryGetValue(effect.Outpoint, out var touched) ? touched : BtcAttestStore.Coin(effect.Outpoint, db)?.Status;
+                        if (before is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned) sats -= effect.Sats;
+                        status[effect.Outpoint] = effect.IsSpend ? VaultCoinStatus.Spent : VaultCoinStatus.Frozen;
+                    }
+                    else
+                    {
+                        sats += effect.Sats;
+                        status[effect.Outpoint] = VaultCoinStatus.Unspent;
+                    }
+                    if (sats > BtcTxRules.MaxMoney) return BtcReportOutcome.Fail($"vault {effect.SmartContractUID} would hold more than {BtcTxRules.MaxMoney} satoshis");
+                    held[effect.SmartContractUID] = sats;
+                }
             }
 
             return new BtcReportOutcome
@@ -316,7 +347,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// replacing branch carries more work than the one it replaces, and two thirds of the epoch's signers say this
         /// is the branch to follow. It carries no events; the new branch's blocks are reported afterwards like any others.
         /// </summary>
-        public static BtcReportOutcome VerifyRewind(BtcReport report, long vfxHeight, LiteDatabase? db = null)
+        public static BtcReportOutcome VerifyRewind(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null)
         {
             db ??= BtcAttestStore.Db;
             if (report == null) return BtcReportOutcome.Fail("no rewind");
@@ -355,7 +386,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!BtcHeader.TryParse(hex, out var header) || header == null || !string.Equals(header.Hex, hex, StringComparison.Ordinal))
                     return BtcReportOutcome.Fail("a header is not 80 bytes of lowercase hex");
                 height++;
-                var reason = rules.Validate(header, height, Lookup);
+                var reason = rules.Validate(header, height, Lookup)
+                    ?? (vfxHeight >= Globals.BtcHeaderLimitsHeight ? BtcChainRules.LimitsRefusal(header, height, reportTime) : null);
                 if (reason != null) return BtcReportOutcome.Fail(reason);
                 accepted[height] = header;
                 newHeaders.Add((height, header));
