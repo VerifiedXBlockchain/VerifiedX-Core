@@ -673,6 +673,15 @@ namespace VerifiedXCore
         public const long ReplacementRealSizeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a block certificate is judged by at most one entry for each committee member, and only until enough
+        /// have verified (ConsensusCertificateVerifier.CountAttestations), in block validation and in fork choice: a certificate
+        /// padded with entries for a member cost one signature check each.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CertificateCheckBoundHeight = long.MaxValue;
+        public const long CertificateCheckBoundTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height the remaining rules and state steps that read a transaction's Data through JObject keep date-shaped
         /// text as the text it is (ConsensusData.ParseObjectNoDates): JObject.Parse read an ISO 8601 date with an offset in the
         /// node's own time zone, so nodes in different time zones could judge one block differently.
