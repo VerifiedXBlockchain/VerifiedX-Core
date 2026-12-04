@@ -499,6 +499,9 @@ namespace VerifiedXCore.Services
 
             public CasterMembershipRecord Build(int rung, IReadOnlyList<string>? replaced = null) => Epoch.Build(Prev, rung, EffectiveFor(rung), replaced);
 
+            /// <summary>How long rung <paramref name="rung"/> has been open by this node's stall clock (<see cref="ClockRungAt"/>).</summary>
+            public long SecondsOpen(int rung) => TipAgeSeconds - (ElectSeconds + RungSeconds * (IsRotation ? rung - 1L : rung));
+
             /// <summary>Whether rung <paramref name="rung"/> of this election is under scheme 2.</summary>
             public bool ReplacesUnreachable(int rung) => VreeElection.ReplacesUnreachable(EffectiveFor(Math.Max(rung, 0)));
         }

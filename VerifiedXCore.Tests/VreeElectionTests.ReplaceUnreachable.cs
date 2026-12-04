@@ -204,28 +204,21 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Electors see one member down; about half of them also see a second. Each elector signs one record a rung, so two
-        /// collectors proposing the two lists could split the signatures and seat nobody. The collector first asks the
-        /// electors what they found down and proposes only what enough of them found to ratify, so the rung is seated with
-        /// the member everyone found down replaced, and only the first member of that rung collects it.
+        /// Rung 1 is 5 s open. Its first member of rung 0 is dead; every elector found it down, and fewer than two thirds also
+        /// found the third member down, among them the second member, which collects first once the dead one is passed over.
         /// </summary>
-        [Fact]
-        public async Task Scheme2_CollectorsAgreeOnTheReplacementsBeforeAnyoneSigns()
+        private (VreeElection.ElectionView View, List<string> Rung0, string Dead, string Flaky, string First, Func<string, HashSet<string>> ViewOf) SplitViews()
         {
             Globals.VreeRungReplaceHeight = 1;
             StallAt(H, VreeElection.ElectSeconds + VreeElection.RungSeconds + 5);
             var view = View();
             var rung0 = VreeElection.Composition(view.Epoch.Ranked, null);
-            var dead = rung0[0];
-            var flaky = rung0[2];
-            var first = rung0[1];                                         // the first member once the dead one is passed over
+            var (dead, first, flaky) = (rung0[0], rung0[1], rung0[2]);
             var alive = view.Epoch.Electors.Keys.Where(a => a != dead).OrderBy(a => a, StringComparer.Ordinal).ToList();
-            // The collector itself sees both down: proposing its own view would get only these electors' signatures, too few.
             var seesBoth = alive.Where(a => a != flaky && a != first).Take(alive.Count / 2 - 1).Append(first).ToHashSet(StringComparer.Ordinal);
             Assert.True(seesBoth.Count < view.Epoch.RatifyNeeded);
             HashSet<string> ViewOf(string address) => new(seesBoth.Contains(address) ? new[] { dead, flaky } : new[] { dead }, StringComparer.Ordinal);
 
-            var collectorView = ViewOf(first);
             VreeService.HttpGet = (ip, path) =>
             {
                 if (!_byIp.TryGetValue(ip, out var member) || member.Address == dead || !path.StartsWith("GetElectionSignature/"))
@@ -233,31 +226,62 @@ namespace VerifiedXCore.Tests
                 var parts = path.Split('?');
                 var route = parts[0].Split('/');
                 var replacedArg = parts.Length > 1 ? Uri.UnescapeDataString(parts[1]["replaced=".Length..]) : null;
+                var caller = _who.Value!;
                 _who.Value = member;
                 VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true, down: ViewOf(member.Address));
                 var answer = VreeService.AnswerSignature(long.Parse(route[1]), int.Parse(route[2]), replacedArg);
-                VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true, down: collectorView);
+                _who.Value = caller;
+                VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true, down: ViewOf(caller.Address));
                 return Task.FromResult<string?>(JsonConvert.SerializeObject(answer));
             };
             VreeService.HttpPost = (_, _, _) => Task.FromResult<string?>("Appended");
-            VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true, down: collectorView);
+            return (view, rung0, dead, flaky, first, ViewOf);
+        }
 
-            // A member that is not the first of the agreed rung does not collect it.
-            var second = Of(rung0[3]);
-            _who.Value = second;
-            Globals.ValidatorAddress = second.Address;
-            await VreeService.CollectLaterRungAsync(view, 1, second.Address);
+        private Task CollectAs(string address, VreeElection.ElectionView view, Func<string, HashSet<string>> viewOf)
+        {
+            var member = Of(address);
+            _who.Value = member;
+            Globals.ValidatorAddress = member.Address;
+            VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true, down: viewOf(address));
+            return VreeService.CollectLaterRungAsync(view, 1, member.Address);
+        }
+
+        /// <summary>
+        /// Each elector signs one record a rung, so collectors proposing different lists could split the signatures and seat
+        /// nobody. The collector proposes only what enough electors found down, so the rung is seated with the member everyone
+        /// found down replaced, though the collector itself found the third member down too. A later member of the rung waits
+        /// its turn.
+        /// </summary>
+        [Fact]
+        public async Task Scheme2_CollectorsAgreeOnTheReplacementsBeforeAnyoneSigns()
+        {
+            var (view, rung0, dead, flaky, first, viewOf) = SplitViews();
+
+            await CollectAs(rung0[3], view, viewOf);                               // third in the agreed rung: not its turn 5 s in
             Assert.Equal(_head.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
 
-            var collector = Of(first);
-            _who.Value = collector;
-            Globals.ValidatorAddress = collector.Address;
-            await VreeService.CollectLaterRungAsync(view, 1, collector.Address);
+            await CollectAs(first, view, viewOf);
 
             var head = CasterMembershipStore.GetCurrent()!;
             Assert.Equal(1, head.Rung);
             Assert.Equal(new[] { dead }, head.Replaced);
             Assert.Contains(head.Casters, c => c.Address == flaky);
+        }
+
+        /// <summary>The first member answers but never collects: the next ones collect the same rung in their turn.</summary>
+        [Fact]
+        public async Task Scheme2_AMemberThatDoesNotCollect_HoldsNothingUp()
+        {
+            var (_, rung0, dead, _, _, viewOf) = SplitViews();
+            StallAt(H, VreeElection.ElectSeconds + VreeElection.RungSeconds + 2 * VreeService.CollectorStaggerSeconds);
+            var view = View();
+
+            await CollectAs(rung0[3], view, viewOf);                               // third in the agreed rung, 20 s in
+
+            var head = CasterMembershipStore.GetCurrent()!;
+            Assert.Equal(1, head.Rung);
+            Assert.Equal(new[] { dead }, head.Replaced);
         }
 
         [Fact]

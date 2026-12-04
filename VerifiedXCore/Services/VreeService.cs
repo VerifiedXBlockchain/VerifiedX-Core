@@ -371,18 +371,30 @@ namespace VerifiedXCore.Services
             {
                 if (rung < 0 || view.RungClosed(rung) != null) continue;
                 // Scheme 2: a later rung passes over members found down, agreed on before anyone signs (CollectLaterRungAsync).
-                // Only a member of the rung its own probe gives asks the electors, as a member of a rung collects it.
                 if (view.ReplacesUnreachable(rung) && rung > 0)
                 {
-                    var own = VreeElection.ReplacementsFor(view.Epoch.Ranked, rung, FactsFor(view, self).Down.Contains);
-                    if (own.Count > 0 && VreeElection.Composition(view.Epoch.Ranked, own).Contains(self))
-                        await CollectLaterRungAsync(view, rung, self);
+                    if (MayCollectLaterRung(view, rung, self)) await CollectLaterRungAsync(view, rung, self);
                     continue;
                 }
                 var members = view.ReplacesUnreachable(rung) ? VreeElection.Composition(view.Epoch.Ranked, null) : VreeElection.RungMembers(view.Epoch.Ranked, rung);
                 if (!members.Contains(self)) continue;
                 await CollectRungAsync(view, rung, self, view.ReplacesUnreachable(rung) ? new List<string>() : null);
             }
+        }
+
+        /// <summary>A later rung's members collect it in turn, this far apart: the first at once, the next if it has not by then.</summary>
+        internal const long CollectorStaggerSeconds = 10;
+
+        /// <summary>
+        /// Whether this node could be due to collect a later rung now: it ranks where some list of replacements could seat it,
+        /// and the rung has been open long enough for the earliest place it could hold (<see cref="CollectorStaggerSeconds"/>).
+        /// </summary>
+        private static bool MayCollectLaterRung(VreeElection.ElectionView view, int rung, string self)
+        {
+            var index = view.Epoch.Ranked.IndexOf(self);
+            if (index < 0 || index >= (long)VreeElection.RungSize * (rung + 1)) return false;
+            var earliestPlace = Math.Max(0L, index - (long)VreeElection.RungSize * rung);
+            return view.SecondsOpen(rung) >= earliestPlace * CollectorStaggerSeconds;
         }
 
         private sealed record ElectorViews(long At, List<HashSet<string>> Views);
@@ -424,15 +436,17 @@ namespace VerifiedXCore.Services
         /// split the signatures and seat nobody. Before anyone is asked to commit, the electors are asked what they found down
         /// (<see cref="ElectorViewsAsync"/>), and the replacements proposed are a list enough of the same electors found down
         /// whole to ratify it (<see cref="VreeElection.AgreedReplacements"/>): every collector with the same answers proposes
-        /// the same record, and only the first member of the rung that list gives collects it. Each elector still signs only
-        /// what its own probe found down.
+        /// the same record, so collectors do not compete. The rung's members collect it in turn, the first at once and each
+        /// next one <see cref="CollectorStaggerSeconds"/> later, so a member that answers but does not collect holds nothing
+        /// up. Each elector still signs only what its own probe found down.
         /// </summary>
         internal static async Task CollectLaterRungAsync(VreeElection.ElectionView view, int rung, string self)
         {
             var views = await ElectorViewsAsync(view, rung, self);
             var replaced = VreeElection.AgreedReplacements(view.Epoch.Ranked, rung, views, view.Epoch.RatifyNeeded);
             if (replaced.Count == 0) return;
-            if (VreeElection.Composition(view.Epoch.Ranked, replaced).FirstOrDefault() != self) return; // one collector a rung
+            var place = VreeElection.Composition(view.Epoch.Ranked, replaced).IndexOf(self);
+            if (place < 0 || view.SecondsOpen(rung) < place * CollectorStaggerSeconds) return;
             await CollectRungAsync(view, rung, self, replaced);
         }
 
