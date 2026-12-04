@@ -468,8 +468,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (row != null && (row.IsCompleted || row.Status == VBTCWithdrawalStatus.Completed || row.Status == VBTCWithdrawalStatus.Cancelled))
                 return IsWithdrawalSignable(row, vaultUid).Reason;
             if (UnwatchedVaultRefusal(vaultUid) is { } unwatched) return unwatched;
+            // A row a rewind past the reorg bound took away after the ceremony started: the withdrawal no longer exists
+            // here, on any kind of vault (ChainSecurity #507). sign/start refuses a missing row the same way.
+            if (row == null) return IsWithdrawalSignable(null, vaultUid).Reason;
             // A vault the chain watches has its own wait, on the pin (BtcWithdrawalSigner.SettleBlocks).
-            if (row == null || Attestation.BtcAttestBalance.IsAttestedVault(vaultUid)) return null;
+            if (Attestation.BtcAttestBalance.IsAttestedVault(vaultUid)) return null;
             return RequestNotSettled(wrh, row.RequestBlockHeight, Globals.LastBlock?.Height ?? -1, BlockHoldsRequest);
         }
 

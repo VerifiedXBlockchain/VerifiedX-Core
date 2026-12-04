@@ -96,7 +96,8 @@ namespace VerifiedXCore.Tests
                 RewindAway(request.Hash, vault.Uid);
                 var refused = await Round2();
                 Assert.True(refused.Code == System.Net.HttpStatusCode.Conflict, refused.Body);
-                Assert.Contains("no longer recorded", refused.Body);
+                // The withdrawal check refuses the missing row first; the pin check stands behind it (shown above).
+                Assert.Contains("not found", refused.Body);
                 Assert.False(FrostSessionStorage.SigningSessions[sessionId].NonceConsumed);
             }
             finally
