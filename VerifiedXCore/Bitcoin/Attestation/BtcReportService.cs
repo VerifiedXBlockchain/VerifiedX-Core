@@ -147,17 +147,83 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// no authentication (a signature is kept only when it is valid), so without a budget one host could keep a
     /// validator's cores busy checking junk. A validator posts its own signature once for each report, so an honest one
     /// stays far below it. A source is an IPv4 address or an IPv6 /64.
+    /// <para>
+    /// A budget per source alone is no bound: a party holding many addresses (one IPv6 /48 is 65,536 /64s) gets one
+    /// for each. So a signature posted from the address its member is registered at is counted
+    /// against that member alone, and every other caller's are also counted against one budget they share
+    /// (<see cref="ChecksAMinuteFromOthers"/>). The checks a node makes a minute are then bounded by its signer set's
+    /// size, whatever the number of callers. A member posting from another address only shares the others' budget,
+    /// and its signature still reaches this node in its answer to this node's own post.
+    /// </para>
     /// </summary>
     public static class BtcReportSignatureBudget
     {
         public const int ChecksPerSourceAMinute = 60;
+        /// <summary>Checks a minute for every caller that is not the named member at its registered address, together.</summary>
+        public const int ChecksAMinuteFromOthers = 120;
+        private const string OthersKey = "others";
+
+        /// <summary>Tests only: the address a member is registered at (default: the validator registry at the tip).</summary>
+        internal static Func<string, long, string?>? RegisteredIpForTests;
+
+        /// <summary>Each active validator's registered address, as read at one tip (its height and block hash).</summary>
+        private sealed record RegisteredIps(long Height, string Hash, Dictionary<string, string> ByMember);
+        private static RegisteredIps? _registeredIps; // a reference: read and replaced atomically
+
+        /// <summary>Tests only: how many times the registry was read for the members' addresses.</summary>
+        internal static int RegistryReadsForTests;
+
+        private static string? RegisteredIp(string member, long tip)
+        {
+            if (RegisteredIpForTests != null) return RegisteredIpForTests(member, tip);
+            // Read once per tip: every post on the route asks, refused ones included, and reading the registry copies
+            // every validator.
+            var last = Globals.LastBlock;
+            var hash = last != null && last.Height == tip ? last.Hash : null;
+            var held = _registeredIps;
+            if (held == null || hash == null || held.Height != tip || !string.Equals(held.Hash, hash, StringComparison.Ordinal))
+            {
+                System.Threading.Interlocked.Increment(ref RegistryReadsForTests);
+                var byMember = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var v in VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(tip))
+                    if (!string.IsNullOrWhiteSpace(v.ValidatorAddress) && !string.IsNullOrWhiteSpace(v.IPAddress))
+                        byMember[v.ValidatorAddress] = v.IPAddress.Trim().Replace("::ffff:", "");
+                held = new RegisteredIps(tip, hash ?? "", byMember);
+                if (hash != null) _registeredIps = held;
+            }
+            return held.ByMember.TryGetValue(member, out var ip) ? ip : null;
+        }
+
+        /// <summary>
+        /// Takes one check for a signature named for <paramref name="member"/> and posted by <paramref name="caller"/>:
+        /// from that member's own budget when the caller is the address it is registered at, otherwise from the caller's
+        /// network's budget and the budget all such callers share.
+        /// </summary>
+        public static bool TryTakeFor(string member, System.Net.IPAddress? caller, long tip)
+        {
+            var callerText = VerifiedXCore.Utilities.RemoteIp.Text(caller);
+            if (callerText != null && !string.IsNullOrEmpty(member))
+            {
+                string? registered;
+                try { registered = RegisteredIp(member, tip); }
+                catch { registered = null; } // unreadable registry: the caller is budgeted as anyone else
+                if (registered != null && System.Net.IPAddress.TryParse(registered, out var at)
+                    && string.Equals(VerifiedXCore.Utilities.RemoteIp.Text(at), callerText, StringComparison.Ordinal))
+                    return TryTake("member:" + member);
+            }
+            var source = VerifiedXCore.Utilities.RemoteIp.Group(caller, v4Bits: 32) ?? "unknown";
+            // The shared budget is taken last, so a source past its own never uses it up for the rest.
+            return TryTake("source:" + source) && TryTake(OthersKey, ChecksAMinuteFromOthers);
+        }
         /// <summary>Sources tracked at once. Settable for tests only.</summary>
         internal static int MaxSources = 10_000;
         private static readonly Dictionary<string, (long WindowStartMs, int Used)> Used = new(StringComparer.Ordinal);
         /// <summary>Tests only.</summary>
         internal static Func<long> NowMs = () => Environment.TickCount64;
 
-        public static bool TryTake(string source)
+        public static bool TryTake(string source) => TryTake(source, ChecksPerSourceAMinute);
+
+        private static bool TryTake(string source, int perMinute)
         {
             lock (Used)
             {
@@ -173,7 +239,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     entry = (now, 0);
                 }
-                if (entry.Used >= ChecksPerSourceAMinute) return false;
+                if (entry.Used >= perMinute) return false;
                 Used[source] = (entry.WindowStartMs, entry.Used + 1);
                 return true;
             }
@@ -182,6 +248,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void Clear()
         {
             lock (Used) Used.Clear();
+            _registeredIps = null;
         }
     }
 
@@ -485,13 +552,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// POST /frost/btcreport/signature: keeps the sender's signature when it is valid and answers with the
         /// signatures this node holds for the same report, so one round trip moves signatures both ways.
         /// </summary>
-        /// <param name="source">The caller's network (see <see cref="BtcReportSignatureBudget"/>); the signatures it may have checked are counted against it.</param>
-        public static object HandleSignature(BtcReportSignatureMessage? message, string source)
+        /// <param name="caller">The caller's address: the signatures it may have checked are counted against its budget (see <see cref="BtcReportSignatureBudget"/>).</param>
+        public static object HandleSignature(BtcReportSignatureMessage? message, System.Net.IPAddress? caller)
         {
             if (message == null) return new { Success = false, Message = "no signature" };
             var tip = Globals.LastBlock?.Height ?? 0;
             var (ok, why) = BtcReportSignatures.Accept(message.ReportHash, message.SignerEpoch, message.ValidatorAddress, message.Signature, tip,
-                mayCheck: () => BtcReportSignatureBudget.TryTake(source));
+                mayCheck: () => BtcReportSignatureBudget.TryTakeFor(message.ValidatorAddress, caller, tip));
             return new
             {
                 Success = ok,
