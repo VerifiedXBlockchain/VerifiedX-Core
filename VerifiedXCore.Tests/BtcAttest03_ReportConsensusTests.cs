@@ -163,6 +163,41 @@ namespace VerifiedXCore.Tests
             finally { Globals.BtcTxMoneyRangeHeight = prior; }
         }
 
+        /// <summary>
+        /// A coin frozen by a spend too large to carry already counts for nothing in what its vault holds. A transaction
+        /// spending it again (in a block Bitcoin refuses) and paying the vault frees no room: the bound follows each coin as
+        /// applying does, and does not take the frozen coin off a second time.
+        /// </summary>
+        [Fact]
+        public async Task SpendingAFrozenCoinAgain_FreesNoRoomUnderTheBound()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var prior = Globals.BtcTxMoneyRangeHeight;
+            try
+            {
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+                var coin = Pay(vault.Script, 1_000_000);
+                var at = _btc.Mine(coin);
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 2, Signed(Forward(at)));
+                var tooLarge = _btc.Mine(Pay(new[] { new OutPoint(coin.GetHash(), 0) }, Enumerable.Range(0, 3_300).Select(_ => (Elsewhere(), 1_000L)).ToArray()));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 3, Signed(Forward(tooLarge)));
+                Assert.Equal(VaultCoinStatus.Frozen, BtcAttestStore.Coin(Outpoint(coin, 0))!.Status);
+                var full = _btc.Mine(Pay(vault.Script, BtcTxRules.MaxMoney));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 4, Signed(Forward(full)));
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                var again = _btc.Mine(Pay(new[] { new OutPoint(coin.GetHash(), 0) }, (vault.Script, 1_000_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Refused(Signed(Forward(again)), H1 + 5, $"would hold more than {BtcTxRules.MaxMoney} satoshis");
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+            }
+            finally { Globals.BtcTxMoneyRangeHeight = prior; }
+        }
+
         [Fact]
         public async Task ADeposit_IsCounted_OnceItsBlockIsProvenAndBuried()
         {

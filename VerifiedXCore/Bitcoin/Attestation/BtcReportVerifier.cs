@@ -312,11 +312,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vfxHeight >= Globals.BtcTxMoneyRangeHeight)
             {
                 var held = new Dictionary<string, long>(StringComparer.Ordinal);
+                var status = new Dictionary<string, VaultCoinStatus?>(StringComparer.Ordinal); // each coin as this report leaves it so far
                 foreach (var effect in effects)
                 {
                     if (!held.TryGetValue(effect.SmartContractUID, out var sats)) sats = BtcAttestStore.Total(effect.SmartContractUID, db).HeldSats;
-                    // A spent or frozen coin no longer counts; a new one does. Each is at most MaxMoney here, so no step overflows.
-                    sats = effect.IsSpend || effect.IsFreeze ? sats - effect.Sats : sats + effect.Sats;
+                    // As applying moves the totals (SaveCoin): a new coin counts; a spent or frozen one stops counting only if
+                    // it counted (unspent or pinned), not when it was frozen already. Each is at most MaxMoney, so no step overflows.
+                    if (effect.IsSpend || effect.IsFreeze)
+                    {
+                        var before = status.TryGetValue(effect.Outpoint, out var touched) ? touched : BtcAttestStore.Coin(effect.Outpoint, db)?.Status;
+                        if (before is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned) sats -= effect.Sats;
+                        status[effect.Outpoint] = effect.IsSpend ? VaultCoinStatus.Spent : VaultCoinStatus.Frozen;
+                    }
+                    else
+                    {
+                        sats += effect.Sats;
+                        status[effect.Outpoint] = VaultCoinStatus.Unspent;
+                    }
                     if (sats > BtcTxRules.MaxMoney) return BtcReportOutcome.Fail($"vault {effect.SmartContractUID} would hold more than {BtcTxRules.MaxMoney} satoshis");
                     held[effect.SmartContractUID] = sats;
                 }
