@@ -107,6 +107,9 @@ namespace VerifiedXCore.Utilities
             // A transaction valid only until a deadline may also displace same-rated ordinary entries: otherwise a pool
             // kept full of same-rated transfers holds it out until the deadline passes.
             var deadlineBound = IsDeadlineBound(tx);
+            // A transaction that pays a fee may also displace same-rated fee-free registrations and heartbeats: otherwise a
+            // pool kept full of free ones refuses every transfer rated as well as they are.
+            var paysFee = tx.Fee > 0M;
 
             // A full pool that just had nothing to give up for this rating (or a better one) refuses at once:
             // otherwise every refused submission would pay for a whole-pool scan.
@@ -114,7 +117,7 @@ namespace VerifiedXCore.Utilities
             {
                 lock (AdmissionStatsLock)
                 {
-                    if (_noRoomForRatingUntilUtc > DateTime.UtcNow && rating >= _noRoomForRating)
+                    if (_noRoomForRatingUntilUtc > DateTime.UtcNow && rating >= _noRoomForRating && (_noRoomForFeePaying || !paysFee))
                         return (false, canAdd.reason, none);
                 }
             }
@@ -125,7 +128,8 @@ namespace VerifiedXCore.Utilities
                 onlyRatedBelow: rating,
                 knownTotalSize: stats.sizeBytes,
                 mustFitBytes: SizeOf(tx),
-                sameRatedOrdinaryToo: deadlineBound);
+                sameRatedOrdinaryToo: deadlineBound,
+                sameRatedFeeFreeToo: paysFee);
             if (victims == null || victims.Count == 0)
             {
                 if (!deadlineBound)
@@ -133,6 +137,7 @@ namespace VerifiedXCore.Utilities
                     lock (AdmissionStatsLock)
                     {
                         _noRoomForRating = rating;
+                        _noRoomForFeePaying = paysFee;
                         _noRoomForRatingUntilUtc = DateTime.UtcNow + AdmissionSizeCacheTtl;
                     }
                 }
@@ -157,11 +162,47 @@ namespace VerifiedXCore.Utilities
         /// Why <paramref name="tx"/> would take its sender past a per-sender limit on waiting transactions, or null. Asked
         /// under <see cref="AdmitLock"/> right before the insert, so submissions arriving together cannot all pass it.
         /// </summary>
-        internal static string? SenderLimitRefusal(Transaction tx) =>
-            tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK
-            && TransactionData.BridgeLocksAhead(tx) >= VerifiedXCore.Services.TransactionValidatorService.MaxPendingBridgeLocksPerSender
-                ? $"This address already has {VerifiedXCore.Services.TransactionValidatorService.MaxPendingBridgeLocksPerSender} bridge locks waiting to be mined. Send more once they are in a block."
-                : null;
+        internal static string? SenderLimitRefusal(Transaction tx)
+        {
+            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK
+                && TransactionData.BridgeLocksAhead(tx) >= VerifiedXCore.Services.TransactionValidatorService.MaxPendingBridgeLocksPerSender)
+                return $"This address already has {VerifiedXCore.Services.TransactionValidatorService.MaxPendingBridgeLocksPerSender} bridge locks waiting to be mined. Send more once they are in a block.";
+            if (IsFeeFreeValidatorLifecycle(tx))
+            {
+                if (CalculateTransactionSize(tx) > MaxValidatorLifecycleBytes)
+                    return $"A validator registration or heartbeat is at most {MaxValidatorLifecycleBytes} bytes.";
+                if (ValidatorLifecyclePending(tx))
+                    return "This validator already has a registration or heartbeat waiting to be mined.";
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// The largest validator registration or heartbeat the mempool takes, serialised as it is measured for the pool. An
+        /// honest heartbeat (two IP addresses, the FROST and Base keys, a signature) is under 2 KB, and a registration
+        /// carries less; the fee is zero, so any larger is room in the pool taken for free. A node-local rule: what a block
+        /// may hold is unchanged.
+        /// </summary>
+        internal const long MaxValidatorLifecycleBytes = 4096;
+
+        /// <summary>The validator registration and heartbeat: fee-free, and one per sender is all a block takes.</summary>
+        internal static bool IsFeeFreeValidatorLifecycle(Transaction tx) =>
+            (tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER)
+            && tx.Fee == 0M;
+
+        /// <summary>
+        /// Whether another registration or heartbeat from <paramref name="tx"/>'s sender is already in the mempool. A block
+        /// takes one per sender (TransactionData.ProcessTxPool), so a second one would only wait, taking room for free.
+        /// </summary>
+        private static bool ValidatorLifecyclePending(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx.FromAddress)) return false;
+            var pool = TransactionData.GetPool();
+            if (pool == null) return false;
+            return pool.Find(x => x.FromAddress == tx.FromAddress)
+                .Any(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash
+                    && (x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER));
+        }
 
         /// <summary>
         /// Applies the admission bounds and, if they admit, inserts <paramref name="tx"/> into <paramref name="mempool"/> in
@@ -225,6 +266,9 @@ namespace VerifiedXCore.Utilities
         private static long _cachedSizeBytes;
         private static DateTime _cachedSizeAtUtc = DateTime.MinValue;
         private static TransactionRating _noRoomForRating;
+        /// <summary>Whether the refusal cached in <see cref="_noRoomForRating"/> was for a fee-paying transaction; one for a
+        /// fee-free transaction says nothing about a fee-paying one, which can displace what the free one could not.</summary>
+        private static bool _noRoomForFeePaying;
         private static DateTime _noRoomForRatingUntilUtc = DateTime.MinValue;
 
         /// <summary>Serialized size per pooled hash, so a refresh does not re-serialize rows it has already measured.</summary>
@@ -364,7 +408,9 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         /// <param name="sameRatedOrdinaryToo">Entries rated the same as <paramref name="onlyRatedBelow"/> may go too, unless
         /// they are themselves deadline-bound and among their sender's first <see cref="ProtectedPerSender"/> such entries.</param>
-        private static List<Transaction>? PlanEviction(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false)
+        /// <param name="sameRatedFeeFreeToo">Fee-free registrations and heartbeats rated the same as
+        /// <paramref name="onlyRatedBelow"/> may go too.</param>
+        private static List<Transaction>? PlanEviction(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool sameRatedFeeFreeToo = false)
         {
             var mempool = TransactionData.GetPool();
             var allTxs = mempool.FindAll().ToList();
@@ -399,7 +445,8 @@ namespace VerifiedXCore.Utilities
             var protectedHashes = sameRatedOrdinaryToo ? ProtectedEntries(allTxs) : null;
             var sortedTxs = allTxs
                 .Where(x => onlyRatedBelow == null || (x.TransactionRating ?? TransactionRating.F) > onlyRatedBelow.Value
-                    || (sameRatedOrdinaryToo && (x.TransactionRating ?? TransactionRating.F) == onlyRatedBelow.Value && !protectedHashes!.Contains(x.Hash)))
+                    || (sameRatedOrdinaryToo && (x.TransactionRating ?? TransactionRating.F) == onlyRatedBelow.Value && !protectedHashes!.Contains(x.Hash))
+                    || (sameRatedFeeFreeToo && (x.TransactionRating ?? TransactionRating.F) == onlyRatedBelow.Value && IsFeeFreeValidatorLifecycle(x)))
                 .OrderByDescending(x => x.TransactionRating ?? TransactionRating.F)
                 .ThenByDescending(x => x.Hash != null && ArrivedAtUtc.TryGetValue(x.Hash, out var at) ? at : DateTime.MinValue)
                 .ToList();
