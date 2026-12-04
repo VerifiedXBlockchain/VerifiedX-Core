@@ -300,5 +300,84 @@ namespace VerifiedXCore.Tests
             Assert.Null(FrostPeerKeyBackup.GetBackup(_me, vault));
             Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsPerOwner, FrostPeerKeyBackup.GetBackupsForOwner(_me).Count);
         }
+
+        // ── Backups awaiting a contract: what later ones can and cannot push out ─────────────
+
+        /// <summary>Makes every backup this node holds for the owner look stored <paramref name="seconds"/> ago.</summary>
+        private void Age(long seconds)
+        {
+            foreach (var row in FrostPeerKeyBackup.GetBackupsForOwner(_me))
+            {
+                row.StoredTimestamp -= seconds;
+                Assert.True(FrostPeerKeyBackup.SaveBackup(row));
+            }
+        }
+
+        [Fact]
+        public async Task A_ceremonys_backup_is_not_pushed_out_by_the_backups_stored_after_it_while_it_awaits_its_vault()
+        {
+            const string ceremony = "ceremony-awaiting-its-vault:1";
+            Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, ceremony));
+
+            // More later backups of the same owner than the cap holds, as ceremonies anyone leads with it leave behind.
+            for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsPerOwner + 4; i++)
+                Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "later-ceremony:" + i));
+
+            Assert.NotNull(FrostPeerKeyBackup.GetBackup(_me, ceremony));
+            Assert.Contains(ceremony, await RecoveredFrom(PublicA));
+        }
+
+        [Fact]
+        public async Task Past_the_most_kept_within_the_grace_time_the_newcomer_is_refused_and_none_already_held_is_removed()
+        {
+            for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
+                Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "ceremony:" + i));
+
+            Assert.Equal((HttpStatusCode)429, await StoreAt(PublicA, "one-too-many:1"));
+
+            var held = FrostPeerKeyBackup.GetBackupsForOwner(_me).Select(b => b.SmartContractUID).ToList();
+            Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace, held.Count);
+            Assert.DoesNotContain("one-too-many:1", held);
+            Assert.Contains("ceremony:0", held);
+
+            // A backup already held can still be stored again.
+            Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "ceremony:0"));
+        }
+
+        [Fact]
+        public async Task Backups_past_the_grace_time_give_way_oldest_first_down_to_the_cap()
+        {
+            for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsPerOwner + 4; i++)
+            {
+                Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "old-ceremony:" + i));
+                Age(10); // each older than the next
+            }
+            Age(FrostPeerKeyBackup.UnboundGraceSeconds);
+
+            Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "new-ceremony:1"));
+
+            var held = FrostPeerKeyBackup.GetBackupsForOwner(_me).Select(b => b.SmartContractUID).ToList();
+            Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsPerOwner, held.Count);
+            Assert.Contains("new-ceremony:1", held);
+            Assert.DoesNotContain("old-ceremony:0", held);
+            Assert.DoesNotContain("old-ceremony:4", held);
+            Assert.Contains("old-ceremony:5", held);
+        }
+
+        [Fact]
+        public async Task A_backup_past_the_grace_time_whose_vault_was_minted_meanwhile_is_kept_as_the_vaults()
+        {
+            const string vault = "vault-minted-meanwhile:1";
+            Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, vault));
+            Age(FrostPeerKeyBackup.UnboundGraceSeconds);
+            Mint(vault, _me, PublicA, HolderA);
+
+            for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsPerOwner + 4; i++)
+                Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "later-ceremony:" + i));
+
+            var kept = FrostPeerKeyBackup.GetBackup(_me, vault);
+            Assert.NotNull(kept);
+            Assert.False(kept!.Unbound);
+        }
     }
 }
