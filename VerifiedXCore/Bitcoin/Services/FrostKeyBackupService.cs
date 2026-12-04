@@ -1128,9 +1128,6 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (validators != null && validators.Count > 0)
                         {
                             var activeAddresses = validators.Select(v => v.ValidatorAddress).ToList();
-                            // This node's own shares of ceremonies whose contract never came (it judges for itself whether
-                            // the state it reads is whole).
-                            FrostValidatorKeyStore.DeleteAbandonedCeremonyShares();
                             FrostPeerKeyBackup.DeleteBackupsOutsideSnapshot();
                             var removedCount = FrostPeerKeyBackup.DeleteStaleBackups(activeAddresses);
                             if (removedCount > 0)

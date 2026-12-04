@@ -221,19 +221,6 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The same check from a contract's header (it reads only the UID and the code).</summary>
         public static bool IsVbtcV1ContractHeader(SmartContractHeader? header) => header != null && IsVbtcV1Contract(header.CodeOnly());
 
-        /// <summary>
-        /// Whether <see cref="IsVbtcV2Contract"/>'s answer for this contract's code is one it keeps: a contract whose code
-        /// could not be decompiled is answered "not a vault" and asked again, until the failure is taken as its answer. A
-        /// reader that must not take a vault for none asks this after a "no".
-        /// </summary>
-        internal static bool VbtcV2ReadingIsSettled(SmartContractStateTrei? scState)
-        {
-            if (scState == null || string.IsNullOrEmpty(scState.SmartContractUID) || string.IsNullOrEmpty(scState.ContractData))
-                return true; // nothing to read: never a vault
-            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
-            return _vbtcV2ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest;
-        }
-
         public static bool IsVbtcV2Contract(SmartContractStateTrei? scState)
         {
             if (scState == null || string.IsNullOrEmpty(scState.SmartContractUID) || string.IsNullOrEmpty(scState.ContractData))
