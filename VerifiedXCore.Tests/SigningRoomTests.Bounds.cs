@@ -153,6 +153,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task OnAVaultTheChainDoesNotWatch_ALeadersFinishedSessionForAnInput_MakesWayForItsNextStart()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the room rules behind the refusal of unwatched vaults (reset by the base class)
             var older = await CreateVault(H1 - 50, keyHolders: Signers);
             await Start();
             using var electrum = new FakeElectrum(("a", true, 1M));

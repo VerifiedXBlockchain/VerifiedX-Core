@@ -952,6 +952,27 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
+        private static readonly object SigningPlaceGate = new();
+
+        /// <summary>
+        /// Keeps <paramref name="session"/> if its room still has a place for it, one start at a time. The route's earlier
+        /// <see cref="SigningStartRefusal"/> is a fast refusal: between it and here the route loads the key and makes the
+        /// nonce, and other starts were kept meanwhile, so the place is judged again as the session is put in. Null when it
+        /// was kept; otherwise why not, with <paramref name="idTaken"/> set when another session already has its id.
+        /// </summary>
+        public static string? TryKeepSigningSession(SigningSession session, out bool idTaken)
+        {
+            idTaken = false;
+            lock (SigningPlaceGate)
+            {
+                if (SigningStartRefusal(SigningSessions.Values.ToList(), session.LeaderAddress, session.MessageHash, session.LedByRequester, session.VaultUID) is { } noRoom)
+                    return noRoom;
+                if (SigningSessions.TryAdd(session.SessionId, session)) return null;
+                idTaken = true;
+                return "Signing session already exists";
+            }
+        }
+
         /// <summary>
         /// Why a new signing session is refused for want of room; null when there is room. Counted over the sessions
         /// given (the ones kept), so the rule can be tested without the store. With no leader given only what can be

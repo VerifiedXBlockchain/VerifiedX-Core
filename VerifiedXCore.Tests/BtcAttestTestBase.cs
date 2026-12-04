@@ -126,6 +126,7 @@ namespace VerifiedXCore.Tests
             BtcAttestRules.StuckPinBlocksOverride = null;
             BtcWithdrawalSigner.SettleBlocksOverride = null;
             VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.SigningDepthOverride = null;
+            VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             Globals.BitcoinAttestationObserveHeight = _priorObserve;
             Globals.BitcoinAttestationRecordHeight = _priorRecord;
             Globals.BitcoinAttestationHeight = _priorEnforce;
