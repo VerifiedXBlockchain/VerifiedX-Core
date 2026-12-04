@@ -140,8 +140,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// <summary>
                 /// POST /frost/btcreport/signature - one validator hands another its signature over a Bitcoin report hash
                 /// (docs/PLAN-vBTC-Bitcoin-Attestation.md, 3.4). The signature is kept only when it is valid and its signer
-                /// is in the stored signer set of the epoch it names, so the route needs no other authentication. The answer
-                /// carries the signatures this node holds for the same report.
+                /// is in the stored signer set of the epoch it names, so the route needs no other authentication; the checks
+                /// it makes are budgeted per member and for every other caller together (BtcReportSignatureBudget). The
+                /// answer carries the signatures this node holds for the same report.
                 /// </summary>
                 /// <summary>
                 /// POST /frost/booking/attest - this validator's word, from its own signing record, that the vault's payment
@@ -170,8 +171,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
                         var message = JsonConvert.DeserializeObject<VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureMessage>(new string(buffer, 0, read));
                         context.Response.StatusCode = StatusCodes.Status200OK;
-                        var source = VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress, v4Bits: 32) ?? "unknown";
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(VerifiedXCore.Bitcoin.Attestation.BtcReportService.HandleSignature(message, source)));
+                        await context.Response.WriteAsync(JsonConvert.SerializeObject(VerifiedXCore.Bitcoin.Attestation.BtcReportService.HandleSignature(message, context.Connection.RemoteIpAddress)));
                     }
                     catch
                     {
@@ -767,9 +767,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"This UID is the one fixed for vault {dueVaultOfUid}'s next key: only that vault's re-key, signed by its leader, runs under it." }));
                                 return;
                             }
-                            // The leader's signed start replaces a session a copy with other content opened first, if nothing
-                            // has been done in it yet.
-                            if (leaderSignedStart) FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash);
+                            // The leader's signed start replaces a session that a copy with other content opened first under the
+                            // same leader, if nothing has been done in it yet. Only noted here: the held session is given up once
+                            // every check below has passed (the leader's signature, the contract, the leader's limits and this
+                            // validator's own place), and until then this start is judged as if the held one were gone.
+                            var heldToReplace = leaderSignedStart ? FrostSessionStorage.SessionSignedStartReplaces(request.SessionId, startBodyHash, request.LeaderAddress) : null;
+                            var replacesHeld = heldToReplace != null;
+                            IEnumerable<DKGSession> DkgSessionsBesideHeld() => replacesHeld
+                                ? FrostSessionStorage.DKGSessions.Values.Where(s => !string.Equals(s.SessionId, request.SessionId, StringComparison.Ordinal))
+                                : FrostSessionStorage.DKGSessions.Values;
 
                             // The same start sent again (by anyone who received it) is answered as accepted: refusing it made
                             // the leader's own copy fail when another copy arrived first.
@@ -815,6 +821,24 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // Every participant is a validator the chain counts for a key ceremony judged in the next block:
+                            // active, holding the validator balance and, from the bond height, with a stake locked for the
+                            // minimum age (FrostDkgAttestation.EligibleAtTip, the list the contract's ceremony is checked
+                            // against). The registry above also lists validators that are not; a ceremony with one of them
+                            // ends in a key the chain refuses.
+                            var eligibleParticipants = new HashSet<string>(FrostDkgAttestation.EligibleAtTip().Where(v => v.IsActive).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+                            var notEligible = request.ParticipantAddresses.FirstOrDefault(a => !eligibleParticipants.Contains(a));
+                            if (notEligible != null)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                {
+                                    Success = false,
+                                    Message = $"Participant {notEligible} is not a vBTC validator that counts for a key ceremony (active, funded and bonded for the minimum age)"
+                                }));
+                                return;
+                            }
+
                             // SECURITY: never run a DKG for a contract that already has a vault key. A new
                             // group key would overwrite the real one (locally and in peer backups) and
                             // permanently lock the collateral.
@@ -835,20 +859,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // The leader is known now: a start it already used, its own places, and its network's. A re-key's
                             // leader is an active vBTC validator (re-keys have places of their own, which nobody else may take).
                             var dkgLeaderRefusal = (string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.LeaderBalanceRefusal(request.LeaderAddress) : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress))
-                                ?? FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart);
+                                ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, replacesHeld: replacesHeld);
                             // Every creation's place taken: for a start its leader signed in full, its own limits as if there
                             // were room, then the place of the leader that holds least on chain for each place, if this leader
                             // holds more. Given up once this start's session is kept.
                             DKGSession? dkgPlaceTaken = null;
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
-                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false)
-                                    ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.DkgRoomFullReason : null);
+                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
+                                    ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.DkgRoomFullReason : null);
                             // Every re-key's place taken: a start by the leader holding its vault's turn takes the place of a
                             // ceremony whose leader does not hold its own vault's turn, if there is one.
                             else if (dkgLeaderRefusal == FrostSessionStorage.RekeyRoomFullReason && leaderSignedStart
                                 && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0))
-                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false)
-                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(FrostSessionStorage.DKGSessions.Values, dkgNow)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
+                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
+                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(DkgSessionsBesideHeld(), dkgNow)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
                             if (dkgLeaderRefusal != null)
                             {
                                 LogUtility.Log($"[FROST] DKG start refused for leader {request.LeaderAddress} from {dkgSource}: {dkgLeaderRefusal}", "FrostStartup.DKGStart");
@@ -972,8 +996,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // What this start keeps (its secret package and own commitment) is counted with every other
                             // ceremony's state before the session is kept: starts are ceremonies' state too, and a start
-                            // under way here is counted for any other start until this request ends.
-                            if (FrostSessionStorage.MakeRoomForDkgState(session, 0, dkgNow, out var startTaken, starting: true) is { } startRoom)
+                            // under way here is counted for any other start until this request ends. A held session this
+                            // start replaces is neither counted nor dropped to make that room.
+                            if (FrostSessionStorage.MakeRoomForDkgState(session, 0, dkgNow, out var startTaken, starting: true, replaces: heldToReplace) is { } startRoom)
                             {
                                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = startRoom }));
@@ -983,8 +1008,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             if (!FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) || !FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
                             {
-                                // A copy with other content, unsigned, that got here a moment earlier: the signed start takes its place.
-                                if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash)
+                                // A copy with other content, unsigned and under this leader, that got here first: the signed start,
+                                // every check passed, takes its place.
+                                if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash, request.LeaderAddress)
                                     && FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) && FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
                                 {
                                     FrostSessionStorage.KeepsItsPlaceAfterStart(session); // a signed session always stays
@@ -2410,69 +2436,34 @@ namespace VerifiedXCore.Bitcoin.FROST
                             return;
                         }
 
+                        // One network's requests for a session's result, a few at a time: each takes the session's gate in turn.
+                        var resultSource = VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress);
+                        if (!session.EnterResultAsk(resultSource))
+                        {
+                            context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This session's result is already being asked for; wait for that answer." }));
+                            return;
+                        }
+                        // The request keeps its place until its answer is written: one that is not read still counts.
+                        try
+                        {
+                        int resultStatus;
+                        string resultAnswer;
                         if (!await session.Gate.WaitAsync(TimeSpan.FromSeconds(30))) // not while a share batch is being taken (round 11); bounded (round 12)
                         {
                             context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy taking a share batch; ask again." }));
                             return;
                         }
-                        try
-                        {
-                        // A session that reported a share attests nothing (round 10).
-                        if (session.Reported)
-                        {
-                            context.Response.StatusCode = StatusCodes.Status409Conflict;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This validator reported a share in this session; it attests no key from it.", SessionId = sessionId, IsCompleted = false }));
-                            return;
-                        }
-
-                        // Check if ceremony is completed
-                        if (!session.IsCompleted)
-                        {
-                            context.Response.StatusCode = StatusCodes.Status202Accepted;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                            {
-                                Success = false,
-                                Message = "DKG ceremony not yet completed",
-                                SessionId = sessionId,
-                                IsCompleted = false
-                            }));
-                            return;
-                        }
-
-                        // NEW-26: this validator's attestation that the key is one it holds a share of, for this contract.
-                        // NEW-26 (follow-up): the attestation also binds the owner (the authenticated leader), the signing
-                        // threshold and the participant list of this validator's own session.
-                        // It also binds the public key package this validator finished with: a leader that gave participants
-                        // different commitments leaves them with different packages, and no proof (fourth review, round 3).
-                        // Only where consensus asks for it (a re-key, a creation from the rules' height): before, a validator
-                        // signing it while others did not failed honest creations during a rolling upgrade (round 4).
-                        var keyPackageHash = !string.IsNullOrEmpty(session.RekeyOf) || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight
-                            ? FrostDkgAttestation.KeyPackageHash(session.FinalPubkeyPackage) : null;
-                        var attestation = FrostDkgAttestation.SignLocal(session.SmartContractUID, session.GroupPublicKey, session.TaprootAddress,
-                            session.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(session.ParticipantAddresses?.Count ?? 0, session.RequiredThreshold, session.RekeyOf),
-                            session.ParticipantAddresses, session.RekeyOf, keyPackageHash);
-
-                        // Return final result
-                        context.Response.StatusCode = StatusCodes.Status200OK;
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                        {
-                            Success = true,
-                            Message = "DKG result retrieved",
-                            SessionId = sessionId,
-                            SmartContractUID = session.SmartContractUID,
-                            GroupPublicKey = session.GroupPublicKey,
-                            TaprootAddress = session.TaprootAddress,
-                            DKGProof = session.DKGProof,
-                            Attestation = attestation,
-                            PublicKeyPackageHash = keyPackageHash,
-                            // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
-                            Possession = string.IsNullOrEmpty(session.RekeyOf)
-                                ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null,
-                            IsCompleted = session.IsCompleted
-                        }, Formatting.Indented));
-                        }
+                        // The answer is made with the gate held and written once it is given back: a caller that does not read
+                        // its answer would otherwise keep the gate, and the share batch waiting for it would time out.
+                        try { (resultStatus, resultAnswer) = DkgResultAnswer(session, sessionId); }
                         finally { session.Gate.Release(); }
+
+                        context.Response.StatusCode = resultStatus;
+                        await context.Response.WriteAsync(resultAnswer);
+                        }
+                        finally { session.LeaveResultAsk(resultSource); }
                     }
                     catch (Exception ex)
                     {
@@ -3296,6 +3287,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = exitEnded }));
                                 return;
                             }
+                            // ... nor, on a vault the chain watches, once the payment or the transaction fixed for it is no
+                            // longer in state: a rewind past the reorg bound took it away after the session opened.
+                            if (!string.IsNullOrEmpty(session.WithdrawalRequestHash)
+                                && FrostSigningAuthorization.WatchedPaymentNoLongerPinned(session.WithdrawalRequestHash, session.SmartContractUID ?? "", session.BtcTxId) is { } unpinned)
+                            {
+                                LogUtility.Log($"[FROST] Sign Round 2 REFUSED for session {sessionId}: {session.WithdrawalRequestHash}: {unpinned}", "FrostStartup.SignRound2");
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = unpinned }));
+                                return;
+                            }
                             if (FrostSigningAuthorization.NotAtNetworkHeightToSign(session.SmartContractUID) is { } notReadyForShare)
                             {
                                 LogUtility.Log($"[FROST] Sign Round 2 REFUSED for session {sessionId}: {notReadyForShare}", "FrostStartup.SignRound2");
@@ -3737,7 +3738,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 FrostPeerKeyBackup.TrimUnbound(ownerAddress, uid => !string.IsNullOrEmpty(FrostDkgGuard.ResolveOnChainGroupPublicKey(uid)));
                                 // The owner already has as many recent backups awaiting a contract as are kept: this one was not.
-                                if (FrostPeerKeyBackup.GetBackup(ownerAddress, smartContractUID) == null)
+                                if (!FrostPeerKeyBackup.HasBackup(ownerAddress, smartContractUID))
                                 {
                                     context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Too many recent backups of this owner await a contract; not stored. Send it again later, or once its contract is on chain." }));
@@ -4117,6 +4118,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker
                         .ClearContractPin(scUID, pin.WithdrawalRequestHash, $"a pinned input is spent by a confirmed tx ({detail}); the pinned tx can never confirm");
+                    // Durably: a pin cleared in memory alone came back from the signing record at the next restart.
+                    VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.NotePinReleased(scUID, pin.WithdrawalRequestHash, pin.BtcTxId);
                     return;
                 }
                 utxoCheckDetail = $"spendcheck={verdict} ({detail})";
@@ -4263,9 +4266,13 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Re-creates pins from durable evidence after a restart; the in-memory pins do not survive one and a signed
-        /// transaction stays broadcastable. Withdrawals already completed on chain are skipped; the reconciler releases
-        /// the rest once their transactions resolve. No pin is made for a vault the chain watches, as none is when its
-        /// transaction is signed: its coins are held in consensus state.
+        /// transaction stays broadcastable. Payments already completed on chain are skipped (a withdrawal by its request
+        /// row, a bridge exit by its exit record), and so are records whose pin the reconciler released on proof that
+        /// their transaction can never confirm; the reconciler releases the rest once their transactions resolve. No pin
+        /// is made for a vault the chain watches, as none is when its transaction is signed: its coins are held in
+        /// consensus state. That includes every sweep, which is signed only for a watched vault. Exits and sweeps used to
+        /// be made pins again at every restart, all of them ever signed, each checked against Electrum every five
+        /// minutes.
         /// </summary>
         internal static int RestorePinsFromEvidence()
         {
@@ -4274,15 +4281,27 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 try
                 {
+                    if (ev.PinReleasedAt > 0)
+                        continue;
+                    if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.IsSweepReference(ev.WithdrawalRequestHash))
+                        continue;
                     // Where the chain's record of the vault cannot be read, the pin is made: one too many holds nothing up.
                     bool watched;
                     try { watched = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(ev.ScUID) != null; }
                     catch { watched = false; }
                     if (watched)
                         continue;
-                    var row = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(ev.WithdrawalRequestHash, ev.ScUID);
-                    if (row != null && row.IsCompleted)
-                        continue;
+                    if (ev.WithdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (BridgeExitCompletedOnChain(ev.WithdrawalRequestHash, ev.ScUID))
+                            continue;
+                    }
+                    else
+                    {
+                        var row = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(ev.WithdrawalRequestHash, ev.ScUID);
+                        if (row != null && row.IsCompleted)
+                            continue;
+                    }
                     if (VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.RestorePin(ev.ScUID, ev.WithdrawalRequestHash, ev.BtcTxId, ev.Outpoints, ev.Timestamp))
                         restored++;
                 }
@@ -4293,9 +4312,87 @@ namespace VerifiedXCore.Bitcoin.FROST
             return restored;
         }
 
+        /// <summary>
+        /// Whether every exit a bridge exit's signing reference can name on this vault is completed on chain: paid on
+        /// Bitcoin and closed, not failed (a failed exit paid nothing, and a transaction signed for it may still pay).
+        /// False when none is found or the records cannot be read: the pin is then made.
+        /// </summary>
+        internal static bool BridgeExitCompletedOnChain(string reference, string scUID)
+        {
+            try
+            {
+                var parts = reference.Substring(FrostSigningAuthorization.BtcExitPrefix.Length).Split('_');
+                if (parts.Length != 2 || string.IsNullOrWhiteSpace(parts[0])) return false;
+                var vault = FrostSigningAuthorization.VaultOf(scUID);
+                // Every exit of the burn part that names the vault, by its own contract or a part of its plan (the cap a
+                // signing is held to is not asked: it reads the locks, which a completed exit may no longer hold).
+                bool NamesVault(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState e)
+                {
+                    if (string.Equals(e.SmartContractUID, vault, StringComparison.Ordinal)) return true;
+                    if (string.IsNullOrWhiteSpace(e.AllocationsJson)) return false;
+                    var plan = JsonConvert.DeserializeObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(e.AllocationsJson);
+                    return plan != null && plan.Any(a => a != null && string.Equals(a.SmartContractUID, vault, StringComparison.Ordinal));
+                }
+                var exits = VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.FindByBurnHashPrefix(parts[0]).Where(NamesVault).ToList();
+                return exits.Count > 0 && exits.All(e => e.IsComplete && !e.IsFailedRecord);
+            }
+            catch { return false; }
+        }
+
         /// persists the key package, and marks the session as completed.
         /// Returns true if finalization succeeded.
         /// </summary>
+        /// <summary>
+        /// What GET /frost/dkg/result answers for a session, and its status: called with the session's gate held, and
+        /// written by the caller after the gate is given back.
+        /// </summary>
+        internal static (int Status, string Answer) DkgResultAnswer(DKGSession session, string sessionId)
+        {
+            // A session that reported a share attests nothing (round 10).
+            if (session.Reported)
+                return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "This validator reported a share in this session; it attests no key from it.", SessionId = sessionId, IsCompleted = false }));
+
+            // Check if ceremony is completed
+            if (!session.IsCompleted)
+                return (StatusCodes.Status202Accepted, JsonConvert.SerializeObject(new
+                {
+                    Success = false,
+                    Message = "DKG ceremony not yet completed",
+                    SessionId = sessionId,
+                    IsCompleted = false
+                }));
+
+            // NEW-26: this validator's attestation that the key is one it holds a share of, for this contract.
+            // NEW-26 (follow-up): the attestation also binds the owner (the authenticated leader), the signing
+            // threshold and the participant list of this validator's own session.
+            // It also binds the public key package this validator finished with: a leader that gave participants
+            // different commitments leaves them with different packages, and no proof (fourth review, round 3).
+            // Only where consensus asks for it (a re-key, a creation from the rules' height): before, a validator
+            // signing it while others did not failed honest creations during a rolling upgrade (round 4).
+            var keyPackageHash = !string.IsNullOrEmpty(session.RekeyOf) || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight
+                ? FrostDkgAttestation.KeyPackageHash(session.FinalPubkeyPackage) : null;
+            var attestation = FrostDkgAttestation.SignLocal(session.SmartContractUID, session.GroupPublicKey, session.TaprootAddress,
+                session.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(session.ParticipantAddresses?.Count ?? 0, session.RequiredThreshold, session.RekeyOf),
+                session.ParticipantAddresses, session.RekeyOf, keyPackageHash);
+
+            return (StatusCodes.Status200OK, JsonConvert.SerializeObject(new
+            {
+                Success = true,
+                Message = "DKG result retrieved",
+                SessionId = sessionId,
+                SmartContractUID = session.SmartContractUID,
+                GroupPublicKey = session.GroupPublicKey,
+                TaprootAddress = session.TaprootAddress,
+                DKGProof = session.DKGProof,
+                Attestation = attestation,
+                PublicKeyPackageHash = keyPackageHash,
+                // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
+                Possession = string.IsNullOrEmpty(session.RekeyOf)
+                    ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null,
+                IsCompleted = session.IsCompleted
+            }, Formatting.Indented));
+        }
+
         /// <summary>
         /// Settles the place a kept start took in a full room of creations or re-keys (FrostSessionStorage.SettleDkgPlace) and
         /// says so. False when there was none to take after all: the start's session is given up and the start refused.

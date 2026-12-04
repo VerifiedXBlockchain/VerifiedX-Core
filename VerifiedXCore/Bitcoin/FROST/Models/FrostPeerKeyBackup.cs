@@ -263,10 +263,55 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         #region Database Methods
 
+        /// <summary>The database whose backups were last given their indexes (<see cref="GetDb"/>).</summary>
+        private static object? _indexed;
+
+        /// <summary>
+        /// The backups, indexed by contract and by owner. Every lookup names one or both, and without an index each one
+        /// read every backup held, its encrypted blob included. The indexes are made once for a database (on an existing
+        /// store, the first call reads it through once). If they cannot be made the store works as before, unindexed.
+        /// </summary>
         private static ILiteCollection<FrostPeerKeyBackup> GetDb()
         {
-            var db = DbContext.DB_vBTC.GetCollection<FrostPeerKeyBackup>("rsrv_frost_peer_backups");
+            var database = DbContext.DB_vBTC;
+            var db = database.GetCollection<FrostPeerKeyBackup>("rsrv_frost_peer_backups");
+            if (!ReferenceEquals(Volatile.Read(ref _indexed), database))
+            {
+                try
+                {
+                    db.EnsureIndex(x => x.SmartContractUID);
+                    db.EnsureIndex(x => x.OwnerAddress);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Indexing the FROST peer backups failed; lookups read the whole store until it succeeds: {ex.Message}", "FrostPeerKeyBackup.GetDb");
+                }
+                Volatile.Write(ref _indexed, database);
+            }
             return db;
+        }
+
+        /// <summary>
+        /// One owner's backup for one contract. The contract is named first: a contract has at most one backup for each of
+        /// its holders, while an owner has one for every vault it holds a share of. Oldest first, the order a lookup took
+        /// its first match in before the index (through a non-unique index the first match is in no fixed order).
+        /// </summary>
+        internal static ILiteQueryable<FrostPeerKeyBackup> OfContractAndOwner(string smartContractUID, string ownerAddress) =>
+            GetDb().Query().Where(x => x.SmartContractUID == smartContractUID && x.OwnerAddress == ownerAddress).OrderBy(x => x.Id);
+
+        /// <summary>An owner's backups.</summary>
+        internal static ILiteQueryable<FrostPeerKeyBackup> OfOwner(string ownerAddress) =>
+            GetDb().Query().Where(x => x.OwnerAddress == ownerAddress);
+
+        /// <summary>Whether a backup is held for this owner and contract, without reading it.</summary>
+        public static bool HasBackup(string ownerAddress, string smartContractUID)
+        {
+            try { return OfContractAndOwner(smartContractUID, ownerAddress).Exists(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to look up a FROST peer backup: {ex.Message}", "FrostPeerKeyBackup.HasBackup");
+                return false;
+            }
         }
 
         /// <summary>
@@ -277,9 +322,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             try
             {
                 var db = GetDb();
-                var existing = db.FindOne(x =>
-                    x.OwnerAddress == backup.OwnerAddress &&
-                    x.SmartContractUID == backup.SmartContractUID);
+                // What is held is judged by its group key alone: its blob is not read for that.
+                var held = OfContractAndOwner(backup.SmartContractUID, backup.OwnerAddress).Select(x => new { x.Id, x.GroupPublicKey }).FirstOrDefault();
+                var existing = held == null ? null : new FrostPeerKeyBackup { Id = held.Id, GroupPublicKey = held.GroupPublicKey };
 
                 if (existing == null)
                 {
@@ -325,7 +370,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             try
             {
                 var db = GetDb();
-                var unbound = db.Find(x => x.OwnerAddress == ownerAddress && x.Unbound)
+                // Counted by when each was stored: the blobs are not read for that.
+                var unbound = OfOwner(ownerAddress).Where(x => x.Unbound).Select(x => new { x.Id, x.SmartContractUID, x.StoredTimestamp }).ToList()
                     .OrderByDescending(x => x.StoredTimestamp).ThenByDescending(x => x.Id).ToList();
                 var young = unbound.Where(x => now - x.StoredTimestamp < UnboundGraceSeconds).ToList();
                 var old = unbound.Where(x => now - x.StoredTimestamp >= UnboundGraceSeconds).ToList();
@@ -339,8 +385,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 {
                     if (namesAContract(row.SmartContractUID) && !OutsideSnapshot(row.SmartContractUID))
                     {
-                        row.Unbound = false;
-                        db.UpdateSafe(row);
+                        if (db.FindById(row.Id) is { } kept)
+                        {
+                            kept.Unbound = false;
+                            db.UpdateSafe(kept);
+                        }
                         continue;
                     }
                     if (db.Delete(row.Id)) removed++;
@@ -382,8 +431,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                return db.Find(x => x.OwnerAddress == ownerAddress).ToList();
+                return OfOwner(ownerAddress).ToList();
             }
             catch (Exception ex)
             {
@@ -400,10 +448,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                return db.FindOne(x =>
-                    x.OwnerAddress == ownerAddress &&
-                    x.SmartContractUID == smartContractUID);
+                return OfContractAndOwner(smartContractUID, ownerAddress).FirstOrDefault();
             }
             catch (Exception ex)
             {
@@ -444,23 +489,26 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var now = nowUnix ?? TimeUtil.GetTime();
                 var db = GetDb();
                 var activeSet = new HashSet<string>(activeValidatorAddresses);
-                var allBackups = db.FindAll().ToList();
+                // Every backup's owner and stamp, without its blob; one whose stamp changes is read whole to be written back.
+                var allBackups = db.Query().Select(x => new { x.Id, x.OwnerAddress, x.MissingSince }).ToList();
                 var staleCount = 0;
+                void Stamp(long id, long missingSince)
+                {
+                    if (db.FindById(id) is not { } whole) return;
+                    whole.MissingSince = missingSince;
+                    db.UpdateSafe(whole);
+                }
 
                 foreach (var backup in allBackups)
                 {
                     if (activeSet.Contains(backup.OwnerAddress))
                     {
                         if (backup.MissingSince != 0)
-                        {
-                            backup.MissingSince = 0;
-                            db.UpdateSafe(backup);
-                        }
+                            Stamp(backup.Id, 0);
                     }
                     else if (backup.MissingSince == 0)
                     {
-                        backup.MissingSince = now;
-                        db.UpdateSafe(backup);
+                        Stamp(backup.Id, now);
                     }
                     else if (now - backup.MissingSince > StaleGraceSeconds)
                     {

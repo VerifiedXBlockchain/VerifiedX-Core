@@ -34,9 +34,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// confirmed yet (that withdrawal is already debited on the ledger, so the coin counts until it is spent).
         /// </summary>
         /// <remarks>Less the coins under a retired key that too few of its holders are left to move (<see cref="BtcVaultKeys.StrandedSats"/>,
-        /// from <see cref="Globals.RetiredKeyHealthHeight"/>): they back nothing while they cannot be signed out.</remarks>
+        /// from <see cref="Globals.RetiredKeyHealthHeight"/>): they back nothing while they cannot be signed out. And less the
+        /// coins credited from <see cref="Globals.DepositMaturityHeight"/> that are not yet buried as deep as their value asks
+        /// (<see cref="BtcDepositMaturity.YoungSats"/>): until then they cannot be transferred, withdrawn or locked for the
+        /// bridge, so a Bitcoin double spend of a large deposit cannot be cashed out first.</remarks>
         public static decimal DepositBtc(string scUID, LiteDatabase? db = null) =>
-            BtcVaultKeys.BackingSats(scUID, db) / SatsPerBtc;
+            (BtcVaultKeys.BackingSats(scUID, db) - BtcDepositMaturity.YoungSats(scUID, db)) / SatsPerBtc;
+
+        /// <summary>The coins of the vault not yet buried as deep as their value asks, in BTC (<see cref="BtcDepositMaturity"/>).</summary>
+        public static decimal YoungBtc(string scUID, LiteDatabase? db = null) =>
+            BtcDepositMaturity.YoungSats(scUID, db) / SatsPerBtc;
 
         /// <summary>
         /// What the vault has paid out for bridge exits, in BTC: part of its owner's ledger figure. A lock for the bridge

@@ -122,6 +122,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? FreeOf { get; set; }
         /// <summary>The deposit script the coin pays (which of the vault's keys signs for it). Null: the vault's first script.</summary>
         public string? ScriptHex { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.DepositMaturityHeight"/>: the VFX block that credited the coin; 0 for a coin credited before.
+        /// Such a coin counts toward what its vault's owner can spend only once it is buried as deep as its value asks
+        /// (<see cref="BtcDepositMaturity"/>).
+        /// </summary>
+        public long CreditedAtVfxHeight { get; set; }
+        /// <summary>
+        /// Paid by a transaction that also spent a coin of the same vault: a withdrawal's change, a sweep's output. Only the
+        /// vault's signers could make it, so nobody outside can double spend it, and it counts at the usual depth.
+        /// </summary>
+        public bool VaultMade { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -192,7 +203,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long AtVfxHeight { get; set; }
         /// <summary>Validator addresses, ordinal order.</summary>
         public List<string> Addresses { get; set; } = new();
+        /// <summary>From <see cref="Globals.SignerEndorsementHeight"/>: eligible validators left out of this epoch's set for not taking part (<see cref="BtcSignerAttendance"/>).</summary>
+        public List<string>? Benched { get; set; }
+        /// <summary>The hashes of the reports and rewinds mined under this epoch's signatures.</summary>
+        public List<string>? MinedReports { get; set; }
+        /// <summary>The validators whose signatures those mined reports carried.</summary>
+        public List<string>? SignedMined { get; set; }
+        /// <summary>The reports its members (and benched validators) endorsed in their heartbeats, the newest few each.</summary>
+        public Dictionary<string, List<ReportEndorsementEntry>>? Endorsements { get; set; }
         public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>One endorsement a heartbeat carried: a report hash and the endorser's signature over it, a report signature.</summary>
+    public sealed class ReportEndorsementEntry
+    {
+        public string ReportHash { get; set; } = "";
+        public string Signature { get; set; } = "";
+        public long AtVfxHeight { get; set; }
     }
 
     public enum VaultWithdrawalState

@@ -865,6 +865,8 @@ namespace VerifiedXCore.Data
                             || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT)
                         {
                             VerifiedXCore.Services.ValidatorBond.OnTransactionApplied(tx, block.Height);
+                            // A report signer's heartbeat endorses the report it signed last (BtcSignerAttendance).
+                            VerifiedXCore.Bitcoin.Attestation.BtcSignerAttendance.OnHeartbeat(tx, block.Height);
                         }
 
                         if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)

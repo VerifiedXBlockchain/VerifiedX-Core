@@ -367,8 +367,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             };
             // ... except that the attestations name this vault (a creation's proof, or another vault's, is not this re-key's),
             // the threshold is the one every re-key uses, and two thirds of the eligible validators suffice.
+            // From RekeyEligibleBeforeBlockHeight the participants are judged as the block before left the bonds: block
+            // validation reads that state and apply reads it after the block's earlier transactions, and a participant's
+            // exit placed before the re-key in the same block made apply skip a re-key validation had accepted.
+            var eligibleBefore = vfxHeight >= Globals.RekeyEligibleBeforeBlockHeight;
             var ceremonyError = FrostDkgAttestation.Validate(feature, keyUid, proof.Owner ?? "",
-                () => VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
+                () => eligibleBefore
+                    ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
+                    : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
                 rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight));
             if (ceremonyError != null) return ceremonyError;
 
@@ -387,6 +393,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Generation = current.Generation + 1, KeyUID = keyUid, Holders = participants, MinSigners = proof.Threshold,
                 GroupKeyHex = proof.GroupPublicKey, HealthyHolders = participants.Count, HealthCheckedAtVfxHeight = vfxHeight,
             };
+            return null;
+        }
+
+        /// <summary>
+        /// Why a re-key is refused for the ceremony time in its new key's UID, against the time of the transaction that
+        /// carries it; null when the time stands, and before <see cref="Globals.RekeyCeremonyTimeHeight"/>. The time must
+        /// read as a number and not lie ahead of the transaction's own by more than the skew a transaction's time is
+        /// allowed. A time nothing bounds from above could be chosen to pass, or to escape, the check that the ceremony
+        /// ran after the key fell due (<see cref="Refusal"/>). Reads the transaction and the height only.
+        /// </summary>
+        public static string? CeremonyTimeRefusal(BtcRekey rekey, long txTimestamp, long vfxHeight)
+        {
+            if (vfxHeight < Globals.RekeyCeremonyTimeHeight) return null;
+            var keyUid = FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID ?? "";
+            if (!long.TryParse(KeyUidTime(keyUid), out var made))
+                return "the new key's UID carries no ceremony time that can be read";
+            if (made > txTimestamp + Globals.MaxFutureSkewSeconds)
+                return "the new key's ceremony time is later than its re-key";
             return null;
         }
 
@@ -493,7 +517,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ErrorLogUtility.LogError($"Re-key {tx?.Hash} at block {vfxHeight} was not applied: {parseReason}", "BtcVaultKeys.ApplyRekey()");
                 return;
             }
-            var refusal = Refusal(rekey, vfxHeight, out var newKey, db);
+            var refusal = Refusal(rekey, vfxHeight, out var newKey, db) ?? CeremonyTimeRefusal(rekey, tx!.Timestamp, vfxHeight);
             if (refusal != null || newKey == null)
             {
                 ErrorLogUtility.LogError($"Re-key {tx!.Hash} of vault {rekey.ContractUID} at block {vfxHeight} was not applied: {refusal}", "BtcVaultKeys.ApplyRekey()");

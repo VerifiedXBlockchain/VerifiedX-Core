@@ -101,6 +101,45 @@ namespace VerifiedXCore.Tests
             finally { Globals.VaultShortfallSharedFromStartHeight = prior; }
         }
 
+        /// <summary>
+        /// What is owed back is paid out of the vault's surplus, and a payback is spendable at once. A fresh large deposit is
+        /// not yet buried as deep as its value asks (DepositMaturityHeight): it pays nothing back until it is, or a Bitcoin
+        /// reorganisation could undo it after its vBTC had been paid out.
+        /// </summary>
+        [Fact]
+        public async Task AYoungDeposit_PaysNothingBack_UntilItIsDeepEnough()
+        {
+            var prior = Globals.VaultShortfallSharedFromStartHeight;
+            var priorMaturity = Globals.DepositMaturityHeight;
+            Globals.VaultShortfallSharedFromStartHeight = 1;
+            BtcAttestRules.ShareReturnBlocksOverride = 6;
+            try
+            {
+                var vault = await ShortVault();
+                var (first, _) = await TwoWithdrawalsOfHalf(vault.Uid);
+                await ToThePayBackBlockAfter(6);
+                Assert.Equal(0, BtcAttestStore.Withdrawal(first.Ref)!.ShareReturnedAtVfxHeight);
+
+                Globals.DepositMaturityHeight = Tip + 1;
+                var at = await MineAndReport(Pay(vault.Script, 20 * 100_000_000L));          // 20 BTC: twelve blocks deep
+                Assert.True(BtcAttestStore.Total(vault.Uid).HeldSats > 0);
+                await ToThePayBackBlockAfter(1);
+                Assert.Equal(0, BtcAttestStore.Withdrawal(first.Ref)!.ShareReturnedAtVfxHeight);
+                Assert.Equal(0M, await Spendable(vault.Uid, _holder));
+
+                await ToThePayBackBlockAfter(12);
+                Assert.True(BtcAttestStore.GetMeta()!.EventsThroughHeight + BtcAttestRules.Depth >= at + 12);
+                Assert.True(BtcAttestStore.Withdrawal(first.Ref)!.ShareReturnedAtVfxHeight > 0);
+                Assert.Equal(0.001M, await Spendable(vault.Uid, _holder));
+            }
+            finally
+            {
+                Globals.VaultShortfallSharedFromStartHeight = prior;
+                Globals.DepositMaturityHeight = priorMaturity;
+                BtcAttestRules.ShareReturnBlocksOverride = null;
+            }
+        }
+
         [Fact]
         public async Task FromTheHeight_WhatWithdrawalsWereNotPaid_IsPaidBackOnceTheVaultHoldsMoreThanItOwes_AndNotBefore()
         {

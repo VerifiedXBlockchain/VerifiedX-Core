@@ -511,6 +511,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// input, while the rest are as many as the key signs with (asked again, a slow holder costs every input the same
         /// wait). The list is left as it is for a key the chain holds no row for: how many it signs with is not known here.
         /// </summary>
+        /// <summary>New sessions a signing run opens for one input when holders withhold Round 2, each without them.</summary>
+        internal const int MaxWithheldRetries = 3;
+
+        /// <summary>Tests only: stands in for one input's signing ceremony (sighash, holders asked, input).</summary>
+        internal static Func<string, List<VBTCValidator>, int, Task<FrostCeremonyOutcome>>? CeremonyForTests;
+
         internal static List<VBTCValidator> WithoutSlowHolders(List<VBTCValidator> validators, IReadOnlyCollection<string> slow, string scUID)
         {
             if (slow.Count == 0 || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) is not { } key) return validators;
@@ -663,24 +669,51 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (FrostMPCService.RunDeadline.Value.IsCancellationRequested)
                         return (false, string.Empty, string.Empty, $"FROST signing failed for input {i}: the signing run's deadline passed", null);
 
-                    // Coordinate FROST signing ceremony for this input's sighash
-                    var ceremonyOutcome = await FrostMPCService.CoordinateSigningCeremony(
-                        sighashHex,
-                        scUID,
-                        validators,
-                        threshold,
-                        ceremonyId,
-                        coordinatorAddress,
-                        withdrawalRequestHash,
-                        inputAuth,
-                        inputIndex: i,
-                        txContext: txContext);
+                    // An input this key already signed with this sighash (an earlier attempt that failed at a later input)
+                    // is not signed again: the signature is the same whoever made it.
+                    if (FrostSignatureStore.TryGet(frostGroupPublicKey, sighashHex, out var kept))
+                    {
+                        unsignedTx.Inputs[i].WitScript = new WitScript(Op.GetPushOp(Convert.FromHexString(kept)));
+                        continue;
+                    }
 
-                    validators = WithoutSlowHolders(validators, ceremonyOutcome.SlowHolders, scUID);
-                    // An attempt that fails at a later input names the holders that were slow for any input before it
-                    // too, so the next attempt does not ask them again.
-                    slowSoFar.UnionWith(ceremonyOutcome.SlowHolders);
-                    ceremonyOutcome.SlowHolders = slowSoFar.ToList();
+                    // Coordinate FROST signing ceremony for this input's sighash. A holder that committed in Round 1 and
+                    // gave no share fails the session; a new session goes on at once without it while the rest are still as
+                    // many as the key signs with (a start the wallet signed in advance cannot open a new session).
+                    FrostCeremonyOutcome ceremonyOutcome;
+                    var withheldSoFar = new HashSet<string>(StringComparer.Ordinal);
+                    for (var attempt = 0; ; attempt++)
+                    {
+                        ceremonyOutcome = CeremonyForTests != null ? await CeremonyForTests(sighashHex, validators, i) : await FrostMPCService.CoordinateSigningCeremony(
+                            sighashHex,
+                            scUID,
+                            validators,
+                            threshold,
+                            ceremonyId,
+                            coordinatorAddress,
+                            withdrawalRequestHash,
+                            inputAuth,
+                            inputIndex: i,
+                            txContext: txContext);
+
+                        validators = WithoutSlowHolders(validators, ceremonyOutcome.SlowHolders, scUID);
+                        // An attempt that fails at a later input names the holders that were slow for any input before it
+                        // too, so the next attempt does not ask them again.
+                        slowSoFar.UnionWith(ceremonyOutcome.SlowHolders);
+                        ceremonyOutcome.SlowHolders = slowSoFar.ToList();
+
+                        if (ceremonyOutcome.Success || ceremonyOutcome.FailureCode != FrostCeremonyFailureCode.Round2SharesWithheld
+                            || inputAuth != null || attempt >= MaxWithheldRetries || FrostMPCService.RunDeadline.Value.IsCancellationRequested)
+                            break;
+                        withheldSoFar.UnionWith(ceremonyOutcome.Withholders ?? new List<string>());
+                        var without = WithoutSlowHolders(validators, withheldSoFar, scUID);
+                        if (without.Count == validators.Count) break;           // nobody can be left out: the run ends as before
+                        validators = without;
+                        LogUtility.Log($"[FROST] Input {i}: Round 2 withheld by {string.Join(",", ceremonyOutcome.Withholders ?? new List<string>())}; a new session goes on without them ({validators.Count} holders).",
+                            "BitcoinTransactionService.SignTransactionWithFROST()");
+                    }
+                    if (withheldSoFar.Count > 0)
+                        ceremonyOutcome.Withholders = withheldSoFar.Union(ceremonyOutcome.Withholders ?? new List<string>(), StringComparer.Ordinal).ToList();
 
                     if (!ceremonyOutcome.Success)
                     {
@@ -732,6 +765,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     // Create Taproot key-path witness: just the 64-byte Schnorr signature (SIGHASH_DEFAULT omits the byte)
                     var witness = new WitScript(Op.GetPushOp(aggregateSignatureBytes));
                     unsignedTx.Inputs[i].WitScript = witness;
+                    FrostSignatureStore.Keep(frostGroupPublicKey, sighashHex, signingResult.SchnorrSignature);
                 }
 
                 string signedTxHex = unsignedTx.ToHex();

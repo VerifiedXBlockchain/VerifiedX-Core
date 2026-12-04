@@ -98,7 +98,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // timestamp: anyone can wrap a report waiting to be mined anew, and each copy's signatures cost a check.
                     if (admission && CopyInMempool(tx, report.Hash(), height))
                         return (false, "This Bitcoin report is already in the mempool.");
-                    var outcome = BtcReportVerifier.Verify(report, height);
+                    var outcome = BtcReportVerifier.Verify(report, height, tx.Timestamp);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin report refused: {outcome.Error}");
                     if (admission) DropOtherCopies(tx, outcome.ReportHash);
@@ -114,7 +114,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // cost a full check of its signatures and up to 500 headers.
                     if (admission && CopyInMempool(tx, rewind.Hash(), height))
                         return (false, "This Bitcoin rewind is already in the mempool.");
-                    var outcome = BtcReportVerifier.VerifyRewind(rewind, height);
+                    var outcome = BtcReportVerifier.VerifyRewind(rewind, height, tx.Timestamp);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin rewind refused: {outcome.Error}");
                     if (admission) DropOtherCopies(tx, outcome.ReportHash);
@@ -124,7 +124,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!BtcRekey.TryParse(tx.Data, out var rekey, out var parseReason) || rekey == null)
                         return (false, parseReason ?? "The re-key does not parse.");
-                    var refusal = BtcVaultKeys.Refusal(rekey, height, out _);
+                    var refusal = BtcVaultKeys.Refusal(rekey, height, out _) ?? BtcVaultKeys.CeremonyTimeRefusal(rekey, tx.Timestamp, height);
                     if (refusal != null)
                         return (false, $"Re-key refused: {refusal}");
                     if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
