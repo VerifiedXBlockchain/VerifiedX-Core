@@ -151,6 +151,19 @@ namespace VerifiedXCore.Tests
         /// A validator does not follow headers timed more than two hours ahead of its own clock (Bitcoin's rule; consensus
         /// cannot apply it, a node following Bitcoin can). What it does not follow it does not report or sign.
         /// </summary>
+        /// <summary>A header below version 4 is not Bitcoin since BIP 34, 66 and 65: the node does not follow it.</summary>
+        [Fact]
+        public void TheHeaderChain_RefusesAHeaderBelowVersion4()
+        {
+            var chain = NewChain();
+            _btc.MineEmpty(1);
+            _btc.Version = 3;
+            _btc.MineEmpty(1);
+            Assert.Equal(BtcHeaderAdd.Invalid, chain.Add(Headers(_btc, First, First + 1), out var reason));
+            Assert.Contains("has version 3", reason);
+            Assert.Equal(Checkpoint, chain.TipHeight);
+        }
+
         [Fact]
         public void TheHeaderChain_DoesNotFollowHeadersTimedMoreThanTwoHoursAhead()
         {
