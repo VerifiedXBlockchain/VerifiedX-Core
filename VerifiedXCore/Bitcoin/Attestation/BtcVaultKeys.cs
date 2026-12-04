@@ -176,7 +176,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (holders.Count == 0 || threshold <= 0) continue;
                 var healthy = holders.Count(Counts);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
-                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold));
+                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight));
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
                 if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince) continue;
@@ -272,12 +272,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// A public vault's key that signs with fewer than the re-key count of its holders (a key made at 51% before
-        /// <see cref="Globals.BridgeVaultKeyFloorHeight"/>). From that height it is due for replacement, and the re-key
-        /// gives it the count. An S3C vault's key is its owner's matter and is never below it.
+        /// A public vault's key that signs with fewer than the floor count of its holders at <paramref name="height"/> (a key
+        /// made at 51% before <see cref="Globals.BridgeVaultKeyFloorHeight"/>): the re-key count, and from
+        /// <see cref="Globals.VaultKeyPairHeight"/> the pair's 55% (<see cref="FrostDkgAttestation.FloorThreshold"/>). From the
+        /// floor's height it is due for replacement, and the re-key gives it the count. An S3C vault's key is its owner's
+        /// matter and is never below it.
         /// </summary>
-        internal static bool BelowFloor(VaultDepositScriptRow key, int holders, int minSigners) =>
-            minSigners < FrostDkgAttestation.RekeyThreshold(holders) && VBTCChainView.GetVault(key.SmartContractUID) is { } vault && !vault.Feature.IsS3C;
+        internal static bool BelowFloor(VaultDepositScriptRow key, int holders, int minSigners, long height) =>
+            minSigners < FrostDkgAttestation.FloorThreshold(holders, height) && VBTCChainView.GetVault(key.SmartContractUID) is { } vault && !vault.Feature.IsS3C;
 
         /// <summary>
         /// Why a bridge lock on this vault is refused at <paramref name="height"/>: from
@@ -293,8 +295,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (key == null) return $"Vault {scUID} has no Bitcoin key the chain watches; it takes no bridge lock.";
             var holders = Holders(key).Count;
             var threshold = MinSigners(key);
-            if (threshold < FrostDkgAttestation.RekeyThreshold(holders))
-                return $"Vault {scUID}'s Bitcoin key signs with {threshold} of its {holders} holders, fewer than the {FrostDkgAttestation.RekeyThreshold(holders)} a vault backing vBTC.b needs; it takes no bridge lock until it has a new key.";
+            if (threshold < FrostDkgAttestation.FloorThreshold(holders, height))
+                return $"Vault {scUID}'s Bitcoin key signs with {threshold} of its {holders} holders, fewer than the {FrostDkgAttestation.FloorThreshold(holders, height)} a vault backing vBTC.b needs; it takes no bridge lock until it has a new key.";
             if (key.RekeyDueSinceVfxHeight > 0)
                 return $"Vault {scUID}'s Bitcoin key has been due for replacement since block {key.RekeyDueSinceVfxHeight} (too few of its holders still count); it takes no bridge lock until it has a new key.";
             return StrandedLockRefusal(scUID, height, db);
@@ -326,8 +328,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var current = BtcAttestStore.ScriptRowForVault(rekey.ContractUID, db);
             if (current == null || !string.Equals(current.SmartContractUID, rekey.ContractUID, StringComparison.Ordinal))
                 return $"no vault {rekey.ContractUID} is watched (a re-key names the vault's UID exactly)";
-            if (current.RekeyDueSinceVfxHeight <= 0 || current.RekeyDueSinceVfxHeight > vfxHeight)
+            // A re-key made on another branch for a key this branch has since replaced is recorded beside the current key.
+            var siblingOf = SiblingTarget(rekey, current, vfxHeight, db);
+            if (siblingOf == null && (current.RekeyDueSinceVfxHeight <= 0 || current.RekeyDueSinceVfxHeight > vfxHeight))
                 return $"vault {rekey.ContractUID}'s key is not due for replacement";
+            // The key the new one was made to replace: the vault's current key, or the replaced one it was made for.
+            var replaced = siblingOf ?? current;
+            if (siblingOf != null && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex) >= MaxSiblingsPerKey)
+                return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
             var vault = VBTCChainView.GetVault(rekey.ContractUID);
             if (vault == null) return $"vault {rekey.ContractUID} is not in state";
             // A pool's own validators hold an S3C vault's key: whom to move it to is its owner's matter, not a rule's.
@@ -342,8 +350,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The new key's UID is the one the chain fixed for it when the key fell due (its first 32 characters; the
             // rest is when the ceremony ran, so a retry has its own). Nothing else can be created under it from that
             // block on, so no contract (an NFT, an S3C vault made by a few validators in seconds) can take it first.
-            if (!keyUid.StartsWith(NextKeyHex(current) + ":", StringComparison.Ordinal))
-                return $"the new key's UID is not the one fixed for this vault's next key ({NextKeyHex(current)}:<time>)";
+            if (!keyUid.StartsWith(NextKeyHex(replaced) + ":", StringComparison.Ordinal))
+                return $"the new key's UID is not the one fixed for this vault's next key ({NextKeyHex(replaced)}:<time>)";
             // Another vault's UID or another key's is refused. Any other contract under the same UID is not: its holders
             // learn the UID when the ceremony starts, and minting an NFT under it first would otherwise block every
             // re-key (a key UID is looked up as a key before it is looked up as a contract, and no vault can ever be
@@ -353,7 +361,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (scripts.Exists(x => x.KeyUID == keyUid)) return "the new key's UID is already a key's";
             // The ceremony ran after the key fell due (a UID ends in the time it was made): no proof is kept in hand for
             // a key before it is due.
-            var dueBlock = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(current.RekeyDueSinceVfxHeight);
+            var dueBlock = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(replaced.RekeyDueSinceVfxHeight);
             if (dueBlock != null && long.TryParse(KeyUidTime(keyUid), out var made)
                 && made < dueBlock.Timestamp - Globals.MaxFutureSkewSeconds - 3600)
                 return "the new key's ceremony was run before the key fell due";
@@ -375,7 +383,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 () => eligibleBefore
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
                     : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
-                rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight));
+                rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight),
+                pair: FrostDkgAttestation.PairActive(vfxHeight));
             if (ceremonyError != null) return ceremonyError;
 
             string scriptHex;
@@ -385,29 +394,88 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             var meta = BtcAttestStore.GetMeta(db);
             var participants = FrostDkgAttestation.Canonical(proof.Participants);
+            var watchFrom = meta == null ? 0 : Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - BtcAttestRules.WatchBackBlocks + 1);
+            // A key made on another branch may have been paid well before it is recorded here (it is put back in the mempool
+            // for days): it is watched from the first Bitcoin block attested once the key it replaces fell due. Nothing
+            // could be paid to it before: its ceremony ran after that (checked above), and a block mined later is attested later.
+            if (siblingOf != null && meta != null)
+            {
+                // Read by the write stamp's index: a header is stamped when it is attested and only ever written again
+                // later, so every header attested since the due block is among those stamped since it.
+                var due = siblingOf.RekeyDueSinceVfxHeight;
+                var firstSinceDue = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers)
+                    .Find(x => x.LastModifiedHeight >= due).Where(x => x.AttestedAtVfxHeight >= due).Select(x => x.Height).DefaultIfEmpty(long.MaxValue).Min();
+                watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, firstSinceDue));
+            }
             newKey = new VaultDepositScriptRow
             {
                 ScriptHex = scriptHex, SmartContractUID = current.SmartContractUID, DepositAddress = feature.DepositAddress,
                 CreatedAtVfxHeight = vfxHeight,
-                WatchFromBitcoinHeight = meta == null ? 0 : Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - BtcAttestRules.WatchBackBlocks + 1),
-                Generation = current.Generation + 1, KeyUID = keyUid, Holders = participants, MinSigners = proof.Threshold,
+                WatchFromBitcoinHeight = watchFrom,
+                Generation = replaced.Generation + 1, KeyUID = keyUid, Holders = participants, MinSigners = proof.Threshold,
                 GroupKeyHex = proof.GroupPublicKey, HealthyHolders = participants.Count, HealthCheckedAtVfxHeight = vfxHeight,
+                // Never the vault's key: recorded retired, so what is paid to it is swept to the current key.
+                SiblingOfScriptHex = siblingOf?.ScriptHex, RetiredAtVfxHeight = siblingOf != null ? vfxHeight : 0,
             };
+            return null;
+        }
+
+        /// <summary>Keys made on other branches recorded for one replaced key, at most.</summary>
+        public const int MaxSiblingsPerKey = 3;
+
+        /// <summary>
+        /// From <see cref="Globals.SiblingKeyHeight"/>: the replaced key of the vault a re-key was made for, when it was not
+        /// made for the current key. Two leaders' ceremonies for one due key can both finish, and when the network's
+        /// branches differ for a while each can be mined on its own branch. Bitcoin paid on the branch the network leaves
+        /// (a sweep to its new key, the change of a fee bump, a released coin) goes to a key the other branch never
+        /// recorded, and nothing could move it again. Such a re-key's ceremony proof is as valid as it was there, and its
+        /// UID names the key it was made for (<see cref="NextKeyHex"/> of that key, fixed when it fell due), so the key is
+        /// recorded beside the current one. Null for a re-key of the current key, and below the height.
+        /// </summary>
+        private static VaultDepositScriptRow? SiblingTarget(BtcRekey rekey, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight < Globals.SiblingKeyHeight) return null;
+            var uid = FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID ?? "";
+            if (uid.IndexOf(':') != 32) return null;
+            var hex = uid[..32];
+            if (current.RekeyDueSinceVfxHeight > 0 && current.RekeyDueSinceVfxHeight <= vfxHeight && NextKeyHex(current) == hex) return null;
+            return BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).FirstOrDefault(k =>
+                k.RetiredAtVfxHeight > 0 && k.SiblingOfScriptHex == null && k.RekeyDueSinceVfxHeight > 0 && k.RekeyDueSinceVfxHeight <= vfxHeight
+                && NextKeyHex(k) == hex);
+        }
+
+        /// <summary>
+        /// Why a re-key is refused for the ceremony time in its new key's UID, against the time of the transaction that
+        /// carries it; null when the time stands, and before <see cref="Globals.RekeyCeremonyTimeHeight"/>. The time must
+        /// read as a number and not lie ahead of the transaction's own by more than the skew a transaction's time is
+        /// allowed. A time nothing bounds from above could be chosen to pass, or to escape, the check that the ceremony
+        /// ran after the key fell due (<see cref="Refusal"/>). Reads the transaction and the height only.
+        /// </summary>
+        public static string? CeremonyTimeRefusal(BtcRekey rekey, long txTimestamp, long vfxHeight)
+        {
+            if (vfxHeight < Globals.RekeyCeremonyTimeHeight) return null;
+            var keyUid = FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID ?? "";
+            if (!long.TryParse(KeyUidTime(keyUid), out var made))
+                return "the new key's UID carries no ceremony time that can be read";
+            if (made > txTimestamp + Globals.MaxFutureSkewSeconds)
+                return "the new key's ceremony time is later than its re-key";
             return null;
         }
 
         /// <summary>
         /// Why a validator does not join a re-key's ceremony for this vault now; null when it may. The vault's current key
-        /// must be due at the tip and the vault not an S3C vault, and the threshold the one every re-key uses.
+        /// must be due at the tip and the vault not an S3C vault, and the threshold the one every re-key uses for a key
+        /// entering the next block (<see cref="FrostDkgAttestation.RekeyThresholdPercentAt"/>).
         /// </summary>
         public static string? RekeyCeremonyRefusal(string? vaultUid, int requiredThresholdPercent)
         {
+            var rekeyPercent = FrostDkgAttestation.RekeyThresholdPercentAt((Globals.LastBlock?.Height ?? -1) + 1);
             var key = BtcAttestStore.ScriptRowForVault(vaultUid);
             if (key == null || !string.Equals(key.SmartContractUID, vaultUid, StringComparison.Ordinal)) return $"no vault {vaultUid} is watched";
             if (key.RekeyDueSinceVfxHeight <= 0) return $"vault {vaultUid}'s key is not due for replacement";
             if (VBTCChainView.GetVault(vaultUid)?.Feature.IsS3C != false) return "an S3C vault's key is not replaced by the chain";
-            if (requiredThresholdPercent != FrostDkgAttestation.RekeyThresholdPercent)
-                return $"a re-key's ceremony uses a threshold of {FrostDkgAttestation.RekeyThresholdPercent}%";
+            if (requiredThresholdPercent != rekeyPercent)
+                return $"a re-key's ceremony uses a threshold of {rekeyPercent}%";
             return null;
         }
 
@@ -499,10 +567,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ErrorLogUtility.LogError($"Re-key {tx?.Hash} at block {vfxHeight} was not applied: {parseReason}", "BtcVaultKeys.ApplyRekey()");
                 return;
             }
-            var refusal = Refusal(rekey, vfxHeight, out var newKey, db);
+            var refusal = Refusal(rekey, vfxHeight, out var newKey, db) ?? CeremonyTimeRefusal(rekey, tx!.Timestamp, vfxHeight);
             if (refusal != null || newKey == null)
             {
                 ErrorLogUtility.LogError($"Re-key {tx!.Hash} of vault {rekey.ContractUID} at block {vfxHeight} was not applied: {refusal}", "BtcVaultKeys.ApplyRekey()");
+                return;
+            }
+            if (newKey.SiblingOfScriptHex != null)
+            {
+                // Recorded beside the current key, retired: what was paid to it is reported from its first watched block
+                // (from when the key it replaces fell due), and swept to the current key.
+                BtcAttestStore.SaveScript(newKey, db);
+                SCLogUtility.Log($"Vault {rekey.ContractUID} records key {newKey.KeyUID} (address {newKey.DepositAddress}), made on another branch for its key of generation {newKey.Generation - 1} at block {vfxHeight}; coins paid to it are swept to the current key.", "BtcVaultKeys.ApplyRekey()");
+                BtcWithdrawals.PlanSweeps(rekey.ContractUID, vfxHeight, db);
                 return;
             }
             var old = BtcAttestStore.ScriptRowForVault(rekey.ContractUID, db)!;

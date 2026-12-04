@@ -75,8 +75,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// On a first run (no saved position), a key recorded within this many VFX blocks is swept from its first watched
         /// block, however far back that is (about four days). An owed backfill is a recent key's: a deposit sent before its
-        /// vault was created, or a payment to a key made on another branch. Sweeping every key's history instead would
-        /// fetch every Bitcoin block since the checkpoint.
+        /// vault was created, or a payment to a key made on another branch (watched from when the key it replaced fell due:
+        /// further back than a pruned peer serves, and longer than a validator puts a re-key back for, SignedRequestCarry).
+        /// Sweeping every key's history instead would fetch every Bitcoin block since the checkpoint.
         /// </summary>
         public const int RecentKeyVfxBlocks = 30_000;
 

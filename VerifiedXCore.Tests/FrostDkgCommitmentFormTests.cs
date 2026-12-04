@@ -111,7 +111,8 @@ namespace VerifiedXCore.Tests
         public async Task APaddedCommitment_IsRefusedAtRound2_AndNothingOfItIsKept()
         {
             var (session, addresses, commitments) = Ceremony();
-            var padded = commitments[1].Insert(1, new string(' ', 100_000));
+            // Padded, and still within what a ceremony of three may send for its commitment set.
+            var padded = commitments[1].Insert(1, new string(' ', 10_000));
             Assert.True(FrostDkgBlame.CommitmentHasCoefficients(padded, 2)); // the library would read it as the real one
             var set = new Dictionary<string, string> { [addresses[0]] = commitments[0], [addresses[1]] = padded, [addresses[2]] = commitments[2] };
 
@@ -123,6 +124,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { addresses[0] }, session.Round1Commitments.Keys.ToArray()); // only its own, from Round 1
             Assert.True(string.IsNullOrEmpty(session.Round2Secret));
             Assert.Equal(0, FrostSessionStorage.DkgReservedCount); // and no room taken for it
+        }
+
+        /// <summary>Padded past what a ceremony of its size sends, the set is not read at all.</summary>
+        [Fact]
+        public async Task ACommitmentPaddedPastWhatItsCeremonySends_IsRefusedUnread_AndNothingOfItIsKept()
+        {
+            var (session, addresses, commitments) = Ceremony();
+            var padded = commitments[1].Insert(1, new string(' ', 100_000));
+            Assert.True(padded.Length > FrostRequestBodyLimits.MaxBytesFor("/frost/dkg/round2/" + session.SessionId));
+            var set = new Dictionary<string, string> { [addresses[0]] = commitments[0], [addresses[1]] = padded, [addresses[2]] = commitments[2] };
+
+            var (status, _) = await PostRound2(session, set);
+
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, status);
+            Assert.Equal(new[] { addresses[0] }, session.Round1Commitments.Keys.ToArray());
+            Assert.True(string.IsNullOrEmpty(session.Round2Secret));
+            Assert.Equal(0, FrostSessionStorage.DkgReservedCount);
         }
 
         [Fact]

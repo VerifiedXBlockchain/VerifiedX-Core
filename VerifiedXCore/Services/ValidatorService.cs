@@ -1240,6 +1240,7 @@ namespace VerifiedXCore.Services
                 {
                     valAccount.IsValidating = false;
                     accounts.UpdateSafe(valAccount);
+                    VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.RememberStopped(Globals.ValidatorAddress); // its shares stay filed under it
                     Globals.ValidatorAddress = "";
                     Globals.ValidatorPublicKey = "";
                     return valAccount.Address;

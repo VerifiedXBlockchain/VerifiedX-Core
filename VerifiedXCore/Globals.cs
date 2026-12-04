@@ -757,6 +757,26 @@ namespace VerifiedXCore
         public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a re-key is refused unless the ceremony time in its new key's UID can be read as a number and
+        /// is not later than the re-key transaction's own time plus the clock skew every transaction is allowed
+        /// (BtcVaultKeys.CeremonyTimeRefusal). Before it, a time too large to read is not judged at all and a time may lie
+        /// any distance ahead. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyCeremonyTimeHeight = long.MaxValue;
+        public const long RekeyCeremonyTimeTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a public vault's key, made new or by re-key, takes at least 90% of the eligible validators and
+        /// signs at exactly 55% of its holders, both counted in integers (FrostDkgAttestation.PairActive). Before it a
+        /// re-key signs at 67%, which a group under a third of the holders can freeze by withholding, and the key has no
+        /// other path to its coins. Keys made before the height keep their count until they are replaced. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultKeyPairHeight = long.MaxValue;
+        public const long VaultKeyPairTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a rewind's headers must leave the stored chain at the height it rewinds to: its first header is not the
         /// stored one there (BtcChainRules.BranchRefusal, as a report's header replacement already required). A rewind of the stored
         /// headers plus the next real one carried more work and passed, undoing applied deposits and settlements with no reorg.
@@ -845,6 +865,14 @@ namespace VerifiedXCore
         /// </summary>
         public static long DepositMaturityHeight = long.MaxValue;
         public const long DepositMaturityTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a vault records, besides its current key, a key made for one of its replaced keys on another branch
+        /// (a re-key mined only on a branch the network left): coins paid to it are the vault's again and are swept to the current key.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SiblingKeyHeight = long.MaxValue;
+        public const long SiblingKeyTestnetHeight = long.MaxValue;
 
         /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it

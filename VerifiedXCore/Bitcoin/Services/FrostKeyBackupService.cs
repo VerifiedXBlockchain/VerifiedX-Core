@@ -1071,7 +1071,8 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 try
                 {
-                    if (Globals.IsFrostValidator && !string.IsNullOrEmpty(Globals.ValidatorAddress))
+                    var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current; // a holder that has stopped validating keeps its backups current
+                    if (Globals.IsFrostValidator && !string.IsNullOrEmpty(me))
                     {
                         var allKeys = FrostValidatorKeyStore.GetAllKeyPackages();
                         if (allKeys.Count > 0)
@@ -1085,7 +1086,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 foreach (var keyStore in allKeys)
                                 {
                                     var (success, skip, fail) = await SmartBroadcastBackupToValidators(
-                                        Globals.ValidatorAddress, keyStore.SmartContractUID, keyStore, validators);
+                                        me, keyStore.SmartContractUID, keyStore, validators);
 
                                     if (success > 0 || fail > 0)
                                     {
@@ -1127,7 +1128,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         var validators = VBTCValidatorRegistry.GetActiveValidators();
                         if (validators != null && validators.Count > 0)
                         {
-                            var activeAddresses = validators.Select(v => v.ValidatorAddress).ToList();
+                            // A holder of a recorded key that still holds coins keeps its backups after it stops validating.
+                            var activeAddresses = validators.Select(v => v.ValidatorAddress)
+                                .Union(VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.LiveHolders(), StringComparer.Ordinal).ToList();
                             FrostPeerKeyBackup.DeleteBackupsOutsideSnapshot();
                             var removedCount = FrostPeerKeyBackup.DeleteStaleBackups(activeAddresses);
                             if (removedCount > 0)

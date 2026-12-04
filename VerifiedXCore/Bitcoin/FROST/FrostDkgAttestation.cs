@@ -53,6 +53,34 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public const double RekeyParticipationShare = 0.67;
 
+        /// <summary>
+        /// From <see cref="Globals.VaultKeyPairHeight"/>: the share of the eligible validators a public vault's key ceremony
+        /// includes, at creation and at re-key, and the share of its holders the key signs with. At 67% a group under a third
+        /// of the holders could freeze a re-keyed key by withholding its shares, and the key has no other path to its coins;
+        /// at 55% the holders left when a third are dishonest or offline still sign.
+        /// </summary>
+        public const int PairParticipationPercent = 90;
+        public const int PairThresholdPercent = 55;
+
+        /// <summary>Whether a public vault's key judged at <paramref name="height"/> is held to the 90/55 pair.</summary>
+        public static bool PairActive(long height) => height >= Globals.VaultKeyPairHeight;
+
+        /// <summary>
+        /// How many of a public key's <paramref name="participants"/> sign together under the pair: 55% of them rounded up,
+        /// counted in integers (the floating-point <see cref="ThresholdFor"/> gives 56 of 100), and never fewer than a majority.
+        /// </summary>
+        public static int PairThreshold(int participants) =>
+            Math.Max(Required(participants), (participants * PairThresholdPercent + 99) / 100);
+
+        /// <summary>Participants a public ceremony needs under the pair: 90% of the eligible validators rounded up, in integers, and at least three.</summary>
+        public static int PairParticipants(int eligible) => Math.Max(MinParticipants, (eligible * PairParticipationPercent + 99) / 100);
+
+        /// <summary>The count a public vault's key must sign with to back vBTC.b at <paramref name="height"/>: the pair's from its height, the re-key count before.</summary>
+        public static int FloorThreshold(int holders, long height) => PairActive(height) ? PairThreshold(holders) : RekeyThreshold(holders);
+
+        /// <summary>The percentage a re-key's ceremony is asked for when its key would enter the block at <paramref name="nextHeight"/>.</summary>
+        public static int RekeyThresholdPercentAt(long nextHeight) => PairActive(nextHeight) ? PairThresholdPercent : RekeyThresholdPercent;
+
         public class Attestation
         {
             public string ValidatorAddress { get; set; } = "";
@@ -159,6 +187,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                 ? null : "The participants' constant terms do not sum to the vault's group key: they do not hold it.";
         }
 
+        /// <summary>
+        /// Whether one participant's possession proof stands for this vault: its constant term is a point and its signature
+        /// is the term's over this vault's possession message (the per-participant part of <see cref="KeyPossessionRefusal"/>).
+        /// </summary>
+        public static bool PossessionProofHolds(Round1Proof? round1, string contractUid, string owner, string groupPublicKey) =>
+            round1 != null && PossessionSignatureHolds(round1, PossessionMessage(contractUid, owner, groupPublicKey), out _);
+
+        /// <summary>
+        /// Whether a creation judged in the next block must show that its participants hold its key: an S3C vault's, from
+        /// the rules' height (as <see cref="CeremonyResultError"/> and block validation ask it).
+        /// </summary>
+        public static bool PossessionRequiredAtTip(bool isS3C, string? rekeyOf) =>
+            isS3C && string.IsNullOrEmpty(rekeyOf) && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight;
+
         private static bool PossessionSignatureHolds(Round1Proof round1, byte[] message, out NBitcoin.Secp256k1.ECPubKey? term)
         {
             term = null;
@@ -224,7 +266,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// a public key may not need.
         /// </summary>
         public static int CeremonyThreshold(int participants, int thresholdPercent, string? rekeyOf) =>
-            string.IsNullOrEmpty(rekeyOf) && thresholdPercent != RekeyThresholdPercent ? ThresholdFor(participants, thresholdPercent) : RekeyThreshold(participants);
+            thresholdPercent == PairThresholdPercent ? PairThreshold(participants)
+            : string.IsNullOrEmpty(rekeyOf) && thresholdPercent != RekeyThresholdPercent ? ThresholdFor(participants, thresholdPercent) : RekeyThreshold(participants);
 
         /// <summary>Whether a block at <paramref name="height"/> holds bridge-eligible vault keys to the re-key count (<see cref="Globals.BridgeVaultKeyFloorHeight"/>).</summary>
         public static bool KeyFloorActive(long height) => height >= Globals.BridgeVaultKeyFloorHeight;
@@ -234,14 +277,15 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// creation's 90% once the key floor is active, so a key moved by re-key is not weaker than one made new (at 67% of
         /// 100 validators a re-keyed key signed with 45, a new one with 61); 67% before.
         /// </summary>
-        public static double RekeyParticipation(long height) => KeyFloorActive(height) ? PublicParticipationShare : RekeyParticipationShare;
+        public static double RekeyParticipation(long height) => KeyFloorActive(height) || PairActive(height) ? PublicParticipationShare : RekeyParticipationShare;
 
         /// <summary>
         /// The percentage a wallet asks a new vault's key ceremony for when its contract would enter the block at
         /// <paramref name="nextHeight"/>: the re-key's for a public vault once the key floor is active (consensus refuses a
         /// weaker one), the majority it always used before, and for an S3C vault, which cannot lock for the bridge.
         /// </summary>
-        public static int CreationThresholdPercent(long nextHeight, bool isS3C) => !isS3C && KeyFloorActive(nextHeight) ? RekeyThresholdPercent : 51;
+        public static int CreationThresholdPercent(long nextHeight, bool isS3C) =>
+            isS3C ? 51 : PairActive(nextHeight) ? PairThresholdPercent : KeyFloorActive(nextHeight) ? RekeyThresholdPercent : 51;
 
         /// <summary>A new vBTC V2 contract UID. The DKG runs under this id so the attestations name the contract.</summary>
         public static string NewContractUid() => Guid.NewGuid().ToString("N") + ":" + VerifiedXCore.Utilities.TimeUtil.GetTime().ToString();
@@ -376,7 +420,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             };
             return Validate(feature, contractUid, owner, EligibleAtTip, rekeyOf,
                 requireKeyPackageHash: rekeyOf != null || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
-                requireKeyPossession: isS3C && rekeyOf == null && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight);
+                requireKeyPossession: isS3C && rekeyOf == null && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
+                pair: PairActive((Globals.LastBlock?.Height ?? -1) + 1));
         }
 
         /// <summary>
@@ -393,7 +438,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// always for a re-key, from Globals.PathAuditRulesHeight for a creation.
         /// </param>
         public static string? Validate(TokenizationV2Feature? feature, string contractUid, string owner, Func<List<VBTCValidator>> activeAtPreviousBlock, string? rekeyOf = null, bool requireKeyPackageHash = false,
-            bool requireKeyPossession = false, double? rekeyParticipationShare = null)
+            bool requireKeyPossession = false, double? rekeyParticipationShare = null, bool pair = false)
         {
             if (feature == null) return "vBTC V2 contract has no TokenizationV2 data.";
             var groupKey = feature.FrostGroupPublicKey ?? "";
@@ -429,7 +474,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             var n = canonical.Count;
             if (proof.Threshold < Required(n) || proof.Threshold > n)
                 return $"vBTC V2 contract signing threshold {proof.Threshold} is not a majority of its {n} participants.";
-            if (rekeyOf != null && proof.Threshold != RekeyThreshold(n))
+            // From the pair's height a public key, new or a re-key's, signs at exactly 55% of its holders.
+            if (pair && !feature.IsS3C)
+            {
+                if (proof.Threshold != PairThreshold(n))
+                    return $"A public vault's key signs with {PairThreshold(n)} of its {n} holders ({PairThresholdPercent}%); this one names {proof.Threshold}.";
+            }
+            else if (rekeyOf != null && proof.Threshold != RekeyThreshold(n))
                 return $"A vault's new key signs with {RekeyThreshold(n)} of its {n} holders ({RekeyThresholdPercent}%, never all); this one names {proof.Threshold}.";
 
             // Every participant: an active validator of the contract's class that holds the validator balance.
@@ -441,8 +492,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
             // Participation: a public ceremony includes nearly every eligible validator; an S3C ceremony is its own pool.
             var share = rekeyOf != null ? rekeyParticipationShare ?? RekeyParticipationShare : PublicParticipationShare;
-            if (!feature.IsS3C && n < RequiredParticipants(eligible.Count, share))
-                return $"vBTC V2 contract key ceremony had {n} participants; at least {RequiredParticipants(eligible.Count, share)} of the {eligible.Count} eligible validators are required.";
+            var needed = pair ? PairParticipants(eligible.Count) : RequiredParticipants(eligible.Count, share);
+            if (!feature.IsS3C && n < needed)
+                return $"vBTC V2 contract key ceremony had {n} participants; at least {needed} of the {eligible.Count} eligible validators are required.";
 
             // Exactly one valid attestation from every participant.
             if (proof.Attestations == null || proof.Attestations.Count != n)
