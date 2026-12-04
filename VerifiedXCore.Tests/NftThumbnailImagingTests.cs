@@ -66,15 +66,18 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void APdf_StillGetsItsThumbnail_UnderThePolicy()
+        public void APdf_GetsNoThumbnail_OnAnyNode_AndIsNotRendered()
         {
-            // A one-page PDF (PDFium renders it; ImageMagick only receives its pixels).
+            Assert.False(NFTAssetFileUtility.MakesPdfThumbnails);
+            Assert.True(NFTAssetFileUtility.MakesThumbnails); // a node that makes thumbnails of images
+            // A one-page PDF that the PDF library renders.
             const string Pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n" +
                                "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
             var pdf = Path.Combine(_dir, "doc.pdf");
             File.WriteAllText(pdf, Pdf);
             NFTAssetFileUtility.CreateNFTAssetThumbnail(pdf, Path.Combine(_dir, "thumb-doc.pdf"));
-            Assert.True(File.Exists(ThumbOf("doc.pdf")));
+            Assert.False(File.Exists(ThumbOf("doc.pdf")));
+            Assert.Equal(new[] { pdf }, Directory.GetFiles(_dir)); // nothing is written beside it, and the asset itself is left alone
         }
 
         [Fact]
