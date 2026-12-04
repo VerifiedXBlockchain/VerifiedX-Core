@@ -104,13 +104,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// zero when the vault holds less than it owes them. What is recorded as owed back ranks behind those claims and
         /// is not taken off here, as it is off what the owner can spend. Null for a vault with no state or no owner.
         /// </summary>
-        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null)
+        /// <remarks>
+        /// <paramref name="withYoungCoins"/>: whether coins not yet buried as deep as their value asks count (BtcDepositMaturity).
+        /// They do when a shortfall is shared (a young coin is the vault's, it is no shortfall), and not when the surplus pays
+        /// back what is owed: a payback becomes spendable at once, and a young deposit could still be undone.
+        /// </remarks>
+        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null, bool withYoungCoins = true)
         {
             var state = SmartContractStateTrei.GetSmartContractState(scUID);
             if (state == null || string.IsNullOrEmpty(state.OwnerAddress)) return null;
             // A coin not yet deep enough is the vault's all the same: it waits to be spent by its owner, it is no shortfall.
             return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0))
-                   + BtcAttestBalance.OwedBackBtc(scUID, db) + BtcAttestBalance.YoungBtc(scUID, db);
+                   + BtcAttestBalance.OwedBackBtc(scUID, db) + (withYoungCoins ? BtcAttestBalance.YoungBtc(scUID, db) : 0M);
         }
 
         /// <summary>
@@ -186,7 +191,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
             foreach (var vault in BtcAttestStore.ShareReturnsDue(through, db).GroupBy(r => r.SmartContractUID, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
-                if (OwnerFigure(vault.Key, db) is not { } owner || owner <= 0M) continue;
+                if (OwnerFigure(vault.Key, db, withYoungCoins: false) is not { } owner || owner <= 0M) continue;
                 var surplus = (long)Math.Floor(owner * BtcAttestBalance.SatsPerBtc);
                 foreach (var due in vault.OrderBy(r => r.ShareReturnDueBitcoinHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
                 {
