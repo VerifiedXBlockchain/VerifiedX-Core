@@ -277,6 +277,39 @@ namespace VerifiedXCore.Tests
             finally { Globals.DepositMaturityHeight = prior; }
         }
 
+        /// <summary>
+        /// A block's credits are complete only once all of it is applied. One block: a 1 BTC deposit, its spend back to the
+        /// vault, a 2,000 BTC deposit, and that one's spend back to the vault. Both changes wait as a 2,000 BTC block's coins
+        /// do, the first too, though it was made before the large deposit was counted.
+        /// </summary>
+        [Fact]
+        public async Task ChangeMadeInTheSameBlockAsALargeDeposit_WaitsAsThatBlocksCreditsAsk()
+        {
+            var prior = Globals.DepositMaturityHeight;
+            Globals.DepositMaturityHeight = 1;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var a = Pay(vault.Script, 1 * Btc);
+                var b = Pay(new[] { new OutPoint(a.GetHash(), 0) }, (Elsewhere(), 10_000), (vault.Script, 1 * Btc - 20_000));
+                var c = Pay(vault.Script, 2_000 * Btc);
+                var d = Pay(new[] { new OutPoint(c.GetHash(), 0) }, (Elsewhere(), 10_000), (vault.Script, 2_000 * Btc - 20_000));
+                var at = _btc.Mine(a, b, c, d);
+                await Report(at);
+
+                Assert.Equal(2_001 * Btc, BtcDepositMaturity.BlockCreditSats(at));
+                foreach (var change in new[] { b, d })
+                {
+                    var coin = BtcAttestStore.Coin(Outpoint(change, 1))!;
+                    Assert.True(coin.VaultMade);
+                    Assert.Equal(at + BtcDepositMaturity.MostRequired, BtcDepositMaturity.SpendableFrom(coin));
+                }
+                Assert.Equal(0M, BtcAttestBalance.DepositBtc(vault.Uid));
+            }
+            finally { Globals.DepositMaturityHeight = prior; }
+        }
+
         /// <summary>Every copy of a coin row carries every field: a field one of them leaves out is lost the first time the coin changes.</summary>
         [Fact]
         public void EveryCopyOfACoinRow_CarriesEveryField()

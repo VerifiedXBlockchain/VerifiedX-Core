@@ -192,8 +192,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            var credits = new Dictionary<long, long>();                                     // each Bitcoin block's credits read once
-            var inheritedWait = new Dictionary<(string Txid, string Vault), long>();          // each transaction's, once per vault
             foreach (var effect in outcome.Effects)
             {
                 var existing = BtcAttestStore.Coin(effect.Outpoint, db);
@@ -230,21 +228,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         CreditedAtVfxHeight = vfxHeight >= Globals.DepositMaturityHeight ? vfxHeight : 0,
                         VaultMade = outcome.Effects.Any(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID),
                     };
-                    // Made from coins that were still waiting: it waits as long as they would have.
-                    if (created.VaultMade && created.CreditedAtVfxHeight > 0)
-                    {
-                        var key = (effect.Txid, effect.SmartContractUID);
-                        if (!inheritedWait.TryGetValue(key, out var from))
-                            inheritedWait[key] = from = outcome.Effects
-                                .Where(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID)
-                                .Select(e => BtcAttestStore.Coin(e.Outpoint, db) is { } spent ? BtcDepositMaturity.SpendableFrom(spent, db, credits) : 0)
-                                .DefaultIfEmpty(0).Max();
-                        created.SpendableFromBitcoinHeight = from;
-                    }
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db);
                 }
             }
+
+            // A coin the vault made from coins still waiting waits as long as they would. Worked out once every coin of the
+            // report is saved, and again for every coin the vault made in the same Bitcoin block: a block's credits, which
+            // set how long a deposit waits, are complete only when its last part is applied. Repeated until nothing changes,
+            // so change made from change in the same block carries the wait on.
+            foreach (var bitcoinHeight in outcome.Effects.Where(e => !e.IsSpend && !e.IsFreeze).Select(e => e.BitcoinHeight).Distinct())
+                InheritWaits(bitcoinHeight, db);
 
             meta.TipHeight = outcome.NewTipHeight;
             meta.TipHash = outcome.NewTipHash;
@@ -318,6 +312,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
             ErrorLogUtility.LogError($"Bitcoin rewind {tx!.Hash} applied at block {vfxHeight}: Bitcoin reorganised below reported events. Back to block {to} (events were applied through {before.EventsThroughHeight}, attested tip was {before.TipHeight}); the attested tip is now {outcome.NewTipHeight}. The new branch is reported from {to + 1}.",
                 "BtcAttestApply.ApplyRewind()");
             return outcome;
+        }
+
+        /// <summary>
+        /// Sets <see cref="VaultCoinRow.SpendableFromBitcoinHeight"/> on every coin the vault made in the Bitcoin block at
+        /// <paramref name="bitcoinHeight"/>: the latest height from which the coins its transaction spent (all spent in that
+        /// block) could be spent by their owner.
+        /// </summary>
+        private static void InheritWaits(long bitcoinHeight, LiteDatabase? db)
+        {
+            var coins = (db ?? BtcAttestStore.Db).GetCollection<VaultCoinRow>(BtcAttestStore.Coins);
+            var made = coins.Find(c => c.CreatedInHeight == bitcoinHeight).Where(c => c.VaultMade && c.CreditedAtVfxHeight > 0).Select(c => c.Outpoint).ToList();
+            if (made.Count == 0) return;
+            var spentHere = coins.Find(c => c.SpentInHeight == bitcoinHeight).Select(c => c.Outpoint).ToList();
+            var credits = new Dictionary<long, long>();
+            for (var pass = 0; pass <= made.Count; pass++)
+            {
+                var changed = false;
+                foreach (var outpoint in made)
+                {
+                    var coin = BtcAttestStore.Coin(outpoint, db)!;
+                    var txid = coin.Outpoint[..coin.Outpoint.LastIndexOf(':')];
+                    var from = spentHere.Select(o => BtcAttestStore.Coin(o, db))
+                        .Where(c => c != null && c.SpentByTxid == txid && c.SmartContractUID == coin.SmartContractUID)
+                        .Select(c => BtcDepositMaturity.SpendableFrom(c!, db, credits))
+                        .DefaultIfEmpty(0).Max();
+                    if (from == coin.SpendableFromBitcoinHeight) continue;
+                    var waiting = Clone(coin);
+                    waiting.SpendableFromBitcoinHeight = from;
+                    BtcAttestStore.SaveCoin(waiting, coin, db);
+                    changed = true;
+                }
+                if (!changed) return;
+            }
         }
 
         private static VaultCoinRow Clone(VaultCoinRow c) => new()
