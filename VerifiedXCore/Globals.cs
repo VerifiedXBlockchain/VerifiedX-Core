@@ -766,6 +766,15 @@ namespace VerifiedXCore
         public const long RewindMustDivergeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height an epoch's Bitcoin report signer set holds at most BtcAttestRules.MaxSignerSet validators; when more are
+        /// eligible the seats are drawn by the chain's VRF mix (BtcAttestApply.DrawSeats). Above about 1,200 signers a full report part
+        /// and the signatures it needs no longer fit one transaction, and Bitcoin attestation stopped for good.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SignerSetCapHeight = long.MaxValue;
+        public const long SignerSetCapTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.
