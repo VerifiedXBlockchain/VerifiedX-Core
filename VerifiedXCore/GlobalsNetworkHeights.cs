@@ -63,6 +63,7 @@ namespace VerifiedXCore
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
             Globals.VreeRungReplaceHeight = Globals.IsTestNet ? Globals.VreeRungReplaceTestnetHeight : Globals.VreeRungReplaceHeight;
             Globals.RewindMustDivergeHeight = Globals.IsTestNet ? Globals.RewindMustDivergeTestnetHeight : Globals.RewindMustDivergeHeight;
+            Globals.ExitReopenFromVoidingBlockHeight = Globals.IsTestNet ? Globals.ExitReopenFromVoidingBlockTestnetHeight : Globals.ExitReopenFromVoidingBlockHeight;
             Globals.CertificateCheckBoundHeight = Globals.IsTestNet ? Globals.CertificateCheckBoundTestnetHeight : Globals.CertificateCheckBoundHeight;
             Globals.RetiredKeyHealthHeight = Globals.IsTestNet ? Globals.RetiredKeyHealthTestnetHeight : Globals.RetiredKeyHealthHeight;
             Globals.DataEdgeWhitespaceHeight = Globals.IsTestNet ? Globals.DataEdgeWhitespaceTestnetHeight : Globals.DataEdgeWhitespaceHeight;
@@ -288,6 +289,7 @@ namespace VerifiedXCore
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
             Globals.VreeRungReplaceHeight = CustomTestNetDecemberRulesHeight;
             Globals.RewindMustDivergeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.ExitReopenFromVoidingBlockHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.CertificateCheckBoundHeight = CustomTestNetDecemberRulesHeight;
             Globals.RetiredKeyHealthHeight = CustomTestNetDecemberRulesHeight;
             Globals.DataEdgeWhitespaceHeight = CustomTestNetDecemberRulesHeight;
