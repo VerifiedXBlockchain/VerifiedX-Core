@@ -3296,6 +3296,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = exitEnded }));
                                 return;
                             }
+                            // ... nor, on a vault the chain watches, once the payment or the transaction fixed for it is no
+                            // longer in state: a rewind past the reorg bound took it away after the session opened.
+                            if (!string.IsNullOrEmpty(session.WithdrawalRequestHash)
+                                && FrostSigningAuthorization.WatchedPaymentNoLongerPinned(session.WithdrawalRequestHash, session.SmartContractUID ?? "", session.BtcTxId) is { } unpinned)
+                            {
+                                LogUtility.Log($"[FROST] Sign Round 2 REFUSED for session {sessionId}: {session.WithdrawalRequestHash}: {unpinned}", "FrostStartup.SignRound2");
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = unpinned }));
+                                return;
+                            }
                             if (FrostSigningAuthorization.NotAtNetworkHeightToSign(session.SmartContractUID) is { } notReadyForShare)
                             {
                                 LogUtility.Log($"[FROST] Sign Round 2 REFUSED for session {sessionId}: {notReadyForShare}", "FrostStartup.SignRound2");
