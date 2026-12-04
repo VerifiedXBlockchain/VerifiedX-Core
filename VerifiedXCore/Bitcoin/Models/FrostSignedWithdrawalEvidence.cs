@@ -29,7 +29,7 @@ namespace VerifiedXCore.Bitcoin.Models
         /// When this validator proved the transaction of this record can never confirm (one of its coins is spent by a
         /// confirmed transaction) and cleared its pin; 0 while it has not. The pin is not made again from this record after
         /// a restart: pins live in memory, and one made again was checked against Electrum every five minutes for nothing
-        /// (ChainSecurity #509). The record itself is kept: it still answers for the signing.
+        ///. The record itself is kept: it still answers for the signing.
         /// </summary>
         public long PinReleasedAt { get; set; }
 

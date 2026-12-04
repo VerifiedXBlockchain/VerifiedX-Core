@@ -53,7 +53,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// ChainSecurity #509 (VerifiedX-Issues#663): every bridge exit and sweep ever signed used to be made a pin again at
+        /// Every bridge exit and sweep ever signed used to be made a pin again at
         /// each restart (only a completed withdrawal row was skipped), and a pin the reconciler proved released came back
         /// too. Now a completed exit, a sweep and a released pin are not made again; an open or failed exit still is.
         /// </summary>

@@ -4271,7 +4271,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// is made for a vault the chain watches, as none is when its transaction is signed: its coins are held in
         /// consensus state. That includes every sweep, which is signed only for a watched vault. Exits and sweeps used to
         /// be made pins again at every restart, all of them ever signed, each checked against Electrum every five
-        /// minutes (ChainSecurity #509).
+        /// minutes.
         /// </summary>
         internal static int RestorePinsFromEvidence()
         {
