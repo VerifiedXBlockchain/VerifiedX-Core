@@ -277,6 +277,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long PendingPartBlockHeight { get; set; }
         public int PendingNextPart { get; set; }
         public string? Waiting { get; set; }
+        /// <summary>Set when this validator is a report signer of the epoch but its own Bitcoin view is behind the chain's.</summary>
+        public string? SignerWarning { get; set; }
         public List<object> Offered { get; set; } = new();
         public string? LastSubmitted { get; set; }
         public long UpdatedAt { get; set; }
@@ -300,6 +302,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static readonly ConcurrentDictionary<string, DateTime> LastAsked = new(StringComparer.Ordinal);
 
         public static BtcReportStatus Status { get; private set; } = new();
+        private static DateTime _signerWarningLogged = DateTime.MinValue;
+
+        /// <summary>
+        /// What this validator's next heartbeat endorses (<see cref="BtcSignerAttendance"/>): its signature over the report it
+        /// signed last, as a member of that report's signer set or as a validator the set benched. Null until it signs one.
+        /// </summary>
+        public static BtcSignerAttendance.Endorsement? LatestEndorsement { get; private set; }
 
         /// <summary>Tests only: replaces the wait before submitting.</summary>
         internal static TimeSpan? SubmitWaitOverride;
@@ -410,6 +419,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             status.PendingPartBlockHeight = meta.PendingPartBlockHeight;
             status.PendingNextPart = meta.PendingNextPart;
 
+            // A member of the epoch's signer set whose own Bitcoin view is behind the chain's cannot sign what comes next:
+            // its seat counts toward the two thirds a report needs and gives nothing, and nothing on chain says why. Its
+            // operator is told, here and in the error log now and then.
+            var signers = BtcAttestStore.SignerSet(BtcAttestRules.EpochOf(tip));
+            if (signers != null && !string.IsNullOrEmpty(Globals.ValidatorAddress) && signers.Addresses.Contains(Globals.ValidatorAddress, StringComparer.Ordinal)
+                && view.TipHeight < meta.TipHeight)
+            {
+                status.SignerWarning = $"this validator is a Bitcoin report signer of epoch {signers.Epoch}, but its Bitcoin view (block {view.TipHeight}) is behind the chain's ({meta.TipHeight}): it signs no report until its Bitcoin connection catches up";
+                if (DateTime.UtcNow - _signerWarningLogged > TimeSpan.FromMinutes(30))
+                {
+                    _signerWarningLogged = DateTime.UtcNow;
+                    ErrorLogUtility.LogError(status.SignerWarning, "BtcReportService.StepAsync()");
+                }
+            }
+
             // The plan reads state; a block being applied meanwhile would show it half a block.
             if (Globals.TreisUpdating) return;
             // And it reads Bitcoin many times over. The Bitcoin pass may still be running beside this (PassThenStepAsync):
@@ -433,11 +457,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 BtcReportSignatures.NotePlanned(hash);
                 var mine = SignAsThisValidator(report, hash, tip);
                 await gossip(report, hash, mine, ct);
+                // The report signed last, whatever came before it: a report is planned under the epoch of the tip, so after the
+                // chain has moved back the newest signature replaces one of an epoch the chain no longer reaches.
+                var endorsed = mine?.Signature ?? SignWhileBenched(report, hash);
+                if (endorsed != null)
+                    LatestEndorsement = new BtcSignerAttendance.Endorsement { Epoch = report.SignerEpoch, ReportHash = hash, Signature = endorsed };
 
-                var held = BtcReportSignatures.For(hash, report.SignerEpoch);
+                // What this node was sent, and what members endorsed on chain: both are signatures the report can carry.
+                var held = BtcReportSignatures.For(hash, report.SignerEpoch)
+                    .Concat(BtcSignerAttendance.EndorsedSignatures(hash, report.SignerEpoch))
+                    .GroupBy(s => s.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First()).ToList();
                 var set = BtcAttestStore.SignerSet(report.SignerEpoch);
                 var required = set == null ? 0 : BtcAttestRules.RequiredSignatures(set.Addresses.Count);
-                status.Offered.Add(new { planned.Kind, ReportHash = hash, report.BlockHeight, report.Part, report.Scope, Headers = report.Headers.Count, Events = report.Events.Count, Signatures = held.Count, Required = required, SignedByThisNode = mine != null });
+                // The members whose signature this node has not received: a seat that never signs, or a validator whose
+                // Bitcoin view has stopped, shows here report after report (a report carries only the quorum's signatures).
+                var missing = set == null ? new List<string>() : set.Addresses.Except(held.Select(h => h.ValidatorAddress), StringComparer.Ordinal).ToList();
+                status.Offered.Add(new { planned.Kind, ReportHash = hash, report.BlockHeight, report.Part, report.Scope, Headers = report.Headers.Count, Events = report.Events.Count, Signatures = held.Count, Required = required, SignedByThisNode = mine != null, NotSignedBy = missing });
 
                 if (set == null || held.Count < required) continue;
                 var tx = Assemble(report, hash);
@@ -457,6 +492,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             Forget();
         }
+
+        /// <summary>
+        /// This validator's signature over a report hash when the report's signer set benched it: kept for its heartbeat's
+        /// endorsement, which is how it takes part again, and not sent to the other signers (it does not count for them).
+        /// </summary>
+        private static string? SignWhileBenched(BtcReport report, string reportHash)
+        {
+            try
+            {
+                var address = Globals.ValidatorAddress;
+                if (string.IsNullOrEmpty(address)) return null;
+                if (!(BtcAttestStore.SignerSet(report.SignerEpoch)?.Benched?.Contains(address, StringComparer.Ordinal) ?? false)) return null;
+                var account = AccountData.GetSingleAccount(address);
+                if (account == null) return null;
+                var signature = VerifiedXCore.Services.SignatureService.CreateSignature(BtcReport.SigningMessage(reportHash), AccountData.GetPrivateKey(account), account.PublicKey);
+                return string.IsNullOrEmpty(signature) || signature == "ERROR" ? null : signature;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>Tests only: forgets this node's endorsement.</summary>
+        internal static void ForgetEndorsementForTests() => LatestEndorsement = null;
 
         /// <summary>
         /// This validator's signature over a report hash; null when it is not a signer of the report's epoch or its
@@ -499,7 +556,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (set == null) return null;
             var required = BtcAttestRules.RequiredSignatures(set.Addresses.Count);
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
-            var held = BtcReportSignatures.For(reportHash, report.SignerEpoch).Where(s => members.Contains(s.ValidatorAddress)).ToList();
+            // What this node was sent, and what members endorsed on chain in their heartbeats: a seat's published endorsement
+            // is its signature, whether or not it sent it.
+            var held = BtcReportSignatures.For(reportHash, report.SignerEpoch)
+                .Concat(BtcSignerAttendance.EndorsedSignatures(reportHash, report.SignerEpoch))
+                .Where(s => members.Contains(s.ValidatorAddress))
+                .GroupBy(s => s.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First())
+                .OrderBy(s => s.ValidatorAddress, StringComparer.Ordinal).ToList();
             if (held.Count < required) return null;
             report.Signatures = held.Take(required).ToList();
             return BtcAttestTxValidator.Create(report.Rewind == true ? TransactionType.VBTC_V2_BTC_REORG : TransactionType.VBTC_V2_BTC_REPORT, report.ToCanonicalJson());
