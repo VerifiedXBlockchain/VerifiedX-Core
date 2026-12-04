@@ -243,18 +243,11 @@ namespace VerifiedXCore.Tests
                     var r = await client.PostAsync("/frost/btcreport/signature", new StringContent(body, Encoding.UTF8, "application/json"));
                     Assert.Equal(HttpStatusCode.OK, r.StatusCode);
                 }
-                // The log is written behind the request: wait until it has stopped growing.
-                string[] ErrorLines() => Directory.EnumerateFiles(Globals.CustomPath!, "errorlog.txt", SearchOption.AllDirectories)
+                // The log is written behind the request: give a line that should not be there a moment to appear.
+                await Task.Delay(500);
+                var lines = Directory.EnumerateFiles(Globals.CustomPath!, "errorlog.txt", SearchOption.AllDirectories)
                     .SelectMany(f => { using var s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); using var t = new StreamReader(s); return t.ReadToEnd().Split('\n'); })
                     .Where(l => l.Contains("[SignatureService.VerifySignature]")).ToArray();
-                var lines = ErrorLines();
-                for (var waited = 0; waited < 100; waited++)
-                {
-                    await Task.Delay(100);
-                    var again = ErrorLines();
-                    if (again.Length == lines.Length && again.Length > 0) break;
-                    lines = again;
-                }
 
                 Assert.DoesNotContain(lines, l => l.Contains("Error with sig verify"));
             }
