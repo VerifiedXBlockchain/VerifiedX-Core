@@ -5,7 +5,7 @@ namespace VerifiedXCore.Bitcoin.Services
 {
     /// <summary>
     /// Asked before this node makes a bridge lock (VBTCService.CreateBridgeLockTx, which every local way of locking goes
-    /// through): can the vBTCb contract's signers mint it? A lock debits its holder on VFX at once, and only a mint on Base
+    /// through) or takes one sent to it raw (TXV1Controller.SendRawTransaction): can the vBTCb contract's signers mint it? A lock debits its holder on VFX at once, and only a mint on Base
     /// gives that back as vBTC.b. The contract mints with 2/3 of the validators it lists and a majority of the casters it
     /// lists, and its lists follow VFX days behind; when too few of the listed signers are running, VFX still takes the
     /// lock and Base cannot mint it. So the node reads the contract's lists, asks each listed signer's node whether it
@@ -13,12 +13,13 @@ namespace VerifiedXCore.Bitcoin.Services
     /// under), and makes the lock only when those that say so meet both of the contract's thresholds. A signer on a build
     /// that does not say is not counted: what else it reports (synced, healthy, no fork) is also what a signer cut off
     /// from new blocks reports, and it refuses to sign once its tip is five minutes old. A listed signer this node has no address for (no
-    /// registration in its window, no caster record that names it) was not asked and is not held against the lock: the
-    /// lock is refused on what the node sees, not on what it cannot see. A contract it cannot read at all is the
-    /// exception: then nothing is known, and nothing is locked until it can be read.
+    /// registration in its window, no caster record that names it) cannot be asked, and is not counted: this node collects
+    /// the mint from the signers it can reach (UserBridgeMintService.CollectValidatorSignatures asks only those), so one it has no
+    /// address for adds nothing to this lock's mint. A contract it cannot read at all: nothing is known, and nothing is
+    /// locked until it can be read.
     ///
-    /// A check by this node for its own user, not a block rule: a lock sent as a raw transaction, or from another node, is
-    /// judged by consensus alone. It says the signers answer now; the mint is signed some minutes later, once the lock is
+    /// A check by this node for its own user, not a block rule: a lock relayed from another node is judged by consensus
+    /// alone. It says the signers answer now; the mint is signed some minutes later, once the lock is
     /// deep enough.
     /// </summary>
     internal static class BaseMintReadiness
@@ -41,11 +42,11 @@ namespace VerifiedXCore.Bitcoin.Services
             var answering = asked.Where(a => a.Answers).Select(a => a.BaseAddress).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var known = signers.Select(s => s.BaseAddress).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var notAsked = view.Validators.Concat(view.CasterList).Where(a => !known.Contains(a)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (UserBridgeMintService.Enough(view, view.RequiredMintSignatures, answering.Concat(notAsked))) return null;
+            if (UserBridgeMintService.Enough(view, view.RequiredMintSignatures, answering)) return null;
 
             var why = $"Base cannot mint a bridge lock right now: {view.Validators.Count(answering.Contains)} of the contract's {view.Validators.Count} validators"
                 + $" and {view.CasterList.Count(answering.Contains)} of its {view.CasterList.Count} casters are ready to sign a mint, and it needs {view.RequiredMintSignatures} and {view.RequiredCasterSignatures}"
-                + (notAsked.Count > 0 ? $" ({notAsked.Count} more could not be asked: this node has no address for them)." : ".")
+                + (notAsked.Count > 0 ? $" ({notAsked.Count} more could not be asked: this node has no address for them, and could not collect their signatures)." : ".")
                 + " Nothing was locked; try again later.";
             LogUtility.Log($"[BaseMintReadiness] {why}", "BaseMintReadiness.RefusalAsync");
             return why;
