@@ -145,7 +145,8 @@ namespace VerifiedXCore.Tests
                 Globals.BtcTxMoneyRangeHeight = H1 + 2;
 
                 // Every coin within the rules, but together more than can exist in one vault.
-                var all = _btc.Mine(Pay(vault.Script, BtcTxRules.MaxMoney));
+                var allTx = Pay(vault.Script, BtcTxRules.MaxMoney);
+                var all = _btc.Mine(allTx);
                 _btc.MineEmpty(BtcAttestRules.Depth);
                 await Apply(H1 + 2, Signed(Forward(all)));
                 Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
@@ -153,6 +154,11 @@ namespace VerifiedXCore.Tests
                 _btc.MineEmpty(BtcAttestRules.Depth);
                 await Refused(Signed(Forward(oneMore)), H1 + 3, $"would hold more than {BtcTxRules.MaxMoney} satoshis");
                 Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                // What it holds is followed through the report: spending all of it and paying the change back counts once.
+                var toItself = _btc.Mine(Pay(new[] { new OutPoint(allTx.GetHash(), 0) }, (vault.Script, BtcTxRules.MaxMoney - 1_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Accepted(Signed(Forward(toItself)), H1 + 3);
             }
             finally { Globals.BtcTxMoneyRangeHeight = prior; }
         }

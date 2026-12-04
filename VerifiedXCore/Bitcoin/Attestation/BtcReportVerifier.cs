@@ -307,17 +307,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return BtcReportOutcome.Fail($"transaction {txid} touches no vault coin{(scopedVault != null ? " of " + scopedVault.SmartContractUID : "")}; a report carries only transactions that do");
             }
 
-            // No vault holds more than can exist: its totals stay within a long, and no credit is unbounded.
+            // No vault holds more than can exist: its totals stay within a long, and no credit is unbounded. What it holds is
+            // followed through the effects in order, so a payment that spends its coins and returns change counts once.
             if (vfxHeight >= Globals.BtcTxMoneyRangeHeight)
-                foreach (var credited in effects.Where(e => !e.IsSpend && !e.IsFreeze).GroupBy(e => e.SmartContractUID, StringComparer.Ordinal))
+            {
+                var held = new Dictionary<string, long>(StringComparer.Ordinal);
+                foreach (var effect in effects)
                 {
-                    var room = BtcTxRules.MaxMoney - BtcAttestStore.Total(credited.Key, db).HeldSats;
-                    foreach (var coin in credited)
-                    {
-                        room -= coin.Sats; // a coin is never above MaxMoney here, and room stops at the first below zero
-                        if (room < 0) return BtcReportOutcome.Fail($"vault {credited.Key} would hold more than {BtcTxRules.MaxMoney} satoshis");
-                    }
+                    if (!held.TryGetValue(effect.SmartContractUID, out var sats)) sats = BtcAttestStore.Total(effect.SmartContractUID, db).HeldSats;
+                    // A spent or frozen coin no longer counts; a new one does. Each is at most MaxMoney here, so no step overflows.
+                    sats = effect.IsSpend || effect.IsFreeze ? sats - effect.Sats : sats + effect.Sats;
+                    if (sats > BtcTxRules.MaxMoney) return BtcReportOutcome.Fail($"vault {effect.SmartContractUID} would hold more than {BtcTxRules.MaxMoney} satoshis");
+                    held[effect.SmartContractUID] = sats;
                 }
+            }
 
             return new BtcReportOutcome
             {
