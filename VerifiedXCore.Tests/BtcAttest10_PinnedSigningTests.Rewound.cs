@@ -15,7 +15,7 @@ using BtcTx = NBitcoin.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// ChainSecurity #507 (VerifiedX-Issues#661): a rewind deeper than the chain's own reorg bound (a fork resolution that
+    /// A rewind deeper than the chain's own reorg bound (a fork resolution that
     /// restores a snapshot, a stall recovery, an operator's rollback) takes a watched vault's withdrawal request and its pin
     /// away, while a signing session opened for them lives on. Round 2 used to check neither for a watched vault, and a
     /// node not at the network's height was not held back for one, so holders gave their shares for a withdrawal that no

@@ -10,7 +10,7 @@ namespace VerifiedXCore.Tests
     public partial class SigningRoomTests
     {
         /// <summary>
-        /// ChainSecurity #507 (VerifiedX-Issues#661), the vaults the chain does not watch: in the migration window before
+        /// The vaults the chain does not watch: in the migration window before
         /// the freeze, a withdrawal row a deep rewind took away after its ceremony started was read as "nothing to refuse",
         /// and Round 2 gave the share. A missing row is refused at Round 2 as sign/start refuses it.
         /// </summary>

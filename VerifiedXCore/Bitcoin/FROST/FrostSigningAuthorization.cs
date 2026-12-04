@@ -375,7 +375,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// since reads as it was. So it signs only with its chain synced, not resyncing or recovering, and its tip recent.
         /// (Not "no block being downloaded": that is held every time a peer is a block ahead, and a share refused at Round 2
         /// fails the whole ceremony. A few blocks behind, a cancellation being voted on is already seen, and refused.) A
-        /// watched vault's signer used to be exempt, so one still recovering from a rewind gave its share (ChainSecurity #507).
+        /// watched vault's signer used to be exempt, so one still recovering from a rewind gave its share.
         /// </summary>
         public static string? NotAtNetworkHeightToSign(string? scUID)
         {
@@ -389,7 +389,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// the payment, or the transaction state fixed for it, is no longer in state as it was when the session opened. A
         /// rewind deeper than the chain's own reorg bound (a fork resolution that restores a snapshot, a stall recovery,
         /// an operator's rollback) takes away the request and its pin while sessions opened for them live on; a share
-        /// given then could pay on Bitcoin a withdrawal that no longer exists on VFX (ChainSecurity #507). Asked just
+        /// given then could pay on Bitcoin a withdrawal that no longer exists on VFX. Asked just
         /// before Round 2 gives the share, with the rule sign/start applies: the transaction is the live one fixed for
         /// the payment, and its block has settled. Null for a vault the chain does not watch (its own rules apply).
         /// </summary>
@@ -469,7 +469,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return IsWithdrawalSignable(row, vaultUid).Reason;
             if (UnwatchedVaultRefusal(vaultUid) is { } unwatched) return unwatched;
             // A row a rewind past the reorg bound took away after the ceremony started: the withdrawal no longer exists
-            // here, on any kind of vault (ChainSecurity #507). sign/start refuses a missing row the same way.
+            // here, on any kind of vault. sign/start refuses a missing row the same way.
             if (row == null) return IsWithdrawalSignable(null, vaultUid).Reason;
             // A vault the chain watches has its own wait, on the pin (BtcWithdrawalSigner.SettleBlocks).
             if (Attestation.BtcAttestBalance.IsAttestedVault(vaultUid)) return null;
