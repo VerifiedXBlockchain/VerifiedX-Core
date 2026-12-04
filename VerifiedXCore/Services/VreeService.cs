@@ -702,15 +702,38 @@ namespace VerifiedXCore.Services
             return ips;
         }
 
-        /// <summary>The tip to probe with: the newest of the last few blocks that has its certificate here.</summary>
-        private static Block? CertifiedTip(Block tip)
+        /// <summary>The tip to probe with: the newest of the last few blocks that has a certificate here a probe can carry.</summary>
+        private static (Block Block, ConsensusCertificate Certificate)? CertifiedTip(Block tip)
         {
             for (var h = tip.Height; h >= Math.Max(1, tip.Height - 3); h--)
             {
                 var block = h == tip.Height && tip.ConsensusCertificate != null ? tip : VreeElection.BlockAt(h);
-                if (block?.ConsensusCertificate?.Attestations?.Count > 0) return block;
+                if (block != null && ProbeCertificate(block) is { } certificate) return (block, certificate);
             }
             return null;
+        }
+
+        /// <summary>
+        /// The certificate a probe of <paramref name="block"/> carries, or null when it has none to carry. A certificate of at
+        /// most <see cref="MaxProbeAttestations"/> entries goes as it is stored. A longer one (a copy a peer padded, kept as
+        /// received because enough of it verified) is refused by every validator as oversized, which would cost this caster
+        /// its acknowledgements: it goes with only the entries that count here as the block's verifier counts them at its height
+        /// (committee members, once each, signatures that verify), at most that many. Only the probe changes; the stored block and the certificate it serves do not.
+        /// </summary>
+        internal static ConsensusCertificate? ProbeCertificate(Block block)
+        {
+            var certificate = block.ConsensusCertificate;
+            if (certificate?.Attestations == null || certificate.Attestations.Count == 0) return null;
+            if (certificate.Attestations.Count <= MaxProbeAttestations) return certificate;
+
+            var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            ConsensusCertificateVerifier.CountAttestationsAsAt(block, certificate.Attestations, MaxProbeAttestations, counted);
+            if (counted.Count == 0) return null;
+            return new ConsensusCertificate
+            {
+                BlockHeight = certificate.BlockHeight, BlockHash = certificate.BlockHash, WinnerAddress = certificate.WinnerAddress, PrevHash = certificate.PrevHash,
+                Attestations = certificate.Attestations.Where(a => a != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList(),
+            };
         }
 
         private static async Task ProbeIfDueAsync()
@@ -740,8 +763,8 @@ namespace VerifiedXCore.Services
             var reach = ReachSet(tip.Height, tip.Hash, committee);
             _reachCount = reach.Count;
             if (reach.Count < VreeElection.MinElectors) return;
-            var certified = CertifiedTip(tip);
-            if (certified == null) return;
+            if (CertifiedTip(tip) is not { } probed) return;
+            var (certified, certificate) = probed;
             if (_firstProbeUnix == 0) _firstProbeUnix = now;
 
             var head = CasterMembershipStore.GetCurrent();
@@ -751,7 +774,7 @@ namespace VerifiedXCore.Services
                 var probe = new VreeProbe
                 {
                     Height = certified.Height, Hash = certified.Hash, PrevHash = certified.PrevHash, Validator = certified.Validator, Version = certified.Version,
-                    Certificate = certified.ConsensusCertificate, Prober = self,
+                    Certificate = certificate, Prober = self,
                     Records = RecordsFor(validator.Key, head),
                 };
                 var body = await HttpPost(validator.Value, "ProbeTip", JsonConvert.SerializeObject(probe));
