@@ -2210,6 +2210,41 @@ namespace VerifiedXCore.Tests
             Assert.Null(status.StandDown);
         }
 
+        /// <summary>
+        /// A certificate kept as received can carry padding: entries from made-up keys after the committee's own. A probe
+        /// carrying more than validators take is refused by every one of them as oversized, and the caster would stand down
+        /// with the validators all reachable. The probe carries the entries that count instead; the stored block is unchanged.
+        /// </summary>
+        [Fact]
+        public async Task APaddedCertificate_IsProbedWithTheEntriesThatCount_AndEveryValidatorAcknowledges()
+        {
+            var tip = CertifiedTipOf(_committee, H, 5);
+            var stored = tip.ConsensusCertificate!;
+            var msg = ConsensusMessageFormatter.FormatAttestationV1(tip.Height, tip.Hash, tip.Validator, tip.PrevHash);
+            for (var i = 0; i < 20; i++)
+            {
+                var madeUp = new PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(madeUp.publicKey().toString()).ToLowerInvariant();
+                stored.Attestations.Add(new CasterAttestation { CasterAddress = AccountData.GetHumanAddress(pub), Signature = SignatureService.CreateSignature(msg, madeUp, pub) });
+            }
+            Assert.Equal(23, stored.Attestations.Count);
+
+            var carried = new List<int>();
+            RouteProbes();
+            var answer = VreeService.HttpPost;
+            VreeService.HttpPost = (ip, path, json) =>
+            {
+                lock (carried) carried.Add(JsonConvert.DeserializeObject<VreeProbe>(json)!.Certificate!.Attestations.Count);
+                return answer(ip, path, json);
+            };
+            Globals.IsBlockCaster = true;
+            await VreeService.ProbeOnceAsync(tip, CommitteeSet(), _committee[0].Address, TimeUtil.GetTime());
+
+            Assert.Equal(12, VreeService.Status().AckCount);
+            Assert.All(carried, n => Assert.Equal(3, n));                         // the committee's three, not the padding
+            Assert.Equal(23, tip.ConsensusCertificate!.Attestations.Count);        // the block keeps what it holds
+        }
+
         [Fact]
         public async Task AnAcknowledgementCountsOnlyWithItsValidatorsSignature_OnThisTip()
         {
