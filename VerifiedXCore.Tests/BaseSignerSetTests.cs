@@ -1502,8 +1502,9 @@ namespace VerifiedXCore.Tests
                 // committee member is not.
                 var stranger = NewKey();
                 Contract(16, validators, casters);
-                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
-                    Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { stranger.Base } });
+                // One pending removal, read alike every time (each Pending() has an eta of its own, and the members' turns are drawn from it).
+                var seatsAStranger = Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { stranger.Base } };
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(seatsAStranger);
                 // On a V5 contract the veto names what it cancels: the removal alone, so an upgrade pending beside it stays.
                 var kindsDigest = VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, 16, 8453, Proxy);
                 Assert.NotEqual(Convert.ToHexString(VbtcbTypedData.CancelPendingDigest(16, 8453, Proxy)), Convert.ToHexString(kindsDigest));
