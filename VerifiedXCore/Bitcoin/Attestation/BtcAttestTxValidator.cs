@@ -60,7 +60,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return (false, envelopeError);
             if (string.IsNullOrEmpty(tx.Data))
                 return (false, "A Bitcoin attestation transaction carries data.");
-            if (!TransactionValidatorService.VerifyTXSize(tx, BtcAttestRules.MaxReportTxBytes))
+            // Measured as a block carries it (with its height), as every other transaction is at admission: a copy admitted
+            // just under the cap was over it in the producer's block.
+            if (!TransactionValidatorService.VerifyTXSize(admission ? TransactionValidatorService.AsCarriedInABlock(tx) : tx, BtcAttestRules.MaxReportTxBytes))
                 return (false, $"This transaction is too large. Max size allowed is {BtcAttestRules.MaxReportTxBytes / 1024} kb.");
             if (!string.Equals(tx.Hash, tx.GetHash(), StringComparison.Ordinal))
                 return (false, "This transaction's hash is not the hash of its content.");
@@ -90,32 +92,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!BtcReport.TryParse(tx.Data, out var report, out var parseReason) || report == null)
                         return (false, parseReason ?? "The Bitcoin report does not parse.");
-                    // A later copy of a report the mempool holds is refused before it is verified: anyone could wrap a
-                    // report waiting to be mined anew and have each copy's signatures checked (fourth review, round 5).
-                    if (admission && EarlierCopyInMempool(tx, report.Hash(), height, recheckSignatures: false))
+                    if (admission && AdmissionSignatureShapeError(report) is { } shape)
+                        return (false, $"Bitcoin report refused: {shape}");
+                    // Any other copy of a report the mempool holds is refused before it is verified, whatever its
+                    // timestamp: anyone can wrap a report waiting to be mined anew, and each copy's signatures cost a check.
+                    if (admission && CopyInMempool(tx, report.Hash(), height))
                         return (false, "This Bitcoin report is already in the mempool.");
                     var outcome = BtcReportVerifier.Verify(report, height);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin report refused: {outcome.Error}");
-                    if (admission && EarlierCopyInMempool(tx, outcome.ReportHash, height))
-                        return (false, "This Bitcoin report is already in the mempool.");
-                    if (admission) DropLaterCopies(tx, outcome.ReportHash);
+                    if (admission) DropOtherCopies(tx, outcome.ReportHash);
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.VBTC_V2_BTC_REORG:
                 {
                     if (!BtcReport.TryParse(tx.Data, out var rewind, out var parseReason) || rewind == null)
                         return (false, parseReason ?? "The Bitcoin rewind does not parse.");
+                    if (admission && AdmissionSignatureShapeError(rewind) is { } shape)
+                        return (false, $"Bitcoin rewind refused: {shape}");
                     // A copy of a rewind the mempool holds is refused before it is verified, as a report's is: each copy
-                    // cost a full check of its signatures and up to 500 headers (fourth review, round 10).
-                    if (admission && EarlierCopyInMempool(tx, rewind.Hash(), height, recheckSignatures: false))
+                    // cost a full check of its signatures and up to 500 headers.
+                    if (admission && CopyInMempool(tx, rewind.Hash(), height))
                         return (false, "This Bitcoin rewind is already in the mempool.");
                     var outcome = BtcReportVerifier.VerifyRewind(rewind, height);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin rewind refused: {outcome.Error}");
-                    if (admission && EarlierCopyInMempool(tx, outcome.ReportHash, height))
-                        return (false, "This Bitcoin rewind is already in the mempool.");
-                    if (admission) DropLaterCopies(tx, outcome.ReportHash);
+                    if (admission) DropOtherCopies(tx, outcome.ReportHash);
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.VBTC_V2_VAULT_REKEY:
@@ -125,7 +127,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var refusal = BtcVaultKeys.Refusal(rekey, height, out _);
                     if (refusal != null)
                         return (false, $"Re-key refused: {refusal}");
-                    if (admission && RekeyInMempool(rekey.ContractUID, tx.Hash))
+                    if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
                         return (false, "A re-key of this vault is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
@@ -151,18 +153,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// A report carries no fee and no sender signature, and the same signed report can be wrapped in any number of
         /// transactions (another timestamp, another choice among the signatures). The mempool keeps one per report: the
-        /// earliest by timestamp, then by hash. Every node applies the same order, so they settle on the same copy.
-        /// A copy counts only while its own signatures are good: the content is the same report just verified, so that
-        /// is all that can differ, and a copy that cannot be mined must not hold a good one out.
-        /// A mempool rule only: block validation never reads the mempool.
+        /// first it took. Any copy is as good as another (each was verified, and a block may carry any of them), so a
+        /// later copy, however it is timed, is refused before its signatures are checked. When a copy is admitted the
+        /// other copies of the same report still held (only ones that no longer carry enough signers of a current epoch
+        /// can be there) are taken out. A mempool rule only: block validation never reads the mempool.
         /// </summary>
-        /// <summary>
-        /// The other half of "one per report": when a copy is admitted, the copies of the same report that come after
-        /// it in that order are taken out of this node's mempool. They used to stay, so the same signed report wrapped
-        /// again and again (each time a second earlier, or with a lower hash) piled up: fee-free, rated highest, taking
-        /// the room of a block's proposal and, near the mempool's limit, of ordinary transactions.
-        /// </summary>
-        private static void DropLaterCopies(Transaction tx, string reportHash)
+        private static void DropOtherCopies(Transaction tx, string reportHash)
         {
             try
             {
@@ -171,10 +167,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var other in pool.Find(x => x.TransactionType == type).ToList())
                 {
                     if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
-                    var later = other.Timestamp > tx.Timestamp
-                        || (other.Timestamp == tx.Timestamp && string.CompareOrdinal(other.Hash, tx.Hash) > 0);
-                    if (!later) continue;
-                    if (BtcReport.TryParse(other.Data, out var held, out _) && held != null && held.Hash() == reportHash)
+                    if (HeldReport(other)?.ReportHash == reportHash)
                         pool.DeleteManySafe(x => x.Hash == other.Hash);
                 }
             }
@@ -182,16 +175,67 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// At admission, a report or rewind carries its signatures as its builders write them
+        /// (<see cref="BtcReportService.Assemble"/>): each in its one spelling, and no more of them than the quorum of its
+        /// epoch. Other spellings verify too (before <see cref="Globals.CanonicalSignatureHeight"/>), so anyone could
+        /// lengthen a pending report without changing its hash, and extra signatures cost every node a check each.
+        /// A mempool rule only: what a block may carry is unchanged. Null when the shape is right, or when the epoch has
+        /// no signer set (the verifier refuses that).
+        /// </summary>
+        internal static string? AdmissionSignatureShapeError(BtcReport report)
+        {
+            var signatures = report.Signatures ?? new List<BtcReportSignature>();
+            var set = BtcAttestStore.SignerSet(report.SignerEpoch);
+            if (set == null) return null;
+            if (signatures.Count > BtcAttestRules.RequiredSignatures(set.Addresses.Count))
+                return "it carries more signatures than its epoch's quorum";
+            foreach (var s in signatures)
+            {
+                var halves = s?.Signature?.Split('.', 2);
+                if (halves == null || halves.Length != 2 || !SignatureSpelling.IsCanonical(halves[0], halves[1]))
+                    return "a signature is not in its one spelling";
+            }
+            return null;
+        }
+
+        /// <summary>What a held report transaction says, read once: its report hash, epoch and distinct signers.</summary>
+        internal sealed record HeldReportInfo(string ReportHash, long SignerEpoch, string[] Signers);
+
+        /// <summary>
+        /// Held reports, by transaction hash. A held transaction's hash was checked against its content when it was
+        /// admitted, so an entry never goes stale. Every incoming report used to parse and hash every held one (up to
+        /// 512 KiB each) before anything else was checked.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HeldReportInfo?> HeldReports = new(StringComparer.Ordinal);
+        private const int MaxHeldReportEntries = 256;
+
+        internal static HeldReportInfo? HeldReport(Transaction held)
+        {
+            if (string.IsNullOrEmpty(held.Hash)) return null;
+            if (HeldReports.TryGetValue(held.Hash, out var known)) return known;
+            HeldReportInfo? info = null;
+            if (BtcReport.TryParse(held.Data, out var report, out _) && report != null)
+                info = new HeldReportInfo(report.Hash(), report.SignerEpoch,
+                    (report.Signatures ?? new List<BtcReportSignature>()).Select(s => s.ValidatorAddress).Where(a => a != null).Distinct(StringComparer.Ordinal).ToArray());
+            if (HeldReports.Count >= MaxHeldReportEntries) HeldReports.Clear();
+            HeldReports[held.Hash] = info;
+            return info;
+        }
+
+        /// <summary>
         /// Whether a re-key of this vault (any one: several leaders may have finished a ceremony) is already waiting in
         /// this node's mempool. The first kept is the one mined; a later one would be refused in its block anyway.
+        /// A held one counts only while it is still valid at <paramref name="height"/> (the height it would be mined
+        /// at): one that became invalid while it waited cannot be mined, and must not hold a good one out.
         /// </summary>
-        public static bool RekeyInMempool(string vaultUid, string? exceptHash = null)
+        public static bool RekeyInMempool(string vaultUid, long height, string? exceptHash = null)
         {
             try
             {
                 foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY).ToList())
                     if (held.Hash != exceptHash && BtcRekey.TryParse(held.Data, out var other, out _) && other != null
-                        && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal))
+                        && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal)
+                        && BtcVaultKeys.Refusal(other, height, out _) == null)
                         return true;
             }
             catch { }
@@ -242,7 +286,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try
             {
                 foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT || x.TransactionType == TransactionType.VBTC_V2_BTC_REORG).ToList())
-                    if (BtcReport.TryParse(held.Data, out var report, out _) && report != null && report.Hash() == reportHash)
+                    if (HeldReport(held)?.ReportHash == reportHash)
                         return true;
             }
             catch { }
@@ -251,44 +295,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
 
         /// <summary>Without checking signatures: enough distinct signers of the report's epoch (which must still count) for the copy to stand.</summary>
-
-        private static bool CarriesEnoughSigners(BtcReport held, long height)
-
+        private static bool CarriesEnoughSigners(HeldReportInfo held, long height)
         {
-
             if (held.SignerEpoch < BtcAttestRules.EpochOf(height) - 1) return false;
-
             var set = BtcAttestStore.SignerSet(held.SignerEpoch);
-
             if (set == null) return false;
-
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
-
-            var signers = (held.Signatures ?? new List<BtcReportSignature>()).Where(s => s?.ValidatorAddress != null && members.Contains(s.ValidatorAddress))
-
-                .Select(s => s.ValidatorAddress).Distinct(StringComparer.Ordinal).Count();
-
-            return signers >= BtcAttestRules.RequiredSignatures(set.Addresses.Count);
-
+            return held.Signers.Count(members.Contains) >= BtcAttestRules.RequiredSignatures(set.Addresses.Count);
         }
 
-        private static bool EarlierCopyInMempool(Transaction tx, string reportHash, long height, bool recheckSignatures = true)
+        /// <summary>
+        /// Whether the mempool holds another copy of this report that still stands (its signatures were verified when it
+        /// was taken in, and enough of its signers still count), whatever its timestamp.
+        /// </summary>
+        private static bool CopyInMempool(Transaction tx, string reportHash, long height)
         {
             try
             {
                 var type = tx.TransactionType;
-                var pending = TransactionData.GetPool().Find(x => x.TransactionType == type).ToList();
-                foreach (var other in pending)
+                foreach (var other in TransactionData.GetPool().Find(x => x.TransactionType == type).ToList())
                 {
                     if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
-                    // Before verification a held copy also wins a tie of timestamps: variants of one report with other
-                    // signature subsets at one timestamp each cost a full check (fourth review, round 6).
-                    var earlier = other.Timestamp < tx.Timestamp
-                        || (other.Timestamp == tx.Timestamp && (!recheckSignatures || string.CompareOrdinal(other.Hash, tx.Hash) < 0));
-                    if (!earlier) continue;
-                    if (BtcReport.TryParse(other.Data, out var held, out _) && held != null && held.Hash() == reportHash
-                        && (recheckSignatures ? BtcReportVerifier.CheckSignatures(held, reportHash, height) == null
-                                              : CarriesEnoughSigners(held, height))) // its signatures were verified when it was taken in
+                    var held = HeldReport(other);
+                    if (held != null && held.ReportHash == reportHash && CarriesEnoughSigners(held, height))
                         return true;
                 }
             }

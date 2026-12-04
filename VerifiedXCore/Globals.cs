@@ -757,6 +757,15 @@ namespace VerifiedXCore
         public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a rewind's headers must leave the stored chain at the height it rewinds to: its first header is not the
+        /// stored one there (BtcChainRules.BranchRefusal, as a report's header replacement already required). A rewind of the stored
+        /// headers plus the next real one carried more work and passed, undoing applied deposits and settlements with no reorg.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RewindMustDivergeHeight = long.MaxValue;
+        public const long RewindMustDivergeTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a voided exit part's burial wait starts at the block of the report part that voided it: while a report
         /// split in several parts is applied, the pending block (BtcWithdrawals.VoidExitPart). The events-through height read before
         /// moves only with the last part, so the wait could start up to a whole wait early and the part be paid twice after a reorg.
