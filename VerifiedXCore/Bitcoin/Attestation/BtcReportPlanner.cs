@@ -72,10 +72,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The blocks a pruned peer serves: on a first run, a vault watched from within them is swept from its first watched block.</summary>
         public const int ServedBlocks = 288;
 
-        private readonly Dictionary<long, (string Hash, long Scripts, long Coins)> _empty = new();
+        /// <summary>
+        /// The buried blocks found to hold no vault event, each with what it was found empty against: its hash, the newest
+        /// block that made a key row, and the block of the last Bitcoin report applied. Only those can give an empty block
+        /// an event: an output counts when a key row watches its script, an input when it spends a coin that is recorded
+        /// and not spent, and only a report or a rewind records a coin or takes back its spend. A coin held for a
+        /// withdrawal or let go of again changes neither, nor does a key row written again.
+        /// </summary>
+        private readonly Dictionary<long, (string Hash, long KeysMade, long Reported)> _empty = new();
+        /// <summary>The newest VFX block that made a key row (a new vault, a re-key's new key), among the rows seen through <see cref="_keysSeen"/>.</summary>
+        private long _keysMade = -1;
+        private long _keysSeen = -1;
         private long _sweepFrom = -1;
         private long _sweepScripts = -1;
         private long _sweepCoins = -1;
+        private long _sweepReported = -1;
         /// <summary>The VFX block the stamps last seen were written by (height and hash): if it is no longer on the chain, the state was rebuilt.</summary>
         private long _anchorHeight = -1;
         private string? _anchorHash;
@@ -83,9 +94,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public void Reset()
         {
             _empty.Clear();
+            _keysMade = -1;
+            _keysSeen = -1;
             _sweepFrom = -1;
             _sweepScripts = -1;
             _sweepCoins = -1;
+            _sweepReported = -1;
             _anchorHeight = -1;
             _anchorHash = null;
         }
@@ -159,9 +173,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Reset();
             _anchorHeight = Math.Max(scripts, coins);
             _anchorHash = HashAt(_anchorHeight);
+            // The meta row is written by every report and rewind applied, and by nothing else.
+            var reported = meta.LastModifiedHeight;
+            if (scripts > _keysSeen)
+            {
+                foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.LastModifiedHeight > _keysSeen))
+                    _keysMade = Math.Max(_keysMade, row.CreatedAtVfxHeight);
+                _keysSeen = scripts;
+            }
 
             // ── 3a. Something unrecorded in a block already reported ────────────────────────────────────────
-            PlanBackfill(plan, view, meta, epoch, scripts, coins, db);
+            PlanBackfill(plan, view, meta, epoch, scripts, coins, reported, db);
 
             // ── 3b. The first buried block above the events-through height with a vault event ───────────────
             // A block is reported once it is buried: `depth` headers that count are above it (on testnet4 a
@@ -180,7 +202,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     plan.Waiting = $"the header of Bitcoin block {h} is not held";
                     return plan;
                 }
-                if (_empty.TryGetValue(h, out var memo) && memo.Hash == header.Hash && memo.Scripts == scripts && memo.Coins == coins)
+                if (_empty.TryGetValue(h, out var memo) && memo.Hash == header.Hash && memo.KeysMade == _keysMade && memo.Reported == reported)
                     continue;
 
                 var block = view.BlockAt(h);
@@ -197,7 +219,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 var parts = BtcBlockScanner.BuildForward(block, h, headers, epoch, db, maxParts: 1);
                 if (parts.Count > 0) return plan.With(BtcPlannedReport.Forward, parts[0]);
-                _empty[h] = (header.Hash, scripts, coins);
+                _empty[h] = (header.Hash, _keysMade, reported);
             }
 
             // ── 3c. A whole quiet range, buried, with no event ──────────────────────────────────────────────
@@ -276,7 +298,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// spend may sit in a later reported block). A block that is no longer held is queued and the sweep goes on
         /// from it next time; it never holds up the forward report.
         /// </summary>
-        private void PlanBackfill(BtcPlan plan, IBtcChainView view, AttestationMetaRow meta, long epoch, long scripts, long coins, LiteDatabase db)
+        private void PlanBackfill(BtcPlan plan, IBtcChainView view, AttestationMetaRow meta, long epoch, long scripts, long coins, long reported, LiteDatabase db)
         {
             var floor = Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - SweepBack);
             if (_sweepFrom < 0)
@@ -298,13 +320,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.LastModifiedHeight > _sweepScripts))
                         if (row.CreatedAtVfxHeight > _sweepScripts)
                             _sweepFrom = Math.Min(_sweepFrom, Math.Max(row.WatchFromBitcoinHeight, meta.CheckpointHeight + 1));
-                if (coins > _sweepCoins)
+                // Only when a report was applied since the last look: nothing else adds a coin, and a coin a withdrawal let
+                // go of is unspent again without any block holding something new for it.
+                if (coins > _sweepCoins && reported > _sweepReported)
                     foreach (var row in db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Find(x => x.LastModifiedHeight > _sweepCoins))
                         if (row.Status == VaultCoinStatus.Unspent && row.CreatedInHeight < meta.EventsThroughHeight)
                             _sweepFrom = Math.Min(_sweepFrom, Math.Max(row.CreatedInHeight, floor));
             }
             _sweepScripts = scripts;
             _sweepCoins = coins;
+            _sweepReported = reported;
             // The floor bounds the first look and an old coin rewritten, never a sweep still owed: raised to it every pass,
             // a new vault's watched blocks below it were skipped once the events-through height moved on (a quiet report
             // moves it 144 at once), and a deposit there was never credited (fourth review, round 12).
