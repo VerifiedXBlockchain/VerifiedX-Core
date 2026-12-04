@@ -391,11 +391,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             var meta = BtcAttestStore.GetMeta(db);
             var participants = FrostDkgAttestation.Canonical(proof.Participants);
+            var watchFrom = meta == null ? 0 : Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - BtcAttestRules.WatchBackBlocks + 1);
+            // A key made on another branch may have been paid well before it is recorded here (it is put back in the mempool
+            // for days): it is watched from the first Bitcoin block attested once the key it replaces fell due. Nothing
+            // could be paid to it before: its ceremony ran after that (checked above), and a block mined later is attested later.
+            if (siblingOf != null && meta != null)
+            {
+                var firstSinceDue = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers)
+                    .Find(x => x.AttestedAtVfxHeight >= siblingOf.RekeyDueSinceVfxHeight).Select(x => x.Height).DefaultIfEmpty(long.MaxValue).Min();
+                watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, firstSinceDue));
+            }
             newKey = new VaultDepositScriptRow
             {
                 ScriptHex = scriptHex, SmartContractUID = current.SmartContractUID, DepositAddress = feature.DepositAddress,
                 CreatedAtVfxHeight = vfxHeight,
-                WatchFromBitcoinHeight = meta == null ? 0 : Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - BtcAttestRules.WatchBackBlocks + 1),
+                WatchFromBitcoinHeight = watchFrom,
                 Generation = replaced.Generation + 1, KeyUID = keyUid, Holders = participants, MinSigners = proof.Threshold,
                 GroupKeyHex = proof.GroupPublicKey, HealthyHolders = participants.Count, HealthCheckedAtVfxHeight = vfxHeight,
                 // Never the vault's key: recorded retired, so what is paid to it is swept to the current key.
@@ -539,8 +549,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             if (newKey.SiblingOfScriptHex != null)
             {
-                // Recorded beside the current key, retired: what was paid to it is reported from its first watched block,
-                // and swept to the current key.
+                // Recorded beside the current key, retired: what was paid to it is reported from its first watched block
+                // (from when the key it replaces fell due), and swept to the current key.
                 BtcAttestStore.SaveScript(newKey, db);
                 SCLogUtility.Log($"Vault {rekey.ContractUID} records key {newKey.KeyUID} (address {newKey.DepositAddress}), made on another branch for its key of generation {newKey.Generation - 1} at block {vfxHeight}; coins paid to it are swept to the current key.", "BtcVaultKeys.ApplyRekey()");
                 BtcWithdrawals.PlanSweeps(rekey.ContractUID, vfxHeight, db);

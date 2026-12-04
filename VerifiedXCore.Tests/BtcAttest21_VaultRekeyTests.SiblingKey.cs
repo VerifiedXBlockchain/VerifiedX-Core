@@ -39,8 +39,22 @@ namespace VerifiedXCore.Tests
         private static OutPoint OutputTo(BtcTx tx, NBitcoin.Script script) =>
             new(tx.GetHash(), (uint)tx.Outputs.FindIndex(o => o.ScriptPubKey == script));
 
-        [Fact]
-        public async Task ASweepPaidToAKeyMinedOnlyOnAnotherBranch_IsTheVaultsAgain_FromTheHeight()
+        /// <summary>One quiet report: the next <see cref="BtcAttestRules.QuietBlocks"/> Bitcoin blocks, with nothing in them for a vault.</summary>
+        private async Task Quiet()
+        {
+            var meta = BtcAttestStore.GetMeta()!;
+            var q = meta.EventsThroughHeight + BtcAttestRules.QuietBlocks;
+            if (_btc.Tip < q + BtcAttestRules.Depth) _btc.MineEmpty((int)(q + BtcAttestRules.Depth - _btc.Tip));
+            var tx = Signed(BtcBlockScanner.BuildQuiet(_btc.HeaderHexes(meta.TipHeight + 1, q + BtcAttestRules.Depth), BtcAttestRules.EpochOf(Tip + 1), _btc.Header(q).Hash));
+            var (ok, why) = await Verify(tx, Tip + 1);
+            Assert.True(ok, why);
+            await Apply(Tip + 1, tx);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASweepPaidToAKeyMinedOnlyOnAnotherBranch_IsTheVaultsAgain_FromTheHeight(bool recordedDaysLater)
         {
             var prior = Globals.SiblingKeyHeight;
             try
@@ -56,6 +70,14 @@ namespace VerifiedXCore.Tests
                 var paidAt = _btc.Mine(otherSweep);
                 await Report(paidAt);
                 Assert.Equal(0, BtcAttestStore.Total(vault).HeldSats);           // the coin went to a key this branch does not know
+
+                // Recorded only after reports have moved on by more than the blocks a new key looks back over.
+                if (recordedDaysLater)
+                {
+                    await Quiet();
+                    await Quiet();
+                    Assert.True(BtcAttestStore.GetMeta()!.EventsThroughHeight - BtcAttestRules.WatchBackBlocks > paidAt);
+                }
 
                 // Below the height the other branch's re-key is refused here.
                 await Refused(RekeyTx(vault, k1.Proof), "is not due for replacement");
