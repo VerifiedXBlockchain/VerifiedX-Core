@@ -2374,6 +2374,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (attestedAnswer != null)
                     return JsonConvert.SerializeObject(attestedAnswer);
 
+                // A vault the chain does not watch: its signers refuse every withdrawal of it, so nothing is built for one.
+                if (FROST.FrostSigningAuthorization.UnwatchedVaultRefusal(payload.SmartContractUID) is { } unwatched)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = unwatched });
+
                 // Look up withdrawal request to return details for confirmation. Contract-scoped:
                 // a multi-contract request has one row per vault under this hash, and this prepares
                 // the ceremony for one of them.
@@ -3560,6 +3564,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var attestedAnswer = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.CompletionAnswer(payload.SmartContractUID, payload.WithdrawalRequestHash);
                 if (attestedAnswer != null)
                     return JsonConvert.SerializeObject(attestedAnswer);
+
+                // A vault the chain does not watch: its signers refuse every withdrawal of it, so nothing is built for one.
+                if (FROST.FrostSigningAuthorization.UnwatchedVaultRefusal(payload.SmartContractUID) is { } unwatched)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = unwatched });
 
                 // Reclaim: a tx that took back a withheld withdrawal's coins is completed only once it confirms —
                 // until then the withheld tx can still replace it, and a mined completion would stand unpaid.

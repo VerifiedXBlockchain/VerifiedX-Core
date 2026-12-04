@@ -414,15 +414,26 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Record that this validator generated a Round 2 signature share for a withdrawal input.
         /// Also pins the transaction's input outpoints at the CONTRACT level (see the class summary).
         /// </summary>
-        public static void RecordSigningCompleted(string scUID, string withdrawalRequestHash, string sessionId,
+        /// <returns>
+        /// Whether the durable record of the signing was written. Round 2 gives no share when it was not: without it a
+        /// restart, the in-memory expiry or a rollback of the request's block leaves this validator nothing that refuses a
+        /// second transaction for the payment.
+        /// </returns>
+        public static bool RecordSigningCompleted(string scUID, string withdrawalRequestHash, string sessionId,
             int inputIndex = 0, string? messageHash = null, List<string>? txInputOutpoints = null, string? btcTxId = null, string? transactionScope = null)
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash))
-                return;
+                return false;
 
             // Durable evidence (survives restarts and the 24h in-memory expiry): a share for a
-            // transaction of this withdrawal left this validator. Best effort; never blocks signing.
-            try { FrostSignedWithdrawalEvidence.Record(scUID, withdrawalRequestHash, btcTxId, txInputOutpoints); } catch { }
+            // transaction of this withdrawal left this validator.
+            bool recorded;
+            try { recorded = FrostSignedWithdrawalEvidence.Record(scUID, withdrawalRequestHash, btcTxId, txInputOutpoints); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Signing record for {scUID}/{withdrawalRequestHash} not written: {ex.Message}", "FrostWithdrawalSigningTracker.RecordSigningCompleted");
+                recorded = false;
+            }
 
             var key = BuildKey(scUID, withdrawalRequestHash, transactionScope);
             WithRecord(key, scUID, withdrawalRequestHash, record =>
@@ -468,6 +479,7 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[FROST Dedup] Recorded signing COMPLETED for withdrawal {withdrawalRequestHash} input {inputIndex} on contract {scUID}, session {sessionId}" +
                 (txInputOutpoints != null ? $", pinned {txInputOutpoints.Count} outpoint(s)" : ""),
                 "FrostWithdrawalSigningTracker.RecordSigningCompleted");
+            return recorded;
         }
 
         /// <summary>

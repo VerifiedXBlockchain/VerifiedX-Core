@@ -66,11 +66,21 @@ namespace VerifiedXCore.Bitcoin.Models
         /// under any other spelling an earlier version signed it under (padded or in another case; for a bridge exit, a
         /// longer, shorter or 0x-prefixed burn hash). A record whose spelling could name this payment counts as one for it.
         /// </summary>
-        public static List<FrostSignedWithdrawalEvidence> ForPayment(string scUID, string reference)
+        /// <param name="throwIfUnreadable">
+        /// Throw when the records cannot be read instead of answering "none", for a caller about to give a share: "none"
+        /// from a failed read would let it sign a second transaction for a payment it signed for.
+        /// </param>
+        public static List<FrostSignedWithdrawalEvidence> ForPayment(string scUID, string reference, bool throwIfUnreadable = false)
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(reference)) return new();
-            try { return Coll()?.Find(x => x.ScUID == scUID).Where(x => SamePayment(x.WithdrawalRequestHash, reference)).ToList() ?? new(); }
-            catch { return new(); }
+            try
+            {
+                var c = Coll();
+                if (c == null)
+                    return throwIfUnreadable ? throw new System.IO.IOException("the signing evidence store is not open") : new();
+                return c.Find(x => x.ScUID == scUID).Where(x => SamePayment(x.WithdrawalRequestHash, reference)).ToList();
+            }
+            catch when (!throwIfUnreadable) { return new(); }
         }
 
         /// <summary>
@@ -114,6 +124,9 @@ namespace VerifiedXCore.Bitcoin.Models
             return p.StartsWith("0x") ? p.Substring(2) : p;
         }
 
+        /// <summary>A store fault, for tests: <see cref="Record"/> writes nothing and says so.</summary>
+        internal static bool WriteFailsForTests;
+
         /// <summary>
         /// One record per transaction signed for the payment; signing the same transaction again refreshes its record. A
         /// second transaction used to be written over the first, so a validator that signed two forgot the first: a third
@@ -123,6 +136,7 @@ namespace VerifiedXCore.Bitcoin.Models
         public static bool Record(string scUID, string withdrawalRequestHash, string? btcTxId, IEnumerable<string>? outpoints)
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash)) return false;
+            if (WriteFailsForTests) return false;
             try
             {
                 var c = Coll();
