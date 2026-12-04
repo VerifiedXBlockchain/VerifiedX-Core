@@ -94,7 +94,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // report waiting to be mined anew and have each copy's signatures checked (fourth review, round 5).
                     if (admission && EarlierCopyInMempool(tx, report.Hash(), height, recheckSignatures: false))
                         return (false, "This Bitcoin report is already in the mempool.");
-                    var outcome = BtcReportVerifier.Verify(report, height);
+                    var outcome = BtcReportVerifier.Verify(report, height, tx.Timestamp);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin report refused: {outcome.Error}");
                     if (admission && EarlierCopyInMempool(tx, outcome.ReportHash, height))
@@ -110,7 +110,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // cost a full check of its signatures and up to 500 headers (fourth review, round 10).
                     if (admission && EarlierCopyInMempool(tx, rewind.Hash(), height, recheckSignatures: false))
                         return (false, "This Bitcoin rewind is already in the mempool.");
-                    var outcome = BtcReportVerifier.VerifyRewind(rewind, height);
+                    var outcome = BtcReportVerifier.VerifyRewind(rewind, height, tx.Timestamp);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin rewind refused: {outcome.Error}");
                     if (admission && EarlierCopyInMempool(tx, outcome.ReportHash, height))

@@ -109,6 +109,52 @@ namespace VerifiedXCore.Tests
 
         // ── Deposits and spends ─────────────────────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// Bitcoin Core refuses a header below version 4 and one timed more than two hours ahead of its clock. The header
+        /// rules a report is judged by left both out, so signers with some hashpower could time headers ahead before a
+        /// retarget. From BtcHeaderLimitsHeight a report's headers meet both, the time read against the report
+        /// transaction's own time; below the height they are judged as before.
+        /// </summary>
+        [Fact]
+        public async Task AHeaderBelowVersion4_IsRefused_FromItsHeight()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            _btc.Version = 3;
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.Version = 0x20000000;
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                await Refused(Signed(Forward(at)), H1 + 2, $"header at {at} has version 3; Bitcoin requires 4 or more");
+                Assert.False((await TransactionValidatorService.VerifyTX(Signed(Forward(at)))).Item1);
+                Globals.BtcHeaderLimitsHeight = H1 + 3;
+                await Accepted(Signed(Forward(at)), H1 + 2);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
+        [Fact]
+        public async Task AHeaderTimedMoreThanTwoHoursAfterTheReport_IsRefused_FromItsHeight()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.Skip((uint)(VerifiedXCore.Utilities.TimeUtil.GetTime() - _btc.Header(at).Time) + 3 * 3600); // the next headers are timed three hours from now
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                await Refused(Signed(Forward(at)), H1 + 2, "more than two hours after the report's own time");
+                Globals.BtcHeaderLimitsHeight = H1 + 3;
+                await Accepted(Signed(Forward(at)), H1 + 2);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
         [Fact]
         public async Task ADeposit_IsCounted_OnceItsBlockIsProvenAndBuried()
         {

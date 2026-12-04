@@ -167,7 +167,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (!BtcReport.TryParse(tx?.Data, out var report, out var parseReason) || report == null)
                 return BtcReportOutcome.Fail(parseReason ?? "the Bitcoin report does not parse");
-            var outcome = BtcReportVerifier.Verify(report, vfxHeight, db);
+            var outcome = BtcReportVerifier.Verify(report, vfxHeight, tx!.Timestamp, db);
             if (!outcome.Ok)
             {
                 ErrorLogUtility.LogError($"Bitcoin report {tx!.Hash} at block {vfxHeight} was not applied: {outcome.Error}", "BtcAttestApply.ApplyReport()");
@@ -267,7 +267,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (!BtcReport.TryParse(tx?.Data, out var report, out var parseReason) || report == null)
                 return BtcReportOutcome.Fail(parseReason ?? "the Bitcoin rewind does not parse");
-            var outcome = BtcReportVerifier.VerifyRewind(report, vfxHeight, db);
+            var outcome = BtcReportVerifier.VerifyRewind(report, vfxHeight, tx!.Timestamp, db);
             if (!outcome.Ok)
             {
                 ErrorLogUtility.LogError($"Bitcoin rewind {tx!.Hash} at block {vfxHeight} was not applied: {outcome.Error}", "BtcAttestApply.ApplyRewind()");

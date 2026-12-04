@@ -117,6 +117,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return null;
         }
 
+        /// <summary>The lowest block version Bitcoin requires (BIP 34, 66 and 65), long in force on every network followed here.</summary>
+        public const int MinVersion = 4;
+
+        /// <summary>
+        /// Why <paramref name="header"/>, at <paramref name="height"/>, breaks one of the two Bitcoin header rules that
+        /// <see cref="Validate"/> leaves out because they are not about earlier headers, or null: a version below
+        /// <see cref="MinVersion"/>, and a time more than two hours after <paramref name="notAfterTime"/>. Bitcoin Core
+        /// reads the second against its own clock; a report reads it against the report transaction's own time, which
+        /// block validation holds to its block's time, so every node reaches the same verdict. Without it, signers with
+        /// some hashpower could time headers far ahead before a retarget and make a branch cheaper to mine.
+        /// </summary>
+        public static string? LimitsRefusal(BtcHeader header, long height, long notAfterTime)
+        {
+            if (header.Version < MinVersion) return $"header at {height} has version {header.Version}; Bitcoin requires {MinVersion} or more";
+            if (header.Time > notAfterTime + Net.BtcHeaderChain.MaxFutureSeconds)
+                return $"header at {height} is timed {header.Time}, more than two hours after the report's own time {notAfterTime}";
+            return null;
+        }
+
         /// <summary>
         /// Checks <paramref name="header"/> as the block at <paramref name="height"/>. <paramref name="at"/> returns the
         /// header already accepted at a height, or null. Null reason on success.

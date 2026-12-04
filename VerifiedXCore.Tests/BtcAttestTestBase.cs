@@ -279,6 +279,10 @@ namespace VerifiedXCore.Tests
             /// sets a harder one, and <see cref="MineEasy"/> then makes the blocks that use the easiest.
             /// </summary>
             public uint Bits = 0x207fffffu;
+            /// <summary>The version of the blocks mined next.</summary>
+            public int Version = 0x20000000;
+            /// <summary>Moves this chain's clock on, so the next block is timed that much later than it would be.</summary>
+            public void Skip(uint seconds) => _time += seconds;
 
             public Btc(long firstHeight, uint time = 1_760_000_000)
             {
@@ -325,7 +329,7 @@ namespace VerifiedXCore.Tests
             {
                 var height = _firstHeight + _blocks.Count;
                 var block = Network.Main.Consensus.ConsensusFactory.CreateBlock();
-                block.Header.Version = 0x20000000;
+                block.Header.Version = Version;
                 block.Header.HashPrevBlock = _headers.Count == 0 ? uint256.Zero : uint256.Parse(_headers[^1].Hash);
                 _time += _easyNext ? 1201u : 600u;
                 block.Header.BlockTime = DateTimeOffset.FromUnixTimeSeconds(_time);

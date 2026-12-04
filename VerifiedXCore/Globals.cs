@@ -757,6 +757,15 @@ namespace VerifiedXCore
         public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a report's or a rewind's headers must also meet the two Bitcoin header rules that are not about earlier
+        /// headers (BtcChainRules.LimitsRefusal): version 4 or more, and timed at most two hours after the report transaction's own
+        /// time. Without them, signers with some hashpower could time headers ahead before a retarget and make a branch cheaper.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BtcHeaderLimitsHeight = long.MaxValue;
+        public const long BtcHeaderLimitsTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

@@ -77,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// </summary>
     public static class BtcReportVerifier
     {
-        public static BtcReportOutcome Verify(BtcReport report, long vfxHeight, LiteDatabase? db = null)
+        public static BtcReportOutcome Verify(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null)
         {
             db ??= BtcAttestStore.Db;
             if (report == null) return BtcReportOutcome.Fail("no report");
@@ -164,7 +164,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!BtcHeader.TryParse(hex, out var header) || header == null || !string.Equals(header.Hex, hex, StringComparison.Ordinal))
                     return BtcReportOutcome.Fail("a header is not 80 bytes of lowercase hex");
                 height++;
-                var reason = rules.Validate(header, height, Lookup);
+                var reason = rules.Validate(header, height, Lookup)
+                    ?? (vfxHeight >= Globals.BtcHeaderLimitsHeight ? BtcChainRules.LimitsRefusal(header, height, reportTime) : null);
                 if (reason != null) return BtcReportOutcome.Fail(reason);
                 accepted[height] = header;
                 newHeaders.Add((height, header));
@@ -319,7 +320,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// replacing branch carries more work than the one it replaces, and two thirds of the epoch's signers say this
         /// is the branch to follow. It carries no events; the new branch's blocks are reported afterwards like any others.
         /// </summary>
-        public static BtcReportOutcome VerifyRewind(BtcReport report, long vfxHeight, LiteDatabase? db = null)
+        public static BtcReportOutcome VerifyRewind(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null)
         {
             db ??= BtcAttestStore.Db;
             if (report == null) return BtcReportOutcome.Fail("no rewind");
@@ -358,7 +359,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!BtcHeader.TryParse(hex, out var header) || header == null || !string.Equals(header.Hex, hex, StringComparison.Ordinal))
                     return BtcReportOutcome.Fail("a header is not 80 bytes of lowercase hex");
                 height++;
-                var reason = rules.Validate(header, height, Lookup);
+                var reason = rules.Validate(header, height, Lookup)
+                    ?? (vfxHeight >= Globals.BtcHeaderLimitsHeight ? BtcChainRules.LimitsRefusal(header, height, reportTime) : null);
                 if (reason != null) return BtcReportOutcome.Fail(reason);
                 accepted[height] = header;
                 newHeaders.Add((height, header));
