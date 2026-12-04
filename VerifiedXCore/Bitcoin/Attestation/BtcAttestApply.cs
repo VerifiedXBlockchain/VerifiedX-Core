@@ -192,6 +192,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
+            var credits = new Dictionary<long, long>();                                     // each Bitcoin block's credits read once
+            var inheritedWait = new Dictionary<(string Txid, string Vault), long>();          // each transaction's, once per vault
             foreach (var effect in outcome.Effects)
             {
                 var existing = BtcAttestStore.Coin(effect.Outpoint, db);
@@ -230,10 +232,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     };
                     // Made from coins that were still waiting: it waits as long as they would have.
                     if (created.VaultMade && created.CreditedAtVfxHeight > 0)
-                        created.SpendableFromBitcoinHeight = outcome.Effects
-                            .Where(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID)
-                            .Select(e => BtcAttestStore.Coin(e.Outpoint, db) is { } spent ? BtcDepositMaturity.SpendableFrom(spent, db) : 0)
-                            .DefaultIfEmpty(0).Max();
+                    {
+                        var key = (effect.Txid, effect.SmartContractUID);
+                        if (!inheritedWait.TryGetValue(key, out var from))
+                            inheritedWait[key] = from = outcome.Effects
+                                .Where(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID)
+                                .Select(e => BtcAttestStore.Coin(e.Outpoint, db) is { } spent ? BtcDepositMaturity.SpendableFrom(spent, db, credits) : 0)
+                                .DefaultIfEmpty(0).Max();
+                        created.SpendableFromBitcoinHeight = from;
+                    }
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db);
                 }
