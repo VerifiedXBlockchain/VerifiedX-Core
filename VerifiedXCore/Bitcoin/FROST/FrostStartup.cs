@@ -2418,69 +2418,34 @@ namespace VerifiedXCore.Bitcoin.FROST
                             return;
                         }
 
+                        // One network's requests for a session's result, a few at a time: each takes the session's gate in turn.
+                        var resultSource = VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress);
+                        if (!session.EnterResultAsk(resultSource))
+                        {
+                            context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This session's result is already being asked for; wait for that answer." }));
+                            return;
+                        }
+                        // The request keeps its place until its answer is written: one that is not read still counts.
+                        try
+                        {
+                        int resultStatus;
+                        string resultAnswer;
                         if (!await session.Gate.WaitAsync(TimeSpan.FromSeconds(30))) // not while a share batch is being taken (round 11); bounded (round 12)
                         {
                             context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy taking a share batch; ask again." }));
                             return;
                         }
-                        try
-                        {
-                        // A session that reported a share attests nothing (round 10).
-                        if (session.Reported)
-                        {
-                            context.Response.StatusCode = StatusCodes.Status409Conflict;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This validator reported a share in this session; it attests no key from it.", SessionId = sessionId, IsCompleted = false }));
-                            return;
-                        }
-
-                        // Check if ceremony is completed
-                        if (!session.IsCompleted)
-                        {
-                            context.Response.StatusCode = StatusCodes.Status202Accepted;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                            {
-                                Success = false,
-                                Message = "DKG ceremony not yet completed",
-                                SessionId = sessionId,
-                                IsCompleted = false
-                            }));
-                            return;
-                        }
-
-                        // NEW-26: this validator's attestation that the key is one it holds a share of, for this contract.
-                        // NEW-26 (follow-up): the attestation also binds the owner (the authenticated leader), the signing
-                        // threshold and the participant list of this validator's own session.
-                        // It also binds the public key package this validator finished with: a leader that gave participants
-                        // different commitments leaves them with different packages, and no proof (fourth review, round 3).
-                        // Only where consensus asks for it (a re-key, a creation from the rules' height): before, a validator
-                        // signing it while others did not failed honest creations during a rolling upgrade (round 4).
-                        var keyPackageHash = !string.IsNullOrEmpty(session.RekeyOf) || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight
-                            ? FrostDkgAttestation.KeyPackageHash(session.FinalPubkeyPackage) : null;
-                        var attestation = FrostDkgAttestation.SignLocal(session.SmartContractUID, session.GroupPublicKey, session.TaprootAddress,
-                            session.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(session.ParticipantAddresses?.Count ?? 0, session.RequiredThreshold, session.RekeyOf),
-                            session.ParticipantAddresses, session.RekeyOf, keyPackageHash);
-
-                        // Return final result
-                        context.Response.StatusCode = StatusCodes.Status200OK;
-                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                        {
-                            Success = true,
-                            Message = "DKG result retrieved",
-                            SessionId = sessionId,
-                            SmartContractUID = session.SmartContractUID,
-                            GroupPublicKey = session.GroupPublicKey,
-                            TaprootAddress = session.TaprootAddress,
-                            DKGProof = session.DKGProof,
-                            Attestation = attestation,
-                            PublicKeyPackageHash = keyPackageHash,
-                            // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
-                            Possession = string.IsNullOrEmpty(session.RekeyOf)
-                                ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null,
-                            IsCompleted = session.IsCompleted
-                        }, Formatting.Indented));
-                        }
+                        // The answer is made with the gate held and written once it is given back: a caller that does not read
+                        // its answer would otherwise keep the gate, and the share batch waiting for it would time out.
+                        try { (resultStatus, resultAnswer) = DkgResultAnswer(session, sessionId); }
                         finally { session.Gate.Release(); }
+
+                        context.Response.StatusCode = resultStatus;
+                        await context.Response.WriteAsync(resultAnswer);
+                        }
+                        finally { session.LeaveResultAsk(resultSource); }
                     }
                     catch (Exception ex)
                     {
@@ -4359,6 +4324,57 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// persists the key package, and marks the session as completed.
         /// Returns true if finalization succeeded.
         /// </summary>
+        /// <summary>
+        /// What GET /frost/dkg/result answers for a session, and its status: called with the session's gate held, and
+        /// written by the caller after the gate is given back.
+        /// </summary>
+        internal static (int Status, string Answer) DkgResultAnswer(DKGSession session, string sessionId)
+        {
+            // A session that reported a share attests nothing (round 10).
+            if (session.Reported)
+                return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "This validator reported a share in this session; it attests no key from it.", SessionId = sessionId, IsCompleted = false }));
+
+            // Check if ceremony is completed
+            if (!session.IsCompleted)
+                return (StatusCodes.Status202Accepted, JsonConvert.SerializeObject(new
+                {
+                    Success = false,
+                    Message = "DKG ceremony not yet completed",
+                    SessionId = sessionId,
+                    IsCompleted = false
+                }));
+
+            // NEW-26: this validator's attestation that the key is one it holds a share of, for this contract.
+            // NEW-26 (follow-up): the attestation also binds the owner (the authenticated leader), the signing
+            // threshold and the participant list of this validator's own session.
+            // It also binds the public key package this validator finished with: a leader that gave participants
+            // different commitments leaves them with different packages, and no proof (fourth review, round 3).
+            // Only where consensus asks for it (a re-key, a creation from the rules' height): before, a validator
+            // signing it while others did not failed honest creations during a rolling upgrade (round 4).
+            var keyPackageHash = !string.IsNullOrEmpty(session.RekeyOf) || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight
+                ? FrostDkgAttestation.KeyPackageHash(session.FinalPubkeyPackage) : null;
+            var attestation = FrostDkgAttestation.SignLocal(session.SmartContractUID, session.GroupPublicKey, session.TaprootAddress,
+                session.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(session.ParticipantAddresses?.Count ?? 0, session.RequiredThreshold, session.RekeyOf),
+                session.ParticipantAddresses, session.RekeyOf, keyPackageHash);
+
+            return (StatusCodes.Status200OK, JsonConvert.SerializeObject(new
+            {
+                Success = true,
+                Message = "DKG result retrieved",
+                SessionId = sessionId,
+                SmartContractUID = session.SmartContractUID,
+                GroupPublicKey = session.GroupPublicKey,
+                TaprootAddress = session.TaprootAddress,
+                DKGProof = session.DKGProof,
+                Attestation = attestation,
+                PublicKeyPackageHash = keyPackageHash,
+                // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
+                Possession = string.IsNullOrEmpty(session.RekeyOf)
+                    ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null,
+                IsCompleted = session.IsCompleted
+            }, Formatting.Indented));
+        }
+
         /// <summary>
         /// Settles the place a kept start took in a full room of creations or re-keys (FrostSessionStorage.SettleDkgPlace) and
         /// says so. False when there was none to take after all: the start's session is given up and the start refused.
