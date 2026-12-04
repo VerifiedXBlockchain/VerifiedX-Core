@@ -51,11 +51,45 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         #region Database Methods
 
+        /// <summary>The database whose key records were last given their indexes (<see cref="GetDb"/>).</summary>
+        private static object? _indexed;
+
+        /// <summary>
+        /// The key records, indexed by the contract (or ceremony) id they are filed under and by group key: every lookup
+        /// names one of the two, and without an index each one read every record held. The indexes are made once for a
+        /// database (on an existing store, the first call reads it through once). If they cannot be made the store works
+        /// as before, unindexed.
+        /// </summary>
         private static ILiteCollection<FrostValidatorKeyStore> GetDb()
         {
-            var db = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            var database = DbContext.DB_vBTC;
+            var db = database.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            if (!ReferenceEquals(Volatile.Read(ref _indexed), database))
+            {
+                try
+                {
+                    db.EnsureIndex(x => x.SmartContractUID);
+                    db.EnsureIndex(x => x.GroupPublicKey);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Indexing the FROST key records failed; lookups read the whole store until it succeeds: {ex.Message}", "FrostValidatorKeyStore.GetDb");
+                }
+                Volatile.Write(ref _indexed, database);
+            }
             return db;
         }
+
+        /// <summary>
+        /// The records filed under an id, oldest first: the order a lookup took its first match in before the index
+        /// (through a non-unique index the first match is in no fixed order).
+        /// </summary>
+        internal static ILiteQueryable<FrostValidatorKeyStore> FiledUnder(string smartContractUID) =>
+            GetDb().Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id);
+
+        /// <summary>The records of a group key, oldest first.</summary>
+        internal static ILiteQueryable<FrostValidatorKeyStore> OfGroupKey(string groupPublicKey) =>
+            GetDb().Query().Where(x => x.GroupPublicKey == groupPublicKey).OrderBy(x => x.Id);
 
         #region At rest: the share follows the wallet's encryption
 
@@ -160,9 +194,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             try
             {
                 var db = GetDb();
-                var existing = Opened(db.FindOne(x =>
-                    x.SmartContractUID == keyStore.SmartContractUID &&
-                    x.ValidatorAddress == keyStore.ValidatorAddress));
+                var existing = Opened(FiledUnder(keyStore.SmartContractUID).Where(x => x.ValidatorAddress == keyStore.ValidatorAddress).FirstOrDefault());
 
                 if (existing == null)
                 {
@@ -253,10 +285,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                return Opened(db.FindOne(x =>
-                    x.SmartContractUID == smartContractUID &&
-                    x.ValidatorAddress == validatorAddress));
+                return Opened(FiledUnder(smartContractUID).Where(x => x.ValidatorAddress == validatorAddress).FirstOrDefault());
             }
             catch (Exception ex)
             {
@@ -272,9 +301,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                var record = db.FindOne(x => x.SmartContractUID == smartContractUID);
-                return record?.PubkeyPackage;
+                return FiledUnder(smartContractUID).Select(x => x.PubkeyPackage).FirstOrDefault();
             }
             catch (Exception ex)
             {
@@ -291,10 +318,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                return Opened(db.FindOne(x =>
-                    x.GroupPublicKey == groupPublicKey &&
-                    x.ValidatorAddress == validatorAddress));
+                return Opened(OfGroupKey(groupPublicKey).Where(x => x.ValidatorAddress == validatorAddress).FirstOrDefault());
             }
             catch (Exception ex)
             {
@@ -322,7 +346,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 {
                     // Never relabel onto a contract that already has a record with a DIFFERENT group key.
                     var opened = Opened(record.Copy())!; // compared and backed up by its share; written back as stored
-                    var collision = Opened(db.FindOne(x => x.SmartContractUID == newSmartContractUID && x.ValidatorAddress == record.ValidatorAddress && x.Id != record.Id));
+                    var collision = Opened(FiledUnder(newSmartContractUID).Where(x => x.ValidatorAddress == record.ValidatorAddress && x.Id != record.Id).FirstOrDefault());
                     if (collision != null && !CanReplace(collision, opened, out var why, boundToTheVaultsKey))
                     {
                         ErrorLogUtility.LogError($"[FROST KeyStore] REFUSED to relabel record {recordId} onto {newSmartContractUID}: {why}", "FrostValidatorKeyStore.UpdateSmartContractUID");
@@ -377,8 +401,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                var record = db.FindOne(x => x.SmartContractUID == smartContractUID);
+                var record = FiledUnder(smartContractUID).Select(x => new { x.Id, x.ParticipantOrderJson }).FirstOrDefault();
                 if (record == null) return false;
                 return !string.IsNullOrWhiteSpace(record.ParticipantOrderJson);
             }
@@ -405,6 +428,104 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 return new List<FrostValidatorKeyStore>();
             }
         }
+
+        #region Shares of ceremonies whose contract never came
+
+        /// <summary>
+        /// How long a share is kept whose ceremony's contract has not reached the chain. A ceremony is followed by its
+        /// vault's creation within the hour (the coordinator keeps a finished ceremony that long), and a share that is
+        /// removed cannot be made again, so the wait is the one a peer's backup of a missing owner gets
+        /// (<see cref="FrostPeerKeyBackup.StaleGraceSeconds"/>): thirty days.
+        /// </summary>
+        public const long AbandonedCeremonyGraceSeconds = FrostPeerKeyBackup.StaleGraceSeconds;
+
+        /// <summary>
+        /// Whether an id names something on chain a share is filed under: a contract (in state, or in this node's own
+        /// contract records), a key of a vault the chain watches, or the UID the chain fixed for a due key's successor.
+        /// Throws when state cannot be read. Replaceable for tests.
+        /// </summary>
+        internal static Func<string, bool> NamesAContractOrKey = uid =>
+            VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) != null
+            || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.DueKeyClaiming(uid) != null
+            || VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractState(uid) != null
+            || VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid) != null;
+
+        /// <summary>
+        /// Every group key the chain holds, in one spelling (<see cref="FrostKeyShareBinding.NormalizeKey"/>): each vault's
+        /// in state and in this node's own contract records, and each key of a vault the chain watches. Throws when state
+        /// cannot be read. Replaceable for tests.
+        /// </summary>
+        internal static Func<HashSet<string>> GroupKeysOnChain = () =>
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (_, groupKey) in FrostKeyShareBinding.OnChainVaultKeys()) keys.Add(FrostKeyShareBinding.NormalizeKey(groupKey));
+            foreach (var contract in VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetAllContracts() ?? new List<VerifiedXCore.Bitcoin.Models.VBTCContractV2>())
+                keys.Add(FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
+            foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
+                keys.Add(FrostKeyShareBinding.NormalizeKey(key.GroupKeyHex));
+            keys.Remove("");
+            return keys;
+        };
+
+        /// <summary>
+        /// Removes the shares of key ceremonies whose contract never reached the chain. A ceremony needs nothing on
+        /// chain to run, and every one that finishes here leaves a record, so without this the store only grew. A record
+        /// is removed only when all of this holds:
+        /// <list type="bullet">
+        /// <item>it was made, and (if it was) restored from peers, more than <see cref="AbandonedCeremonyGraceSeconds"/> ago;</item>
+        /// <item>the id it is filed under names nothing on chain (<see cref="NamesAContractOrKey"/>);</item>
+        /// <item>it records a group key, and no vault or vault key on chain carries that key (<see cref="GroupKeysOnChain"/>):
+        /// a share still filed under its ceremony's id belongs to the vault that carries its key.</item>
+        /// </list>
+        /// A record with no time or no group key is kept, and when anything on chain cannot be read nothing is removed.
+        /// The caller runs it on a synced node only: on a node still catching up, a vault's contract may not be in state
+        /// yet. Returns how many records were removed.
+        /// </summary>
+        public static int DeleteAbandonedCeremonyShares(long? nowUnix = null)
+        {
+            try
+            {
+                var now = nowUnix ?? TimeUtil.GetTime();
+                var db = GetDb();
+                // Every record's id, key and times, without its share.
+                var aged = db.Query().Select(x => new { x.Id, x.SmartContractUID, x.GroupPublicKey, x.CreatedTimestamp, x.RestoredFromPeersAt }).ToList()
+                    .Where(r => r.CreatedTimestamp > 0 && now - Math.Max(r.CreatedTimestamp, r.RestoredFromPeersAt) > AbandonedCeremonyGraceSeconds
+                                && !string.IsNullOrEmpty(r.GroupPublicKey) && !string.IsNullOrEmpty(r.SmartContractUID))
+                    .ToList();
+                if (aged.Count == 0) return 0;
+
+                var onChain = GroupKeysOnChain();
+                var named = new Dictionary<string, bool>(StringComparer.Ordinal);
+                var removed = 0;
+                foreach (var r in aged)
+                {
+                    if (onChain.Contains(FrostKeyShareBinding.NormalizeKey(r.GroupPublicKey))) continue;
+                    if (!named.TryGetValue(r.SmartContractUID, out var isNamed))
+                        named[r.SmartContractUID] = isNamed = NamesAContractOrKey(r.SmartContractUID);
+                    if (isNamed) continue;
+                    lock (SaveGate)
+                    {
+                        // Still the record that was judged: one relabelled or replaced in between is left for the next sweep.
+                        var held = db.FindById(r.Id);
+                        if (held == null || held.SmartContractUID != r.SmartContractUID || held.GroupPublicKey != r.GroupPublicKey
+                            || held.CreatedTimestamp != r.CreatedTimestamp || held.RestoredFromPeersAt != r.RestoredFromPeersAt)
+                            continue;
+                        if (!db.Delete(r.Id)) continue;
+                    }
+                    removed++;
+                    LogUtility.Log($"[FROST KeyStore] Removed the share filed under {r.SmartContractUID} (group key {r.GroupPublicKey}): made {(now - r.CreatedTimestamp) / 86400} days ago, and nothing on chain names it or carries its key.",
+                        "FrostValidatorKeyStore.DeleteAbandonedCeremonyShares");
+                }
+                return removed;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Removing the shares of ceremonies without a contract failed; nothing more is removed this time: {ex.Message}", "FrostValidatorKeyStore.DeleteAbandonedCeremonyShares");
+                return 0;
+            }
+        }
+
+        #endregion
 
         /// <summary>
         /// Delete key packages for a contract (e.g., if DKG needs to be re-run)
