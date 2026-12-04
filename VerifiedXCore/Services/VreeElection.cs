@@ -212,6 +212,36 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// The replacements a collector proposes from the electors' answers (<paramref name="views"/>, each what one elector
+        /// found down). An elector signs a list only when it found every entry down, so the list must be backed whole by
+        /// <paramref name="need"/> of the same electors: from the first five, in rank order, the first member found down by
+        /// enough of the electors that back the list so far is passed over, and those electors back the list from then on.
+        /// The same answers give the same list on every collector. In rank order; empty when none is backed.
+        /// </summary>
+        public static List<string> AgreedReplacements(IReadOnlyList<string> ranked, int rung, IReadOnlyList<HashSet<string>> views, int need)
+        {
+            var replaced = new List<string>();
+            if (rung <= 0) return replaced;
+            IReadOnlyList<HashSet<string>> backers = views;
+            while (replaced.Count < (long)RungSize * rung && ranked.Count - replaced.Count - 1 >= Math.Min(RungSize, ranked.Count))
+            {
+                string? next = null;
+                List<HashSet<string>>? nextBackers = null;
+                foreach (var member in Composition(ranked, replaced))
+                {
+                    var backing = backers.Where(v => v.Contains(member)).ToList();
+                    if (backing.Count >= need) { next = member; nextBackers = backing; break; }
+                }
+                if (next == null) break;
+                replaced.Add(next);
+                backers = nextBackers!;
+            }
+            var place = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (var i = 0; i < ranked.Count; i++) place[ranked[i]] = i;
+            return replaced.OrderBy(a => place[a]).ToList();
+        }
+
+        /// <summary>
         /// The candidates a probe found down at the tip: no answer, or an answer at another height. A member of a rung of this
         /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>).
         /// A candidate whose address was not probed is not found down.

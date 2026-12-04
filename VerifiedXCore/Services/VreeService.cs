@@ -109,6 +109,7 @@ namespace VerifiedXCore.Services
             _acks.Clear(); _peerSeq.Clear(); _lastProbeUnix = 0; _firstProbeUnix = 0; _reachCount = 0; _probedCommittee = "";
             _reachCache = null; _verifiedTips.Clear(); _myAck = null; _lastPullForProbeUnix = 0;
             _reconciledRecord = "";
+            _electorViews.Clear();
         }
 
         internal static void NoteSurveyForTests(string tipHash, bool committeeUnreachable, HashSet<string>? down = null) =>
@@ -384,25 +385,24 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>
-        /// A later rung of scheme 2. An elector signs one record a rung, so collectors proposing different replacements could
-        /// split the signatures and seat nobody. Before anyone is asked to commit, every elector is asked which candidates its
-        /// probe found down (a request without replacements is refused at rule 9, which costs it nothing). The replacements
-        /// proposed are the ones enough electors found down to ratify, so every collector that asks the same electors
-        /// proposes the same list, and only the first member of the rung that list gives collects it. Each elector still signs
-        /// only what its own probe found down.
-        /// </summary>
-        internal static async Task CollectLaterRungAsync(VreeElection.ElectionView view, int rung, string self)
-        {
-            var ranked = view.Epoch.Ranked.ToHashSet(StringComparer.Ordinal);
-            var found = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
-            void Count(IEnumerable<string>? down)
-            {
-                foreach (var a in (down ?? Enumerable.Empty<string>()).Where(ranked.Contains).Distinct(StringComparer.Ordinal).Take(ranked.Count))
-                    found.AddOrUpdate(a, 1, (_, n) => n + 1);
-            }
+        private sealed record ElectorViews(long At, List<HashSet<string>> Views);
+        private static readonly ConcurrentDictionary<string, ElectorViews> _electorViews = new(StringComparer.Ordinal);
 
-            Count(FactsFor(view, self).Down);
+        /// <summary>
+        /// What each elector found down at this tip, its own answer to a request without replacements (refused at rule 9, which
+        /// costs it nothing), this node's own included. Kept for a survey period, so a member waiting its turn to collect does
+        /// not ask every elector again each tick.
+        /// </summary>
+        private static async Task<List<HashSet<string>>> ElectorViewsAsync(VreeElection.ElectionView view, int rung, string self)
+        {
+            var key = $"{view.TipHash}|{rung}";
+            if (_electorViews.TryGetValue(key, out var known) && TimeUtil.GetTime() - known.At < SurveySeconds) return known.Views;
+
+            var ranked = view.Epoch.Ranked.ToHashSet(StringComparer.Ordinal);
+            HashSet<string> Of(IEnumerable<string>? down) =>
+                (down ?? Enumerable.Empty<string>()).Where(ranked.Contains).Take(ranked.Count).ToHashSet(StringComparer.Ordinal);
+
+            var views = new ConcurrentBag<HashSet<string>> { Of(FactsFor(view, self).Down) };
             var others = view.Epoch.Electors.Where(e => e.Key != self && !string.IsNullOrEmpty(e.Value.IPAddress)).ToList();
             await Task.WhenAll(others.Select(async elector =>
             {
@@ -410,11 +410,27 @@ namespace VerifiedXCore.Services
                 if (string.IsNullOrEmpty(body)) return;
                 VreeSignatureAnswer? answer;
                 try { answer = BoundedJson.Parse(body, BoundedJson.ValidatorApi).ToObject<VreeSignatureAnswer>(); } catch { return; }
-                if (answer?.SignerAddress == elector.Key) Count(answer.Down);
+                if (answer?.SignerAddress == elector.Key) views.Add(Of(answer.Down));
             }));
 
-            var need = view.Epoch.RatifyNeeded;
-            var replaced = VreeElection.ReplacementsFor(view.Epoch.Ranked, rung, a => found.TryGetValue(a, out var n) && n >= need);
+            var list = views.ToList();
+            if (_electorViews.Count > 16) _electorViews.Clear();
+            _electorViews[key] = new ElectorViews(TimeUtil.GetTime(), list);
+            return list;
+        }
+
+        /// <summary>
+        /// A later rung of scheme 2. An elector signs one record a rung, so collectors proposing different replacements could
+        /// split the signatures and seat nobody. Before anyone is asked to commit, the electors are asked what they found down
+        /// (<see cref="ElectorViewsAsync"/>), and the replacements proposed are a list enough of the same electors found down
+        /// whole to ratify it (<see cref="VreeElection.AgreedReplacements"/>): every collector with the same answers proposes
+        /// the same record, and only the first member of the rung that list gives collects it. Each elector still signs only
+        /// what its own probe found down.
+        /// </summary>
+        internal static async Task CollectLaterRungAsync(VreeElection.ElectionView view, int rung, string self)
+        {
+            var views = await ElectorViewsAsync(view, rung, self);
+            var replaced = VreeElection.AgreedReplacements(view.Epoch.Ranked, rung, views, view.Epoch.RatifyNeeded);
             if (replaced.Count == 0) return;
             if (VreeElection.Composition(view.Epoch.Ranked, replaced).FirstOrDefault() != self) return; // one collector a rung
             await CollectRungAsync(view, rung, self, replaced);

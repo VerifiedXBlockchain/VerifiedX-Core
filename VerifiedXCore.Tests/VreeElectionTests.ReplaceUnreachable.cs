@@ -186,6 +186,24 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Twelve electors; eight sign. Two members are each found down by eight electors, but only four found both down: a list
+        /// replacing both could get four signatures. The list proposed is backed whole by eight of the same electors.
+        /// </summary>
+        [Fact]
+        public void Scheme2_TheProposedListIsBackedWholeByEnoughOfTheSameElectors()
+        {
+            var views = new List<HashSet<string>>();
+            for (var i = 0; i < 4; i++) views.Add(new HashSet<string> { "a00", "a01" });
+            for (var i = 0; i < 4; i++) views.Add(new HashSet<string> { "a00" });
+            for (var i = 0; i < 4; i++) views.Add(new HashSet<string> { "a01" });
+
+            Assert.Equal(new[] { "a00" }, VreeElection.AgreedReplacements(Twenty, 1, views, 8));
+            Assert.Equal(new[] { "a00", "a01" }, VreeElection.AgreedReplacements(Twenty, 1, views, 4));
+            Assert.Empty(VreeElection.AgreedReplacements(Twenty, 1, views, 9));
+            Assert.Empty(VreeElection.AgreedReplacements(Twenty, 0, views, 1));
+        }
+
+        /// <summary>
         /// Electors see one member down; about half of them also see a second. Each elector signs one record a rung, so two
         /// collectors proposing the two lists could split the signatures and seat nobody. The collector first asks the
         /// electors what they found down and proposes only what enough of them found to ratify, so the rung is seated with
