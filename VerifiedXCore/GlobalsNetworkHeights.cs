@@ -62,6 +62,7 @@ namespace VerifiedXCore
             Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
             Globals.VreeRungReplaceHeight = Globals.IsTestNet ? Globals.VreeRungReplaceTestnetHeight : Globals.VreeRungReplaceHeight;
+            Globals.RewindMustDivergeHeight = Globals.IsTestNet ? Globals.RewindMustDivergeTestnetHeight : Globals.RewindMustDivergeHeight;
             Globals.CertificateCheckBoundHeight = Globals.IsTestNet ? Globals.CertificateCheckBoundTestnetHeight : Globals.CertificateCheckBoundHeight;
             Globals.RetiredKeyHealthHeight = Globals.IsTestNet ? Globals.RetiredKeyHealthTestnetHeight : Globals.RetiredKeyHealthHeight;
             Globals.DataEdgeWhitespaceHeight = Globals.IsTestNet ? Globals.DataEdgeWhitespaceTestnetHeight : Globals.DataEdgeWhitespaceHeight;
@@ -168,6 +169,14 @@ namespace VerifiedXCore
         public const long CustomTestNetDecemberRulesHeight = 60_000;
 
         /// <summary>
+        /// Marigold's height for the rules of the Bitcoin attestation batch of December 2026: above its tip on the day they
+        /// merge (Marigold passed CustomTestNetDecemberRulesHeight with them still open), so no block mined before the nodes
+        /// ran them is judged by them. Set on 2026-12-04: Marigold's tip was 59,456 late on 2026-12-03 and moves about 5,000 a
+        /// day; checked against the tip on merge day.
+        /// </summary>
+        public const long CustomTestNetDecemberLateRulesHeight = 80_000;
+
+        /// <summary>
         /// <see cref="BaseCasterCatchUpHeight"/> on the live testnet: unset until the release that carries it, then the first
         /// epoch boundary (a multiple of 7,200) a couple of days past the tip, so the contract's signers upgrade first.
         /// </summary>
@@ -210,12 +219,6 @@ namespace VerifiedXCore
         /// if the devnet is near it before the rollout.
         /// </summary>
         public const long CustomTestNetExitPartUnpaidRefundHeight = 72_000;
-
-        /// <summary>
-        /// <see cref="RekeyCeremonyTimeHeight"/> on Marigold. Unset: Marigold is past the heights its other rules share,
-        /// so this one takes a height of its own, chosen when the build that carries it is rolled out there.
-        /// </summary>
-        public const long CustomTestNetRekeyCeremonyTimeHeight = long.MaxValue;
 
         /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
@@ -285,13 +288,14 @@ namespace VerifiedXCore
             Globals.ReplacementRealSizeHeight = CustomTestNetDecemberRulesHeight;
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
             Globals.VreeRungReplaceHeight = CustomTestNetDecemberRulesHeight;
+            Globals.RewindMustDivergeHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.CertificateCheckBoundHeight = CustomTestNetDecemberRulesHeight;
             Globals.RetiredKeyHealthHeight = CustomTestNetDecemberRulesHeight;
             Globals.DataEdgeWhitespaceHeight = CustomTestNetDecemberRulesHeight;
             Globals.DataDatesAsTextHeight = CustomTestNetDecemberRulesHeight;
             Globals.VaultShortfallSharedFromStartHeight = CustomTestNetDecemberRulesHeight;
             Globals.BridgeVaultKeyFloorHeight = CustomTestNetDecemberRulesHeight;
-            Globals.RekeyCeremonyTimeHeight = CustomTestNetRekeyCeremonyTimeHeight;
+            Globals.RekeyCeremonyTimeHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;

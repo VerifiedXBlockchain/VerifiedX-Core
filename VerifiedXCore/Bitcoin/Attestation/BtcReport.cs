@@ -252,12 +252,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return JsonConvert.SerializeObject(this, Canonical);
         }
 
-        /// <summary>What the validators sign: the SHA-256 of the canonical text without the signatures, lowercase hex.</summary>
+        /// <summary>
+        /// The text encoding a report is hashed in: UTF-8 that refuses a lone UTF-16 surrogate instead of writing a
+        /// replacement character for it, so that two texts never share one hash. For any other text the bytes are the
+        /// same as <see cref="Encoding.UTF8"/>'s (neither writes a byte-order mark here).
+        /// </summary>
+        internal static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+        /// <summary>
+        /// What the validators sign: the SHA-256 of the canonical text without the signatures, lowercase hex. Throws
+        /// when the text holds a lone surrogate; <see cref="TryParse"/> refuses such a text, so a parsed report never does.
+        /// </summary>
         public string Hash()
         {
             var held = Signatures;
             Signatures = null;
-            try { return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(this, Canonical)))).ToLowerInvariant(); }
+            try { return Convert.ToHexString(SHA256.HashData(StrictUtf8.GetBytes(JsonConvert.SerializeObject(this, Canonical)))).ToLowerInvariant(); }
             finally { Signatures = held; }
         }
 
@@ -286,6 +296,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 report = null;
                 reason = "the Bitcoin report is not in its canonical form";
+                return false;
+            }
+            // Text that UTF-8 cannot carry (a lone surrogate) has no hash of its own. No field of a valid report holds one.
+            try { StrictUtf8.GetByteCount(data); }
+            catch (EncoderFallbackException)
+            {
+                report = null;
+                reason = "the Bitcoin report is not valid text";
                 return false;
             }
             return true;

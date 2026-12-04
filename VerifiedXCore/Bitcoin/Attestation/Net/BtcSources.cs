@@ -31,6 +31,8 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
     {
         string Name { get; }
         bool IsAlive { get; }
+        /// <summary>Why the source's last answer was refused unread as a breach of its protocol; null when it kept to it.</summary>
+        string? Offence => null;
         /// <summary>The headers that follow the newest of <paramref name="locator"/> the source knows, oldest first; null when it did not answer.</summary>
         Task<List<BtcHeader>?> GetHeadersAsync(IReadOnlyList<string> locator, CancellationToken ct);
         /// <summary>The block with this hash; null when the source did not deliver it.</summary>
@@ -86,9 +88,13 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         private readonly Node _node;
         private readonly SemaphoreSlim _oneAtATime = new(1, 1);
 
+        /// <summary>The most headers one "headers" message carries in Bitcoin's peer protocol.</summary>
+        public const int MaxHeadersPerMessage = 2000;
+
         public string Name { get; }
         public long StartHeight { get; }
         public bool IsAlive => _node.IsConnected;
+        public string? Offence { get; private set; }
 
         private BtcPeerSource(Node node, IPEndPoint endpoint)
         {
@@ -139,6 +145,13 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                     foreach (var hash in locator) blockLocator.Blocks.Add(uint256.Parse(hash));
                     _node.SendMessage(new GetHeadersPayload(blockLocator));
                     var payload = listener.ReceivePayload<HeadersPayload>(ct);
+                    // No Bitcoin node sends more in one message: a longer one is not converted, and its sender is not kept.
+                    if (payload.Headers.Count > MaxHeadersPerMessage)
+                    {
+                        Offence = $"sent {payload.Headers.Count} headers in one message (at most {MaxHeadersPerMessage})";
+                        try { _node.Dispose(); } catch { }
+                        return null;
+                    }
                     var headers = new List<BtcHeader>(payload.Headers.Count);
                     foreach (var raw in payload.Headers)
                     {

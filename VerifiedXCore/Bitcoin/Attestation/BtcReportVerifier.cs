@@ -174,12 +174,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             if (report.ReplaceAbove != 0)
             {
-                // The replacing branch must carry more work than the branch it replaces.
-                var oldWork = BigInteger.Zero;
-                for (var h = replacesFrom; h <= meta.TipHeight; h++)
-                    oldWork += BtcAttestStore.HeaderAt(h, db)?.Work() ?? BigInteger.Zero;
-                var newWork = newHeaders.Aggregate(BigInteger.Zero, (sum, x) => sum + x.Item2.Work());
-                if (newWork <= oldWork) return BtcReportOutcome.Fail("the replacing headers do not carry more work than the headers they replace");
+                // The replacing branch leaves the stored chain at its base and carries more work than what it replaces.
+                var branchRefusal = BtcChainRules.BranchRefusal(baseHeight, meta.TipHeight, newHeaders, h => BtcAttestStore.HeaderAt(h, db), mustDiverge: true);
+                if (branchRefusal != null) return BtcReportOutcome.Fail(branchRefusal);
                 return new BtcReportOutcome { ReportHash = hash, NewHeaders = newHeaders, ReplacesFromHeight = replacesFrom, NewTipHeight = newTip, NewTipHash = newTipHash };
             }
 
@@ -364,11 +361,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 newHeaders.Add((height, header));
             }
 
-            var oldWork = BigInteger.Zero;
-            for (var h = to + 1; h <= meta.TipHeight; h++)
-                oldWork += BtcAttestStore.HeaderAt(h, db)?.Work() ?? BigInteger.Zero;
-            var newWork = newHeaders.Aggregate(BigInteger.Zero, (sum, x) => sum + x.Item2.Work());
-            if (newWork <= oldWork) return BtcReportOutcome.Fail("the replacing headers do not carry more work than the headers they replace");
+            // The same rule as a report's header replacement: from RewindMustDivergeHeight the branch must also leave the
+            // stored chain at the rewind point, so stored headers re-carried with one more on top undo nothing.
+            var branchRefusal = BtcChainRules.BranchRefusal(to, meta.TipHeight, newHeaders, h => BtcAttestStore.HeaderAt(h, db),
+                mustDiverge: vfxHeight >= Globals.RewindMustDivergeHeight);
+            if (branchRefusal != null) return BtcReportOutcome.Fail(branchRefusal);
 
             return new BtcReportOutcome
             {

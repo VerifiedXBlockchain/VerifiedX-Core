@@ -118,6 +118,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Why <paramref name="branch"/>, headers carried above <paramref name="baseHeight"/> and each already checked by
+        /// <see cref="Validate"/>, cannot replace the stored headers from <paramref name="baseHeight"/> + 1 to
+        /// <paramref name="tipHeight"/>; null when it can. The one rule for every replacing branch, a report's header
+        /// replacement and a rewind alike: the branch leaves the stored chain at its base (its first header is not the
+        /// stored one there), and it carries more work than the headers it replaces. Stored headers re-carried with one
+        /// more on top carry more work but replace nothing. <paramref name="stored"/> reads the stored header at a height.
+        /// <paramref name="mustDiverge"/> is false only for a rewind below <see cref="Globals.RewindMustDivergeHeight"/>.
+        /// </summary>
+        public static string? BranchRefusal(long baseHeight, long tipHeight, IReadOnlyList<(long Height, BtcHeader Header)> branch,
+            Func<long, BtcHeader?> stored, bool mustDiverge)
+        {
+            if (mustDiverge && branch.Count > 0 && string.Equals(stored(baseHeight + 1)?.Hash, branch[0].Header.Hash, StringComparison.Ordinal))
+                return $"the replacing branch's first header is the stored header at {baseHeight + 1}: it does not leave the stored chain at {baseHeight}";
+            var oldWork = BigInteger.Zero;
+            for (var h = baseHeight + 1; h <= tipHeight; h++)
+                oldWork += stored(h)?.Work() ?? BigInteger.Zero;
+            var newWork = branch.Aggregate(BigInteger.Zero, (sum, x) => sum + x.Header.Work());
+            if (newWork <= oldWork) return "the replacing headers do not carry more work than the headers they replace";
+            return null;
+        }
+
+        /// <summary>
         /// Checks <paramref name="header"/> as the block at <paramref name="height"/>. <paramref name="at"/> returns the
         /// header already accepted at a height, or null. Null reason on success.
         /// </summary>

@@ -20,18 +20,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// </summary>
     public static class BtcReportSignatures
     {
-        /// <summary>Reports a single signer may have signatures held for at once (it signs one or two at a time).</summary>
-        public const int MaxReportsPerSigner = 32;
-
         private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> ByReport = new(StringComparer.Ordinal);
-        private static readonly ConcurrentDictionary<string, Queue<string>> BySigner = new(StringComparer.Ordinal);
         /// <summary>
-        /// The reports this node has itself planned in the last two hours. A signature for one of them is never pushed
-        /// out by signatures for other reports: a signer's place in the store used to be a queue of 32 with the oldest
-        /// dropped, and anyone could fill it with that signer's own old signatures (they are public once mined, valid
-        /// for ever for their hash, and the epoch a signature is offered under is not part of what is signed), pushing
-        /// out the signature for the report in hand. Done for a third of the signers, nothing reached its quorum
-        /// (second path audit, 14 October 2026).
+        /// The reports this node has itself planned in the last two hours: the only ones it takes signatures for. A
+        /// signature for any other hash is of no use to this node and costs a check, and old signatures (public once
+        /// mined, valid for ever for their hash) must not take the place of the ones for the report in hand.
         /// </summary>
         private static readonly ConcurrentDictionary<string, DateTime> Planned = new(StringComparer.Ordinal);
 
@@ -44,23 +37,47 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var old in Planned.Where(p => DateTime.UtcNow - p.Value > TimeSpan.FromHours(2)).ToList())
                 {
                     Planned.TryRemove(old.Key, out _);
-                    // Its signatures go with it (they were kept outside the per-signer queue while it was planned).
+                    // Its signatures go with it.
                     foreach (var key in ByReport.Keys.Where(k => k.StartsWith(old.Key + "|", StringComparison.Ordinal)).ToList())
                         ByReport.TryRemove(key, out _);
                 }
         }
 
-        private static bool IsPlanned(string key) => Planned.ContainsKey(key.Substring(0, 64));
-
         private static string Key(string reportHash, long epoch) => $"{reportHash}|{epoch}";
 
-        /// <summary>Checks a signature and keeps it. <paramref name="tipHeight"/> is this node's VFX tip.</summary>
-        public static (bool Ok, string Why) Accept(string? reportHash, long epoch, string? address, string? signature, long tipHeight, LiteDatabase? db = null)
+        /// <summary>
+        /// Signatures already found invalid, so that the same one sent again costs nothing. Keyed by the signature itself
+        /// as well as its report and signer: keyed without it, anyone could send junk under a member's address and have
+        /// that member's real signature refused.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, byte> KnownInvalid = new(StringComparer.Ordinal);
+        private const int MaxKnownInvalid = 4096;
+
+        private static string InvalidKey(string key, string address, string signature) =>
+            $"{key}|{address}|{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(signature)))}";
+
+        public const string NotPlannedReason = "this node has not planned that report";
+        public const string NotValidReason = "the signature is not valid";
+        public const string NoBudgetReason = "too many signatures to check from this source; ask again later";
+
+        /// <summary>
+        /// Checks a signature and keeps it. <paramref name="tipHeight"/> is this node's VFX tip. Only a signature for a
+        /// report this node has planned is checked: a signature for any other hash is of no use to it, and checking one
+        /// costs a few milliseconds. <paramref name="mayCheck"/>, when given, is asked just before
+        /// a signature would be checked, and a false answer refuses it unchecked (a caller's budget).
+        /// </summary>
+        public static (bool Ok, string Why) Accept(string? reportHash, long epoch, string? address, string? signature, long tipHeight, LiteDatabase? db = null, Func<bool>? mayCheck = null)
         {
             if (reportHash == null || reportHash.Length != 64 || !reportHash.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
                 return (false, "not a report hash");
             if (string.IsNullOrEmpty(address) || string.IsNullOrEmpty(signature) || signature.Length > 512)
                 return (false, "no signature");
+            // Only the spelling a signer writes, whatever the height: a report carries the signatures held here, and the
+            // mempool takes a report's signatures only in that spelling (BtcAttestTxValidator.AdmissionSignatureShapeError).
+            // A respelled copy held first would keep the real one out.
+            var halves = signature.Split('.', 2);
+            if (halves.Length != 2 || !VerifiedXCore.Services.SignatureSpelling.IsCanonical(halves[0], halves[1]))
+                return (false, "the signature is not in its one spelling");
             var current = BtcAttestRules.EpochOf(tipHeight);
             if (epoch < 0 || (epoch != current && epoch != current - 1))
                 return (false, $"epoch {epoch} is not the current epoch ({current}) or the one before it");
@@ -71,31 +88,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // answer from another validator) cost nothing (fourth review, round 2).
             if (ByReport.TryGetValue(Key(reportHash, epoch), out var already) && already.ContainsKey(address))
                 return (true, "held");
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(address, BtcReport.SigningMessage(reportHash), signature))
-                return (false, "the signature is not valid");
-
             var key = Key(reportHash, epoch);
-            var held = ByReport.GetOrAdd(key, _ => new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
-            if (held.TryAdd(address, signature) && !IsPlanned(key))
+            if (!Planned.ContainsKey(reportHash))
+                return (false, NotPlannedReason);
+            var invalidKey = InvalidKey(key, address, signature);
+            if (KnownInvalid.ContainsKey(invalidKey))
+                return (false, NotValidReason);
+            if (mayCheck != null && !mayCheck())
+                return (false, NoBudgetReason);
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(address, BtcReport.SigningMessage(reportHash), signature))
             {
-                // Only signatures for reports this node has not planned (yet) take a place in the signer's queue, and
-                // only those are dropped from it.
-                var mine = BySigner.GetOrAdd(address, _ => new Queue<string>());
-                lock (mine)
-                {
-                    mine.Enqueue(key);
-                    while (mine.Count > MaxReportsPerSigner)
-                    {
-                        var oldest = mine.Dequeue();
-                        if (IsPlanned(oldest)) continue; // planned since it was queued: kept
-                        if (ByReport.TryGetValue(oldest, out var old))
-                        {
-                            old.TryRemove(address, out _);
-                            if (old.IsEmpty) ByReport.TryRemove(oldest, out _);
-                        }
-                    }
-                }
+                if (KnownInvalid.Count >= MaxKnownInvalid) KnownInvalid.Clear();
+                KnownInvalid[invalidKey] = 0;
+                return (false, NotValidReason);
             }
+
+            ByReport.GetOrAdd(key, _ => new ConcurrentDictionary<string, string>(StringComparer.Ordinal)).TryAdd(address, signature);
             return (true, "");
         }
 
@@ -108,8 +116,72 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void Clear()
         {
             ByReport.Clear();
-            BySigner.Clear();
             Planned.Clear();
+            KnownInvalid.Clear();
+            JunkAnswers.Clear();
+        }
+
+        /// <summary>
+        /// Answers with an invalid signature a member may give this node in one epoch before its answers are no longer
+        /// read. An honest member answers only with signatures it has checked itself, so it gives none.
+        /// </summary>
+        public const int MaxJunkAnswersPerMemberAnEpoch = 3;
+        private static readonly ConcurrentDictionary<string, int> JunkAnswers = new(StringComparer.Ordinal);
+
+        private static string JunkKey(long epoch, string member) => $"{epoch}|{member}";
+
+        /// <summary>Whether this member's answers are still read in this epoch.</summary>
+        public static bool ReadsAnswersFrom(long epoch, string member) =>
+            !JunkAnswers.TryGetValue(JunkKey(epoch, member), out var junk) || junk < MaxJunkAnswersPerMemberAnEpoch;
+
+        /// <summary>Counts an answer from this member that carried an invalid signature.</summary>
+        public static void NoteJunkAnswer(long epoch, string member)
+        {
+            if (JunkAnswers.Count > 4096) JunkAnswers.Clear();
+            JunkAnswers.AddOrUpdate(JunkKey(epoch, member), 1, (_, n) => n + 1);
+        }
+    }
+
+    /// <summary>
+    /// How many report signatures one source may have this node check, a minute, on the signature route. The route needs
+    /// no authentication (a signature is kept only when it is valid), so without a budget one host could keep a
+    /// validator's cores busy checking junk. A validator posts its own signature once for each report, so an honest one
+    /// stays far below it. A source is an IPv4 address or an IPv6 /64.
+    /// </summary>
+    public static class BtcReportSignatureBudget
+    {
+        public const int ChecksPerSourceAMinute = 60;
+        /// <summary>Sources tracked at once. Settable for tests only.</summary>
+        internal static int MaxSources = 10_000;
+        private static readonly Dictionary<string, (long WindowStartMs, int Used)> Used = new(StringComparer.Ordinal);
+        /// <summary>Tests only.</summary>
+        internal static Func<long> NowMs = () => Environment.TickCount64;
+
+        public static bool TryTake(string source)
+        {
+            lock (Used)
+            {
+                var now = NowMs();
+                if (!Used.TryGetValue(source, out var entry) || now - entry.WindowStartMs >= 60_000)
+                {
+                    if (!Used.ContainsKey(source) && Used.Count >= MaxSources)
+                    {
+                        // Only finished windows make room: clearing would hand sources still inside theirs a new budget.
+                        foreach (var done in Used.Where(u => now - u.Value.WindowStartMs >= 60_000).Select(u => u.Key).ToList())
+                            Used.Remove(done);
+                        if (Used.Count >= MaxSources) return false;
+                    }
+                    entry = (now, 0);
+                }
+                if (entry.Used >= ChecksPerSourceAMinute) return false;
+                Used[source] = (entry.WindowStartMs, entry.Used + 1);
+                return true;
+            }
+        }
+
+        public static void Clear()
+        {
+            lock (Used) Used.Clear();
         }
     }
 
@@ -151,7 +223,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
     public static class BtcReportService
     {
         private const int LoopSeconds = 6;
-        private static readonly BtcReportPlanner Planner = new();
+        private static readonly BtcReportPlanner Planner = new(SweepPositionFile);
+
+        /// <summary>The file the planner keeps its backfill sweep's position in, beside this node's databases.</summary>
+        internal static string SweepPositionFile() => Path.Combine(GetPathUtility.GetDatabasePath(), "BtcReportSweep.txt");
         private static readonly HttpClient Http = VerifiedXCore.Bitcoin.FROST.FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(6));
         private static readonly ConcurrentDictionary<string, DateTime> FirstReady = new(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, DateTime> Submitted = new(StringComparer.Ordinal);
@@ -410,11 +485,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// POST /frost/btcreport/signature: keeps the sender's signature when it is valid and answers with the
         /// signatures this node holds for the same report, so one round trip moves signatures both ways.
         /// </summary>
-        public static object HandleSignature(BtcReportSignatureMessage? message)
+        /// <param name="source">The caller's network (see <see cref="BtcReportSignatureBudget"/>); the signatures it may have checked are counted against it.</param>
+        public static object HandleSignature(BtcReportSignatureMessage? message, string source)
         {
             if (message == null) return new { Success = false, Message = "no signature" };
             var tip = Globals.LastBlock?.Height ?? 0;
-            var (ok, why) = BtcReportSignatures.Accept(message.ReportHash, message.SignerEpoch, message.ValidatorAddress, message.Signature, tip);
+            var (ok, why) = BtcReportSignatures.Accept(message.ReportHash, message.SignerEpoch, message.ValidatorAddress, message.Signature, tip,
+                mayCheck: () => BtcReportSignatureBudget.TryTake(source));
             return new
             {
                 Success = ok,
@@ -468,6 +545,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return await Net.BtcValidatorSource.ReadBoundedAsync(response.Content, maxBytes, deadline.Token);
         }
 
+        /// <summary>
+        /// Keeps the signatures a member answered with. An answer is read up to its first invalid signature (an honest
+        /// member holds only signatures it has checked), and a member whose answers have carried invalid ones
+        /// <see cref="BtcReportSignatures.MaxJunkAnswersPerMemberAnEpoch"/> times is not read again in that epoch: a
+        /// member that never signs is asked by every honest signer in every round. Returns the signatures kept.
+        /// </summary>
+        internal static int TakeAnswer(string reportHash, long epoch, string answeredBy, List<BtcReportSignature>? signatures, HashSet<string> members, long tip)
+        {
+            if (signatures == null || !BtcReportSignatures.ReadsAnswersFrom(epoch, answeredBy)) return 0;
+            var kept = 0;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var s in signatures.Take(members.Count))
+            {
+                if (s?.ValidatorAddress == null || !members.Contains(s.ValidatorAddress) || !seen.Add(s.ValidatorAddress)) continue;
+                var (ok, why) = BtcReportSignatures.Accept(reportHash, epoch, s.ValidatorAddress, s.Signature, tip);
+                if (ok) { kept++; continue; }
+                if (why == BtcReportSignatures.NotValidReason)
+                {
+                    BtcReportSignatures.NoteJunkAnswer(epoch, answeredBy);
+                    break;
+                }
+            }
+            return kept;
+        }
+
         private static async Task GossipOverHttpAsync(BtcReport report, string reportHash, BtcReportSignature? mine, CancellationToken ct)
         {
             if (mine == null) return; // a node that is not a signer has nothing to offer
@@ -479,6 +581,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var targets = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
                 .Where(v => members.Contains(v.ValidatorAddress) && !have.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress))
                 .Where(v => !LastAsked.TryGetValue($"{reportHash}|{v.ValidatorAddress}", out var at) || DateTime.UtcNow - at > TimeSpan.FromSeconds(3 * LoopSeconds))
+                // A member whose answers are no longer read this epoch is not asked: its answer would cost a download and a
+                // wait for nothing. Its own signature still reaches this node when it posts it.
+                .Where(v => BtcReportSignatures.ReadsAnswersFrom(report.SignerEpoch, v.ValidatorAddress))
                 .ToList();
             if (targets.Count == 0) return;
 
@@ -495,12 +600,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var text = await AskForSignaturesAsync($"http://{ip}:{Globals.FrostValidatorPort}/frost/btcreport/signature", body, MaxAnswerBytes(members.Count), ct);
                     if (text == null) return;
                     var answer = JsonConvert.DeserializeObject<SignatureAnswer>(text);
-                    var seen = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var s in (answer?.Signatures ?? new List<BtcReportSignature>()).Take(members.Count))
-                    {
-                        if (s?.ValidatorAddress == null || !members.Contains(s.ValidatorAddress) || !seen.Add(s.ValidatorAddress)) continue;
-                        BtcReportSignatures.Accept(reportHash, report.SignerEpoch, s.ValidatorAddress, s.Signature, tip);
-                    }
+                    TakeAnswer(reportHash, report.SignerEpoch, validator.ValidatorAddress, answer?.Signatures, members, tip);
                 }
                 catch { }
             }));
