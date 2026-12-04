@@ -252,5 +252,66 @@ namespace VerifiedXCore.Tests
             // Two references of one transaction's burns are not read as one payment's (their positions differ).
             Assert.False(FrostSignedWithdrawalEvidence.SamePayment(references[2], references[3]));
         }
+
+        /// <summary>
+        /// ChainSecurity #501 (VerifiedX-Issues#656): two burns of one Base transaction at positions 1 and 10 on one vault.
+        /// Their references differ only after the position, and ":1" is a string prefix of ":10". The signing record of
+        /// the exit at position 1 used to be read as a second transaction for the exit at position 10, so its holders
+        /// refused it for good and its pinned coin could back nothing else. Positions are now compared as numbers.
+        /// </summary>
+        [Fact]
+        public async Task ExitsAtPositionsOneAndTenOfOneBaseTransaction_AreTwoPayments_ToTheSigningRecords()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 1_000_000);
+            await Deposit(vault.Script, 2_000_000);
+            var baseTx = NewBurn();
+            var (burnOne, burnTen) = ($"{baseTx}:1", $"{baseTx}:10");
+            await Mine(Exit(burnOne, BtcDest, (await Lock(vault.Uid, 0.004M), vault.Uid, 0.004M)));
+            await Mine(Exit(burnTen, BtcDest, (await Lock(vault.Uid, 0.008M), vault.Uid, 0.008M)));
+            var pinOne = Assert.Single(Part(burnOne, vault.Uid).Pins);
+            var pinTen = Assert.Single(Part(burnTen, vault.Uid).Pins);
+
+            var referenceOne = BtcWithdrawals.ExitSigningReference(Record(burnOne), vault.Uid);
+            var referenceTen = BtcWithdrawals.ExitSigningReference(Record(burnTen), vault.Uid);
+            Assert.Equal($"btcexit_{baseTx[..16]}:1_{vault.Uid[..8]}", referenceOne);
+            Assert.Equal($"btcexit_{baseTx[..16]}:10_{vault.Uid[..8]}", referenceTen);
+            Assert.False(FrostSignedWithdrawalEvidence.SamePayment(referenceOne, referenceTen));
+
+            // The exit at position 1 is signed; the one at position 10 still starts, and the other way round.
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, referenceOne, pinOne.Txid, pinOne.Inputs));
+            Assert.Empty(FrostSignedWithdrawalEvidence.ForPayment(vault.Uid, referenceTen));
+            var ten = await FrostStartup.CheckPriorSignedTransactionAsync(vault.Uid, referenceTen, pinTen.Txid, pinTen.Inputs);
+            Assert.True(ten.Ok, ten.Reason);
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, referenceTen, pinTen.Txid, pinTen.Inputs));
+            var one = await FrostStartup.CheckPriorSignedTransactionAsync(vault.Uid, referenceOne, pinOne.Txid, pinOne.Inputs);
+            Assert.True(one.Ok, one.Reason);
+
+            // Under the whole burn id (from BridgeExitFullReferenceHeight) the two stay apart too.
+            Assert.False(FrostSignedWithdrawalEvidence.SamePayment($"btcexit_{burnOne}_{vault.Uid[..8]}", $"btcexit_{burnTen}_{vault.Uid[..8]}"));
+        }
+
+        /// <summary>Position n is never the same payment as a position whose digits begin with n (ChainSecurity #501).</summary>
+        [Theory]
+        [InlineData(1, 10)]
+        [InlineData(1, 19)]
+        [InlineData(1, 100)]
+        [InlineData(2, 21)]
+        [InlineData(3, 1030)]
+        [InlineData(0, 1)]
+        public void BurnPositionsAreComparedAsNumbers(int position, int longer)
+        {
+            var hash = new string('a', 64);
+            foreach (var burnPart in new[] { hash[..16], hash, "0x" + hash })
+            {
+                var a = $"btcexit_{burnPart}:{position}_abcdef12";
+                var b = $"btcexit_{burnPart}:{longer}_abcdef12";
+                Assert.False(FrostSignedWithdrawalEvidence.SamePayment(a, b));
+                Assert.False(FrostSignedWithdrawalEvidence.SamePayment(b, a));
+            }
+            // The same position under a short and a whole spelling is still one payment's.
+            Assert.True(FrostSignedWithdrawalEvidence.SamePayment($"btcexit_{hash[..16]}:{longer}_abcdef12", $"btcexit_{hash}:{longer}_abcdef12"));
+        }
     }
 }
