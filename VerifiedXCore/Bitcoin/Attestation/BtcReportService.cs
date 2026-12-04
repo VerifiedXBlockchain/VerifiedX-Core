@@ -145,7 +145,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     public static class BtcReportSignatureBudget
     {
         public const int ChecksPerSourceAMinute = 60;
-        private const int MaxSources = 10_000;
+        /// <summary>Sources tracked at once. Settable for tests only.</summary>
+        internal static int MaxSources = 10_000;
         private static readonly Dictionary<string, (long WindowStartMs, int Used)> Used = new(StringComparer.Ordinal);
         /// <summary>Tests only.</summary>
         internal static Func<long> NowMs = () => Environment.TickCount64;
@@ -157,7 +158,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var now = NowMs();
                 if (!Used.TryGetValue(source, out var entry) || now - entry.WindowStartMs >= 60_000)
                 {
-                    if (Used.Count >= MaxSources) Used.Clear();
+                    if (!Used.ContainsKey(source) && Used.Count >= MaxSources)
+                    {
+                        // Only finished windows make room: clearing would hand sources still inside theirs a new budget.
+                        foreach (var done in Used.Where(u => now - u.Value.WindowStartMs >= 60_000).Select(u => u.Key).ToList())
+                            Used.Remove(done);
+                        if (Used.Count >= MaxSources) return false;
+                    }
                     entry = (now, 0);
                 }
                 if (entry.Used >= ChecksPerSourceAMinute) return false;
@@ -565,6 +572,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var targets = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
                 .Where(v => members.Contains(v.ValidatorAddress) && !have.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress))
                 .Where(v => !LastAsked.TryGetValue($"{reportHash}|{v.ValidatorAddress}", out var at) || DateTime.UtcNow - at > TimeSpan.FromSeconds(3 * LoopSeconds))
+                // A member whose answers are no longer read this epoch is not asked: its answer would cost a download and a
+                // wait for nothing. Its own signature still reaches this node when it posts it.
+                .Where(v => BtcReportSignatures.ReadsAnswersFrom(report.SignerEpoch, v.ValidatorAddress))
                 .ToList();
             if (targets.Count == 0) return;
 

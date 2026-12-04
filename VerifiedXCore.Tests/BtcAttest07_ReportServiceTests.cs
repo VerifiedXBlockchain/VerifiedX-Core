@@ -214,6 +214,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// When the budget tracks as many sources as it holds, only sources whose minute is over make room: a new source
+        /// never resets a source still inside its minute, and is refused until room is made.
+        /// </summary>
+        [Fact]
+        public void TheSignatureBudget_AtCapacity_NeverResetsASourceInsideItsMinute()
+        {
+            var priorMax = BtcReportSignatureBudget.MaxSources;
+            var now = 5_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            BtcReportSignatureBudget.MaxSources = 3;
+            try
+            {
+                for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                    Assert.True(BtcReportSignatureBudget.TryTake("spent"));
+                Assert.False(BtcReportSignatureBudget.TryTake("spent"));
+                Assert.True(BtcReportSignatureBudget.TryTake("b"));
+                now += 30_000;
+                Assert.True(BtcReportSignatureBudget.TryTake("c"));
+
+                Assert.False(BtcReportSignatureBudget.TryTake("new"));   // full, and every minute still running
+                Assert.False(BtcReportSignatureBudget.TryTake("spent")); // not reset by the attempt
+
+                now += 30_000; // "spent" and "b" have had their minute; "c" has not
+                Assert.True(BtcReportSignatureBudget.TryTake("new"));
+                Assert.True(BtcReportSignatureBudget.TryTake("spent"));  // a new minute of its own
+                Assert.True(BtcReportSignatureBudget.TryTake("c"));
+            }
+            finally { BtcReportSignatureBudget.MaxSources = priorMax; }
+        }
+
+        /// <summary>
         /// A member's answer is read up to its first invalid signature, and a member whose answers carry invalid ones
         /// is no longer read that epoch: every honest signer asks a member that never signs, in every round.
         /// </summary>
