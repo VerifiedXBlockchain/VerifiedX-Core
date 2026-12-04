@@ -148,7 +148,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (pending == null) return (null, "Could not read the Base contract");
                 // Judged on what this node already knows of the pending removal: a request never makes it read Base for more.
                 if (LiveTargetOf(pending, tip, view.AdminNonce) == null) return (null, "No pending removal names a validator or caster that is still live");
-                return (new Authorized(VbtcbTypedData.CancelPendingDigest(view.AdminNonce, chainId, BaseBridgeService.ContractAddress), action, null, epoch, view.AdminNonce.ToString()), "");
+                return (new Authorized(VetoDigest(pending, view.AdminNonce, chainId, BaseBridgeService.ContractAddress), action, null, epoch, view.AdminNonce.ToString()), "");
             }
 
             if (casters)
@@ -265,7 +265,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// nonce the pending removal was proposed under): the node does not veto what its operator approved, for that
         /// validator. <paramref name="adminNonce"/> is the contract's now. Reads nothing from Base.
         /// From V5, also the first caster a caster replacement would seat that is not in the current caster record. Null
-        /// for a removal proposed before V5: the contract never executes it, and cancelPending would also drop a pending upgrade.
+        /// for a removal proposed before V5: the contract never executes it.
         /// </summary>
         internal static string? LiveTargetOf(BaseBridgeService.PendingRemoval pending, long tip, System.Numerics.BigInteger adminNonce)
         {
@@ -284,6 +284,21 @@ namespace VerifiedXCore.Bitcoin.Services
                 pending, adminNonce, BaseRemovalProposal.ProposedUnder(pending));
             return live.LiveValidator(pending.Validators.Where(v => !named.Contains((v ?? "").Trim().ToLowerInvariant())));
         }
+
+        /// <summary>
+        /// Whether a veto of this pending removal names what it cancels: on a V5 contract, which gives a pending removal
+        /// the admin nonce it was proposed under (an earlier contract has no such number, and a removal proposed before
+        /// the upgrade has none either and is not vetoed at all). There the veto is cancelPendingKinds for the removal
+        /// alone, so that a pending upgrade or upgrade delay stays pending; cancelPending drops all three. An earlier
+        /// contract has only cancelPending.
+        /// </summary>
+        internal static bool VetoNamesItsKinds(BaseBridgeService.PendingRemoval pending) => pending.Nonce > 0;
+
+        /// <summary>What a member signs to veto this pending removal: the same on the member asked and the member asking.</summary>
+        internal static byte[] VetoDigest(BaseBridgeService.PendingRemoval pending, System.Numerics.BigInteger adminNonce, long chainId, string contractAddress) =>
+            VetoNamesItsKinds(pending)
+                ? VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, adminNonce, chainId, contractAddress)
+                : VbtcbTypedData.CancelPendingDigest(adminNonce, chainId, contractAddress);
 
         /// <summary>This node's signature on the request, or null and why not (see <see cref="AuthorizeAsync"/>).</summary>
         public static async Task<(string? Signature, string Reason)> SignValidatorUpdateAsync(ValidatorUpdateSignRequest? req)
@@ -314,6 +329,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {""inputs"":[{""internalType"":""address[]"",""name"":""newValidators"",""type"":""address[]""},{""internalType"":""uint256"",""name"":""vfxBlockHeight"",""type"":""uint256""},{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""},{""internalType"":""bytes[]"",""name"":""newValidatorSignatures"",""type"":""bytes[]""}],""name"":""addValidatorBatch"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""},
             {""inputs"":[{""internalType"":""address[]"",""name"":""oldValidators"",""type"":""address[]""},{""internalType"":""uint256"",""name"":""vfxBlockHeight"",""type"":""uint256""},{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""}],""name"":""removeValidatorBatch"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""},
             {""inputs"":[{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""}],""name"":""cancelPending"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""},
+            {""inputs"":[{""internalType"":""uint256"",""name"":""kinds"",""type"":""uint256""},{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""}],""name"":""cancelPendingKinds"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""},
             {""inputs"":[{""internalType"":""address[]"",""name"":""add"",""type"":""address[]""},{""internalType"":""address[]"",""name"":""remove"",""type"":""address[]""},{""internalType"":""uint256"",""name"":""vfxBlockHeight"",""type"":""uint256""},{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""},{""internalType"":""bytes[]"",""name"":""newCasterSignatures"",""type"":""bytes[]""}],""name"":""updateCasters"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""}
         ]";
 
@@ -335,7 +351,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Minutes each member waits after the one before it, in an order drawn from the proposal, before it gathers the
-        /// veto and sends cancelPending itself: one sender at a time inside the proposal's 48 hours, the next stepping in when
+        /// veto and sends the cancellation itself: one sender at a time inside the proposal's 48 hours, the next stepping in when
         /// one is down or has no gas.
         /// </summary>
         public const int CancelTurnMinutes = 10;
@@ -349,7 +365,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// A pending proposeRemoval that names a member this node sees live (a caster still in the committee, a validator
         /// still seen on VFX) is how a group could push the other out while it is running, after 48 hours. Every member that
         /// sees one asks the others for their veto (each signs only when it sees the same itself) and, in its turn, sends
-        /// cancelPending once either group's blocking minority signed. A proposal that only clears dark members is left.
+        /// the cancellation once either group's blocking minority signed (<see cref="VetoNamesItsKinds"/>: for the removal
+        /// alone on a V5 contract). A proposal that only clears dark members is left.
         /// </summary>
         internal static async Task CancelHostileRemovalAsync()
         {
@@ -391,7 +408,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return view.Validators.Count(set.Contains) >= validatorVeto || view.CasterList.Count(set.Contains) >= casterVeto;
             }
             var nonce = view.AdminNonce.ToString();
-            var digest = VbtcbTypedData.CancelPendingDigest(view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
+            var digest = VetoDigest(pending, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
             var sigs = await CollectAsync("CANCEL", Array.Empty<string>(), epoch, nonce, members, ipOf, myBase, view, digest, null, Vetoed);
             if (!Vetoed(sigs.Keys))
             {
@@ -399,7 +416,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
             }
             LogUtility.Log($"[BaseValidatorSync] Cancelling the pending removal that names {live}, still live.", "BaseValidatorSyncService");
-            await SubmitAsync("cancelPending", new object[] { sigs.Values.Select(HexBytes).ToList() });
+            // On a V5 contract only the removal is cancelled: an upgrade or upgrade delay pending beside it is left pending.
+            if (VetoNamesItsKinds(pending))
+                await SubmitAsync("cancelPendingKinds", new object[] { new System.Numerics.BigInteger(VbtcbTypedData.PendingRemoval), sigs.Values.Select(HexBytes).ToList() });
+            else
+                await SubmitAsync("cancelPending", new object[] { sigs.Values.Select(HexBytes).ToList() });
         }
 
         /// <summary>Where each validator and caster, on the contract or joining it, is asked: by Base address, lowercase.</summary>

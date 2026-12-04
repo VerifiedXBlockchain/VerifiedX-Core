@@ -1477,8 +1477,11 @@ namespace VerifiedXCore.Tests
                 network.Down.UnionWith(new[] { "10.0.0.2", "10.0.0.3" });        // the other validators knocked offline: the casters' veto alone
                 await Watch();
                 network.Down.Clear();
+                // This contract gives its pending removal no nonce (an earlier one than V5): the veto is cancelPending, as before.
+                Assert.False(BaseValidatorSyncService.VetoNamesItsKinds(hostile));
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("cancelPending", fn);
+                Assert.Single(args);
                 var signers = ((List<byte[]>)args[0]).Select(b => ValidatorEthKeyService.RecoverSigner(cancelDigest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
                 Assert.True(signers.Count(s => casters.Any(k => k.Base == s)) >= 2);
 
@@ -1501,7 +1504,21 @@ namespace VerifiedXCore.Tests
                 Contract(16, validators, casters);
                 BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
                     Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { stranger.Base } });
-                SignedBy(_me, await Ask("CANCEL", Array.Empty<string>(), Epoch, 16), VbtcbTypedData.CancelPendingDigest(16, 8453, Proxy));
+                // On a V5 contract the veto names what it cancels: the removal alone, so an upgrade pending beside it stays.
+                var kindsDigest = VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, 16, 8453, Proxy);
+                Assert.NotEqual(Convert.ToHexString(VbtcbTypedData.CancelPendingDigest(16, 8453, Proxy)), Convert.ToHexString(kindsDigest));
+                SignedBy(_me, await Ask("CANCEL", Array.Empty<string>(), Epoch, 16), kindsDigest);
+                sent.Clear();
+                await Watch();
+                var (kindsFn, kindsArgs) = Assert.Single(sent);
+                Assert.Equal("cancelPendingKinds", kindsFn);
+                Assert.Equal(2, kindsArgs.Length);
+                Assert.Equal(new System.Numerics.BigInteger(4), (System.Numerics.BigInteger)kindsArgs[0]);                 // PENDING_REMOVAL, and no other kind
+                Assert.Equal(VbtcbTypedData.PendingRemoval, (int)(System.Numerics.BigInteger)kindsArgs[0]);
+                var kindsSigners = ((List<byte[]>)kindsArgs[1]).Select(b => ValidatorEthKeyService.RecoverSigner(kindsDigest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
+                Assert.True(kindsSigners.Count >= 2);
+                Assert.All(kindsSigners, signer => Assert.Contains(validators.Concat(casters), k => k.Base == signer));   // every signature is a member's, over the kinds message
+                sent.Clear();
                 Contract(17, validators, casters);
                 BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
                     Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { casters[0].Base } });
