@@ -1,15 +1,18 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
 using VfxTx = VerifiedXCore.Models.Transaction;
+using BtcBlock = NBitcoin.Block;
 
 namespace VerifiedXCore.Tests
 {
@@ -26,6 +29,7 @@ namespace VerifiedXCore.Tests
         private const long Checkpoint = 4032;
         private readonly Btc _btc = new(Checkpoint - 11);
         private readonly long _priorHeight = Globals.SignerEndorsementHeight;
+        private readonly string _priorValidator = Globals.ValidatorAddress;
 
         public BtcAttest26_SignerAttendanceTests() : base(realMainnetRules: false)
         {
@@ -33,15 +37,41 @@ namespace VerifiedXCore.Tests
             Globals.BitcoinCheckpointHeightMainnet = Checkpoint;
             Globals.BitcoinCheckpointHeadersMainnet = string.Concat(_btc.HeaderHexes(Checkpoint - 11, Checkpoint));
             Globals.SignerEndorsementHeight = H1;
+            BtcReportSignatures.Clear();
+            BtcReportSignatureBudget.Clear();
+            // Each validator's key is in its own wallet; here they share one process, so one wallet holds them all.
+            foreach (var v in Signers.Append(Unfunded))
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
         }
 
         public override void Dispose()
         {
             Globals.SignerEndorsementHeight = _priorHeight;
+            Globals.ValidatorAddress = _priorValidator;
+            BtcReportService.SubmitWaitOverride = null;
+            BtcReportService.ForgetEndorsementForTests();
+            BtcReportSignatures.Clear();
+            BtcReportSignatureBudget.Clear();
             base.Dispose();
         }
 
         private static long Tip => Globals.LastBlock.Height;
+
+        private sealed class View : VerifiedXCore.Bitcoin.Attestation.Net.IBtcChainView
+        {
+            private readonly Btc _chain;
+            public View(Btc chain) { _chain = chain; }
+            public long TipHeight => _chain.Tip;
+            public BtcHeader? HeaderAt(long height) => height >= Checkpoint - 11 && height <= TipHeight ? _chain.Header(height) : null;
+            public BtcBlock? BlockAt(long height) => height >= Checkpoint - 11 && height <= TipHeight ? _chain.Block(height) : null;
+        }
+
+        /// <summary>One validator's round of the report service, as its node runs it (the signature exchange is this process's store).</summary>
+        private static Task StepAs(V validator, View view)
+        {
+            Globals.ValidatorAddress = validator.Address;
+            return BtcReportService.StepAsync(view, (_, _, _, _) => Task.CompletedTask, CancellationToken.None);
+        }
         private static long Epoch => BtcAttestRules.EpochOf(Tip + 1);
         private static long EpochStart(long epoch) => H1 + epoch * BtcAttestRules.EpochBlocks;
 
@@ -130,6 +160,31 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(tx);
             var (ok, why) = await Verify(tx!, Tip + 1);
             Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// The same through the node's own round: two members sign and send, the third only endorses on chain; the next round
+        /// of any of them counts the endorsement and submits the report.
+        /// </summary>
+        [Fact]
+        public async Task AnEndorsementOnChain_LetsTheNodesRoundSubmitTheReport()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var view = new View(_btc);
+            BtcReportService.SubmitWaitOverride = TimeSpan.Zero;
+            await StepAs(Signers[0], view);
+            await StepAs(Signers[1], view);
+            Assert.Empty(TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT));
+
+            var report = Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(at), at, _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, at + BtcAttestRules.Depth), Epoch));
+            await Apply(Tip + 1, Heartbeat(Signers[2], report.SignerEpoch, report.Hash()));
+            await StepAs(Signers[0], view);
+            var tx = Assert.Single(TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT));
+            Assert.True(BtcReport.TryParse(tx.Data, out var carried, out _));
+            Assert.Contains(Signers[2].Address, carried!.Signatures!.Select(s => s.ValidatorAddress));
         }
 
         /// <summary>Nobody can endorse for another: an endorsement not signed by its heartbeat's sender, or from outside the set, is not recorded.</summary>

@@ -394,7 +394,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (endorsed != null && (LatestEndorsement == null || LatestEndorsement.Epoch <= report.SignerEpoch))
                     LatestEndorsement = new BtcSignerAttendance.Endorsement { Epoch = report.SignerEpoch, ReportHash = hash, Signature = endorsed };
 
-                var held = BtcReportSignatures.For(hash, report.SignerEpoch);
+                // What this node was sent, and what members endorsed on chain: both are signatures the report can carry.
+                var held = BtcReportSignatures.For(hash, report.SignerEpoch)
+                    .Concat(BtcSignerAttendance.EndorsedSignatures(hash, report.SignerEpoch))
+                    .GroupBy(s => s.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First()).ToList();
                 var set = BtcAttestStore.SignerSet(report.SignerEpoch);
                 var required = set == null ? 0 : BtcAttestRules.RequiredSignatures(set.Addresses.Count);
                 // The members whose signature this node has not received: a seat that never signs, or a validator whose
