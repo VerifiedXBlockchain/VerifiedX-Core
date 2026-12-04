@@ -293,10 +293,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// One owner's backup for one contract. The contract is named first: a contract has at most one backup for each of
-        /// its holders, while an owner has one for every vault it holds a share of.
+        /// its holders, while an owner has one for every vault it holds a share of. Oldest first, the order a lookup took
+        /// its first match in before the index (through a non-unique index the first match is in no fixed order).
         /// </summary>
         internal static ILiteQueryable<FrostPeerKeyBackup> OfContractAndOwner(string smartContractUID, string ownerAddress) =>
-            GetDb().Query().Where(x => x.SmartContractUID == smartContractUID && x.OwnerAddress == ownerAddress);
+            GetDb().Query().Where(x => x.SmartContractUID == smartContractUID && x.OwnerAddress == ownerAddress).OrderBy(x => x.Id);
 
         /// <summary>An owner's backups.</summary>
         internal static ILiteQueryable<FrostPeerKeyBackup> OfOwner(string ownerAddress) =>

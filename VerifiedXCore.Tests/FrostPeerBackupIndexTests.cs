@@ -85,6 +85,21 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void OfTwoRowsForOneOwnerAndContract_ALookupTakesTheOlder_AsBeforeTheIndex()
+        {
+            // Two requests stored at once can leave two rows; which one a lookup answers with does not change.
+            var raw = DbContext.DB_vBTC.GetCollection<FrostPeerKeyBackup>("rsrv_frost_peer_backups");
+            Fill();
+            raw.Insert(new FrostPeerKeyBackup { OwnerAddress = "xTwice", SmartContractUID = "vault-2", EncryptedBlob = "first", GroupPublicKey = "g-first", StoredTimestamp = T0 });
+            raw.Insert(new FrostPeerKeyBackup { OwnerAddress = "xTwice", SmartContractUID = "vault-2", EncryptedBlob = "second", GroupPublicKey = "g-second", StoredTimestamp = T0 });
+
+            for (var i = 0; i < 5; i++)
+                Assert.Equal("first", FrostPeerKeyBackup.GetBackup("xTwice", "vault-2")!.EncryptedBlob);
+            // And a save is judged against that one.
+            Assert.False(FrostPeerKeyBackup.SaveBackup(new FrostPeerKeyBackup { OwnerAddress = "xTwice", SmartContractUID = "vault-2", EncryptedBlob = "third", GroupPublicKey = "g-second", StoredTimestamp = T0 }));
+        }
+
+        [Fact]
         public void AStoreFilledBeforeItHadIndexes_IsIndexedWhenItIsNextUsed()
         {
             // Rows written the way a build without the indexes wrote them.
