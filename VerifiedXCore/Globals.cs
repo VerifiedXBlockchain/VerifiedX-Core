@@ -757,6 +757,15 @@ namespace VerifiedXCore
         public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a re-key's participants are judged as the block before left the bonds (ValidatorBond.CeremonyEligibleBefore),
+        /// so a participant's exit earlier in the same block no longer makes apply skip a re-key block validation accepted, and a producer
+        /// with one colluding participant can no longer keep a failing key from being replaced.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyEligibleBeforeBlockHeight = long.MaxValue;
+        public const long RekeyEligibleBeforeBlockTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

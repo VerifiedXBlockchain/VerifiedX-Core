@@ -343,6 +343,18 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// <see cref="CeremonyEligible"/> as the block before <paramref name="height"/> left the bonds: an exit in the block
+        /// itself does not count against a validator. A transaction judged in block validation against the state before
+        /// the block, and again at apply after the block's earlier transactions, then gets the same answer both times.
+        /// (The stake is held by the bond, so within a block only an exit changes who is eligible.)
+        /// </summary>
+        public static List<VBTCValidator> CeremonyEligibleBefore(IEnumerable<VBTCValidator> active, long height, LiteDatabase? db = null)
+        {
+            var funded = VBTCValidatorRegistry.FundedOnly(active);
+            return Active(height) ? funded.Where(v => AgedAt(Row(v.ValidatorAddress, db), height - 1)).ToList() : funded;
+        }
+
+        /// <summary>
         /// The validators whose signatures count for the Bitcoin reports of the epoch that starts at
         /// <paramref name="height"/>, out of those given (the active set): holding the validator balance now and, from
         /// the bond height, with a stake locked for the minimum age (owner decision, 13 October 2026). A validator
