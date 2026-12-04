@@ -766,6 +766,42 @@ namespace VerifiedXCore
         public const long RewindMustDivergeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a voided exit part's burial wait starts at the block of the report part that voided it: while a report
+        /// split in several parts is applied, the pending block (BtcWithdrawals.VoidExitPart). The events-through height read before
+        /// moves only with the last part, so the wait could start up to a whole wait early and the part be paid twice after a reorg.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitReopenFromVoidingBlockHeight = long.MaxValue;
+        public const long ExitReopenFromVoidingBlockTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a reported transaction must pass Bitcoin's own transaction rules (BtcTxRules: each output and the outputs
+        /// together at most 21 million BTC, no coin spent twice), and a report may not take a vault's held total past 21 million BTC. A
+        /// report proves a transaction is in a buried block, not that the block is valid: an invalid one could credit any amount.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BtcTxMoneyRangeHeight = long.MaxValue;
+        public const long BtcTxMoneyRangeTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a report's or a rewind's headers must also meet the two Bitcoin header rules that are not about earlier
+        /// headers (BtcChainRules.LimitsRefusal): version 4 or more, and timed at most two hours after the report transaction's own
+        /// time. Without them, signers with some hashpower could time headers ahead before a retarget and make a branch cheaper.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BtcHeaderLimitsHeight = long.MaxValue;
+        public const long BtcHeaderLimitsTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a coin a report makes again after a rewind orphaned it is taken as of the report's block when a spend
+        /// too large to carry spends it there (BtcReportVerifier.DeriveFreezes). Its stored row kept the height of the dropped branch,
+        /// so the freeze was skipped and Bitcoin the vault no longer had kept counting as backing until a backfill.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long FreezeRecreatedCoinHeight = long.MaxValue;
+        public const long FreezeRecreatedCoinTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a withdrawal or exit part settled by an earlier transaction of its own that did not hold its coin
         /// (BtcWithdrawals.ShownWithoutAHolder) is first pinned to that transaction's coins, as a settlement through them is
         /// (HoldItsPaymentsCoins). A rewind dropping that transaction too then opens it again; before, it stayed settled and paid.
