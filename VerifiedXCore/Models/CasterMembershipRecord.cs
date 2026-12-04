@@ -57,6 +57,10 @@ namespace VerifiedXCore.Models
         public long LapseHeight { get; set; }
         /// <summary>MaintenanceHold: how long the hold lasts, in seconds (0 for every other record).</summary>
         public long HoldSeconds { get; set; }
+        /// <summary>An election rung of scheme 2: the ranked electors it passes over because its electors found them
+        /// unreachable, in rank order (empty for rung 0). Covered by the hash from scheme 2 only.</summary>
+        [VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.Validators)]
+        public List<string> Replaced { get; set; } = new();
     }
 
     /// <summary>One rotation signature: signer must be a member of the previous record's caster set.</summary>

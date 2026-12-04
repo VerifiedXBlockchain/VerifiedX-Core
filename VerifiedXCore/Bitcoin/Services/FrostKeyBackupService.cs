@@ -364,7 +364,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Whether the chain holds no contract under this id: a ceremony's id before its vault is minted. False when that cannot be read.</summary>
         private static bool NotOnChainYet(string smartContractUID)
         {
-            try { return VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractState(smartContractUID) == null; }
+            try { return VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(smartContractUID) == null; }
             catch { return false; }
         }
 
@@ -373,14 +373,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// chain holds no contract for it, and so no snapshot to read: the set the vault's snapshot is made from. Empty
         /// for a share kept without its holders (an older ceremony's), which is sent as before.
         /// </summary>
+        private static VerifiedXCore.Utilities.JsonShape HolderList =>
+            new(MaxDepth: 1, MaxItems: VerifiedXCore.Utilities.BoundedJson.ValidatorItems, MaxContainers: 1, MaxStringBytes: 128);
+
         private static HashSet<string> KeyHolders(FrostValidatorKeyStore? keyStore)
         {
             var holders = new HashSet<string>(StringComparer.Ordinal);
             if (string.IsNullOrWhiteSpace(keyStore?.ParticipantOrderJson)) return holders;
             try
             {
-                foreach (var holder in JsonConvert.DeserializeObject<List<string>>(keyStore.ParticipantOrderJson) ?? new List<string>())
-                    if (!string.IsNullOrEmpty(holder)) holders.Add(holder);
+                foreach (var holder in VerifiedXCore.Utilities.BoundedJson.Parse(keyStore.ParticipantOrderJson, HolderList))
+                    if (holder.Type == Newtonsoft.Json.Linq.JTokenType.String && (string?)holder is { Length: > 0 } address) holders.Add(address);
             }
             catch (JsonException) { }
             return holders;
@@ -872,8 +875,11 @@ namespace VerifiedXCore.Bitcoin.Services
         public sealed record RecoveryAnswer(List<BackupRecoveryItem> Items, bool Complete);
         /// <summary>How long one peer has to answer in full: the request, and every read of its body.</summary>
         public static readonly TimeSpan AnswerDeadline = TimeSpan.FromSeconds(60);
-        /// <summary>Items one answer may carry under ids that name no contract on chain (a ceremony's id before its vault exists).</summary>
-        public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsPerOwner;
+        /// <summary>
+        /// Items one answer may carry under ids that name no contract on chain (a ceremony's id before its vault exists):
+        /// as many as a peer keeps for one owner.
+        /// </summary>
+        public const int MaxUnboundItemsPerAnswer = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace;
 
         /// <summary>
         /// A recovery request signed now for one peer, which it names (<see cref="BuildRecoverySignMessage"/>); null when

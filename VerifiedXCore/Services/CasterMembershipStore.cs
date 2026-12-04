@@ -626,6 +626,9 @@ namespace VerifiedXCore.Services
             if (Has(r.EpochHash)) return "EpochHash";
             foreach (var c in r.Casters ?? new List<CasterInfo>())
                 if (c == null || Has(c.Address) || Has(c.PeerIP) || Has(c.PublicKey)) return "a caster entry";
+            // The replaced members are joined with ',' inside their field, so neither may appear in one.
+            foreach (var a in r.Replaced ?? new List<string>())
+                if (a == null || Has(a) || a.Contains(',')) return "a replaced member";
             return null;
         }
 
