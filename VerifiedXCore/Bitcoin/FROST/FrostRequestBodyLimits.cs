@@ -9,7 +9,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// <list type="bullet">
     /// <item>a route takes a body of at most <see cref="MaxBytesFor"/>: <see cref="SmallBodyBytes"/>, except where a
     /// ceremony sends more (<see cref="SigningBodyBytes"/> to start a signing and for its nonce set,
-    /// <see cref="LargestBodyBytes"/> for a key ceremony's commitment set and share batch). A request that announces
+    /// <see cref="ShareBatchBodyBytes"/> for a key ceremony's share batch, and for its commitment set what its own
+    /// participants make it, up to <see cref="LargestBodyBytes"/>). A request that announces
     /// more is refused unread, and reading any body ends at that size;</item>
     /// <item>a body over <see cref="SmallBodyBytes"/> is counted as it is read, for as long as its request is served:
     /// one source holds at most <see cref="CountedPerSourceBytes"/> of what has been read, and each kind of caller
@@ -34,18 +35,35 @@ namespace VerifiedXCore.Bitcoin.FROST
         public const int SigningBodyBytes = 1024 * 1024;
         /// <summary>The body the key backup store route takes: the longest encrypted blob a peer keeps, and the fields sent with it.</summary>
         public const int BackupStoreBodyBytes = Models.FrostPeerKeyBackup.MaxBlobChars + 16 * 1024;
+        /// <summary>The body a key ceremony's share batch may have: one sealed share from each dealer, a few hundred characters each.</summary>
+        public const int ShareBatchBodyBytes = 8 * 1024 * 1024;
         /// <summary>
-        /// The body a key ceremony's commitment set and share batch may have, and the server's limit for any body. A
-        /// commitment set for 200 participants is about 2 MB.
+        /// One coefficient of a commitment as a commitment set carries it: 66 hex digits, its quotes (escaped, the
+        /// commitment being a text inside the set) and a comma.
         /// </summary>
-        public const int LargestBodyBytes = 8 * 1024 * 1024;
+        public const int CoefficientBytes = 72;
+        /// <summary>The rest of one participant's entry in a commitment set: its address, the package's header and its proof of knowledge.</summary>
+        public const int CommitmentEntryBytes = 1024;
         /// <summary>
-        /// Counted bodies one source may have in progress: eight commitment sets of 2 MB, a source leading at most
-        /// eight key ceremonies at once.
+        /// The longest commitment set a key ceremony of <paramref name="participants"/> sends: every participant's
+        /// commitment, each with one coefficient for each signer the key needs, and a key needs at most all of them.
         /// </summary>
-        public const long CountedPerSourceBytes = 16L * 1024 * 1024;
+        public static int CommitmentSetBytes(int participants)
+        {
+            var n = Math.Clamp(participants, 0, FrostDkgAttestation.MaxParticipants);
+            return 1024 + n * (n * CoefficientBytes + CommitmentEntryBytes);
+        }
+        /// <summary>
+        /// The server's limit for any body: the commitment set of a key ceremony with as many participants as the chain
+        /// takes (<see cref="FrostDkgAttestation.MaxParticipants"/>, <see cref="CommitmentSetBytes"/>), about 18.5 MB. A
+        /// session's own commitment set is held to its own participants (<see cref="MaxBytesFor"/>): with 200 it is
+        /// about 3 MB.
+        /// </summary>
+        public const int LargestBodyBytes = 1024 + FrostDkgAttestation.MaxParticipants * (FrostDkgAttestation.MaxParticipants * CoefficientBytes + CommitmentEntryBytes);
+        /// <summary>Counted bodies one source may have in progress: two of the largest, or a dozen commitment sets of 200 participants.</summary>
+        public const long CountedPerSourceBytes = 2L * LargestBodyBytes;
         /// <summary>Counted bodies one kind of caller may have in progress.</summary>
-        public const long CountedPerKindBytes = 64L * 1024 * 1024;
+        public const long CountedPerKindBytes = 4L * LargestBodyBytes;
 
         /// <summary>
         /// The longest an address, a session id, a vault's or a key's UID, a hash or an outpoint may be in a request:
@@ -154,8 +172,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>The longest body the route at <paramref name="path"/> takes.</summary>
         public static int MaxBytesFor(PathString path)
         {
-            if (path.StartsWithSegments("/frost/dkg/round2") || path.StartsWithSegments("/frost/dkg/shares"))
-                return LargestBodyBytes;
+            // A commitment set is as long as its ceremony's participants make it. A session this node does not hold takes
+            // none (its route answers that without reading a body).
+            if (path.StartsWithSegments("/frost/dkg/round2", out var session))
+                return Models.FrostSessionStorage.DKGSessions.TryGetValue((session.Value ?? "").Trim('/'), out var held)
+                    ? Math.Max(SmallBodyBytes, CommitmentSetBytes(held.ParticipantAddresses?.Count ?? 0)) : SmallBodyBytes;
+            if (path.StartsWithSegments("/frost/dkg/shares"))
+                return ShareBatchBodyBytes;
             if (path.StartsWithSegments("/frost/sign/start") || path.StartsWithSegments("/frost/sign/round2"))
                 return SigningBodyBytes;
             if (path.StartsWithSegments("/frost/backup/store"))

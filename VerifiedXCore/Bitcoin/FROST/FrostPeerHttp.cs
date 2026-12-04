@@ -26,11 +26,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public const int AnswerBytes = FrostRequestBodyLimits.SigningBodyBytes;
         /// <summary>
-        /// The longest answer read to a request for a vault's pins: the longest body the FROST server itself takes. A
+        /// The longest answer read to a request for a vault's pins: as long as a share batch the FROST server takes. A
         /// pin names every coin its transaction spends, so the answer grows with the withdrawals a vault has signed
         /// and not yet seen confirmed; this is room for over a hundred thousand coins.
         /// </summary>
-        public const int PinsAnswerBytes = FrostRequestBodyLimits.LargestBodyBytes;
+        public const int PinsAnswerBytes = FrostRequestBodyLimits.ShareBatchBodyBytes;
         /// <summary>The longest answer read to a request that is only acknowledged: a few fields.</summary>
         public const int ShortAnswerBytes = FrostRequestBodyLimits.SmallBodyBytes;
 
