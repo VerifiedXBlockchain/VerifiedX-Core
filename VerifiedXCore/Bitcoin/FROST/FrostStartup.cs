@@ -815,6 +815,24 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // Every participant is a validator the chain counts for a key ceremony judged in the next block:
+                            // active, holding the validator balance and, from the bond height, with a stake locked for the
+                            // minimum age (FrostDkgAttestation.EligibleAtTip, the list the contract's ceremony is checked
+                            // against). The registry above also lists validators that are not; a ceremony with one of them
+                            // ends in a key the chain refuses.
+                            var eligibleParticipants = new HashSet<string>(FrostDkgAttestation.EligibleAtTip().Where(v => v.IsActive).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+                            var notEligible = request.ParticipantAddresses.FirstOrDefault(a => !eligibleParticipants.Contains(a));
+                            if (notEligible != null)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                {
+                                    Success = false,
+                                    Message = $"Participant {notEligible} is not a vBTC validator that counts for a key ceremony (active, funded and bonded for the minimum age)"
+                                }));
+                                return;
+                            }
+
                             // SECURITY: never run a DKG for a contract that already has a vault key. A new
                             // group key would overwrite the real one (locally and in peer backups) and
                             // permanently lock the collateral.
