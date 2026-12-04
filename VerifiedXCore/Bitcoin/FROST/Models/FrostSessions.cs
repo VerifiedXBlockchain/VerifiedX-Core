@@ -138,6 +138,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     /// </summary>
     public class SigningSession
     {
+        /// <summary>The address this node holds the key's share under, fixed when the session started (FrostHolderIdentity).</summary>
+        public string? HolderAddress { get; set; }
         public string SessionId { get; set; }
         public string MessageHash { get; set; }
         public string SmartContractUID { get; set; }

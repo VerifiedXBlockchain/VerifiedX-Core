@@ -506,7 +506,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 return JsonConvert.SerializeObject(new
                 {
                     Success = ok,
-                    Message = ok ? $"Exit transaction sent{(stopped ? ", and this node has stopped validating" : "")}. The stake unlocks {VerifiedXCore.Services.ValidatorBond.ExitWaitBlocks} blocks after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults, keep its node and key shares: their withdrawals still need its signature." : message,
+                    Message = ok ? $"Exit transaction sent{(stopped ? ", and this node has stopped validating" : "")}. The stake unlocks {VerifiedXCore.Services.ValidatorBond.ExitWaitBlocks} blocks after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults that hold coins, keep its node running with its key shares: it keeps signing for them, and their withdrawals still need its signature." : message,
                     ExitTxHash = ok ? message : null,
                     Bond = VerifiedXCore.Services.ValidatorBond.Describe(address.Trim()),
                 });

@@ -1777,15 +1777,17 @@ namespace VerifiedXCore.Controllers
                 return Conflict(JsonConvert.SerializeObject(new { success = false, error = "A FROST key recovery or broadcast is already running." }));
             try
             {
-                if (string.IsNullOrEmpty(Globals.ValidatorAddress))
-                    return BadRequest(JsonConvert.SerializeObject(new { success = false, error = "Not running as a validator" }));
+                // As a key holder: a holder that has stopped validating can still get its shares back.
+                var me = Bitcoin.FROST.FrostHolderIdentity.Current;
+                if (string.IsNullOrEmpty(me))
+                    return BadRequest(JsonConvert.SerializeObject(new { success = false, error = "Not running as a validator or key holder" }));
 
                 var activeValidators = Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators();
                 if (activeValidators == null || activeValidators.Count == 0)
                     return Ok(JsonConvert.SerializeObject(new { success = false, error = "No active validators found" }));
 
                 var recovery = await Bitcoin.Services.FrostKeyBackupService.RecoverKeysFromPeersWithRetry(
-                    Globals.ValidatorAddress, activeValidators);
+                    me, activeValidators);
                 var recoveredCount = recovery.Restored;
 
                 return Ok(JsonConvert.SerializeObject(new

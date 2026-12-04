@@ -112,10 +112,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     // Asked every pass, not once at start: a node may start validating later, and a wallet that is
                     // unlocked after start has no validator address until then. (The loop used to end here for good.)
-                    if (!string.IsNullOrEmpty(Globals.ValidatorAddress)
+                    // As a key holder, not only as a validator: a holder that has stopped validating still leads the
+                    // signing of its keys' coins (FrostHolderIdentity).
+                    var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current;
+                    // Where the key holders are, kept while they are active: asked for their share after they exit.
+                    if (!string.IsNullOrEmpty(me)) VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.NoteActiveHolders();
+                    if (!string.IsNullOrEmpty(me)
                         && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.BitcoinAttestationRecordHeight
                         && VBTCCancellationVoteService.NodeIsAtNetworkHeight().Ready)
-                        await TickAsync(Globals.ValidatorAddress, Globals.LastBlock!.Height);
+                        await TickAsync(me, Globals.LastBlock!.Height);
                 }
                 catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal signer loop: {ex}", "BtcWithdrawalSigner.RunLoop()"); }
                 try { await Task.Delay(TimeSpan.FromSeconds(LoopSeconds), ct); } catch { return; }
@@ -367,16 +372,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var snapshot = BtcVaultKeys.Holders(script);
             var registered = VBTCValidatorRegistry.GetActiveValidators().Where(v => snapshot.Contains(v.ValidatorAddress, StringComparer.Ordinal)).ToList();
             // A holder that has exited (the reason a key is replaced) may still run and still hold its share; it is asked
-            // at the address this node last knew for it. Sweeps of a replaced key depend on exactly these.
-            foreach (var holder in snapshot.Where(a => registered.All(r => r.ValidatorAddress != a)))
-                if (Globals.NetworkValidators.TryGetValue(holder, out var known) && !string.IsNullOrEmpty(known.IPAddress))
-                    registered.Add(new VBTCValidator { ValidatorAddress = holder, IPAddress = known.IPAddress, IsActive = true });
+            // at the address this node last knew for it, kept beyond the in-memory list (FrostHolderEndpoints). Sweeps of
+            // a replaced key depend on exactly these.
+            VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.Note(registered);
+            registered.AddRange(VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.OfInactive(snapshot, registered));
             var reachable = await Reachable(registered);
             if (reachable.Count == 0) return (false, $"none of the key's {snapshot.Count} signers is reachable");
             // Holders that withheld their share in this node's last ceremonies for this transaction are left out while
             // the rest still meet the key's threshold: asked again, one such holder failed every attempt.
             var needed = BtcVaultKeys.MinSigners(script);
-            var signers = SignersToAsk(pin.Txid, reachable, needed, Globals.ValidatorAddress);
+            var signers = SignersToAsk(pin.Txid, reachable, needed, VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current);
             // A key signs with a number of its holders fixed when it was made, however long ago it last signed: with
             // fewer reachable nothing can be signed, and no ceremony is led.
             if (signers.Count < needed) return (false, $"{signers.Count} of the key's {snapshot.Count} signers are reachable, and it signs with {needed}");
@@ -388,7 +393,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ? await CeremonyForTests(signers, threshold)
                 : await BitcoinTransactionService.ExecuteFROSTWithdrawal(
                     script.DepositAddress, destination, amount, feeRate, BtcVaultKeys.KeyUidOf(script), signers, threshold,
-                    broadcast: true, coordinatorAddress: Globals.ValidatorAddress, withdrawalRequestHash: reference,
+                    broadcast: true, coordinatorAddress: VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current, withdrawalRequestHash: reference,
                     pinnedUnsignedTxHex: pin.TxHex, pinnedCoins: coins);
             if (result.Ceremony?.FailureCode == FrostCeremonyFailureCode.Round2SharesWithheld)
                 NoteWithheld(pin.Txid, result.Ceremony.Withholders, signers);
