@@ -80,6 +80,64 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private long _anchorHeight = -1;
         private string? _anchorHash;
 
+        /// <summary>
+        /// Where the backfill sweep's position is kept between runs of the process (a file of this node's own, not chain
+        /// state); null keeps it in memory only. A sweep still owed when the process stops is otherwise forgotten: a new
+        /// process looks back a fixed distance, and a vault watched from further back was never swept again.
+        /// </summary>
+        private readonly Func<string?>? _positionFile;
+        private bool _positionRead;
+        private string? _positionWritten;
+
+        public BtcReportPlanner(Func<string?>? positionFile = null)
+        {
+            _positionFile = positionFile;
+        }
+
+        /// <summary>The sweep's position and the state it was reached against, as one line.</summary>
+        private string PositionLine() => $"1 {_sweepFrom} {_sweepScripts} {_sweepCoins} {_anchorHeight} {_anchorHash ?? "-"}";
+
+        /// <summary>
+        /// Takes up the sweep where the last process left it. What was saved is then judged like a memo this process
+        /// made itself: <see cref="StateWentBack"/> drops it when the state is no longer the one it was reached against,
+        /// and key rows and coins written since are looked at as they are after any pass. A file that does not read as
+        /// a position is left alone and the first-run rule applies.
+        /// </summary>
+        private void ReadPosition()
+        {
+            try
+            {
+                var path = _positionFile?.Invoke();
+                if (path == null || !File.Exists(path) || new FileInfo(path).Length > 512) return;
+                var parts = File.ReadAllText(path).Trim().Split(' ');
+                if (parts.Length != 6 || parts[0] != "1") return;
+                if (!long.TryParse(parts[1], out var from) || !long.TryParse(parts[2], out var scripts) || !long.TryParse(parts[3], out var coins)
+                    || !long.TryParse(parts[4], out var anchorHeight) || from < 0 || scripts < 0 || coins < 0 || anchorHeight < 0) return;
+                _sweepFrom = from;
+                _sweepScripts = scripts;
+                _sweepCoins = coins;
+                _anchorHeight = anchorHeight;
+                _anchorHash = parts[5] == "-" ? null : parts[5];
+                _positionWritten = PositionLine();
+            }
+            catch { }
+        }
+
+        /// <summary>Saves the sweep's position when it has changed: written whole under another name, then moved into place.</summary>
+        private void WritePosition()
+        {
+            try
+            {
+                var path = _positionFile?.Invoke();
+                var line = PositionLine();
+                if (path == null || _sweepFrom < 0 || line == _positionWritten) return;
+                File.WriteAllText(path + ".new", line);
+                File.Move(path + ".new", path, overwrite: true);
+                _positionWritten = line;
+            }
+            catch { }
+        }
+
         public void Reset()
         {
             _empty.Clear();
@@ -155,6 +213,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return plan;
             }
             static string? HashAt(long h) => VerifiedXCore.Data.BlockchainData.GetBlockByHeight(h)?.Hash;
+            if (!_positionRead)
+            {
+                _positionRead = true;
+                ReadPosition();
+            }
             if (StateWentBack(scripts, coins, _sweepScripts, _sweepCoins, _sweepFrom, meta.EventsThroughHeight, _anchorHeight, _anchorHash, HashAt))
                 Reset();
             _anchorHeight = Math.Max(scripts, coins);
@@ -162,6 +225,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // ── 3a. Something unrecorded in a block already reported ────────────────────────────────────────
             PlanBackfill(plan, view, meta, epoch, scripts, coins, db);
+            WritePosition();
 
             // ── 3b. The first buried block above the events-through height with a vault event ───────────────
             // A block is reported once it is buried: `depth` headers that count are above it (on testnet4 a
