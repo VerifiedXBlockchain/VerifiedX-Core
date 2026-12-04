@@ -757,6 +757,15 @@ namespace VerifiedXCore
         public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a voided exit part's burial wait starts at the block of the report part that voided it: while a report
+        /// split in several parts is applied, the pending block (BtcWithdrawals.VoidExitPart). The events-through height read before
+        /// moves only with the last part, so the wait could start up to a whole wait early and the part be paid twice after a reorg.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitReopenFromVoidingBlockHeight = long.MaxValue;
+        public const long ExitReopenFromVoidingBlockTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

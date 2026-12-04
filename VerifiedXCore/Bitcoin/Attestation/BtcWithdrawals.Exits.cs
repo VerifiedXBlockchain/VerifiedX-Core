@@ -658,7 +658,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 row.State = VaultWithdrawalState.Waiting;
                 row.ClosedAtVfxHeight = 0;
-                row.ReopenedAtBitcoinHeight = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0; // saved before the coins changed: the voiding report's block
+                // The voiding report's block (the meta is saved before the coins change). A part of a report split in several
+                // moves only the pending block: the events-through height still names an earlier block, and the wait counted
+                // from it ended up to a whole wait early. From ExitReopenFromVoidingBlockHeight the pending block is read.
+                var meta = BtcAttestStore.GetMeta(db);
+                row.ReopenedAtBitcoinHeight = meta == null ? 0
+                    : vfxHeight >= Globals.ExitReopenFromVoidingBlockHeight && meta.PendingNextPart != 0 ? meta.PendingPartBlockHeight
+                    : meta.EventsThroughHeight;
                 row.WaitingReason = othersPaying
                     ? $"its transaction was voided ({why}); fixed again on the vault's free coins once that spend is buried"
                     : $"its transaction was voided ({why}); once that spend is buried it is fixed again on the vault's free coins, or its exit fails and its locks come back";
