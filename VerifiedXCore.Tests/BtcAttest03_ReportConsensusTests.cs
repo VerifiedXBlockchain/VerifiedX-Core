@@ -524,12 +524,14 @@ namespace VerifiedXCore.Tests
                 Assert.NotNull(pool.FindOne(x => x.Hash == held.Hash));
             }
 
-            // The earlier copy spelled as a block carries it is still the one the mempool keeps.
+            // Spelled as a block carries it, the earlier copy is still a copy of the held report: the held one stays.
             var earlier = Signed(Forward(at));
             earlier.Timestamp = held.Timestamp - 1;
             earlier.Build();
-            Assert.True((await TransactionValidatorService.VerifyTX(earlier)).Item1);
-            Assert.Null(pool.FindOne(x => x.Hash == held.Hash));
+            var (earlierOk, earlierWhy) = await TransactionValidatorService.VerifyTX(earlier);
+            Assert.False(earlierOk);
+            Assert.Contains("already in the mempool", earlierWhy);
+            Assert.NotNull(pool.FindOne(x => x.Hash == held.Hash));
         }
 
         [Fact]
@@ -556,8 +558,9 @@ namespace VerifiedXCore.Tests
                 pool.InsertSafe(tx);
             }
 
-            // One copy per report in the mempool: the earliest. A later copy is not admitted while it is there, with
-            // other signatures or not; block validation does not read the mempool and accepts any valid copy.
+            // One copy per report in the mempool: the first it took. Any other copy is refused before its signatures are
+            // checked, later or earlier, with other signatures or not; block validation does not read the mempool and
+            // accepts any valid copy.
             var (admitted, why) = await TransactionValidatorService.VerifyTX(second);
             Assert.False(admitted);
             Assert.Contains("already in the mempool", why);
@@ -565,37 +568,35 @@ namespace VerifiedXCore.Tests
             otherSigners.Timestamp = second.Timestamp;
             otherSigners.Build();
             Assert.False((await TransactionValidatorService.VerifyTX(otherSigners)).Item1);
-            pool.InsertSafe(otherSigners);
-            Assert.True((await TransactionValidatorService.VerifyTX(first)).Item1);
-            // A copy at the held one's timestamp that sorts before it by hash is refused before its signatures are checked:
-            // anyone could make such variants from the gossiped signatures, each a full check (fourth review, round 6).
-            // The copy held is the one that sorts last, so that every other copy at its timestamp sorts before it.
+            // An earlier copy no longer takes the held one's place: anyone could re-wrap a pending report a second
+            // earlier each time and have every copy verified.
+            for (var earlierBy = 1; earlierBy <= 3; earlierBy++)
+            {
+                var earlier = Tx(report);
+                earlier.Timestamp = first.Timestamp - earlierBy;
+                earlier.Build();
+                var (earlierOk, earlierWhy) = await TransactionValidatorService.VerifyTX(earlier);
+                Assert.False(earlierOk);
+                Assert.Contains("already in the mempool", earlierWhy);
+            }
+            // Nor does a copy at the held one's timestamp, whatever its hash.
             var variants = Signers.Select((_, i) => Signers.Where((_, j) => j != i))
                 .Select(subset => { var t = Signed(Forward(at), subset); t.Timestamp = first.Timestamp; t.Build(); return t; })
-                .Append(first).GroupBy(t => t.Hash).Select(g => g.First()).ToList();
-            Assert.True(variants.Count > 1);
-            var held = variants.OrderByDescending(t => t.Hash, StringComparer.Ordinal).First();
-            if (held.Hash != first.Hash)
-            {
-                pool.DeleteMany(x => x.Hash == first.Hash);
-                held.TransactionRating = await TransactionRatingService.GetTransactionRating(held);
-                pool.InsertSafe(held);
-            }
-            foreach (var tie in variants.Where(t => t.Hash != held.Hash))
+                .Where(t => t.Hash != first.Hash).ToList();
+            Assert.NotEmpty(variants);
+            foreach (var tie in variants)
             {
                 var (tieOk, tieWhy) = await TransactionValidatorService.VerifyTX(tie);
                 Assert.False(tieOk);
                 Assert.Contains("already in the mempool", tieWhy);
             }
-            if (held.Hash != first.Hash)
-            {
-                pool.DeleteMany(x => x.Hash == held.Hash);
-                pool.InsertSafe(first);
-            }
-            // Admitting the earliest takes the later copies of the same report out of the mempool (they used to pile up).
-            Assert.Null(pool.FindOne(x => x.Hash == second.Hash));
-            Assert.Null(pool.FindOne(x => x.Hash == otherSigners.Hash));
             Assert.NotNull(pool.FindOne(x => x.Hash == first.Hash));
+            // A held copy without enough signers holds nothing out, and admitting a good copy takes it out.
+            pool.DeleteMany(x => x.Hash == first.Hash || x.Hash == second.Hash);
+            Assert.True((await TransactionValidatorService.VerifyTX(first)).Item1);
+            Assert.Null(pool.FindOne(x => x.Hash == unsigned.Hash));
+            pool.InsertSafe(first);
+            Assert.Null(pool.FindOne(x => x.Hash == second.Hash));
             await Accepted(second, H1 + 2);
 
             // A copy enters a mempool only while it is fresh: one timed at the far edge of what is still accepted would
@@ -612,8 +613,7 @@ namespace VerifiedXCore.Tests
 
             var chosen = await TransactionData.ProcessTxPool();
             Assert.Equal(first.Hash, Assert.Single(chosen).Hash);
-            Assert.Null(pool.FindOne(x => x.Hash == unsigned.Hash)); // never valid: deleted
-            Assert.Null(pool.FindOne(x => x.Hash == second.Hash));   // the later copy: deleted
+            Assert.Null(pool.FindOne(x => x.Hash == second.Hash));
             Assert.NotNull(pool.FindOne(x => x.Hash == first.Hash));
 
             await Apply(H1 + 2, chosen.ToArray());
@@ -622,6 +622,88 @@ namespace VerifiedXCore.Tests
             // The report is in: what is left of it in the mempool can no longer be mined and goes.
             Assert.Empty(await TransactionData.ProcessTxPool());
             Assert.Empty(pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT));
+        }
+
+        /// <summary>
+        /// At admission a report carries its signatures as builders write them: each in its one spelling, and no more
+        /// than its epoch's quorum. Before the canonical-signature height other spellings verify, so anyone could
+        /// lengthen a pending report without touching its hash. What a block may carry is unchanged.
+        /// </summary>
+        [Fact]
+        public async Task ACopyWithASignatureRespelled_OrMoreThanTheQuorum_IsNotAdmitted_ButABlockMayCarryIt()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(3);
+            Assert.True(H1 + 2 < Globals.CanonicalSignatureHeight);
+
+            var respelledReport = Forward(at);
+            respelledReport.Signatures = Signers.Take(3).Select(v => Sign(v, respelledReport)).ToList();
+            var halves = respelledReport.Signatures[0].Signature.Split('.', 2);
+            respelledReport.Signatures[0].Signature = halves[0].Insert(8, " ") + "." + halves[1];
+            var respelled = Tx(respelledReport);
+            await Accepted(respelled, H1 + 2); // the spelling still verifies below the canonical-signature height
+            var (respelledOk, respelledWhy) = await TransactionValidatorService.VerifyTX(respelled);
+            Assert.False(respelledOk);
+            Assert.Contains("not in its one spelling", respelledWhy);
+
+            var everySigner = Signed(Forward(at), Signers);
+            await Accepted(everySigner, H1 + 2);
+            var (everyOk, everyWhy) = await TransactionValidatorService.VerifyTX(everySigner);
+            Assert.False(everyOk);
+            Assert.Contains("more signatures than its epoch's quorum", everyWhy);
+
+            // What a builder makes is admitted.
+            var (quorumOk, quorumWhy) = await TransactionValidatorService.VerifyTX(Signed(Forward(at), Signers.Take(3)));
+            Assert.True(quorumOk, quorumWhy);
+
+            // Nor does a validator keep a respelled signature from gossip: the builder assembles what is held, and a
+            // respelled copy taken first would keep the real one out.
+            var hash = Forward(at).Hash();
+            BtcReportSignatures.Clear();
+            BtcReportSignatures.NotePlanned(hash);
+            var real = Sign(Signers[0], Forward(at)).Signature;
+            var parts = real.Split('.', 2);
+            foreach (var respelling in new[] { parts[0].Insert(8, " ") + "." + parts[1], parts[0] + ".1" + parts[1] })
+            {
+                Assert.True(SignatureService.VerifySignature(Signers[0].Address, BtcReport.SigningMessage(hash), respelling)); // below the height it verifies
+                var (heldOk, heldWhy) = BtcReportSignatures.Accept(hash, 0, Signers[0].Address, respelling, Globals.LastBlock.Height);
+                Assert.False(heldOk);
+                Assert.Contains("one spelling", heldWhy);
+            }
+            Assert.True(BtcReportSignatures.Accept(hash, 0, Signers[0].Address, real, Globals.LastBlock.Height).Ok);
+            Assert.Equal(real, Assert.Single(BtcReportSignatures.For(hash, 0)).Signature);
+            BtcReportSignatures.Clear();
+        }
+
+        /// <summary>
+        /// A report's transaction is measured at admission as a block carries it, with its height: one admitted just
+        /// under the cap as received was over it in the producer's block, and every validator refused that block.
+        /// </summary>
+        [Fact]
+        public async Task AReportTransaction_IsMeasuredAtAdmission_AsABlockCarriesIt()
+        {
+            await Start();
+            VfxTx Sized(int dataChars) => BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_REPORT, new string('x', dataChars));
+            int Received(VfxTx tx) => JsonConvert.SerializeObject(tx).Length;
+            var chars = 1000;
+            var tx = Sized(chars);
+            tx = Sized(chars + BtcAttestRules.MaxReportTxBytes - Received(tx));
+            Assert.Equal(BtcAttestRules.MaxReportTxBytes, Received(tx));
+            Assert.True(JsonConvert.SerializeObject(TransactionValidatorService.AsCarriedInABlock(tx)).Length > BtcAttestRules.MaxReportTxBytes);
+
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.False(ok);
+            Assert.Contains("too large", why);
+
+            // One that fits in a block is judged on: it is refused for what it says, not for its size.
+            int Carried(VfxTx t) => JsonConvert.SerializeObject(TransactionValidatorService.AsCarriedInABlock(t)).Length;
+            var fits = Sized(chars + BtcAttestRules.MaxReportTxBytes - Carried(Sized(chars)));
+            Assert.Equal(BtcAttestRules.MaxReportTxBytes, Carried(fits));
+            var (fitsOk, fitsWhy) = await TransactionValidatorService.VerifyTX(fits);
+            Assert.False(fitsOk);
+            Assert.DoesNotContain("too large", fitsWhy);
         }
 
         [Fact]

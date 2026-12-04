@@ -804,6 +804,51 @@ namespace VerifiedXCore.Tests
             Assert.Equal(at - 1, Meta.EventsThroughHeight);
         }
 
+        /// <summary>
+        /// A rewind built from the stored headers plus the next real Bitcoin header carries more work than the headers it
+        /// "replaces", connects at the rewind point and is valid Bitcoin, with no reorganisation behind it. Two thirds of
+        /// the signers could sign one to undo applied deposits. From RewindMustDivergeHeight a rewind's branch must leave
+        /// the stored chain at its rewind point, as a report's header replacement already had to; below the height it is
+        /// judged as before.
+        /// </summary>
+        [Fact]
+        public async Task ARewindOfTheStoredHeadersPlusOneMore_IsRefused_FromItsHeight()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var deposit = Pay(vault.Script, 150_000);
+            var at = await MineAndReport(deposit);
+            _btc.MineEmpty(1);                                         // the next real block, not yet attested
+            var noReorg = RewindTo(_btc, at - 1);                       // the stored headers from `at`, and that one
+            var prior = Globals.RewindMustDivergeHeight;
+            try
+            {
+                Globals.RewindMustDivergeHeight = Tip + 1;
+                var (ok, why) = await Verify(noReorg, Tip + 1);
+                Assert.False(ok, "accepted in a block");
+                Assert.Contains("does not leave the stored chain", why);
+                var (admitted, reason) = await TransactionValidatorService.VerifyTX(noReorg);
+                Assert.False(admitted);
+                Assert.Contains("does not leave the stored chain", reason);
+
+                // Carried by a block anyway, it takes nothing back.
+                await Apply(Tip + 1, noReorg);
+                Assert.Equal(at, Meta.EventsThroughHeight);
+                Assert.Equal(VaultCoinStatus.Unspent, Coin(deposit, 0).Status);
+
+                // A real reorganisation is still taken back: a branch that leaves the stored chain at the rewind point.
+                var branch = _btc.ForkAfter(at - 1);
+                branch.MineEmpty(Depth + 6);
+                var real = RewindTo(branch, at - 1);
+                Assert.True((await Verify(real, Tip + 1)).Ok);
+
+                // Below the height, the old rule: more work is enough.
+                Globals.RewindMustDivergeHeight = Tip + 2;
+                Assert.True((await Verify(noReorg, Tip + 1)).Ok);
+            }
+            finally { Globals.RewindMustDivergeHeight = prior; }
+        }
+
         /// <summary>#171: a coin frozen by a spend too large to carry comes back when Bitcoin drops the block of that spend.</summary>
         [Fact]
         public async Task ARewindBelowAFreeze_UnfreezesTheCoin_AndItCountsAgain()
