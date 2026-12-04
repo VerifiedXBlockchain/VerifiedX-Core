@@ -599,6 +599,8 @@ namespace VerifiedXCore.P2P
         {
             try
             {
+                // Its key shares stay filed under the address it validated as, and it still signs for keys that hold coins.
+                VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.RememberStopped(Globals.ValidatorAddress);
                 Globals.ValidatorAddress = "";
                 Globals.ValidatorPublicKey = "";
                 foreach (var node in Globals.ValidatorNodes.Values)

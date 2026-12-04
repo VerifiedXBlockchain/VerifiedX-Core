@@ -50,7 +50,8 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.DKGSessions[_sessionId] = new DKGSession
             {
                 SessionId = _sessionId, SmartContractUID = "sc-body-limits", LeaderAddress = "xBodyLimitsLeader", LeaderSigned = true,
-                ParticipantAddresses = new List<string>(), StartTimestamp = TimeUtil.GetTime(),
+                // As many participants as a ceremony takes: its commitment set may be as long as the server takes.
+                ParticipantAddresses = Enumerable.Range(0, FrostSessionStorage.MAX_PARTICIPANTS).Select(i => $"xParticipant{i:D22}").ToList(), StartTimestamp = TimeUtil.GetTime(),
             };
             _round2 = "/frost/dkg/round2/" + _sessionId;
         }
@@ -87,11 +88,64 @@ namespace VerifiedXCore.Tests
         [InlineData("/frost/sign/start", FrostRequestBodyLimits.SigningBodyBytes)]
         [InlineData("/frost/sign/round2/any-session", FrostRequestBodyLimits.SigningBodyBytes)]
         [InlineData("/FROST/SIGN/START", FrostRequestBodyLimits.SigningBodyBytes)]
-        [InlineData("/frost/dkg/round2/any-session", FrostRequestBodyLimits.LargestBodyBytes)]
-        [InlineData("/frost/dkg/shares/any-session", FrostRequestBodyLimits.LargestBodyBytes)]
+        [InlineData("/frost/dkg/round2/a-session-not-held-here", FrostRequestBodyLimits.SmallBodyBytes)]
+        [InlineData("/frost/dkg/shares/any-session", FrostRequestBodyLimits.ShareBatchBodyBytes)]
         public void A_route_takes_a_body_no_longer_than_its_callers_send(string path, int bytes)
         {
             Assert.Equal(bytes, FrostRequestBodyLimits.MaxBytesFor(path));
+        }
+
+        /// <summary>A ceremony's commitment set is taken as long as its own participants make it, up to what the chain's cap makes it.</summary>
+        [Theory]
+        [InlineData(3)]
+        [InlineData(162)]
+        [InlineData(200)]
+        [InlineData(420)]
+        [InlineData(FrostDkgAttestation.MaxParticipants)]
+        public void A_commitment_set_is_taken_as_long_as_its_sessions_participants_make_it(int participants)
+        {
+            var id = $"body-limits-{Guid.NewGuid():N}";
+            FrostSessionStorage.DKGSessions[id] = new DKGSession
+            {
+                SessionId = id, ParticipantAddresses = Enumerable.Range(0, participants).Select(i => $"xParticipant{i:D22}").ToList(), StartTimestamp = TimeUtil.GetTime(),
+            };
+            try
+            {
+                var takes = FrostRequestBodyLimits.MaxBytesFor("/frost/dkg/round2/" + id);
+                Assert.Equal(Math.Max(Small, FrostRequestBodyLimits.CommitmentSetBytes(participants)), takes);
+                Assert.Equal(takes, FrostRequestBodyLimits.MaxBytesFor("/FROST/DKG/ROUND2/" + id + "/"));
+                Assert.True(takes <= Largest);
+                Assert.True(takes <= PerSource && takes <= PerKind, "one such body fits what a source and a kind of caller may have in progress");
+            }
+            finally { FrostSessionStorage.DKGSessions.TryRemove(id, out _); }
+        }
+
+        /// <summary>
+        /// The set the coordinator sends, made with the library's own packages, for the most participants the chain takes:
+        /// at a re-key's threshold, at a creation's majority, and with every participant needed to sign.
+        /// </summary>
+        [Theory]
+        [InlineData(FrostDkgAttestation.MaxParticipants, 51)]
+        [InlineData(FrostDkgAttestation.MaxParticipants, 67)]
+        [InlineData(FrostDkgAttestation.MaxParticipants, 100)]
+        [InlineData(420, 67)]
+        [InlineData(480, 51)]
+        [InlineData(200, 100)]
+        public void The_commitment_set_of_the_largest_ceremony_fits_what_its_route_takes(int participants, int thresholdPercent)
+        {
+            var signers = FrostDkgAttestation.ThresholdFor(participants, thresholdPercent);
+            var (package, _, error) = FrostNative.DKGRound1Generate(1, (ushort)participants, (ushort)signers);
+            Assert.Equal(FrostNative.SUCCESS, error);
+            // As FrostMPCService.CoordinateShareDistribution writes it: each participant's package under its address.
+            var set = Enumerable.Range(0, participants).ToDictionary(i => "x" + i.ToString("D33"), _ => package);
+            var text = Newtonsoft.Json.JsonConvert.SerializeObject(set);
+            var body = Encoding.UTF8.GetByteCount(text);
+
+            Assert.True(body <= FrostRequestBodyLimits.CommitmentSetBytes(participants), $"{participants} participants, {signers} signers: {body} bytes");
+            Assert.True(body <= Largest);
+            // And it is of the shape the route reads: the set, and each package in it.
+            Assert.Null(BoundedJson.Refusal(text, FrostRequestBodyLimits.CeremonyShape));
+            Assert.Null(FrostRequestBodyLimits.CommitmentSetRefusal(new Dictionary<string, string> { ["x"] = package }));
         }
 
         [Fact]
@@ -177,14 +231,34 @@ namespace VerifiedXCore.Tests
                 Assert.True(answer.StartsWith("HTTP/1.1 400", StringComparison.Ordinal), FirstLine(answer));
                 Assert.Contains("Invalid SessionId", answer);
 
-                // A key ceremony's commitment set, at 2 MB (200 participants) and at the most the server takes: read
-                // whole, then refused because this one is not signed by the session's leader.
-                foreach (var bytes in new[] { 2 * Mb, Largest })
+                // A key ceremony's commitment set, at 2 MB, at 13 MB (a re-key's with the most participants the chain
+                // takes, past what the server took before) and at the most the server takes: read whole, then refused
+                // because this one is not signed by the session's leader.
+                foreach (var bytes in new[] { 2 * Mb, 13 * Mb, Largest })
                 {
                     answer = await PostAsync(port, _round2, bytes);
                     Assert.True(answer.StartsWith("HTTP/1.1 403", StringComparison.Ordinal), FirstLine(answer));
                     Assert.Contains("signed by its leader", answer);
                 }
+
+                // A session of 200 participants takes its own set and no more.
+                var smaller = $"body-limits-{Guid.NewGuid():N}";
+                FrostSessionStorage.DKGSessions[smaller] = new DKGSession
+                {
+                    SessionId = smaller, SmartContractUID = "sc-body-limits-200", LeaderAddress = "xBodyLimitsLeader", LeaderSigned = true,
+                    ParticipantAddresses = Enumerable.Range(0, 200).Select(i => $"xParticipant{i:D22}").ToList(), StartTimestamp = TimeUtil.GetTime(),
+                };
+                try
+                {
+                    var own = FrostRequestBodyLimits.CommitmentSetBytes(200);
+                    answer = await PostAsync(port, "/frost/dkg/round2/" + smaller, own);
+                    Assert.True(answer.StartsWith("HTTP/1.1 403", StringComparison.Ordinal), FirstLine(answer));
+                    using var longer = new TcpClient();
+                    await longer.ConnectAsync(IPAddress.Loopback, port);
+                    await longer.GetStream().WriteAsync(Encoding.ASCII.GetBytes(Headers("/frost/dkg/round2/" + smaller, own + 1L)));
+                    Assert.StartsWith("HTTP/1.1 413", await FrostConnectionLimitsTests.ReadAsync(longer));
+                }
+                finally { FrostSessionStorage.DKGSessions.TryRemove(smaller, out _); }
 
                 // Its share batch, the same.
                 answer = await PostAsync(port, "/frost/dkg/shares/" + _sessionId, 2 * Mb);

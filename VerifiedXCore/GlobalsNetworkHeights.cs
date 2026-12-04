@@ -79,6 +79,8 @@ namespace VerifiedXCore
             Globals.DataDatesAsTextHeight = Globals.IsTestNet ? Globals.DataDatesAsTextTestnetHeight : Globals.DataDatesAsTextHeight;
             Globals.VaultShortfallSharedFromStartHeight = Globals.IsTestNet ? Globals.VaultShortfallSharedFromStartTestnetHeight : Globals.VaultShortfallSharedFromStartHeight;
             Globals.BridgeVaultKeyFloorHeight = Globals.IsTestNet ? Globals.BridgeVaultKeyFloorTestnetHeight : Globals.BridgeVaultKeyFloorHeight;
+            Globals.RekeyCeremonyTimeHeight = Globals.IsTestNet ? Globals.RekeyCeremonyTimeTestnetHeight : Globals.RekeyCeremonyTimeHeight;
+            Globals.VaultKeyPairHeight = Globals.IsTestNet ? Globals.VaultKeyPairTestnetHeight : Globals.VaultKeyPairHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = Globals.IsTestNet ? Globals.WithdrawalOwnScriptAttributionTestnetHeight : Globals.WithdrawalOwnScriptAttributionHeight;
@@ -314,6 +316,8 @@ namespace VerifiedXCore
             Globals.DataDatesAsTextHeight = CustomTestNetDecemberRulesHeight;
             Globals.VaultShortfallSharedFromStartHeight = CustomTestNetDecemberRulesHeight;
             Globals.BridgeVaultKeyFloorHeight = CustomTestNetDecemberRulesHeight;
+            Globals.RekeyCeremonyTimeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.VaultKeyPairHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;

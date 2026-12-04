@@ -956,7 +956,8 @@ namespace VerifiedXCore.Services
                 requireKeyPackageHash: height >= Globals.PathAuditRulesHeight, // every participant finished with the same key package
                 // An S3C vault's few attesting validators prove they hold its key: otherwise they could name any Taproot
                 // address as theirs (fourth review, round 11).
-                requireKeyPossession: height >= Globals.PathAuditRulesHeight && feature?.IsS3C == true);
+                requireKeyPossession: height >= Globals.PathAuditRulesHeight && feature?.IsS3C == true,
+                pair: VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairActive(height)); // from its height a public key signs at exactly 55%
             if (ceremonyError != null) return ceremonyError;
             // A public vault's key never needs (nearly) all of its holders: at all of them any one could freeze its
             // Bitcoin for good, and the new key that would replace it must be swept by that same key. The creator chose
@@ -968,7 +969,9 @@ namespace VerifiedXCore.Services
                 return $"A public vault's key signs with at most {VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(proof.Participants?.Count ?? 0)} of its {proof.Participants?.Count ?? 0} holders; this one needs {proof.Threshold}.";
             // ... and from BridgeVaultKeyFloorHeight with no fewer: a public vault can back vBTC.b, which the Base contract
             // mints only on two thirds of its validators, and a key a bare majority signs with was the weakest in the bridge.
-            if (VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.KeyFloorActive(height) && feature != null && !feature.IsS3C
+            // From VaultKeyPairHeight the exact 55% above takes its place.
+            if (VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.KeyFloorActive(height) && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairActive(height)
+                && feature != null && !feature.IsS3C
                 && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParseProof(feature.DKGProof) is { } floorProof
                 && floorProof.Threshold < VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(floorProof.Participants?.Count ?? 0))
                 return $"A public vault's key signs with {VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(floorProof.Participants?.Count ?? 0)} of its {floorProof.Participants?.Count ?? 0} holders; this one signs with {floorProof.Threshold}.";
