@@ -91,7 +91,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (OwnerFigure(scUID) is not { } owner || owner >= 0M) return 0;
             var shortfall = (long)Math.Ceiling(-owner * BtcAttestBalance.SatsPerBtc) - Math.Max(0, paidOutSats);
             if (shortfall <= 0) return 0;
-            var held = BtcAttestStore.Total(scUID, db).HeldSats + Math.Max(0, paidOutSats);
+            // The same backing figure as the owner's: Bitcoin under a stranded retired key backs no claim (BtcVaultKeys.BackingSats).
+            var held = BtcVaultKeys.BackingSats(scUID, db) + Math.Max(0, paidOutSats);
             var claims = held + shortfall;
             if (claims <= 0) return 0;
             var share = (long)Math.Ceiling((decimal)shortfall * amountSats / claims);

@@ -534,6 +534,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AnOlderVaultsRequesters_HoldPlacesOfTheirOwnVaultOnly()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the room rules behind the refusal of unwatched vaults (reset by the base class)
             var crowded = await CreateVault(H1 - 50, keyHolders: Signers);
             var quiet = await CreateVault(H1 - 49, keyHolders: Signers);
             await Start();

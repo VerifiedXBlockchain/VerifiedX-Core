@@ -682,6 +682,15 @@ namespace VerifiedXCore
         public const long CertificateCheckBoundTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a vault's retired keys are looked at with its current one while they still hold coins: a retired
+        /// key too few of whose holders count to sign is marked stranded (BtcVaultKeys.CheckHealth), its coins stop backing the
+        /// vault's vBTC (BtcAttestBalance.DepositBtc), and the vault takes no new bridge lock (BtcVaultKeys.StrandedLockRefusal).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RetiredKeyHealthHeight = long.MaxValue;
+        public const long RetiredKeyHealthTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a block may not carry a transaction whose Data starts or ends with whitespace (admission refuses one
         /// at any height): the block store trimmed text before the store kept it as given, so such a block failed its hash on every
         /// node that took it from a peer's store.

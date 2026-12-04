@@ -11,6 +11,7 @@ using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
+using VerifiedXCore.Bitcoin.FROST;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -43,6 +44,7 @@ namespace VerifiedXCore.Tests
 
         public VBTCExpiredWithdrawalApiTests()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the vault is unwatched; the answers behind its refusal are under test
             _tempRoot = Path.Combine(Path.GetTempPath(), $"vbtcexpired_test_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             _priorCustomPath = Globals.CustomPath;
@@ -69,6 +71,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             try { DbContext.CloseDB(); } catch { }
             Globals.WithdrawalEscrowHeight = _priorEscrowHeight;
             Globals.LastBlock = _priorLastBlock;

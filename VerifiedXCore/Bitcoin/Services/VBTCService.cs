@@ -2059,6 +2059,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (stands.Success, stands.VfxTxHash, stands.BtcTxHash, stands.Success ? "" : stands.Message, null);
                 }
 
+                // A vault the chain does not watch: its signers refuse every withdrawal of it, so no ceremony is started.
+                if (FROST.FrostSigningAuthorization.UnwatchedVaultRefusal(scUID) is { } unwatched)
+                {
+                    SCLogUtility.Log($"Withdrawal {withdrawalRequestHash} on {scUID} is not signed: {unwatched}", "VBTCService.CompleteWithdrawal()");
+                    return (false, string.Empty, string.Empty, unwatched, null);
+                }
+
                 // Unified MPC: Any VFX wallet owner can now coordinate FROST signing directly.
                 // The leader check in FrostStartup.cs has been relaxed to accept any valid VFX
                 // signature, and FrostMPCService signs with AddressSignature (owner's key).
@@ -2172,14 +2179,6 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     SCLogUtility.Log($"Withdrawal request already completed: {withdrawalRequestHash}", "VBTCService.CompleteWithdrawal()");
                     return (false, string.Empty, string.Empty, $"Withdrawal request already completed: {withdrawalRequestHash}", null);
-                }
-
-                // The signers refuse a frozen vault's request that took no escrow; no ceremony is started for it. A row this
-                // node does not hold says nothing of its escrow and is left to the signers, who hold it.
-                if (!isTransientRequest && FROST.FrostSigningAuthorization.FrozenWithoutEscrow(withdrawalRequest, scUID) is { } frozen)
-                {
-                    SCLogUtility.Log($"Withdrawal {withdrawalRequestHash} on {scUID} is not signed: {frozen}", "VBTCService.CompleteWithdrawal()");
-                    return (false, string.Empty, string.Empty, frozen, null);
                 }
 
                 await FROST.FrostSigningAuthorization.WaitForRequestToSettleAsync(withdrawalRequest.RequestBlockHeight);

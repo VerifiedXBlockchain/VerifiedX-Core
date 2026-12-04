@@ -45,6 +45,7 @@ namespace VerifiedXCore.Tests
 
         public FundLoss08_SignedTxidBindingTests()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the rules behind the refusal of unwatched vaults
             _tempRoot = Path.Combine(Path.GetTempPath(), $"fl08b_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             _priorCustomPath = Globals.CustomPath;
@@ -73,6 +74,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             CompletedWithdrawalConfirmation.ResetForTests();
             try { DbContext.CloseDB(); } catch { }
             Globals.BTCNetwork = _priorNetwork;
