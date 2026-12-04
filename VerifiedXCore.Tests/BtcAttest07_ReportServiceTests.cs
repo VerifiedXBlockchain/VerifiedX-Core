@@ -123,6 +123,53 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// #655: a report carries only the quorum's signatures (a mempool rule keeps copies from being padded), so the chain
+        /// does not show which other members signed. Each validator receives every signature that is exchanged, and its
+        /// report status now names, for each report it offers, the members it has no signature from: a seat that never
+        /// signs shows there report after report.
+        /// </summary>
+        [Fact]
+        public async Task TheReportStatus_NamesTheMembersThatHaveNotSigned()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            _btc.Mine(Pay(vault.Script, 150_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var view = new View(_btc);
+
+            BtcReportService.SubmitWaitOverride = TimeSpan.FromHours(1);
+            await StepAs(Signers[0], view);
+            await StepAs(Signers[2], view);
+            var offered = JObject.FromObject(Assert.Single(BtcReportService.Status.Offered));
+            Assert.Equal(new[] { Signers[1].Address, Signers[3].Address }.OrderBy(a => a, StringComparer.Ordinal), offered["NotSignedBy"]!.ToObject<List<string>>());
+            Assert.Equal(2, (int)offered["Signatures"]!);
+        }
+
+        /// <summary>
+        /// #655: a signer whose Bitcoin view has stopped gives nothing to the two thirds its seat counts toward, and
+        /// nothing said so. Its operator is now told in the report status (and the error log); a validator not in the
+        /// set, or one whose view is level with the chain's, is not.
+        /// </summary>
+        [Fact]
+        public async Task ASignerWhoseBitcoinViewIsBehindTheChains_IsToldSo()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 150_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            await Apply(Tip + 1, Signed(Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(at), at, _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, _btc.Tip), BtcAttestRules.EpochOf(Tip + 1)))));
+            var attested = BtcAttestStore.GetMeta()!.TipHeight;
+            var behind = new View(_btc.ForkAfter(attested - 2));
+
+            await StepAs(Signers[1], behind);
+            Assert.Contains("is behind the chain's", BtcReportService.Status.SignerWarning);
+            await StepAs(Unfunded, behind);                                                // registered, but not a signer
+            Assert.Null(BtcReportService.Status.SignerWarning);
+            await StepAs(Signers[1], new View(_btc));
+            Assert.Null(BtcReportService.Status.SignerWarning);
+        }
+
+        /// <summary>
         /// Only signatures for reports this node has planned are checked and kept. A signature for any other hash is of
         /// no use to it and costs a check, and old signatures (public once mined, valid for ever for their hash) used to
         /// take the place of the ones for the report in hand. A report planned after its signature arrived takes it when
