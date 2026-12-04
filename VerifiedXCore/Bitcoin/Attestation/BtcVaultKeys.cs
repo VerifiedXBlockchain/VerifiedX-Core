@@ -326,8 +326,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var current = BtcAttestStore.ScriptRowForVault(rekey.ContractUID, db);
             if (current == null || !string.Equals(current.SmartContractUID, rekey.ContractUID, StringComparison.Ordinal))
                 return $"no vault {rekey.ContractUID} is watched (a re-key names the vault's UID exactly)";
-            if (current.RekeyDueSinceVfxHeight <= 0 || current.RekeyDueSinceVfxHeight > vfxHeight)
+            // A re-key made on another branch for a key this branch has since replaced is recorded beside the current key.
+            var siblingOf = SiblingTarget(rekey, current, vfxHeight, db);
+            if (siblingOf == null && (current.RekeyDueSinceVfxHeight <= 0 || current.RekeyDueSinceVfxHeight > vfxHeight))
                 return $"vault {rekey.ContractUID}'s key is not due for replacement";
+            // The key the new one was made to replace: the vault's current key, or the replaced one it was made for.
+            var replaced = siblingOf ?? current;
+            if (siblingOf != null && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex) >= MaxSiblingsPerKey)
+                return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
             var vault = VBTCChainView.GetVault(rekey.ContractUID);
             if (vault == null) return $"vault {rekey.ContractUID} is not in state";
             // A pool's own validators hold an S3C vault's key: whom to move it to is its owner's matter, not a rule's.
@@ -342,8 +348,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The new key's UID is the one the chain fixed for it when the key fell due (its first 32 characters; the
             // rest is when the ceremony ran, so a retry has its own). Nothing else can be created under it from that
             // block on, so no contract (an NFT, an S3C vault made by a few validators in seconds) can take it first.
-            if (!keyUid.StartsWith(NextKeyHex(current) + ":", StringComparison.Ordinal))
-                return $"the new key's UID is not the one fixed for this vault's next key ({NextKeyHex(current)}:<time>)";
+            if (!keyUid.StartsWith(NextKeyHex(replaced) + ":", StringComparison.Ordinal))
+                return $"the new key's UID is not the one fixed for this vault's next key ({NextKeyHex(replaced)}:<time>)";
             // Another vault's UID or another key's is refused. Any other contract under the same UID is not: its holders
             // learn the UID when the ceremony starts, and minting an NFT under it first would otherwise block every
             // re-key (a key UID is looked up as a key before it is looked up as a contract, and no vault can ever be
@@ -353,7 +359,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (scripts.Exists(x => x.KeyUID == keyUid)) return "the new key's UID is already a key's";
             // The ceremony ran after the key fell due (a UID ends in the time it was made): no proof is kept in hand for
             // a key before it is due.
-            var dueBlock = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(current.RekeyDueSinceVfxHeight);
+            var dueBlock = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(replaced.RekeyDueSinceVfxHeight);
             if (dueBlock != null && long.TryParse(KeyUidTime(keyUid), out var made)
                 && made < dueBlock.Timestamp - Globals.MaxFutureSkewSeconds - 3600)
                 return "the new key's ceremony was run before the key fell due";
@@ -390,10 +396,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ScriptHex = scriptHex, SmartContractUID = current.SmartContractUID, DepositAddress = feature.DepositAddress,
                 CreatedAtVfxHeight = vfxHeight,
                 WatchFromBitcoinHeight = meta == null ? 0 : Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - BtcAttestRules.WatchBackBlocks + 1),
-                Generation = current.Generation + 1, KeyUID = keyUid, Holders = participants, MinSigners = proof.Threshold,
+                Generation = replaced.Generation + 1, KeyUID = keyUid, Holders = participants, MinSigners = proof.Threshold,
                 GroupKeyHex = proof.GroupPublicKey, HealthyHolders = participants.Count, HealthCheckedAtVfxHeight = vfxHeight,
+                // Never the vault's key: recorded retired, so what is paid to it is swept to the current key.
+                SiblingOfScriptHex = siblingOf?.ScriptHex, RetiredAtVfxHeight = siblingOf != null ? vfxHeight : 0,
             };
             return null;
+        }
+
+        /// <summary>Keys made on other branches recorded for one replaced key, at most.</summary>
+        public const int MaxSiblingsPerKey = 3;
+
+        /// <summary>
+        /// From <see cref="Globals.SiblingKeyHeight"/>: the replaced key of the vault a re-key was made for, when it was not
+        /// made for the current key. Two leaders' ceremonies for one due key can both finish, and when the network's
+        /// branches differ for a while each can be mined on its own branch. Bitcoin paid on the branch the network leaves
+        /// (a sweep to its new key, the change of a fee bump, a released coin) goes to a key the other branch never
+        /// recorded, and nothing could move it again. Such a re-key's ceremony proof is as valid as it was there, and its
+        /// UID names the key it was made for (<see cref="NextKeyHex"/> of that key, fixed when it fell due), so the key is
+        /// recorded beside the current one. Null for a re-key of the current key, and below the height.
+        /// </summary>
+        private static VaultDepositScriptRow? SiblingTarget(BtcRekey rekey, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight < Globals.SiblingKeyHeight) return null;
+            var uid = FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID ?? "";
+            if (uid.IndexOf(':') != 32) return null;
+            var hex = uid[..32];
+            if (current.RekeyDueSinceVfxHeight > 0 && current.RekeyDueSinceVfxHeight <= vfxHeight && NextKeyHex(current) == hex) return null;
+            return BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).FirstOrDefault(k =>
+                k.RetiredAtVfxHeight > 0 && k.SiblingOfScriptHex == null && k.RekeyDueSinceVfxHeight > 0 && k.RekeyDueSinceVfxHeight <= vfxHeight
+                && NextKeyHex(k) == hex);
         }
 
         /// <summary>
@@ -503,6 +535,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (refusal != null || newKey == null)
             {
                 ErrorLogUtility.LogError($"Re-key {tx!.Hash} of vault {rekey.ContractUID} at block {vfxHeight} was not applied: {refusal}", "BtcVaultKeys.ApplyRekey()");
+                return;
+            }
+            if (newKey.SiblingOfScriptHex != null)
+            {
+                // Recorded beside the current key, retired: what was paid to it is reported from its first watched block,
+                // and swept to the current key.
+                BtcAttestStore.SaveScript(newKey, db);
+                SCLogUtility.Log($"Vault {rekey.ContractUID} records key {newKey.KeyUID} (address {newKey.DepositAddress}), made on another branch for its key of generation {newKey.Generation - 1} at block {vfxHeight}; coins paid to it are swept to the current key.", "BtcVaultKeys.ApplyRekey()");
+                BtcWithdrawals.PlanSweeps(rekey.ContractUID, vfxHeight, db);
                 return;
             }
             var old = BtcAttestStore.ScriptRowForVault(rekey.ContractUID, db)!;

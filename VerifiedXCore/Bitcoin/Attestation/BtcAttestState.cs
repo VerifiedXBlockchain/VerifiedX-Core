@@ -70,6 +70,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// held and any paid to its address since, do not back the vault's vBTC meanwhile (<see cref="BtcVaultKeys.BackingSats"/>).
         /// </summary>
         public long StrandedSinceVfxHeight { get; set; }
+        /// <summary>
+        /// For a key made on another branch to replace one of the vault's replaced keys (a re-key mined only on a branch
+        /// the network left, Globals.SiblingKeyHeight): the script of the key it was made to replace. Such a key is never the
+        /// vault's current key: it is recorded retired, and what is paid to it is swept to the current key. Null otherwise.
+        /// </summary>
+        public string? SiblingOfScriptHex { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -475,11 +481,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static VaultDepositScriptRow? ScriptRowForVault(string? scUID, LiteDatabase? db = null) =>
             string.IsNullOrEmpty(scUID) ? null : ScriptRowsForVault(scUID, db).LastOrDefault();
 
-        /// <summary>Every key the vault has had, oldest first.</summary>
+        /// <summary>
+        /// Every key the vault has had, oldest first. A key made on another branch for a replaced key comes before the key of
+        /// its generation on this branch (<see cref="VaultDepositScriptRow.SiblingOfScriptHex"/>), so the last is always the
+        /// vault's current key and the first its key of creation.
+        /// </summary>
         public static List<VaultDepositScriptRow> ScriptRowsForVault(string? scUID, LiteDatabase? db = null) =>
             string.IsNullOrEmpty(scUID) ? new List<VaultDepositScriptRow>()
                 : (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID)
-                    .OrderBy(r => r.Generation).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+                    .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
 
         /// <summary>The key a coin is held under: the script it pays (the vault's first script for a coin recorded without one).</summary>
         public static VaultDepositScriptRow? ScriptRowOfCoin(VaultCoinRow? coin, LiteDatabase? db = null) =>
