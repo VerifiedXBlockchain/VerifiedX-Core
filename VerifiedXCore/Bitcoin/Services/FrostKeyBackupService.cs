@@ -364,7 +364,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Whether the chain holds no contract under this id: a ceremony's id before its vault is minted. False when that cannot be read.</summary>
         private static bool NotOnChainYet(string smartContractUID)
         {
-            try { return VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractState(smartContractUID) == null; }
+            try { return VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(smartContractUID) == null; }
             catch { return false; }
         }
 
@@ -373,14 +373,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// chain holds no contract for it, and so no snapshot to read: the set the vault's snapshot is made from. Empty
         /// for a share kept without its holders (an older ceremony's), which is sent as before.
         /// </summary>
+        private static VerifiedXCore.Utilities.JsonShape HolderList =>
+            new(MaxDepth: 1, MaxItems: VerifiedXCore.Utilities.BoundedJson.ValidatorItems, MaxContainers: 1, MaxStringBytes: 128);
+
         private static HashSet<string> KeyHolders(FrostValidatorKeyStore? keyStore)
         {
             var holders = new HashSet<string>(StringComparer.Ordinal);
             if (string.IsNullOrWhiteSpace(keyStore?.ParticipantOrderJson)) return holders;
             try
             {
-                foreach (var holder in JsonConvert.DeserializeObject<List<string>>(keyStore.ParticipantOrderJson) ?? new List<string>())
-                    if (!string.IsNullOrEmpty(holder)) holders.Add(holder);
+                foreach (var holder in VerifiedXCore.Utilities.BoundedJson.Parse(keyStore.ParticipantOrderJson, HolderList))
+                    if (holder.Type == Newtonsoft.Json.Linq.JTokenType.String && (string?)holder is { Length: > 0 } address) holders.Add(address);
             }
             catch (JsonException) { }
             return holders;
