@@ -73,6 +73,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const int ServedBlocks = 288;
 
         /// <summary>
+        /// On a first run (no saved position), a key recorded within this many VFX blocks is swept from its first watched
+        /// block, however far back that is (about four days). An owed backfill is a recent key's: a deposit sent before its
+        /// vault was created, or a payment to a key made on another branch. Sweeping every key's history instead would
+        /// fetch every Bitcoin block since the checkpoint.
+        /// </summary>
+        public const int RecentKeyVfxBlocks = 30_000;
+
+        /// <summary>
+        /// How long the sweep stays on one block (not fetched yet, or its backfill offered and not reported) before it sets
+        /// the block aside and goes on: one backfill that cannot gather enough signatures held up every later one.
+        /// </summary>
+        internal static TimeSpan StepOverAfter = TimeSpan.FromMinutes(10);
+        /// <summary>Blocks set aside at most; with as many, the sweep waits on the block it is on.</summary>
+        public const int MaxSetAside = 256;
+        /// <summary>The clock the sweep's waits are measured by. Replaceable for tests.</summary>
+        internal Func<DateTime> Now = () => DateTime.UtcNow;
+
+        /// <summary>
         /// The buried blocks found to hold no vault event, each with what it was found empty against: its hash, the newest
         /// block that made a key row, and the block of the last Bitcoin report applied. Only those can give an empty block
         /// an event: an output counts when a key row watches its script, an input when it spends a coin that is recorded
@@ -90,6 +108,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The VFX block the stamps last seen were written by (height and hash): if it is no longer on the chain, the state was rebuilt.</summary>
         private long _anchorHeight = -1;
         private string? _anchorHash;
+        /// <summary>Blocks the sweep stepped over while their backfill was still owed or they were not fetched; tried again in turn once it is through.</summary>
+        private readonly SortedSet<long> _setAside = new();
+        private long _waitingAt = -1;
+        private DateTime _waitingSince;
+        private int _revisit;
 
         /// <summary>
         /// Where the backfill sweep's position is kept between runs of the process (a file of this node's own, not chain
@@ -102,14 +125,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private DateTime _positionFailureLogged = DateTime.MinValue;
         /// <summary>How many times a failure to save the position was logged.</summary>
         internal int PositionFailuresLogged { get; private set; }
+        /// <summary>Why the sweep's position could not be saved, while it cannot (shown in the report service's status); null otherwise.</summary>
+        public string? PositionProblem { get; private set; }
 
         public BtcReportPlanner(Func<string?>? positionFile = null)
         {
             _positionFile = positionFile;
         }
 
-        /// <summary>The sweep's position and the state it was reached against, as one line.</summary>
-        private string PositionLine() => $"1 {_sweepFrom} {_sweepScripts} {_sweepCoins} {_anchorHeight} {_anchorHash ?? "-"}";
+        /// <summary>The sweep's position, the state it was reached against, and the blocks set aside, as one line.</summary>
+        private string PositionLine() =>
+            $"2 {_sweepFrom} {_sweepScripts} {_sweepCoins} {_anchorHeight} {_anchorHash ?? "-"} {(_setAside.Count == 0 ? "-" : string.Join(",", _setAside))}";
 
         /// <summary>
         /// Takes up the sweep where the last process left it. What was saved is then judged like a memo this process
@@ -122,11 +148,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try
             {
                 var path = _positionFile?.Invoke();
-                if (path == null || !File.Exists(path) || new FileInfo(path).Length > 512) return;
+                if (path == null || !File.Exists(path) || new FileInfo(path).Length > 8192) return;
                 var parts = File.ReadAllText(path).Trim().Split(' ');
-                if (parts.Length != 6 || parts[0] != "1") return;
+                // Version 1 (an earlier build): no blocks set aside.
+                if (!(parts.Length == 6 && parts[0] == "1") && !(parts.Length == 7 && parts[0] == "2")) return;
                 if (!long.TryParse(parts[1], out var from) || !long.TryParse(parts[2], out var scripts) || !long.TryParse(parts[3], out var coins)
                     || !long.TryParse(parts[4], out var anchorHeight) || from < 0 || scripts < 0 || coins < 0 || anchorHeight < 0) return;
+                var setAside = new List<long>();
+                if (parts.Length == 7 && parts[6] != "-")
+                    foreach (var text in parts[6].Split(','))
+                    {
+                        if (!long.TryParse(text, out var height) || height < 0) return;
+                        setAside.Add(height);
+                    }
+                if (setAside.Count > MaxSetAside) return;
+                _setAside.UnionWith(setAside);
                 _sweepFrom = from;
                 _sweepScripts = scripts;
                 _sweepCoins = coins;
@@ -148,9 +184,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 File.WriteAllText(path + ".new", line);
                 File.Move(path + ".new", path, overwrite: true);
                 _positionWritten = line;
+                PositionProblem = null;
             }
             catch (Exception ex)
             {
+                PositionProblem = $"the backfill sweep's position cannot be saved ({ex.Message}); a restart now may not offer a backfill still owed";
                 // Said, at most once an hour: while it lasts, a restart looks back the fixed distance only.
                 if (DateTime.UtcNow - _positionFailureLogged < TimeSpan.FromHours(1)) return;
                 _positionFailureLogged = DateTime.UtcNow;
@@ -256,7 +294,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             // ── 3a. Something unrecorded in a block already reported ────────────────────────────────────────
-            PlanBackfill(plan, view, meta, epoch, scripts, coins, reported, db);
+            PlanBackfill(plan, view, meta, epoch, tipHeight, scripts, coins, reported, db);
             WritePosition();
 
             // ── 3b. The first buried block above the events-through height with a vault event ───────────────
@@ -372,7 +410,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// spend may sit in a later reported block). A block that is no longer held is queued and the sweep goes on
         /// from it next time; it never holds up the forward report.
         /// </summary>
-        private void PlanBackfill(BtcPlan plan, IBtcChainView view, AttestationMetaRow meta, long epoch, long scripts, long coins, long reported, LiteDatabase db)
+        private void PlanBackfill(BtcPlan plan, IBtcChainView view, AttestationMetaRow meta, long epoch, long tipHeight, long scripts, long coins, long reported, LiteDatabase db)
         {
             var floor = Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - SweepBack);
             if (_sweepFrom < 0)
@@ -385,6 +423,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var reach = Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - ServedBlocks + 1);
                 foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.WatchFromBitcoinHeight >= reach && x.WatchFromBitcoinHeight < floor))
                     _sweepFrom = Math.Min(_sweepFrom, row.WatchFromBitcoinHeight);
+                // And a key recorded lately from its first watched block, however far back: a start with no saved position
+                // (the first on a build that keeps one, a new data folder, a save that failed) is where a backfill owed to it
+                // was otherwise lost.
+                var since = tipHeight - RecentKeyVfxBlocks;
+                foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.CreatedAtVfxHeight > since && x.WatchFromBitcoinHeight < floor))
+                    _sweepFrom = Math.Min(_sweepFrom, Math.Max(row.WatchFromBitcoinHeight, meta.CheckpointHeight + 1));
             }
             else
             {
@@ -411,16 +455,65 @@ namespace VerifiedXCore.Bitcoin.Attestation
             while (_sweepFrom <= meta.EventsThroughHeight)
             {
                 var block = view.BlockAt(_sweepFrom);
-                if (block == null) return;
-                foreach (var vault in BtcBlockScanner.VaultsWithUnrecordedEvents(block, _sweepFrom, db))
+                var owed = block == null ? null : Owed(block, _sweepFrom, epoch, db);
+                if (block != null && owed == null)
                 {
-                    var report = BtcBlockScanner.BuildBackfill(block, _sweepFrom, vault, epoch, db).FirstOrDefault();
-                    if (report == null) continue;
-                    plan.With(BtcPlannedReport.Backfill, report);
+                    _sweepFrom++;
+                    continue;
+                }
+                // Waiting on this block: it is not fetched yet, or its backfill is offered and not reported yet. Past
+                // StepOverAfter it is set aside and the sweep goes on, so a backfill that cannot gather enough signatures
+                // (or a block no peer serves) does not hold up the ones after it.
+                if (StillWaiting(_sweepFrom) || _setAside.Count >= MaxSetAside)
+                {
+                    if (owed != null) plan.With(BtcPlannedReport.Backfill, owed);
                     return;
                 }
+                _setAside.Add(_sweepFrom);
                 _sweepFrom++;
             }
+
+            // Through: the blocks set aside are tried again, in turn, each for StepOverAfter at a time.
+            while (_setAside.Count > 0)
+            {
+                var height = _setAside.ElementAt(_revisit % _setAside.Count);
+                var block = height > meta.EventsThroughHeight ? null : view.BlockAt(height);
+                var owed = block == null ? null : Owed(block, height, epoch, db);
+                if (height > meta.EventsThroughHeight || (block != null && owed == null))
+                {
+                    _setAside.Remove(height);           // swept by now, or above the events-through height after a rewind
+                    continue;
+                }
+                if (StillWaiting(height))
+                {
+                    if (owed != null) plan.With(BtcPlannedReport.Backfill, owed);
+                    return;
+                }
+                _revisit++;
+                if (_revisit % _setAside.Count == 0) return; // each had its turn this round
+            }
+        }
+
+        /// <summary>The first backfill owed in a reported block; null when the block holds nothing unrecorded.</summary>
+        private static BtcReport? Owed(NBitcoin.Block block, long height, long epoch, LiteDatabase db)
+        {
+            foreach (var vault in BtcBlockScanner.VaultsWithUnrecordedEvents(block, height, db))
+                if (BtcBlockScanner.BuildBackfill(block, height, vault, epoch, db).FirstOrDefault() is { } report)
+                    return report;
+            return null;
+        }
+
+        /// <summary>Whether the sweep has waited on <paramref name="height"/> for less than <see cref="StepOverAfter"/> (it starts waiting now if it was on another).</summary>
+        private bool StillWaiting(long height)
+        {
+            if (_waitingAt != height)
+            {
+                _waitingAt = height;
+                _waitingSince = Now();
+            }
+            if (Now() - _waitingSince < StepOverAfter) return true;
+            _waitingAt = -1;
+            return false;
         }
 
         private static List<string>? Hexes(IBtcChainView view, long from, long to)
