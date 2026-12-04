@@ -1568,8 +1568,8 @@ namespace VerifiedXCore.Controllers
         /// <summary>A rung's member asks for this validator's signature on the rung its own chain gives. A read: the record is public, and the answer names the rule that refused.</summary>
         [HttpGet]
         [Route("GetElectionSignature/{height}/{rung}")]
-        public ActionResult<string> GetElectionSignature(long height, int rung) =>
-            Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung)));
+        public ActionResult<string> GetElectionSignature(long height, int rung, [FromQuery] string? replaced = null) =>
+            Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, replaced)));
 
         /// <summary>A caster's certified tip. The acknowledgement says this validator verified it and does not sign an election against it.</summary>
         [HttpPost]
