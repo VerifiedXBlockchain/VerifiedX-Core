@@ -80,7 +80,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(401, Globals.CustomTestNetRulesHeight);
             // Rules added after Marigold was already running start at CustomTestNetInputRulesHeight instead (a past
             // height would judge blocks produced under the old rules); every other rule is active by 401.
-            var addedWhileRunning = new[] { nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight), nameof(Globals.ReplacementRealSizeHeight), nameof(Globals.CertificateCheckBoundHeight), nameof(Globals.RetiredKeyHealthHeight), nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.DownloadCertificateHeight), nameof(Globals.VreeRungReplaceHeight), nameof(Globals.RewindMustDivergeHeight), nameof(Globals.ExitReopenFromVoidingBlockHeight), nameof(Globals.BtcTxMoneyRangeHeight), nameof(Globals.BtcHeaderLimitsHeight), nameof(Globals.FreezeRecreatedCoinHeight), nameof(Globals.ShownPaymentHoldsItsCoinsHeight) };
+            var addedWhileRunning = new[] { nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight), nameof(Globals.ReplacementRealSizeHeight), nameof(Globals.CertificateCheckBoundHeight), nameof(Globals.RetiredKeyHealthHeight), nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.DownloadCertificateHeight), nameof(Globals.VreeRungReplaceHeight), nameof(Globals.RewindMustDivergeHeight), nameof(Globals.ExitReopenFromVoidingBlockHeight), nameof(Globals.BtcTxMoneyRangeHeight), nameof(Globals.BtcHeaderLimitsHeight), nameof(Globals.FreezeRecreatedCoinHeight), nameof(Globals.ShownPaymentHoldsItsCoinsHeight), nameof(Globals.RekeyEligibleBeforeBlockHeight) };
             var late = RuleHeights()
                 .Where(f => !addedWhileRunning.Contains(f.Name))
                 .Select(f => (f.Name, Value: (long)f.GetValue(null)!))
@@ -142,6 +142,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.CustomTestNetDecemberLateRulesHeight, Globals.BtcHeaderLimitsHeight);
             Assert.Equal(Globals.CustomTestNetDecemberLateRulesHeight, Globals.FreezeRecreatedCoinHeight);
             Assert.Equal(Globals.CustomTestNetDecemberLateRulesHeight, Globals.ShownPaymentHoldsItsCoinsHeight);
+            Assert.Equal(Globals.CustomTestNetDecemberLateRulesHeight, Globals.RekeyEligibleBeforeBlockHeight);
             Assert.True(Globals.CustomTestNetDecemberLateRulesHeight > Globals.CustomTestNetDecemberRulesHeight, "the attestation batch's rules start after Marigold passed the December rules");
             Assert.Equal(Globals.CustomTestNetDecemberRulesHeight, Globals.BridgeVaultKeyFloorHeight);
             Assert.True(Globals.CustomTestNetInputRulesHeight > Globals.CustomTestNetRulesHeight, "rules added while Marigold runs start after its tip, not at 401");
@@ -194,6 +195,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(long.MaxValue, Globals.BtcHeaderLimitsHeight);
             Assert.Equal(long.MaxValue, Globals.FreezeRecreatedCoinHeight);
             Assert.Equal(long.MaxValue, Globals.ShownPaymentHoldsItsCoinsHeight);
+            Assert.Equal(long.MaxValue, Globals.RekeyEligibleBeforeBlockHeight);
             Assert.Equal(long.MaxValue, Globals.BridgeVaultKeyFloorHeight);
             Assert.Equal(long.MaxValue, Globals.BaseCasterCatchUpHeight);
             Assert.Equal(long.MaxValue, Globals.MembershipChainHeight);
@@ -239,6 +241,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(long.MaxValue, Globals.BtcHeaderLimitsHeight);
             Assert.Equal(long.MaxValue, Globals.FreezeRecreatedCoinHeight);
             Assert.Equal(long.MaxValue, Globals.ShownPaymentHoldsItsCoinsHeight);
+            Assert.Equal(long.MaxValue, Globals.RekeyEligibleBeforeBlockHeight);
             Assert.Equal(long.MaxValue, Globals.BridgeVaultKeyFloorHeight);
             Assert.Equal(266_400L, Globals.BaseCasterCatchUpHeight);
         }

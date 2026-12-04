@@ -68,6 +68,7 @@ namespace VerifiedXCore
             Globals.BtcHeaderLimitsHeight = Globals.IsTestNet ? Globals.BtcHeaderLimitsTestnetHeight : Globals.BtcHeaderLimitsHeight;
             Globals.FreezeRecreatedCoinHeight = Globals.IsTestNet ? Globals.FreezeRecreatedCoinTestnetHeight : Globals.FreezeRecreatedCoinHeight;
             Globals.ShownPaymentHoldsItsCoinsHeight = Globals.IsTestNet ? Globals.ShownPaymentHoldsItsCoinsTestnetHeight : Globals.ShownPaymentHoldsItsCoinsHeight;
+            Globals.RekeyEligibleBeforeBlockHeight = Globals.IsTestNet ? Globals.RekeyEligibleBeforeBlockTestnetHeight : Globals.RekeyEligibleBeforeBlockHeight;
             Globals.CertificateCheckBoundHeight = Globals.IsTestNet ? Globals.CertificateCheckBoundTestnetHeight : Globals.CertificateCheckBoundHeight;
             Globals.RetiredKeyHealthHeight = Globals.IsTestNet ? Globals.RetiredKeyHealthTestnetHeight : Globals.RetiredKeyHealthHeight;
             Globals.DataEdgeWhitespaceHeight = Globals.IsTestNet ? Globals.DataEdgeWhitespaceTestnetHeight : Globals.DataEdgeWhitespaceHeight;
@@ -298,6 +299,7 @@ namespace VerifiedXCore
             Globals.BtcHeaderLimitsHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.FreezeRecreatedCoinHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.ShownPaymentHoldsItsCoinsHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.RekeyEligibleBeforeBlockHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.CertificateCheckBoundHeight = CustomTestNetDecemberRulesHeight;
             Globals.RetiredKeyHealthHeight = CustomTestNetDecemberRulesHeight;
             Globals.DataEdgeWhitespaceHeight = CustomTestNetDecemberRulesHeight;

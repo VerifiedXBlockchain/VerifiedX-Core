@@ -367,8 +367,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             };
             // ... except that the attestations name this vault (a creation's proof, or another vault's, is not this re-key's),
             // the threshold is the one every re-key uses, and two thirds of the eligible validators suffice.
+            // From RekeyEligibleBeforeBlockHeight the participants are judged as the block before left the bonds: block
+            // validation reads that state and apply reads it after the block's earlier transactions, and a participant's
+            // exit placed before the re-key in the same block made apply skip a re-key validation had accepted.
+            var eligibleBefore = vfxHeight >= Globals.RekeyEligibleBeforeBlockHeight;
             var ceremonyError = FrostDkgAttestation.Validate(feature, keyUid, proof.Owner ?? "",
-                () => VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
+                () => eligibleBefore
+                    ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
+                    : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
                 rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight));
             if (ceremonyError != null) return ceremonyError;
 
