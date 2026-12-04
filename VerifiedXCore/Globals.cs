@@ -766,6 +766,15 @@ namespace VerifiedXCore
         public const long RewindMustDivergeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a voided exit part's burial wait starts at the block of the report part that voided it: while a report
+        /// split in several parts is applied, the pending block (BtcWithdrawals.VoidExitPart). The events-through height read before
+        /// moves only with the last part, so the wait could start up to a whole wait early and the part be paid twice after a reorg.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitReopenFromVoidingBlockHeight = long.MaxValue;
+        public const long ExitReopenFromVoidingBlockTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reported transaction must pass Bitcoin's own transaction rules (BtcTxRules: each output and the outputs
         /// together at most 21 million BTC, no coin spent twice), and a report may not take a vault's held total past 21 million BTC. A
         /// report proves a transaction is in a buried block, not that the block is valid: an invalid one could credit any amount.
