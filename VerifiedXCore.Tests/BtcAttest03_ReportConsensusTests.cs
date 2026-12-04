@@ -109,6 +109,54 @@ namespace VerifiedXCore.Tests
 
         // ── Deposits and spends ─────────────────────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// A report proves a transaction is in a buried block, not that the block is valid. A block with real work and a
+        /// transaction Bitcoin refuses on its own could pay a vault any amount, and the vault's total could pass what a
+        /// long holds. From BtcTxMoneyRangeHeight a reported transaction must pass Bitcoin's own transaction rules, and no
+        /// vault may hold more than 21 million BTC; the light client does not hold such a block, so it is never reported.
+        /// </summary>
+        [Fact]
+        public async Task ATransactionBitcoinRefusesOnItsOwn_CreditsNothing_AndNoVaultHoldsMoreThanCanExist()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var prior = Globals.BtcTxMoneyRangeHeight;
+            try
+            {
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+                var tooMuch = _btc.Mine(Pay(vault.Script, BtcTxRules.MaxMoney + 1));
+                var together = _btc.Mine(Pay(null, (vault.Script, BtcTxRules.MaxMoney), (Elsewhere(), 1)));
+                var spentTwice = new OutPoint(new uint256(RandomUtils.GetBytes(32)), 0);
+                var twice = _btc.Mine(Pay(new[] { spentTwice, spentTwice }, (vault.Script, 50_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+
+                await Refused(Signed(Forward(tooMuch)), H1 + 2, "is not valid Bitcoin: an output pays more than");
+                await Refused(Signed(Forward(together)), H1 + 2, "is not valid Bitcoin: the outputs together pay more than");
+                await Refused(Signed(Forward(twice)), H1 + 2, "is not valid Bitcoin: the transaction spends one coin twice");
+                Assert.False((await TransactionValidatorService.VerifyTX(Signed(Forward(tooMuch)))).Item1);
+                // The light client does not hold these blocks, so no validator builds their reports.
+                foreach (var block in new[] { tooMuch, together, twice })
+                    Assert.Contains("is not valid Bitcoin", VerifiedXCore.Bitcoin.Attestation.Net.BtcBlockCheck.Verify(_btc.Block(block), _btc.Header(block), Network.Main));
+                Assert.Equal(0, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                // Below the height, judged as before: the amount was credited as it came.
+                Globals.BtcTxMoneyRangeHeight = H1 + 3;
+                await Accepted(Signed(Forward(tooMuch)), H1 + 2);
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+
+                // Every coin within the rules, but together more than can exist in one vault.
+                var all = _btc.Mine(Pay(vault.Script, BtcTxRules.MaxMoney));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 2, Signed(Forward(all)));
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+                var oneMore = _btc.Mine(Pay(vault.Script, 1));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Refused(Signed(Forward(oneMore)), H1 + 3, $"would hold more than {BtcTxRules.MaxMoney} satoshis");
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+            }
+            finally { Globals.BtcTxMoneyRangeHeight = prior; }
+        }
+
         [Fact]
         public async Task ADeposit_IsCounted_OnceItsBlockIsProvenAndBuried()
         {

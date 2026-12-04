@@ -294,6 +294,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var inclusion = BtcTxInclusion.Verify(blockHeader, ev.TxHex, ev.Position, ev.Branch, depth, out var tx, out var id);
                 if (inclusion != null) return BtcReportOutcome.Fail($"event at position {ev.Position}: {inclusion}");
                 var txid = id!;
+                // A transaction Bitcoin refuses on its own sits only in a block Bitcoin refuses, however much work is on it.
+                if (vfxHeight >= Globals.BtcTxMoneyRangeHeight && BtcTxRules.Refusal(tx!) is { } refused)
+                    return BtcReportOutcome.Fail($"transaction {txid} is not valid Bitcoin: {refused}");
                 var isCoinbase = tx!.IsCoinBase;
                 if (isCoinbase != (ev.Position == 0)) return BtcReportOutcome.Fail("only the transaction at position 0 is a coinbase");
                 var spends = isCoinbase ? new List<string>() : tx.Inputs.Select(i => BtcAttestStore.OutpointKey(i.PrevOut.Hash.ToString(), i.PrevOut.N)).ToList();
@@ -303,6 +306,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (added == 0)
                     return BtcReportOutcome.Fail($"transaction {txid} touches no vault coin{(scopedVault != null ? " of " + scopedVault.SmartContractUID : "")}; a report carries only transactions that do");
             }
+
+            // No vault holds more than can exist: its totals stay within a long, and no credit is unbounded.
+            if (vfxHeight >= Globals.BtcTxMoneyRangeHeight)
+                foreach (var credited in effects.Where(e => !e.IsSpend && !e.IsFreeze).GroupBy(e => e.SmartContractUID, StringComparer.Ordinal))
+                {
+                    var room = BtcTxRules.MaxMoney - BtcAttestStore.Total(credited.Key, db).HeldSats;
+                    foreach (var coin in credited)
+                    {
+                        room -= coin.Sats; // a coin is never above MaxMoney here, and room stops at the first below zero
+                        if (room < 0) return BtcReportOutcome.Fail($"vault {credited.Key} would hold more than {BtcTxRules.MaxMoney} satoshis");
+                    }
+                }
 
             return new BtcReportOutcome
             {

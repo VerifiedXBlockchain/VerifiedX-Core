@@ -757,6 +757,15 @@ namespace VerifiedXCore
         public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a reported transaction must pass Bitcoin's own transaction rules (BtcTxRules: each output and the outputs
+        /// together at most 21 million BTC, no coin spent twice), and a report may not take a vault's held total past 21 million BTC. A
+        /// report proves a transaction is in a buried block, not that the block is valid: an invalid one could credit any amount.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BtcTxMoneyRangeHeight = long.MaxValue;
+        public const long BtcTxMoneyRangeTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

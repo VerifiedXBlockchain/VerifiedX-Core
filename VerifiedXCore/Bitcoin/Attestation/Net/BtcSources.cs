@@ -65,6 +65,8 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                 if (i > 0 && tx.IsCoinBase) return "the block has a second coinbase transaction";
                 var id = tx.GetHash().ToString();
                 if (!seen.Add(id)) return "the block repeats a transaction";
+                // A block Bitcoin refuses is not held, so it is never reported: the chain would refuse the report.
+                if (BtcTxRules.Refusal(tx) is { } refused) return $"transaction {id} is not valid Bitcoin: {refused}";
                 ids.Add(id);
             }
             if (!string.Equals(BtcMerkle.RootOf(ids), header.MerkleRoot, StringComparison.Ordinal))

@@ -62,6 +62,7 @@ namespace VerifiedXCore
             Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
             Globals.VreeRungReplaceHeight = Globals.IsTestNet ? Globals.VreeRungReplaceTestnetHeight : Globals.VreeRungReplaceHeight;
+            Globals.BtcTxMoneyRangeHeight = Globals.IsTestNet ? Globals.BtcTxMoneyRangeTestnetHeight : Globals.BtcTxMoneyRangeHeight;
             Globals.CertificateCheckBoundHeight = Globals.IsTestNet ? Globals.CertificateCheckBoundTestnetHeight : Globals.CertificateCheckBoundHeight;
             Globals.RetiredKeyHealthHeight = Globals.IsTestNet ? Globals.RetiredKeyHealthTestnetHeight : Globals.RetiredKeyHealthHeight;
             Globals.DataEdgeWhitespaceHeight = Globals.IsTestNet ? Globals.DataEdgeWhitespaceTestnetHeight : Globals.DataEdgeWhitespaceHeight;
@@ -165,6 +166,14 @@ namespace VerifiedXCore
         /// Marigold's tip at 51,143, room to upgrade every Marigold node first.
         /// </summary>
         public const long CustomTestNetDecemberRulesHeight = 60_000;
+
+        /// <summary>
+        /// Marigold's height for the rules of the Bitcoin attestation batch of December 2026: above its tip on the day they
+        /// merge (Marigold passed CustomTestNetDecemberRulesHeight with them still open), so no block mined before the nodes
+        /// ran them is judged by them. Set on 2026-12-04: Marigold's tip was 59,456 late on 2026-12-03 and moves about 5,000 a
+        /// day; checked against the tip on merge day.
+        /// </summary>
+        public const long CustomTestNetDecemberLateRulesHeight = 80_000;
 
         /// <summary>
         /// <see cref="BaseCasterCatchUpHeight"/> on the live testnet: unset until the release that carries it, then the first
@@ -278,6 +287,7 @@ namespace VerifiedXCore
             Globals.ReplacementRealSizeHeight = CustomTestNetDecemberRulesHeight;
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
             Globals.VreeRungReplaceHeight = CustomTestNetDecemberRulesHeight;
+            Globals.BtcTxMoneyRangeHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.CertificateCheckBoundHeight = CustomTestNetDecemberRulesHeight;
             Globals.RetiredKeyHealthHeight = CustomTestNetDecemberRulesHeight;
             Globals.DataEdgeWhitespaceHeight = CustomTestNetDecemberRulesHeight;
