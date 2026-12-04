@@ -93,6 +93,14 @@ namespace VerifiedXCore.Tests
                     return (r.StatusCode, await r.Content.ReadAsStringAsync());
                 }
 
+                // The pin alone gone (the request row still there): the pin check refuses, before the nonce is used.
+                BtcAttestStore.Db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Delete(BtcWithdrawals.RefOf(request.Hash, vault.Uid));
+                Assert.NotNull(VBTCWithdrawalRequest.GetByTransactionHash(request.Hash, vault.Uid));
+                var unpinned = await Round2();
+                Assert.True(unpinned.Code == System.Net.HttpStatusCode.Conflict, unpinned.Body);
+                Assert.Contains("not recorded for the vault in state", unpinned.Body);
+                Assert.False(FrostSessionStorage.SigningSessions[sessionId].NonceConsumed);
+
                 RewindAway(request.Hash, vault.Uid);
                 var refused = await Round2();
                 Assert.True(refused.Code == System.Net.HttpStatusCode.Conflict, refused.Body);
