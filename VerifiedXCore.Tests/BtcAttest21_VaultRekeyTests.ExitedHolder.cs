@@ -236,5 +236,34 @@ namespace VerifiedXCore.Tests
                 FrostHolderIdentity.ForgetForTests(onDisk: true);
             }
         }
+
+        [Fact]
+        public async Task TheEndpointTable_StaysWithinItsCap_KeepingHoldersOfKeysWithCoinsLongest()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 100_000);
+            var prior = FrostHolderEndpoints.MaxKept;
+            FrostHolderIdentity.ForgetForTests();
+            try
+            {
+                var strangers = new[] { NewKey(), NewKey() };
+                FrostHolderEndpoints.Note(strangers.Select(v => new VBTCValidator { ValidatorAddress = v.Address, IPAddress = "10.0.9.9" }));
+                FrostHolderEndpoints.Note(Signers.Select(v => new VBTCValidator { ValidatorAddress = v.Address, IPAddress = "10.0.0.1" }));
+                Assert.Equal(6, FrostHolderEndpoints.OfInactive(Signers.Concat(strangers).Select(v => v.Address), new List<VBTCValidator>()).Count);
+
+                // Over the cap: the addresses that hold nothing go first, though they were noted first.
+                FrostHolderEndpoints.MaxKept = Signers.Count;
+                FrostHolderEndpoints.Note(new List<VBTCValidator>());
+                var kept = FrostHolderEndpoints.OfInactive(Signers.Concat(strangers).Select(v => v.Address), new List<VBTCValidator>()).Select(v => v.ValidatorAddress).ToList();
+                Assert.Equal(Signers.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal), kept.OrderBy(a => a, StringComparer.Ordinal));
+
+                // And the cap holds whoever is left.
+                FrostHolderEndpoints.MaxKept = 2;
+                FrostHolderEndpoints.Note(new List<VBTCValidator>());
+                Assert.Equal(2, FrostHolderEndpoints.OfInactive(Signers.Select(v => v.Address), new List<VBTCValidator>()).Count);
+            }
+            finally { FrostHolderEndpoints.MaxKept = prior; FrostHolderIdentity.ForgetForTests(); }
+        }
     }
 }

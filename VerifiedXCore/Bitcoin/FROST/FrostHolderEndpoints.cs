@@ -9,14 +9,17 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// still has to sign for its keys while they hold coins, but it leaves the active set, and the in-memory list of
     /// validators drops it within hours: leaders then had no address to ask it at, and a replaced key whose holders had
     /// mostly exited could not be signed for. Active holders are noted every few minutes and whenever they are asked to
-    /// sign, and past the cap entries of addresses that hold no share of a recorded key go first. Local to the node:
+    /// sign; past the cap, holders of keys that hold coins are kept longest. Local to the node:
     /// nothing on chain reads it.
     /// </summary>
     public static class FrostHolderEndpoints
     {
         public const string Collection = "rsrv_frost_holder_endpoints";
-        /// <summary>Entries kept at most; past it, those of addresses that hold no share of a recorded key are dropped first.</summary>
-        public const int MaxKept = 5_000;
+        /// <summary>
+        /// Entries kept at most. Past it the oldest are dropped: first those of addresses that hold no share of a recorded
+        /// key, then those whose keys hold no coins, then the rest.
+        /// </summary>
+        public static int MaxKept { get; internal set; } = 5_000;
 
         public sealed class Endpoint
         {
@@ -43,9 +46,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (known != null && known.IPAddress == v.IPAddress && now - known.SeenAtUtc < TimeSpan.FromHours(1)) continue;
                 rows.Upsert(new Endpoint { Address = v.ValidatorAddress, IPAddress = v.IPAddress, SeenAtUtc = now });
             }
-            if (rows.Count() <= MaxKept) return;
+            var over = rows.Count() - MaxKept;
+            if (over <= 0) return;
+            // Kept first: holders of a key that still holds coins, then holders of any recorded key; the oldest go first
+            // within each. The table never stays above the cap.
+            var live = FrostHolderIdentity.LiveHolders();
             var holders = FrostHolderIdentity.RecordedHolders();
-            foreach (var stale in rows.FindAll().Where(e => !holders.Contains(e.Address)).OrderBy(e => e.SeenAtUtc).Take(rows.Count() - MaxKept).ToList())
+            foreach (var stale in rows.FindAll().OrderBy(e => live.Contains(e.Address) ? 2 : holders.Contains(e.Address) ? 1 : 0).ThenBy(e => e.SeenAtUtc).Take(over).ToList())
                 rows.Delete(stale.Address);
         }
 
