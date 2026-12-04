@@ -406,17 +406,19 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        /// <summary>The ids this node holds shares under, read without opening any share.</summary>
-        internal static List<string> HeldContractUids()
+        /// <summary>The ids this node holds shares under, each with when its newest share there was made, read without opening any share.</summary>
+        internal static List<(string Uid, long CreatedTimestamp)> HeldContractUids()
         {
             try
             {
-                return GetDb().FindAll().Select(r => r.SmartContractUID).Where(u => !string.IsNullOrEmpty(u)).Distinct(StringComparer.Ordinal).ToList();
+                return GetDb().FindAll().Where(r => !string.IsNullOrEmpty(r.SmartContractUID))
+                    .GroupBy(r => r.SmartContractUID, StringComparer.Ordinal)
+                    .Select(g => (g.Key, g.Max(r => r.CreatedTimestamp))).ToList();
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Failed to list FROST key package ids: {ex.Message}", "FrostValidatorKeyStore.HeldContractUids");
-                return new List<string>();
+                return new List<(string, long)>();
             }
         }
 

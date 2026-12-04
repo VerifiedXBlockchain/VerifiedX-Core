@@ -227,6 +227,89 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A share saved and its vault minted between two looks was never seen without its vault: it is sent again at the
+        /// next look all the same, since it was saved after the look before, and once only.
+        /// </summary>
+        [Fact]
+        public async Task A_share_saved_and_minted_between_two_looks_is_sent_again_at_the_next_one()
+        {
+            var priorFrost = Globals.IsFrostValidator;
+            Globals.IsFrostValidator = true;
+            FrostKeyBackupService.ResetAwaitingVaultForTests();
+            try
+            {
+                Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                var share = Share("vault-minted-fast:1", _me, HolderA, HolderB);
+                share.CreatedTimestamp = TimeUtil.GetTime();
+                Assert.True(FrostValidatorKeyStore.SaveKeyPackage(share));
+                await Until(() => _peers.SentTo().Length >= 2);
+                await Task.Delay(300);
+                Mint(share.SmartContractUID, _me, HolderA, HolderB);
+                lock (_peers.Stored) _peers.Stored.Clear();
+
+                Assert.Equal(1, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                Assert.Equal(new[] { HolderA, HolderB }, _peers.SentTo());
+
+                lock (_peers.Stored) _peers.Stored.Clear();
+                Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                Assert.Empty(_peers.SentTo());
+            }
+            finally
+            {
+                Globals.IsFrostValidator = priorFrost;
+                FrostKeyBackupService.ResetAwaitingVaultForTests();
+            }
+        }
+
+        /// <summary>
+        /// A look that reaches none of the vault's other holders (none of them active) sends nothing, and the share stays
+        /// owed: once a holder is back, the next look sends it there.
+        /// </summary>
+        [Fact]
+        public async Task A_share_whose_holders_are_all_away_when_its_vault_is_minted_is_sent_when_one_is_back()
+        {
+            const string HolderC = "xS3CHolderC00000000000000000000000";
+            var priorFrost = Globals.IsFrostValidator;
+            Globals.IsFrostValidator = true;
+            FrostKeyBackupService.ResetAwaitingVaultForTests();
+            try
+            {
+                var share = Share("vault-holders-away:1", _me, HolderC);
+                Assert.True(FrostValidatorKeyStore.SaveKeyPackage(share));
+                await Task.Delay(300);
+                Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                Mint(share.SmartContractUID, _me, HolderC);
+                lock (_peers.Stored) _peers.Stored.Clear();
+
+                Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                Assert.Empty(_peers.SentTo());
+
+                // Holder C registers: the next look sends it the backup.
+                var ip = "10.0.8.9";
+                _addressOfIp[ip] = HolderC;
+                var next = new Block { Height = 61, Hash = "h61-" + Guid.NewGuid().ToString("N"), Transactions = new List<VfxTx>
+                {
+                    new()
+                    {
+                        TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = HolderC, ToAddress = HolderC, Hash = "reg-c",
+                        Data = JsonConvert.SerializeObject(new { ValidatorAddress = HolderC, IPAddress = ip, FrostPublicKey = _pub, IsS3C = true }),
+                    },
+                } };
+                BlockchainData.GetBlocks().InsertSafe(next);
+                Globals.LastBlock = next;
+                VBTCValidatorRegistry.InvalidateCache();
+
+                Assert.Equal(1, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+                Assert.Equal(new[] { HolderC }, _peers.SentTo());
+            }
+            finally
+            {
+                Globals.IsFrostValidator = priorFrost;
+                FrostKeyBackupService.ResetAwaitingVaultForTests();
+            }
+        }
+
         // ---- a peer ----
 
         /// <summary>A store request from the owner for <paramref name="contract"/>, at the real route of this node, which is <paramref name="peer"/>.</summary>
