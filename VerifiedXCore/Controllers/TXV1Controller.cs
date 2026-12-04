@@ -1132,6 +1132,14 @@ namespace VerifiedXCore.Controllers
                     var result = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
                     if (result.Item1 == true)
                     {
+                        // A bridge lock sent raw is held to what this node asks of one it makes itself: Base's signers can mint it.
+                        if (transaction.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK
+                            && await VerifiedXCore.Bitcoin.Services.BaseMintReadiness.RefusalAsync() is { } cannotMint)
+                        {
+                            VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // refused: claims nothing
+                            return JsonConvert.SerializeObject(new { Result = "Fail", Message = cannotMint });
+                        }
+
                         // The node rates the transaction itself; a rating supplied by the caller is ignored.
                         transaction.TransactionRating = await TransactionRatingService.GetTransactionRating(transaction);
                         if (transaction.TransactionRating == TransactionRating.F)
