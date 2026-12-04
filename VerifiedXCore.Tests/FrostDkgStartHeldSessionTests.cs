@@ -183,6 +183,46 @@ namespace VerifiedXCore.Tests
             Assert.True(session.IsAborted);
         }
 
+        /// <summary>
+        /// The room a start needs is judged as if the held session it replaces were gone, and that session is never the
+        /// one dropped to make room: a start refused for want of room leaves it as it was.
+        /// </summary>
+        [Fact]
+        public void TheRoomForAReplacingStart_NeitherCountsNorDropsTheHeldSession()
+        {
+            var now = TimeUtil.GetTime();
+            const string network = "203.0.113.0/24";
+            var chars = (int)(FrostSessionStorage.MAX_DKG_HELD_BYTES_PER_SOURCE * 3 / 16); // held as text, twice that in bytes: three eighths of the room each
+            DKGSession Session(long startedSecondsAgo) => new()
+            {
+                SessionId = $"room-{Guid.NewGuid():N}", SmartContractUID = "sc-room", LeaderAddress = "xOwner", SourceIp = network,
+                ParticipantAddresses = new List<string> { "x1", "x2" }, StartTimestamp = now - startedSecondsAgo, LastProgressTimestamp = now - startedSecondsAgo,
+                Round1SecretPackage = new string('s', chars), StartBodyHash = "unsigned",
+            };
+            var held = Session(FrostSessionStorage.DKG_UNPROGRESSED_SECONDS + 10); // idle: one that may be dropped for room
+            var underWay = Session(5);
+            var another = Session(5);
+            var replacement = Session(0);
+            replacement.SessionId = held.SessionId;
+            Assert.True(FrostSessionStorage.DkgMayBeDropped(held, now));
+            foreach (var kept in new[] { held, underWay }) { Assert.True(FrostSessionStorage.DKGSessions.TryAdd(kept.SessionId, kept)); _opened.Add(kept.SessionId); }
+
+            // With the held session counted there would be no room; it is not, and it stays.
+            Assert.Null(FrostSessionStorage.MakeRoomForDkgState(replacement, 0, now, out var room, starting: true, replaces: held));
+            room!.Dispose();
+            Assert.Same(held, FrostSessionStorage.DKGSessions[held.SessionId]);
+            Assert.False(held.IsAborted);
+
+            // The network's other ceremonies fill its room: the start is refused, and the held session is still there.
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(another.SessionId, another)); _opened.Add(another.SessionId);
+            Assert.Contains("Busy", FrostSessionStorage.MakeRoomForDkgState(replacement, 0, now, out var none, starting: true, replaces: held));
+            Assert.Null(none);
+            Assert.Same(held, FrostSessionStorage.DKGSessions[held.SessionId]);
+            Assert.False(held.IsAborted);
+            Assert.False(string.IsNullOrEmpty(held.Round1SecretPackage));
+            Assert.Equal(0, FrostSessionStorage.DkgReservedCount);
+        }
+
         [Fact]
         public void ASignedStart_ReplacesOnlyASessionItsOwnLeaderHolds()
         {

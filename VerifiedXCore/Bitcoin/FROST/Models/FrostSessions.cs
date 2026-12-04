@@ -371,9 +371,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             !held.LeaderSigned && !held.IsCompleted && !held.Reported && held.StartBodyHash != signedHash
             && !string.IsNullOrEmpty(leaderAddress) && string.Equals(held.LeaderAddress, leaderAddress, StringComparison.Ordinal);
 
-        /// <summary>Whether a session is held under this id that the signed start of this leader may replace.</summary>
-        public static bool HoldsSessionSignedStartReplaces(string sessionId, string signedHash, string? leaderAddress) =>
-            DKGSessions.TryGetValue(sessionId, out var held) && SignedStartReplaces(held, signedHash, leaderAddress);
+        /// <summary>The session held under this id that the signed start of this leader may replace, or null.</summary>
+        public static DKGSession? SessionSignedStartReplaces(string sessionId, string signedHash, string? leaderAddress) =>
+            DKGSessions.TryGetValue(sessionId, out var held) && SignedStartReplaces(held, signedHash, leaderAddress) ? held : null;
 
         /// <summary>
         /// The leader's signed start (<paramref name="signedHash"/>) replaces a session of the same id that a copy without the
@@ -666,9 +666,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// The room is taken here, under the same lock that judged it, and held by <paramref name="room"/> until the
         /// caller has kept what it was taken for: two requests at once cannot both be given the same room.
         /// <paramref name="starting"/>: the session is a start not yet kept; while its room is held its own state is
-        /// counted for every other request.
+        /// counted for every other request. <paramref name="replaces"/>: the held session this start takes the place of
+        /// once it is kept (<see cref="SignedStartReplaces"/>); what it holds is not counted against the start, and it is
+        /// not dropped here: a start that is refused leaves it as it was.
         /// </summary>
-        public static string? MakeRoomForDkgState(DKGSession session, long incomingBytes, long nowSeconds, out DkgRoom? room, bool starting = false)
+        public static string? MakeRoomForDkgState(DKGSession session, long incomingBytes, long nowSeconds, out DkgRoom? room, bool starting = false, DKGSession? replaces = null)
         {
             room = null;
             lock (DkgMemoryGate)
@@ -676,7 +678,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 bool SameSource(DKGSession s) => string.Equals(s.SourceIp, session.SourceIp, StringComparison.Ordinal);
                 long Reserved(DKGSession s) => DkgReserved.TryGetValue(s, out var r) ? r : 0;
                 var others = DKGSessions.Values.Concat(DkgStarting).Distinct(ReferenceEqualityComparer.Instance).Cast<DKGSession>()
-                    .Where(s => !ReferenceEquals(s, session)).ToList();
+                    .Where(s => !ReferenceEquals(s, session) && !ReferenceEquals(s, replaces)).ToList();
                 var held = others.ToDictionary(s => s, s => DkgHeldBytes(s) + Reserved(s));
                 var mine = DkgHeldBytes(session) + Reserved(session);
                 long OfSource() => mine + held.Where(h => SameSource(h.Key)).Sum(h => h.Value);

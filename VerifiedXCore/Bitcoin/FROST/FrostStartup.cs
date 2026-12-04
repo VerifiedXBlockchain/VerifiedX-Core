@@ -771,7 +771,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // same leader, if nothing has been done in it yet. Only noted here: the held session is given up once
                             // every check below has passed (the leader's signature, the contract, the leader's limits and this
                             // validator's own place), and until then this start is judged as if the held one were gone.
-                            var replacesHeld = leaderSignedStart && FrostSessionStorage.HoldsSessionSignedStartReplaces(request.SessionId, startBodyHash, request.LeaderAddress);
+                            var heldToReplace = leaderSignedStart ? FrostSessionStorage.SessionSignedStartReplaces(request.SessionId, startBodyHash, request.LeaderAddress) : null;
+                            var replacesHeld = heldToReplace != null;
                             IEnumerable<DKGSession> DkgSessionsBesideHeld() => replacesHeld
                                 ? FrostSessionStorage.DKGSessions.Values.Where(s => !string.Equals(s.SessionId, request.SessionId, StringComparison.Ordinal))
                                 : FrostSessionStorage.DKGSessions.Values;
@@ -977,8 +978,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // What this start keeps (its secret package and own commitment) is counted with every other
                             // ceremony's state before the session is kept: starts are ceremonies' state too, and a start
-                            // under way here is counted for any other start until this request ends.
-                            if (FrostSessionStorage.MakeRoomForDkgState(session, 0, dkgNow, out var startTaken, starting: true) is { } startRoom)
+                            // under way here is counted for any other start until this request ends. A held session this
+                            // start replaces is neither counted nor dropped to make that room.
+                            if (FrostSessionStorage.MakeRoomForDkgState(session, 0, dkgNow, out var startTaken, starting: true, replaces: heldToReplace) is { } startRoom)
                             {
                                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = startRoom }));
