@@ -203,7 +203,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long AtVfxHeight { get; set; }
         /// <summary>Validator addresses, ordinal order.</summary>
         public List<string> Addresses { get; set; } = new();
+        /// <summary>From <see cref="Globals.SignerEndorsementHeight"/>: eligible validators left out of this epoch's set for not taking part (<see cref="BtcSignerAttendance"/>).</summary>
+        public List<string>? Benched { get; set; }
+        /// <summary>The hashes of the reports and rewinds mined under this epoch's signatures.</summary>
+        public List<string>? MinedReports { get; set; }
+        /// <summary>The validators whose signatures those mined reports carried.</summary>
+        public List<string>? SignedMined { get; set; }
+        /// <summary>The reports its members (and benched validators) endorsed in their heartbeats, the newest few each.</summary>
+        public Dictionary<string, List<ReportEndorsementEntry>>? Endorsements { get; set; }
         public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>One endorsement a heartbeat carried: a report hash and the endorser's signature over it, a report signature.</summary>
+    public sealed class ReportEndorsementEntry
+    {
+        public string ReportHash { get; set; } = "";
+        public string Signature { get; set; } = "";
+        public long AtVfxHeight { get; set; }
     }
 
     public enum VaultWithdrawalState

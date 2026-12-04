@@ -829,6 +829,15 @@ namespace VerifiedXCore
         public const long SignerSetCapTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a Bitcoin report signer endorses, in its heartbeat, the report it signed last, and members that neither
+        /// signed a mined report nor endorsed a mined or majority-endorsed one sit out later epochs until they do, at most a third of the
+        /// eligible (BtcSignerAttendance). Seats kept by heartbeats alone could withhold, unseen, and a third of them stalled attestation.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SignerEndorsementHeight = long.MaxValue;
+        public const long SignerEndorsementTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a credited Bitcoin coin counts toward what its vault's owner can spend only once buried as deep as its
         /// block's credits ask (BtcDepositMaturity): the usual depth up to 10 BTC a block, then 12, 36 and 144 blocks, a coinbase 100.
         /// A deposit of any size was spendable after the usual depth, so a large one made a Bitcoin double spend worth more than it cost.

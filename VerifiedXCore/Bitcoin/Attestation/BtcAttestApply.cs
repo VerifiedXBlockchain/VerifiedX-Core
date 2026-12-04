@@ -98,9 +98,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Where(a => !string.IsNullOrEmpty(a))
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
+            // From SignerEndorsementHeight members that did not take part sit out (BtcSignerAttendance): judged before the
+            // seats are drawn, so a validator that signs keeps its chance of a seat.
+            List<string>? benched = null;
+            if (vfxHeight >= Globals.SignerEndorsementHeight)
+            {
+                benched = BtcSignerAttendance.Bench(BtcAttestRules.EpochOf(vfxHeight), addresses, db);
+                addresses = addresses.Except(benched, StringComparer.Ordinal).ToList();
+            }
             if (vfxHeight >= Globals.SignerSetCapHeight && addresses.Count > BtcAttestRules.MaxSignerSet)
                 addresses = DrawSeats(addresses, BtcAttestRules.MaxSignerSet, SeatSeed(vfxHeight));
-            BtcAttestStore.SaveSignerSet(new AttestationSignerSetRow { Epoch = BtcAttestRules.EpochOf(vfxHeight), AtVfxHeight = vfxHeight, Addresses = addresses }, db);
+            BtcAttestStore.SaveSignerSet(new AttestationSignerSetRow { Epoch = BtcAttestRules.EpochOf(vfxHeight), AtVfxHeight = vfxHeight, Addresses = addresses, Benched = benched }, db);
         }
 
         /// <summary>
@@ -281,6 +289,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             BtcAttestStore.SaveMeta(meta, db);
             // The coins have moved: settle what Bitcoin now shows, void what can no longer confirm, pin what was waiting.
+            BtcSignerAttendance.OnMined(report, outcome.ReportHash!, vfxHeight, db);
             BtcWithdrawals.OnCoinsChanged(outcome.Effects, tx!, vfxHeight, db);
             return outcome;
         }
@@ -308,6 +317,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // The events first, while the state still shows what they did.
             BtcWithdrawals.OnRewind(to, tx!, vfxHeight, db);
+            BtcSignerAttendance.OnMined(report, outcome.ReportHash!, vfxHeight, db);
 
             foreach (var (height, header) in outcome.NewHeaders)
                 BtcAttestStore.SaveHeader(height, header, vfxHeight, db);
