@@ -322,25 +322,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void InheritWaits(long bitcoinHeight, LiteDatabase? db)
         {
             var coins = (db ?? BtcAttestStore.Db).GetCollection<VaultCoinRow>(BtcAttestStore.Coins);
-            var made = coins.Find(c => c.CreatedInHeight == bitcoinHeight).Where(c => c.VaultMade && c.CreditedAtVfxHeight > 0).Select(c => c.Outpoint).ToList();
+            // The block's coins, read once: those it created, and those it spent grouped by the transaction and vault that spent them.
+            var rows = coins.Find(c => c.CreatedInHeight == bitcoinHeight).ToDictionary(c => c.Outpoint, StringComparer.Ordinal);
+            var made = rows.Values.Where(c => c.VaultMade && c.CreditedAtVfxHeight > 0).Select(c => c.Outpoint).OrderBy(o => o, StringComparer.Ordinal).ToList();
             if (made.Count == 0) return;
-            var spentHere = coins.Find(c => c.SpentInHeight == bitcoinHeight).Select(c => c.Outpoint).ToList();
+            var inputs = new Dictionary<(string Txid, string Vault), List<string>>();
+            foreach (var spent in coins.Find(c => c.SpentInHeight == bitcoinHeight))
+            {
+                rows[spent.Outpoint] = spent;
+                if (spent.SpentByTxid == null) continue;
+                var key = (spent.SpentByTxid, spent.SmartContractUID);
+                if (!inputs.TryGetValue(key, out var list)) inputs[key] = list = new List<string>();
+                list.Add(spent.Outpoint);
+            }
             var credits = new Dictionary<long, long>();
             for (var pass = 0; pass <= made.Count; pass++)
             {
                 var changed = false;
                 foreach (var outpoint in made)
                 {
-                    var coin = BtcAttestStore.Coin(outpoint, db)!;
-                    var txid = coin.Outpoint[..coin.Outpoint.LastIndexOf(':')];
-                    var from = spentHere.Select(o => BtcAttestStore.Coin(o, db))
-                        .Where(c => c != null && c.SpentByTxid == txid && c.SmartContractUID == coin.SmartContractUID)
-                        .Select(c => BtcDepositMaturity.SpendableFrom(c!, db, credits))
-                        .DefaultIfEmpty(0).Max();
+                    var coin = rows[outpoint];
+                    var key = (coin.Outpoint[..coin.Outpoint.LastIndexOf(':')], coin.SmartContractUID);
+                    var from = inputs.TryGetValue(key, out var spentBy)
+                        ? spentBy.Select(o => BtcDepositMaturity.SpendableFrom(rows[o], db, credits)).DefaultIfEmpty(0).Max()
+                        : 0;
                     if (from == coin.SpendableFromBitcoinHeight) continue;
                     var waiting = Clone(coin);
                     waiting.SpendableFromBitcoinHeight = from;
                     BtcAttestStore.SaveCoin(waiting, coin, db);
+                    rows[outpoint] = waiting;                                                   // a later coin made from this one reads its wait
                     changed = true;
                 }
                 if (!changed) return;
