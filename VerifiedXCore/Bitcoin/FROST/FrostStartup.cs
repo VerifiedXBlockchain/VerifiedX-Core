@@ -767,9 +767,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"This UID is the one fixed for vault {dueVaultOfUid}'s next key: only that vault's re-key, signed by its leader, runs under it." }));
                                 return;
                             }
-                            // The leader's signed start replaces a session a copy with other content opened first, if nothing
-                            // has been done in it yet.
-                            if (leaderSignedStart) FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash);
+                            // The leader's signed start replaces a session that a copy with other content opened first under the
+                            // same leader, if nothing has been done in it yet. Only noted here: the held session is given up once
+                            // every check below has passed (the leader's signature, the contract, the leader's limits and this
+                            // validator's own place), and until then this start is judged as if the held one were gone.
+                            var replacesHeld = leaderSignedStart && FrostSessionStorage.HoldsSessionSignedStartReplaces(request.SessionId, startBodyHash, request.LeaderAddress);
+                            IEnumerable<DKGSession> DkgSessionsBesideHeld() => replacesHeld
+                                ? FrostSessionStorage.DKGSessions.Values.Where(s => !string.Equals(s.SessionId, request.SessionId, StringComparison.Ordinal))
+                                : FrostSessionStorage.DKGSessions.Values;
 
                             // The same start sent again (by anyone who received it) is answered as accepted: refusing it made
                             // the leader's own copy fail when another copy arrived first.
@@ -835,20 +840,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // The leader is known now: a start it already used, its own places, and its network's. A re-key's
                             // leader is an active vBTC validator (re-keys have places of their own, which nobody else may take).
                             var dkgLeaderRefusal = (string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.LeaderBalanceRefusal(request.LeaderAddress) : FrostSessionStorage.RekeyLeaderRefusal(request.LeaderAddress))
-                                ?? FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart);
+                                ?? FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, replacesHeld: replacesHeld);
                             // Every creation's place taken: for a start its leader signed in full, its own limits as if there
                             // were room, then the place of the leader that holds least on chain for each place, if this leader
                             // holds more. Given up once this start's session is kept.
                             DKGSession? dkgPlaceTaken = null;
                             if (dkgLeaderRefusal == FrostSessionStorage.DkgRoomFullReason && leaderSignedStart)
-                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false)
-                                    ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(FrostSessionStorage.DKGSessions.Values, dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.DkgRoomFullReason : null);
+                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
+                                    ?? ((dkgPlaceTaken = FrostSessionStorage.DkgPlaceToTake(DkgSessionsBesideHeld(), dkgNow, request.LeaderAddress)) == null ? FrostSessionStorage.DkgRoomFullReason : null);
                             // Every re-key's place taken: a start by the leader holding its vault's turn takes the place of a
                             // ceremony whose leader does not hold its own vault's turn, if there is one.
                             else if (dkgLeaderRefusal == FrostSessionStorage.RekeyRoomFullReason && leaderSignedStart
                                 && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeyService.HoldsTurn(request.RekeyOf, request.LeaderAddress, Globals.LastBlock?.Height ?? 0))
-                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(FrostSessionStorage.DKGSessions.Values, dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false)
-                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(FrostSessionStorage.DKGSessions.Values, dkgNow)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
+                                dkgLeaderRefusal = FrostSessionStorage.DkgStartRefusal(DkgSessionsBesideHeld(), dkgNow, request.SessionId, request.Timestamp, request.LeaderAddress, dkgSource, request.RekeyOf, leaderSignedStart, countRoom: false, replacesHeld: replacesHeld)
+                                    ?? ((dkgPlaceTaken = FrostSessionStorage.RekeyPlaceToTake(DkgSessionsBesideHeld(), dkgNow)) == null ? FrostSessionStorage.RekeyRoomFullReason : null);
                             if (dkgLeaderRefusal != null)
                             {
                                 LogUtility.Log($"[FROST] DKG start refused for leader {request.LeaderAddress} from {dkgSource}: {dkgLeaderRefusal}", "FrostStartup.DKGStart");
@@ -983,8 +988,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             if (!FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) || !FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
                             {
-                                // A copy with other content, unsigned, that got here a moment earlier: the signed start takes its place.
-                                if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash)
+                                // A copy with other content, unsigned and under this leader, that got here first: the signed start,
+                                // every check passed, takes its place.
+                                if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash, request.LeaderAddress)
                                     && FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) && FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
                                 {
                                     FrostSessionStorage.KeepsItsPlaceAfterStart(session); // a signed session always stays

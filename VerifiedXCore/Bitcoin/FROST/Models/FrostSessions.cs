@@ -360,18 +360,32 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static void ForgetDkgStart(string sessionId) => SeenDkgStarts.TryRemove(sessionId, out _);
 
         /// <summary>
-        /// The leader's signed start (<paramref name="signedHash"/>) replaces a session of the same id that a copy without the
-        /// leader's full signature opened, unless it is that very start with nothing done yet (then it is only marked
-        /// signed): a participant could otherwise open a validator's session first with content of its choosing, or the
-        /// leader's own content with a Round 2 set of its own, and the leader's start was refused or ran on that set
-        /// (fourth review, rounds 6 and 7). Never a signed session, a finished one, one that reported a share, or one of
-        /// this very start: a session that reported and was then replaced by a signed copy of its own start attested a key
-        /// its reports still opened (round 11). True when it was replaced (or there was nothing to replace).
+        /// Whether the signed start of <paramref name="leaderAddress"/> (<paramref name="signedHash"/>) may replace the session
+        /// held under its id: one that a copy without the leader's full signature opened under the same leader, unless it is
+        /// that very start (then it is only marked signed). Never a signed session, a finished one or one that reported a share:
+        /// a session that reported and was then replaced by a signed copy of its own start attested a key its reports still
+        /// opened. Never a session another leader holds: a session id is its first leader's, and a start signed by any other
+        /// key ended a web wallet's ceremony (unsigned, under a plain id) at every participant that received it.
         /// </summary>
-        public static bool MakeWayForSignedStart(string sessionId, string signedHash)
+        public static bool SignedStartReplaces(DKGSession held, string signedHash, string? leaderAddress) =>
+            !held.LeaderSigned && !held.IsCompleted && !held.Reported && held.StartBodyHash != signedHash
+            && !string.IsNullOrEmpty(leaderAddress) && string.Equals(held.LeaderAddress, leaderAddress, StringComparison.Ordinal);
+
+        /// <summary>Whether a session is held under this id that the signed start of this leader may replace.</summary>
+        public static bool HoldsSessionSignedStartReplaces(string sessionId, string signedHash, string? leaderAddress) =>
+            DKGSessions.TryGetValue(sessionId, out var held) && SignedStartReplaces(held, signedHash, leaderAddress);
+
+        /// <summary>
+        /// The leader's signed start (<paramref name="signedHash"/>) replaces a session of the same id that a copy without the
+        /// leader's full signature opened (<see cref="SignedStartReplaces"/>): a participant could otherwise open a validator's
+        /// session first with content of its choosing, or the leader's own content with a Round 2 set of its own, and the
+        /// leader's start was refused or ran on that set. Called once every other check of the start has passed, the leader's
+        /// signatures among them. True when it was replaced (or there was nothing to replace).
+        /// </summary>
+        public static bool MakeWayForSignedStart(string sessionId, string signedHash, string? leaderAddress)
         {
             if (!DKGSessions.TryGetValue(sessionId, out var held)) return true;
-            if (held.LeaderSigned || held.IsCompleted || held.Reported || held.StartBodyHash == signedHash) return false;
+            if (!SignedStartReplaces(held, signedHash, leaderAddress)) return false;
             AbortDkg(held);
             DKGSessions.TryRemove(sessionId, out _);
             ForgetDkgStart(sessionId);
@@ -404,7 +418,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// A re-key's start (<paramref name="rekeyOf"/> set) is counted among re-keys only, and not per network: its leader
         /// is a validator, checked by the caller (<see cref="RekeyLeaderRefusal"/>), and validators may share a host.
         /// </remarks>
-        public static string? DkgStartRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? sessionId, long startTimestamp, string? leaderAddress, string? sourceIp, string? rekeyOf = null, bool? leaderSigned = null, bool countRoom = true)
+        public static string? DkgStartRefusal(IEnumerable<DKGSession> sessions, long nowSeconds, string? sessionId, long startTimestamp, string? leaderAddress, string? sourceIp, string? rekeyOf = null, bool? leaderSigned = null, bool countRoom = true, bool replacesHeld = false)
         {
             if (Math.Abs(nowSeconds - startTimestamp) > DKG_START_MAX_AGE_SECONDS)
                 return "This ceremony start is not recent. Sign a new one.";
@@ -413,7 +427,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (countRoom && underWay.Count >= (rekey ? MAX_REKEY_DKG_SESSIONS : MAX_DKG_SESSIONS))
                 return rekey ? RekeyRoomFullReason : DkgRoomFullReason;
             if (string.IsNullOrEmpty(leaderAddress)) return null;
-            if (DkgStartWasSeen(sessionId))
+            if (!replacesHeld && DkgStartWasSeen(sessionId))
                 return "This ceremony start was used before. Start again under a new session id.";
             var perLeader = rekey ? MAX_REKEY_DKG_SESSIONS_PER_LEADER : MAX_DKG_SESSIONS_PER_LEADER;
             // A leader's signed starts and its unsigned ones have places of their own: an unsigned start's signature may be one
