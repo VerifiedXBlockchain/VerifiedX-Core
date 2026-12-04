@@ -254,5 +254,43 @@ namespace VerifiedXCore.Tests
             Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
             Assert.Null(Offered(restarted));
         }
+
+        [Fact]
+        public async Task ACoinCreditedInABlockSetAside_IsLookedForFromThatBlock_SoItsSpendBelowTheFloorIsRecorded()
+        {
+            await Start();
+            var view = new View(_btc);
+            var now = DateTime.UtcNow;
+            var planner = NewProcess();
+            planner.Now = () => now;
+            // Vault B is created after a payment to its address and the spend of that payment were both reported.
+            var a = await CreateVault(Tip + 1);
+            var bAddress = NewTaprootAddress();
+            var deposit = Pay(ScriptOf(bAddress), 11_000);
+            _btc.Mine(Pay(a.Script, 1_000), deposit);
+            var spentAt = _btc.Mine(Pay(new[] { new OutPoint(deposit, 0) }, (Elsewhere(), 10_000)));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            await Drive(planner, view);
+            var b = await CreateVault(Tip + 1, bAddress);
+            BtcReport? Offered() => planner.Plan(view, Tip).Reports.FirstOrDefault(r => r.Kind == BtcPlannedReport.Backfill)?.Report;
+
+            // The deposit's backfill gathers too few signatures and its block is set aside: the sweep goes on past the
+            // spend, which spends no coin recorded yet. Quiet days move the floor above both blocks.
+            Assert.Equal(b.Uid, Offered()!.Scope);
+            now += BtcReportPlanner.StepOverAfter + TimeSpan.FromSeconds(1);
+            await MineOnlyTheQuietReports(planner, view, days: 3);
+            Assert.True(spentAt < Meta.EventsThroughHeight - BtcReportPlanner.SweepBack);
+
+            // The deposit is credited at last; the spend after it is then found and recorded too.
+            var forDeposit = Offered()!;
+            Assert.Equal(b.Uid, forDeposit.Scope);
+            await Apply(Tip + 1, Signed(forDeposit));
+            Assert.Equal(11_000, BtcAttestStore.Total(b.Uid).HeldSats);
+            var forSpend = Offered();
+            Assert.NotNull(forSpend);
+            await Apply(Tip + 1, Signed(forSpend!));
+            Assert.Equal(0, BtcAttestStore.Total(b.Uid).HeldSats);
+            Assert.Null(Offered());
+        }
     }
 }

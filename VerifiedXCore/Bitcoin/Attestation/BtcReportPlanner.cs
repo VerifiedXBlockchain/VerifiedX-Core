@@ -440,11 +440,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (row.CreatedAtVfxHeight > _sweepScripts)
                             _sweepFrom = Math.Min(_sweepFrom, Math.Max(row.WatchFromBitcoinHeight, meta.CheckpointHeight + 1));
                 // Only when a report was applied since the last look: nothing else adds a coin, and a coin a withdrawal let
-                // go of is unspent again without any block holding something new for it.
+                // go of is unspent again without any block holding something new for it. A coin credited in a block the
+                // sweep set aside is looked for from that block, below the floor too: the blocks after it were swept
+                // before the coin was recorded, so a spend of it there was not seen.
                 if (coins > _sweepCoins && reported > _sweepReported)
                     foreach (var row in db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Find(x => x.LastModifiedHeight > _sweepCoins))
                         if (row.Status == VaultCoinStatus.Unspent && row.CreatedInHeight < meta.EventsThroughHeight)
-                            _sweepFrom = Math.Min(_sweepFrom, Math.Max(row.CreatedInHeight, floor));
+                            _sweepFrom = Math.Min(_sweepFrom, _setAside.Contains(row.CreatedInHeight)
+                                ? Math.Max(row.CreatedInHeight, meta.CheckpointHeight + 1)
+                                : Math.Max(row.CreatedInHeight, floor));
             }
             _sweepScripts = scripts;
             _sweepCoins = coins;
