@@ -84,8 +84,8 @@ namespace VerifiedXCore.Beacon
             throw last ?? new HttpRequestException("No address to connect to.");
         }
 
-        /// <summary>The client asset downloads use (<see cref="NewBeaconHandler"/>).</summary>
-        internal static readonly HttpClient AssetDownloadClient = new(NewBeaconHandler());
+        /// <summary>The client asset downloads use (<see cref="NewBeaconHandler"/>). Settable only so tests can stand in a beacon; production code never replaces it.</summary>
+        internal static HttpClient AssetDownloadClient = new(NewBeaconHandler());
 
         /// <summary>
         /// Receive the asset that is tied to the NFT
@@ -402,7 +402,11 @@ namespace VerifiedXCore.Beacon
 
                     string url = $"http://{serverIpAddress}:{serverPort}/download/{scUID}/{fileName}";
 
-                    var response = await client.GetAsync(url);
+                    // The body is read as it arrives, so a file refused at its first bytes is not downloaded any further.
+                    // One deadline covers the request and every read of the body, as the client's timeout did for both.
+                    using var deadline = client.Timeout > TimeSpan.Zero && client.Timeout != Timeout.InfiniteTimeSpan
+                        ? new CancellationTokenSource(client.Timeout) : new CancellationTokenSource();
+                    using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -410,9 +414,38 @@ namespace VerifiedXCore.Beacon
                         return new BeaconResponse { Status = -1, Description = "Failed" };
                     }
 
-                    using (var fileStream = new FileStream(saveArea, FileMode.Create))
+                    // The start of the file says what it is, whatever its name: an image of a kind that is not kept is never written.
+                    using var content = await response.Content.ReadAsStreamAsync(deadline.Token);
+                    var head = new byte[16];
+                    var read = 0;
+                    while (read < head.Length)
                     {
-                        await response.Content.CopyToAsync(fileStream);
+                        var n = await content.ReadAsync(head.AsMemory(read), deadline.Token);
+                        if (n == 0) break;
+                        read += n;
+                    }
+                    if (ImageKindRefusal(head.AsSpan(0, read)) is { } refusal)
+                        return new BeaconResponse { Status = -1, Description = refusal };
+
+                    // Written beside its place under a name of this download's own and moved there whole: a download that
+                    // breaks off leaves no file that reads as the asset, and no other asset's file is touched. The name
+                    // does not carry the asset's, so an asset whose name is as long as the file system allows still saves.
+                    var partial = Path.Combine(Path.GetDirectoryName(saveArea)!, "." + Guid.NewGuid().ToString("N") + ".part");
+                    var created = false;
+                    try
+                    {
+                        using (var fileStream = new FileStream(partial, FileMode.CreateNew))
+                        {
+                            created = true;
+                            await fileStream.WriteAsync(head.AsMemory(0, read), deadline.Token);
+                            await content.CopyToAsync(fileStream, deadline.Token);
+                        }
+                        File.Move(partial, saveArea, overwrite: true);
+                        created = false;
+                    }
+                    finally
+                    {
+                        if (created) File.Delete(partial);
                     }
 
                     Console.WriteLine("File downloaded successfully!");
@@ -427,20 +460,25 @@ namespace VerifiedXCore.Beacon
 
         }
 
-        private static bool CheckExtension(string fileName)
+        private static readonly byte[] Riff = { (byte)'R', (byte)'I', (byte)'F', (byte)'F' };
+        private static readonly byte[] WebP = { (byte)'W', (byte)'E', (byte)'B', (byte)'P' };
+        private static readonly byte[] Vp8Lossy = { (byte)'V', (byte)'P', (byte)'8', (byte)' ' };
+
+        /// <summary>
+        /// Why a downloaded file is not kept, from its first bytes, or null. A WebP image is kept only in its plain lossy
+        /// form (a RIFF/WEBP file whose first chunk is "VP8 "): the lossless, alpha, animated and extended forms are
+        /// decoded by code that wallets displaying the asset may ship in a version that mishandles a crafted file, and
+        /// the node downloads assets without being asked. Files that are not WebP are not judged here.
+        /// </summary>
+        internal static string? ImageKindRefusal(ReadOnlySpan<byte> head)
         {
-            bool output = false;
-
-            string ext = Path.GetExtension(fileName);
-
-            if (!string.IsNullOrEmpty(ext))
-            {
-                var rejectedExtList = Globals.RejectAssetExtensionTypes;
-                var exist = rejectedExtList.Contains(ext);
-                if (!exist)
-                    output = true;
-            }
-            return output;
+            var isWebP = head.Length >= 12 && head.Slice(0, 4).SequenceEqual(Riff) && head.Slice(8, 4).SequenceEqual(WebP);
+            if (!isWebP) return null;
+            var plainLossy = head.Length >= 16 && head.Slice(12, 4).SequenceEqual(Vp8Lossy);
+            return plainLossy ? null : "WebP image of a kind that is not downloaded (lossless, alpha, animated or extended)";
         }
+
+        /// <summary>The recipient's check is the beacon's own (<see cref="BeaconPaths.ExtensionAllowed"/>): the reject list, whatever the case of the extension.</summary>
+        private static bool CheckExtension(string fileName) => BeaconPaths.ExtensionAllowed(fileName);
     }
 }
