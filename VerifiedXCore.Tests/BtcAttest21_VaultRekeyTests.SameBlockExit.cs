@@ -41,6 +41,11 @@ namespace VerifiedXCore.Tests
                 await Apply(Tip + 1);
                 await Apply(Tip + 1);
                 Assert.All(stillHere, v => Assert.True(ValidatorBond.IsAged(v.Address, Tip + 1)));
+                // At the very block the bonds come of age, the re-key judges the validators as the ceremony picks them:
+                // the same set, so a ceremony finished then is not refused for a participant one block too young.
+                var active = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(Tip);
+                Assert.Equal(stillHere.Count, ValidatorBond.CeremonyEligible(active, Tip).Count);
+                Assert.Equal(ValidatorBond.CeremonyEligible(active, Tip).Select(v => v.ValidatorAddress), ValidatorBond.CeremonyEligibleBefore(active, Tip).Select(v => v.ValidatorAddress));
 
                 var ceremony = Ceremony(vault.Uid, stillHere, 2, Signers[0].Address);
                 var rekey = RekeyTx(vault.Uid, ceremony.Proof);
