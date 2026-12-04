@@ -150,7 +150,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // Every re-key's key signs with the same share of its holders; the ceremony names the vault it is for.
             // The new key's UID begins with what the chain fixed for it (BtcVaultKeys.NextKeyHex); every attempt has its own.
-            var run = await FrostMPCService.CoordinateDKGCeremony(BtcVaultKeys.NewKeyUid(key, me), me, reachable, FrostDkgAttestation.RekeyThresholdPercent,
+            var run = await FrostMPCService.CoordinateDKGCeremony(BtcVaultKeys.NewKeyUid(key, me), me, reachable, FrostDkgAttestation.RekeyThresholdPercentAt(tip + 1),
                 participantShortfall: n => FrostDkgAttestation.PreCeremonyShortfall(n, false, all.Count, share),
                 rekeyOf: vaultUid, newContractUid: () => BtcVaultKeys.NewKeyUid(key, me));
             var result = run.Result;

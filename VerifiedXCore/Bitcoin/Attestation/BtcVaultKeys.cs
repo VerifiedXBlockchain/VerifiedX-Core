@@ -176,7 +176,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (holders.Count == 0 || threshold <= 0) continue;
                 var healthy = holders.Count(Counts);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
-                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold));
+                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight));
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
                 if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince) continue;
@@ -272,12 +272,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// A public vault's key that signs with fewer than the re-key count of its holders (a key made at 51% before
-        /// <see cref="Globals.BridgeVaultKeyFloorHeight"/>). From that height it is due for replacement, and the re-key
-        /// gives it the count. An S3C vault's key is its owner's matter and is never below it.
+        /// A public vault's key that signs with fewer than the floor count of its holders at <paramref name="height"/> (a key
+        /// made at 51% before <see cref="Globals.BridgeVaultKeyFloorHeight"/>): the re-key count, and from
+        /// <see cref="Globals.VaultKeyPairHeight"/> the pair's 55% (<see cref="FrostDkgAttestation.FloorThreshold"/>). From the
+        /// floor's height it is due for replacement, and the re-key gives it the count. An S3C vault's key is its owner's
+        /// matter and is never below it.
         /// </summary>
-        internal static bool BelowFloor(VaultDepositScriptRow key, int holders, int minSigners) =>
-            minSigners < FrostDkgAttestation.RekeyThreshold(holders) && VBTCChainView.GetVault(key.SmartContractUID) is { } vault && !vault.Feature.IsS3C;
+        internal static bool BelowFloor(VaultDepositScriptRow key, int holders, int minSigners, long height) =>
+            minSigners < FrostDkgAttestation.FloorThreshold(holders, height) && VBTCChainView.GetVault(key.SmartContractUID) is { } vault && !vault.Feature.IsS3C;
 
         /// <summary>
         /// Why a bridge lock on this vault is refused at <paramref name="height"/>: from
@@ -293,8 +295,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (key == null) return $"Vault {scUID} has no Bitcoin key the chain watches; it takes no bridge lock.";
             var holders = Holders(key).Count;
             var threshold = MinSigners(key);
-            if (threshold < FrostDkgAttestation.RekeyThreshold(holders))
-                return $"Vault {scUID}'s Bitcoin key signs with {threshold} of its {holders} holders, fewer than the {FrostDkgAttestation.RekeyThreshold(holders)} a vault backing vBTC.b needs; it takes no bridge lock until it has a new key.";
+            if (threshold < FrostDkgAttestation.FloorThreshold(holders, height))
+                return $"Vault {scUID}'s Bitcoin key signs with {threshold} of its {holders} holders, fewer than the {FrostDkgAttestation.FloorThreshold(holders, height)} a vault backing vBTC.b needs; it takes no bridge lock until it has a new key.";
             if (key.RekeyDueSinceVfxHeight > 0)
                 return $"Vault {scUID}'s Bitcoin key has been due for replacement since block {key.RekeyDueSinceVfxHeight} (too few of its holders still count); it takes no bridge lock until it has a new key.";
             return StrandedLockRefusal(scUID, height, db);
@@ -375,7 +377,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 () => eligibleBefore
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
                     : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
-                rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight));
+                rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight),
+                pair: FrostDkgAttestation.PairActive(vfxHeight));
             if (ceremonyError != null) return ceremonyError;
 
             string scriptHex;
@@ -416,16 +419,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Why a validator does not join a re-key's ceremony for this vault now; null when it may. The vault's current key
-        /// must be due at the tip and the vault not an S3C vault, and the threshold the one every re-key uses.
+        /// must be due at the tip and the vault not an S3C vault, and the threshold the one every re-key uses for a key
+        /// entering the next block (<see cref="FrostDkgAttestation.RekeyThresholdPercentAt"/>).
         /// </summary>
         public static string? RekeyCeremonyRefusal(string? vaultUid, int requiredThresholdPercent)
         {
+            var rekeyPercent = FrostDkgAttestation.RekeyThresholdPercentAt((Globals.LastBlock?.Height ?? -1) + 1);
             var key = BtcAttestStore.ScriptRowForVault(vaultUid);
             if (key == null || !string.Equals(key.SmartContractUID, vaultUid, StringComparison.Ordinal)) return $"no vault {vaultUid} is watched";
             if (key.RekeyDueSinceVfxHeight <= 0) return $"vault {vaultUid}'s key is not due for replacement";
             if (VBTCChainView.GetVault(vaultUid)?.Feature.IsS3C != false) return "an S3C vault's key is not replaced by the chain";
-            if (requiredThresholdPercent != FrostDkgAttestation.RekeyThresholdPercent)
-                return $"a re-key's ceremony uses a threshold of {FrostDkgAttestation.RekeyThresholdPercent}%";
+            if (requiredThresholdPercent != rekeyPercent)
+                return $"a re-key's ceremony uses a threshold of {rekeyPercent}%";
             return null;
         }
 
