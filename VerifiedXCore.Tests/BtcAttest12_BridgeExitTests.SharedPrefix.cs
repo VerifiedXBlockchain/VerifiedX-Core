@@ -254,7 +254,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// ChainSecurity #501 (VerifiedX-Issues#656): two burns of one Base transaction at positions 1 and 10 on one vault.
+        /// Two burns of one Base transaction at positions 1 and 10 on one vault.
         /// Their references differ only after the position, and ":1" is a string prefix of ":10". The signing record of
         /// the exit at position 1 used to be read as a second transaction for the exit at position 10, so its holders
         /// refused it for good and its pinned coin could back nothing else. Positions are now compared as numbers.
@@ -292,7 +292,7 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostSignedWithdrawalEvidence.SamePayment($"btcexit_{burnOne}_{vault.Uid[..8]}", $"btcexit_{burnTen}_{vault.Uid[..8]}"));
         }
 
-        /// <summary>Position n is never the same payment as a position whose digits begin with n (ChainSecurity #501).</summary>
+        /// <summary>Position n is never the same payment as a position whose digits begin with n.</summary>
         [Theory]
         [InlineData(1, 10)]
         [InlineData(1, 19)]
