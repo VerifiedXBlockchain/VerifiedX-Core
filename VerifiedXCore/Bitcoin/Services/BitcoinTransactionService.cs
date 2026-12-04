@@ -673,7 +673,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     // is not signed again: the signature is the same whoever made it.
                     if (FrostSignatureStore.TryGet(frostGroupPublicKey, sighashHex, out var kept))
                     {
-                        unsignedTx.Inputs[i].WitScript = new WitScript(Op.GetPushOp(Convert.FromHexString(kept)));
+                        unsignedTx.Inputs[i].WitScript = new WitScript(Op.GetPushOp(VerifiedXCore.Utilities.BoundedDecode.Hex(kept, 64)));
                         continue;
                     }
 
