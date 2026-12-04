@@ -63,7 +63,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 string.Equals(FROST.FrostSigningAuthorization.VaultOf(e.ScUID), scUID, StringComparison.Ordinal)
                 && string.Equals(e.BtcTxId, txid, StringComparison.OrdinalIgnoreCase));
             if (!signed) return null;
-            var signature = VerifiedXCore.Services.SignatureService.ValidatorSignature(Message(scUID, txid, requestHash));
+            // Signed as the holder: after it stops validating, it has no validator address to sign with.
+            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(me, Message(scUID, txid, requestHash));
             return string.IsNullOrEmpty(signature) || signature == "ERROR" ? null : new BtcPaymentBooking.Attestation { ValidatorAddress = me, Signature = signature };
         }
 

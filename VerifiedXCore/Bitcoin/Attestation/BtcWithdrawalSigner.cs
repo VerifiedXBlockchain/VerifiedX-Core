@@ -115,6 +115,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // As a key holder, not only as a validator: a holder that has stopped validating still leads the
                     // signing of its keys' coins (FrostHolderIdentity).
                     var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current;
+                    // Where the key holders are, kept while they are active: asked for their share after they exit.
+                    if (!string.IsNullOrEmpty(me)) VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.NoteActiveHolders();
                     if (!string.IsNullOrEmpty(me)
                         && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.BitcoinAttestationRecordHeight
                         && VBTCCancellationVoteService.NodeIsAtNetworkHeight().Ready)

@@ -14,6 +14,8 @@ using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Utilities;
@@ -31,8 +33,10 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class BtcAttest21_VaultRekeyTests
     {
-        [Fact]
-        public async Task AHolderThatExits_IsStillAskedForItsShare_AfterTheNodeListForgetsIt()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AHolderThatExits_IsStillAskedForItsShare_AfterTheNodeListForgetsIt(bool askedBeforeItExits)
         {
             await Start();
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
@@ -57,9 +61,19 @@ namespace VerifiedXCore.Tests
             {
                 async Task Tick() { BtcWithdrawalSigner.ForgetAttempts(); await BtcWithdrawalSigner.TickAsync(me, Math.Max(Tip, pin.PinnedAtVfxHeight + 10 * BtcWithdrawalSigner.TurnBlocks)); }
 
-                // Every holder is active: each is asked where it registered.
-                await Tick();
-                Assert.Equal(addresses.OrderBy(a => a, StringComparer.Ordinal), Assert.Single(asked));
+                if (askedBeforeItExits)
+                {
+                    // Every holder is active: each is asked where it registered.
+                    await Tick();
+                    Assert.Equal(addresses.OrderBy(a => a, StringComparer.Ordinal), Assert.Single(asked));
+                }
+                else
+                {
+                    // Nothing is signed while it is active; the signer loop notes where the key holders are on its own.
+                    FrostHolderEndpoints.ForgetNotedAtForTests();
+                    FrostHolderEndpoints.NoteActiveHolders();
+                    Assert.Empty(asked);
+                }
 
                 // One exits, and this node's list of validators no longer has it.
                 await ToNextEpoch(Signers.Take(3), leaving: new[] { gone });
@@ -70,8 +84,7 @@ namespace VerifiedXCore.Tests
 
                 // It still holds its share of the key the coins are under: it is still asked, where it was last seen.
                 await Tick();
-                Assert.Equal(2, asked.Count);
-                Assert.Contains(gone.Address, asked[1]);
+                Assert.Contains(gone.Address, asked[^1]);
             }
             finally
             {
@@ -181,6 +194,46 @@ namespace VerifiedXCore.Tests
             {
                 (Globals.ValidatorAddress, Globals.IsChainSynced, Globals.FrostFFIAvailable) = prior;
                 FrostHolderIdentity.ForgetForTests();
+            }
+        }
+
+        [Fact]
+        public async Task AStoppedHolder_StaysItsKeysHolder_WithoutItsSharesOrCoins_AndVouchesForWhatItSigned()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers); // a key with no coins under it
+            var gone = Signers[3];
+            var prior = (Globals.ValidatorAddress, FrostHolderIdentity.WalletAddresses);
+            FrostHolderIdentity.ForgetForTests(onDisk: true);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = gone.Address, PublicKey = gone.Pub, PrivateKey = gone.Key.secret.ToString("x") });
+            try
+            {
+                Globals.ValidatorAddress = gone.Address;
+                await P2PValidatorClient.DisconnectValidators();
+
+                // No share on this node and no coins under the key: still its holder, after a restart too.
+                Assert.Empty(FrostValidatorKeyStore.GetAllKeyPackages());
+                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
+                FrostHolderIdentity.ForgetForTests();
+                Assert.Equal(gone.Address, FrostHolderIdentity.Current);
+
+                // With nothing kept on disk either: the one address of its wallet that holds a share.
+                FrostHolderIdentity.ForgetForTests(onDisk: true);
+                FrostHolderIdentity.WalletAddresses = () => new List<string> { Unfunded.Address, gone.Address };
+                Assert.Equal(gone.Address, FrostHolderIdentity.Current);
+
+                // It vouches, as the holder, for a payment its signing record shows it signed.
+                var txid = new string('a', 64);
+                Assert.True(FrostSignedWithdrawalEvidence.Record(vault.Uid, "request-1", txid, new[] { new string('b', 64) + ":0" }));
+                var mine = BtcPaymentBookingAttest.Mine(vault.Uid, txid, "request-1");
+                Assert.NotNull(mine);
+                Assert.Equal(gone.Address, mine!.ValidatorAddress);
+                Assert.True(SignatureService.VerifySignature(gone.Address, BtcPaymentBookingAttest.Message(vault.Uid, txid, "request-1"), mine.Signature));
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, FrostHolderIdentity.WalletAddresses) = prior;
+                FrostHolderIdentity.ForgetForTests(onDisk: true);
             }
         }
     }

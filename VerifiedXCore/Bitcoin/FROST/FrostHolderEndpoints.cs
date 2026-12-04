@@ -8,13 +8,14 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// The address this node last saw each key holder at, kept in its own database. A holder that has stopped validating
     /// still has to sign for its keys while they hold coins, but it leaves the active set, and the in-memory list of
     /// validators drops it within hours: leaders then had no address to ask it at, and a replaced key whose holders had
-    /// mostly exited could not be signed for. Holders are noted whenever they are seen active, and an entry is kept while
-    /// its holder holds a share of a recorded key that still holds coins. Local to the node: nothing on chain reads it.
+    /// mostly exited could not be signed for. Active holders are noted every few minutes and whenever they are asked to
+    /// sign, and past the cap entries of addresses that hold no share of a recorded key go first. Local to the node:
+    /// nothing on chain reads it.
     /// </summary>
     public static class FrostHolderEndpoints
     {
         public const string Collection = "rsrv_frost_holder_endpoints";
-        /// <summary>Entries kept at most; those of holders with no live key are dropped first past it.</summary>
+        /// <summary>Entries kept at most; past it, those of addresses that hold no share of a recorded key are dropped first.</summary>
         public const int MaxKept = 5_000;
 
         public sealed class Endpoint
@@ -26,19 +27,48 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static ILiteCollection<Endpoint>? Rows() => DbContext.DB_vBTC?.GetCollection<Endpoint>(Collection);
 
-        /// <summary>Notes where these validators are now (an active validator's own registered address).</summary>
+        /// <summary>
+        /// Notes where these validators are now (an active validator's own registered address). A row is written only when
+        /// it is new, its address changed, or it was last written an hour ago or more.
+        /// </summary>
         public static void Note(IEnumerable<VBTCValidator> seen)
         {
             var rows = Rows();
             if (rows == null) return;
+            var now = DateTime.UtcNow;
             foreach (var v in seen)
-                if (!string.IsNullOrEmpty(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress))
-                    rows.Upsert(new Endpoint { Address = v.ValidatorAddress, IPAddress = v.IPAddress, SeenAtUtc = DateTime.UtcNow });
+            {
+                if (string.IsNullOrEmpty(v.ValidatorAddress) || string.IsNullOrEmpty(v.IPAddress)) continue;
+                var known = rows.FindById(v.ValidatorAddress);
+                if (known != null && known.IPAddress == v.IPAddress && now - known.SeenAtUtc < TimeSpan.FromHours(1)) continue;
+                rows.Upsert(new Endpoint { Address = v.ValidatorAddress, IPAddress = v.IPAddress, SeenAtUtc = now });
+            }
             if (rows.Count() <= MaxKept) return;
-            var live = FrostHolderIdentity.LiveHolders();
-            foreach (var stale in rows.FindAll().Where(e => !live.Contains(e.Address)).OrderBy(e => e.SeenAtUtc).Take(rows.Count() - MaxKept).ToList())
+            var holders = FrostHolderIdentity.RecordedHolders();
+            foreach (var stale in rows.FindAll().Where(e => !holders.Contains(e.Address)).OrderBy(e => e.SeenAtUtc).Take(rows.Count() - MaxKept).ToList())
                 rows.Delete(stale.Address);
         }
+
+        private static DateTime _notedActiveAt = DateTime.MinValue;
+        /// <summary>How often <see cref="NoteActiveHolders"/> reads the active set.</summary>
+        internal static TimeSpan NoteActiveEvery = TimeSpan.FromMinutes(10);
+
+        /// <summary>
+        /// Notes every active validator that holds a share of a recorded vault key, at most once per
+        /// <see cref="NoteActiveEvery"/>: a holder's address is known before it exits, whether or not anything was signed
+        /// with its key while it was active. Called by the signer loop of every validator and holder.
+        /// </summary>
+        public static void NoteActiveHolders()
+        {
+            if (DateTime.UtcNow - _notedActiveAt < NoteActiveEvery) return;
+            _notedActiveAt = DateTime.UtcNow;
+            var holders = FrostHolderIdentity.RecordedHolders();
+            if (holders.Count == 0) return;
+            Note(VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidators().Where(v => holders.Contains(v.ValidatorAddress)));
+        }
+
+        /// <summary>Tests only.</summary>
+        internal static void ForgetNotedAtForTests() => _notedActiveAt = DateTime.MinValue;
 
         /// <summary>
         /// Where to ask each of <paramref name="holders"/> that is not in <paramref name="active"/>: the address the
