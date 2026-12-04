@@ -37,6 +37,9 @@ namespace VerifiedXCore.Services
         public string Signature { get; set; } = "";
         public string RecordHash { get; set; } = "";
         public string Refusal { get; set; } = "";
+        /// <summary>The candidates this elector's own probe found down at the tip, signed or not. A collector proposes only
+        /// the replacements enough electors found down to ratify (scheme 2); each elector still checks its own.</summary>
+        public List<string> Down { get; set; } = new();
     }
 
     /// <summary>
@@ -338,7 +341,10 @@ namespace VerifiedXCore.Services
                 return new VreeSignatureAnswer { Refusal = $"no election is open at height {height} here (tip {Globals.LastBlock?.Height})" };
             StartSurveyIfDue(view);
             var list = string.IsNullOrEmpty(replaced) ? new List<string>() : replaced.Split(',').Take(view.Epoch.Ranked.Count + 1).ToList();
-            return SignRung(view, rung, list);
+            var answer = SignRung(view, rung, list);
+            if (view.ReplacesUnreachable(rung) && LocalKey().Address is { Length: > 0 } self)
+                answer.Down = FactsFor(view, self).Down.OrderBy(a => a, StringComparer.Ordinal).ToList();
+            return answer;
         }
 
         // ── Collecting and installing ───────────────────────────────────────────────────────────
@@ -363,18 +369,55 @@ namespace VerifiedXCore.Services
             foreach (var rung in new[] { view.ClockRung, view.ClockRung - 1 })
             {
                 if (rung < 0 || view.RungClosed(rung) != null) continue;
-                // Scheme 2: a later rung passes over the members this node's own probe found down, and there is none without one.
-                List<string>? replaced = null;
-                if (view.ReplacesUnreachable(rung))
+                // Scheme 2: a later rung passes over members found down, agreed on before anyone signs (CollectLaterRungAsync).
+                // Only a member of the rung its own probe gives asks the electors, as a member of a rung collects it.
+                if (view.ReplacesUnreachable(rung) && rung > 0)
                 {
-                    var down = FactsFor(view, self).Down;
-                    replaced = VreeElection.ReplacementsFor(view.Epoch.Ranked, rung, down.Contains);
-                    if (rung > 0 && replaced.Count == 0) continue;
+                    var own = VreeElection.ReplacementsFor(view.Epoch.Ranked, rung, FactsFor(view, self).Down.Contains);
+                    if (own.Count > 0 && VreeElection.Composition(view.Epoch.Ranked, own).Contains(self))
+                        await CollectLaterRungAsync(view, rung, self);
+                    continue;
                 }
-                var members = replaced != null ? VreeElection.Composition(view.Epoch.Ranked, replaced) : VreeElection.RungMembers(view.Epoch.Ranked, rung);
+                var members = view.ReplacesUnreachable(rung) ? VreeElection.Composition(view.Epoch.Ranked, null) : VreeElection.RungMembers(view.Epoch.Ranked, rung);
                 if (!members.Contains(self)) continue;
-                await CollectRungAsync(view, rung, self, replaced);
+                await CollectRungAsync(view, rung, self, view.ReplacesUnreachable(rung) ? new List<string>() : null);
             }
+        }
+
+        /// <summary>
+        /// A later rung of scheme 2. An elector signs one record a rung, so collectors proposing different replacements could
+        /// split the signatures and seat nobody. Before anyone is asked to commit, every elector is asked which candidates its
+        /// probe found down (a request without replacements is refused at rule 9, which costs it nothing). The replacements
+        /// proposed are the ones enough electors found down to ratify, so every collector that asks the same electors
+        /// proposes the same list, and only the first member of the rung that list gives collects it. Each elector still signs
+        /// only what its own probe found down.
+        /// </summary>
+        internal static async Task CollectLaterRungAsync(VreeElection.ElectionView view, int rung, string self)
+        {
+            var ranked = view.Epoch.Ranked.ToHashSet(StringComparer.Ordinal);
+            var found = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+            void Count(IEnumerable<string>? down)
+            {
+                foreach (var a in (down ?? Enumerable.Empty<string>()).Where(ranked.Contains).Distinct(StringComparer.Ordinal).Take(ranked.Count))
+                    found.AddOrUpdate(a, 1, (_, n) => n + 1);
+            }
+
+            Count(FactsFor(view, self).Down);
+            var others = view.Epoch.Electors.Where(e => e.Key != self && !string.IsNullOrEmpty(e.Value.IPAddress)).ToList();
+            await Task.WhenAll(others.Select(async elector =>
+            {
+                var body = await HttpGet(elector.Value.IPAddress.Replace("::ffff:", ""), $"GetElectionSignature/{view.TipHeight}/{rung}");
+                if (string.IsNullOrEmpty(body)) return;
+                VreeSignatureAnswer? answer;
+                try { answer = BoundedJson.Parse(body, BoundedJson.ValidatorApi).ToObject<VreeSignatureAnswer>(); } catch { return; }
+                if (answer?.SignerAddress == elector.Key) Count(answer.Down);
+            }));
+
+            var need = view.Epoch.RatifyNeeded;
+            var replaced = VreeElection.ReplacementsFor(view.Epoch.Ranked, rung, a => found.TryGetValue(a, out var n) && n >= need);
+            if (replaced.Count == 0) return;
+            if (VreeElection.Composition(view.Epoch.Ranked, replaced).FirstOrDefault() != self) return; // one collector a rung
+            await CollectRungAsync(view, rung, self, replaced);
         }
 
         internal static async Task CollectRungAsync(VreeElection.ElectionView view, int rung, string self, IReadOnlyList<string>? replaced = null)
