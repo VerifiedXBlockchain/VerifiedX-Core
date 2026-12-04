@@ -49,6 +49,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public long RestoredFromPeersAt { get; set; }
 
+        /// <summary>
+        /// When a sweep first found nothing on chain that names this record or carries its key (unix seconds); 0 while
+        /// something does, and for a record just saved. See <see cref="DeleteAbandonedCeremonyShares"/>.
+        /// </summary>
+        public long UnclaimedSince { get; set; }
+
         #region Database Methods
 
         /// <summary>The database whose key records were last given their indexes (<see cref="GetDb"/>).</summary>
@@ -432,12 +438,24 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         #region Shares of ceremonies whose contract never came
 
         /// <summary>
-        /// How long a share is kept whose ceremony's contract has not reached the chain. A ceremony is followed by its
+        /// How long a share stays once a sweep has found that nothing on chain claims it. A ceremony is followed by its
         /// vault's creation within the hour (the coordinator keeps a finished ceremony that long), and a share that is
         /// removed cannot be made again, so the wait is the one a peer's backup of a missing owner gets
         /// (<see cref="FrostPeerKeyBackup.StaleGraceSeconds"/>): thirty days.
         /// </summary>
         public const long AbandonedCeremonyGraceSeconds = FrostPeerKeyBackup.StaleGraceSeconds;
+
+        /// <summary>
+        /// Whether the state the sweep reads is whole: the node is synced, no snapshot restore or state rebuild is running
+        /// or has left the state wiped, and no block's apply is waiting for repair. A restore empties the contract and
+        /// vault-key tables before it fills them again. Replaceable for tests.
+        /// </summary>
+        internal static Func<bool> StateIsWhole = () =>
+            Globals.IsChainSynced
+            && !SnapshotRestoreUtility.IsRestoreRunning && !SnapshotRestoreUtility.StateDestroyedByFailedRestore
+            && !BlockRollbackUtility.IsResetTreisRunning
+            && VerifiedXCore.Services.StateTreiStatusService.GetStatus() is { } status
+            && status.RestoreDestroyed != true && status.RebuildInProgress != true && status.IncompleteApply != true;
 
         /// <summary>
         /// Whether an id names something on chain a share is filed under: a contract (in state, or in this node's own
@@ -451,77 +469,107 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             || VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid) != null;
 
         /// <summary>
-        /// Every group key the chain holds, in one spelling (<see cref="FrostKeyShareBinding.NormalizeKey"/>): each vault's
-        /// in state and in this node's own contract records, and each key of a vault the chain watches. Throws when state
-        /// cannot be read. Replaceable for tests.
+        /// Every vault on chain with its group key, or an exception when any contract's reading is not settled
+        /// (<see cref="VBTCChainView.AllVaultKeysOrThrow"/>). Replaceable for tests.
         /// </summary>
-        internal static Func<HashSet<string>> GroupKeysOnChain = () =>
+        internal static Func<List<(string ScUid, string GroupKey)>> VaultKeysOrThrow = VBTCChainView.AllVaultKeysOrThrow;
+
+        /// <summary>
+        /// Every group key the chain holds, in one spelling (<see cref="FrostKeyShareBinding.NormalizeKey"/>): each vault's
+        /// in state (<see cref="VaultKeysOrThrow"/>) and in this node's own contract records, and each key of a vault the
+        /// chain watches. Throws when state cannot be read, or not all of it.
+        /// </summary>
+        private static HashSet<string> GroupKeysOnChain()
         {
             var keys = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var (_, groupKey) in FrostKeyShareBinding.OnChainVaultKeys()) keys.Add(FrostKeyShareBinding.NormalizeKey(groupKey));
+            foreach (var (_, groupKey) in VaultKeysOrThrow()) keys.Add(FrostKeyShareBinding.NormalizeKey(groupKey));
             foreach (var contract in VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetAllContracts() ?? new List<VerifiedXCore.Bitcoin.Models.VBTCContractV2>())
                 keys.Add(FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
             foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts).FindAll())
                 keys.Add(FrostKeyShareBinding.NormalizeKey(key.GroupKeyHex));
             keys.Remove("");
             return keys;
-        };
+        }
 
         /// <summary>
-        /// Removes the shares of key ceremonies whose contract never reached the chain. A ceremony needs nothing on
-        /// chain to run, and every one that finishes here leaves a record, so without this the store only grew. A record
-        /// is removed only when all of this holds:
-        /// <list type="bullet">
-        /// <item>it was made, and (if it was) restored from peers, more than <see cref="AbandonedCeremonyGraceSeconds"/> ago;</item>
-        /// <item>the id it is filed under names nothing on chain (<see cref="NamesAContractOrKey"/>);</item>
-        /// <item>it records a group key, and no vault or vault key on chain carries that key (<see cref="GroupKeysOnChain"/>):
-        /// a share still filed under its ceremony's id belongs to the vault that carries its key.</item>
-        /// </list>
-        /// A record with no time or no group key is kept, and when anything on chain cannot be read nothing is removed.
-        /// The caller runs it on a synced node only: on a node still catching up, a vault's contract may not be in state
-        /// yet. Returns how many records were removed.
+        /// Removes the shares of key ceremonies whose contract never reached the chain. A ceremony needs nothing on chain
+        /// to run, and every one that finishes here leaves a record, so without this the store only grew.
+        /// <para>
+        /// A record is claimed when the id it is filed under names something on chain (<see cref="NamesAContractOrKey"/>)
+        /// or a vault or vault key on chain carries its group key (a share still filed under its ceremony's id belongs to
+        /// the vault that carries its key). As for a peer's backups of a missing owner: the first sweep that finds a
+        /// record unclaimed stamps it (<see cref="UnclaimedSince"/>), a sweep that finds it claimed clears the stamp, and
+        /// only a record still unclaimed with a stamp older than <see cref="AbandonedCeremonyGraceSeconds"/> is removed.
+        /// A share is removed, then, only when every daily sweep for thirty days read the chain whole and found nothing
+        /// that claims it; one reading gone wrong stamps at most, and the next clears it.
+        /// </para>
+        /// <para>
+        /// Nothing is stamped or removed unless the state is whole before and after the chain is read
+        /// (<see cref="StateIsWhole"/>) and every read succeeded: the records are all judged first and changed after.
+        /// A record with no group key is never removed. Returns how many records were removed.
+        /// </para>
         /// </summary>
         public static int DeleteAbandonedCeremonyShares(long? nowUnix = null)
         {
+            var removed = 0;
             try
             {
+                if (!StateIsWhole()) return 0;
                 var now = nowUnix ?? TimeUtil.GetTime();
                 var db = GetDb();
-                // Every record's id, key and times, without its share.
-                var aged = db.Query().Select(x => new { x.Id, x.SmartContractUID, x.GroupPublicKey, x.CreatedTimestamp, x.RestoredFromPeersAt }).ToList()
-                    .Where(r => r.CreatedTimestamp > 0 && now - Math.Max(r.CreatedTimestamp, r.RestoredFromPeersAt) > AbandonedCeremonyGraceSeconds
-                                && !string.IsNullOrEmpty(r.GroupPublicKey) && !string.IsNullOrEmpty(r.SmartContractUID))
-                    .ToList();
-                if (aged.Count == 0) return 0;
+                // Every record's id, key and stamp, without its share.
+                var records = db.Query().Select(x => new { x.Id, x.SmartContractUID, x.GroupPublicKey, x.UnclaimedSince }).ToList()
+                    .Where(r => !string.IsNullOrEmpty(r.GroupPublicKey) && !string.IsNullOrEmpty(r.SmartContractUID)).ToList();
+                if (records.Count == 0) return 0;
 
-                var onChain = GroupKeysOnChain();
+                // Judged first, all of them: an id that names something is looked up; only for the others is every
+                // vault's key read, once.
+                HashSet<string>? onChain = null;
                 var named = new Dictionary<string, bool>(StringComparer.Ordinal);
-                var removed = 0;
-                foreach (var r in aged)
+                var claimed = new Dictionary<long, bool>();
+                foreach (var r in records)
                 {
-                    if (onChain.Contains(FrostKeyShareBinding.NormalizeKey(r.GroupPublicKey))) continue;
                     if (!named.TryGetValue(r.SmartContractUID, out var isNamed))
                         named[r.SmartContractUID] = isNamed = NamesAContractOrKey(r.SmartContractUID);
-                    if (isNamed) continue;
+                    claimed[r.Id] = isNamed || (onChain ??= GroupKeysOnChain()).Contains(FrostKeyShareBinding.NormalizeKey(r.GroupPublicKey));
+                }
+                if (!StateIsWhole()) return 0; // a restore or rebuild began while the chain was read: nothing read then is used
+
+                foreach (var r in records)
+                {
+                    var isClaimed = claimed[r.Id];
+                    var remove = !isClaimed && r.UnclaimedSince > 0 && now - r.UnclaimedSince > AbandonedCeremonyGraceSeconds;
+                    var stamp = isClaimed ? 0 : r.UnclaimedSince > 0 ? r.UnclaimedSince : now;
+                    if (!remove && stamp == r.UnclaimedSince) continue;
                     lock (SaveGate)
                     {
-                        // Still the record that was judged: one relabelled or replaced in between is left for the next sweep.
+                        // Still the record that was judged: one relabelled, replaced or saved again in between is left
+                        // for the next sweep. Written back as stored (its share is not opened).
                         var held = db.FindById(r.Id);
-                        if (held == null || held.SmartContractUID != r.SmartContractUID || held.GroupPublicKey != r.GroupPublicKey
-                            || held.CreatedTimestamp != r.CreatedTimestamp || held.RestoredFromPeersAt != r.RestoredFromPeersAt)
+                        if (held == null || held.SmartContractUID != r.SmartContractUID || held.GroupPublicKey != r.GroupPublicKey || held.UnclaimedSince != r.UnclaimedSince)
                             continue;
-                        if (!db.Delete(r.Id)) continue;
+                        if (remove)
+                        {
+                            if (!db.Delete(r.Id)) continue;
+                        }
+                        else
+                        {
+                            held.UnclaimedSince = stamp;
+                            db.UpdateSafe(held);
+                            continue;
+                        }
                     }
                     removed++;
-                    LogUtility.Log($"[FROST KeyStore] Removed the share filed under {r.SmartContractUID} (group key {r.GroupPublicKey}): made {(now - r.CreatedTimestamp) / 86400} days ago, and nothing on chain names it or carries its key.",
+                    LogUtility.Log($"[FROST KeyStore] Removed the share filed under {r.SmartContractUID} (group key {r.GroupPublicKey}): for {(now - r.UnclaimedSince) / 86400} days nothing on chain has named it or carried its key.",
                         "FrostValidatorKeyStore.DeleteAbandonedCeremonyShares");
                 }
                 return removed;
             }
             catch (Exception ex)
             {
-                ErrorLogUtility.LogError($"Removing the shares of ceremonies without a contract failed; nothing more is removed this time: {ex.Message}", "FrostValidatorKeyStore.DeleteAbandonedCeremonyShares");
-                return 0;
+                // A read that fails comes before any change; a write that fails ends the sweep with what it had done.
+                ErrorLogUtility.LogError($"Looking for shares of ceremonies without a contract failed after {removed} removed; nothing more is stamped or removed this time: {ex.Message}", "FrostValidatorKeyStore.DeleteAbandonedCeremonyShares");
+                return removed;
             }
         }
 

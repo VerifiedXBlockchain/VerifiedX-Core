@@ -16,8 +16,9 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A validator's key records are indexed by the id they are filed under and by group key, so a lookup reads the
     /// records it names and not the whole store. The share of a ceremony whose contract never reached the chain is
-    /// removed thirty days after it was made; a share is kept whenever its id names a contract or a vault key, a vault
-    /// or vault key on chain carries its group key, it is younger than that, or the chain cannot be read.
+    /// removed once thirty days of daily sweeps have found nothing on chain that claims it; a share is kept whenever
+    /// its id names a contract or a vault key, a vault or vault key on chain carries its group key, or the chain could
+    /// not be read whole.
     /// </summary>
     [Collection("DbContextSequential")]
     public class FrostKeyStoreAbandonedSharesTests : IDisposable
@@ -28,8 +29,9 @@ namespace VerifiedXCore.Tests
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly Func<string, bool> _priorNames = FrostValidatorKeyStore.NamesAContractOrKey;
-        private readonly Func<HashSet<string>> _priorKeys = FrostValidatorKeyStore.GroupKeysOnChain;
-        private readonly Func<List<(string ScUid, string GroupKey)>> _priorVaultKeys = FrostKeyShareBinding.OnChainVaultKeys;
+        private readonly Func<List<(string ScUid, string GroupKey)>> _priorKeys = FrostValidatorKeyStore.VaultKeysOrThrow;
+        private readonly Func<bool> _priorWhole = FrostValidatorKeyStore.StateIsWhole;
+        private readonly long _priorRules = Globals.PathAuditRulesHeight;
 
         public FrostKeyStoreAbandonedSharesTests()
         {
@@ -42,8 +44,9 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             FrostValidatorKeyStore.NamesAContractOrKey = _priorNames;
-            FrostValidatorKeyStore.GroupKeysOnChain = _priorKeys;
-            FrostKeyShareBinding.OnChainVaultKeys = _priorVaultKeys;
+            FrostValidatorKeyStore.VaultKeysOrThrow = _priorKeys;
+            FrostValidatorKeyStore.StateIsWhole = _priorWhole;
+            Globals.PathAuditRulesHeight = _priorRules;
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -60,13 +63,14 @@ namespace VerifiedXCore.Tests
 
         private static bool Held(string filedUnder) => FrostValidatorKeyStore.GetKeyPackage(filedUnder, Me) != null;
 
-        /// <summary>The chain as the sweep sees it: the ids that name something, and the group keys vaults carry.</summary>
+        /// <summary>The chain as the sweep sees it, its state whole: the ids that name something, and the group keys vaults carry.</summary>
         private static void Chain(IEnumerable<string>? ids = null, IEnumerable<string>? groupKeys = null)
         {
             var named = new HashSet<string>(ids ?? Array.Empty<string>(), StringComparer.Ordinal);
-            var carried = (groupKeys ?? Array.Empty<string>()).Select(FrostKeyShareBinding.NormalizeKey).ToHashSet(StringComparer.Ordinal);
+            var carried = (groupKeys ?? Array.Empty<string>()).Select((k, i) => ($"vault-{i}", k)).ToList();
+            FrostValidatorKeyStore.StateIsWhole = () => true;
             FrostValidatorKeyStore.NamesAContractOrKey = named.Contains;
-            FrostValidatorKeyStore.GroupKeysOnChain = () => carried;
+            FrostValidatorKeyStore.VaultKeysOrThrow = () => carried;
         }
 
         private const long Grace = FrostValidatorKeyStore.AbandonedCeremonyGraceSeconds;
@@ -132,100 +136,252 @@ namespace VerifiedXCore.Tests
 
         // ---------------------------------------------------------------- shares of ceremonies without a contract
 
+        private static long Stamp(string filedUnder) => FrostValidatorKeyStore.GetKeyPackage(filedUnder, Me)!.UnclaimedSince;
+        private static int Sweep(long at) => FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(at);
+
         [Fact]
-        public void TheShareOfACeremonyWhoseContractNeverCame_IsRemovedAfterTheGrace_AndNotBefore()
+        public void TheShareOfACeremonyWhoseContractNeverCame_IsStampedWhenFirstSeenUnclaimed_AndRemovedThirtyDaysOn()
         {
             Chain();
-            Share("abandoned", Key('a'), Now);
+            Share("abandoned", Key('a'), Now - 400 * Day); // however long ago it was made: the wait starts when it is seen
 
-            Assert.Equal(0, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + Day));
-            Assert.Equal(0, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + Grace));
+            Assert.Equal(0, Sweep(Now));
+            Assert.Equal(Now, Stamp("abandoned"));
+            Assert.Equal(0, Sweep(Now + Day));
+            Assert.Equal(Now, Stamp("abandoned")); // the first sighting stands
+            Assert.Equal(0, Sweep(Now + Grace));
             Assert.True(Held("abandoned"));
 
-            Assert.Equal(1, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + Grace + 1));
+            Assert.Equal(1, Sweep(Now + Grace + 1));
             Assert.False(Held("abandoned"));
-            Assert.Equal(0, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + Grace + 2));
+            Assert.Equal(0, Sweep(Now + Grace + 2));
         }
 
         [Fact]
-        public void AVaultsShare_IsKept_HoweverOld_UnderItsContractsIdOrStillUnderItsCeremonys()
+        public void AShareThatIsClaimedAgain_LosesItsStamp_AndTheWaitStartsOver()
         {
-            var vaultKey = Key('b');
+            Chain();
+            Share("late-vault", Key('a'), Now);
+            Sweep(Now);
+            Assert.Equal(Now, Stamp("late-vault"));
+
+            // Its contract reaches the chain ten days on.
+            Chain(ids: new[] { "late-vault" });
+            Assert.Equal(0, Sweep(Now + 10 * Day));
+            Assert.Equal(0, Stamp("late-vault"));
+            Assert.Equal(0, Sweep(Now + 400 * Day));
+            Assert.Equal("share of late-vault", FrostValidatorKeyStore.GetKeyPackage("late-vault", Me)!.KeyPackage);
+
+            // Unclaimed once more (the contract is gone again): a new wait, from that sweep.
+            Chain();
+            Assert.Equal(0, Sweep(Now + 401 * Day));
+            Assert.Equal(Now + 401 * Day, Stamp("late-vault"));
+            Assert.Equal(0, Sweep(Now + 401 * Day + Grace));
+            Assert.Equal(1, Sweep(Now + 401 * Day + Grace + 1));
+        }
+
+        [Fact]
+        public void AVaultsShare_IsNeverStampedOrRemoved_UnderItsContractsIdOrStillUnderItsCeremonys()
+        {
             var movedOnKey = Key('c');
             Chain(ids: new[] { "contract-on-chain", "key-uid-of-a-rekey" },
                   groupKeys: new[] { "0x02" + Key('d'), movedOnKey.ToUpperInvariant() });
-            Share("contract-on-chain", vaultKey, Now);            // filed under its contract
+            Share("contract-on-chain", Key('b'), Now);            // filed under its contract
             Share("key-uid-of-a-rekey", Key('e'), Now);           // a later key of a watched vault, under the key's own UID
             Share("session-of-a-vault", Key('d'), Now);           // still under its ceremony's id: the vault on chain carries its key
             Share("session-other-spelling", movedOnKey, Now);     // the same, the chain spelling the key in capitals
             Share("abandoned-1", Key('f'), Now);
-            Share("abandoned-2", Key('g'), Now - 5 * Day);
+            Share("abandoned-2", Key('g'), Now);
 
-            Assert.Equal(2, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + 400 * Day));
+            Assert.Equal(0, Sweep(Now));
+            Assert.Equal(2, Sweep(Now + 400 * Day));
 
-            Assert.True(Held("contract-on-chain"));
-            Assert.True(Held("key-uid-of-a-rekey"));
-            Assert.True(Held("session-of-a-vault"));
-            Assert.True(Held("session-other-spelling"));
+            foreach (var kept in new[] { "contract-on-chain", "key-uid-of-a-rekey", "session-of-a-vault", "session-other-spelling" })
+            {
+                Assert.True(Held(kept), kept);
+                Assert.Equal(0, Stamp(kept));
+            }
             Assert.False(Held("abandoned-1"));
             Assert.False(Held("abandoned-2"));
             Assert.Equal("share of contract-on-chain", FrostValidatorKeyStore.GetKeyPackage("contract-on-chain", Me)!.KeyPackage);
         }
 
         [Fact]
-        public void AShareRestoredFromPeers_ANamelessKey_AndARecordWithNoTime_AreKept()
+        public void OneReadingOfTheChainGoneWrong_StampsAVaultsShareAtMost_AndTheNextReadingClearsIt()
         {
+            Share("session-of-a-vault", Key('d'), Now - 400 * Day);
+            Chain(groupKeys: new[] { Key('d') });
+            Assert.Equal(0, Sweep(Now));
+            Assert.Equal(0, Stamp("session-of-a-vault"));
+
+            // A reading that misses the vault (its tables being refilled, say) and gives no sign of it.
             Chain();
-            Share("restored-lately", Key('a'), Now - 100 * Day, restored: Now);
-            Share("no-group-key", "", Now - 100 * Day);
-            Share("no-time", Key('b'), 0);
-            Share("abandoned", Key('c'), Now - 100 * Day, restored: Now - 90 * Day);
+            Assert.Equal(0, Sweep(Now + Day));
+            Assert.True(Held("session-of-a-vault"));
+            Assert.Equal(Now + Day, Stamp("session-of-a-vault"));
 
-            Assert.Equal(1, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + Day));
+            // The next day's reading sees the vault again.
+            Chain(groupKeys: new[] { Key('d') });
+            Assert.Equal(0, Sweep(Now + 2 * Day));
+            Assert.Equal(0, Stamp("session-of-a-vault"));
 
-            Assert.True(Held("restored-lately"));
-            Assert.True(Held("no-group-key"));
-            Assert.True(Held("no-time"));
-            Assert.False(Held("abandoned"));
+            // Another bad reading, more than the grace after the first: the share is stamped anew, and kept.
+            Chain();
+            Assert.Equal(0, Sweep(Now + 40 * Day));
+            Assert.True(Held("session-of-a-vault"));
+            Assert.Equal(Now + 40 * Day, Stamp("session-of-a-vault"));
         }
 
         [Fact]
-        public void WhenTheChainCannotBeRead_NothingIsRemoved()
+        public void WhenAnyReadOfTheChainFails_NothingIsStampedOrRemoved_NotEvenWhatWasJudgedBeforeIt()
         {
+            Chain();
             Share("abandoned-1", Key('a'), Now);
             Share("abandoned-2", Key('b'), Now);
+            Share("fresh", Key('c'), Now);
+            Sweep(Now);
+            Share("fresh", Key('c'), Now); // saved again (a restore, a ceremony's own save): its stamp is gone
+            Assert.Equal(0, Stamp("fresh"));
 
-            FrostValidatorKeyStore.GroupKeysOnChain = () => throw new InvalidOperationException("state unavailable");
-            FrostValidatorKeyStore.NamesAContractOrKey = _ => false;
-            Assert.Equal(0, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + 400 * Day));
+            // The vaults' keys cannot be read.
+            FrostValidatorKeyStore.VaultKeysOrThrow = () => throw new InvalidOperationException("a contract could not be read just now");
+            Assert.Equal(0, Sweep(Now + 400 * Day));
 
-            FrostValidatorKeyStore.GroupKeysOnChain = () => new HashSet<string>();
-            FrostValidatorKeyStore.NamesAContractOrKey = _ => throw new InvalidOperationException("state unavailable");
-            Assert.Equal(0, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + 400 * Day));
+            // The second record's id cannot be looked up: the first, already judged, is not removed either.
+            FrostValidatorKeyStore.VaultKeysOrThrow = () => new List<(string, string)>();
+            var asked = 0;
+            FrostValidatorKeyStore.NamesAContractOrKey = _ => ++asked == 2 ? throw new InvalidOperationException("state unavailable") : false;
+            Assert.Equal(0, Sweep(Now + 400 * Day));
+            Assert.True(asked >= 2);
 
             Assert.True(Held("abandoned-1"));
             Assert.True(Held("abandoned-2"));
+            Assert.Equal(Now, Stamp("abandoned-1"));
+            Assert.Equal(Now, Stamp("abandoned-2"));
+            Assert.Equal(0, Stamp("fresh"));
+        }
+
+        [Fact]
+        public void WhenTheStateIsNotWhole_BeforeOrAfterTheChainIsRead_NothingIsStampedOrRemoved()
+        {
+            Chain();
+            Share("abandoned", Key('a'), Now);
+            Share("unseen", Key('b'), Now);
+            Sweep(Now);
+            Share("unseen", Key('b'), Now); // saved again: its stamp is gone
+
+            FrostValidatorKeyStore.StateIsWhole = () => false;
+            Assert.Equal(0, Sweep(Now + 400 * Day));
+
+            // Whole when the sweep begins, and a restore under way by the time the chain has been read.
+            var asked = 0;
+            FrostValidatorKeyStore.StateIsWhole = () => ++asked == 1;
+            Assert.Equal(0, Sweep(Now + 400 * Day));
+            Assert.Equal(2, asked);
+
+            Assert.True(Held("abandoned"));
+            Assert.Equal(Now, Stamp("abandoned"));
+            Assert.Equal(0, Stamp("unseen"));
+        }
+
+        [Fact]
+        public void TheStateIsWhole_OnASyncedNodeWithItsStateInPlace_AndNotDuringARestore()
+        {
+            var whole = _priorWhole; // the real check
+            var priorSynced = Globals.IsChainSynced;
+            try
+            {
+                Globals.IsChainSynced = true;
+                Assert.False(whole()); // a state that was never built
+                VerifiedXCore.Services.StateTreiStatusService.SetSynced(1);
+                Assert.True(whole());
+                VerifiedXCore.Utilities.SnapshotRestoreUtility.SetRestoreRunningForTests(true);
+                Assert.False(whole());
+                VerifiedXCore.Utilities.SnapshotRestoreUtility.SetRestoreRunningForTests(false);
+                Assert.True(whole());
+                Globals.IsChainSynced = false;
+                Assert.False(whole());
+            }
+            finally
+            {
+                VerifiedXCore.Utilities.SnapshotRestoreUtility.SetRestoreRunningForTests(false);
+                Globals.IsChainSynced = priorSynced;
+            }
+        }
+
+        [Fact]
+        public void ARecordWithNoGroupKey_IsNeverStampedOrRemoved()
+        {
+            Chain();
+            Share("no-group-key", "", Now);
+            Share("abandoned", Key('c'), Now);
+
+            Assert.Equal(0, Sweep(Now));
+            Assert.Equal(1, Sweep(Now + 400 * Day));
+
+            Assert.True(Held("no-group-key"));
+            Assert.Equal(0, Stamp("no-group-key"));
+            Assert.False(Held("abandoned"));
         }
 
         [Fact]
         public void ReadFromThisNodesOwnState_AContractInState_OrInItsContractRecords_KeepsItsShare()
         {
-            // The real readers, over this fixture's databases.
-            FrostKeyShareBinding.OnChainVaultKeys = () => new List<(string, string)> { ("a-vault", "02" + Key('d')) };
-            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = "in-state", ContractData = "x", OwnerAddress = "xOwner" });
+            // The real readers, over this fixture's databases. Under the rule a contract's text is judged before it is run.
+            FrostValidatorKeyStore.StateIsWhole = () => true;
+            Globals.PathAuditRulesHeight = 0;
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = "in-state-" + Guid.NewGuid().ToString("N"), ContractData = "not a contract", OwnerAddress = "xOwner" });
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = "in-state", ContractData = "not a contract", OwnerAddress = "xOwner" });
             VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = "in-contract-records", FrostGroupPublicKey = Key('e') });
             Share("in-state", Key('a'), Now);
             Share("in-contract-records", Key('b'), Now);
-            Share("session-of-a-vault-in-state", Key('d'), Now);
             Share("session-of-a-vault-in-records", Key('e'), Now);
             Share("abandoned", Key('c'), Now);
 
-            Assert.Equal(1, FrostValidatorKeyStore.DeleteAbandonedCeremonyShares(Now + 400 * Day));
+            Assert.Equal(0, Sweep(Now));
+            Assert.Equal(1, Sweep(Now + 400 * Day));
 
             Assert.True(Held("in-state"));
             Assert.True(Held("in-contract-records"));
-            Assert.True(Held("session-of-a-vault-in-state"));
             Assert.True(Held("session-of-a-vault-in-records"));
+            Assert.False(Held("abandoned"));
+        }
+
+        /// <summary>
+        /// The reader the sweep takes every vault's key from does not answer while a contract's reading is unsettled: a
+        /// contract that could not be decompiled is "not a vault" only once that is the answer the readers keep.
+        /// </summary>
+        [Fact]
+        public void TheVaultKeyReader_DoesNotAnswer_WhileAContractThatCouldNotBeReadMayStillBeAVault()
+        {
+            Globals.PathAuditRulesHeight = long.MaxValue; // the contract is judged by running its code
+            var uid = "unreadable-" + Guid.NewGuid().ToString("N");
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = "not a contract", OwnerAddress = "xOwner" });
+
+            // A share with nothing to claim it, its thirty days long over.
+            FrostValidatorKeyStore.StateIsWhole = () => true;
+            FrostValidatorKeyStore.NamesAContractOrKey = _ => false;
+            Share("abandoned", Key('a'), Now);
+            var raw = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            var record = raw.FindOne(x => x.SmartContractUID == "abandoned");
+            record.UnclaimedSince = Now - 400 * Day;
+            raw.Update(record);
+
+            // The contract's first reading fails: the sweep removes nothing on it.
+            Assert.Equal(0, Sweep(Now));
+            Assert.True(Held("abandoned"));
+
+            // Asked again, the reader still does not answer, and names the contract.
+            var again = Assert.Throws<InvalidOperationException>(() => VerifiedXCore.Bitcoin.Services.VBTCChainView.AllVaultKeysOrThrow());
+            Assert.Contains(uid, again.Message);
+
+            // The reader everything else uses leaves the same contract out with no sign of it. This third failure is the
+            // one the readers keep as the contract's answer.
+            Assert.Empty(VerifiedXCore.Bitcoin.Services.VBTCChainView.AllVaults());
+
+            // Settled as no vault, the contract no longer stops the reader, or the sweep.
+            Assert.Empty(VerifiedXCore.Bitcoin.Services.VBTCChainView.AllVaultKeysOrThrow());
+            Assert.Equal(1, Sweep(Now));
             Assert.False(Held("abandoned"));
         }
 

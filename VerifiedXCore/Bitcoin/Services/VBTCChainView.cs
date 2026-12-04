@@ -77,6 +77,34 @@ namespace VerifiedXCore.Bitcoin.Services
             return entry.Feature == null ? null : new Vault { State = state, Feature = entry.Feature, Name = entry.Name, Description = entry.Description };
         }
 
+        /// <summary>
+        /// Every vBTC V2 contract on chain with the group key it carries, or an exception: a contract whose code could not
+        /// be read just now, and whose reading is not yet settled as "not a vault", may be a vault, and
+        /// <see cref="AllVaults"/> leaves such a contract out without saying so. For a reader that acts on a key being
+        /// carried by no vault.
+        /// </summary>
+        internal static List<(string ScUid, string GroupKey)> AllVaultKeysOrThrow()
+        {
+            var keys = new List<(string, string)>();
+            foreach (var state in SmartContractStateTrei.GetSCST().FindAll())
+            {
+                if (string.IsNullOrEmpty(state.SmartContractUID) || string.IsNullOrEmpty(state.ContractData)) continue;
+                var vault = FromState(state);
+                if (vault != null)
+                {
+                    keys.Add((state.SmartContractUID, vault.Feature.FrostGroupPublicKey ?? string.Empty));
+                    continue;
+                }
+                // Not a vault, as far as this reading went: taken only when that is the answer the readers keep.
+                var settled = VBTCService.VbtcV2ReadingIsSettled(state)
+                    && (!VBTCService.IsVbtcV2Contract(state) || (_cache.TryGetValue(state.SmartContractUID, out var entry)
+                        && entry.Digest == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(state.ContractData)))));
+                if (!settled)
+                    throw new InvalidOperationException($"Contract {state.SmartContractUID} could not be read just now; it may be a vault.");
+            }
+            return keys;
+        }
+
         /// <summary>Every vBTC V2 contract on chain.</summary>
         public static List<Vault> AllVaults() =>
             (SmartContractStateTrei.GetSCST()?.FindAll() ?? Enumerable.Empty<SmartContractStateTrei>())
