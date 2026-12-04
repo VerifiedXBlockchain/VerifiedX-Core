@@ -63,7 +63,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (TooLargeToProve(tx))
                 {
                     // Its spends of recorded coins are frozen (see Build); every one is found here, past the cap of an event.
-                    if (position > 0) BtcReportVerifier.DeriveFreezes(tx.GetHash().ToString(), SortedInputs(tx), blockHeight, null, overlay, effects, db, int.MaxValue);
+                    if (position > 0) BtcReportVerifier.DeriveFreezes(tx.GetHash().ToString(), SortedInputs(tx), blockHeight, null, overlay, effects, db, int.MaxValue, BtcReportVerifier.RecreatedCoinIsOfThisBlock(Globals.LastBlock.Height + 1));
                     continue;
                 }
                 var isCoinbase = position == 0 && tx.IsCoinBase;
@@ -119,7 +119,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // are found by VaultsWithUnrecordedEvents and frozen by backfills. A coinbase spends nothing.
                     if (position == 0) continue;
                     var first = effects.Count;
-                    if (BtcReportVerifier.DeriveFreezes(txids[position], SortedInputs(tx), blockHeight, scopedVault, overlay, effects, db, BtcAttestRules.MaxSpendsPerEvent) == 0)
+                    if (BtcReportVerifier.DeriveFreezes(txids[position], SortedInputs(tx), blockHeight, scopedVault, overlay, effects, db, BtcAttestRules.MaxSpendsPerEvent, BtcReportVerifier.RecreatedCoinIsOfThisBlock(Globals.LastBlock.Height + 1)) == 0)
                         continue;
                     events.Add(new BtcReportEvent
                     {

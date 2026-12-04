@@ -823,6 +823,52 @@ namespace VerifiedXCore.Tests
             Assert.Equal(50_000, BtcAttestStore.Total(vault.Uid).HeldSats);
         }
 
+        /// <summary>
+        /// #295 / #644: a rewind orphans a deposit. On the new branch its transaction confirms lower, in the same block as a
+        /// spend too large to carry. The report makes the coin again and should freeze it, but the freeze rule read the
+        /// stored row's height, the one of the dropped branch, judged the coin made after the spend and skipped the freeze:
+        /// Bitcoin the vault no longer had kept counting as backing. From FreezeRecreatedCoinHeight the coin is of this block.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACoinMadeAgainLowerAndSpentOversizedInItsBlock_IsFrozen(bool fromTheHeight)
+        {
+            var prior = Globals.FreezeRecreatedCoinHeight;
+            Globals.FreezeRecreatedCoinHeight = fromTheHeight ? 1 : long.MaxValue;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var shared = _btc.Tip;
+                _btc.MineEmpty(3);
+                var deposit = Pay(vault.Script, 50_000);
+                var first = await MineAndReport(deposit);
+                Assert.Equal(first, Coin(deposit, 0).CreatedInHeight);
+
+                var branch = _btc.ForkAfter(shared);
+                var tooLarge = Pay(new[] { new OutPoint(deposit.GetHash(), 0) }, Enumerable.Range(0, 3_300).Select(_ => (Elsewhere(), 1_000L)).ToArray());
+                var lower = branch.Mine(deposit, tooLarge);                              // lower than where it was
+                Assert.True(lower < first);
+                branch.MineEmpty((int)(_btc.Tip - shared) + 2);
+                var rewind = RewindTo(branch, shared);
+                Assert.True((await Verify(rewind, Tip + 1)).Ok);
+                await Apply(Tip + 1, rewind);
+                _btc = branch;
+                Assert.Equal(VaultCoinStatus.Orphaned, Coin(deposit, 0).Status);
+
+                var headers = _btc.HeaderHexes(Meta.TipHeight + 1, Math.Max(Meta.TipHeight, lower + Depth));
+                var report = Signed(Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(lower), lower, headers, BtcAttestRules.EpochOf(Tip + 1))));
+                var (ok, why) = await Verify(report, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, report);
+
+                Assert.Equal(fromTheHeight ? VaultCoinStatus.Frozen : VaultCoinStatus.Unspent, Coin(deposit, 0).Status);
+                Assert.Equal(fromTheHeight ? 0 : 50_000, BtcAttestStore.Total(vault.Uid).HeldSats);
+            }
+            finally { Globals.FreezeRecreatedCoinHeight = prior; }
+        }
+
         [Fact]
         public async Task ARewindCanReachBackOverSeveralReportedBlocks_AndEachIsReportedAgainInOrder()
         {
