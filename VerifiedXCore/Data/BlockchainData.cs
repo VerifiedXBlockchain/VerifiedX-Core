@@ -627,6 +627,24 @@ namespace VerifiedXCore.Data
             return block;
         }
 
+        /// <summary>
+        /// Why this node's block store cannot be judged from, or null when it holds every block from genesis (height 0) to
+        /// its highest. Consensus rules read older blocks from the store (a validator's registrations, a topic's creation, the
+        /// block of a contract's last update, the blocks the path-audit rules start at), so a node missing one would judge a
+        /// block differently from every node that holds it.
+        /// </summary>
+        public static string? BlockStoreGap()
+        {
+            var blocks = GetBlocks();
+            var count = blocks.LongCount();
+            if (count == 0) return null;
+            var lowest = blocks.Min("Height").AsInt64;
+            var highest = blocks.Max("Height").AsInt64;
+            return lowest == 0 && count == highest + 1
+                ? null
+                : $"the block store holds {count} block(s) for heights {lowest} to {highest}, not every height from genesis once";
+        }
+
 
         public static Block? GetBlockByHash(string hash)
         {

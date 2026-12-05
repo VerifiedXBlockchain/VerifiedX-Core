@@ -135,6 +135,10 @@ namespace VerifiedXCore.Services
             if (!Globals.ProofVerifierReady)
                 return false;
 
+            // Nor one whose block store misses blocks: it judges no block (BlockValidatorService.ValidateBlockOnce).
+            if (Globals.DatabaseCorruptionDetected)
+                return false;
+
             var acc = AccountData.GetLocalValidator();
             if (acc == null || acc.GetPrivKey == null)
                 return false;

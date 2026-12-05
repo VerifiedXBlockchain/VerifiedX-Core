@@ -569,6 +569,26 @@ namespace VerifiedXCore.Tests
             Assert.Null(committed.Block);
         }
 
+        [Fact]
+        public async Task ACasterWhoseBlockStoreMissesBlocks_SignsNothing()
+        {
+            var prior = Globals.DatabaseCorruptionDetected;
+            try
+            {
+                // The incident's case, which is otherwise finished: four hold A. Flagged at startup, this caster signs nothing.
+                var a = NextBlock(3, 1_000);
+                PeersAnswer(new() { [1] = Holding(1, a), [2] = Holding(2, a), [3] = Holding(3, a), [4] = Holding(4, a) });
+                HoldersSignAgain(a, 1, 2, 3, 4);
+                Globals.DatabaseCorruptionDetected = true;
+
+                await HeldClaimResolver.ResolveAsync(H);
+
+                Assert.Empty(_committed);
+                Assert.Null(AttestationGuard.SignedAt(H));
+            }
+            finally { Globals.DatabaseCorruptionDetected = prior; }
+        }
+
         /// <summary>The casters' routes: GetAttestations serves what each signed; SubmitAttestation takes anything.</summary>
         private sealed class CasterRoutes : IHttpClientFactory
         {
