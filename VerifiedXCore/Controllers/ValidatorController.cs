@@ -654,6 +654,22 @@ namespace VerifiedXCore.Controllers
             return Ok(JsonConvert.SerializeObject(list));
         }
 
+        /// <summary>
+        /// What this caster signed at a height not yet committed here: the hash, and the block when it kept it. Casters ask
+        /// each other this after a restart, to finish a block some of them signed before they stopped or to give up a claim
+        /// that can never gather a certificate (HeldClaimResolver). A committed height answers with nothing.
+        /// </summary>
+        [HttpGet]
+        [Route("GetSignedBlock/{blockHeight}")]
+        public ActionResult<string> GetSignedBlock(long blockHeight)
+        {
+            var remoteIp = HttpContext.Connection.RemoteIpAddress?.ToString().Replace("::ffff:", "");
+            if (remoteIp != null && Globals.BannedIPs.ContainsKey(remoteIp))
+                return Unauthorized();
+            var answer = blockHeight > Globals.LastBlock.Height ? HeldClaimResolver.Own(blockHeight) : new HeldClaimResolver.Answer { Height = blockHeight };
+            return Ok(JsonConvert.SerializeObject(answer));
+        }
+
         [HttpPost]
         [Route("RequestBlock")]
         public async Task<ActionResult<string>> RequestBlock([FromBody] RequestBlockRequest? req)

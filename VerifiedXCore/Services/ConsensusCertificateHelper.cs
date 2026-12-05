@@ -156,7 +156,7 @@ namespace VerifiedXCore.Services
             }
 
             // One block per height: never sign a second, different block at a height this node already signed.
-            if (!AttestationGuard.TryClaim(block.Height, block.Hash))
+            if (!AttestationGuard.TryClaim(block))
             {
                 var signed = AttestationGuard.SignedAt(block.Height) ?? "";
                 var why = signed.Length > 0

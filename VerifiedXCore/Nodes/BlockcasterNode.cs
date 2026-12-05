@@ -1462,6 +1462,11 @@ namespace VerifiedXCore.Nodes
 
                     _ = CleanupApprovedCasterBlocks();
 
+                    // A block signed here before every caster stopped is finished, or a claim that can never win is given
+                    // up, before a new block is picked for the height (HeldClaimResolver).
+                    if (LooksAtHeldClaims(Height) && await HeldClaimResolver.ResolveAsync(Height))
+                        continue;
+
                     await ValidatorSnapshotService.RefreshSnapshotIfNeededAsync(Height);
 
                     // DETERMINISTIC-CONSENSUS: Periodic validator list sync between casters
@@ -4736,6 +4741,22 @@ namespace VerifiedXCore.Nodes
         /// then applies the same chain/broadcast sequencing as the pre-fix paths (winner vs peer-fetch layouts differ).
         /// Must run only after successful multi-caster hash agreement.
         /// </summary>
+        /// <summary>Commits a block signed before the casters stopped, once its certificate is gathered (<see cref="HeldClaimResolver"/>).</summary>
+        internal static Task CommitHeldBlockAsync(Block block) => CommitCasterBlockPostAgreementAsync(block, block.Validator, "held-claim", false);
+
+        /// <summary>The height this caster's rounds are at and how many it has started there.</summary>
+        private static (long Height, int Count) _roundsAt = (-1, 0);
+
+        /// <summary>
+        /// Whether this caster looks at what the casters signed at the height before its round: when it holds a claim there
+        /// from before its restart, or from its third round there on.
+        /// </summary>
+        internal static bool LooksAtHeldClaims(long height)
+        {
+            _roundsAt = _roundsAt.Height == height ? (height, _roundsAt.Count + 1) : (height, 1);
+            return AttestationGuard.ClaimedBeforeStart(height) || _roundsAt.Count >= 3;
+        }
+
         private static async Task CommitCasterBlockPostAgreementAsync(Block block, string terminalWinner, string producerIp, bool winnerCraftedLayout)
         {
             if (block == null || string.IsNullOrEmpty(producerIp))
