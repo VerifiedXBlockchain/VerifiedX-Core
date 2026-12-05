@@ -194,11 +194,19 @@ namespace VerifiedXCore.Services
         /// Whether <paramref name="block"/>'s time is the one its hash was made with. The hash joins the time and the
         /// transaction count with nothing between them, so a copy moving digits from one to the other hashes the same: the
         /// count must be the block's transactions, and the merkle root theirs, before the time can be read from the block.
+        /// A block that cannot be read so (a peer's, with a missing transaction or a hash that is not hex) is not bound.
         /// </summary>
-        public static bool TimeIsBound(Block? block) =>
-            block?.Transactions != null && block.NumOfTx == block.Transactions.Count
-            && string.Equals(block.MerkleRoot, block.MerkleRootOf(), StringComparison.Ordinal)
-            && string.Equals(block.GetBlockHash(), block.Hash, StringComparison.Ordinal);
+        public static bool TimeIsBound(Block? block)
+        {
+            try
+            {
+                return block?.Transactions != null && block.NumOfTx == block.Transactions.Count
+                    && block.Transactions.All(t => t != null && !string.IsNullOrEmpty(t.Hash))
+                    && string.Equals(block.MerkleRoot, block.MerkleRootOf(), StringComparison.Ordinal)
+                    && string.Equals(block.GetBlockHash(), block.Hash, StringComparison.Ordinal);
+            }
+            catch { return false; }
+        }
 
         /// <summary>
         /// <see cref="TryClaim(long, string?)"/> for <paramref name="block"/>, keeping the block itself beside the claim. A

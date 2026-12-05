@@ -452,6 +452,31 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AnAnswerWhoseBlockCannotBeRead_CountsAsUnknown_AndTheRoundGoesOn()
+        {
+            // Four hold A and answer; two of the answers carry A with a transaction list that cannot be read (a missing entry,
+            // a hash that is not hex). Those two count as unknown, A still has its holders, and the round is not ended.
+            CommitteeRecord();
+            var a = NextBlock(3, 1_000);
+            Answer Broken(int i, Transaction? tx)
+            {
+                var copy = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(a))!;
+                copy.Transactions = new List<Transaction> { tx! };
+                copy.NumOfTx = 1;                                                          // the count agrees: only the list cannot be read
+                return new Answer { Height = H, Hash = a.Hash, Block = copy, Signature = SignedBy(i, a) };
+            }
+            PeersAnswer(new() { [1] = Broken(1, null), [2] = Broken(2, new Transaction { Hash = "not-hex" }), [3] = Holding(3, a), [4] = Holding(4, a) });
+            HoldersSignAgain(a, 3, 4);
+
+            var resolved = await HeldClaimResolver.ResolveAsync(H);                       // returns; nothing thrown
+
+            Assert.False(resolved);                                                        // two holders known, three free: the round's block can win
+            Assert.False(AttestationGuard.TimeIsBound(Broken(1, null).Block));
+            Assert.False(AttestationGuard.TimeIsBound(Broken(2, new Transaction { Hash = "not-hex" }).Block));
+            Assert.Null(HeldClaimResolver.Proven(_casters[1].Address, Broken(1, null), H, _tip));
+        }
+
+        [Fact]
         public async Task WithoutACommitteeRecord_NoClaimIsGivenUp()
         {
             // The same split as above, in the legacy era: the caster set is made up from this node's peers, which is not what

@@ -181,8 +181,13 @@ namespace VerifiedXCore.Services
         {
             if (answer == null || answer.Height != height) return null;
             if (string.IsNullOrEmpty(answer.Hash)) return "";
-            return Extends(answer.Block, answer.Hash, height, tip) && !string.IsNullOrEmpty(answer.Signature)
-                && SignatureService.VerifySignature(member, Message(answer.Block!), answer.Signature) ? answer.Hash : null;
+            // A peer's answer that cannot be read counts as unknown; it never ends this caster's round.
+            try
+            {
+                return Extends(answer.Block, answer.Hash, height, tip) && !string.IsNullOrEmpty(answer.Signature)
+                    && SignatureService.VerifySignature(member, Message(answer.Block!), answer.Signature) ? answer.Hash : null;
+            }
+            catch { return null; }
         }
 
         /// <summary>
@@ -199,12 +204,16 @@ namespace VerifiedXCore.Services
             return hash =>
             {
                 if (!bodies.TryGetValue(hash, out var block)) return null;
-                var carried = VreeElection.CarriedCommittee(block) != null;
-                if (!carried && !recordEra) return null;
-                var members = ConsensusCertificateVerifier.AttestorSetFor(block);
-                var all = new HashSet<string>(known, StringComparer.Ordinal);
-                all.UnionWith(members);
-                return new Verifier(members, ConsensusCertificateVerifier.RequiredAttestationsFor(block), ConsensusQuorum.Required(all.Count));
+                try
+                {
+                    var carried = VreeElection.CarriedCommittee(block) != null;
+                    if (!carried && !recordEra) return null;
+                    var members = ConsensusCertificateVerifier.AttestorSetFor(block);
+                    var all = new HashSet<string>(known, StringComparer.Ordinal);
+                    all.UnionWith(members);
+                    return new Verifier(members, ConsensusCertificateVerifier.RequiredAttestationsFor(block), ConsensusQuorum.Required(all.Count));
+                }
+                catch { return null; }   // a peer's block this node cannot judge: nothing is given up on it
             };
         }
 
@@ -213,6 +222,17 @@ namespace VerifiedXCore.Services
         /// Returns true when it committed a held block.
         /// </summary>
         public static async Task<bool> ResolveAsync(long height)
+        {
+            // The casters' answers are peers' data: whatever they hold, the round that asked goes on.
+            try { return await ResolveOnceAsync(height); }
+            catch (Exception ex)
+            {
+                CasterLogUtility.Log($"HELD-CLAIM: h={height} not resolved: {ex.GetType().Name}: {ex.Message}", "CERT");
+                return false;
+            }
+        }
+
+        private static async Task<bool> ResolveOnceAsync(long height)
         {
             var tip = Globals.LastBlock;
             if (tip == null || height != tip.Height + 1 || string.IsNullOrEmpty(Globals.ValidatorAddress)) return false;
