@@ -214,7 +214,7 @@ namespace VerifiedXCore.Services
         public static bool RefusalDependsOnCommittee(Block block) =>
             block.ConsensusCertificate is { Attestations.Count: > 0 } cert && NamesBlock(cert, block);
 
-        private static HashSet<string> BuildCasterAddressSet()
+        internal static HashSet<string> BuildCasterAddressSet()
         {
             var set = new HashSet<string>(StringComparer.Ordinal);
             foreach (var p in Globals.BlockCasters)

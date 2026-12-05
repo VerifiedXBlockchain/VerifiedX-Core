@@ -67,7 +67,7 @@ namespace VerifiedXCore.Services
             void MergeVerified(IEnumerable<CasterAttestation>? list) =>
                 ConsensusCertificateVerifier.CountAttestations(list, attestorSet, msg, need, merged);
 
-            MergeVerified(ConsensusAttestationStore.GetForHeight(height));
+            MergeVerified(ConsensusAttestationStore.GetForHeight(height, blockHash));
             if (merged.Count >= need)
                 return true;
 
@@ -81,7 +81,7 @@ namespace VerifiedXCore.Services
                     {
                         using var client = Globals.HttpClientFactory.CreateClient();
                         var ip = peer.PeerIP.Replace("::ffff:", "");
-                        var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetAttestations/{height}";
+                        var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetAttestations/{height}?hash={Uri.EscapeDataString(blockHash)}";
                         using var resp = await client.GetAsync(uri).WaitAsync(TimeSpan.FromSeconds(3));
                         if (!resp.IsSuccessStatusCode)
                             continue;
@@ -135,6 +135,10 @@ namespace VerifiedXCore.Services
             if (!Globals.ProofVerifierReady)
                 return false;
 
+            // Nor one whose block store misses blocks: it judges no block (BlockValidatorService.ValidateBlockOnce).
+            if (Globals.DatabaseCorruptionDetected)
+                return false;
+
             var acc = AccountData.GetLocalValidator();
             if (acc == null || acc.GetPrivKey == null)
                 return false;
@@ -173,7 +177,7 @@ namespace VerifiedXCore.Services
 
             // Wave 4: store our OWN attestation locally too — previously the winner only pushed
             // to peers and polled them back, so its own signature wasn't in its local store.
-            ConsensusAttestationStore.TryAdd(block.Height, acc.Address, new CasterAttestation
+            ConsensusAttestationStore.TryAdd(block.Height, acc.Address, block.Hash, new CasterAttestation
             {
                 CasterAddress = acc.Address,
                 Signature = sig,
@@ -223,7 +227,7 @@ namespace VerifiedXCore.Services
                     {
                         using var client = Globals.HttpClientFactory.CreateClient();
                         var ip = peer.PeerIP.Replace("::ffff:", "");
-                        var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetAttestations/{block.Height}";
+                        var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetAttestations/{block.Height}?hash={Uri.EscapeDataString(block.Hash ?? "")}";
                         using var resp = await client.GetAsync(uri).WaitAsync(TimeSpan.FromSeconds(3));
                         if (!resp.IsSuccessStatusCode)
                             continue;
@@ -277,7 +281,7 @@ namespace VerifiedXCore.Services
                 if (merged.Count >= need)
                     return;
 
-                ConsensusCertificateVerifier.CountAttestations(ConsensusAttestationStore.GetForHeight(block.Height), attestorSet, msg, need, merged);
+                ConsensusCertificateVerifier.CountAttestations(ConsensusAttestationStore.GetForHeight(block.Height, block.Hash), attestorSet, msg, need, merged);
 
                 if (merged.Count < need)
                 {
@@ -289,7 +293,7 @@ namespace VerifiedXCore.Services
                         {
                             using var client = Globals.HttpClientFactory.CreateClient();
                             var ip = peer.PeerIP.Replace("::ffff:", "");
-                            var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetAttestations/{block.Height}";
+                            var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetAttestations/{block.Height}?hash={Uri.EscapeDataString(block.Hash ?? "")}";
                             using var resp = await client.GetAsync(uri).WaitAsync(TimeSpan.FromSeconds(3));
                             if (!resp.IsSuccessStatusCode) continue;
                             var body = await resp.Content.ReadAsStringAsync();
