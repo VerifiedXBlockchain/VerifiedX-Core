@@ -4336,9 +4336,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 bool NamesVault(VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState e)
                 {
                     if (string.Equals(e.SmartContractUID, vault, StringComparison.Ordinal)) return true;
-                    if (string.IsNullOrWhiteSpace(e.AllocationsJson)) return false;
-                    var plan = JsonConvert.DeserializeObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(e.AllocationsJson);
-                    return plan != null && plan.Any(a => a != null && string.Equals(a.SmartContractUID, vault, StringComparison.Ordinal));
+                    return VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.AllocationsOf(e).Any(a => a != null && string.Equals(a.SmartContractUID, vault, StringComparison.Ordinal));
                 }
                 var exits = VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.FindByBurnHashPrefix(parts[0]).Where(NamesVault).ToList();
                 return exits.Count > 0 && exits.All(e => e.IsComplete && !e.IsFailedRecord);

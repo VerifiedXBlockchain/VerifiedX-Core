@@ -86,7 +86,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether an exit's signing reference carries its whole burn id (<see cref="ExitSigningReference(VBTCBridgeBtcExitState, string)"/>).</summary>
         public static bool NamedByWholeBurn(VBTCBridgeBtcExitState exit) => exit.ExitVfxHeight >= Globals.BridgeExitFullReferenceHeight;
 
-        private static List<PoolUnlockAllocation> AllocationsOf(VBTCBridgeBtcExitState? exit)
+        internal static List<PoolUnlockAllocation> AllocationsOf(VBTCBridgeBtcExitState? exit)
         {
             if (exit == null || string.IsNullOrWhiteSpace(exit.AllocationsJson)) return new List<PoolUnlockAllocation>();
             try { return JsonConvert.DeserializeObject<List<PoolUnlockAllocation>>(exit.AllocationsJson) ?? new List<PoolUnlockAllocation>(); }

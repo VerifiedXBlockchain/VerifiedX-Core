@@ -227,7 +227,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             try
             {
                 return Newtonsoft.Json.Linq.JToken.DeepEquals(
-                    Newtonsoft.Json.Linq.JToken.Parse(posted),
+                    VerifiedXCore.Utilities.BoundedJson.Parse(posted, FrostRequestBodyLimits.PackageShape),
                     Newtonsoft.Json.Linq.JToken.Parse(mine));
             }
             catch { return false; }
