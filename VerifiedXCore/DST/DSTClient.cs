@@ -834,6 +834,14 @@ namespace VerifiedXCore.DST
             }
         }
 
+        /// <summary>
+        /// Why a shop's thumbnail is not kept, judged by the first bytes it sends, or null: the check a node makes of an
+        /// NFT's assets (<see cref="VerifiedXCore.Beacon.BeaconClient.ImageKindRefusal"/>). A thumbnail is fetched when a
+        /// user browses a shop and is shown by the wallet, under a .jpg name whatever the shop sends.
+        /// </summary>
+        internal static string? ThumbnailKindRefusal(byte[]? firstBytes) =>
+            firstBytes == null ? null : VerifiedXCore.Beacon.BeaconClient.ImageKindRefusal(firstBytes.AsSpan(0, Math.Min(firstBytes.Length, 16)));
+
         public static async Task GetListingAssetThumbnails(Message message, string scUID)
         {
             int attempts = 0;
@@ -1030,6 +1038,19 @@ namespace VerifiedXCore.DST
                                                     Array.Resize(ref imageData, imageData.Length + dataLength);
                                                 }
                                                 Array.Copy(packetData, dataOffset, imageData, imageData.Length - dataLength, dataLength);
+
+                                                // The first bytes say what the file is, whatever its name: a thumbnail of a kind this
+                                                // node does not keep is asked for no further and is not written (as for an NFT's assets).
+                                                if (expectedSequenceNumber == 0 && DSTClient.ThumbnailKindRefusal(imageData) is { } kindRefusal)
+                                                {
+                                                    SCLogUtility.Log($"Thumbnail {_asset} not kept: {kindRefusal}", "DSTClient.GetListingAssetThumbnails()-K");
+                                                    stopAssetBuild = true;
+                                                    imageData = null;
+                                                    assetSuccessCount += 1; // settled: it is not asked for again
+                                                    fileStream.Dispose();
+                                                    File.Delete(path);
+                                                    break;
+                                                }
 
                                                 // Send an acknowledgement packet
                                                 //var ackNumber = BitConverter.GetBytes(sequenceNumber);

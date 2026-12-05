@@ -733,6 +733,19 @@ namespace VerifiedXCore.DST
                                                 }
                                                 Array.Copy(packetData, dataOffset, imageData, imageData.Length - dataLength, dataLength);
 
+                                                // The first bytes say what the file is, whatever its name: a thumbnail of a kind this
+                                                // node does not keep is asked for no further and is not written (as for an NFT's assets).
+                                                if (expectedSequenceNumber == 0 && DSTClient.ThumbnailKindRefusal(imageData) is { } kindRefusal)
+                                                {
+                                                    SCLogUtility.Log($"Thumbnail {_asset} not kept: {kindRefusal}", "DSTClient.GetListingAssetThumbnails()-K");
+                                                    stopAssetBuild = true;
+                                                    imageData = null;
+                                                    assetSuccessCount += 1; // settled: it is not asked for again
+                                                    fileStream.Dispose();
+                                                    File.Delete(path);
+                                                    break;
+                                                }
+
                                                 // Send an acknowledgement packet
                                                 //var ackNumber = BitConverter.GetBytes(sequenceNumber);
                                                 //await udpAssets.SendAsync(ackNumber, ackNumber.Length, ConnectedShopServer);
