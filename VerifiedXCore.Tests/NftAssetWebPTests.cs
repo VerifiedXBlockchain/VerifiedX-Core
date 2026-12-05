@@ -24,6 +24,7 @@ namespace VerifiedXCore.Tests
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly HttpClient _priorClient = BeaconClient.AssetDownloadClient;
+        private readonly long _priorMaxAssetBytes = BeaconClient.MaxAssetBytes;
         private byte[] _file = Array.Empty<byte>();
 
         private sealed class Beacon : HttpMessageHandler
@@ -45,6 +46,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             BeaconClient.AssetDownloadClient = _priorClient;
+            BeaconClient.MaxAssetBytes = _priorMaxAssetBytes;
             Globals.CustomPath = _priorCustomPath;
             RemoveContractFolders();
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -149,6 +151,112 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(-1, answer.Status);
             Assert.True(beacon.Content.Served <= 16, $"{beacon.Content.Served} bytes were read from the beacon");
+        }
+
+        // ---------------------------------------------------------------- the longest asset a node downloads
+
+        /// <summary>A body of a given length that says, or does not say, how long it is, and counts what is read from it.</summary>
+        private sealed class LongBody : HttpContent
+        {
+            private readonly long _length;
+            private readonly bool _announced;
+            public long Served;
+            public LongBody(long length, bool announced) { _length = length; _announced = announced; }
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => throw new NotSupportedException();
+            protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new Body(this));
+            protected override bool TryComputeLength(out long length) { length = _length; return _announced; }
+
+            private sealed class Body : Stream
+            {
+                private readonly LongBody _owner;
+                public Body(LongBody owner) => _owner = owner;
+                public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                {
+                    var n = (int)Math.Min(buffer.Length, _owner._length - _owner.Served);
+                    buffer.Span.Slice(0, n).Fill((byte)'a');
+                    _owner.Served += n;
+                    return ValueTask.FromResult(n);
+                }
+                public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+                public override bool CanRead => true;
+                public override bool CanSeek => false;
+                public override bool CanWrite => false;
+                public override long Length => throw new NotSupportedException();
+                public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+                public override void Flush() { }
+                public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+                public override void SetLength(long value) => throw new NotSupportedException();
+                public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            }
+        }
+
+        private sealed class LongBeacon : HttpMessageHandler
+        {
+            public readonly LongBody Body;
+            public LongBeacon(long length, bool announced) => Body = new LongBody(length, announced);
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = Body });
+        }
+
+        private async Task<(BeaconResponse Answer, string Path, LongBody Body)> DownloadOfLength(long length, bool announced)
+        {
+            var beacon = new LongBeacon(length, announced);
+            BeaconClient.AssetDownloadClient = new HttpClient(beacon);
+            var contract = Contract();
+            var answer = await BeaconClient.Receive_New("film.bin", "203.0.113.9", 13338, contract);
+            return (answer, NFTAssetFileUtility.CreateNFTAssetPath("film.bin", contract), beacon.Body);
+        }
+
+        private static void AssertNothingKept(string path)
+        {
+            Assert.False(File.Exists(path));
+            Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*", SearchOption.AllDirectories)); // no partial file either
+        }
+
+        [Fact]
+        public void TheLongestAssetANodeDownloads_IsWhatABeaconTakes()
+        {
+            Assert.Equal(152L * 1024 * 1024, BeaconClient.MaxAssetBytes);
+        }
+
+        [Fact]
+        public async Task AnAssetAnnouncedAsLongerThanANodeDownloads_IsRefusedUnread()
+        {
+            BeaconClient.MaxAssetBytes = 1_000_000;
+
+            var (answer, path, body) = await DownloadOfLength(BeaconClient.MaxAssetBytes + 1, announced: true);
+
+            Assert.Equal(-1, answer.Status);
+            Assert.Contains("longer than this node downloads", answer.Description);
+            Assert.Equal(0, body.Served);
+            AssertNothingKept(path);
+        }
+
+        [Fact]
+        public async Task AnAssetThatRunsPastTheBoundWithoutSayingSo_IsStoppedThere_AndItsPartialFileDeleted()
+        {
+            BeaconClient.MaxAssetBytes = 1_000_000;
+
+            // Fifty times the bound, sent without a length.
+            var (answer, path, body) = await DownloadOfLength(50_000_000, announced: false);
+
+            Assert.Equal(-1, answer.Status);
+            Assert.Contains("longer than this node downloads", answer.Description);
+            Assert.InRange(body.Served, BeaconClient.MaxAssetBytes + 1, BeaconClient.MaxAssetBytes + 200_000); // read no further than a buffer past the bound
+            AssertNothingKept(path);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnAssetExactlyAsLongAsANodeDownloads_IsSaved(bool announced)
+        {
+            BeaconClient.MaxAssetBytes = 1_000_000;
+
+            var (answer, path, _) = await DownloadOfLength(BeaconClient.MaxAssetBytes, announced);
+
+            Assert.Equal(1, answer.Status);
+            Assert.Equal(BeaconClient.MaxAssetBytes, new FileInfo(path).Length);
         }
 
         /// <summary>A body that gives its first bytes and then breaks off, or never gives another byte.</summary>

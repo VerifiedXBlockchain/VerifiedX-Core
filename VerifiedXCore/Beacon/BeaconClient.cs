@@ -375,6 +375,13 @@ namespace VerifiedXCore.Beacon
             return new BeaconResponse { Status = -1, Description = "Fail" };
         }
 
+        /// <summary>
+        /// The longest asset a node downloads: what a beacon takes for one upload (BeaconStartup). A download is asked for
+        /// by whoever sends an NFT, so without a bound the sender decides how much of the receiver's disk it fills. Not a
+        /// constant only so that tests can lower it.
+        /// </summary>
+        internal static long MaxAssetBytes = 152L * 1024 * 1024;
+
         public static async Task<BeaconResponse> Receive_New(string fileName, string TargetIP, int Port, string scUID)
         {
             bool fileExist = File.Exists(NFTAssetFileUtility.CreateNFTAssetPath(fileName, scUID));
@@ -414,6 +421,11 @@ namespace VerifiedXCore.Beacon
                         return new BeaconResponse { Status = -1, Description = "Failed" };
                     }
 
+                    // A file announced as longer than a node keeps is refused before any of it is read.
+                    const string tooLong = "The asset is longer than this node downloads";
+                    if (response.Content.Headers.ContentLength > MaxAssetBytes)
+                        return new BeaconResponse { Status = -1, Description = tooLong };
+
                     // The start of the file says what it is, whatever its name: an image of a kind that is not kept is never written.
                     using var content = await response.Content.ReadAsStreamAsync(deadline.Token);
                     var head = new byte[16];
@@ -438,7 +450,18 @@ namespace VerifiedXCore.Beacon
                         {
                             created = true;
                             await fileStream.WriteAsync(head.AsMemory(0, read), deadline.Token);
-                            await content.CopyToAsync(fileStream, deadline.Token);
+                            // Counted as it is written, whatever length was announced: reading stops at the first byte
+                            // past the bound, what was written is deleted below, and the asset is refused.
+                            long written = read;
+                            var buffer = new byte[81920];
+                            int n;
+                            while ((n = await content.ReadAsync(buffer, deadline.Token)) > 0)
+                            {
+                                written += n;
+                                if (written > MaxAssetBytes)
+                                    return new BeaconResponse { Status = -1, Description = tooLong };
+                                await fileStream.WriteAsync(buffer.AsMemory(0, n), deadline.Token);
+                            }
                         }
                         File.Move(partial, saveArea, overwrite: true);
                         created = false;

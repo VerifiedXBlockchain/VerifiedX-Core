@@ -78,6 +78,12 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>Validators and casters make no thumbnails: a received file must not be able to stop a block producer.</summary>
         internal static bool MakesThumbnails => string.IsNullOrEmpty(Globals.ValidatorAddress);
+
+        /// <summary>
+        /// No node makes a thumbnail of a PDF: that meant rendering a file anyone can send with the PDF library this
+        /// node ships. A PDF asset is kept and shown without one.
+        /// </summary>
+        internal static bool MakesPdfThumbnails => false;
         public static string GetvBTCDefaultLogoLocation()
         {
             var assetLocation = Globals.IsTestNet != true ? "Logos" : "LogosTestNet";
@@ -307,6 +313,8 @@ namespace VerifiedXCore.Utilities
                     var fileExt = originPath.ToFileExtension();
                     if (fileExt == ".pdf")
                     {
+                        if (!MakesPdfThumbnails)
+                            return;
                         var pdfBytes = File.ReadAllBytes(originPath);
                         var pdfImage = PdfToImage(pdfBytes);
 
