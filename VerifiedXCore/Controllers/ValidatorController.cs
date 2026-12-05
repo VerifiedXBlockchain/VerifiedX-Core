@@ -632,7 +632,7 @@ namespace VerifiedXCore.Controllers
                     Timestamp = TimeUtil.GetTime()
                 };
 
-                if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, att, out var err))
+                if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, body.BlockHash, att, out var err))
                     return Conflict(err);
 
                 return Ok();
@@ -645,12 +645,13 @@ namespace VerifiedXCore.Controllers
 
         [HttpGet]
         [Route("GetAttestations/{blockHeight}")]
-        public ActionResult<string> GetAttestations(long blockHeight)
+        public ActionResult<string> GetAttestations(long blockHeight, [FromQuery] string? hash = null)
         {
             var remoteIp = HttpContext.Connection.RemoteIpAddress?.ToString().Replace("::ffff:", "");
             if (remoteIp != null && Globals.BannedIPs.ContainsKey(remoteIp))
                 return Unauthorized();
-            var list = ConsensusAttestationStore.GetForHeight(blockHeight);
+            // With the block's hash, only the attestations over it: a caster that gave up a block at the height has a later one.
+            var list = ConsensusAttestationStore.GetForHeight(blockHeight, hash);
             return Ok(JsonConvert.SerializeObject(list));
         }
 

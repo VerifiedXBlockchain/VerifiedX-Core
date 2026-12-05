@@ -99,7 +99,7 @@ namespace VerifiedXCore.Tests
             Assert.False(ConsensusCertificateVerifier.VerifyOrNotRequired(block));
 
             foreach (var m in _members)
-                Assert.True(ConsensusAttestationStore.TryAdd(Height, m.Address, Signed(block, m), out _));
+                Assert.True(ConsensusAttestationStore.TryAdd(Height, m.Address, block.Hash, Signed(block, m), out _));
 
             ConsensusCertificateHelper.TryCompleteCertificateAsync(block).GetAwaiter().GetResult();
 
