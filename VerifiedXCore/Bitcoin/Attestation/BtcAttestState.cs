@@ -65,6 +65,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The block from which the key had too few healthy holders to be kept (a re-key may be made); 0 while it has enough.</summary>
         public long RekeyDueSinceVfxHeight { get; set; }
         /// <summary>
+        /// The time of the block from which the key was due (<see cref="RekeyDueSinceVfxHeight"/>), kept from
+        /// <see cref="Globals.RekeyDueTimeHeight"/>: a re-key's ceremony is held to it on every node, whether or not the node
+        /// holds that block. 0 while the key is not due, and for a key that fell due before the height.
+        /// </summary>
+        public long RekeyDueSinceTimestamp { get; set; }
+        /// <summary>
         /// For a retired key, from <see cref="Globals.RetiredKeyHealthHeight"/>: the block from which fewer of its holders
         /// counted than sign with it, so coins under it cannot be moved; 0 while enough count. Coins under it, the ones it
         /// held and any paid to its address since, do not back the vault's vBTC meanwhile (<see cref="BtcVaultKeys.BackingSats"/>).

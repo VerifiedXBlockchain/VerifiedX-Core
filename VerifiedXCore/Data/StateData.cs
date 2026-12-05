@@ -370,7 +370,7 @@ namespace VerifiedXCore.Data
             }
             try
             {
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestApply.OnBlockStart(block.Height); // Bitcoin attestation: the checkpoint at the recording height, the signer set at each epoch
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestApply.OnBlockStart(block.Height, blockTimestamp: block.Timestamp); // Bitcoin attestation: the checkpoint at the recording height, the signer set at each epoch
             }
             catch (Exception ex)
             {
