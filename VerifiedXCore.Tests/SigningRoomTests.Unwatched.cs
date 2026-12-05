@@ -365,13 +365,13 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ACeremonyOpenedBeforeTheFreeze_GetsNoShareAtRoundTwoFromIt()
+        public async Task ACeremonyOpenedBeforeTheRule_GetsNoShareAtRoundTwo()
         {
             var legacy = await LegacyVaultWithAWithdrawal();
-            // A session this validator kept before the freeze, under the earlier rules; the freeze comes before its Round 2.
-            Globals.BitcoinAttestationHeight = long.MaxValue;
+            // A session this validator kept under the earlier rules (an older build); the refusal holds by its Round 2.
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true;
             var start = await Taken(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false));
-            Freeze();
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
 
             var (code, body) = await Round2(start, Minter);
             Assert.True(code == HttpStatusCode.Conflict, $"{(int)code} {body}");
@@ -409,13 +409,11 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task BeforeTheFreeze_AnUnwatchedVaultsWithdrawalIsStillSignedThroughRoundTwo()
+        public async Task BeforeTheFreeze_AnUnwatchedVaultsWithdrawalIsRefusedAsWell()
         {
             var legacy = await LegacyVaultWithAWithdrawal();
-            Globals.BitcoinAttestationHeight = Tip + 2; // the migration window: the next block is not frozen yet
-            Assert.Null(FrostSigningAuthorization.UnwatchedVaultRefusal(legacy.Uid));
-            var start = await Taken(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false));
-            await ShareGiven(start, Minter);
+            Globals.BitcoinAttestationHeight = Tip + 2; // the next block is not frozen yet: a signing check has no height
+            Assert.Contains(NotWatched, FrostSigningAuthorization.UnwatchedVaultRefusal(legacy.Uid)!);
         }
 
         [Fact]

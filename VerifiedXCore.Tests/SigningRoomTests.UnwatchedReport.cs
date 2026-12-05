@@ -21,29 +21,29 @@ namespace VerifiedXCore.Tests
     {
         /// <summary>
         /// Round 2's native signing failing after the nonce is used left the input InProgress. A
-        /// session of such a vault opened before the freeze is refused at Round 2 before the nonce is touched, so the
-        /// native signer is never reached; and after the freeze no session is opened at all.
+        /// session of such a vault kept under the earlier rules is refused at Round 2 before the nonce is touched, so the
+        /// native signer is never reached; and no new session is opened at all.
         /// </summary>
         [Fact]
         public async Task AnUnwatchedVaultsRoundTwo_IsRefusedBeforeTheNonceIsUsed_SoNoNativeFailureLeavesItsInputInProgress()
         {
             var legacy = await LegacyVaultWithAWithdrawal();
-            Globals.BitcoinAttestationHeight = long.MaxValue;
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // a session kept under the earlier rules (an older build)
             var open = await Taken(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false));
-            Freeze();
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             var (code, body) = await Round2(open, Minter);
             Assert.True(code == HttpStatusCode.Conflict, $"{(int)code} {body}");      // refused, not a 500 from the native signer
             Assert.Contains(NotWatched, body);
             Assert.False(FrostSessionStorage.SigningSessions[open.SessionId].NonceConsumed);
-            // A start after the freeze opens no session and holds no input.
+            // A start now opens no session and holds no input.
             await RefusedAsUnwatched(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false), legacy.Uid);
         }
 
         /// <summary>
         /// A start refiled a share kept under its key ceremony's id under the vault (writing the key
-        /// store, sending its backup again) before deciding to accept the start. After the freeze the start is refused
-        /// before the key is looked up: the record stays where it is. Before the freeze the same start does refile it,
-        /// which shows the record is one the start would otherwise reach.
+        /// store, sending its backup again) before deciding to accept the start. The start is now refused before the key
+        /// is looked up: the record stays where it is. With the refusal set aside the same start does refile it, which
+        /// shows the record is one the start would otherwise reach.
         /// </summary>
         [Fact]
         public async Task ARefusedStartOfAnUnwatchedVault_LeavesAShareFiledUnderItsCeremonyWhereItIs()
@@ -64,7 +64,7 @@ namespace VerifiedXCore.Tests
             await RefusedAsUnwatched(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false), legacy.Uid);
             Assert.Equal(new[] { ceremony }, Filed());
 
-            Globals.BitcoinAttestationHeight = long.MaxValue;                            // the earlier rules
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true;   // the earlier rules, refusal set aside (reset by the base class)
             await Post(StartOf(legacy.Uid, legacy.Script, legacy.Request, LegacyPayout(legacy.Script), Minter, full: false));
             Assert.Equal(new[] { legacy.Uid }, Filed());
         }
