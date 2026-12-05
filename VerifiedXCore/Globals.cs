@@ -387,6 +387,17 @@ namespace VerifiedXCore
         public static long PathAuditRulesHeight = FundLossAuditHeight;
 
         /// <summary>
+        /// The times of the block before <see cref="PathAuditRulesHeight"/> and of the block at it, as this network's chain
+        /// holds them (mainnet blocks 7,568,349 and 7,568,350; testnet and devnet values in GlobalsNetworkHeights.cs), and the
+        /// height they belong to. Rules that measure from the start of the path-audit rules read this node's own copy of those
+        /// blocks; a node past them that does not hold one reads these instead, so it judges as every other node does
+        /// (<see cref="Data.BlockchainData.PathAuditRulesBlockTime"/>).
+        /// </summary>
+        public static long PathAuditRulesTimesHeight = FundLossAuditHeight;
+        public static long PathAuditRulesPriorBlockTime = 1_792_817_998L;
+        public static long PathAuditRulesBlockTime = 1_792_818_013L;
+
+        /// <summary>
         /// From this height a block may not carry a contract body past the size, nesting and call limits of
         /// LedgerIntegrityRules.ContractBodyAllowed; mempool admission applies them at every height. Older builds mined
         /// such bodies on testnet (blocks 140762 and 146639), so the limits judge only blocks from here on. Above the tip

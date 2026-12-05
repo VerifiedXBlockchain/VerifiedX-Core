@@ -622,9 +622,26 @@ namespace VerifiedXCore.Data
         }
         public static Block? GetBlockByHeight(long height)
         {
-            var blocks = GetBlocks();           
+            var blocks = GetBlocks();
             var block = blocks.Query().Where(x => x.Height == height).FirstOrDefault();
             return block;
+        }
+
+        /// <summary>
+        /// The time of the block before Globals.PathAuditRulesHeight or of the block at it, for the rules that measure from
+        /// the start of the path-audit rules, as judged at <paramref name="judgedAt"/>: this node's copy of the block, or, when
+        /// the height judged is past it and this node does not hold it, the time this network's chain has for it
+        /// (Globals.PathAuditRulesPriorBlockTime). A node started from a copy without those blocks judged a vault's creation
+        /// and a reserve row's settlement without them. Null when the chain has not reached the block.
+        /// </summary>
+        public static long? PathAuditRulesBlockTime(long height, long judgedAt)
+        {
+            var block = GetBlockByHeight(height);
+            if (block != null) return block.Timestamp;
+            if (judgedAt <= height || Globals.PathAuditRulesHeight != Globals.PathAuditRulesTimesHeight) return null;
+            if (height == Globals.PathAuditRulesHeight - 1) return Globals.PathAuditRulesPriorBlockTime;
+            if (height == Globals.PathAuditRulesHeight) return Globals.PathAuditRulesBlockTime;
+            return null;
         }
 
         /// <summary>

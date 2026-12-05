@@ -44,6 +44,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorRule = Globals.PathAuditRulesHeight;
         private readonly long _priorRecord = Globals.BitcoinAttestationRecordHeight;
         private readonly long _priorBurnRule = Globals.VaultBurnRuleHeight;
+        private readonly (long Height, long Prior, long At) _priorRuleTimes = (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime);
         private readonly (PrivateKey Key, string Pub, string Address) _owner = NewKey();
         private readonly List<(PrivateKey Key, string Pub, string Address)> _validators = Enumerable.Range(0, 10).Select(_ => NewKey()).ToList();
         private readonly string _groupKey;
@@ -91,6 +92,7 @@ namespace VerifiedXCore.Tests
             Globals.PathAuditRulesHeight = _priorRule;
             Globals.BitcoinAttestationRecordHeight = _priorRecord;
             Globals.VaultBurnRuleHeight = _priorBurnRule;
+            (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime) = _priorRuleTimes;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -386,6 +388,35 @@ namespace VerifiedXCore.Tests
             var fromAfter = UidMade(30 * 60);
             (ok, why) = await Verify(Create(fromAfter, Body(fromAfter, VaultFeature(fromAfter))), Rule);
             Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// A node that does not hold the block before the rules (one started from a copy without it) judges a UID from
+        /// before the rules as every other node does: from the time this network's chain has for that block, not by
+        /// skipping the check. A node that holds the block reads its own copy.
+        /// </summary>
+        [Fact]
+        public async Task AUidFromBeforeTheRules_IsRefused_AlsoOnANodeWithoutTheBlockBeforeThem()
+        {
+            Globals.BitcoinAttestationRecordHeight = Rule;
+            Globals.VaultBurnRuleHeight = Rule;
+            (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime) = (Rule, TimeUtil.GetTime() - 2 * 3600, TimeUtil.GetTime() - 2 * 3600 + 10);
+            string UidMade(long secondsAgo) => Guid.NewGuid().ToString("N") + ":" + (TimeUtil.GetTime() - secondsAgo);
+            Assert.Null(BlockchainData.GetBlockByHeight(Rule - 1));
+
+            var fromBefore = UidMade(3 * 3600);
+            var (ok, why) = await Verify(Create(fromBefore, Body(fromBefore, VaultFeature(fromBefore))), Rule);
+            Assert.False(ok);
+            Assert.Contains("made before the present rules started", why);
+            var fromAfter = UidMade(30 * 60);
+            (ok, why) = await Verify(Create(fromAfter, Body(fromAfter, VaultFeature(fromAfter))), Rule);
+            Assert.True(ok, why);
+
+            // The node's own copy, where it holds one, is what it reads; below the rules, nothing stands in for it.
+            var held = TimeUtil.GetTime() - 5 * 3600;
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = Rule - 1, Hash = "before-the-rules", Timestamp = held, Transactions = new List<Transaction>() });
+            Assert.Equal(held, BlockchainData.PathAuditRulesBlockTime(Rule - 1, Rule));
+            Assert.Null(BlockchainData.PathAuditRulesBlockTime(Rule, Rule));
         }
 
         [Fact]

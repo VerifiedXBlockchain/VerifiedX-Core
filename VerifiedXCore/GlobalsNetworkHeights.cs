@@ -38,6 +38,10 @@ namespace VerifiedXCore
             Globals.VaultRewriteRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.VaultRewriteRulesHeight;
             Globals.VaultBurnRuleHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.VaultBurnRuleHeight;
             Globals.PathAuditRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.PathAuditRulesHeight;
+            // Testnet blocks 399 and 400 (devnet's are set in ApplyCustomTestNetHeights).
+            Globals.PathAuditRulesTimesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.PathAuditRulesTimesHeight;
+            Globals.PathAuditRulesPriorBlockTime = Globals.IsTestNet ? 1_792_730_900L : Globals.PathAuditRulesPriorBlockTime;
+            Globals.PathAuditRulesBlockTime = Globals.IsTestNet ? 1_792_730_913L : Globals.PathAuditRulesBlockTime;
             Globals.ContractBodyLimitsHeight = Globals.IsTestNet ? Globals.ContractBodyLimitsTestnetHeight : Globals.ContractBodyLimitsHeight;
             Globals.JsonCommentDataRuleHeight = Globals.IsTestNet ? Globals.JsonCommentDataRuleTestnetHeight : Globals.JsonCommentDataRuleHeight;
             Globals.WithdrawalDestinationRecheckHeight = Globals.IsTestNet ? Globals.WithdrawalDestinationRecheckTestnetHeight : Globals.WithdrawalDestinationRecheckHeight;
@@ -239,6 +243,9 @@ namespace VerifiedXCore
         private static void ApplyCustomTestNetHeights()
         {
             const long h = CustomTestNetRulesHeight;
+            // The devnet chain's blocks 399 and 400 (Globals.PathAuditRulesPriorBlockTime): its path-audit rules start at 400 as on testnet.
+            Globals.PathAuditRulesPriorBlockTime = 1_795_472_868L;
+            Globals.PathAuditRulesBlockTime = 1_795_472_874L;
             Globals.TXHeightRule3 = h;
             // Testnet 7,400 (LedgerRulesBatchTestnetHeight)
             Globals.ReserveRecoverReadsEveryRowHeight = h;

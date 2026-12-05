@@ -698,8 +698,8 @@ namespace VerifiedXCore.Services
                     return $"This vBTC V2 vault's UID was not made within the last {WatchedVaultUidFreshSeconds / 3600} hours. Run the key ceremony again for a new vault.";
                 // And a vault burned just before burning stopped cannot come back: no vault is created under a UID
                 // from before these rules (a UID may be dated up to an hour ahead of its transaction).
-                var before = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(Globals.PathAuditRulesHeight - 1);
-                if (before != null && made < before.Timestamp + 3600 + Globals.MaxFutureSkewSeconds)
+                var before = VerifiedXCore.Data.BlockchainData.PathAuditRulesBlockTime(Globals.PathAuditRulesHeight - 1, height);
+                if (before != null && made < before.Value + 3600 + Globals.MaxFutureSkewSeconds)
                     return "This vBTC V2 vault's UID was made before the present rules started. Run the key ceremony again for a new vault.";
             }
             return null;
