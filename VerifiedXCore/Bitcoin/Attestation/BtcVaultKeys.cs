@@ -154,7 +154,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// due for replacement. The registry and the bonds read committed blocks and state only, so every node writes the
         /// same. A row is written only when what it says changes.
         /// </summary>
-        public static void CheckHealth(long vfxHeight, LiteDatabase? db = null)
+        public static void CheckHealth(long vfxHeight, LiteDatabase? db = null, long blockTimestamp = 0)
         {
             var active = new HashSet<string>(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1)
                 .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
@@ -179,10 +179,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight));
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
-                if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince) continue;
+                // The time of the block it falls due in, kept from the height (the block being applied: its time is known
+                // to every node, which the block store's copy of it is not).
+                var dueTime = !due ? 0 : key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceTimestamp
+                    : vfxHeight >= Globals.RekeyDueTimeHeight ? blockTimestamp : 0;
+                if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince && key.RekeyDueSinceTimestamp == dueTime) continue;
                 key.HealthyHolders = healthy;
                 key.HealthCheckedAtVfxHeight = vfxHeight;
                 key.RekeyDueSinceVfxHeight = dueSince;
+                key.RekeyDueSinceTimestamp = dueTime;
                 BtcAttestStore.SaveScript(key, db);
                 if (due)
                     SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its key (generation {key.Generation}) still count; {threshold} sign. A new key is due.", "BtcVaultKeys.CheckHealth()");
@@ -360,10 +365,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (scripts.Exists(x => x.SmartContractUID == keyUid)) return "the new key's UID is a vault's";
             if (scripts.Exists(x => x.KeyUID == keyUid)) return "the new key's UID is already a key's";
             // The ceremony ran after the key fell due (a UID ends in the time it was made): no proof is kept in hand for
-            // a key before it is due.
-            var dueBlock = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(replaced.RekeyDueSinceVfxHeight);
-            if (dueBlock != null && long.TryParse(KeyUidTime(keyUid), out var made)
-                && made < dueBlock.Timestamp - Globals.MaxFutureSkewSeconds - 3600)
+            // a key before it is due. From the height the due block's time is the one kept on the key's row, so every node
+            // judges it alike; a key that fell due before the height has none kept and is not held to one. Before the
+            // height it was read from this node's block store, and skipped where the node does not hold that block.
+            var dueTime = vfxHeight >= Globals.RekeyDueTimeHeight ? replaced.RekeyDueSinceTimestamp
+                : VerifiedXCore.Data.BlockchainData.GetBlockByHeight(replaced.RekeyDueSinceVfxHeight)?.Timestamp ?? 0;
+            if (dueTime > 0 && long.TryParse(KeyUidTime(keyUid), out var made)
+                && made < dueTime - Globals.MaxFutureSkewSeconds - 3600)
                 return "the new key's ceremony was run before the key fell due";
 
             // The rule a vault's creation follows, word for word: the address is the key's, every participant is an

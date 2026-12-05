@@ -875,6 +875,14 @@ namespace VerifiedXCore
         public const long SiblingKeyTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height the time of the block in which a vault key falls due is kept on its row, and a re-key's
+        /// ceremony time is held to it on every node; a key that fell due before it has no time kept and is not held to one.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyDueTimeHeight = long.MaxValue;
+        public const long RekeyDueTimeTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

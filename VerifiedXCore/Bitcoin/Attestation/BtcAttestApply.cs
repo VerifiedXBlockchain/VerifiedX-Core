@@ -31,7 +31,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Runs before a block's transactions. At the recording height it sets up the Bitcoin view from the checkpoint;
         /// at the first block of every epoch it stores the signer set.
         /// </summary>
-        public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
+        public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null, long blockTimestamp = 0)
         {
             if (!BtcAttestRules.Recording(vfxHeight)) return;
             try
@@ -43,7 +43,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Which vault keys have too few holders left (plan 8.8). Every 100 blocks: an exit takes effect in less than
                 // an epoch, and a key must be found due while its old holders can still sign.
                 if (vfxHeight % BtcVaultKeys.HealthCheckBlocks == 0 || BtcAttestRules.IsEpochStart(vfxHeight))
-                    BtcVaultKeys.CheckHealth(vfxHeight, db);
+                    BtcVaultKeys.CheckHealth(vfxHeight, db, blockTimestamp);
                 if (vfxHeight == Globals.BridgeVoidKeepsLocksHeight)
                     VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GiveBackVoidBlacklisted(); // locks blacklisted by voids before it
                 BtcWithdrawals.OnBlockStart(vfxHeight, db); // requests never pinned and past their window: closed, refunded
