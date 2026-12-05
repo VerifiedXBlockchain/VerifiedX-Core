@@ -76,7 +76,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             try
             {
-                var package = JObject.Parse(round1PackageJson ?? "");
+                if (VerifiedXCore.Utilities.BoundedJson.Parse(round1PackageJson ?? "", FrostRequestBodyLimits.PackageShape) is not JObject package) return null;
                 if (package["commitment"] is not JArray coefficients || coefficients.Count == 0) return null;
                 var proof = package["proof_of_knowledge"];
                 if (proof?.Type != JTokenType.String) return null;
