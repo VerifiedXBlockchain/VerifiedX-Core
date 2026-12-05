@@ -225,6 +225,7 @@ namespace VerifiedXCore.Tests
             ["Services/ForkCorrectionService.cs|json-parse"] = 1,
             ["Services/ForkDetectionService.cs|peer-client"] = 2,
             ["Services/FundLossHistoryScanService.cs|json-parse"] = 5,
+            ["Services/HeldClaimResolver.cs|json-parse"] = 1,
             ["Services/HistoricalTransactionExceptions.cs|json-parse"] = 1,
             ["Services/KeystoreCrypto.cs|base64"] = 1,
             ["Services/LedgerIntegrityRules.cs|base64"] = 3,
