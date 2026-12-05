@@ -36,10 +36,14 @@ namespace VerifiedXCore.Services
                 PruneUnsafe(lastCommittedHeight);
         }
 
-        /// <summary>Keeps <paramref name="attestation"/>, the caster's signature over <paramref name="blockHash"/> at the height.</summary>
+        /// <summary>
+        /// Keeps <paramref name="attestation"/>, the caster's signature over <paramref name="blockHash"/> at the height. A hash
+        /// is kept as the signed message spells it (lower case): one signature under another spelling is the same entry.
+        /// </summary>
         public static bool TryAdd(long height, string casterAddress, string blockHash, CasterAttestation attestation, out string? error)
         {
             error = null;
+            blockHash = (blockHash ?? "").ToLowerInvariant();
             lock (Mut)
             {
                 PruneUnsafe(Globals.LastBlock.Height);
@@ -80,6 +84,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static IReadOnlyList<CasterAttestation> GetForHeight(long height, string? blockHash = null)
         {
+            blockHash = blockHash?.ToLowerInvariant();
             lock (Mut)
             {
                 if (!Store.TryGetValue(height, out var inner))

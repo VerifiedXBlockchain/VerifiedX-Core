@@ -165,9 +165,13 @@ namespace VerifiedXCore.Services
 
         private static string Message(Block block) => ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
 
-        /// <summary>A block in hand for the height that is the claimed hash, is its own hash, and extends this node's tip.</summary>
+        /// <summary>
+        /// A block in hand for the height that is the claimed hash, is its own hash with its time bound by it
+        /// (<see cref="AttestationGuard.TimeIsBound"/>: the time decides what a block's signers may sign later), and extends
+        /// this node's tip.
+        /// </summary>
         internal static bool Extends(Block? block, string hash, long height, Block tip) =>
-            block != null && block.Height == height && block.Hash == hash && block.PrevHash == tip.Hash && block.GetBlockHash() == hash;
+            block != null && block.Height == height && block.Hash == hash && block.PrevHash == tip.Hash && AttestationGuard.TimeIsBound(block);
 
         /// <summary>
         /// What <paramref name="member"/> proved it signed: the hash, when the answer carries the block and the member's

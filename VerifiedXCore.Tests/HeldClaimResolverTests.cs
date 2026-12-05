@@ -423,6 +423,35 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ABlockServedWithItsTimeMovedIntoItsTransactionCount_ProvesNothing()
+        {
+            // X was made before B, so its holders may still sign B. Its hash joins its time (1500) and its transaction count (12):
+            // a copy dated 15001 with a count of 2 hashes the same, and its holders' signatures still verify. It would put X
+            // after B and rule B out with D's holder; it must count for nothing.
+            CommitteeRecord();
+            var b = NextBlock(3, 2_000);
+            var x = NextBlock(4, 1_500);
+            x.Transactions = Enumerable.Range(0, 12).Select(i => new Transaction { Hash = (i + 1).ToString("x2").PadLeft(64, '0') }).ToList();
+            x.NumOfTx = 12;
+            x.MerkleRoot = x.MerkleRootOf();
+            x.Hash = x.GetBlockHash();
+            var moved = JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(x))!;
+            moved.Timestamp = 15_001;
+            moved.NumOfTx = 2;
+            Assert.Equal(x.Hash, moved.GetBlockHash());
+            var d = NextBlock(1, 3_000);
+            SignedThenRestarted(b);
+            PeersAnswer(new() { [1] = Holding(1, b), [2] = Holding(2, moved), [3] = Holding(3, moved), [4] = Holding(4, d) });
+
+            await HeldClaimResolver.ResolveAsync(H);
+
+            Assert.Equal(b.Hash, AttestationGuard.SignedAt(H));
+            Assert.False(AttestationGuard.ReleasedAt(H));
+            Assert.False(AttestationGuard.TimeIsBound(moved));
+            Assert.True(AttestationGuard.TimeIsBound(x));
+        }
+
+        [Fact]
         public async Task WithoutACommitteeRecord_NoClaimIsGivenUp()
         {
             // The same split as above, in the legacy era: the caster set is made up from this node's peers, which is not what
@@ -482,6 +511,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Att(c).Signature, ConsensusAttestationStore.GetForHeight(height).First().Signature);   // the newest first
             Assert.Equal(Att(b).Signature, Assert.Single(ConsensusAttestationStore.GetForHeight(height, b.Hash)).Signature);
             Assert.Equal(Att(c).Signature, Assert.Single(ConsensusAttestationStore.GetForHeight(height, c.Hash)).Signature);
+            // One signature under another spelling of the hash is the same entry, and is served for the block's own spelling.
+            Assert.False(ConsensusAttestationStore.TryAdd(height, who.Address, c.Hash.ToUpperInvariant(), Att(c), out _));
+            Assert.Single(ConsensusAttestationStore.GetForHeight(height, c.Hash.ToUpperInvariant()));
             // A caster keeps a few blocks at a height, never more.
             for (var i = 0; i < ConsensusAttestationStore.MaxBlocksPerCaster + 2; i++)
                 ConsensusAttestationStore.TryAdd(height, who.Address, "other-" + i, new CasterAttestation { CasterAddress = who.Address, Signature = "s" + i }, out _);
