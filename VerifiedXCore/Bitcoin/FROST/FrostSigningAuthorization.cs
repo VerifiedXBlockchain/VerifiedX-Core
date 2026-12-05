@@ -488,17 +488,15 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <see cref="Attestation.BtcVaultKeys"/>), or null for a watched vault or key. Such a vault has been frozen since
         /// <see cref="Globals.BitcoinAttestationHeight"/>: the chain completes none of its withdrawals and records none of its
         /// exits, and no transaction is fixed in state for it, so a share given for one would pay out Bitcoin the chain does
-        /// not settle. Once the freeze holds for the next block, no withdrawal or exit of it is signed, at sign/start or
-        /// before Round 2, and no ceremony is started for one; a store that cannot be read refuses as well. Before it (the
-        /// migration window, when such vaults are emptied) it is signed under the earlier rules, as the freeze is judged.
+        /// not settle. No withdrawal or exit of it is signed, at sign/start or before Round 2, and no ceremony is started
+        /// for one; a store that cannot be read refuses as well. A signer's rule with no height: every network running this
+        /// build is past the attestation height, and a signing check holds at whatever height the node is.
         /// </summary>
         public static string? UnwatchedVaultRefusal(string? uid)
         {
             const string Refused = "is not watched by the chain; this validator signs no withdrawal or exit for it";
             if (string.IsNullOrWhiteSpace(uid)) return "No vault named; this validator signs no withdrawal or exit for it";
             if (UnwatchedVaultsSignedForTests) return null;
-            // Before the freeze is the migration window: an old vault's owners withdraw and its exits run under the earlier rules.
-            if (!Attestation.BtcLegacyFreeze.Active((Globals.LastBlock?.Height ?? -1) + 1)) return null;
             try
             {
                 return Attestation.BtcVaultKeys.KeyRow(uid) != null ? null : $"Vault {uid} {Refused}";
