@@ -51,11 +51,45 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         #region Database Methods
 
+        /// <summary>The database whose key records were last given their indexes (<see cref="GetDb"/>).</summary>
+        private static object? _indexed;
+
+        /// <summary>
+        /// The key records, indexed by the contract (or ceremony) id they are filed under and by group key: every lookup
+        /// names one of the two, and without an index each one read every record held. The indexes are made once for a
+        /// database (on an existing store, the first call reads it through once). If they cannot be made the store works
+        /// as before, unindexed.
+        /// </summary>
         private static ILiteCollection<FrostValidatorKeyStore> GetDb()
         {
-            var db = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            var database = DbContext.DB_vBTC;
+            var db = database.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            if (!ReferenceEquals(Volatile.Read(ref _indexed), database))
+            {
+                try
+                {
+                    db.EnsureIndex(x => x.SmartContractUID);
+                    db.EnsureIndex(x => x.GroupPublicKey);
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Indexing the FROST key records failed; lookups read the whole store until it succeeds: {ex.Message}", "FrostValidatorKeyStore.GetDb");
+                }
+                Volatile.Write(ref _indexed, database);
+            }
             return db;
         }
+
+        /// <summary>
+        /// The records filed under an id, oldest first: the order a lookup took its first match in before the index
+        /// (through a non-unique index the first match is in no fixed order).
+        /// </summary>
+        internal static ILiteQueryable<FrostValidatorKeyStore> FiledUnder(string smartContractUID) =>
+            GetDb().Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id);
+
+        /// <summary>The records of a group key, oldest first.</summary>
+        internal static ILiteQueryable<FrostValidatorKeyStore> OfGroupKey(string groupPublicKey) =>
+            GetDb().Query().Where(x => x.GroupPublicKey == groupPublicKey).OrderBy(x => x.Id);
 
         #region At rest: the share follows the wallet's encryption
 
@@ -160,9 +194,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             try
             {
                 var db = GetDb();
-                var existing = Opened(db.FindOne(x =>
-                    x.SmartContractUID == keyStore.SmartContractUID &&
-                    x.ValidatorAddress == keyStore.ValidatorAddress));
+                var existing = Opened(FiledUnder(keyStore.SmartContractUID).Where(x => x.ValidatorAddress == keyStore.ValidatorAddress).FirstOrDefault());
 
                 if (existing == null)
                 {
@@ -253,10 +285,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                return Opened(db.FindOne(x =>
-                    x.SmartContractUID == smartContractUID &&
-                    x.ValidatorAddress == validatorAddress));
+                return Opened(FiledUnder(smartContractUID).Where(x => x.ValidatorAddress == validatorAddress).FirstOrDefault());
             }
             catch (Exception ex)
             {
@@ -272,9 +301,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                var record = db.FindOne(x => x.SmartContractUID == smartContractUID);
-                return record?.PubkeyPackage;
+                return FiledUnder(smartContractUID).Select(x => x.PubkeyPackage).FirstOrDefault();
             }
             catch (Exception ex)
             {
@@ -291,10 +318,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                return Opened(db.FindOne(x =>
-                    x.GroupPublicKey == groupPublicKey &&
-                    x.ValidatorAddress == validatorAddress));
+                return Opened(OfGroupKey(groupPublicKey).Where(x => x.ValidatorAddress == validatorAddress).FirstOrDefault());
             }
             catch (Exception ex)
             {
@@ -322,7 +346,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 {
                     // Never relabel onto a contract that already has a record with a DIFFERENT group key.
                     var opened = Opened(record.Copy())!; // compared and backed up by its share; written back as stored
-                    var collision = Opened(db.FindOne(x => x.SmartContractUID == newSmartContractUID && x.ValidatorAddress == record.ValidatorAddress && x.Id != record.Id));
+                    var collision = Opened(FiledUnder(newSmartContractUID).Where(x => x.ValidatorAddress == record.ValidatorAddress && x.Id != record.Id).FirstOrDefault());
                     if (collision != null && !CanReplace(collision, opened, out var why, boundToTheVaultsKey))
                     {
                         ErrorLogUtility.LogError($"[FROST KeyStore] REFUSED to relabel record {recordId} onto {newSmartContractUID}: {why}", "FrostValidatorKeyStore.UpdateSmartContractUID");
@@ -377,8 +401,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                var record = db.FindOne(x => x.SmartContractUID == smartContractUID);
+                var record = FiledUnder(smartContractUID).Select(x => new { x.Id, x.ParticipantOrderJson }).FirstOrDefault();
                 if (record == null) return false;
                 return !string.IsNullOrWhiteSpace(record.ParticipantOrderJson);
             }
