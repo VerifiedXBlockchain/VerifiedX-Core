@@ -3712,8 +3712,8 @@ namespace VerifiedXCore.Data
         internal static bool PathAuditRulesAtTime(long timestamp)
         {
             if (Globals.PathAuditRulesHeight < 0 || Globals.PathAuditRulesHeight > (Globals.LastBlock?.Height ?? 0) + 1_000_000_000L) return false;
-            var gate = BlockchainData.GetBlockByHeight(Globals.PathAuditRulesHeight);
-            return gate != null && timestamp >= gate.Timestamp;
+            var gate = BlockchainData.PathAuditRulesBlockTime(Globals.PathAuditRulesHeight, (Globals.LastBlock?.Height ?? -1) + 1);
+            return gate != null && timestamp >= gate.Value;
         }
 
         /// <summary>Whether state still waits for this delayed contract transfer: the contract is its sender's and marked for its recipient.</summary>

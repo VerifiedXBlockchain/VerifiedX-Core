@@ -39,6 +39,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly Block _priorLastBlock = Globals.LastBlock;
         private readonly long _priorRule = Globals.PathAuditRulesHeight;
+        private readonly (long Height, long Prior, long At) _priorRuleTimes = (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime);
         private readonly long _priorRecord = Globals.BitcoinAttestationRecordHeight;
         private readonly long _priorFreeze = Globals.BitcoinAttestationHeight;
         private readonly long _now = TimeUtil.GetTime();
@@ -88,6 +89,7 @@ namespace VerifiedXCore.Tests
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
             Globals.PathAuditRulesHeight = _priorRule;
+            (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime) = _priorRuleTimes;
             Globals.BitcoinAttestationRecordHeight = _priorRecord;
             Globals.BitcoinAttestationHeight = _priorFreeze;
             Globals.CustomPath = _priorCustomPath;
@@ -191,6 +193,24 @@ namespace VerifiedXCore.Tests
             var send = SendVbtc(_recipient.Address, 1.0M, 72);
             await SendAsOwner_ThenTheVaultChangesHands(send);
             await Mine(73);
+            Assert.Equal(ReserveTransactionStatus.CalledBack, StatusOf(send));
+            Assert.Equal(0M, Held(_recipient.Address));
+            Assert.Equal(0M, Held(_reserve.Address));
+        }
+
+        /// <summary>
+        /// A node that does not hold the block the rules start at (one started from a copy without it) settles the row as
+        /// every other node does: it reads the time this network's chain has for that block, and the row is under the rules.
+        /// </summary>
+        [Fact]
+        public async Task OnANodeWithoutTheBlockTheRulesStartAt_ADelayedVbtcTransfer_IsStillNotApplied_OnceItsSenderNoLongerOwnsTheVault()
+        {
+            BlockchainData.GetBlocks().DeleteMany(x => x.Height == Rule);
+            (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime) = (Rule, _now - 70, _now - 60);
+            var send = SendVbtc(_recipient.Address, 1.0M, 72);
+            await SendAsOwner_ThenTheVaultChangesHands(send);
+            await Mine(73);
+            Assert.Null(BlockchainData.GetBlockByHeight(Rule));
             Assert.Equal(ReserveTransactionStatus.CalledBack, StatusOf(send));
             Assert.Equal(0M, Held(_recipient.Address));
             Assert.Equal(0M, Held(_reserve.Address));
