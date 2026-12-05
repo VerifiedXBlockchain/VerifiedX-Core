@@ -13,6 +13,12 @@ namespace VerifiedXCore.Services
     /// The claim is written to disk before the signature exists, so a restart cannot make the caster forget what it
     /// signed (it used to live in memory only). When the store cannot be read or written the claim is refused: a caster
     /// that cannot tell what it signed does not sign.
+    ///
+    /// A claim is given up only on proof that its block can never be certified (<see cref="Release"/>), and the caster
+    /// then signs only a block made after it: a block's time orders the blocks offered at one height, and a caster never
+    /// signs one older than, or as old as, one it signed. So a member that signed a block made later than B, or another
+    /// block as old as B, never signs B; once a quorum of members has, B cannot gather a certificate, and its holders may
+    /// move on without two blocks at one height ever being certified (<see cref="HeldClaimResolver"/>).
     /// </summary>
     public static class AttestationGuard
     {
@@ -27,6 +33,10 @@ namespace VerifiedXCore.Services
         {
             public long Id { get; set; }
             public string Hash { get; set; } = "";
+            /// <summary>The signed block's time; 0 for a claim stored before it was kept (then read from the kept block).</summary>
+            public long Timestamp { get; set; }
+            /// <summary>Set when the block was proven never to gather a certificate: a block made after it may be signed.</summary>
+            public bool Released { get; set; }
         }
 
         /// <summary>The block this node signed at a height (Id = height), kept so it can be offered again after a restart.</summary>
@@ -40,7 +50,8 @@ namespace VerifiedXCore.Services
         {
             /// <summary>Every stored claim, or null when the store is unavailable.</summary>
             List<SignedHeight>? Load();
-            bool Save(long height, string hash);
+            /// <summary>Writes a claim: a new one only where none is stored, or (<paramref name="replace"/>) over the stored one.</summary>
+            bool Save(SignedHeight row, bool replace);
             void DeleteBelow(long height);
             void Clear();
             void SaveBlock(Block block);
@@ -58,13 +69,14 @@ namespace VerifiedXCore.Services
                 catch { return null; }
             }
 
-            public bool Save(long height, string hash)
+            public bool Save(SignedHeight row, bool replace)
             {
                 try
                 {
                     var col = Col();
                     if (col == null) return false;
-                    col.Insert(height, new SignedHeight { Id = height, Hash = hash });
+                    if (replace) col.Upsert(row);
+                    else col.Insert(row.Id, row);
                     return true;
                 }
                 catch { return false; }
@@ -102,11 +114,17 @@ namespace VerifiedXCore.Services
         /// <summary>Test store: survives <see cref="ForgetMemoryForTests"/> the way the database survives a restart.</summary>
         internal sealed class MemoryStore : IStore
         {
-            private readonly Dictionary<long, string> _rows = new();
+            private readonly Dictionary<long, SignedHeight> _rows = new();
             internal readonly Dictionary<long, Block> Blocks = new();
             public bool Available = true;
-            public List<SignedHeight>? Load() => Available ? _rows.Select(kv => new SignedHeight { Id = kv.Key, Hash = kv.Value }).ToList() : null;
-            public bool Save(long height, string hash) { if (!Available) return false; _rows[height] = hash; return true; }
+            public List<SignedHeight>? Load() => Available ? _rows.Values.Select(Copy).ToList() : null;
+            public bool Save(SignedHeight row, bool replace)
+            {
+                if (!Available || (!replace && _rows.ContainsKey(row.Id))) return false;
+                _rows[row.Id] = Copy(row);
+                return true;
+            }
+            private static SignedHeight Copy(SignedHeight r) => new() { Id = r.Id, Hash = r.Hash, Timestamp = r.Timestamp, Released = r.Released };
             public void DeleteBelow(long height) { foreach (var h in _rows.Keys.Where(k => k < height).ToList()) _rows.Remove(h); }
             public void Clear() { _rows.Clear(); Blocks.Clear(); }
             public void SaveBlock(Block block) { if (Available) Blocks[block.Height] = block; }
@@ -116,17 +134,17 @@ namespace VerifiedXCore.Services
 
         private static readonly object Mut = new();
         private static IStore _store = new LiteDbStore();
-        private static Dictionary<long, string>? _signed;
+        private static Dictionary<long, SignedHeight>? _signed;
         /// <summary>Heights this process claimed itself; a claim not among them was read back from before a restart.</summary>
         private static readonly HashSet<long> _claimedThisProcess = new();
 
         /// <summary>The stored claims, read once per process; null while the store is unavailable (retried on the next call).</summary>
-        private static Dictionary<long, string>? Loaded()
+        private static Dictionary<long, SignedHeight>? Loaded()
         {
             if (_signed != null) return _signed;
             var rows = _store.Load();
             if (rows == null) return null;
-            _signed = rows.GroupBy(r => r.Id).ToDictionary(g => g.Key, g => g.First().Hash);
+            _signed = rows.GroupBy(r => r.Id).ToDictionary(g => g.Key, g => g.First());
             return _signed;
         }
 
@@ -135,30 +153,57 @@ namespace VerifiedXCore.Services
         {
             if (string.IsNullOrEmpty(hash)) return false;
             lock (Mut)
+                return ClaimUnsafe(height, hash, 0);
+        }
+
+        private static bool ClaimUnsafe(long height, string hash, long timestamp)
+        {
+            var signed = Loaded();
+            if (signed == null) return false;
+            if (signed.TryGetValue(height, out var claimed))
             {
-                var signed = Loaded();
-                if (signed == null) return false;
-                if (signed.TryGetValue(height, out var claimed))
-                    return string.Equals(claimed, hash, StringComparison.Ordinal);
-                if (!_store.Save(height, hash)) return false;
-                signed[height] = hash;
+                if (string.Equals(claimed.Hash, hash, StringComparison.Ordinal)) return true;
+                // Another block: only once the claimed one was proven never to be certified, and only one made after it.
+                var claimedTime = ClaimedTimeUnsafe(height, claimed);
+                if (!claimed.Released || claimedTime <= 0 || timestamp <= claimedTime) return false;
+                var moved = new SignedHeight { Id = height, Hash = hash, Timestamp = timestamp };
+                if (!_store.Save(moved, replace: true)) return false;
+                signed[height] = moved;
                 _claimedThisProcess.Add(height);
-                if (signed.Count > RetainHeights * 2)
-                    Prune(signed, height);
+                CasterLogUtility.Log($"ATTEST-GUARD: h={height} signing {hash[..Math.Min(16, hash.Length)]} (time {timestamp}) after giving up {claimed.Hash[..Math.Min(16, claimed.Hash.Length)]} (time {claimedTime}), proven never to be certified.", "CERT");
                 return true;
             }
+            var row = new SignedHeight { Id = height, Hash = hash, Timestamp = timestamp };
+            if (!_store.Save(row, replace: false)) return false;
+            signed[height] = row;
+            _claimedThisProcess.Add(height);
+            if (signed.Count > RetainHeights * 2)
+                Prune(signed, height);
+            return true;
+        }
+
+        /// <summary>The claimed block's time: as stored with the claim, else from the kept block when it is the claimed one; 0 unknown.</summary>
+        private static long ClaimedTimeUnsafe(long height, SignedHeight claimed)
+        {
+            if (claimed.Timestamp > 0) return claimed.Timestamp;
+            var kept = _store.LoadBlock(height);
+            return kept != null && kept.Height == height && kept.Hash == claimed.Hash && kept.GetBlockHash() == kept.Hash ? kept.Timestamp : 0;
         }
 
         /// <summary>
         /// <see cref="TryClaim(long, string?)"/> for <paramref name="block"/>, keeping the block itself beside the claim. A
         /// claim outlives a restart and the round that made it; with the block kept, the block can be offered again and
-        /// finished (<see cref="HeldClaimResolver"/>) instead of holding the height against every other block.
+        /// finished (<see cref="HeldClaimResolver"/>) instead of holding the height against every other block. A block
+        /// other than the claimed one is taken only when the claim was released and the block was made after it.
         /// </summary>
         public static bool TryClaim(Block block)
         {
-            if (block == null || !TryClaim(block.Height, block.Hash)) return false;
+            if (block == null || string.IsNullOrEmpty(block.Hash)) return false;
+            // The block's time is kept only when the block is its hash: it orders what this caster may sign later.
+            var timestamp = block.GetBlockHash() == block.Hash ? block.Timestamp : 0;
             lock (Mut)
             {
+                if (!ClaimUnsafe(block.Height, block.Hash, timestamp)) return false;
                 if (_store.LoadBlock(block.Height)?.Hash != block.Hash)
                 {
                     _store.SaveBlock(block);
@@ -168,15 +213,47 @@ namespace VerifiedXCore.Services
             return true;
         }
 
+        /// <summary>
+        /// Gives up the claim on <paramref name="hash"/> at the height, so a block made after it may be signed there. Called
+        /// only with proof that the block can never be certified (<see cref="HeldClaimResolver.DeadClaims"/>). False when
+        /// that is not the claim, its time is not known, or the store cannot be written: the claim then stays.
+        /// </summary>
+        public static bool Release(long height, string hash)
+        {
+            lock (Mut)
+            {
+                var signed = Loaded();
+                if (signed == null || !signed.TryGetValue(height, out var claimed) || !string.Equals(claimed.Hash, hash, StringComparison.Ordinal)) return false;
+                if (claimed.Released) return true;
+                var time = ClaimedTimeUnsafe(height, claimed);
+                if (time <= 0) return false;
+                var released = new SignedHeight { Id = height, Hash = claimed.Hash, Timestamp = time, Released = true };
+                if (!_store.Save(released, replace: true)) return false;
+                signed[height] = released;
+                CasterLogUtility.Log($"ATTEST-GUARD: h={height} gave up {hash[..Math.Min(16, hash.Length)]}: a quorum signed blocks that rule it out.", "CERT");
+                return true;
+            }
+        }
+
+        /// <summary>Whether the claim at the height was given up (<see cref="Release"/>).</summary>
+        public static bool ReleasedAt(long height)
+        {
+            lock (Mut)
+            {
+                var signed = Loaded();
+                return signed != null && signed.TryGetValue(height, out var row) && row.Released;
+            }
+        }
+
         /// <summary>The block this node signed at the height, when it kept it and it is the claimed one; null otherwise.</summary>
         public static Block? SignedBlockAt(long height)
         {
             lock (Mut)
             {
                 var signed = Loaded();
-                if (signed == null || !signed.TryGetValue(height, out var hash)) return null;
+                if (signed == null || !signed.TryGetValue(height, out var row)) return null;
                 var block = _store.LoadBlock(height);
-                return block != null && block.Height == height && block.Hash == hash ? block : null;
+                return block != null && block.Height == height && block.Hash == row.Hash ? block : null;
             }
         }
 
@@ -196,11 +273,11 @@ namespace VerifiedXCore.Services
             lock (Mut)
             {
                 var signed = Loaded();
-                return signed != null && signed.TryGetValue(height, out var h) ? h : null;
+                return signed != null && signed.TryGetValue(height, out var row) ? row.Hash : null;
             }
         }
 
-        private static void Prune(Dictionary<long, string> signed, long current)
+        private static void Prune(Dictionary<long, SignedHeight> signed, long current)
         {
             var cutoff = current - RetainHeights;
             foreach (var h in signed.Keys.Where(k => k < cutoff).ToList())

@@ -29,8 +29,11 @@ namespace VerifiedXCore.Tests
     /// block, the casters holding the earlier claim refused it, and the height could never be certified (Marigold devnet,
     /// 51,144 for 28 hours and 51,739 for 12 minutes). A caster now keeps the block it signed beside its claim, and after a
     /// restart the casters finish a held block that can still gather a certificate, through the round's own certificate
-    /// collector. An answer counts only with its caster's signature over the block it names. No claim is given up, and no
-    /// caster signs two blocks at one height.
+    /// collector. An answer counts only with its caster's signature over the block it names.
+    ///
+    /// A height split across blocks none of which can win is unstuck: a block that a quorum of members proved they cannot
+    /// sign (each signed another block made at its time or later) is given up by its holders, who then sign only a block
+    /// made after it. A claim not proven so is never given up.
     /// </summary>
     [Collection("DbContextSequential")]
     public class HeldClaimResolverTests : IDisposable
@@ -85,6 +88,7 @@ namespace VerifiedXCore.Tests
             HeldClaimResolver.Commit = _priorCommit;
             ConsensusCertificateHelper.TakesAtTip = _priorTakes;
             AttestationGuard.ResetForTests();
+            CasterMembershipStore.InvalidateCache();
             Globals.HttpClientFactory = _priorFactory;
             Globals.IsBlockCaster = _priorIsCaster;
             Globals.BlockCasters = _priorCasters;
@@ -132,6 +136,19 @@ namespace VerifiedXCore.Tests
                 _storedByIp[_casters[i].Ip] = new List<CasterAttestation> { new() { CasterAddress = _casters[i].Address, Signature = SignedBy(i, block) } };
         }
 
+        /// <summary>The committee's record for the height names these casters (all five when none are named).</summary>
+        private void CommitteeRecord(params int[] members)
+        {
+            var named = members.Length == 0 ? Enumerable.Range(0, _casters.Count) : members;
+            var record = new CasterMembershipRecord
+            {
+                RecordSeq = 1, EffectiveFromHeight = 0,
+                Casters = named.Select(i => new CasterInfo { Address = _casters[i].Address, PeerIP = _casters[i].Ip, PublicKey = _casters[i].Pub }).ToList(),
+            };
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(record.RecordSeq, record);
+            CasterMembershipStore.InvalidateCache();
+        }
+
         /// <summary>This caster signed <paramref name="block"/> and then restarted: the claim and the block are read back from disk.</summary>
         private static void SignedThenRestarted(Block block)
         {
@@ -161,7 +178,76 @@ namespace VerifiedXCore.Tests
             Assert.Equal((Enum.Parse<Step>(step), hash), (decision.Step, decision.Hash));
         }
 
+        [Fact]
+        public void TheDecision_GivesUpABlockAQuorumProvedItCannotSign_AndMovesOnlyToALaterOne()
+        {
+            // Five members, three needed. Two hold B (made first), two C, one D (made last): none can win as it is.
+            var claims = new Dictionary<string, string?> { ["c0"] = "B", ["c1"] = "B", ["c2"] = "C", ["c3"] = "C", ["c4"] = "D" };
+            var stamps = new Dictionary<string, long> { ["B"] = 1_000, ["C"] = 2_000, ["D"] = 3_000 };
+            var bodies = new HashSet<string> { "B", "C", "D" };
+
+            // Three members signed blocks made after B: B can never gather three. C and D are not so ruled out.
+            Assert.Equal(new[] { "B" }, HeldClaimResolver.DeadClaims(claims, stamps, HeldClaimResolver.OneCommittee(claims, 0, 3)));
+            // B's holders give it up and help C, which they may sign (made after B); C's holders finish it; D's holder waits.
+            Assert.Equal(new HeldClaimResolver.Decision(Step.Resume, "C", true), HeldClaimResolver.Decide("c0", claims, 0, 3, bodies, stamps));
+            Assert.Equal(new HeldClaimResolver.Decision(Step.Resume, "C"), HeldClaimResolver.Decide("c2", claims, 0, 3, bodies, stamps));
+            Assert.Equal(new HeldClaimResolver.Decision(Step.None, null), HeldClaimResolver.Decide("c4", claims, 0, 3, bodies, stamps));
+
+            // Another block made at B's own time counts against it too; a block made before it does not (and D, made before
+            // all the others, is the one ruled out there).
+            var same = new Dictionary<string, long>(stamps) { ["C"] = 1_000, ["D"] = 500 };
+            Assert.Equal(new[] { "D" }, HeldClaimResolver.DeadClaims(claims, same, HeldClaimResolver.OneCommittee(claims, 0, 3)));
+            // Two blocks made at one time rule each other out: neither's holders will sign the other.
+            var tied = new Dictionary<string, long>(stamps) { ["C"] = 1_000 };
+            Assert.Equal(new[] { "B", "C" }, HeldClaimResolver.DeadClaims(claims, tied, HeldClaimResolver.OneCommittee(claims, 0, 3)).OrderBy(h => h, StringComparer.Ordinal));
+            // Then D, made after both, can win with every member: the free members leave it to the round, D's holder resumes it.
+            Assert.Equal(new HeldClaimResolver.Decision(Step.None, null, true), HeldClaimResolver.Decide("c0", claims, 0, 3, bodies, tied));
+            Assert.Equal(new HeldClaimResolver.Decision(Step.Resume, "D"), HeldClaimResolver.Decide("c4", claims, 0, 3, bodies, tied));
+
+            // Without proof (a member unknown, so only two members are known to rule B out), nothing is given up.
+            var unproven = new Dictionary<string, string?>(claims);
+            unproven.Remove("c4");
+            Assert.Empty(HeldClaimResolver.DeadClaims(unproven, stamps, HeldClaimResolver.OneCommittee(unproven, 1, 3)));
+            // (B can then still win with the unknown member: its holder offers it again, as before.)
+            Assert.Equal(new HeldClaimResolver.Decision(Step.Resume, "B"), HeldClaimResolver.Decide("c0", unproven, 1, 3, bodies, stamps));
+            // And without the blocks' times, never.
+            Assert.Empty(HeldClaimResolver.DeadClaims(claims, new Dictionary<string, long>(), HeldClaimResolver.OneCommittee(claims, 0, 3)));
+        }
+
         // ── The claim store ─────────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public void AClaimIsGivenUpOnlyWhenReleased_ThenOnlyForABlockMadeAfterIt_AndThatSurvivesARestart()
+        {
+            var b = NextBlock(1, 2_000);
+            Assert.True(AttestationGuard.TryClaim(b));
+            Assert.False(AttestationGuard.TryClaim(NextBlock(2, 3_000)));                  // not released: refused
+            Assert.False(AttestationGuard.Release(H, "another-hash"));                     // only the claim itself is released
+            Assert.True(AttestationGuard.Release(H, b.Hash));
+
+            AttestationGuard.ForgetMemoryForTests();                                       // a restart
+            Assert.True(AttestationGuard.ReleasedAt(H));
+            Assert.False(AttestationGuard.TryClaim(NextBlock(2, 1_000)));                  // made before B
+            Assert.False(AttestationGuard.TryClaim(NextBlock(2, 2_000)));                  // made at B's time
+            Assert.False(AttestationGuard.TryClaim(H, NextBlock(2, 9_000).Hash));          // a hash alone has no time
+            var later = NextBlock(2, 3_000);
+            Assert.True(AttestationGuard.TryClaim(later));
+            Assert.Equal(later.Hash, AttestationGuard.SignedAt(H));
+            Assert.Equal(later.Hash, AttestationGuard.SignedBlockAt(H)?.Hash);
+
+            AttestationGuard.ForgetMemoryForTests();
+            Assert.False(AttestationGuard.ReleasedAt(H));                                  // the new claim holds as any claim does
+            Assert.False(AttestationGuard.TryClaim(b));
+            Assert.False(AttestationGuard.TryClaim(NextBlock(3, 4_000)));
+        }
+
+        [Fact]
+        public void AClaimWhoseBlocksTimeIsNotKnown_IsNeverReleased()
+        {
+            Assert.True(AttestationGuard.TryClaim(H, "claimed-before-the-block-was-kept"));
+            Assert.False(AttestationGuard.Release(H, "claimed-before-the-block-was-kept"));
+            Assert.False(AttestationGuard.TryClaim(NextBlock(2, 9_000)));
+        }
 
         [Fact]
         public void TheSignedBlock_IsKeptBesideItsClaim_AcrossARestart_AndTheClaimStillRefusesAnyOtherBlock()
@@ -275,6 +361,131 @@ namespace VerifiedXCore.Tests
 
             Assert.Empty(_committed);
             Assert.Equal(b.Hash, AttestationGuard.SignedAt(H));
+        }
+
+        [Fact]
+        public async Task AHeightSplitSoNoBlockCanWin_IsFinished_ByTheHoldersOfABlockAQuorumRuledOut()
+        {
+            CommitteeRecord();
+            var b = NextBlock(3, 1_000);
+            var c = NextBlock(4, 2_000);
+            var d = NextBlock(1, 3_000);
+            SignedThenRestarted(b);                                                        // this caster and caster 1 hold B
+            PeersAnswer(new() { [1] = Holding(1, b), [2] = Holding(2, c), [3] = Holding(3, c), [4] = Holding(4, d) });
+            HoldersSignAgain(c, 2, 3);
+
+            await HeldClaimResolver.ResolveAsync(H);
+
+            var committed = Assert.Single(_committed);
+            Assert.Equal(c.Hash, committed.Hash);
+            Assert.True(committed.ConsensusCertificate!.Attestations.Count >= 3);
+            Assert.All(committed.ConsensusCertificate.Attestations, x => Assert.True(SignatureService.VerifySignature(x.CasterAddress, Message(c), x.Signature)));
+            Assert.Equal(c.Hash, AttestationGuard.SignedAt(H));                          // it moved to C, made after B
+        }
+
+        [Fact]
+        public async Task AHolderWhoseBlockIsNotProvenRuledOut_KeepsItsClaim()
+        {
+            CommitteeRecord();
+            var b = NextBlock(3, 1_000);
+            var c = NextBlock(4, 2_000);
+            var d = NextBlock(1, 3_000);
+            SignedThenRestarted(b);
+            // The third member against B does not prove what it signed: only two are known to rule B out.
+            PeersAnswer(new() { [1] = Holding(1, b), [2] = Holding(2, c), [3] = Holding(3, c), [4] = Holding(4, d, forgedBy: 1) });
+            HoldersSignAgain(c, 2, 3);
+
+            await HeldClaimResolver.ResolveAsync(H);
+
+            Assert.Empty(_committed);
+            Assert.Equal(b.Hash, AttestationGuard.SignedAt(H));
+            Assert.False(AttestationGuard.ReleasedAt(H));
+        }
+
+        [Fact]
+        public async Task AHolderOfAGivenUpBlock_NeverSignsOneMadeBeforeIt()
+        {
+            CommitteeRecord();
+            // B (this caster's) was made last; C and D before it. Three members signed C or D, but those are older: they
+            // can still sign B, so B is not ruled out, and nothing older than B is ever signed here.
+            var b = NextBlock(3, 3_000);
+            var c = NextBlock(4, 2_000);
+            var d = NextBlock(1, 1_000);
+            SignedThenRestarted(b);
+            PeersAnswer(new() { [1] = Holding(1, b), [2] = Holding(2, c), [3] = Holding(3, c), [4] = Holding(4, d) });
+            HoldersSignAgain(c, 2, 3);
+
+            await HeldClaimResolver.ResolveAsync(H);
+
+            Assert.Empty(_committed);
+            Assert.Equal(b.Hash, AttestationGuard.SignedAt(H));
+            Assert.False(AttestationGuard.ReleasedAt(H));
+        }
+
+        [Fact]
+        public async Task WithoutACommitteeRecord_NoClaimIsGivenUp()
+        {
+            // The same split as above, in the legacy era: the caster set is made up from this node's peers, which is not what
+            // verifies the block, so nothing is given up.
+            var b = NextBlock(3, 1_000);
+            var c = NextBlock(4, 2_000);
+            var d = NextBlock(1, 3_000);
+            SignedThenRestarted(b);
+            PeersAnswer(new() { [1] = Holding(1, b), [2] = Holding(2, c), [3] = Holding(3, c), [4] = Holding(4, d) });
+            HoldersSignAgain(c, 2, 3);
+
+            await HeldClaimResolver.ResolveAsync(H);
+
+            Assert.Empty(_committed);
+            Assert.Equal(b.Hash, AttestationGuard.SignedAt(H));
+            Assert.False(AttestationGuard.ReleasedAt(H));
+        }
+
+        [Fact]
+        public async Task ACommitteeViewSmallerThanTheCastersKnown_NeverLowersWhatGivingUpNeeds()
+        {
+            // This node's record names three casters (two needed), though it knows of five: two members against B would
+            // rule it out in the record's view, but not among five, where three are needed. Nothing is given up.
+            CommitteeRecord(0, 3, 4);
+            var b = NextBlock(3, 1_000);
+            var x = NextBlock(4, 2_000);
+            SignedThenRestarted(b);
+            PeersAnswer(new() { [3] = Holding(3, x), [4] = Holding(4, x) });
+
+            await HeldClaimResolver.ResolveAsync(H);
+
+            Assert.Equal(b.Hash, AttestationGuard.SignedAt(H));
+            Assert.False(AttestationGuard.ReleasedAt(H));
+            // The rule itself: the known casters' quorum is a floor on the members against.
+            var claims = new Dictionary<string, string?> { ["c0"] = "B", ["c3"] = "X", ["c4"] = "X" };
+            var stamps = new Dictionary<string, long> { ["B"] = 1_000, ["X"] = 2_000 };
+            var members = new HashSet<string> { "c0", "c3", "c4" };
+            Assert.Equal(new[] { "B" }, HeldClaimResolver.DeadClaims(claims, stamps, _ => new HeldClaimResolver.Verifier(members, 2, 2)));
+            Assert.Empty(HeldClaimResolver.DeadClaims(claims, stamps, _ => new HeldClaimResolver.Verifier(members, 2, 3)));
+            // And members outside the block's attestors never count against it.
+            Assert.Empty(HeldClaimResolver.DeadClaims(claims, stamps, _ => new HeldClaimResolver.Verifier(new HashSet<string> { "c0", "c1", "c2" }, 2, 2)));
+        }
+
+        [Fact]
+        public void ACastersLaterAttestation_IsKeptBesideItsEarlierOne_AndServedForItsOwnBlock()
+        {
+            var b = NextBlock(3, 1_000);
+            var c = NextBlock(4, 2_000);
+            var who = _casters[2];
+            var height = H + 100 + Random.Shared.Next(1_000);                               // the store is the process's own
+            CasterAttestation Att(Block x) => new() { CasterAddress = who.Address, Signature = SignedBy(2, x) };
+            Assert.True(ConsensusAttestationStore.TryAdd(height, who.Address, b.Hash, Att(b), out _));
+            Assert.False(ConsensusAttestationStore.TryAdd(height, who.Address, b.Hash, Att(b), out var dup));
+            Assert.Equal("Duplicate attestation for caster", dup);
+            Assert.True(ConsensusAttestationStore.TryAdd(height, who.Address, c.Hash, Att(c), out _));
+
+            Assert.Equal(Att(c).Signature, ConsensusAttestationStore.GetForHeight(height).First().Signature);   // the newest first
+            Assert.Equal(Att(b).Signature, Assert.Single(ConsensusAttestationStore.GetForHeight(height, b.Hash)).Signature);
+            Assert.Equal(Att(c).Signature, Assert.Single(ConsensusAttestationStore.GetForHeight(height, c.Hash)).Signature);
+            // A caster keeps a few blocks at a height, never more.
+            for (var i = 0; i < ConsensusAttestationStore.MaxBlocksPerCaster + 2; i++)
+                ConsensusAttestationStore.TryAdd(height, who.Address, "other-" + i, new CasterAttestation { CasterAddress = who.Address, Signature = "s" + i }, out _);
+            Assert.Equal(ConsensusAttestationStore.MaxBlocksPerCaster, ConsensusAttestationStore.GetForHeight(height).Count);
         }
 
         [Fact]

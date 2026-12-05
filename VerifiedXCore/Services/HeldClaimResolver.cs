@@ -15,7 +15,14 @@ namespace VerifiedXCore.Services
     /// The casters ask each other what they signed at the height. Each answer carries its caster's signature over the block
     /// it names; one that does not verify counts as unknown. A held block that can still gather a certificate is signed again
     /// by its holders (the same block, which the guard allows) and committed; a caster that signed nothing signs it only when
-    /// the round's new block can no longer win. No caster signs two blocks at one height, and no claim is given up.
+    /// the round's new block can no longer win.
+    ///
+    /// A height split across blocks none of which can gather a certificate is unstuck without risking two certified blocks.
+    /// A caster never signs a block made before, or at the same time as, one it signed there (<see cref="AttestationGuard"/>),
+    /// so a member proven to have signed a block made after B, or another block made at B's time, will never sign B. When
+    /// a quorum of members has, B can never be certified (<see cref="DeadClaims"/>): its holders give it up and may sign a
+    /// block made after it, a held one that can still win or the round's new one. Two certified blocks at the height would
+    /// then need as many members signing two blocks as they need without this.
     /// </summary>
     public static class HeldClaimResolver
     {
@@ -34,30 +41,81 @@ namespace VerifiedXCore.Services
 
         public enum Step { None, Resume }
 
-        /// <summary>What this caster does about the height.</summary>
-        public sealed record Decision(Step Step, string? Hash);
+        /// <summary>What this caster does about the height; <paramref name="ReleaseOwn"/>: its own block was proven never to be certified.</summary>
+        public sealed record Decision(Step Step, string? Hash, bool ReleaseOwn = false);
+
+        /// <summary>
+        /// Who judges a block's certificate: its attestors and how many it needs (as the certificate verifier has them for
+        /// that block), and how many proven members against it this node asks for before giving it up (at least that, and at
+        /// least the quorum of every caster this node knows of, so a committee view smaller than the real one never lowers it).
+        /// </summary>
+        public sealed record Verifier(ISet<string> Members, int Required, int AgainstNeeded);
+
+        /// <summary>
+        /// The claimed blocks that can never gather a certificate. For each, members of its attestors, at least
+        /// <see cref="Verifier.AgainstNeeded"/> of them, proved they signed another block made at its time or later, which the
+        /// guard never lets them follow with it, and the attestors left are too few to certify it. <paramref name="claims"/>
+        /// holds each member's proven claim (empty: nothing signed); <paramref name="stamps"/> the time of each claimed block in
+        /// hand. A block whose time is not known, or whose judges are not known (<paramref name="verifierFor"/> null), is never
+        /// counted dead.
+        /// </summary>
+        public static HashSet<string> DeadClaims(IReadOnlyDictionary<string, string?> claims, IReadOnlyDictionary<string, long> stamps,
+            Func<string, Verifier?> verifierFor)
+        {
+            var dead = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var hash in claims.Values.Where(h => !string.IsNullOrEmpty(h)).Distinct(StringComparer.Ordinal))
+            {
+                if (!stamps.TryGetValue(hash!, out var time) || time <= 0) continue;
+                if (verifierFor(hash!) is not { } v || v.Required <= 0 || v.Required == int.MaxValue || v.Members.Count == 0) continue;
+                var against = claims.Count(kv => v.Members.Contains(kv.Key) && !string.IsNullOrEmpty(kv.Value)
+                    && !string.Equals(kv.Value, hash, StringComparison.Ordinal) && stamps.TryGetValue(kv.Value!, out var other) && other >= time);
+                if (against >= Math.Max(v.Required, v.AgainstNeeded) && v.Members.Count - against < v.Required) dead.Add(hash!);
+            }
+            return dead;
+        }
+
+        /// <summary>One committee judging every block: the members answered for plus <paramref name="unknown"/> more.</summary>
+        public static Func<string, Verifier?> OneCommittee(IReadOnlyDictionary<string, string?> claims, int unknown, int required)
+        {
+            var members = new HashSet<string>(claims.Keys, StringComparer.Ordinal);
+            for (var i = 0; i < unknown; i++) members.Add("\u0000unknown-" + i);
+            var verifier = new Verifier(members, required, required);
+            return _ => verifier;
+        }
 
         /// <summary>
         /// Pure: what this caster does at the height. <paramref name="claims"/> holds, for each committee member whose answer
         /// verified, the hash it signed (null: nothing); <paramref name="unknown"/> is how many members did not answer or did
         /// not prove what they signed. <paramref name="withBody"/> are the claimed hashes whose block is in hand and extends
-        /// the tip.
+        /// the tip; <paramref name="stamps"/> their times (none: no claim is ever counted given up).
         /// </summary>
-        public static Decision Decide(string self, IReadOnlyDictionary<string, string?> claims, int unknown, int required, ISet<string> withBody)
+        public static Decision Decide(string self, IReadOnlyDictionary<string, string?> claims, int unknown, int required, ISet<string> withBody,
+            IReadOnlyDictionary<string, long>? stamps = null, Func<string, Verifier?>? verifierFor = null)
         {
-            var count = claims.Values.Where(h => !string.IsNullOrEmpty(h)).GroupBy(h => h!, StringComparer.Ordinal)
+            stamps ??= new Dictionary<string, long>(StringComparer.Ordinal);
+            var dead = DeadClaims(claims, stamps, verifierFor ?? OneCommittee(claims, unknown, required));
+            claims.TryGetValue(self, out var mine);
+            var releaseOwn = !string.IsNullOrEmpty(mine) && dead.Contains(mine);
+
+            var count = claims.Values.Where(h => !string.IsNullOrEmpty(h) && !dead.Contains(h!)).GroupBy(h => h!, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
             // Members that signed nothing here, or did not say: any of them could still sign any block.
             var open = claims.Values.Count(string.IsNullOrEmpty) + unknown;
-            var target = count.Keys.Where(h => withBody.Contains(h) && count[h] + open >= required)
+            // Members whose block can never be certified may sign a block made after theirs.
+            int ReleasedFor(string target) => claims.Values.Count(h => !string.IsNullOrEmpty(h) && dead.Contains(h!) && stamps[h!] < stamps.GetValueOrDefault(target));
+            var target = count.Keys.Where(h => withBody.Contains(h) && count[h] + open + ReleasedFor(h) >= required)
                 .OrderByDescending(h => count[h]).ThenBy(h => h, StringComparer.Ordinal).FirstOrDefault();
-            if (target == null) return new Decision(Step.None, null);
+            if (target == null) return new Decision(Step.None, null, releaseOwn);
 
-            claims.TryGetValue(self, out var mine);
-            if (!string.IsNullOrEmpty(mine))
+            if (!string.IsNullOrEmpty(mine) && !releaseOwn)
                 return mine == target ? new Decision(Step.Resume, target) : new Decision(Step.None, null);
-            // Signed nothing: help finish the held block only when too few members are free for the round's new block to win.
-            return open < required ? new Decision(Step.Resume, target) : new Decision(Step.None, null);
+            // A given-up block's holder signs only a block made after it.
+            if (releaseOwn && stamps[mine!] >= stamps.GetValueOrDefault(target))
+                return new Decision(Step.None, null, true);
+            // Free (signed nothing, or gave its block up): help finish the held block only when too few members are free for
+            // the round's new block to win.
+            var free = open + claims.Values.Count(h => !string.IsNullOrEmpty(h) && dead.Contains(h!));
+            return free < required ? new Decision(Step.Resume, target, releaseOwn) : new Decision(Step.None, null, releaseOwn);
         }
 
         /// <summary>Asks a caster what it signed at the height. Replaceable in tests.</summary>
@@ -124,6 +182,29 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Who judges each claimed block's certificate, for giving a block up: the block's own attestors and quorum as the
+        /// certificate verifier has them. None (nothing is given up) without a committee record for the height or a committee
+        /// the block carries, or in bootstrap: a caster set made up from this node's peers is not what verifies the block.
+        /// And never fewer members against it than a quorum of every caster this node knows of.
+        /// </summary>
+        private static Func<string, Verifier?> VerifierOf(IReadOnlyDictionary<string, Block> bodies, long height)
+        {
+            var known = ConsensusCertificateVerifier.BuildCasterAddressSet();
+            known.UnionWith(ConsensusCertificateVerifier.AttestorSetForHeight(height));
+            var recordEra = CasterMembershipStore.GetCommitteeForHeight(height) != null && !Globals.IsBootstrapMode;
+            return hash =>
+            {
+                if (!bodies.TryGetValue(hash, out var block)) return null;
+                var carried = VreeElection.CarriedCommittee(block) != null;
+                if (!carried && !recordEra) return null;
+                var members = ConsensusCertificateVerifier.AttestorSetFor(block);
+                var all = new HashSet<string>(known, StringComparer.Ordinal);
+                all.UnionWith(members);
+                return new Verifier(members, ConsensusCertificateVerifier.RequiredAttestationsFor(block), ConsensusQuorum.Required(all.Count));
+            };
+        }
+
+        /// <summary>
         /// Runs at the height when this caster holds a claim there from before its restart, or its rounds there keep failing.
         /// Returns true when it committed a held block.
         /// </summary>
@@ -155,7 +236,11 @@ namespace VerifiedXCore.Services
                     bodies[proven] = answer!.Block!;
             }
 
-            var decision = Decide(self, claims, unknown, required, new HashSet<string>(bodies.Keys, StringComparer.Ordinal));
+            // A block's time is known only from the block itself, in hand: every other member's claim counted above came with its.
+            var stamps = bodies.ToDictionary(kv => kv.Key, kv => kv.Value.Timestamp, StringComparer.Ordinal);
+            var decision = Decide(self, claims, unknown, required, new HashSet<string>(bodies.Keys, StringComparer.Ordinal), stamps, VerifierOf(bodies, height));
+            if (decision.ReleaseOwn && claims.TryGetValue(self, out var mine) && !string.IsNullOrEmpty(mine))
+                AttestationGuard.Release(height, mine);
             if (decision.Step != Step.Resume) return false;
             var block = bodies[decision.Hash!];
             CasterLogUtility.Log($"HELD-CLAIM: h={height} offering again block {decision.Hash![..Math.Min(16, decision.Hash.Length)]} signed before the casters stopped.", "CERT");
