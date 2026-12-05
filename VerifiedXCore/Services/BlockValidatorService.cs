@@ -727,6 +727,12 @@ namespace VerifiedXCore.Services
                 return false;
             }
 
+            // Nor by a node whose block store misses blocks: rules that read older blocks would judge from what it lacks.
+            if (Globals.DatabaseCorruptionDetected)
+            {
+                return false;
+            }
+
             // Nor on a withdrawal store a rebuild left unfinished (it is rebuilt again meanwhile).
             if (VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks())
             {
@@ -2310,6 +2316,7 @@ namespace VerifiedXCore.Services
             bool result = false;
 
             if (block == null) return result; //null block submitted. reject 
+            if (Globals.DatabaseCorruptionDetected) return result; // a node whose block store misses blocks produces none (ValidateBlockOnce)
 
             if (block.Height != 0)
             {
