@@ -43,7 +43,6 @@ namespace VerifiedXCore.Services
             bool Save(long height, string hash);
             void DeleteBelow(long height);
             void Clear();
-            bool Delete(long height);
             void SaveBlock(Block block);
             Block? LoadBlock(long height);
             void DeleteBlocksBelow(long height);
@@ -83,12 +82,6 @@ namespace VerifiedXCore.Services
 
             private static LiteDB.ILiteCollection<SignedBlock>? BlockCol() => DbContext.DB_Config?.GetCollection<SignedBlock>(BLOCK_COLLECTION_NAME);
 
-            public bool Delete(long height)
-            {
-                try { BlockCol()?.Delete(height); return Col()?.Delete(height) ?? false; }
-                catch { return false; }
-            }
-
             public void SaveBlock(Block block)
             {
                 try { BlockCol()?.Upsert(new SignedBlock { Id = block.Height, Block = block }); } catch { }
@@ -116,7 +109,6 @@ namespace VerifiedXCore.Services
             public bool Save(long height, string hash) { if (!Available) return false; _rows[height] = hash; return true; }
             public void DeleteBelow(long height) { foreach (var h in _rows.Keys.Where(k => k < height).ToList()) _rows.Remove(h); }
             public void Clear() { _rows.Clear(); Blocks.Clear(); }
-            public bool Delete(long height) { Blocks.Remove(height); return Available && _rows.Remove(height); }
             public void SaveBlock(Block block) { if (Available) Blocks[block.Height] = block; }
             public Block? LoadBlock(long height) => Available && Blocks.TryGetValue(height, out var b) ? b : null;
             public void DeleteBlocksBelow(long height) { foreach (var h in Blocks.Keys.Where(k => k < height).ToList()) Blocks.Remove(h); }
@@ -160,7 +152,7 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// <see cref="TryClaim(long, string?)"/> for <paramref name="block"/>, keeping the block itself beside the claim. A
         /// claim outlives a restart and the round that made it; with the block kept, the block can be offered again and
-        /// finished (<see cref="HeldClaimResolver"/>) rather than holding the height against every other block.
+        /// finished (<see cref="HeldClaimResolver"/>) instead of holding the height against every other block.
         /// </summary>
         public static bool TryClaim(Block block)
         {
@@ -195,24 +187,6 @@ namespace VerifiedXCore.Services
             {
                 var signed = Loaded();
                 return signed != null && signed.ContainsKey(height) && !_claimedThisProcess.Contains(height);
-            }
-        }
-
-        /// <summary>
-        /// Gives up the claim at the height, only while it is still <paramref name="hash"/>: for a block the casters' own
-        /// claims show can never gather a certificate (<see cref="HeldClaimResolver"/>). False when nothing was released.
-        /// </summary>
-        public static bool Release(long height, string hash)
-        {
-            lock (Mut)
-            {
-                var signed = Loaded();
-                if (signed == null || !signed.TryGetValue(height, out var claimed) || claimed != hash) return false;
-                if (!_store.Delete(height)) return false;
-                signed.Remove(height);
-                _claimedThisProcess.Remove(height);
-                CasterLogUtility.Log($"ATTEST-GUARD: released the claim at height {height} on {hash[..Math.Min(16, hash.Length)]} — no certificate for it can be gathered.", "CERT");
-                return true;
             }
         }
 
