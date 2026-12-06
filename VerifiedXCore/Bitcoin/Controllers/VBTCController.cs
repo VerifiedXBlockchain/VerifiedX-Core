@@ -5520,8 +5520,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         #region Base Bridge Operations
 
         /// <summary>
-        /// Lock vBTC for bridging to Base. Creates a bridge lock record and optionally
-        /// triggers immediate relay to mint vBTC.b on Base Sepolia.
+        /// Lock vBTC for bridging to Base, the same way as the wallet route (/wallet/api/vbtc/bridge/toBase): this node
+        /// checks that the owner's derived Base address has ETH for gas before anything is broadcast, then broadcasts the
+        /// lock and, once it confirms, collects the validators' signatures and sends mintWithProof from that address.
         /// </summary>
         /// <param name="payload">Bridge lock request</param>
         /// <returns>Lock ID and status</returns>
@@ -5573,36 +5574,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 }
 
-                var lockId = Guid.NewGuid().ToString("N");
-                var amountSats = (long)(payload.Amount * 100_000_000M);
+                var bridge = await Services.UserBridgeMintService.ExecuteBridgeToBase(
+                    payload.SmartContractUID, payload.OwnerAddress, payload.Amount, payload.EvmDestination);
+                if (!bridge.Success)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = bridge.Message, LockId = bridge.LockId });
 
-                var txResult = await Services.VBTCService.CreateBridgeLockTx(
-                    payload.SmartContractUID,
-                    payload.OwnerAddress,
-                    payload.Amount,
-                    payload.EvmDestination,
-                    lockId);
-
-                if (!txResult.Success)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = txResult.TxHashOrError, LockId = lockId });
-
-                var vfxTxHash = txResult.TxHashOrError;
-
-                var lockRecord = new BridgeLockRecord
-                {
-                    LockId = lockId,
-                    SmartContractUID = payload.SmartContractUID,
-                    OwnerAddress = payload.OwnerAddress,
-                    Amount = payload.Amount,
-                    AmountSats = amountSats,
-                    EvmDestination = payload.EvmDestination,
-                    Status = BridgeLockStatus.Locked,
-                    CreatedAtUtc = TimeUtil.GetTime(),
-                    VfxLockTxHash = vfxTxHash,
-                    VfxLockConfirmedOnChain = false
-                };
-
-                if (!BridgeLockRecord.Save(lockRecord))
+                var lockId = bridge.LockId;
+                var vfxTxHash = bridge.VfxTxHash;
+                if (BridgeLockRecord.GetByLockId(lockId) == null)
                 {
                     return JsonConvert.SerializeObject(new
                     {
@@ -5612,15 +5591,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         VfxLockTxHash = vfxTxHash
                     });
                 }
+                var amountSats = (long)(payload.Amount * 100_000_000M);
 
                 LogUtility.Log($"[BaseBridge] VFX bridge lock broadcast. LockId: {lockId}, Tx: {vfxTxHash}, Amount: {payload.Amount} BTC, To: {payload.EvmDestination}",
                     "VBTCController.BridgeToBase");
-
-                string status;
-                if (VbtcBaseBridge.IsEnabled)
-                    status = "VFX lock broadcast. After the lock confirms on-chain, validators sign mint attestations and casters submit mintWithProof on Base.";
-                else
-                    status = "VFX lock broadcast. Configure BaseBridgeRpcUrl and BaseBridgeContract in config.txt for Base mint (VBTCb).";
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -5632,7 +5606,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Amount = payload.Amount,
                     AmountSats = amountSats,
                     EvmDestination = payload.EvmDestination,
-                    Status = status,
+                    Status = bridge.Message,
                     BridgeEnabled = VbtcBaseBridge.IsEnabled
                 });
             }
