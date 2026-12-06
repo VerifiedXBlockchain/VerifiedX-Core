@@ -67,6 +67,7 @@ namespace VerifiedXCore
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
             Globals.VreeRungReplaceHeight = Globals.IsTestNet ? Globals.VreeRungReplaceTestnetHeight : Globals.VreeRungReplaceHeight;
             Globals.RekeyDueTimeHeight = Globals.IsTestNet ? Globals.RekeyDueTimeTestnetHeight : Globals.RekeyDueTimeHeight;
+            Globals.RekeyDueTimeBackfillHeight = Globals.IsTestNet ? Globals.RekeyDueTimeBackfillTestnetHeight : Globals.RekeyDueTimeBackfillHeight;
             Globals.SiblingKeyHeight = Globals.IsTestNet ? Globals.SiblingKeyTestnetHeight : Globals.SiblingKeyHeight;
             Globals.SignerEndorsementHeight = Globals.IsTestNet ? Globals.SignerEndorsementTestnetHeight : Globals.SignerEndorsementHeight;
             Globals.SignerSetCapHeight = Globals.IsTestNet ? Globals.SignerSetCapTestnetHeight : Globals.SignerSetCapHeight;
@@ -193,6 +194,14 @@ namespace VerifiedXCore
         public const long CustomTestNetDecemberLateRulesHeight = 80_000;
 
         /// <summary>
+        /// Marigold's height for the follow-up rules of 2026-12-05: above its tip on the day they merge (Marigold nears
+        /// CustomTestNetDecemberLateRulesHeight before they can be on every node), so no block mined before the nodes ran
+        /// them is judged by them. Marigold's tip was 59,456 late on 2026-12-03 and moves about 5,000 a day; checked against
+        /// the tip on merge day.
+        /// </summary>
+        public const long CustomTestNetFollowUpRulesHeight = 100_000;
+
+        /// <summary>
         /// <see cref="BaseCasterCatchUpHeight"/> on the live testnet: unset until the release that carries it, then the first
         /// epoch boundary (a multiple of 7,200) a couple of days past the tip, so the contract's signers upgrade first.
         /// </summary>
@@ -308,6 +317,7 @@ namespace VerifiedXCore
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
             Globals.VreeRungReplaceHeight = CustomTestNetDecemberRulesHeight;
             Globals.RekeyDueTimeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.RekeyDueTimeBackfillHeight = CustomTestNetFollowUpRulesHeight;
             Globals.SiblingKeyHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.SignerEndorsementHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.SignerSetCapHeight = CustomTestNetDecemberLateRulesHeight;

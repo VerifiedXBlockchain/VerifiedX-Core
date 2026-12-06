@@ -181,7 +181,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
                 // The time of the block it falls due in, kept from the height (the block being applied: its time is known
                 // to every node, which the block store's copy of it is not).
-                var dueTime = !due ? 0 : key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceTimestamp
+                // A key already due with no time kept (it fell due before RekeyDueTimeHeight) takes this block's time from
+                // RekeyDueTimeBackfillHeight: its re-key's ceremony was otherwise held to no lower bound on any node.
+                var dueTime = !due ? 0 : key.RekeyDueSinceVfxHeight > 0
+                    ? (key.RekeyDueSinceTimestamp == 0 && vfxHeight >= Globals.RekeyDueTimeBackfillHeight && vfxHeight >= Globals.RekeyDueTimeHeight ? blockTimestamp : key.RekeyDueSinceTimestamp)
                     : vfxHeight >= Globals.RekeyDueTimeHeight ? blockTimestamp : 0;
                 if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince && key.RekeyDueSinceTimestamp == dueTime) continue;
                 key.HealthyHolders = healthy;
