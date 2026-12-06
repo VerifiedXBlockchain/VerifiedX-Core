@@ -248,5 +248,126 @@ namespace VerifiedXCore.Tests
             Assert.Null(FrostSessionStorage.DkgPlaceToTake(sessions, now, null, Of));
             _ = bOld; _ = bAhead;
         }
+
+        /// <summary>
+        /// A leader's signed start that would replace an idle unsigned copy of its session, in a full room whose chosen place
+        /// another start took first, is refused: the copy keeps its place as it was, secrets and all.
+        /// </summary>
+        [Fact]
+        public void ASignedReplacementRefusedForRoom_LeavesTheHeldSessionInPlace()
+        {
+            FrostSessionStorage.DKGSessions.Clear();
+            var now = TimeUtil.GetTime();
+            var fillers = new List<DKGSession>();
+            for (var i = 0; i < FrostSessionStorage.MAX_DKG_SESSIONS; i++)
+            {
+                var leader = "xFill" + (i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER);
+                if (i % FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER == 0) Holds(leader, 0.04M);
+                fillers.Add(Place(leader, $"10.0.{i / FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER}.0/24"));
+            }
+            var poor = NewKey();
+            Holds(poor.Address, 0.005M);
+            var idleSince = now - FrostSessionStorage.DKG_UNPROGRESSED_SECONDS - 10;
+            var held = new DKGSession
+            {
+                SessionId = Guid.NewGuid().ToString(), SmartContractUID = "sc-held", LeaderAddress = poor.Address, SourceIp = "10.4.0.0/24",
+                ParticipantAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51, StartTimestamp = idleSince, LastProgressTimestamp = idleSince,
+                StartBodyHash = "unsigned", Round1SecretPackage = "held-secret",
+            };
+            Assert.False(FrostSessionStorage.DkgIsUnderWay(held, now));
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(held.SessionId, held));
+            _opened.Add(held.SessionId);
+
+            // The place the start chose is given up by another start, which takes a place of its own: the room is full again.
+            var chosen = fillers[0];
+            Assert.True(FrostSessionStorage.AbortDkg(chosen));
+            Place("xAnotherStart", "10.5.0.0/24");
+            Holds("xAnotherStart", 1M);
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+
+            var kept = new DKGSession
+            {
+                SessionId = held.SessionId, SmartContractUID = "sc-held", LeaderAddress = poor.Address, SourceIp = "10.4.0.0/24",
+                ParticipantAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
+                LeaderSigned = true, StartBodyHash = "signed", Round1SecretPackage = "kept-secret",
+            };
+            var replaced = FrostSessionStorage.ReplaceWithSignedStart(kept, "signed", k => FrostSessionStorage.SettleDkgPlace(chosen, k, now, out _));
+
+            Assert.False(replaced);
+            Assert.True(kept.IsAborted);
+            Assert.Same(held, FrostSessionStorage.DKGSessions[held.SessionId]);
+            Assert.False(held.IsAborted);
+            Assert.Equal("held-secret", held.Round1SecretPackage);
+            Assert.Equal(FrostSessionStorage.MAX_DKG_SESSIONS, UnderWay());
+        }
+
+        /// <summary>
+        /// With room for it, the signed start takes the held copy's place and the copy is given up; a second signed
+        /// replacement of the same id then finds the signed session, which nothing replaces, and leaves it.
+        /// </summary>
+        [Fact]
+        public void ASignedReplacement_WithRoom_TakesThePlace_AndASecondOneLeavesIt()
+        {
+            FrostSessionStorage.DKGSessions.Clear();
+            var now = TimeUtil.GetTime();
+            DKGSession Session(string hash, bool signed, string secret) => new()
+            {
+                SessionId = "replace-" + hash, SmartContractUID = "sc-replace", LeaderAddress = "xOwner", SourceIp = "10.6.0.0/24",
+                ParticipantAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
+                LeaderSigned = signed, StartBodyHash = hash, Round1SecretPackage = secret,
+            };
+            var held = Session("unsigned", false, "held-secret");
+            held.SessionId = "replace-one";
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(held.SessionId, held));
+            _opened.Add(held.SessionId);
+            var first = Session("signed-1", true, "first-secret"); first.SessionId = held.SessionId;
+            var second = Session("signed-2", true, "second-secret"); second.SessionId = held.SessionId;
+
+            Assert.True(FrostSessionStorage.ReplaceWithSignedStart(first, "signed-1", k => FrostSessionStorage.SettleDkgPlace(null, k, now, out _)));
+            Assert.Same(first, FrostSessionStorage.DKGSessions[held.SessionId]);
+            Assert.True(held.IsAborted);
+
+            Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(second, "signed-2", k => FrostSessionStorage.SettleDkgPlace(null, k, now, out _)));
+            Assert.Same(first, FrostSessionStorage.DKGSessions[held.SessionId]);
+            Assert.False(first.IsAborted);
+        }
+
+        /// <summary>
+        /// A held copy that is taking a share batch (its gate held) is not replaced: whatever the batch does to it (a report,
+        /// a finished key) is never given up with it. Once the batch is through, a copy that has done nothing still is.
+        /// </summary>
+        [Fact]
+        public void ASignedReplacement_LeavesAHeldCopyTakingAShareBatch()
+        {
+            FrostSessionStorage.DKGSessions.Clear();
+            var now = TimeUtil.GetTime();
+            var held = new DKGSession
+            {
+                SessionId = "replace-busy", SmartContractUID = "sc-busy", LeaderAddress = "xOwner", SourceIp = "10.7.0.0/24",
+                ParticipantAddresses = Signers.Select(s => s.Address).ToList(), RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
+                StartBodyHash = "unsigned", Round1SecretPackage = "held-secret",
+            };
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(held.SessionId, held));
+            _opened.Add(held.SessionId);
+            DKGSession Signed() => new()
+            {
+                SessionId = held.SessionId, SmartContractUID = "sc-busy", LeaderAddress = "xOwner", SourceIp = "10.7.0.0/24",
+                ParticipantAddresses = held.ParticipantAddresses, RequiredThreshold = 51, StartTimestamp = now, LastProgressTimestamp = now,
+                LeaderSigned = true, StartBodyHash = "signed", Round1SecretPackage = "kept-secret",
+            };
+
+            Assert.True(held.Gate.Wait(0)); // a share batch is being taken in it
+            try
+            {
+                Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(Signed(), "signed", k => FrostSessionStorage.SettleDkgPlace(null, k, now, out _)));
+                Assert.Same(held, FrostSessionStorage.DKGSessions[held.SessionId]);
+                Assert.False(held.IsAborted);
+            }
+            finally { held.Gate.Release(); }
+
+            Assert.True(FrostSessionStorage.ReplaceWithSignedStart(Signed(), "signed", k => FrostSessionStorage.SettleDkgPlace(null, k, now, out _)));
+            Assert.True(held.IsAborted);
+            Assert.Equal(1, held.Gate.CurrentCount);
+        }
     }
 }

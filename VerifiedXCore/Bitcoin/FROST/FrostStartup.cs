@@ -1010,11 +1010,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                                 // every check passed, takes its place.
-                                if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash, request.LeaderAddress)
-                                    && FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) && FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
+                                var replaced = leaderSignedStart
+                                    ? FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, kept => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress))
+                                    : null;
+                                if (replaced != null)
                                 {
-                                    FrostSessionStorage.KeepsItsPlaceAfterStart(session); // a signed session always stays
-                                    if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
+                                    if (replaced == false)
                                     {
                                         context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
