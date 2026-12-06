@@ -238,9 +238,8 @@ namespace VerifiedXCore.Models
                         if (pendingVal.ConfirmingSources.Count >= GetRequiredConfirmations())
                         {
                             // After the liveness sweep, a pending entry is promoted only when it answers at its address,
-                            // as a new entry is admitted only then; one that does not stays pending.
-                            if (Globals.ValidatorLivenessSweepComplete && !string.IsNullOrEmpty(pendingVal.IPAddress)
-                                && !await CheckValidatorLiveness(pendingVal.IPAddress))
+                            // as a new entry is admitted only then; one that does not, or has no address, stays pending.
+                            if (Globals.ValidatorLivenessSweepComplete && !await CheckValidatorLiveness(pendingVal.IPAddress))
                             {
                                 LogUtility.Log($"Validator {validator.Address} at {pendingVal.IPAddress} not promoted: the post-sweep liveness check failed (unreachable or outdated version)", "NetworkValidator.AddValidatorToPool");
                                 return false;

@@ -332,6 +332,26 @@ namespace VerifiedXCore.Tests
             Assert.True(promoted!.IsFullyTrusted);
         }
 
+        [Fact]
+        public async Task PendingEntry_WithNoAddress_IsNotPromotedAfterTheSweep()
+        {
+            var peer = new RecordingPeer();
+            NodeHttp.PeerHandlerForTests = peer;
+            var v = FundedValidator();
+
+            // Advertised once before the sweep without an address: pending.
+            Globals.ValidatorLivenessSweepComplete = false;
+            Assert.True(await NetworkValidator.AddValidatorToPool(Advertisement(v, ""), "203.0.113.11"));
+
+            // Confirmed after the sweep by sources that name an address: the stored entry still has none, so it cannot
+            // answer a liveness check and stays pending.
+            Globals.ValidatorLivenessSweepComplete = true;
+            Assert.False(await NetworkValidator.AddValidatorToPool(Advertisement(v, "8.8.4.4"), "203.0.113.12"));
+            Assert.False(await NetworkValidator.AddValidatorToPool(Advertisement(v, "8.8.4.4"), "203.0.113.13"));
+            Assert.Empty(peer.Asked);
+            Assert.False(Globals.NetworkValidators.ContainsKey(v.Address));
+        }
+
         // ── Caster-corroborated list entry (ExchangeValidatorList) ─────────────────────────────────────
 
         [Fact]
