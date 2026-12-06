@@ -64,5 +64,27 @@ namespace VerifiedXCore.Tests
             Assert.True(File.Exists(Path.Combine(dbDir, DbContext.RSRV_DB_SNAPSHOT)),
                 "rsrvsnapshot.db was not created by DbContext.Initialize().");
         }
+
+        private static string[] WithdrawalRequestIndexNames() =>
+            DbContext.DB_VBTCWithdrawalRequests.GetCollection("$indexes")
+                .Find(Query.EQ("collection", DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS))
+                .Select(d => d["name"].AsString).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+
+        /// <summary>
+        /// A chain-reference migration recreates the withdrawal-request database with every index start gives it, so its
+        /// reads by contract, by completed contract, by transaction and by requester stay indexed before the next restart.
+        /// </summary>
+        [Fact]
+        public void MigrateDbNewChainRef_RecreatesTheWithdrawalRequestIndexes()
+        {
+            DbContext.Initialize();
+            var atStart = WithdrawalRequestIndexNames();
+            Assert.Contains(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.ShortUidIndexName, atStart);
+            Assert.Contains(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedShortUidIndexName, atStart);
+
+            DbContext.MigrateDbNewChainRef();
+
+            Assert.Equal(atStart, WithdrawalRequestIndexNames());
+        }
     }
 }
