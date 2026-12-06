@@ -13,13 +13,14 @@ namespace VerifiedXCore.Tests
     /// and pays the first inner payment tagged "1/2" (seller) and the first tagged "2/2" (royalty payee). The checks before
     /// it (SameBlockDebitGuard.SalePaidTransactions: the block's debit sum, the sale's amount and payment rules) read the
     /// same Data with date parsing on, so an inner payment whose Data looked like a date was rewritten as this node's local
-    /// text ("2026-01-20T10:00:00+00:00" as "01/20/2026 ..." in en-US, which holds "1/2") and could be picked instead of
+    /// text ("2026-01-20T12:00:00+00:00" as "01/20/2026 ..." in en-US, which holds "1/2") and could be picked instead of
     /// the one the apply pays, on some nodes and not others. From Globals.SalePaymentsReadAsAppliedHeight they read it as
     /// the apply does.
     /// </summary>
     public class SalePaymentsReadAsAppliedTests
     {
-        private const string Dated = "2026-01-20T10:00:00+00:00";
+        /// <summary>Midday UTC: read as local time at any offset from -12 to +14 it is 20 or 21 January, and "01/20" and "01/21" both hold "1/2".</summary>
+        private const string Dated = "2026-01-20T12:00:00+00:00";
 
         private static Transaction Inner(string to, decimal amount, string data) => new()
         {
