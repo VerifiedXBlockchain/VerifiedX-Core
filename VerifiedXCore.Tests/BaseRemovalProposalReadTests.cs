@@ -129,7 +129,7 @@ namespace VerifiedXCore.Tests
     [Collection("DbContextSequential")]
     public class BaseRemovalProposalReadTests : IDisposable
     {
-        private const string Contract = "0x08f21A694e3Bd1daBC3Ba26Ef8177A410Be6f562";
+        private const string Contract = "0x9B067738b2Dd3ECC9A315ACf6a1701196888eE19";
         private const long BlockSeconds = FakeRemovalChain.BlockSeconds;
         private const long Hours48 = 48 * 3600, Day = 24 * 3600;
         private const long ProposedIn = 2_000_000;                                  // the proposing block
