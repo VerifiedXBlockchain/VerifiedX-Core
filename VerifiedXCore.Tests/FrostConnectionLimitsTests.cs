@@ -9,6 +9,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Hosting;
 using Newtonsoft.Json;
 using VerifiedXCore;
@@ -106,8 +108,7 @@ namespace VerifiedXCore.Tests
             public bool ClosedByServer => _context.ConnectionClosed.IsCancellationRequested;
             public void Close() => _served.TrySetResult();
             public void StartRequest() => _context.Features.Get<FrostConnectionLimits.Place>()!.RequestStarted();
-            /// <summary>Starts a request; true when the server answers it with the connection closing after it.</summary>
-            public bool StartRequestClosingAfter() => _context.Features.Get<FrostConnectionLimits.Place>()!.RequestStarted();
+            public FrostConnectionLimits.Place Place => _context.Features.Get<FrostConnectionLimits.Place>()!;
             public void EndRequest() => _context.Features.Get<FrostConnectionLimits.Place>()!.RequestEnded();
 
             public async Task<bool> ClosedByServerWithin(int ms)
@@ -215,33 +216,64 @@ namespace VerifiedXCore.Tests
             var connections = ConnectMany(limits, Enumerable.Repeat(ValidatorIp, FrostConnectionLimits.PerValidator));
             Assert.Equal(FrostConnectionLimits.PerValidator, connections.Count);
             var serving = connections[0];
-            serving.StartRequest();
-
-            // The validator registers again at another address (its heartbeat), and the registry is read again.
             const string newIp = "198.51.100.77";
-            BlockchainData.GetBlocks().InsertSafe(new Block { Height = 11, Hash = "h11", Transactions = new List<Transaction> { Register("xConnValidator", newIp, "r11a") } });
-            VBTCValidatorRegistry.InvalidateCache();
-            limits.ReadValidators();
 
-            // The old address's idle connections are closed and give their places back; the one serving a request stays
-            // until it is answered, and the next request on it is answered with the connection closing.
-            for (var waited = 0; waited < 5000 && connections.Skip(1).Any(c => !c.ClosedByServer); waited += 10) await Task.Delay(10);
-            Assert.All(connections.Skip(1), c => Assert.True(c.ClosedByServer));
+            // A request is being served on one connection when the validator registers again at another address (its
+            // heartbeat) and the registry is read again.
+            var answer = new RecordedAnswer();
+            var request = new DefaultHttpContext();
+            request.Features.Set<IHttpResponseFeature>(answer);
+            request.Features.Set(serving.Place);
+            await FrostConnectionLimits.TrackRequest(request, async () =>
+            {
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = 11, Hash = "h11", Transactions = new List<Transaction> { Register("xConnValidator", newIp, "r11a") } });
+                VBTCValidatorRegistry.InvalidateCache();
+                limits.ReadValidators();
+
+                // The old address's idle connections are closed and give their places back; the one serving stays.
+                for (var waited = 0; waited < 5000 && connections.Skip(1).Any(c => !c.ClosedByServer); waited += 10) await Task.Delay(10);
+                Assert.All(connections.Skip(1), c => Assert.True(c.ClosedByServer));
+                Assert.False(serving.ClosedByServer);
+            });
+
+            // Its answer says the connection closes, and once the answer is sent the connection closes and gives its
+            // place back: no further request and no further registry read is needed.
+            await answer.StartAsync();
+            Assert.Equal("close", request.Response.Headers.Connection.ToString());
             Assert.False(serving.ClosedByServer);
-            serving.EndRequest();
-            Assert.True(serving.StartRequestClosingAfter());
-            serving.EndRequest();
+            await answer.CompleteAsync();
+            Assert.True(await serving.ClosedByServerWithin(5000));
+            Assert.True(SpinWait.SpinUntil(() => limits.Counts().Held == 0, TimeSpan.FromSeconds(5)));
 
             // The old address is now counted with its network; the new one has the validator's room.
             Assert.Equal(FrostConnectionLimits.PerOtherSource, ConnectMany(limits, Enumerable.Repeat(ValidatorIp, 40)).Count);
             var atNewAddress = ConnectMany(limits, Enumerable.Repeat(newIp, 40));
             Assert.Equal(FrostConnectionLimits.PerValidator, atNewAddress.Count);
 
-            // The next read closes the old connection, now idle, and leaves the registered address's connections alone.
+            // A read that changes nothing for the registered address leaves its connections alone, and their answers
+            // keep the connection open.
             limits.ReadValidators();
-            Assert.True(await serving.ClosedByServerWithin(5000));
+            var kept = new RecordedAnswer();
+            var keptRequest = new DefaultHttpContext();
+            keptRequest.Features.Set<IHttpResponseFeature>(kept);
+            keptRequest.Features.Set(atNewAddress[0].Place);
+            await FrostConnectionLimits.TrackRequest(keptRequest, () => Task.CompletedTask);
+            await kept.StartAsync();
+            await kept.CompleteAsync();
+            Assert.NotEqual("close", keptRequest.Response.Headers.Connection.ToString());
             Assert.All(atNewAddress, c => Assert.False(c.ClosedByServer));
-            Assert.True(SpinWait.SpinUntil(() => limits.Counts().Held == FrostConnectionLimits.PerValidator + FrostConnectionLimits.PerOtherSource, TimeSpan.FromSeconds(5)));
+            Assert.Equal(FrostConnectionLimits.PerValidator + FrostConnectionLimits.PerOtherSource, limits.Counts().Held);
+        }
+
+        /// <summary>An answer whose start and end the test runs, as the server runs them when it sends the answer.</summary>
+        private sealed class RecordedAnswer : HttpResponseFeature
+        {
+            private readonly List<(Func<object, Task> Callback, object State)> _starting = new();
+            private readonly List<(Func<object, Task> Callback, object State)> _completed = new();
+            public override void OnStarting(Func<object, Task> callback, object state) => _starting.Insert(0, (callback, state));
+            public override void OnCompleted(Func<object, Task> callback, object state) => _completed.Insert(0, (callback, state));
+            public async Task StartAsync() { foreach (var (c, st) in _starting) await c(st); }
+            public async Task CompleteAsync() { foreach (var (c, st) in _completed) await c(st); }
         }
 
         [Fact]

@@ -125,9 +125,20 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             var place = context.Features.Get<Place>();
             if (place == null) { await next(); return; }
-            // A connection whose address no longer has a validator's room serves this request and then closes, so its
-            // caller connects again and is placed as what it is now.
-            if (place.RequestStarted()) context.Response.Headers.Connection = "close";
+            // A connection whose address no longer has a validator's room, by the time this answer starts or before,
+            // serves this request and then closes, so its caller connects again and is placed as what it is now. One
+            // whose answer had already started is closed, and gives its place back, once the answer has been sent.
+            place.RequestStarted();
+            context.Response.OnStarting(() =>
+            {
+                if (place.IsDemoted) context.Response.Headers.Connection = "close";
+                return Task.CompletedTask;
+            });
+            context.Response.OnCompleted(() =>
+            {
+                place.CloseIfDemoted();
+                return Task.CompletedTask;
+            });
             try { await next(); }
             finally { place.RequestEnded(); }
         }
@@ -325,14 +336,26 @@ namespace VerifiedXCore.Bitcoin.FROST
                 IdleSince = now;
             }
 
-            /// <summary>Marks a request as being served; true when the connection should close once it is answered.</summary>
-            internal bool RequestStarted()
+            internal void RequestStarted()
+            {
+                lock (_limits._gate) Requests++;
+            }
+
+            /// <summary>Whether this connection's address lost the validator's room it was placed with.</summary>
+            internal bool IsDemoted
+            {
+                get { lock (_limits._gate) return Demoted; }
+            }
+
+            /// <summary>After an answer has been sent: a demoted connection with no request on it gives its place back and closes.</summary>
+            internal void CloseIfDemoted()
             {
                 lock (_limits._gate)
                 {
-                    Requests++;
-                    return Demoted;
+                    if (!Demoted || Requests > 0 || Released) return;
+                    _limits.ReleaseLocked(this);
                 }
+                Close("Its address no longer has a validator's room.");
             }
 
             internal void RequestEnded()
