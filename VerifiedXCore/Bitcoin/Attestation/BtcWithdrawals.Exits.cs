@@ -334,7 +334,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Nor to an address of the vault itself (a re-key can give it one after the exit was recorded).
                 var ownVault = cannotSign == null ? OwnVaultDestination(part, vfxHeight, db) : null;
                 if (ownVault != null) reason = ownVault;
-                part.ShortfallShareSats = ShortfallShare(part.SmartContractUID, part.AmountSats, vfxHeight, db);
+                part.ShortfallShareSats = ShortfallShare(part.SmartContractUID, OwedSats(part), vfxHeight, db);
                 var tx = string.IsNullOrEmpty(part.DestinationScriptHex) || cannotSign != null || ownVault != null
                     ? null
                     : BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), part.FeeRate, out reason, db);
@@ -484,7 +484,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // A part closed as never payable gave its locks back when it was voided; only the open parts' locks come back here.
             var openVaults = parts.Select(p => p.SmartContractUID).ToHashSet(StringComparer.Ordinal);
-            foreach (var allocation in GivenBackAllocationsOf(exit, vfxHeight).Where(a => vfxHeight < Globals.ExitPartTakeoverHeight || openVaults.Contains(VaultOfLock(a) ?? "")))
+            foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => vfxHeight < Globals.ExitPartTakeoverHeight || openVaults.Contains(VaultOfLock(a) ?? "")), allParts))
                 VBTCBridgeLockState.RestoreUnlock(allocation.LockId, allocation.UnlockAmount, SatsOf(allocation.UnlockAmount));
             exit.IsComplete = true;
             exit.BtcTxHash = $"{VBTCBridgeBtcExitState.FailedMarkerPrefix}expired@{vfxHeight}";
@@ -546,7 +546,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 part.ExitRefundedAtVfxHeight = vfxHeight;
                 part.WaitingReason = why;
                 BtcAttestStore.SaveWithdrawal(part, db);
-                foreach (var allocation in GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == part.SmartContractUID))
+                foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == part.SmartContractUID), new[] { part }))
                     GiveBackVoided(allocation, vfxHeight, why);
                 RecordPartRefund(exit, part, vfxHeight);
 
@@ -563,20 +563,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The chain's refund of exactly one part's satoshis to the exit's burner, under "{burn}#{vault}": the record the
-        /// validators sign for the vBTCb contract's refundBurn.
+        /// The chain's refund of what one part still owes to the exit's burner, under "{burn}#{vault}": the record the
+        /// validators sign for the vBTCb contract's refundBurn. Its satoshis less a share already refunded with its locks
+        /// (<see cref="OwedSats"/>); nothing is recorded when that leaves nothing.
         /// </summary>
-        private static void RecordPartRefund(VBTCBridgeBtcExitState exit, VaultWithdrawalRow part, long vfxHeight) =>
+        private static void RecordPartRefund(VBTCBridgeBtcExitState exit, VaultWithdrawalRow part, long vfxHeight)
+        {
+            var owed = OwedSats(part);
+            if (owed <= 0) return;
             VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
             {
                 RefundId = VBTCBridgeRefundState.PartRefundId(exit.BaseBurnTxHash, part.SmartContractUID),
                 BaseBurnTxHash = exit.BaseBurnTxHash,
                 BaseBurner = exit.BaseBurner!,
-                AmountSats = part.AmountSats,
+                AmountSats = owed,
                 Reason = VBTCBridgeRefundState.ExitPartUnpaidReason,
                 VfxTxHash = exit.ExitTxHash,
                 VfxHeight = vfxHeight,
             });
+        }
 
         /// <summary>
         /// A waiting exit part that never had a transaction (none fixed, no payment claimed, never reopened) and was requested
@@ -695,7 +700,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return;
             }
 
-            foreach (var allocation in GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID))
+            foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID), new[] { row }))
                 GiveBackVoided(allocation, vfxHeight, why);
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
             var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
@@ -708,7 +713,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     refixed.ClosedAtVfxHeight = vfxHeight;
                     refixed.WaitingReason = $"the exit failed: {why}";
                     BtcAttestStore.SaveWithdrawal(refixed, db);
-                    foreach (var allocation in GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == refixed.SmartContractUID))
+                    foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == refixed.SmartContractUID), new[] { refixed }))
                         GiveBackVoided(allocation, vfxHeight, why);
                 }
                 exit.IsComplete = true;

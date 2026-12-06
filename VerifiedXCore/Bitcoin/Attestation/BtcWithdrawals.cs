@@ -552,7 +552,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 NoteWaiting(row, ownVault, db);
                 return false;
             }
-            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, vfxHeight, db);
+            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, OwedSats(row), vfxHeight, db);
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, out var reason, db);
             if (tx == null)
             {
@@ -586,7 +586,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>What a withdrawal's or exit part's Bitcoin transaction pays out of the vault: its amount less its share of the vault's shortfall.</summary>
-        internal static long PayableSats(VaultWithdrawalRow row) => row.AmountSats - Math.Max(0, row.ShortfallShareSats);
+        internal static long PayableSats(VaultWithdrawalRow row) => OwedSats(row) - Math.Max(0, row.ShortfallShareSats);
 
         private static void NoteWaiting(VaultWithdrawalRow row, string? reason, LiteDatabase? db)
         {

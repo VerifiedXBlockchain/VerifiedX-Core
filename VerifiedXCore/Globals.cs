@@ -948,6 +948,16 @@ namespace VerifiedXCore
         public const long BridgeAllocationsDrawnTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a bridge exit part's share given back to its burner and its locks (BtcWithdrawals.PayBackShares) is
+        /// recorded on the part, lock by lock, and every later step that pays, refunds or gives back the part (fixed again,
+        /// refunded by rule, voided, failed) takes it off: after a Bitcoin reorganisation deeper than the share's wait the part
+        /// owes what is left, not its whole amount. Set at or after BridgeAllocationsDrawnHeight.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitShareGivenBackHeight = long.MaxValue;
+        public const long ExitShareGivenBackTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

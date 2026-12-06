@@ -335,6 +335,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The block <see cref="ShareReturnSats"/> was paid back in; 0 while it has not been.</summary>
         public long ShareReturnedAtVfxHeight { get; set; }
         /// <summary>
+        /// For a bridge exit part whose share was paid back (from Globals.ExitShareGivenBackHeight): what was given back on
+        /// each of its locks, the same amount refunded to its burner. The part owes that much less from then on
+        /// (BtcWithdrawals.ShareGivenBackSats). Null for any other row.
+        /// </summary>
+        public List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>? ShareGivenBackOnLocks { get; set; }
+        /// <summary>
         /// A bridge exit part's share of its holder's least payout (Globals.ExitMinPayoutHeight): ceil(minimum x part / exit),
         /// what its first transaction must pay at least and what a fee raise does not go below. 0: none.
         /// </summary>

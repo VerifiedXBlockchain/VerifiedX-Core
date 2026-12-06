@@ -211,6 +211,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             var sats = Math.Min(back - restored, Math.Min(SatsOf(allocation.UnlockAmount), held.UnlockedAmountSats));
                             if (sats <= 0 || !VBTCBridgeLockState.RestoreUnlock(allocation.LockId, sats / BtcAttestBalance.SatsPerBtc, sats)) continue;
                             restored += sats;
+                            if (vfxHeight >= Globals.ExitShareGivenBackHeight)
+                                (row.ShareGivenBackOnLocks ??= new()).Add(new PoolUnlockAllocation
+                                    { LockId = allocation.LockId, SmartContractUID = row.SmartContractUID, UnlockAmount = sats / BtcAttestBalance.SatsPerBtc });
                         }
                         if (restored > 0)
                         {
@@ -249,6 +252,44 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     BtcAttestStore.SaveWithdrawal(row, db);
                 }
             }
+        }
+
+        /// <summary>
+        /// What was given back of a bridge exit part's share, in sats: refunded to its burner and restored on its locks
+        /// (<see cref="PayBackShares"/>, recorded from <see cref="Globals.ExitShareGivenBackHeight"/>). The part owes that
+        /// much less from then on: a Bitcoin reorganisation deeper than the share's wait can undo its payment, and paying,
+        /// refunding or giving it back again in full would count the share twice. 0 for any other row.
+        /// </summary>
+        internal static long ShareGivenBackSats(VaultWithdrawalRow row) => row.ShareGivenBackOnLocks?.Sum(a => SatsOf(a.UnlockAmount)) ?? 0;
+
+        /// <summary>What a withdrawal or exit part still owes its requester or burner: its amount less a share given back (<see cref="ShareGivenBackSats"/>).</summary>
+        internal static long OwedSats(VaultWithdrawalRow row) => row.AmountSats - ShareGivenBackSats(row);
+
+        /// <summary>
+        /// The locks an exit gives back for <paramref name="parts"/>, less what their shares given back already restored on
+        /// each lock (<see cref="ShareGivenBackSats"/>): restored twice, a lock would be freed of a draw another exit made. An
+        /// allocation nothing was given back on is returned as it is.
+        /// </summary>
+        private static List<PoolUnlockAllocation> LessSharesGivenBack(IEnumerable<PoolUnlockAllocation> allocations, IEnumerable<VaultWithdrawalRow> parts)
+        {
+            var given = parts.SelectMany(p => p.ShareGivenBackOnLocks ?? new List<PoolUnlockAllocation>())
+                .GroupBy(a => a.LockId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Sum(a => SatsOf(a.UnlockAmount)), StringComparer.Ordinal);
+            var left = new List<PoolUnlockAllocation>();
+            foreach (var allocation in allocations)
+            {
+                if (!given.TryGetValue(allocation.LockId, out var already) || already <= 0)
+                {
+                    left.Add(allocation);
+                    continue;
+                }
+                var sats = SatsOf(allocation.UnlockAmount);
+                var taken = Math.Min(already, sats);
+                given[allocation.LockId] = already - taken;
+                if (sats - taken > 0)
+                    left.Add(new PoolUnlockAllocation { LockId = allocation.LockId, SmartContractUID = allocation.SmartContractUID, UnlockAmount = (sats - taken) / BtcAttestBalance.SatsPerBtc });
+            }
+            return left;
         }
 
         /// <summary>
