@@ -107,8 +107,8 @@ namespace VerifiedXCore.Utilities
             // A transaction valid only until a deadline may also displace same-rated ordinary entries: otherwise a pool
             // kept full of same-rated transfers holds it out until the deadline passes.
             var deadlineBound = IsDeadlineBound(tx);
-            // A transaction that pays a fee may also displace same-rated fee-free registrations and heartbeats: otherwise a
-            // pool kept full of free ones refuses every transfer rated as well as they are.
+            // A transaction that pays a fee may also displace fee-free registrations and heartbeats, whatever their rating:
+            // otherwise a pool kept full of free ones refuses every transfer rated below them (a transfer under 0.1 VFX).
             var paysFee = tx.Fee > 0M;
 
             // A full pool that just had nothing to give up for this rating (or a better one) refuses at once:
@@ -129,7 +129,7 @@ namespace VerifiedXCore.Utilities
                 knownTotalSize: stats.sizeBytes,
                 mustFitBytes: SizeOf(tx),
                 sameRatedOrdinaryToo: deadlineBound,
-                sameRatedFeeFreeToo: paysFee);
+                feeFreeLifecycleToo: paysFee);
             if (victims == null || victims.Count == 0)
             {
                 if (!deadlineBound)
@@ -411,9 +411,8 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         /// <param name="sameRatedOrdinaryToo">Entries rated the same as <paramref name="onlyRatedBelow"/> may go too, unless
         /// they are themselves deadline-bound and among their sender's first <see cref="ProtectedPerSender"/> such entries.</param>
-        /// <param name="sameRatedFeeFreeToo">Fee-free registrations and heartbeats rated the same as
-        /// <paramref name="onlyRatedBelow"/> may go too.</param>
-        private static List<Transaction>? PlanEviction(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool sameRatedFeeFreeToo = false)
+        /// <param name="feeFreeLifecycleToo">Fee-free registrations and heartbeats may go too, whatever their rating.</param>
+        private static List<Transaction>? PlanEviction(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool feeFreeLifecycleToo = false)
         {
             var mempool = TransactionData.GetPool();
             var allTxs = mempool.FindAll().ToList();
@@ -449,7 +448,7 @@ namespace VerifiedXCore.Utilities
             var sortedTxs = allTxs
                 .Where(x => onlyRatedBelow == null || (x.TransactionRating ?? TransactionRating.F) > onlyRatedBelow.Value
                     || (sameRatedOrdinaryToo && (x.TransactionRating ?? TransactionRating.F) == onlyRatedBelow.Value && !protectedHashes!.Contains(x.Hash))
-                    || (sameRatedFeeFreeToo && (x.TransactionRating ?? TransactionRating.F) == onlyRatedBelow.Value && IsFeeFreeValidatorLifecycle(x)))
+                    || (feeFreeLifecycleToo && IsFeeFreeValidatorLifecycle(x)))
                 .OrderByDescending(x => x.TransactionRating ?? TransactionRating.F)
                 .ThenByDescending(x => x.Hash != null && ArrivedAtUtc.TryGetValue(x.Hash, out var at) ? at : DateTime.MinValue)
                 .ToList();
