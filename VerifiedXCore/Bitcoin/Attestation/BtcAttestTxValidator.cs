@@ -124,7 +124,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!BtcRekey.TryParse(tx.Data, out var rekey, out var parseReason) || rekey == null)
                         return (false, parseReason ?? "The re-key does not parse.");
-                    var refusal = BtcVaultKeys.Refusal(rekey, height, out _) ?? BtcVaultKeys.CeremonyTimeRefusal(rekey, tx.Timestamp, height);
+                    var refusal = BtcVaultKeys.RekeyRefusal(rekey, tx.Timestamp, height, out _);
                     if (refusal != null)
                         return (false, $"Re-key refused: {refusal}");
                     if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
@@ -235,7 +235,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY).ToList())
                     if (held.Hash != exceptHash && BtcRekey.TryParse(held.Data, out var other, out _) && other != null
                         && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal)
-                        && BtcVaultKeys.Refusal(other, height, out _) == null)
+                        && BtcVaultKeys.RekeyRefusal(other, held.Timestamp, height, out _) == null)
                         return true;
             }
             catch { }
