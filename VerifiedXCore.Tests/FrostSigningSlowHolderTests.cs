@@ -231,7 +231,7 @@ namespace VerifiedXCore.Tests
             finally { FrostMPCService.SharePollDeadline = priorPoll; }
         }
 
-        /// <summary>Only a holder in the Round 1 set can give a share: one with no commitment is not sent Round 2 and not asked for a share.</summary>
+        /// <summary>Only a holder in the Round 1 set can give a share: one with no commitment is not sent Round 2, not asked for a share, and named.</summary>
         [Fact]
         public async Task AHolderWithNoCommitment_IsNotSentRound2_NorAskedForAShare()
         {
@@ -244,7 +244,9 @@ namespace VerifiedXCore.Tests
             // A key the chain holds no row for: every holder asked is waited for, as before.
             var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), "vault:no-row", validators, 51);
 
-            Assert.Empty(outcome.SlowHolders);                                               // it answered: it is not slow
+            // It answered with no commitment of its own: named with those that did not answer, so the next attempt leaves
+            // it out (unnamed, it was asked again every attempt).
+            Assert.Equal(new[] { "xNone" }, outcome.SlowHolders);
             Assert.True(handler.Asked("xNone", "/frost/sign/round1/"));
             Assert.False(handler.Asked("xNone", "/frost/sign/round2/"));
             Assert.False(handler.Asked("xNone", "/frost/sign/share/"));
