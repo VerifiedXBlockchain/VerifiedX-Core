@@ -106,6 +106,8 @@ namespace VerifiedXCore.Tests
             public bool ClosedByServer => _context.ConnectionClosed.IsCancellationRequested;
             public void Close() => _served.TrySetResult();
             public void StartRequest() => _context.Features.Get<FrostConnectionLimits.Place>()!.RequestStarted();
+            /// <summary>Starts a request; true when the server answers it with the connection closing after it.</summary>
+            public bool StartRequestClosingAfter() => _context.Features.Get<FrostConnectionLimits.Place>()!.RequestStarted();
             public void EndRequest() => _context.Features.Get<FrostConnectionLimits.Place>()!.RequestEnded();
 
             public async Task<bool> ClosedByServerWithin(int ms)
@@ -207,6 +209,42 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task A_validator_that_changes_its_registered_address_keeps_no_validator_room_at_the_old_one()
+        {
+            var limits = ServerLimits();
+            var connections = ConnectMany(limits, Enumerable.Repeat(ValidatorIp, FrostConnectionLimits.PerValidator));
+            Assert.Equal(FrostConnectionLimits.PerValidator, connections.Count);
+            var serving = connections[0];
+            serving.StartRequest();
+
+            // The validator registers again at another address (its heartbeat), and the registry is read again.
+            const string newIp = "198.51.100.77";
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = 11, Hash = "h11", Transactions = new List<Transaction> { Register("xConnValidator", newIp, "r11a") } });
+            VBTCValidatorRegistry.InvalidateCache();
+            limits.ReadValidators();
+
+            // The old address's idle connections are closed and give their places back; the one serving a request stays
+            // until it is answered, and the next request on it is answered with the connection closing.
+            for (var waited = 0; waited < 5000 && connections.Skip(1).Any(c => !c.ClosedByServer); waited += 10) await Task.Delay(10);
+            Assert.All(connections.Skip(1), c => Assert.True(c.ClosedByServer));
+            Assert.False(serving.ClosedByServer);
+            serving.EndRequest();
+            Assert.True(serving.StartRequestClosingAfter());
+            serving.EndRequest();
+
+            // The old address is now counted with its network; the new one has the validator's room.
+            Assert.Equal(FrostConnectionLimits.PerOtherSource, ConnectMany(limits, Enumerable.Repeat(ValidatorIp, 40)).Count);
+            var atNewAddress = ConnectMany(limits, Enumerable.Repeat(newIp, 40));
+            Assert.Equal(FrostConnectionLimits.PerValidator, atNewAddress.Count);
+
+            // The next read closes the old connection, now idle, and leaves the registered address's connections alone.
+            limits.ReadValidators();
+            Assert.True(await serving.ClosedByServerWithin(5000));
+            Assert.All(atNewAddress, c => Assert.False(c.ClosedByServer));
+            Assert.True(SpinWait.SpinUntil(() => limits.Counts().Held == FrostConnectionLimits.PerValidator + FrostConnectionLimits.PerOtherSource, TimeSpan.FromSeconds(5)));
+        }
+
+        [Fact]
         public void A_closed_connection_gives_its_place_back()
         {
             var limits = ServerLimits();
@@ -272,12 +310,20 @@ namespace VerifiedXCore.Tests
             Assert.False(small.ClosedByServer);
             Assert.Equal(FrostConnectionLimits.OtherTotal, limits.Counts().Held);
 
-            // A source that already holds as many as any other gets nothing at another's cost.
+            // A source that already holds as many as any other gets nothing at another's cost: only at its own, when its
+            // connection is idle.
             var even = ServerLimits();
             var each = ConnectMany(even, Enumerable.Range(0, FrostConnectionLimits.OtherTotal).Select(i => $"100.{64 + i / 200}.{i % 200}.1"));
             Assert.Equal(FrostConnectionLimits.OtherTotal, each.Count);
+            each[0].StartRequest();
             Wait(IdleLongEnoughMs);
-            Assert.False(Connect(even, "100.64.0.1").Admitted);
+            Assert.False(Connect(even, "100.64.0.1").Admitted);   // its own connection is serving a request
+            each[0].EndRequest();
+            Wait(IdleLongEnoughMs);
+            Assert.True(Connect(even, "100.64.0.1").Admitted);
+            Assert.True(await each[0].ClosedByServerWithin(5000));
+            Assert.All(each.Skip(1), c => Assert.False(c.ClosedByServer));
+            Assert.Equal(FrostConnectionLimits.OtherTotal, even.Counts().Held);
         }
 
         [Fact]

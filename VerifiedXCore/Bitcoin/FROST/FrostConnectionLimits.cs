@@ -125,7 +125,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             var place = context.Features.Get<Place>();
             if (place == null) { await next(); return; }
-            place.RequestStarted();
+            // A connection whose address no longer has a validator's room serves this request and then closes, so its
+            // caller connects again and is placed as what it is now.
+            if (place.RequestStarted()) context.Response.Headers.Connection = "close";
             try { await next(); }
             finally { place.RequestEnded(); }
         }
@@ -134,7 +136,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// A place for a new connection from <paramref name="remote"/>, given back when disposed; null when it has none.
         /// When the source is at its own limit, its connection that has been idle longest gives up its place. When the
         /// source's budget is full, the place comes from the source holding the most, if that is more than this source
-        /// holds: again the connection idle longest. A connection serving a request is not chosen; one whose request
+        /// holds: again the connection idle longest; failing that, from this source's own connection idle longest. A connection serving a request is not chosen; one whose request
         /// arrives in the instant after it was chosen is closed with it, and its caller connects again.
         /// </summary>
         internal Place? TryAdmit(IPAddress? remote, ConnectionContext? connection = null)
@@ -142,6 +144,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             string source;
             int limit;
             Budget? budget;
+            string? validatorAddress = null;
             if (remote != null && IPAddress.IsLoopback(remote))
             {
                 source = "loopback";
@@ -154,6 +157,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (address != null && Validators().Contains(address))
                 {
                     source = "validator " + address;
+                    validatorAddress = address;
                     limit = PerValidator;
                     budget = _validatorBudget;
                 }
@@ -175,18 +179,19 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (holds >= limit)
                     closed = LongestIdle(held!, now);
                 else if (budget != null && budget.Held >= budget.Total)
-                    closed = LongestIdleOfLargestSource(budget, holds, now);
+                    // A source holding more than this one gives a place up; failing that, this source's own idle connection does.
+                    closed = LongestIdleOfLargestSource(budget, holds, now) ?? (held == null ? null : LongestIdle(held, now));
                 if (closed == null && (holds >= limit || (budget != null && budget.Held >= budget.Total)))
                     return null;
                 if (closed != null) ReleaseLocked(closed);
 
-                admitted = new Place(this, source, budget, connection, now);
+                admitted = new Place(this, source, budget, connection, now) { ValidatorAddress = validatorAddress };
                 if (!_bySource.TryGetValue(source, out held)) _bySource[source] = held = new List<Place>();
                 held.Add(admitted);
                 if (budget != null) budget.Held++;
             }
             // Outside the lock: closing runs the closed connection's own release, which takes it.
-            closed?.Close();
+            closed?.Close("The connection was idle and its place was needed.");
             return admitted;
         }
 
@@ -210,13 +215,34 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // The registry cannot be read (at most one try per ValidatorsFreshForMs): the set already held stands.
                 ErrorLogUtility.LogError($"Validator addresses could not be read: {ex.Message}", "FrostConnectionLimits.ReadValidators");
             }
+            var closing = new List<Place>();
             lock (_gate)
             {
                 // No answer (not synced, or the read failed) keeps what is held; an answer is applied, an empty one too.
-                if (read != null) _validators = read;
+                if (read != null)
+                {
+                    _validators = read;
+                    // Connections placed as a validator's whose address no longer has that room give it back: an idle one
+                    // is closed now, one serving a request closes once that is answered (TrackRequest).
+                    foreach (var held in _bySource.Values.ToList())
+                    {
+                        foreach (var place in held.ToList())
+                        {
+                            if (place.ValidatorAddress == null || read.Contains(place.ValidatorAddress)) continue;
+                            if (place.Requests > 0) place.Demoted = true;
+                            else
+                            {
+                                ReleaseLocked(place);
+                                closing.Add(place);
+                            }
+                        }
+                    }
+                }
                 _validatorsReadAt = _nowMs();
                 _readingValidatorsSince = null;
             }
+            // Outside the lock: closing runs the closed connection's own release, which takes it.
+            foreach (var place in closing) place.Close("Its address no longer has a validator's room.");
         }
 
         /// <summary>The validator addresses held now. A stale set is read again in the background, never by the connection that noticed.</summary>
@@ -285,6 +311,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             internal int Requests;
             internal long IdleSince;
             internal bool Released;
+            /// <summary>The registered validator address this connection was placed for; null when placed as another source.</summary>
+            internal string? ValidatorAddress;
+            /// <summary>Placed as a validator's, and its address no longer has that room: it closes after the request it serves.</summary>
+            internal bool Demoted;
 
             internal Place(FrostConnectionLimits limits, string source, Budget? budget, ConnectionContext? connection, long now)
             {
@@ -295,9 +325,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 IdleSince = now;
             }
 
-            internal void RequestStarted()
+            /// <summary>Marks a request as being served; true when the connection should close once it is answered.</summary>
+            internal bool RequestStarted()
             {
-                lock (_limits._gate) Requests++;
+                lock (_limits._gate)
+                {
+                    Requests++;
+                    return Demoted;
+                }
             }
 
             internal void RequestEnded()
@@ -309,8 +344,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }
             }
 
-            /// <summary>Closes the connection whose place was given to another.</summary>
-            internal void Close() => _connection?.Abort(new ConnectionAbortedException("The connection was idle and its place was needed."));
+            /// <summary>Closes the connection whose place was given up: to another connection, or because its address lost a validator's room.</summary>
+            internal void Close(string why) => _connection?.Abort(new ConnectionAbortedException(why));
 
             public void Dispose()
             {
