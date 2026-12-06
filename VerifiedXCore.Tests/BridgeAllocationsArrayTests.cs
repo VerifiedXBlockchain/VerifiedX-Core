@@ -39,6 +39,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorBinding = Globals.BridgeBurnBindingHeight;
         private readonly long _priorGuard = Globals.BridgeIntraBlockGuardHeight;
         private readonly long _priorArray = Globals.BridgeAllocationsArrayHeight;
+        private readonly long _priorDrawn = Globals.BridgeAllocationsDrawnHeight;
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly List<V> _casters = Enumerable.Range(0, Casters).Select(_ => NewKey()).ToList();
 
@@ -60,6 +61,7 @@ namespace VerifiedXCore.Tests
             foreach (var caster in _casters) Globals.BootstrapCasterAddresses.Remove(caster.Address);
             Globals.BTCNetwork = _priorNetwork;
             Globals.BridgeAllocationsArrayHeight = _priorArray;
+            Globals.BridgeAllocationsDrawnHeight = _priorDrawn;
             Globals.BridgeIntraBlockGuardHeight = _priorGuard;
             Globals.BridgeBurnBindingHeight = _priorBinding;
             base.Dispose();
@@ -262,6 +264,41 @@ namespace VerifiedXCore.Tests
             var second = Record(secondBurn);
             Assert.NotNull(second);
             Assert.Equal("[]", second!.DrawnAllocationsJson);
+        }
+        /// <summary>
+        /// An Allocations array that cannot be read was refused in a block by every build before the array rule (its reader
+        /// threw), and taken by builds with it, which read it as no allocations: nodes of the two kinds split on a bridge
+        /// unlock carrying one beside its LockId. From Globals.BridgeAllocationsDrawnHeight the guard refuses it again; a
+        /// readable array is claimed lock by lock as before.
+        /// </summary>
+        [Fact]
+        public async Task FromTheDrawnHeight_ABridgeTransactionWhoseAllocationsArrayCannotBeRead_IsRefused_AsBeforeTheArrayRule()
+        {
+            await Start();
+            var gate = Tip + 1;
+            Globals.BridgeAllocationsArrayHeight = gate;
+            Globals.BridgeAllocationsDrawnHeight = gate + 1;
+            var lockId = Lock(0.004M);
+            VfxTx Unlock(JToken allocations) => new VfxTx { TransactionType = TransactionType.VBTC_V2_BRIDGE_UNLOCK, Hash = Guid.NewGuid().ToString("N"),
+                Data = new JObject { ["Function"] = "VBTCBridgeUnlock()", ["ExitBurnTxHash"] = NewBurn(), ["LockId"] = lockId, ["Allocations"] = allocations }.ToString(Formatting.None) };
+            foreach (var unreadable in new JToken[]
+            {
+                new JArray(new JObject { ["LockId"] = lockId, ["UnlockAmount"] = "not an amount" }),
+                new JArray(1),
+                JArray.Parse("[[]]"),
+            })
+            {
+                var unlock = Unlock(unreadable);
+                Assert.ThrowsAny<Exception>(() => BridgeIntraBlockGuard.ExtractLockIds(JObject.Parse(unlock.Data), asApply: true)); // the older reader
+                Assert.True(BridgeIntraBlockGuard.TryRegister(unlock, new BridgeIntraBlockGuard.State(), gate).Ok);              // the array rule alone took it
+                var (ok, why) = BridgeIntraBlockGuard.TryRegister(unlock, new BridgeIntraBlockGuard.State(), gate + 1);
+                Assert.False(ok);
+                Assert.Contains("Allocations array cannot be read", why);
+            }
+            // Readable arrays, and shapes that are not arrays, are judged as before: the lock is claimed once.
+            var readable = Unlock(JArray.FromObject(new[] { new PoolUnlockAllocation { LockId = lockId, SmartContractUID = Vault, UnlockAmount = 0.004M } }));
+            Assert.False(BothTaken(readable, Unlock(new JObject()), gate + 1));
+            Assert.True(BridgeIntraBlockGuard.TryRegister(Unlock(new JArray()), new BridgeIntraBlockGuard.State(), gate + 1).Ok);
         }
     }
 }
