@@ -176,7 +176,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (holders.Count == 0 || threshold <= 0) continue;
                 var healthy = holders.Count(Counts);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
-                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight));
+                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight))
+                    || AbovePair(key, holders.Count, threshold, vfxHeight);
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
                 // The time of the block it falls due in, kept from the height (the block being applied: its time is known
@@ -285,6 +286,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static bool BelowFloor(VaultDepositScriptRow key, int holders, int minSigners, long height) =>
             minSigners < FrostDkgAttestation.FloorThreshold(holders, height) && VBTCChainView.GetVault(key.SmartContractUID) is { } vault && !vault.Feature.IsS3C;
+
+        /// <summary>
+        /// A public vault's key that signs with more than the pair's count of its holders (<see cref="FrostDkgAttestation.PairThreshold"/>),
+        /// from <see cref="Globals.KeyAbovePairHeight"/> once the pair is live: a key re-keyed at 67% before the pair, or made
+        /// at a creator's higher threshold, can be frozen by fewer than a third of its holders, and the pair applied only to
+        /// keys made after it. It is due for replacement, and the re-key, made at the pair from then on, gives it the pair's
+        /// count (so it is not due again for this). An S3C vault's key is its owner's matter.
+        /// </summary>
+        internal static bool AbovePair(VaultDepositScriptRow key, int holders, int minSigners, long height) =>
+            height >= Globals.KeyAbovePairHeight && FrostDkgAttestation.PairActive(height)
+            && minSigners > FrostDkgAttestation.PairThreshold(holders) && VBTCChainView.GetVault(key.SmartContractUID) is { } vault && !vault.Feature.IsS3C;
 
         /// <summary>
         /// Why a bridge lock on this vault is refused at <paramref name="height"/>: from
