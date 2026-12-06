@@ -41,38 +41,38 @@ namespace VerifiedXCore.Bitcoin.Services
         /// 1. Wait for VFX lock to confirm on-chain
         /// 2. Collect validator attestation signatures
         /// 3. Submit mintWithProof to Base using the user's own ETH key
-        /// Returns immediately with initial status; runs the rest in background.
+        /// Returns immediately with initial status and, once the lock is broadcast, its VFX transaction hash; runs the rest in background.
         /// </summary>
-        public static async Task<(bool Success, string Message, string? LockId)> ExecuteBridgeToBase(
+        public static async Task<(bool Success, string Message, string? LockId, string? VfxTxHash)> ExecuteBridgeToBase(
             string scUID, string ownerAddress, decimal amount, string evmDestination)
         {
             try
             {
                 if (!BaseBridgeService.IsBridgeConfigured)
-                    return (false, "Base bridge not configured. Set BaseBridgeContract in config.", null);
+                    return (false, "Base bridge not configured. Set BaseBridgeContract in config.", null, null);
 
                 // S3C §6.3: block bridge for S3C contracts early (also blocked in CreateBridgeLockTx + consensus).
                 if (VBTCService.ResolveContractIsS3C(scUID))
-                    return (false, "vBTC.b bridge is not available for S3C contracts. Withdraw to your own public companion contract to bridge.", null);
+                    return (false, "vBTC.b bridge is not available for S3C contracts. Withdraw to your own public companion contract to bridge.", null, null);
 
                 // Validate EVM address
                 if (string.IsNullOrWhiteSpace(evmDestination) || !evmDestination.StartsWith("0x") || evmDestination.Length != 42)
-                    return (false, "Invalid EVM destination address. Expected 0x + 40 hex characters.", null);
+                    return (false, "Invalid EVM destination address. Expected 0x + 40 hex characters.", null, null);
 
                 // Derive the user's Base address (gas payer)
                 var userBaseAddress = ValidatorEthKeyService.DeriveBaseAddressFromAccount(ownerAddress);
                 if (string.IsNullOrEmpty(userBaseAddress))
-                    return (false, "Cannot derive Base address from your VFX account. Private key may be missing.", null);
+                    return (false, "Cannot derive Base address from your VFX account. Private key may be missing.", null, null);
 
                 // Check ETH balance for gas
                 var (ethOk, ethBal, ethMsg) = await BaseBridgeService.GetEthBalanceAsync(userBaseAddress);
                 if (!ethOk || ethBal <= 0)
-                    return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas. Fund it before bridging.", null);
+                    return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas. Fund it before bridging.", null, null);
 
                 // Create the VFX bridge lock transaction
                 var lockResult = await VBTCService.CreateBridgeLockTx(scUID, ownerAddress, amount, evmDestination);
                 if (!lockResult.Success)
-                    return (false, lockResult.TxHashOrError, null);
+                    return (false, lockResult.TxHashOrError, null, null);
 
                 var lockId = lockResult.LockId;
 
@@ -110,11 +110,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 return (true,
                     $"Bridge lock created (Lock ID: {lockId}). Waiting for VFX confirmation, then collecting validator signatures and minting on Base.",
-                    lockId);
+                    lockId, lockResult.TxHashOrError);
             }
             catch (Exception ex)
             {
-                return (false, $"Error: {ApiErrorText.For(ex)}", null);
+                return (false, $"Error: {ApiErrorText.For(ex)}", null, null);
             }
         }
 

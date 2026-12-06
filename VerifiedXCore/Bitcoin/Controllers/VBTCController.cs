@@ -5580,17 +5580,17 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = bridge.Message, LockId = bridge.LockId });
 
                 var lockId = bridge.LockId;
-                var lockRecord = BridgeLockRecord.GetByLockId(lockId);
-                if (lockRecord == null)
+                var vfxTxHash = bridge.VfxTxHash;
+                if (BridgeLockRecord.GetByLockId(lockId) == null)
                 {
                     return JsonConvert.SerializeObject(new
                     {
                         Success = false,
                         Message = "VFX lock transaction was broadcast but saving the local bridge record failed. Check wallet transactions.",
-                        LockId = lockId
+                        LockId = lockId,
+                        VfxLockTxHash = vfxTxHash
                     });
                 }
-                var vfxTxHash = lockRecord.VfxLockTxHash;
                 var amountSats = (long)(payload.Amount * 100_000_000M);
 
                 LogUtility.Log($"[BaseBridge] VFX bridge lock broadcast. LockId: {lockId}, Tx: {vfxTxHash}, Amount: {payload.Amount} BTC, To: {payload.EvmDestination}",
