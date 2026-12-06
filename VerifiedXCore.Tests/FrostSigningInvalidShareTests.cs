@@ -38,6 +38,8 @@ namespace VerifiedXCore.Tests
             private readonly string? _cheater;
             /// <summary>A holder that answers Round 2 with text that is not a share, and the text.</summary>
             public (string Holder, string Text)? Garbled;
+            /// <summary>Every holder answers Round 2 with text that is not a share.</summary>
+            public bool AllGarbled;
             private readonly Dictionary<string, string> _commitments = new();
             private readonly Dictionary<string, string> _nonceSecrets = new();
             private Dictionary<string, string>? _shares;
@@ -75,7 +77,8 @@ namespace VerifiedXCore.Tests
             }
 
             private string ShareOf(string me, Dictionary<string, string> shares) =>
-                Garbled is { } g && g.Holder == me ? g.Text
+                AllGarbled ? "not a share"
+                : Garbled is { } g && g.Holder == me ? g.Text
                 : me == _cheater ? shares[AddressOf.Values.First(a => a != me)] : shares[me];
 
             /// <summary>The shares the library made for each holder over the last set sent (after a ceremony).</summary>
@@ -103,10 +106,10 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        private static async Task<FrostCeremonyOutcome> Ceremony(string? cheater, (string Holder, string Text)? garbled = null, Action<Holders>? after = null)
+        private static async Task<FrostCeremonyOutcome> Ceremony(string? cheater, (string Holder, string Text)? garbled = null, Action<Holders>? after = null, bool allGarbled = false)
         {
             var (keyPackages, pubkeyPackage) = FrostAggregateParticipantOrderTests.RealDkg();
-            var handler = new Holders(keyPackages, cheater) { Garbled = garbled };
+            var handler = new Holders(keyPackages, cheater) { Garbled = garbled, AllGarbled = allGarbled };
             var validators = handler.AddressOf.Select(kv => new VBTCValidator { ValidatorAddress = kv.Value, IPAddress = kv.Key, IsActive = true }).ToList();
             var priorHttp = FrostMPCService.SigningHttpForTests;
             var priorFfi = Globals.FrostFFIAvailable;
@@ -188,6 +191,15 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostMPCService.IsSignatureShare(FrostTestShares.Of("x")));
             Assert.False(FrostMPCService.IsSignatureShare(made.Values.First().Replace("TR-v1", "TR-v2")));
             Assert.False(FrostMPCService.IsSignatureShare(made.Values.First().Replace("}", ",\"extra\":1}")));
+        }
+
+        /// <summary>When no holder's answer is a share, every holder in the commitment set is named as withholding one.</summary>
+        [Fact]
+        public async Task WhenNoAnswerIsAShare_EveryHolderInTheSetIsNamed()
+        {
+            var outcome = await Ceremony(cheater: null, allGarbled: true);
+            Assert.Equal(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
+            Assert.Equal(new[] { "xAlpha", "xBravo", "xCharlie" }, outcome.Withholders!.OrderBy(w => w, StringComparer.Ordinal));
         }
     }
 }

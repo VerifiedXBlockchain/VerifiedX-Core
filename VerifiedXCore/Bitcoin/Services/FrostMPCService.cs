@@ -1880,7 +1880,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 LogUtility.Log($"[FROST MPC] Final signature share collection: {shares.Count}/{validators.Count}", "FrostMPCService.CollectSigningRound2Shares");
-                return shares.Count > 0 ? shares : null;
+                // None at all is an answer too: every holder in the set withheld its share, and is named for it (null was
+                // read as nothing to judge, and nobody was named).
+                return shares;
             }
             catch (Exception ex)
             {
