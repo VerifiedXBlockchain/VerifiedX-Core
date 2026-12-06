@@ -132,7 +132,7 @@ namespace VerifiedXCore.Services
                 if ((blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.WithdrawalUniqueIdRulesHeight)
                 {
                     var wdUniqueId = jobj["UniqueId"]?.ToObject<string?>() ?? txRequest.Hash;
-                    var reuseError = VBTCWithdrawalRequest.UniqueIdReuseError(requesterAddress, wdUniqueId, input.SCUID, txRequest.Hash);
+                    var reuseError = VBTCWithdrawalRequest.UniqueIdReuseError(requesterAddress, wdUniqueId, input.SCUID, txRequest.Hash, blockHeight);
                     if (reuseError != null)
                         return (false, reuseError);
                 }
@@ -3712,7 +3712,7 @@ namespace VerifiedXCore.Services
                             if ((blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.WithdrawalUniqueIdRulesHeight)
                             {
                                 var wdUniqueId = jobj["UniqueId"]?.ToObject<string?>() ?? txRequest.Hash; // the apply's fallback
-                                var reuseError = VBTCWithdrawalRequest.UniqueIdReuseError(requesterAddress, wdUniqueId, scUID, txRequest.Hash);
+                                var reuseError = VBTCWithdrawalRequest.UniqueIdReuseError(requesterAddress, wdUniqueId, scUID, txRequest.Hash, blockHeight);
                                 if (reuseError != null)
                                     return (txResult, reuseError);
                             }
