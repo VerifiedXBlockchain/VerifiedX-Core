@@ -44,6 +44,7 @@ namespace VerifiedXCore.Tests
         private readonly bool _priorEncrypted = Globals.IsWalletEncrypted;
         private readonly SecureString _priorPassword = Globals.EncryptPassword;
         private readonly HttpMessageHandler? _priorPeerHandler = NodeHttp.PeerHandlerForTests;
+        private readonly string _priorReportedIP = Globals.ReportedIP;
         private readonly LocalListener _local = new LocalListener();
 
         private readonly (PrivateKey Key, string Pub, string Address) _casterX = NewKey();
@@ -78,6 +79,7 @@ namespace VerifiedXCore.Tests
         {
             _local.Dispose();
             NodeHttp.PeerHandlerForTests = _priorPeerHandler;
+            Globals.ReportedIP = _priorReportedIP;
             ValidatorListExchange.ClearPending();
             Globals.NetworkValidators = _priorNetVals;
             Globals.LastBlock = _priorLastBlock;
@@ -141,14 +143,16 @@ namespace VerifiedXCore.Tests
             public void Dispose() { _cts.Cancel(); try { _listener.Stop(); } catch { } }
         }
 
-        /// <summary>Stands in for the network on the peer client: answers 200 "99.0.0" and records each URL asked.</summary>
+        /// <summary>Stands in for the network on the peer client: answers 200 "99.0.0" (or what it is given) and records each URL asked.</summary>
         private sealed class RecordingPeer : HttpMessageHandler
         {
             public readonly ConcurrentQueue<Uri> Asked = new ConcurrentQueue<Uri>();
+            public HttpStatusCode Status = HttpStatusCode.OK;
+            public string Answer = "99.0.0";
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 Asked.Enqueue(request.RequestUri!);
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("99.0.0") });
+                return Task.FromResult(new HttpResponseMessage(Status) { Content = new StringContent(Answer) });
             }
         }
 
@@ -258,6 +262,96 @@ namespace VerifiedXCore.Tests
             Assert.Equal($"http://8.8.4.4:{Globals.ValAPIPort}/valapi/validator/GetWalletVersion", asked.ToString());
         }
 
+        [Theory]
+        [InlineData("100.64.0.1")]
+        [InlineData("100.100.100.100")]
+        [InlineData("100.127.255.254")]
+        public async Task Advertisement_InSharedAddressSpace_IsNotDialed_AndNotAdmitted(string ip)
+        {
+            var peer = new RecordingPeer();
+            NodeHttp.PeerHandlerForTests = peer;
+            var v = FundedValidator();
+
+            Assert.False(await NetworkValidator.AddValidatorToPool(Advertisement(v, ip), NewAdvertiser()));
+
+            Assert.Empty(peer.Asked);
+            Assert.False(Globals.NetworkValidators.ContainsKey(v.Address));
+        }
+
+        [Theory]
+        [InlineData("100.63.255.1")]
+        [InlineData("100.128.0.1")]
+        public async Task Advertisement_JustOutsideSharedAddressSpace_IsDialed_AndAdmitted(string ip)
+        {
+            var peer = new RecordingPeer();
+            NodeHttp.PeerHandlerForTests = peer;
+            var v = FundedValidator();
+
+            Assert.True(await NetworkValidator.AddValidatorToPool(Advertisement(v, ip), NewAdvertiser()));
+
+            Assert.Single(peer.Asked);
+        }
+
+        [Fact]
+        public async Task Advertisement_AtThisNodesOwnPublicAddress_IsNotDialed_AndNotAdmitted()
+        {
+            var peer = new RecordingPeer();
+            NodeHttp.PeerHandlerForTests = peer;
+            Globals.ReportedIP = "8.8.4.4";
+            var v = FundedValidator();
+
+            Assert.False(await NetworkValidator.AddValidatorToPool(Advertisement(v, "8.8.4.4"), NewAdvertiser()));
+
+            Assert.Empty(peer.Asked);
+            Assert.False(Globals.NetworkValidators.ContainsKey(v.Address));
+        }
+
+        [Fact]
+        public async Task PendingEntry_ConfirmedAfterTheSweep_IsPromotedOnlyWhenItAnswersAtItsAddress()
+        {
+            var peer = new RecordingPeer { Status = HttpStatusCode.ServiceUnavailable };
+            NodeHttp.PeerHandlerForTests = peer;
+            var v = FundedValidator();
+
+            // Advertised once before the sweep: pending, not dialed.
+            Globals.ValidatorLivenessSweepComplete = false;
+            Assert.True(await NetworkValidator.AddValidatorToPool(Advertisement(v, "8.8.4.4"), "203.0.113.1"));
+            Assert.Empty(peer.Asked);
+            Assert.False(Globals.NetworkValidators.ContainsKey(v.Address));
+
+            // After the sweep, a second source confirms it: it is asked for its version, does not answer, stays pending.
+            Globals.ValidatorLivenessSweepComplete = true;
+            Assert.False(await NetworkValidator.AddValidatorToPool(Advertisement(v, "8.8.4.4"), "203.0.113.2"));
+            Assert.Single(peer.Asked);
+            Assert.False(Globals.NetworkValidators.ContainsKey(v.Address));
+
+            // Once it answers as a current node, the next confirmation promotes it.
+            peer.Status = HttpStatusCode.OK;
+            Assert.True(await NetworkValidator.AddValidatorToPool(Advertisement(v, "8.8.4.4"), "203.0.113.3"));
+            Assert.True(Globals.NetworkValidators.TryGetValue(v.Address, out var promoted));
+            Assert.True(promoted!.IsFullyTrusted);
+        }
+
+        [Fact]
+        public async Task PendingEntry_WithNoAddress_IsNotPromotedAfterTheSweep()
+        {
+            var peer = new RecordingPeer();
+            NodeHttp.PeerHandlerForTests = peer;
+            var v = FundedValidator();
+
+            // Advertised once before the sweep without an address: pending.
+            Globals.ValidatorLivenessSweepComplete = false;
+            Assert.True(await NetworkValidator.AddValidatorToPool(Advertisement(v, ""), "203.0.113.11"));
+
+            // Confirmed after the sweep by sources that name an address: the stored entry still has none, so it cannot
+            // answer a liveness check and stays pending.
+            Globals.ValidatorLivenessSweepComplete = true;
+            Assert.False(await NetworkValidator.AddValidatorToPool(Advertisement(v, "8.8.4.4"), "203.0.113.12"));
+            Assert.False(await NetworkValidator.AddValidatorToPool(Advertisement(v, "8.8.4.4"), "203.0.113.13"));
+            Assert.Empty(peer.Asked);
+            Assert.False(Globals.NetworkValidators.ContainsKey(v.Address));
+        }
+
         // ── Caster-corroborated list entry (ExchangeValidatorList) ─────────────────────────────────────
 
         [Fact]
@@ -299,6 +393,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, _local.Requests);
             Assert.False(Globals.NetworkValidators.ContainsKey("xLOCAL"));
             Assert.False(Globals.NetworkValidators.ContainsKey("xPATH"));
+        }
+
+        [Fact]
+        public async Task Sweep_KeepsAnEntryThatAnswersWithItsVersion_AndRemovesOneWhoseAnswerIsLongerThanAVersion()
+        {
+            var current = new RecordingPeer();
+            var talkative = new RecordingPeer { Answer = "99.0.0" + new string(' ', 64 * 1024) };
+            NodeHttp.PeerHandlerForTests = new ByHost(new Dictionary<string, HttpMessageHandler> { ["8.8.4.4"] = current, ["8.8.8.8"] = talkative });
+            Globals.ValidatorLivenessSweepComplete = false;
+            Globals.NetworkValidators["xCURRENT"] = new NetworkValidator { Address = "xCURRENT", IPAddress = "8.8.4.4", IsFullyTrusted = true };
+            Globals.NetworkValidators["xLONG"] = new NetworkValidator { Address = "xLONG", IPAddress = "8.8.8.8", IsFullyTrusted = true };
+
+            await NetworkValidator.RunPostSyncLivenessSweep();
+
+            Assert.Single(current.Asked);
+            Assert.Single(talkative.Asked);
+            Assert.True(Globals.NetworkValidators.ContainsKey("xCURRENT"));
+            Assert.False(Globals.NetworkValidators.ContainsKey("xLONG"));
+        }
+
+        /// <summary>Sends each request to the handler for its host.</summary>
+        private sealed class ByHost : DelegatingHandler
+        {
+            private readonly Dictionary<string, HttpMessageHandler> _byHost;
+            public ByHost(Dictionary<string, HttpMessageHandler> byHost) { _byHost = byHost; }
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+                new HttpMessageInvoker(_byHost[request.RequestUri!.Host], disposeHandler: false).SendAsync(request, cancellationToken);
         }
     }
 }
