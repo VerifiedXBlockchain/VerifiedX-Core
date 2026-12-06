@@ -82,13 +82,28 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Runs <paramref name="body"/> under the lock of the record held for <paramref name="key"/>, made if there is none.
         /// A record dropped to make room is dropped under its own lock, so one taken here is still the one held once its lock
-        /// is had; if it was dropped first, the one held now (or a new one) is taken instead.
+        /// is had; if it was dropped first, the one held now (or a new one) is taken instead. Records leave the map only under
+        /// their own lock (<see cref="DropUnderItsLock"/>), so a call made while holding a record's lock finds that record and
+        /// does not wait for <see cref="CapacityLock"/>, which <see cref="MakeRoom"/> holds while it takes record locks. A record is made only under
+        /// <see cref="CapacityLock"/>, after room is made for it: a caller that found its record and then lost it to another
+        /// start's <see cref="MakeRoom"/> made it again past <see cref="MaxRecords"/>. When no room can be made,
+        /// <paramref name="whenFull"/> answers instead; with none given the record is made anyway (a signed share is recorded
+        /// whatever the count: the payment it belongs to needs it).
         /// </summary>
-        private static T WithRecord<T>(string key, string scUID, string withdrawalRequestHash, Func<WithdrawalRecord, T> body)
+        private static T WithRecord<T>(string key, string scUID, string withdrawalRequestHash, Func<WithdrawalRecord, T> body, Func<T>? whenFull = null)
         {
             while (true)
             {
-                var record = _withdrawals.GetOrAdd(key, _ => new WithdrawalRecord { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash });
+                if (!_withdrawals.TryGetValue(key, out var record))
+                    lock (CapacityLock)
+                    {
+                        if (!_withdrawals.TryGetValue(key, out record))
+                        {
+                            if (whenFull != null && _withdrawals.Count >= MaxRecords && MakeRoom(TimeUtil.GetTime()) == 0 && _withdrawals.Count >= MaxRecords)
+                                return whenFull();
+                            record = _withdrawals.GetOrAdd(key, _ => new WithdrawalRecord { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash });
+                        }
+                    }
                 lock (record.Lock)
                 {
                     if (!_withdrawals.TryGetValue(key, out var held) || !ReferenceEquals(held, record)) continue;
@@ -97,8 +112,23 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        private static void WithRecord(string key, string scUID, string withdrawalRequestHash, Action<WithdrawalRecord> body) =>
-            WithRecord(key, scUID, withdrawalRequestHash, record => { body(record); return 0; });
+        private static void WithRecord(string key, string scUID, string withdrawalRequestHash, Action<WithdrawalRecord> body, bool skipWhenFull = false) =>
+            WithRecord(key, scUID, withdrawalRequestHash, record => { body(record); return 0; }, skipWhenFull ? () => 0 : null);
+
+        /// <summary>
+        /// Drops the record held for <paramref name="key"/> under its own lock, when <paramref name="mayGo"/> says so then. Every
+        /// record leaves the map under its lock, so a thread holding a record's lock always finds it held and never waits for
+        /// <see cref="CapacityLock"/> while it holds one (<see cref="MakeRoom"/> takes them in the other order).
+        /// </summary>
+        private static bool DropUnderItsLock(string key, Func<WithdrawalRecord, bool> mayGo)
+        {
+            if (!_withdrawals.TryGetValue(key, out var record)) return false;
+            lock (record.Lock)
+                return mayGo(record) && _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record));
+        }
+
+        /// <summary>Tests only: runs when a start finds its record already held, before it takes the record's lock.</summary>
+        internal static Action<string>? AfterRecordFoundForTests;
 
         public const string NoRoomReason = "This validator holds as many signing records as it keeps, each for a payment still being signed; try again later";
 
@@ -296,7 +326,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var key = BuildKey(scUID, withdrawalRequestHash, transactionScope);
             // A start is what makes a record. New ones are made one at a time, so the count is a ceiling.
             WithdrawalRecord? made = null;
-            if (!_withdrawals.ContainsKey(key))
+            if (_withdrawals.ContainsKey(key)) AfterRecordFoundForTests?.Invoke(key);
+            else
                 lock (CapacityLock)
                 {
                     if (!_withdrawals.ContainsKey(key))
@@ -319,7 +350,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 RecordSigningStarted(scUID, withdrawalRequestHash, sessionId, inputIndex, messageHash, allInputSighashes, transactionScope, leaderAddress, btcTxId);
                 return (false, string.Empty);
-            });
+            }, () => (true, NoRoomReason)); // its record was dropped to make room since it looked, and no room is left now
         }
 
         /// <summary>
@@ -510,7 +541,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash))
                 return;
-            _withdrawals.TryRemove(BuildKey(scUID, withdrawalRequestHash), out _);
+            DropUnderItsLock(BuildKey(scUID, withdrawalRequestHash), _ => true);
             ClearContractPin(scUID, withdrawalRequestHash, reason);
         }
 
@@ -584,7 +615,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         Timestamp = TimeUtil.GetTime()
                     };
                 }
-            });
+            }, skipWhenFull: true); // a failure of a record dropped to make room needs no record: none would be kept for it
 
             LogUtility.Log($"[FROST Dedup] Recorded signing FAILED for withdrawal {withdrawalRequestHash} input {inputIndex} on contract {scUID}, session {sessionId}",
                 "FrostWithdrawalSigningTracker.RecordSigningFailed");
@@ -690,9 +721,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 .ToList();
 
             foreach (var key in expired)
-            {
-                _withdrawals.TryRemove(key, out _);
-            }
+                DropUnderItsLock(key, record => now - record.LastActivity > RECORD_EXPIRY_SECONDS); // judged again under its lock
 
             if (expired.Count > 0)
             {

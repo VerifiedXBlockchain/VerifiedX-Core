@@ -47,7 +47,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public static string? For(string? smartContractUID, string? groupKey, IReadOnlyCollection<string>? signers = null)
         {
-            var filedUnder = FrostValidatorKeyStore.Filings()
+            var filedUnder = FrostValidatorKeyStore.FilingsOf(smartContractUID, groupKey)
                 .Where(k => (!string.IsNullOrEmpty(smartContractUID) && k.SmartContractUID == smartContractUID)
                     || (!string.IsNullOrEmpty(groupKey) && FrostDkgGuard.KeyPackageMatchesContract(k.GroupPublicKey, groupKey)))
                 .Select(k => k.ValidatorAddress)

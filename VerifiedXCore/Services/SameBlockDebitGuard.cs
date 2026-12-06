@@ -72,7 +72,7 @@ namespace VerifiedXCore.Services
                 // An NFT sale completion's apply also debits the buyer for the inner payments (seller, royalty payee)
                 // on top of the outer Amount + Fee (Amount is 0 there). One entry per transaction, so a lone sale is
                 // judged only by the per-transaction rules (fourth review: sale + VFX send in one block went negative).
-                var native = tx.Amount + tx.Fee + SaleCompletionPayments(tx);
+                var native = tx.Amount + tx.Fee + SaleCompletionPayments(tx, judged);
                 if (native > 0M)
                     debits.Add((new DebitKey(LedgerKind.Native, NativeUid, tx.FromAddress), native));
             }
@@ -523,21 +523,26 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The buyer debits StateData.CompleteSaleSmartContract writes beyond the outer transaction.</summary>
-        public static decimal SaleCompletionPayments(Transaction tx) =>
-            SalePaidTransactions(tx).Sum(p => p.Tx.Amount + p.Tx.Fee);
+        public static decimal SaleCompletionPayments(Transaction tx, long? height = null) =>
+            SalePaidTransactions(tx, height).Sum(p => p.Tx.Amount + p.Tx.Fee);
 
         /// <summary>
         /// The inner transactions StateData.CompleteSaleSmartContract pays, as it selects them: with the data's Royalty
-        /// flag true, the first "1/2" (seller) and first "2/2" (royalty payee); otherwise the first one (seller).
+        /// flag true, the first "1/2" (seller) and first "2/2" (royalty payee); otherwise the first one (seller). From
+        /// Globals.SalePaymentsReadAsAppliedHeight the Data is read as the apply reads it (ConsensusData.ParseObjectNoDates):
+        /// read with date parsing on, an inner payment whose Data looked like a date was rewritten in the node's time zone
+        /// and could gain or lose its tag, so nodes in different zones picked different payments. <paramref name="height"/>
+        /// is the height the sale is judged at (the tip + 1 when not given).
         /// </summary>
-        public static List<(Transaction Tx, bool ToRoyaltyPayee)> SalePaidTransactions(Transaction tx)
+        public static List<(Transaction Tx, bool ToRoyaltyPayee)> SalePaidTransactions(Transaction tx, long? height = null)
         {
             var paid = new List<(Transaction, bool)>();
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data))
                 return paid;
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var judged = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
+                var jobj = judged >= Globals.SalePaymentsReadAsAppliedHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : JObject.Parse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string?>();
                 if (function != "Sale_Complete()" && function != "M_Sale_Complete()")
                     return paid;

@@ -143,7 +143,7 @@ namespace VerifiedXCore.Tests
                 {
                     var sent = await request.Content!.ReadAsStringAsync(ct);
                     lock (Round2Bodies) Round2Bodies[me] = sent;
-                    body = new { Success = true, ShareGenerated = true, SignatureShare = "share-" + me, SessionId = session };
+                    body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
                 }
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
             }

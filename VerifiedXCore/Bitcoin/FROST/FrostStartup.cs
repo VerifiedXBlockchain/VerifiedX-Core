@@ -1010,11 +1010,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                                 // every check passed, takes its place.
-                                if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash, request.LeaderAddress)
-                                    && FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) && FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
+                                var replaced = leaderSignedStart
+                                    ? FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, kept => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress))
+                                    : null;
+                                if (replaced != null)
                                 {
-                                    FrostSessionStorage.KeepsItsPlaceAfterStart(session); // a signed session always stays
-                                    if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
+                                    if (replaced == false)
                                     {
                                         context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
@@ -1805,214 +1806,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Busy with this session; ask again." }));
                             return;
                         }
-                        try
-                        {
-                        using (var reader = new StreamReader(context.Request.Body))
-                        {
-                            // (read before the lock)
-                            // Shares are taken only once this validator has made its Round 2 (it then holds every dealer's
-                            // commitment, and each share is checked against its dealer's before it is kept): one sent earlier
-                            // was kept unchecked and the real one dropped (fourth review, round 4).
-                            if (string.IsNullOrEmpty(session.Round2Secret))
-                            {
-                                context.Response.StatusCode = StatusCodes.Status409Conflict;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Shares are taken after this validator's Round 2." }));
-                                return;
-                            }
-                            // A finished session takes no more shares, and one that reported takes none either: reports (which
-                            // a dealer answers with a share's sealing key) come only from a session that will never attest a
-                            // key (fourth review, round 10).
-                            if (session.IsCompleted || session.Reported)
-                            {
-                                context.Response.StatusCode = StatusCodes.Status409Conflict;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This validator's shares for this session are settled." }));
-                                return;
-                            }
-                            var json = Newtonsoft.Json.Linq.JObject.Parse(body);
-
-                            // Verify the leader signature
-                            var leaderAddr = json["LeaderAddress"]?.ToString();
-                            var timestamp = (long)(json["Timestamp"] ?? 0);
-                            var leaderSig = json["LeaderSignature"]?.ToString();
-
-                            if (string.IsNullOrEmpty(leaderAddr) || leaderAddr != session.LeaderAddress)
-                            {
-                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Only the session leader can distribute shares" }));
-                                return;
-                            }
-
-                            if (string.IsNullOrEmpty(leaderSig))
-                            {
-                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Leader signature required" }));
-                                return;
-                            }
-
-                            var leaderMessage = $"{sessionId}.{leaderAddr}.{timestamp}";
-                            var sigValid = SignatureService.VerifySignature(leaderAddr, leaderMessage, leaderSig);
-                            if (!sigValid)
-                            {
-                                ErrorLogUtility.LogError($"FIND-024 Security: Invalid leader signature for share distribution. Leader: {leaderAddr}, Session: {sessionId}", "FrostStartup.DKGSharesBatch");
-                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid leader signature" }));
-                                return;
-                            }
-
-                            // Parse the bundled shares: { "senderAddr": "generatedSharesJson", ... }
-                            var allSharesToken = json["AllGeneratedShares"] as Newtonsoft.Json.Linq.JObject;
-                            if (allSharesToken == null || !allSharesToken.HasValues)
-                            {
-                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No shares data provided" }));
-                                return;
-                            }
-
-                            var myAddress = Globals.ValidatorAddress;
-                            var sharesExtracted = 0;
-
-                            // Compute this validator's FROST Identifier from the participant list ordering
-                            var sharesAddrToId = BuildAddressToIdentifierMap(session.ParticipantAddresses);
-                            string myFrostIdentifier = null;
-                            if (!string.IsNullOrEmpty(myAddress) && sharesAddrToId.TryGetValue(myAddress, out var myId))
-                            {
-                                myFrostIdentifier = myId;
-                            }
-
-                            // A batch made for another validator is refused, and so is one carrying no share for this one:
-                            // a participant replaying its own batch here had this validator report every dealer (to the
-                            // replayer) and refuse the leader's real batch, and it was dropped (fifth review, round 15).
-                            // Neither reports anybody.
-                            var batchRecipient = json["Recipient"]?.ToString();
-                            if (!string.IsNullOrEmpty(batchRecipient) && batchRecipient != myAddress)
-                            {
-                                context.Response.StatusCode = StatusCodes.Status409Conflict;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This share batch is addressed to another validator." }));
-                                return;
-                            }
-                            if (!string.IsNullOrEmpty(myFrostIdentifier) && !BatchCarriesShareFor(allSharesToken, myFrostIdentifier, session.ParticipantAddresses))
-                            {
-                                context.Response.StatusCode = StatusCodes.Status409Conflict;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No share in this batch is addressed to this validator." }));
-                                return;
-                            }
-
-                            if (string.IsNullOrEmpty(myFrostIdentifier))
-                            {
-                                LogUtility.Log($"[FROST] WARNING: Could not determine own FROST Identifier for share extraction. MyAddress={myAddress}", "FrostStartup.DKGSharesBatch");
-                            }
-
-                            // Senders whose share would not open or does not match their Round 1 commitment. Reported to the
-                            // coordinator, which drops the culprit and reruns the ceremony (the native finalize only fails,
-                            // without naming the sender).
-                            var accusations = new Dictionary<string, string>(StringComparer.Ordinal);
-
-                            // For each sender's generated shares, extract the share meant for this validator
-                            foreach (var kvp in allSharesToken)
-                            {
-                                var senderAddr = kvp.Key;
-                                if (senderAddr == myAddress) continue; // Skip our own shares
-                                // Only participants deal shares: any other name is neither read nor reported (each report is signed).
-                                if (!session.ParticipantAddresses.Contains(senderAddr)) continue;
-
-                                var senderSharesStr = kvp.Value?.ToString();
-                                if (string.IsNullOrEmpty(senderSharesStr))
-                                {
-                                    if (session.ParticipantAddresses.Contains(senderAddr)) accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
-                                    continue;
-                                }
-
-                                // Bound data size
-                                if (senderSharesStr.Length > FrostDkgBlame.MaxDealerEntryLength)
-                                {
-                                    if (session.ParticipantAddresses.Contains(senderAddr)) accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
-                                    LogUtility.Log($"[FROST] Share data from {senderAddr} exceeds size limit, skipping", "FrostStartup.DKGSharesBatch");
-                                    continue;
-                                }
-
-                                try
-                                {
-                                    // The generated shares JSON from FROST native is a BTreeMap<Identifier, round2::Package>
-                                    // Keys are FROST Identifier hex strings, not simple participant IDs
-                                    var senderShares = VerifiedXCore.Utilities.BoundedJson.Parse(senderSharesStr, FrostRequestBodyLimits.PackageMapShape) as Newtonsoft.Json.Linq.JObject
-                                        ?? throw new Newtonsoft.Json.JsonReaderException("A dealer's shares are not an object.");
-                                    
-                                    // Look up using our FROST Identifier
-                                    // NEW-19: the package must be sealed to this validator; plaintext packages are refused.
-                                    string shareForMe = null;
-                                    if (!string.IsNullOrEmpty(myFrostIdentifier))
-                                    {
-                                        var shareToken = senderShares[myFrostIdentifier];
-                                        var myKeyBatch = FrostShareCrypto.LocalValidatorPrivateKey();
-                                        if (shareToken?.Type == Newtonsoft.Json.Linq.JTokenType.String && myKeyBatch != null
-                                            && FrostShareCrypto.TryOpen((string?)shareToken, myKeyBatch, sessionId, myFrostIdentifier, out var opened))
-                                            shareForMe = opened;
-                                    }
-
-                                    // Only the signing share, in the library's own form, is kept (round 12).
-                                    if (!string.IsNullOrEmpty(shareForMe)) shareForMe = FrostDkgBlame.CanonicalShare(shareForMe) ?? "";
-                                    if (!string.IsNullOrEmpty(shareForMe))
-                                    {
-                                        if (!session.Round1Commitments.TryGetValue(senderAddr, out var senderCommitment)
-                                            || !FrostDkgBlame.ShareMatchesCommitment(shareForMe, senderCommitment, myFrostIdentifier!))
-                                        {
-                                            accusations[senderAddr] = FrostDkgBlame.AccusationInvalidShare;
-                                            LogUtility.Log($"[FROST] Share from {senderAddr} does not match its Round 1 commitment.", "FrostStartup.DKGSharesBatch");
-                                            continue;
-                                        }
-                                        session.ReceivedSharesJson.TryAdd(senderAddr, shareForMe);
-                                        sharesExtracted++;
-                                    }
-                                    else
-                                    {
-                                        if (!string.IsNullOrEmpty(myFrostIdentifier))
-                                            accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
-                                        LogUtility.Log($"[FROST] No share found for identifier '{myFrostIdentifier}' from {senderAddr}. Available keys: {string.Join(",", senderShares.Properties().Select(p => p.Name))}", "FrostStartup.DKGSharesBatch");
-                                    }
-                                }
-                                catch (Exception parseEx)
-                                {
-                                    if (session.ParticipantAddresses.Contains(senderAddr)) accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
-                                    LogUtility.Log($"[FROST] Failed to parse shares from {senderAddr}: {parseEx.Message}", "FrostStartup.DKGSharesBatch");
-                                }
-                            }
-
-                            // A report is made once and for good: this session will not finish, and gives no attestation (round 10).
-                            if (accusations.Count > 0) session.Reported = true;
-
-                            var receivedCount = session.ReceivedSharesJson.Count;
-                            var totalOtherParticipants = session.ParticipantAddresses.Count - 1;
-                            if (accusations.Count == 0 && receivedCount >= totalOtherParticipants) FrostSessionStorage.MarkDkgStage(session, FrostSessionStorage.DkgStage.SharesIn);
-
-                            LogUtility.Log($"[FROST] Batch share distribution: extracted {sharesExtracted} new shares, total received: {receivedCount}/{totalOtherParticipants}", 
-                                "FrostStartup.DKGSharesBatch");
-
-                            // Auto-trigger DKG finalization if all required shares are now received
-                            var dkgFinalized = false;
-                            if (accusations.Count == 0 && receivedCount >= totalOtherParticipants && !session.IsCompleted
-                                && !string.IsNullOrEmpty(session.Round2Secret))
-                            {
-                                dkgFinalized = TryFinalizeDKG(session);
-                            }
-
-                            context.Response.StatusCode = StatusCodes.Status200OK;
-                            await context.Response.WriteAsync(JsonConvert.SerializeObject(new
-                            {
-                                Success = true,
-                                Message = dkgFinalized ? "Shares received and DKG finalized" : "Shares received and stored",
-                                SessionId = sessionId,
-                                SharesExtracted = sharesExtracted,
-                                TotalReceivedShares = receivedCount,
-                                RequiredShares = totalOtherParticipants,
-                                DKGFinalized = dkgFinalized,
-                                TaprootAddress = session.TaprootAddress ?? "",
-                                Accusations = accusations,
-                                // Each report signed, so the dealer reveals that share's key for it and for nothing else (round 9).
-                                AccusationSignatures = accusations.Keys.ToDictionary(accused => accused, accused => SignedReport(myAddress, session, accused))
-                            }, Formatting.Indented));
-                        }
-                        }
+                        // The answer is made with the gate held and written once it is given back: a caller that does not read
+                        // its answer would otherwise keep the gate, and the leader's request for this session's result would time out.
+                        (int Status, string Answer) batchAnswer;
+                        try { batchAnswer = ShareBatchAnswer(session, sessionId, body); }
                         finally { session.Gate.Release(); }
+                        context.Response.StatusCode = batchAnswer.Status;
+                        await context.Response.WriteAsync(batchAnswer.Answer);
                     }
                     catch (Exception ex)
                     {
@@ -2437,7 +2237,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                         }
 
                         // One network's requests for a session's result, a few at a time: each takes the session's gate in turn.
-                        var resultSource = VerifiedXCore.Utilities.RemoteIp.Group(context.Connection.RemoteIpAddress);
+                        // The endpoint that started the session (its coordinator) has places of its own: others in its
+                        // network holding theirs with requests they do not read left the coordinator none.
+                        var resultSource = ResultAskSource(session, context.Connection.RemoteIpAddress);
                         if (!session.EnterResultAsk(resultSource))
                         {
                             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -3701,6 +3503,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // A signed request is taken once: sent again, by its owner or by anyone it passed, it is refused
+                            // before the contract's snapshot is read (that runs the contract).
+                            if (!FrostPeerKeyBackup.NoteStoreRequest(signMessage, timestamp, now))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This store request was already received." }));
+                                return;
+                            }
+
                             // S3C §8: residency — this node stores a backup ONLY for a contract whose
                             // DKG snapshot it belongs to. Enforces "S3C key material lives only on S3C
                             // infra" regardless of who broadcasts. Legacy no-snapshot contracts: accept.
@@ -3964,6 +3775,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (withdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase)
                     && FrostSigningAuthorization.TxidsOfOtherExits(withdrawalRequestHash, scUID, requestedTxId) is { Count: > 0 } ofOtherExits)
                     allRecords = allRecords.Where(e => string.IsNullOrEmpty(e.BtcTxId) || e.NeedsOperatorRelease(exactSince) || !ofOtherExits.Contains(e.BtcTxId.Trim())).ToList();
+                // A record from before exact spellings, not released, may be the only trace of two transactions (one signed
+                // under another spelling was recorded over): no share is given for this payment at all, not even for the
+                // transaction it names (its missing inputs would complete it while the other can still pay). Asked before a
+                // watched vault's records are narrowed to the ones state does not explain, which passed over such a record
+                // when it named no transaction, the requested one, one state fixes, or one spending a requested coin.
+                if (allRecords.FirstOrDefault(e => e.NeedsOperatorRelease(exactSince)) is { } unreleased)
+                    return (false, $"This validator signed {(string.IsNullOrEmpty(unreleased.BtcTxId) ? "a transaction" : $"transaction {unreleased.BtcTxId}")} for this withdrawal before exact spellings; a transaction signed then under another spelling may have been recorded over it. " +
+                        "An operator confirms none can pay and releases it (POST /frost/evidence/release/{scUID}?withdrawal=...&confirm=true on this node).");
                 var records = allRecords.Where(e => !string.IsNullOrEmpty(e.BtcTxId)).ToList();
                 bool IsRequested(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence e) =>
                     string.Equals(e.BtcTxId, (requestedTxId ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
@@ -3988,12 +3807,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                     allRecords = records;
                 }
                 var dead = new List<(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence Record, string Detail)>();
-                // A record from before exact spellings, not released, may be the only trace of two transactions (one signed
-                // under another spelling was recorded over): no share is given for this payment at all, not even for the
-                // transaction it names (its missing inputs would complete it while the other can still pay).
-                if (allRecords.FirstOrDefault(e => e.NeedsOperatorRelease(exactSince)) is { } unreleased)
-                    return (false, $"This validator signed {(string.IsNullOrEmpty(unreleased.BtcTxId) ? "a transaction" : $"transaction {unreleased.BtcTxId}")} for this withdrawal before exact spellings; a transaction signed then under another spelling may have been recorded over it. " +
-                        "An operator confirms none can pay and releases it (POST /frost/evidence/release/{scUID}?withdrawal=...&confirm=true on this node).");
                 foreach (var evidence in records.Where(e => !IsRequested(e)))
                 {
                     var (ok, reason, detail) = await CheckPriorSignedRecordAsync(scUID, evidence);
@@ -4348,6 +4161,209 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Returns true if finalization succeeded.
         /// </summary>
         /// <summary>
+        /// What POST /frost/dkg/shares answers for a share batch, and its status: called with the session's gate held, and
+        /// written by the caller after the gate is given back, as <see cref="DkgResultAnswer"/> is.
+        /// </summary>
+        internal static (int Status, string Answer) ShareBatchAnswer(DKGSession session, string sessionId, string body)
+        {
+            // Shares are taken only once this validator has made its Round 2 (it then holds every dealer's
+            // commitment, and each share is checked against its dealer's before it is kept): one sent earlier
+            // was kept unchecked and the real one dropped (fourth review, round 4).
+            if (string.IsNullOrEmpty(session.Round2Secret))
+            {
+                return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "Shares are taken after this validator's Round 2." }));
+            }
+            // A finished session takes no more shares, and one that reported takes none either: reports (which
+            // a dealer answers with a share's sealing key) come only from a session that will never attest a
+            // key (fourth review, round 10).
+            if (session.IsCompleted || session.Reported)
+            {
+                return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "This validator's shares for this session are settled." }));
+            }
+            var json = Newtonsoft.Json.Linq.JObject.Parse(body);
+
+            // Verify the leader signature
+            var leaderAddr = json["LeaderAddress"]?.ToString();
+            var timestamp = (long)(json["Timestamp"] ?? 0);
+            var leaderSig = json["LeaderSignature"]?.ToString();
+
+            if (string.IsNullOrEmpty(leaderAddr) || leaderAddr != session.LeaderAddress)
+            {
+                return (StatusCodes.Status403Forbidden, JsonConvert.SerializeObject(new { Success = false, Message = "Only the session leader can distribute shares" }));
+            }
+
+            if (string.IsNullOrEmpty(leaderSig))
+            {
+                return (StatusCodes.Status400BadRequest, JsonConvert.SerializeObject(new { Success = false, Message = "Leader signature required" }));
+            }
+
+            var leaderMessage = $"{sessionId}.{leaderAddr}.{timestamp}";
+            var sigValid = SignatureService.VerifySignature(leaderAddr, leaderMessage, leaderSig);
+            if (!sigValid)
+            {
+                ErrorLogUtility.LogError($"FIND-024 Security: Invalid leader signature for share distribution. Leader: {leaderAddr}, Session: {sessionId}", "FrostStartup.DKGSharesBatch");
+                return (StatusCodes.Status403Forbidden, JsonConvert.SerializeObject(new { Success = false, Message = "Invalid leader signature" }));
+            }
+
+            // Parse the bundled shares: { "senderAddr": "generatedSharesJson", ... }
+            var allSharesToken = json["AllGeneratedShares"] as Newtonsoft.Json.Linq.JObject;
+            if (allSharesToken == null || !allSharesToken.HasValues)
+            {
+                return (StatusCodes.Status400BadRequest, JsonConvert.SerializeObject(new { Success = false, Message = "No shares data provided" }));
+            }
+
+            var myAddress = Globals.ValidatorAddress;
+            var sharesExtracted = 0;
+
+            // Compute this validator's FROST Identifier from the participant list ordering
+            var sharesAddrToId = BuildAddressToIdentifierMap(session.ParticipantAddresses);
+            string myFrostIdentifier = null;
+            if (!string.IsNullOrEmpty(myAddress) && sharesAddrToId.TryGetValue(myAddress, out var myId))
+            {
+                myFrostIdentifier = myId;
+            }
+
+            // A batch made for another validator is refused, and so is one carrying no share for this one:
+            // a participant replaying its own batch here had this validator report every dealer (to the
+            // replayer) and refuse the leader's real batch, and it was dropped (fifth review, round 15).
+            // Neither reports anybody.
+            var batchRecipient = json["Recipient"]?.ToString();
+            if (!string.IsNullOrEmpty(batchRecipient) && batchRecipient != myAddress)
+            {
+                return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "This share batch is addressed to another validator." }));
+            }
+            if (!string.IsNullOrEmpty(myFrostIdentifier) && !BatchCarriesShareFor(allSharesToken, myFrostIdentifier, session.ParticipantAddresses))
+            {
+                return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "No share in this batch is addressed to this validator." }));
+            }
+
+            if (string.IsNullOrEmpty(myFrostIdentifier))
+            {
+                LogUtility.Log($"[FROST] WARNING: Could not determine own FROST Identifier for share extraction. MyAddress={myAddress}", "FrostStartup.DKGSharesBatch");
+            }
+
+            // Senders whose share would not open or does not match their Round 1 commitment. Reported to the
+            // coordinator, which drops the culprit and reruns the ceremony (the native finalize only fails,
+            // without naming the sender).
+            var accusations = new Dictionary<string, string>(StringComparer.Ordinal);
+
+            // For each sender's generated shares, extract the share meant for this validator
+            foreach (var kvp in allSharesToken)
+            {
+                var senderAddr = kvp.Key;
+                if (senderAddr == myAddress) continue; // Skip our own shares
+                // Only participants deal shares: any other name is neither read nor reported (each report is signed).
+                if (!session.ParticipantAddresses.Contains(senderAddr)) continue;
+
+                var senderSharesStr = kvp.Value?.ToString();
+                if (string.IsNullOrEmpty(senderSharesStr))
+                {
+                    if (session.ParticipantAddresses.Contains(senderAddr)) accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
+                    continue;
+                }
+
+                // Bound data size
+                if (senderSharesStr.Length > FrostDkgBlame.MaxDealerEntryLength)
+                {
+                    if (session.ParticipantAddresses.Contains(senderAddr)) accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
+                    LogUtility.Log($"[FROST] Share data from {senderAddr} exceeds size limit, skipping", "FrostStartup.DKGSharesBatch");
+                    continue;
+                }
+
+                try
+                {
+                    // The generated shares JSON from FROST native is a BTreeMap<Identifier, round2::Package>
+                    // Keys are FROST Identifier hex strings, not simple participant IDs
+                    var senderShares = VerifiedXCore.Utilities.BoundedJson.Parse(senderSharesStr, FrostRequestBodyLimits.PackageMapShape) as Newtonsoft.Json.Linq.JObject
+                        ?? throw new Newtonsoft.Json.JsonReaderException("A dealer's shares are not an object.");
+                    
+                    // Look up using our FROST Identifier
+                    // NEW-19: the package must be sealed to this validator; plaintext packages are refused.
+                    string shareForMe = null;
+                    if (!string.IsNullOrEmpty(myFrostIdentifier))
+                    {
+                        var shareToken = senderShares[myFrostIdentifier];
+                        var myKeyBatch = FrostShareCrypto.LocalValidatorPrivateKey();
+                        if (shareToken?.Type == Newtonsoft.Json.Linq.JTokenType.String && myKeyBatch != null
+                            && FrostShareCrypto.TryOpen((string?)shareToken, myKeyBatch, sessionId, myFrostIdentifier, out var opened))
+                            shareForMe = opened;
+                    }
+
+                    // Only the signing share, in the library's own form, is kept (round 12).
+                    if (!string.IsNullOrEmpty(shareForMe)) shareForMe = FrostDkgBlame.CanonicalShare(shareForMe) ?? "";
+                    if (!string.IsNullOrEmpty(shareForMe))
+                    {
+                        if (!session.Round1Commitments.TryGetValue(senderAddr, out var senderCommitment)
+                            || !FrostDkgBlame.ShareMatchesCommitment(shareForMe, senderCommitment, myFrostIdentifier!))
+                        {
+                            accusations[senderAddr] = FrostDkgBlame.AccusationInvalidShare;
+                            LogUtility.Log($"[FROST] Share from {senderAddr} does not match its Round 1 commitment.", "FrostStartup.DKGSharesBatch");
+                            continue;
+                        }
+                        session.ReceivedSharesJson.TryAdd(senderAddr, shareForMe);
+                        sharesExtracted++;
+                    }
+                    else
+                    {
+                        if (!string.IsNullOrEmpty(myFrostIdentifier))
+                            accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
+                        LogUtility.Log($"[FROST] No share found for identifier '{myFrostIdentifier}' from {senderAddr}. Available keys: {string.Join(",", senderShares.Properties().Select(p => p.Name))}", "FrostStartup.DKGSharesBatch");
+                    }
+                }
+                catch (Exception parseEx)
+                {
+                    if (session.ParticipantAddresses.Contains(senderAddr)) accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
+                    LogUtility.Log($"[FROST] Failed to parse shares from {senderAddr}: {parseEx.Message}", "FrostStartup.DKGSharesBatch");
+                }
+            }
+
+            // A report is made once and for good: this session will not finish, and gives no attestation (round 10).
+            if (accusations.Count > 0) session.Reported = true;
+
+            var receivedCount = session.ReceivedSharesJson.Count;
+            var totalOtherParticipants = session.ParticipantAddresses.Count - 1;
+            if (accusations.Count == 0 && receivedCount >= totalOtherParticipants) FrostSessionStorage.MarkDkgStage(session, FrostSessionStorage.DkgStage.SharesIn);
+
+            LogUtility.Log($"[FROST] Batch share distribution: extracted {sharesExtracted} new shares, total received: {receivedCount}/{totalOtherParticipants}", 
+                "FrostStartup.DKGSharesBatch");
+
+            // Auto-trigger DKG finalization if all required shares are now received
+            var dkgFinalized = false;
+            if (accusations.Count == 0 && receivedCount >= totalOtherParticipants && !session.IsCompleted
+                && !string.IsNullOrEmpty(session.Round2Secret))
+            {
+                dkgFinalized = TryFinalizeDKG(session);
+            }
+
+            return (StatusCodes.Status200OK, JsonConvert.SerializeObject(new
+            {
+                Success = true,
+                Message = dkgFinalized ? "Shares received and DKG finalized" : "Shares received and stored",
+                SessionId = sessionId,
+                SharesExtracted = sharesExtracted,
+                TotalReceivedShares = receivedCount,
+                RequiredShares = totalOtherParticipants,
+                DKGFinalized = dkgFinalized,
+                TaprootAddress = session.TaprootAddress ?? "",
+                Accusations = accusations,
+                // Each report signed, so the dealer reveals that share's key for it and for nothing else (round 9).
+                AccusationSignatures = accusations.Keys.ToDictionary(accused => accused, accused => SignedReport(myAddress, session, accused))
+            }, Formatting.Indented));
+        }
+
+        /// <summary>
+        /// Whose places among a session's result requests a request takes: the endpoint that started the session has its
+        /// own, and every other request counts with its network (<see cref="VerifiedXCore.Utilities.RemoteIp.Group"/>).
+        /// </summary>
+        internal static string? ResultAskSource(DKGSession session, System.Net.IPAddress? remote)
+        {
+            var endpoint = FrostSigningAuthorization.NormalizeRemoteIp(remote);
+            if (!string.IsNullOrEmpty(session.StartRemoteIp) && FrostSigningAuthorization.SameLeaderEndpoint(session.StartRemoteIp, endpoint))
+                return "start:" + endpoint;
+            return VerifiedXCore.Utilities.RemoteIp.Group(remote);
+        }
+
+        /// <summary>
         /// What GET /frost/dkg/result answers for a session, and its status: called with the session's gate held, and
         /// written by the caller after the gate is given back.
         /// </summary>
@@ -4570,7 +4586,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if ((entry.Value?.ToString()?.Length ?? 0) > FrostDkgBlame.MaxDealerEntryLength) continue;
                 try
                 {
-                    if (Newtonsoft.Json.Linq.JObject.Parse(entry.Value?.ToString() ?? "")[identifier] != null) return true;
+                    // Held to the shape the entry is opened with under the lock, so this read builds no more than that one does.
+                    if (VerifiedXCore.Utilities.BoundedJson.Parse(entry.Value?.ToString() ?? "", FrostRequestBodyLimits.PackageMapShape) is Newtonsoft.Json.Linq.JObject shares
+                        && shares[identifier] != null) return true;
                 }
                 catch { }
             }

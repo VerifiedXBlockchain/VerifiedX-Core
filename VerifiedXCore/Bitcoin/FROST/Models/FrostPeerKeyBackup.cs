@@ -226,6 +226,36 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return sent;
         }
 
+        /// <summary>How far a store request's timestamp may be from this node's clock, either way, in seconds.</summary>
+        public const long StoreRequestWindowSeconds = 300;
+
+        /// <summary>The store requests taken within their window, by the hash of what their owner signed, with their timestamp.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> SeenStoreRequests = new(StringComparer.Ordinal);
+
+        private static long _pruneStoreRequestsAt = 4096;
+
+        /// <summary>
+        /// Records a signed store request (<paramref name="signedMessage"/>, everything its owner signed). False when the same
+        /// request was taken before: a request seen by anyone it passed is otherwise taken again at every node for as long
+        /// as its timestamp is in the window, and each time it runs the contract's snapshot.
+        /// </summary>
+        public static bool NoteStoreRequest(string signedMessage, long timestamp, long nowSeconds)
+        {
+            // Pruned when the set has doubled since it was last pruned: requests still in their window are kept, and the
+            // scan is not repeated for each request while many are.
+            if (SeenStoreRequests.Count > Interlocked.Read(ref _pruneStoreRequestsAt))
+            {
+                foreach (var old in SeenStoreRequests.Where(kv => nowSeconds - kv.Value > StoreRequestWindowSeconds).Select(kv => kv.Key).ToList())
+                    SeenStoreRequests.TryRemove(old, out _);
+                Interlocked.Exchange(ref _pruneStoreRequestsAt, Math.Max(4096, 2L * SeenStoreRequests.Count));
+            }
+            var key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(signedMessage)));
+            return SeenStoreRequests.TryAdd(key, timestamp);
+        }
+
+        /// <summary>Tests only.</summary>
+        internal static void ForgetStoreRequests() { SeenStoreRequests.Clear(); Interlocked.Exchange(ref _pruneStoreRequestsAt, 4096); }
+
         /// <summary>
         /// Why a backup with these fields is not kept, or null. Each field is held to what the owner's node writes: a row
         /// is then at most a little over <see cref="MaxBlobChars"/>, whoever sent it.
@@ -250,10 +280,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return true;
         }
 
-        /// <summary>Whether a stored row has a field longer than any owner's node writes. Its form is not judged here.</summary>
+        /// <summary>
+        /// Whether a stored row has a field longer than any owner's node writes. Its form is not judged here. Any field
+        /// kept empty is read back as null (a hash or a group key the request left out), which is no length at all.
+        /// </summary>
         public static bool ExceedsLengths(FrostPeerKeyBackup backup) =>
-            backup.OwnerAddress.Length > MaxIdChars || backup.SmartContractUID.Length > MaxIdChars || backup.EncryptedBlob.Length > MaxBlobChars
-            || (backup.PlaintextHash?.Length ?? 0) > PlaintextHashChars || backup.GroupPublicKey.Length > MaxGroupKeyChars; // a hash kept empty is read back as null
+            (backup.OwnerAddress?.Length ?? 0) > MaxIdChars || (backup.SmartContractUID?.Length ?? 0) > MaxIdChars
+            || (backup.EncryptedBlob?.Length ?? 0) > MaxBlobChars
+            || (backup.PlaintextHash?.Length ?? 0) > PlaintextHashChars || (backup.GroupPublicKey?.Length ?? 0) > MaxGroupKeyChars;
 
         /// <summary>
         /// The owner's backups. A row kept before the field limits that is longer than any owner's node writes is deleted
