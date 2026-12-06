@@ -894,6 +894,15 @@ namespace VerifiedXCore
         public const long RekeyDueTimeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a sale completion's payments are picked from its Data as the apply reads it
+        /// (ConsensusData.ParseObjectNoDates): read with date parsing on, a payment whose Data looked like a date was rewritten
+        /// in the node's time zone and could gain or lose the 1/2 or 2/2 tag, so nodes in different zones judged the sale differently.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SalePaymentsReadAsAppliedHeight = long.MaxValue;
+        public const long SalePaymentsReadAsAppliedTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a bridge transaction whose Allocations is an array that cannot be read as allocations is refused in a block,
         /// as builds before Globals.BridgeAllocationsArrayHeight refused it, and an exit failed by rule, voided or given its share back
         /// gives back only what it drew from its locks (DrawnAllocationsJson), not what it asked for.

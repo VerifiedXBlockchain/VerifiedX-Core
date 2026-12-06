@@ -67,6 +67,7 @@ namespace VerifiedXCore
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
             Globals.VreeRungReplaceHeight = Globals.IsTestNet ? Globals.VreeRungReplaceTestnetHeight : Globals.VreeRungReplaceHeight;
             Globals.RekeyDueTimeHeight = Globals.IsTestNet ? Globals.RekeyDueTimeTestnetHeight : Globals.RekeyDueTimeHeight;
+            Globals.SalePaymentsReadAsAppliedHeight = Globals.IsTestNet ? Globals.SalePaymentsReadAsAppliedTestnetHeight : Globals.SalePaymentsReadAsAppliedHeight;
             Globals.BridgeAllocationsDrawnHeight = Globals.IsTestNet ? Globals.BridgeAllocationsDrawnTestnetHeight : Globals.BridgeAllocationsDrawnHeight;
             Globals.SiblingKeyHeight = Globals.IsTestNet ? Globals.SiblingKeyTestnetHeight : Globals.SiblingKeyHeight;
             Globals.SignerEndorsementHeight = Globals.IsTestNet ? Globals.SignerEndorsementTestnetHeight : Globals.SignerEndorsementHeight;
@@ -317,6 +318,7 @@ namespace VerifiedXCore
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
             Globals.VreeRungReplaceHeight = CustomTestNetDecemberRulesHeight;
             Globals.RekeyDueTimeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.SalePaymentsReadAsAppliedHeight = CustomTestNetFollowUpRulesHeight;
             Globals.BridgeAllocationsDrawnHeight = CustomTestNetFollowUpRulesHeight;
             Globals.SiblingKeyHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.SignerEndorsementHeight = CustomTestNetDecemberLateRulesHeight;
