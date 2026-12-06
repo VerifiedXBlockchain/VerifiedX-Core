@@ -67,6 +67,7 @@ namespace VerifiedXCore
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
             Globals.VreeRungReplaceHeight = Globals.IsTestNet ? Globals.VreeRungReplaceTestnetHeight : Globals.VreeRungReplaceHeight;
             Globals.RekeyDueTimeHeight = Globals.IsTestNet ? Globals.RekeyDueTimeTestnetHeight : Globals.RekeyDueTimeHeight;
+            Globals.RekeyDueTimeBackfillHeight = Globals.IsTestNet ? Globals.RekeyDueTimeBackfillTestnetHeight : Globals.RekeyDueTimeBackfillHeight;
             Globals.KeyAbovePairHeight = Globals.IsTestNet ? Globals.KeyAbovePairTestnetHeight : Globals.KeyAbovePairHeight;
             Globals.WithdrawalUniqueIdUnpaddedHeight = Globals.IsTestNet ? Globals.WithdrawalUniqueIdUnpaddedTestnetHeight : Globals.WithdrawalUniqueIdUnpaddedHeight;
             Globals.ExitBurnerRequiredHeight = Globals.IsTestNet ? Globals.ExitBurnerRequiredTestnetHeight : Globals.ExitBurnerRequiredHeight;
@@ -321,6 +322,7 @@ namespace VerifiedXCore
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
             Globals.VreeRungReplaceHeight = CustomTestNetDecemberRulesHeight;
             Globals.RekeyDueTimeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.RekeyDueTimeBackfillHeight = CustomTestNetFollowUpRulesHeight;
             Globals.KeyAbovePairHeight = CustomTestNetFollowUpRulesHeight;
             Globals.WithdrawalUniqueIdUnpaddedHeight = CustomTestNetFollowUpRulesHeight;
             Globals.ExitBurnerRequiredHeight = CustomTestNetFollowUpRulesHeight;

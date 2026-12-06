@@ -894,6 +894,15 @@ namespace VerifiedXCore
         public const long RekeyDueTimeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a vault key that fell due before Globals.RekeyDueTimeHeight, and so has no due time kept, gets the time
+        /// of the block at this height as its due time, in a health check run on that block: its re-key's ceremony was held to no
+        /// lower bound on any node. Set at or after RekeyDueTimeHeight.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyDueTimeBackfillHeight = long.MaxValue;
+        public const long RekeyDueTimeBackfillTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height, with the vault key pair live (Globals.VaultKeyPairHeight), a public vault's key that signs with more
         /// than the pair's count of its holders (a key re-keyed at 67%, or a creator's higher threshold) is due for a new key:
         /// fewer than a third of its holders could hold its coins, and the pair reached only keys made after it.

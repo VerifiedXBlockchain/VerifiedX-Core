@@ -182,7 +182,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
                 // The time of the block it falls due in, kept from the height (the block being applied: its time is known
                 // to every node, which the block store's copy of it is not).
-                var dueTime = !due ? 0 : key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceTimestamp
+                // A key already due with no time kept (it fell due before RekeyDueTimeHeight) takes this block's time from
+                // RekeyDueTimeBackfillHeight: its re-key's ceremony was otherwise held to no lower bound on any node.
+                var dueTime = !due ? 0 : key.RekeyDueSinceVfxHeight > 0
+                    ? (key.RekeyDueSinceTimestamp == 0 && vfxHeight >= Globals.RekeyDueTimeBackfillHeight && vfxHeight >= Globals.RekeyDueTimeHeight ? blockTimestamp : key.RekeyDueSinceTimestamp)
                     : vfxHeight >= Globals.RekeyDueTimeHeight ? blockTimestamp : 0;
                 if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince && key.RekeyDueSinceTimestamp == dueTime) continue;
                 key.HealthyHolders = healthy;
@@ -382,6 +385,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // height it was read from this node's block store, and skipped where the node does not hold that block.
             var dueTime = vfxHeight >= Globals.RekeyDueTimeHeight ? replaced.RekeyDueSinceTimestamp
                 : VerifiedXCore.Data.BlockchainData.GetBlockByHeight(replaced.RekeyDueSinceVfxHeight)?.Timestamp ?? 0;
+            // The block at RekeyDueTimeBackfillHeight gives a key that fell due before RekeyDueTimeHeight its time as the block
+            // starts, after its re-keys were judged against the key as the block before left it (no time). It judges its own
+            // re-keys that way in its apply too, so one it carries is applied, not passed over; the time binds from the next block.
+            if (vfxHeight == Globals.RekeyDueTimeBackfillHeight && replaced.RekeyDueSinceVfxHeight < Globals.RekeyDueTimeHeight)
+                dueTime = 0;
             if (dueTime > 0 && long.TryParse(KeyUidTime(keyUid), out var made)
                 && made < dueTime - Globals.MaxFutureSkewSeconds - 3600)
                 return "the new key's ceremony was run before the key fell due";
