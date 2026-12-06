@@ -431,6 +431,28 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
+        /// The filings (as <see cref="Filings"/>) of the records filed under <paramref name="smartContractUID"/> or carrying
+        /// <paramref name="groupPublicKey"/>, found through the indexes: only those records are read, not every one held.
+        /// </summary>
+        internal static List<(string SmartContractUID, string ValidatorAddress, string GroupPublicKey)> FilingsOf(string? smartContractUID, string? groupPublicKey)
+        {
+            try
+            {
+                var found = new List<FrostValidatorKeyStore>();
+                if (!string.IsNullOrEmpty(smartContractUID)) found.AddRange(FiledUnder(smartContractUID).ToList());
+                if (!string.IsNullOrWhiteSpace(groupPublicKey)) found.AddRange(OfGroupKey(groupPublicKey.Trim()).ToList());
+                return found.GroupBy(r => r.Id).Select(g => g.First()).OrderBy(r => r.Id)
+                    .Where(r => !string.IsNullOrEmpty(r.KeyPackage) && !string.IsNullOrEmpty(r.ValidatorAddress))
+                    .Select(r => (r.SmartContractUID ?? "", r.ValidatorAddress, r.GroupPublicKey ?? "")).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to read FROST key filings: {ex.Message}", "FrostValidatorKeyStore.FilingsOf");
+                return new();
+            }
+        }
+
+        /// <summary>
         /// Get all key packages stored locally (for retroactive backup broadcast)
         /// </summary>
         public static List<FrostValidatorKeyStore> GetAllKeyPackages()
