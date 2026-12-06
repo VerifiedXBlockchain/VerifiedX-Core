@@ -174,6 +174,8 @@ namespace VerifiedXCore.Utilities
                 if (ValidatorLifecyclePending(tx))
                     return "This validator already has a registration or heartbeat waiting to be mined.";
             }
+            if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FirstCopyRefusal(tx) is { } copy)
+                return copy;
             return null;
         }
 
@@ -249,6 +251,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
                 NoteInserted(tx);
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx);
                 Evict(plan.victims);
                 return true;
             }
