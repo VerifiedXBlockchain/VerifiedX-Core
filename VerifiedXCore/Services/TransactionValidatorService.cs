@@ -204,11 +204,11 @@ namespace VerifiedXCore.Services
             if (!(sc.PurchaseAmount > 0M))
                 return "Sale price must be greater than zero.";
 
-            var amountError = LedgerIntegrityRules.SaleAmounts(txRequest);
+            var amountError = LedgerIntegrityRules.SaleAmounts(txRequest, height);
             if (amountError != null)
                 return amountError;
 
-            var paid = SameBlockDebitGuard.SalePaidTransactions(txRequest);
+            var paid = SameBlockDebitGuard.SalePaidTransactions(txRequest, height);
             if (paid.Count == 0 || (contractRoyalty && paid.Count != 2))
                 return "Sale payments are missing.";
 
@@ -1878,7 +1878,7 @@ namespace VerifiedXCore.Services
                                 return (txResult, "Amount Sold For cannot be null.");
 
                             // NEW-17: a negative price let the completion's payment be negative (VFX minted).
-                            var salePriceError = LedgerIntegrityRules.SaleAmounts(txRequest);
+                            var salePriceError = LedgerIntegrityRules.SaleAmounts(txRequest, blockHeight);
                             if (salePriceError != null)
                                 return (txResult, salePriceError);
 
@@ -2018,7 +2018,7 @@ namespace VerifiedXCore.Services
                                 var saleRulesHeight = blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1);
                                 if (saleRulesHeight >= Globals.SaleCompleteContractRulesHeight)
                                 {
-                                    var saleAmountError = LedgerIntegrityRules.SaleAmounts(txRequest);
+                                    var saleAmountError = LedgerIntegrityRules.SaleAmounts(txRequest, blockHeight);
                                     if (saleAmountError != null)
                                         return (txResult, saleAmountError);
                                 }
