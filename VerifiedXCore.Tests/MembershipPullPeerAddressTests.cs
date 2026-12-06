@@ -36,6 +36,10 @@ namespace VerifiedXCore.Tests
         private readonly IHttpClientFactory _priorFactory = Globals.HttpClientFactory;
         private readonly IReadOnlyList<long> _priorHeads = CasterDiscoveryService.LastObservedPeerHeads;
         private readonly string? _priorValidatorAddress = Globals.ValidatorAddress;
+        // Adopting a record moves the certificate height and reconciles the caster list to the record.
+        private readonly long _priorCertHeight = Globals.CertEnforceHeight;
+        private readonly ConcurrentBag<Peers> _priorCasters = Globals.BlockCasters;
+        private readonly bool _priorIsBlockCaster = Globals.IsBlockCaster;
         private readonly List<(PrivateKey Key, string Pub, string Address)> _seedSigners = new();
         private readonly Recorder _recorder = new();
 
@@ -65,6 +69,10 @@ namespace VerifiedXCore.Tests
             CasterDiscoveryService.SetObservedPeerHeadsForTests(_priorHeads.ToArray());
             Globals.LastBlock = _priorLastBlock;
             Globals.ValidatorAddress = _priorValidatorAddress;
+            Globals.CertEnforceHeight = _priorCertHeight;
+            Globals.BlockCasters = _priorCasters;
+            Globals.SyncKnownCastersFromBlockCasters();
+            Globals.IsBlockCaster = _priorIsBlockCaster;
             CasterMembershipStore.InvalidateCache();
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
