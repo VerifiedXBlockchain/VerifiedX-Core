@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
         private sealed class Holders : HttpMessageHandler
         {
             public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xA", ["10.0.0.2"] = "xB", ["10.0.0.3"] = "xC", ["10.0.0.4"] = "xD" };
-            public Func<string, HttpResponseMessage?> Round1 = _ => null;
+            public Func<string, string, HttpResponseMessage?> Round1 = (_, _) => null;
             public bool GiveShares = true;
 
             private static HttpResponseMessage Json(object body) =>
@@ -39,7 +39,7 @@ namespace VerifiedXCore.Tests
                 var path = request.RequestUri.AbsolutePath;
                 var session = path.Split('/').Last();
                 if (path.StartsWith("/frost/sign/round1/"))
-                    return Task.FromResult(Round1(me) ?? Json(new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { [me] = FrostSigningMalformedCommitmentTests.Commitment() } }));
+                    return Task.FromResult(Round1(me, session) ?? Json(new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { [me] = FrostSigningMalformedCommitmentTests.Commitment() } }));
                 if (path.StartsWith("/frost/sign/round2/"))
                     return Task.FromResult(GiveShares
                         ? Json(new { Success = true, ShareGenerated = true, SignatureShare = "share-" + me, SessionId = session })
@@ -81,11 +81,11 @@ namespace VerifiedXCore.Tests
         {
             var handler = new Holders
             {
-                Round1 = me => me switch
+                Round1 = (me, session) => me switch
                 {
                     "xB" => new HttpResponseMessage(HttpStatusCode.InternalServerError),
                     "xC" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("not json", Encoding.UTF8, "application/json") },
-                    "xD" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(new { Success = true, Nonces = new Dictionary<string, string> { ["xA"] = FrostSigningMalformedCommitmentTests.Commitment() } }), Encoding.UTF8, "application/json") },
+                    "xD" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { ["xA"] = FrostSigningMalformedCommitmentTests.Commitment() } }), Encoding.UTF8, "application/json") },
                     _ => null,
                 },
             };
@@ -103,8 +103,7 @@ namespace VerifiedXCore.Tests
         {
             var outcome = await Run(new Holders { GiveShares = false });
             Assert.Equal(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
-            Assert.NotEmpty(outcome.Withholders!);
-            Assert.All(outcome.Withholders!, w => Assert.Contains(w, new[] { "xA", "xB", "xC", "xD" }));
+            Assert.Equal(new[] { "xA", "xB", "xC", "xD" }, outcome.Withholders!.OrderBy(w => w, StringComparer.Ordinal));
         }
     }
 }
