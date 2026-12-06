@@ -1675,7 +1675,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 }, answer => answer.Commitment != null, enough, SigningPeerDeadline, SigningGrace, cancel);
 
                 var nonceResult = answers.Where(a => a.Value.Commitment != null).ToDictionary(a => a.Key.ValidatorAddress, a => a.Value.Commitment!);
-                var unanswered = validators.Where(v => !answers.ContainsKey(v)).Select(v => v.ValidatorAddress).ToList();
+                // A holder that answered without a commitment of its own (an error status, a reply that does not read, no entry
+                // for itself) is named with those that did not answer: unnamed, it was asked again every attempt.
+                var unanswered = validators.Where(v => !answers.TryGetValue(v, out var a) || (a.Commitment == null && !a.Unreadable))
+                    .Select(v => v.ValidatorAddress).ToList();
                 var unreadable = answers.Where(a => a.Value.Unreadable).Select(a => a.Key.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal).ToList();
                 LogUtility.Log($"[FROST MPC] Collected {nonceResult.Count}/{validators.Count} nonces", "FrostMPCService.CollectSigningRound1Nonces");
                 return (nonceResult.Count > 0 ? nonceResult : null, unanswered, unreadable);
@@ -1853,7 +1856,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 LogUtility.Log($"[FROST MPC] Final signature share collection: {shares.Count}/{validators.Count}", "FrostMPCService.CollectSigningRound2Shares");
-                return shares.Count > 0 ? shares : null;
+                // None at all is an answer too: every holder in the set withheld its share, and is named for it (null was
+                // read as nothing to judge, and nobody was named).
+                return shares;
             }
             catch (Exception ex)
             {
