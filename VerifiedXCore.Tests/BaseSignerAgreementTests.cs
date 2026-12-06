@@ -229,8 +229,10 @@ namespace VerifiedXCore.Tests
             var contract = new[] { _me, _seed2, _seed3 };
             Configure(Serving(14, contract), Serving(14, contract, pendingRemoval: new[] { _seed2 }), Serving(14, contract, pendingRemoval: new[] { _seed2 }));
 
+            // These providers serve a V5 contract (the pending removal has the nonce it was proposed under), so the
+            // cancellation signed is for the removal alone.
             SignedBy(_me, await Ask("CANCEL", Array.Empty<string>(), 14),
-                VbtcbTypedData.CancelPendingDigest(14, BaseBridgeService.BaseChainId, Contract));
+                VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, 14, BaseBridgeService.BaseChainId, Contract));
         }
     }
 }

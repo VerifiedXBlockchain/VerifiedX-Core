@@ -363,7 +363,7 @@ namespace VerifiedXCore.P2P
                 var nonce = GenerateSecureNonce();
                 var signature = SignatureService.ValidatorSignature(validator.Address + ":" + time + ":" + account.PublicKey + ":" + nonce);
 
-                hubConnection = new HubConnectionBuilder()
+                hubConnection = new HubConnectionBuilder().WithBoundedReplies()
                     .WithUrl(url, options =>
                     {
                         options.Headers.Add("address", validator.Address);
@@ -599,6 +599,8 @@ namespace VerifiedXCore.P2P
         {
             try
             {
+                // Its key shares stay filed under the address it validated as, and it still signs for keys that hold coins.
+                VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.RememberStopped(Globals.ValidatorAddress);
                 Globals.ValidatorAddress = "";
                 Globals.ValidatorPublicKey = "";
                 foreach (var node in Globals.ValidatorNodes.Values)
@@ -709,7 +711,7 @@ namespace VerifiedXCore.P2P
                 var nonce = GenerateSecureNonce();
                 var signature = SignatureService.ValidatorSignature(validator.Address + ":" + time + ":" + account.PublicKey + ":" + nonce);
 
-                hubConnection = new HubConnectionBuilder()
+                hubConnection = new HubConnectionBuilder().WithBoundedReplies()
                     .WithUrl(url, options =>
                     {
                         options.Headers.Add("address", validator.Address);

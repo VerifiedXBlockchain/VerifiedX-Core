@@ -186,7 +186,9 @@ namespace VerifiedXCore.Config
 					".cpl", ".msc", ".jar", ".bat", ".cmd", ".vb", ".vbs", ".vbe", ".js", ".jse", ".ws", ".wsf" , ".wsc", ".wsh", ".ps1",
 					".ps1xml", ".ps2", ".ps2xml", ".psc1", ".psc2", ".msh", ".msh1", ".msh2", ".mshxml", ".msh1xml", ".msh2xml", ".scf",
 					".lnk", ".inf", ".reg", ".doc", ".xls", ".ppt", ".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".pptm", ".potm", ".ppam",
-					".ppsm", ".sldm", ".sys", ".dll", ".zip", ".rar"};
+					".ppsm", ".sldm", ".sys", ".dll", ".zip", ".rar",
+					// What macOS and Linux desktops run or install when the file is opened.
+					".terminal", ".command", ".tool", ".workflow", ".action", ".pkg", ".mpkg", ".dmg", ".inetloc", ".fileloc", ".desktop"};
 
 				var knownVirusMalwareExt = new List<string> {".xnxx", ".ozd", ".aur", ".boo", ".386", ".sop", ".dxz", ".hlp", ".tsa", ".exe1", 
 					".bkd", "exe_.", ".rhk", ".vbx", ".lik", ".osa", ".9", ".cih", ".mjz", ".dlb", ".php3", ".dyz", ".wsc", ".dom", ".hlw", 
@@ -332,6 +334,7 @@ namespace VerifiedXCore.Config
                         Host = "bitcoin.lu.ke",
                         Port = 50002,
                         UseSsl = true,
+                        CertSha256 = "4bcd748eb934a116fd6e8d08d321ac2bbe0350e156b621929cca5518bca7364f",
                         Count = 0,
                         FailCount = 0
                     },
@@ -339,6 +342,7 @@ namespace VerifiedXCore.Config
                         Host = "electrum.emzy.de",
                         Port = 50002,
                         UseSsl = true,
+                        CertSha256 = "ae52a2307cb9878024b61dbf948d3aac8fea705dfefe562cc62191b6995c48cc",
                         Count = 0,
                         FailCount = 0
                     },
@@ -346,6 +350,7 @@ namespace VerifiedXCore.Config
                         Host = "electrum.bitaroo.net",
                         Port = 50002,
                         UseSsl = true,
+                        CertSha256 = "4b7ea68d5e91d87ce0df8662079825410a5859c15eaeab3c3184b5e0beb26bd3",
                         Count = 0,
                         FailCount = 0
                     },
@@ -360,6 +365,7 @@ namespace VerifiedXCore.Config
                         Host = "fulcrum.sethforprivacy.com",
                         Port = 50002,
                         UseSsl = true,
+                        CertSha256 = "4573c11f76136015f4cdab6aeafcc23d1621e2db0244e1a0607f6ea6fa101e91",
                         Count = 0,
                         FailCount = 0
                     }
@@ -523,11 +529,19 @@ namespace VerifiedXCore.Config
                     var hostport = serverFormat.Split(':');
                     var host = hostport[0];
                     var port = hostport[1];
+                    // host:port:<sha256 of the server's certificate> pins a self-signed server; colons in the fingerprint are fine.
+                    var pin = Bitcoin.ElectrumX.Client.NormalizeFingerprint(string.Concat(hostport.Skip(2)));
+                    if (pin.Length != 0 && !System.Text.RegularExpressions.Regex.IsMatch(pin, "^[0-9a-f]{64}$"))
+                    {
+                        ErrorLogUtility.LogError($"ElectrumServers: the fingerprint for {host} is not a SHA-256 fingerprint (64 hex characters) and is ignored.", "Config.ProcessConfig()");
+                        pin = "";
+                    }
                     var clientSetting = new Bitcoin.ElectrumX.ClientSettings
                     {
                         Host = host,
                         Port = Convert.ToInt32(port),
                         UseSsl = isSsl,
+                        CertSha256 = pin.Length == 0 ? null : pin,
                         Count = 0,
                         FailCount = 0
                     };

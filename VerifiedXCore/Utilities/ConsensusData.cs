@@ -90,6 +90,36 @@ namespace VerifiedXCore.Utilities
             }
         }
 
+        /// <summary>
+        /// Data as an object, read exactly as <c>JObject.Parse</c> reads it, except that from
+        /// <see cref="Globals.DataDatesAsTextHeight"/> a string stays the string it is. <c>JObject.Parse</c> turns date-shaped
+        /// text (an ISO 8601 date with an offset) into a date in this node's time zone and reads it back reformatted, so two
+        /// nodes in different time zones read the same Data as different text. Refuses nothing <c>JObject.Parse</c> accepts,
+        /// so Data already on chain reads as before in every other way.
+        /// </summary>
+        public static JObject ParseObjectNoDates(string? data, long height)
+        {
+            if (height < Globals.DataDatesAsTextHeight)
+                return JObject.Parse(data!);
+            using var reader = new JsonTextReader(new StringReader(data!)) { DateParseHandling = DateParseHandling.None };
+            var result = JObject.Load(reader);
+            while (reader.Read()) { } // as JObject.Parse: the reader refuses anything after the object but a comment
+            return result;
+        }
+
+        /// <summary>
+        /// Data as an array, read exactly as <c>JsonConvert.DeserializeObject&lt;JArray&gt;</c> reads it, except that from
+        /// <see cref="Globals.DataDatesAsTextHeight"/> a string stays the string it is (see <see cref="ParseObjectNoDates"/>).
+        /// </summary>
+        public static JArray? ParseArrayNoDates(string? data, long height)
+        {
+            if (height < Globals.DataDatesAsTextHeight)
+                return JsonConvert.DeserializeObject<JArray>(data!);
+            var settings = JsonConvert.DefaultSettings?.Invoke() ?? new JsonSerializerSettings();
+            settings.DateParseHandling = DateParseHandling.None;
+            return JsonConvert.DeserializeObject<JArray>(data!, settings);
+        }
+
         /// <summary>Reads Data with the strict rules; throws a <see cref="JsonReaderException"/> when it is refused.</summary>
         public static JToken Read(string? data) =>
             TryRead(data, out var token, out var reason) ? token! : throw new JsonReaderException(reason ?? "Data is refused.");

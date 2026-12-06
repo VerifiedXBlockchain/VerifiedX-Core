@@ -41,38 +41,38 @@ namespace VerifiedXCore.Bitcoin.Services
         /// 1. Wait for VFX lock to confirm on-chain
         /// 2. Collect validator attestation signatures
         /// 3. Submit mintWithProof to Base using the user's own ETH key
-        /// Returns immediately with initial status; runs the rest in background.
+        /// Returns immediately with initial status and, once the lock is broadcast, its VFX transaction hash; runs the rest in background.
         /// </summary>
-        public static async Task<(bool Success, string Message, string? LockId)> ExecuteBridgeToBase(
+        public static async Task<(bool Success, string Message, string? LockId, string? VfxTxHash)> ExecuteBridgeToBase(
             string scUID, string ownerAddress, decimal amount, string evmDestination)
         {
             try
             {
                 if (!BaseBridgeService.IsBridgeConfigured)
-                    return (false, "Base bridge not configured. Set BaseBridgeContract in config.", null);
+                    return (false, "Base bridge not configured. Set BaseBridgeContract in config.", null, null);
 
                 // S3C §6.3: block bridge for S3C contracts early (also blocked in CreateBridgeLockTx + consensus).
                 if (VBTCService.ResolveContractIsS3C(scUID))
-                    return (false, "vBTC.b bridge is not available for S3C contracts. Withdraw to your own public companion contract to bridge.", null);
+                    return (false, "vBTC.b bridge is not available for S3C contracts. Withdraw to your own public companion contract to bridge.", null, null);
 
                 // Validate EVM address
                 if (string.IsNullOrWhiteSpace(evmDestination) || !evmDestination.StartsWith("0x") || evmDestination.Length != 42)
-                    return (false, "Invalid EVM destination address. Expected 0x + 40 hex characters.", null);
+                    return (false, "Invalid EVM destination address. Expected 0x + 40 hex characters.", null, null);
 
                 // Derive the user's Base address (gas payer)
                 var userBaseAddress = ValidatorEthKeyService.DeriveBaseAddressFromAccount(ownerAddress);
                 if (string.IsNullOrEmpty(userBaseAddress))
-                    return (false, "Cannot derive Base address from your VFX account. Private key may be missing.", null);
+                    return (false, "Cannot derive Base address from your VFX account. Private key may be missing.", null, null);
 
                 // Check ETH balance for gas
                 var (ethOk, ethBal, ethMsg) = await BaseBridgeService.GetEthBalanceAsync(userBaseAddress);
                 if (!ethOk || ethBal <= 0)
-                    return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas. Fund it before bridging.", null);
+                    return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas. Fund it before bridging.", null, null);
 
                 // Create the VFX bridge lock transaction
                 var lockResult = await VBTCService.CreateBridgeLockTx(scUID, ownerAddress, amount, evmDestination);
                 if (!lockResult.Success)
-                    return (false, lockResult.TxHashOrError, null);
+                    return (false, lockResult.TxHashOrError, null, null);
 
                 var lockId = lockResult.LockId;
 
@@ -92,11 +92,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 BridgeLockRecord.Save(record);
 
                 // Fire and forget: background task to wait for confirmation, collect sigs, submit mint
+                var mintAfterLock = MintAfterLockForTests ?? WaitCollectAndMint;
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await WaitCollectAndMint(record, ownerAddress, userBaseAddress);
+                        await mintAfterLock(record, ownerAddress, userBaseAddress);
                     }
                     catch (Exception ex)
                     {
@@ -109,13 +110,16 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 return (true,
                     $"Bridge lock created (Lock ID: {lockId}). Waiting for VFX confirmation, then collecting validator signatures and minting on Base.",
-                    lockId);
+                    lockId, lockResult.TxHashOrError);
             }
             catch (Exception ex)
             {
-                return (false, $"Error: {ApiErrorText.For(ex)}", null);
+                return (false, $"Error: {ApiErrorText.For(ex)}", null, null);
             }
         }
+
+        /// <summary>Tests only: runs in place of the background wait, collection and mint that follows a lock.</summary>
+        internal static Func<BridgeLockRecord, string, string, Task>? MintAfterLockForTests;
 
         /// <summary>
         /// Background: wait for VFX lock confirmation → collect attestations → submit mintWithProof.
@@ -185,11 +189,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 () => SubmitMintWithProofAsUser(record, ownerAddress, userBaseAddress));
 
         /// <summary>
-        /// Collects a lock's signatures and submits its mint. When Base refuses the mint before anything is sent, the
-        /// signatures are collected afresh and it is submitted again, up to <see cref="MintAttempts"/> times: the
-        /// contract counts signatures against its signer lists as they are when the mint runs, so signatures collected
-        /// before a change of those lists, or in a form the contract does not read, are replaced by ones it counts.
-        /// Only after the last refusal is the lock marked failed.
+        /// Collects a lock's signatures and submits its mint. When Base refuses the mint before anything is sent, or the
+        /// sent mint reverts in a block, the signatures are collected afresh and it is submitted again, up to
+        /// <see cref="MintAttempts"/> times: the contract counts signatures against its signer lists as they are when the
+        /// mint runs, so signatures collected before a change of those lists, or in a form the contract does not read,
+        /// are replaced by ones it counts. Only after the last refusal or revert is the lock marked failed.
         /// </summary>
         internal static async Task CollectAndMint(BridgeLockRecord record, string tag,
             Func<Task<(Dictionary<string, string>? Signatures, int Required)>> collect, Func<Task<(MintSend Outcome, string? Reason)>> submit)
@@ -260,15 +264,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 LogUtility.Log($"[UserBridgeMint] {tag}Attestations ready for {lockId}: {signatures.Count}/{requiredSigs}", "UserBridgeMintService");
 
                 var (outcome, reason) = await submit();
-                if (outcome != MintSend.Refused) return;
-                // Refused because an earlier submission of this lock went through after all: it is minted.
+                if (outcome != MintSend.Refused && outcome != MintSend.Reverted) return;
+                // Refused or reverted because an earlier submission of this lock went through after all: it is minted.
                 if (await MintedAfterAll(lockId, tag)) return;
                 if (attempt >= MintAttempts)
                 {
                     BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed, errorMessage: $"Mint submission error: {reason}");
                     return;
                 }
-                LogUtility.Log($"[UserBridgeMint] {tag}Base refused the mint for {lockId} ({reason}); collecting signatures again ({attempt}/{MintAttempts}).", "UserBridgeMintService");
+                LogUtility.Log($"[UserBridgeMint] {tag}Base {(outcome == MintSend.Reverted ? "reverted" : "refused")} the mint for {lockId} ({reason}); collecting signatures again ({attempt}/{MintAttempts}).", "UserBridgeMintService");
                 await Task.Delay(MintRetryDelayMs);
             }
         }
@@ -652,7 +656,8 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 // Reverted because another submission of this lock was in a block first: it is minted.
                 if (await MintedAfterAll(lockId, "")) return (MintSend.Confirmed, null);
-                BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed, errorMessage: $"mintWithProof TX reverted: {txHash}");
+                // Otherwise the caller collects the signatures again, or marks the lock failed after its last attempt.
+                BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.ProofSubmitted, errorMessage: $"mintWithProof TX reverted: {txHash}");
                 LogUtility.Log($"[UserBridgeMint] mintWithProof REVERTED for lock {lockId}: {txHash}", "UserBridgeMintService");
                 return (MintSend.Reverted, $"mintWithProof TX reverted: {txHash}");
             }

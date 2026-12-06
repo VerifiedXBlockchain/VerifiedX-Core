@@ -29,6 +29,16 @@ namespace VerifiedXCore.Bitcoin.Services
         // Decompiling runs the contract code, so the parsed feature is cached per contract, keyed on its code digest.
         private static readonly ConcurrentDictionary<string, (string Digest, TokenizationV2Feature? Feature, string Name, string Description)> _cache = new();
 
+        /// <summary>
+        /// Whether the vault on chain under a UID is the one this node's wallet made under it: same owner, and the group key
+        /// of the wallet's own key ceremony. The key compared is the one the vault was created with, which a later re-key
+        /// does not change. A UID is not tied to whoever ran its first ceremony, so a vault found under it is checked.
+        /// </summary>
+        public static bool IsVaultOf(Vault vault, VBTCContractV2 local) =>
+            !string.IsNullOrEmpty(local.OwnerAddress) && string.Equals(vault.OwnerAddress, local.OwnerAddress, StringComparison.Ordinal)
+            && !string.IsNullOrEmpty(local.FrostGroupPublicKey)
+            && string.Equals(vault.Feature.FrostGroupPublicKey, local.FrostGroupPublicKey, StringComparison.OrdinalIgnoreCase);
+
         /// <summary>The on-chain vault, or null when the contract is not in the state trei or is not a vBTC V2 contract.</summary>
         public static Vault? GetVault(string? scUID) =>
             string.IsNullOrEmpty(scUID) ? null : FromState(SmartContractStateTrei.GetSmartContractState(scUID));

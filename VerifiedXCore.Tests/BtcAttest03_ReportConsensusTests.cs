@@ -10,6 +10,7 @@ using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 using VfxTx = VerifiedXCore.Models.Transaction;
 
@@ -94,6 +95,67 @@ namespace VerifiedXCore.Tests
             Assert.Equal(4, BtcAttestStore.SignerSet(0)!.Addresses.Count); // the earlier epoch's set is a record, not rewritten
         }
 
+        /// <summary>
+        /// #646: every eligible validator was a report signer, with no limit. Above about 1,200 a full report part and the
+        /// two thirds of signatures it needs no longer fit one transaction, and reporting stopped for good. From
+        /// SignerSetCapHeight the set holds at most MaxSignerSet; when more are eligible the seats are drawn by the VRF mix
+        /// of the block before the epoch, every eligible validator with the same chance. Below the cap nothing changes.
+        /// </summary>
+        [Fact]
+        public async Task AboveTheCap_TheSignerSetIsDrawnByTheChainsVrfMix_AndBelowTheHeightItIsEveryone()
+        {
+            var priorHeight = Globals.SignerSetCapHeight;
+            var priorCap = BtcAttestRules.MaxSignerSetOverride;
+            try
+            {
+                Globals.SignerSetCapHeight = H1 + 1;
+                BtcAttestRules.MaxSignerSetOverride = 3;
+                await Start();
+                Assert.Equal(4, BtcAttestStore.SignerSet(0)!.Addresses.Count);                 // epoch 0 is below the height
+
+                var next = H1 + BtcAttestRules.EpochBlocks;
+                var mix = string.Concat(Enumerable.Repeat("5e", 32));
+                BlockchainData.GetBlocks().InsertSafe(new VerifiedXCore.Models.Block { Height = next - 1, Hash = $"h{next - 1}", VrfMix = mix, Transactions = new List<VfxTx>() });
+                await Apply(next);
+
+                string Rank(string address) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(mix + "|" + address)));
+                var drawn = Signers.Select(v => v.Address).OrderBy(Rank, StringComparer.Ordinal).Take(3).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                Assert.Equal(drawn, BtcAttestStore.SignerSet(1)!.Addresses);
+                Assert.Equal(drawn, BtcAttestApply.DrawSeats(Signers.Select(v => v.Address).Reverse().ToList(), 3, mix)); // whatever order they come in
+                Assert.Equal(3, BtcAttestRules.RequiredSignatures(3));
+            }
+            finally
+            {
+                Globals.SignerSetCapHeight = priorHeight;
+                BtcAttestRules.MaxSignerSetOverride = priorCap;
+            }
+        }
+
+        /// <summary>
+        /// The cap is what keeps a report mineable: a part as large as a report can carry (500 headers, the largest coinbase
+        /// proof, the largest event) signed by every member of a full set still fits the report transaction's size cap.
+        /// </summary>
+        [Fact]
+        public void APartAsLargeAsItGets_SignedByAFullSet_FitsOneTransaction()
+        {
+            var signature = Sign(Signers[0], new BtcReport { BlockHeight = 1 });
+            var report = new BtcReport
+            {
+                BlockHeight = 900_000, BlockHash = new string('a', 64), SignerEpoch = 9,
+                Headers = Enumerable.Range(0, BtcAttestRules.MaxHeaders).Select(_ => new string('b', 160)).ToList(),
+                CoinbaseTxHex = new string('c', BtcAttestRules.MaxCoinbaseProofBytes * 2),
+                CoinbaseBranch = Enumerable.Range(0, 24).Select(_ => new string('d', 64)).ToList(),
+                Events = new List<BtcReportEvent> { new() { Position = 1, TxHex = new string('e', BtcTxInclusion.MaxTxBytes * 2), Branch = Enumerable.Range(0, 24).Select(_ => new string('f', 64)).ToList() } },
+                Signatures = Enumerable.Range(0, BtcAttestRules.MaxSignerSet).Select(i => new BtcReportSignature { ValidatorAddress = Signers[i % Signers.Count].Address, Signature = signature.Signature }).ToList(),
+            };
+            var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_REPORT, report.ToCanonicalJson());
+            Assert.True(TransactionValidatorService.VerifyTXSize(tx, BtcAttestRules.MaxReportTxBytes),
+                $"{System.Text.Encoding.UTF8.GetByteCount(Newtonsoft.Json.JsonConvert.SerializeObject(tx))} bytes");
+            // Twice as many signers would not fit: the cap, not the room, is what held it.
+            report.Signatures = Enumerable.Range(0, 2 * BtcAttestRules.MaxSignerSet).Select(i => new BtcReportSignature { ValidatorAddress = Signers[i % Signers.Count].Address, Signature = signature.Signature }).ToList();
+            Assert.False(TransactionValidatorService.VerifyTXSize(BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_REPORT, report.ToCanonicalJson()), BtcAttestRules.MaxReportTxBytes));
+        }
+
         [Fact]
         public async Task BeforeTheRecordingHeight_AReportIsRefused()
         {
@@ -108,6 +170,179 @@ namespace VerifiedXCore.Tests
         }
 
         // ── Deposits and spends ─────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Bitcoin Core refuses a header below version 4 and one timed more than two hours ahead of its clock. The header
+        /// rules a report is judged by left both out, so signers with some hashpower could time headers ahead before a
+        /// retarget. From BtcHeaderLimitsHeight a report's headers meet both, the time read against the report
+        /// transaction's own time; below the height they are judged as before.
+        /// </summary>
+        [Fact]
+        public async Task AHeaderBelowVersion4_IsRefused_FromItsHeight()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            _btc.Version = 3;
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.Version = 0x20000000;
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                await Refused(Signed(Forward(at)), H1 + 2, $"header at {at} has version 3; Bitcoin requires 4 or more");
+                Assert.False((await TransactionValidatorService.VerifyTX(Signed(Forward(at)))).Item1);
+                Globals.BtcHeaderLimitsHeight = H1 + 3;
+                await Accepted(Signed(Forward(at)), H1 + 2);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
+        /// <summary>With the rule in force, an honest report (headers of version 4 and up, timed before it) is accepted.</summary>
+        [Fact]
+        public async Task WithTheHeaderLimitsInForce_AnHonestReportIsAccepted()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                var tx = Signed(Forward(at));
+                await Accepted(tx, H1 + 2);
+                Assert.True((await TransactionValidatorService.VerifyTX(tx)).Item1);
+                await Apply(H1 + 2, tx);
+                Assert.Equal(50_000, BtcAttestStore.Total(vault.Uid).HeldSats);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
+        /// <summary>The two limits at their edges: version 4 is taken and 3 is not; two hours after the report's time is taken, a second more is not.</summary>
+        [Fact]
+        public void TheHeaderLimits_AtTheirEdges()
+        {
+            var header = _btc.Header(_btc.Tip);
+            Assert.True(header.Version >= BtcChainRules.MinVersion);
+            Assert.Null(BtcChainRules.LimitsRefusal(header, _btc.Tip, header.Time - VerifiedXCore.Bitcoin.Attestation.Net.BtcHeaderChain.MaxFutureSeconds));
+            Assert.Contains("more than two hours after", BtcChainRules.LimitsRefusal(header, _btc.Tip, header.Time - VerifiedXCore.Bitcoin.Attestation.Net.BtcHeaderChain.MaxFutureSeconds - 1));
+
+            _btc.Version = 4;
+            _btc.MineEmpty(1);
+            Assert.Null(BtcChainRules.LimitsRefusal(_btc.Header(_btc.Tip), _btc.Tip, _btc.Header(_btc.Tip).Time));
+            _btc.Version = 3;
+            _btc.MineEmpty(1);
+            Assert.Contains("has version 3", BtcChainRules.LimitsRefusal(_btc.Header(_btc.Tip), _btc.Tip, _btc.Header(_btc.Tip).Time));
+        }
+
+        [Fact]
+        public async Task AHeaderTimedMoreThanTwoHoursAfterTheReport_IsRefused_FromItsHeight()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.Skip((uint)(VerifiedXCore.Utilities.TimeUtil.GetTime() - _btc.Header(at).Time) + 3 * 3600); // the next headers are timed three hours from now
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var prior = Globals.BtcHeaderLimitsHeight;
+            try
+            {
+                Globals.BtcHeaderLimitsHeight = H1 + 2;
+                await Refused(Signed(Forward(at)), H1 + 2, "more than two hours after the report's own time");
+                Globals.BtcHeaderLimitsHeight = H1 + 3;
+                await Accepted(Signed(Forward(at)), H1 + 2);
+            }
+            finally { Globals.BtcHeaderLimitsHeight = prior; }
+        }
+
+        /// <summary>
+        /// A report proves a transaction is in a buried block, not that the block is valid. A block with real work and a
+        /// transaction Bitcoin refuses on its own could pay a vault any amount, and the vault's total could pass what a
+        /// long holds. From BtcTxMoneyRangeHeight a reported transaction must pass Bitcoin's own transaction rules, and no
+        /// vault may hold more than 21 million BTC; the light client does not hold such a block, so it is never reported.
+        /// </summary>
+        [Fact]
+        public async Task ATransactionBitcoinRefusesOnItsOwn_CreditsNothing_AndNoVaultHoldsMoreThanCanExist()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var prior = Globals.BtcTxMoneyRangeHeight;
+            try
+            {
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+                var tooMuch = _btc.Mine(Pay(vault.Script, BtcTxRules.MaxMoney + 1));
+                var together = _btc.Mine(Pay(null, (vault.Script, BtcTxRules.MaxMoney), (Elsewhere(), 1)));
+                var spentTwice = new OutPoint(new uint256(RandomUtils.GetBytes(32)), 0);
+                var twice = _btc.Mine(Pay(new[] { spentTwice, spentTwice }, (vault.Script, 50_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+
+                await Refused(Signed(Forward(tooMuch)), H1 + 2, "is not valid Bitcoin: an output pays more than");
+                await Refused(Signed(Forward(together)), H1 + 2, "is not valid Bitcoin: the outputs together pay more than");
+                await Refused(Signed(Forward(twice)), H1 + 2, "is not valid Bitcoin: the transaction spends one coin twice");
+                Assert.False((await TransactionValidatorService.VerifyTX(Signed(Forward(tooMuch)))).Item1);
+                // The light client does not hold these blocks, so no validator builds their reports.
+                foreach (var block in new[] { tooMuch, together, twice })
+                    Assert.Contains("is not valid Bitcoin", VerifiedXCore.Bitcoin.Attestation.Net.BtcBlockCheck.Verify(_btc.Block(block), _btc.Header(block), Network.Main));
+                Assert.Equal(0, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                // Below the height, judged as before: the amount was credited as it came.
+                Globals.BtcTxMoneyRangeHeight = H1 + 3;
+                await Accepted(Signed(Forward(tooMuch)), H1 + 2);
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+
+                // Every coin within the rules, but together more than can exist in one vault.
+                var allTx = Pay(vault.Script, BtcTxRules.MaxMoney);
+                var all = _btc.Mine(allTx);
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 2, Signed(Forward(all)));
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+                var oneMore = _btc.Mine(Pay(vault.Script, 1));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Refused(Signed(Forward(oneMore)), H1 + 3, $"would hold more than {BtcTxRules.MaxMoney} satoshis");
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                // What it holds is followed through the report: spending all of it and paying the change back counts once.
+                var toItself = _btc.Mine(Pay(new[] { new OutPoint(allTx.GetHash(), 0) }, (vault.Script, BtcTxRules.MaxMoney - 1_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Accepted(Signed(Forward(toItself)), H1 + 3);
+            }
+            finally { Globals.BtcTxMoneyRangeHeight = prior; }
+        }
+
+        /// <summary>
+        /// A coin frozen by a spend too large to carry already counts for nothing in what its vault holds. A transaction
+        /// spending it again (in a block Bitcoin refuses) and paying the vault frees no room: the bound follows each coin as
+        /// applying does, and does not take the frozen coin off a second time.
+        /// </summary>
+        [Fact]
+        public async Task SpendingAFrozenCoinAgain_FreesNoRoomUnderTheBound()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var prior = Globals.BtcTxMoneyRangeHeight;
+            try
+            {
+                Globals.BtcTxMoneyRangeHeight = H1 + 2;
+                var coin = Pay(vault.Script, 1_000_000);
+                var at = _btc.Mine(coin);
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 2, Signed(Forward(at)));
+                var tooLarge = _btc.Mine(Pay(new[] { new OutPoint(coin.GetHash(), 0) }, Enumerable.Range(0, 3_300).Select(_ => (Elsewhere(), 1_000L)).ToArray()));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 3, Signed(Forward(tooLarge)));
+                Assert.Equal(VaultCoinStatus.Frozen, BtcAttestStore.Coin(Outpoint(coin, 0))!.Status);
+                var full = _btc.Mine(Pay(vault.Script, BtcTxRules.MaxMoney));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Apply(H1 + 4, Signed(Forward(full)));
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+
+                var again = _btc.Mine(Pay(new[] { new OutPoint(coin.GetHash(), 0) }, (vault.Script, 1_000_000)));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                await Refused(Signed(Forward(again)), H1 + 5, $"would hold more than {BtcTxRules.MaxMoney} satoshis");
+                Assert.Equal(BtcTxRules.MaxMoney, BtcAttestStore.Total(vault.Uid).HeldSats);
+            }
+            finally { Globals.BtcTxMoneyRangeHeight = prior; }
+        }
 
         [Fact]
         public async Task ADeposit_IsCounted_OnceItsBlockIsProvenAndBuried()
@@ -440,12 +675,14 @@ namespace VerifiedXCore.Tests
                 Assert.NotNull(pool.FindOne(x => x.Hash == held.Hash));
             }
 
-            // The earlier copy spelled as a block carries it is still the one the mempool keeps.
+            // Spelled as a block carries it, the earlier copy is still a copy of the held report: the held one stays.
             var earlier = Signed(Forward(at));
             earlier.Timestamp = held.Timestamp - 1;
             earlier.Build();
-            Assert.True((await TransactionValidatorService.VerifyTX(earlier)).Item1);
-            Assert.Null(pool.FindOne(x => x.Hash == held.Hash));
+            var (earlierOk, earlierWhy) = await TransactionValidatorService.VerifyTX(earlier);
+            Assert.False(earlierOk);
+            Assert.Contains("already in the mempool", earlierWhy);
+            Assert.NotNull(pool.FindOne(x => x.Hash == held.Hash));
         }
 
         [Fact]
@@ -472,8 +709,9 @@ namespace VerifiedXCore.Tests
                 pool.InsertSafe(tx);
             }
 
-            // One copy per report in the mempool: the earliest. A later copy is not admitted while it is there, with
-            // other signatures or not; block validation does not read the mempool and accepts any valid copy.
+            // One copy per report in the mempool: the first it took. Any other copy is refused before its signatures are
+            // checked, later or earlier, with other signatures or not; block validation does not read the mempool and
+            // accepts any valid copy.
             var (admitted, why) = await TransactionValidatorService.VerifyTX(second);
             Assert.False(admitted);
             Assert.Contains("already in the mempool", why);
@@ -481,37 +719,35 @@ namespace VerifiedXCore.Tests
             otherSigners.Timestamp = second.Timestamp;
             otherSigners.Build();
             Assert.False((await TransactionValidatorService.VerifyTX(otherSigners)).Item1);
-            pool.InsertSafe(otherSigners);
-            Assert.True((await TransactionValidatorService.VerifyTX(first)).Item1);
-            // A copy at the held one's timestamp that sorts before it by hash is refused before its signatures are checked:
-            // anyone could make such variants from the gossiped signatures, each a full check (fourth review, round 6).
-            // The copy held is the one that sorts last, so that every other copy at its timestamp sorts before it.
+            // An earlier copy no longer takes the held one's place: anyone could re-wrap a pending report a second
+            // earlier each time and have every copy verified.
+            for (var earlierBy = 1; earlierBy <= 3; earlierBy++)
+            {
+                var earlier = Tx(report);
+                earlier.Timestamp = first.Timestamp - earlierBy;
+                earlier.Build();
+                var (earlierOk, earlierWhy) = await TransactionValidatorService.VerifyTX(earlier);
+                Assert.False(earlierOk);
+                Assert.Contains("already in the mempool", earlierWhy);
+            }
+            // Nor does a copy at the held one's timestamp, whatever its hash.
             var variants = Signers.Select((_, i) => Signers.Where((_, j) => j != i))
                 .Select(subset => { var t = Signed(Forward(at), subset); t.Timestamp = first.Timestamp; t.Build(); return t; })
-                .Append(first).GroupBy(t => t.Hash).Select(g => g.First()).ToList();
-            Assert.True(variants.Count > 1);
-            var held = variants.OrderByDescending(t => t.Hash, StringComparer.Ordinal).First();
-            if (held.Hash != first.Hash)
-            {
-                pool.DeleteMany(x => x.Hash == first.Hash);
-                held.TransactionRating = await TransactionRatingService.GetTransactionRating(held);
-                pool.InsertSafe(held);
-            }
-            foreach (var tie in variants.Where(t => t.Hash != held.Hash))
+                .Where(t => t.Hash != first.Hash).ToList();
+            Assert.NotEmpty(variants);
+            foreach (var tie in variants)
             {
                 var (tieOk, tieWhy) = await TransactionValidatorService.VerifyTX(tie);
                 Assert.False(tieOk);
                 Assert.Contains("already in the mempool", tieWhy);
             }
-            if (held.Hash != first.Hash)
-            {
-                pool.DeleteMany(x => x.Hash == held.Hash);
-                pool.InsertSafe(first);
-            }
-            // Admitting the earliest takes the later copies of the same report out of the mempool (they used to pile up).
-            Assert.Null(pool.FindOne(x => x.Hash == second.Hash));
-            Assert.Null(pool.FindOne(x => x.Hash == otherSigners.Hash));
             Assert.NotNull(pool.FindOne(x => x.Hash == first.Hash));
+            // A held copy without enough signers holds nothing out, and admitting a good copy takes it out.
+            pool.DeleteMany(x => x.Hash == first.Hash || x.Hash == second.Hash);
+            Assert.True((await TransactionValidatorService.VerifyTX(first)).Item1);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(first, pool, out var firstWhy), firstWhy);
+            Assert.Null(pool.FindOne(x => x.Hash == unsigned.Hash));
+            Assert.Null(pool.FindOne(x => x.Hash == second.Hash));
             await Accepted(second, H1 + 2);
 
             // A copy enters a mempool only while it is fresh: one timed at the far edge of what is still accepted would
@@ -528,8 +764,7 @@ namespace VerifiedXCore.Tests
 
             var chosen = await TransactionData.ProcessTxPool();
             Assert.Equal(first.Hash, Assert.Single(chosen).Hash);
-            Assert.Null(pool.FindOne(x => x.Hash == unsigned.Hash)); // never valid: deleted
-            Assert.Null(pool.FindOne(x => x.Hash == second.Hash));   // the later copy: deleted
+            Assert.Null(pool.FindOne(x => x.Hash == second.Hash));
             Assert.NotNull(pool.FindOne(x => x.Hash == first.Hash));
 
             await Apply(H1 + 2, chosen.ToArray());
@@ -538,6 +773,123 @@ namespace VerifiedXCore.Tests
             // The report is in: what is left of it in the mempool can no longer be mined and goes.
             Assert.Empty(await TransactionData.ProcessTxPool());
             Assert.Empty(pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT));
+        }
+
+        /// <summary>
+        /// Two copies of one report that both passed verification before either was inserted (they arrived together): the
+        /// insert takes the first and refuses the second, on a peer's path and on this node's own, and the first stays.
+        /// </summary>
+        [Fact]
+        public async Task TwoCopiesVerifiedTogether_TheMempoolTakesTheFirstOnly()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(3);
+            var report = Forward(at);
+            var first = Signed(report);
+            var second = Tx(report);
+            second.Timestamp += 1;
+            second.Build();
+            var third = Tx(report);
+            third.Timestamp += 2;
+            third.Build();
+            foreach (var tx in new[] { first, second, third })
+            {
+                tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx); // none held yet: each passes
+                Assert.True(ok, why);
+            }
+
+            var pool = TransactionData.GetPool();
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(first, pool, out var firstWhy), firstWhy);
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(second, pool, out var secondWhy));
+            Assert.Contains("already in the mempool", secondWhy);
+            Assert.False(await TransactionData.AddToPool(third));
+
+            Assert.Equal(first.Hash, Assert.Single(pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT)).Hash);
+        }
+
+        /// <summary>
+        /// At admission a report carries its signatures as builders write them: each in its one spelling, and no more
+        /// than its epoch's quorum. Before the canonical-signature height other spellings verify, so anyone could
+        /// lengthen a pending report without touching its hash. What a block may carry is unchanged.
+        /// </summary>
+        [Fact]
+        public async Task ACopyWithASignatureRespelled_OrMoreThanTheQuorum_IsNotAdmitted_ButABlockMayCarryIt()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(3);
+            Assert.True(H1 + 2 < Globals.CanonicalSignatureHeight);
+
+            var respelledReport = Forward(at);
+            respelledReport.Signatures = Signers.Take(3).Select(v => Sign(v, respelledReport)).ToList();
+            var halves = respelledReport.Signatures[0].Signature.Split('.', 2);
+            respelledReport.Signatures[0].Signature = halves[0].Insert(8, " ") + "." + halves[1];
+            var respelled = Tx(respelledReport);
+            await Accepted(respelled, H1 + 2); // the spelling still verifies below the canonical-signature height
+            var (respelledOk, respelledWhy) = await TransactionValidatorService.VerifyTX(respelled);
+            Assert.False(respelledOk);
+            Assert.Contains("not in its one spelling", respelledWhy);
+
+            var everySigner = Signed(Forward(at), Signers);
+            await Accepted(everySigner, H1 + 2);
+            var (everyOk, everyWhy) = await TransactionValidatorService.VerifyTX(everySigner);
+            Assert.False(everyOk);
+            Assert.Contains("more signatures than its epoch's quorum", everyWhy);
+
+            // What a builder makes is admitted.
+            var (quorumOk, quorumWhy) = await TransactionValidatorService.VerifyTX(Signed(Forward(at), Signers.Take(3)));
+            Assert.True(quorumOk, quorumWhy);
+
+            // Nor does a validator keep a respelled signature from gossip: the builder assembles what is held, and a
+            // respelled copy taken first would keep the real one out.
+            var hash = Forward(at).Hash();
+            BtcReportSignatures.Clear();
+            BtcReportSignatures.NotePlanned(hash);
+            var real = Sign(Signers[0], Forward(at)).Signature;
+            var parts = real.Split('.', 2);
+            foreach (var respelling in new[] { parts[0].Insert(8, " ") + "." + parts[1], parts[0] + ".1" + parts[1] })
+            {
+                Assert.True(SignatureService.VerifySignature(Signers[0].Address, BtcReport.SigningMessage(hash), respelling)); // below the height it verifies
+                var (heldOk, heldWhy) = BtcReportSignatures.Accept(hash, 0, Signers[0].Address, respelling, Globals.LastBlock.Height);
+                Assert.False(heldOk);
+                Assert.Contains("one spelling", heldWhy);
+            }
+            Assert.True(BtcReportSignatures.Accept(hash, 0, Signers[0].Address, real, Globals.LastBlock.Height).Ok);
+            Assert.Equal(real, Assert.Single(BtcReportSignatures.For(hash, 0)).Signature);
+            BtcReportSignatures.Clear();
+        }
+
+        /// <summary>
+        /// A report's transaction is measured at admission as a block carries it, with its height: one admitted just
+        /// under the cap as received was over it in the producer's block, and every validator refused that block.
+        /// </summary>
+        [Fact]
+        public async Task AReportTransaction_IsMeasuredAtAdmission_AsABlockCarriesIt()
+        {
+            await Start();
+            VfxTx Sized(int dataChars) => BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_REPORT, new string('x', dataChars));
+            int Received(VfxTx tx) => JsonConvert.SerializeObject(tx).Length;
+            var chars = 1000;
+            var tx = Sized(chars);
+            tx = Sized(chars + BtcAttestRules.MaxReportTxBytes - Received(tx));
+            Assert.Equal(BtcAttestRules.MaxReportTxBytes, Received(tx));
+            Assert.True(JsonConvert.SerializeObject(TransactionValidatorService.AsCarriedInABlock(tx)).Length > BtcAttestRules.MaxReportTxBytes);
+
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.False(ok);
+            Assert.Contains("too large", why);
+
+            // One that fits in a block is judged on: it is refused for what it says, not for its size.
+            int Carried(VfxTx t) => JsonConvert.SerializeObject(TransactionValidatorService.AsCarriedInABlock(t)).Length;
+            var fits = Sized(chars + BtcAttestRules.MaxReportTxBytes - Carried(Sized(chars)));
+            Assert.Equal(BtcAttestRules.MaxReportTxBytes, Carried(fits));
+            var (fitsOk, fitsWhy) = await TransactionValidatorService.VerifyTX(fits);
+            Assert.False(fitsOk);
+            Assert.DoesNotContain("too large", fitsWhy);
         }
 
         [Fact]

@@ -40,6 +40,7 @@ namespace VerifiedXCore.Tests
             Globals.BitcoinCheckpointHeightMainnet = Checkpoint;
             Globals.BitcoinCheckpointHeadersMainnet = string.Concat(_btc.HeaderHexes(Checkpoint - 11, Checkpoint));
             BtcReportSignatures.Clear();
+            BtcReportSignatureBudget.Clear();
             BtcReportService.SubmitWaitOverride = TimeSpan.Zero;
             // Each validator's key is in its own wallet; here they share one process, so one wallet holds them all.
             foreach (var v in Signers.Append(Unfunded))
@@ -49,6 +50,9 @@ namespace VerifiedXCore.Tests
         public override void Dispose()
         {
             BtcReportSignatures.Clear();
+            BtcReportSignatureBudget.Clear();
+            BtcReportSignatureBudget.NowMs = () => Environment.TickCount64;
+            BtcReportSignatureBudget.RegisteredIpForTests = null;
             BtcReportService.SubmitWaitOverride = null;
             Globals.ValidatorAddress = _priorValidator;
             base.Dispose();
@@ -120,13 +124,91 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A signer's old signatures cannot push its signature for the report in hand out of the store. They are public
-        /// once mined, valid for ever for their hash, and can be offered under any epoch: 32 of them used to fill the
-        /// signer's place, and the report this node was collecting for lost that signer (second path audit, 14 October
-        /// 2026). What this node has planned is kept; the rest queues as before.
+        /// #655: from SignerEndorsementHeight a signer's heartbeat carries its signature over the report it signed last, an
+        /// endorsement the chain takes from it; before the height the heartbeat is as it always was.
         /// </summary>
         [Fact]
-        public async Task ReplayedOldSignatures_DoNotPushOutTheSignatureForAReportThisNodePlanned()
+        public async Task ASignersHeartbeat_EndorsesTheReportItSignedLast_FromTheHeight()
+        {
+            var prior = Globals.SignerEndorsementHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                _btc.Mine(Pay(vault.Script, 150_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                BtcReportService.ForgetEndorsementForTests();
+                BtcReportService.SubmitWaitOverride = TimeSpan.FromHours(1);
+                await StepAs(Signers[1], new View(_btc));
+                var signed = BtcReportService.LatestEndorsement!;
+                Assert.Equal(BtcReportSignatures.For(signed.ReportHash, signed.Epoch).Single(s => s.ValidatorAddress == Signers[1].Address).Signature, signed.Signature);
+
+                Globals.SignerEndorsementHeight = long.MaxValue;
+                Assert.DoesNotContain(BtcSignerAttendance.HeartbeatField, VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = Signers[1].Address }, Tip + 1));
+                Globals.SignerEndorsementHeight = 1;
+                var data = VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = Signers[1].Address }, Tip + 1);
+                Assert.True(BtcSignerAttendance.TryRead(data, Tip + 1, out var carried));
+                Assert.Equal(signed.ReportHash, carried.ReportHash);
+                Assert.Null(BtcSignerAttendance.Refusal(Signers[1].Address, carried, Tip + 1));
+            }
+            finally { Globals.SignerEndorsementHeight = prior; }
+        }
+
+        /// <summary>
+        /// #655: a report carries only the quorum's signatures (a mempool rule keeps copies from being padded), so the chain
+        /// does not show which other members signed. Each validator receives every signature that is exchanged, and its
+        /// report status now names, for each report it offers, the members it has no signature from: a seat that never
+        /// signs shows there report after report.
+        /// </summary>
+        [Fact]
+        public async Task TheReportStatus_NamesTheMembersThatHaveNotSigned()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            _btc.Mine(Pay(vault.Script, 150_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var view = new View(_btc);
+
+            BtcReportService.SubmitWaitOverride = TimeSpan.FromHours(1);
+            await StepAs(Signers[0], view);
+            await StepAs(Signers[2], view);
+            var offered = JObject.FromObject(Assert.Single(BtcReportService.Status.Offered));
+            Assert.Equal(new[] { Signers[1].Address, Signers[3].Address }.OrderBy(a => a, StringComparer.Ordinal), offered["NotSignedBy"]!.ToObject<List<string>>());
+            Assert.Equal(2, (int)offered["Signatures"]!);
+        }
+
+        /// <summary>
+        /// #655: a signer whose Bitcoin view has stopped gives nothing to the two thirds its seat counts toward, and
+        /// nothing said so. Its operator is now told in the report status (and the error log); a validator not in the
+        /// set, or one whose view is level with the chain's, is not.
+        /// </summary>
+        [Fact]
+        public async Task ASignerWhoseBitcoinViewIsBehindTheChains_IsToldSo()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 150_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            await Apply(Tip + 1, Signed(Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(at), at, _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, _btc.Tip), BtcAttestRules.EpochOf(Tip + 1)))));
+            var attested = BtcAttestStore.GetMeta()!.TipHeight;
+            var behind = new View(_btc.ForkAfter(attested - 2));
+
+            await StepAs(Signers[1], behind);
+            Assert.Contains("is behind the chain's", BtcReportService.Status.SignerWarning);
+            await StepAs(Unfunded, behind);                                                // registered, but not a signer
+            Assert.Null(BtcReportService.Status.SignerWarning);
+            await StepAs(Signers[1], new View(_btc));
+            Assert.Null(BtcReportService.Status.SignerWarning);
+        }
+
+        /// <summary>
+        /// Only signatures for reports this node has planned are checked and kept. A signature for any other hash is of
+        /// no use to it and costs a check, and old signatures (public once mined, valid for ever for their hash) used to
+        /// take the place of the ones for the report in hand. A report planned after its signature arrived takes it when
+        /// it comes again (every signer asks the signers it lacks).
+        /// </summary>
+        [Fact]
+        public async Task ASignatureForAReportThisNodeHasNotPlanned_IsRefusedUnchecked()
         {
             await Start();
             string Sig(V v, string h) => SignatureService.CreateSignature(BtcReport.SigningMessage(h), v.Key, v.Pub);
@@ -135,23 +217,273 @@ namespace VerifiedXCore.Tests
             var notPlanned = new string('b', 64);
             BtcReportSignatures.NotePlanned(planned);
             Assert.True(BtcReportSignatures.Accept(planned, 0, Signers[0].Address, Sig(Signers[0], planned), Tip).Ok);
-            Assert.True(BtcReportSignatures.Accept(notPlanned, 0, Signers[0].Address, Sig(Signers[0], notPlanned), Tip).Ok);
 
-            for (var i = 0; i < BtcReportSignatures.MaxReportsPerSigner + 8; i++)
-                Assert.True(BtcReportSignatures.Accept(Hash(i), 0, Signers[0].Address, Sig(Signers[0], Hash(i)), Tip).Ok);
+            var checks = 0;
+            bool Count() { checks++; return true; }
+            var (ok, why) = BtcReportSignatures.Accept(notPlanned, 0, Signers[0].Address, Sig(Signers[0], notPlanned), Tip, mayCheck: Count);
+            Assert.False(ok);
+            Assert.Equal(BtcReportSignatures.NotPlannedReason, why);
+            for (var i = 0; i < 40; i++)
+                Assert.False(BtcReportSignatures.Accept(Hash(i), 0, Signers[0].Address, Sig(Signers[0], Hash(i)), Tip, mayCheck: Count).Ok);
+            Assert.Equal(0, checks);
+            Assert.Single(BtcReportSignatures.For(planned, 0));
+            Assert.Empty(BtcReportSignatures.For(notPlanned, 0));
 
-            Assert.Single(BtcReportSignatures.For(planned, 0));       // kept
-            Assert.Empty(BtcReportSignatures.For(notPlanned, 0));     // the oldest of the rest: dropped, as before
-            Assert.Empty(BtcReportSignatures.For(Hash(0), 0));
-            Assert.Single(BtcReportSignatures.For(Hash(BtcReportSignatures.MaxReportsPerSigner + 7), 0));
-
-            // A report planned after its signature arrived is kept from then on.
             var early = new string('d', 64);
-            Assert.True(BtcReportSignatures.Accept(early, 0, Signers[1].Address, Sig(Signers[1], early), Tip).Ok);
+            Assert.False(BtcReportSignatures.Accept(early, 0, Signers[1].Address, Sig(Signers[1], early), Tip).Ok);
             BtcReportSignatures.NotePlanned(early);
-            for (var i = 0; i < BtcReportSignatures.MaxReportsPerSigner + 8; i++)
-                Assert.True(BtcReportSignatures.Accept(Hash(100 + i), 0, Signers[1].Address, Sig(Signers[1], Hash(100 + i)), Tip).Ok);
+            Assert.True(BtcReportSignatures.Accept(early, 0, Signers[1].Address, Sig(Signers[1], early), Tip).Ok);
             Assert.Single(BtcReportSignatures.For(early, 0));
+        }
+
+        /// <summary>An invalid signature sent again is refused without a second check; the member's real one is still taken.</summary>
+        [Fact]
+        public async Task AnInvalidSignatureSentAgain_IsNotCheckedAgain_AndDoesNotShutOutTheRealOne()
+        {
+            await Start();
+            var hash = new string('a', 64);
+            BtcReportSignatures.NotePlanned(hash);
+            var junk = SignatureService.CreateSignature(BtcReport.SigningMessage(new string('b', 64)), Signers[0].Key, Signers[0].Pub);
+            var checks = 0;
+            bool Count() { checks++; return true; }
+            for (var i = 0; i < 10; i++)
+                Assert.Equal(BtcReportSignatures.NotValidReason, BtcReportSignatures.Accept(hash, 0, Signers[0].Address, junk, Tip, mayCheck: Count).Why);
+            Assert.Equal(1, checks);
+
+            var real = SignatureService.CreateSignature(BtcReport.SigningMessage(hash), Signers[0].Key, Signers[0].Pub);
+            Assert.True(BtcReportSignatures.Accept(hash, 0, Signers[0].Address, real, Tip, mayCheck: Count).Ok);
+            Assert.Equal(2, checks);
+        }
+
+        /// <summary>
+        /// The signature route needs no authentication, so each source may have only so many signatures checked a minute;
+        /// past that its signatures are refused unchecked until the minute is over.
+        /// </summary>
+        [Fact]
+        public async Task TheSignatureRoute_ChecksOnlySoManySignaturesASourceSendsAMinute()
+        {
+            await Start();
+            var now = 1_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            var hash = new string('d', 64);
+            BtcReportSignatures.NotePlanned(hash);
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            async Task<JObject> Post(V v, string signedHash)
+            {
+                var body = JsonConvert.SerializeObject(new BtcReportSignatureMessage
+                {
+                    ReportHash = hash, SignerEpoch = 0, ValidatorAddress = v.Address,
+                    Signature = SignatureService.CreateSignature(BtcReport.SigningMessage(signedHash), v.Key, v.Pub),
+                });
+                var r = await client.PostAsync("/frost/btcreport/signature", new StringContent(body, Encoding.UTF8, "application/json"));
+                return JObject.Parse(await r.Content.ReadAsStringAsync());
+            }
+
+            for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                Assert.Equal(BtcReportSignatures.NotValidReason, (await Post(Signers[0], i.ToString("x").PadLeft(64, 'e'))).Value<string>("Message"));
+            var refused = await Post(Signers[1], hash); // valid, but past the budget: not checked
+            Assert.False(refused.Value<bool>("Success"));
+            Assert.Equal(BtcReportSignatures.NoBudgetReason, refused.Value<string>("Message"));
+            Assert.Empty(BtcReportSignatures.For(hash, 0));
+
+            now += 60_000;
+            Assert.True((await Post(Signers[1], hash)).Value<bool>("Success"));
+            Assert.Single(BtcReportSignatures.For(hash, 0));
+        }
+
+        private static JObject Handle(string hash, V signer, string signedHash, string caller) =>
+            JObject.FromObject(BtcReportService.HandleSignature(new BtcReportSignatureMessage
+            {
+                ReportHash = hash, SignerEpoch = 0, ValidatorAddress = signer.Address,
+                Signature = SignatureService.CreateSignature(BtcReport.SigningMessage(signedHash), signer.Key, signer.Pub),
+            }, IPAddress.Parse(caller)));
+
+        /// <summary>
+        /// A budget per source is no bound for a party with many addresses
+        /// (one IPv6 /48 holds 65,536 /64s). Callers that are not the named member at its registered address share one
+        /// budget, so new addresses buy no more checks; a member posting from its own address keeps its budget.
+        /// </summary>
+        [Fact]
+        public async Task TheSignatureRoute_CallersFromManyAddresses_ShareOneBudget_AndAMemberAtItsAddressKeepsItsOwn()
+        {
+            await Start();
+            var now = 7_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            var hash = new string('d', 64);
+            BtcReportSignatures.NotePlanned(hash);
+
+            // Every post from a fresh /64 of one /48, each well inside its own source budget.
+            for (var i = 0; i < BtcReportSignatureBudget.ChecksAMinuteFromOthers; i++)
+                Assert.Equal(BtcReportSignatures.NotValidReason, Handle(hash, Signers[0], i.ToString("x").PadLeft(64, 'e'), $"2001:db8:aaaa:{i:x}::1").Value<string>("Message"));
+            var fresh = Handle(hash, Signers[0], "abcd".PadLeft(64, 'e'), "2001:db8:aaaa:ffff::1");
+            Assert.Equal(BtcReportSignatures.NoBudgetReason, fresh.Value<string>("Message"));
+            // A valid signature from an address no member is registered at waits for the next minute too.
+            Assert.Equal(BtcReportSignatures.NoBudgetReason, Handle(hash, Signers[1], hash, "198.51.100.7").Value<string>("Message"));
+
+            // The named member at the address it is registered at (10.0.0.1 in the registry) is still checked.
+            var member = Handle(hash, Signers[1], hash, "10.0.0.1");
+            Assert.True(member.Value<bool>("Success"), member.Value<string>("Message"));
+            Assert.Single(BtcReportSignatures.For(hash, 0));
+
+            now += 60_000;
+            Assert.True(Handle(hash, Signers[2], hash, "198.51.100.7").Value<bool>("Success"));
+        }
+
+        /// <summary>The members' registered addresses are read from the registry once per tip, however many posts ask.</summary>
+        [Fact]
+        public async Task TheSignatureRoute_ReadsTheMembersAddressesOncePerTip()
+        {
+            await Start();
+            var now = 11_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            var hash = new string('d', 64);
+            BtcReportSignatures.NotePlanned(hash);
+            var before = BtcReportSignatureBudget.RegistryReadsForTests;
+            for (var i = 0; i < 200; i++)                                          // past every budget: refused, still asking
+                Handle(hash, Signers[0], i.ToString("x").PadLeft(64, 'e'), $"2001:db8:bbbb:{i:x}::1");
+            Assert.True(Handle(hash, Signers[1], hash, "10.0.0.1").Value<bool>("Success"));
+            Assert.Equal(1, BtcReportSignatureBudget.RegistryReadsForTests - before);
+        }
+
+        /// <summary>A member's own budget is its alone: another member's address posting under its name takes the shared one.</summary>
+        [Fact]
+        public async Task TheSignatureRoute_AMembersBudget_IsTakenOnlyFromTheAddressItIsRegisteredAt()
+        {
+            await Start();
+            var now = 9_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            BtcReportSignatureBudget.RegisteredIpForTests = (member, _) => member == Signers[0].Address ? "10.0.0.1" : member == Signers[1].Address ? "10.0.0.2" : null;
+            try
+            {
+                var hash = new string('d', 64);
+                BtcReportSignatures.NotePlanned(hash);
+                // Junk under Signers[0]'s name from its own address spends its own budget only.
+                for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                    Assert.Equal(BtcReportSignatures.NotValidReason, Handle(hash, Signers[0], i.ToString("x").PadLeft(64, 'e'), "10.0.0.1").Value<string>("Message"));
+                Assert.Equal(BtcReportSignatures.NoBudgetReason, Handle(hash, Signers[0], hash, "10.0.0.1").Value<string>("Message"));
+                // Signers[1] at its own address is untouched by that.
+                Assert.True(Handle(hash, Signers[1], hash, "10.0.0.2").Value<bool>("Success"));
+                // Signers[0]'s real signature posted from Signers[1]'s address is budgeted as any other caller's, and taken.
+                Assert.True(Handle(hash, Signers[0], hash, "10.0.0.2").Value<bool>("Success"));
+                Assert.Equal(2, BtcReportSignatures.For(hash, 0).Count);
+            }
+            finally { BtcReportSignatureBudget.RegisteredIpForTests = null; }
+        }
+
+        /// <summary>
+        /// When the budget tracks as many sources as it holds, only sources whose minute is over make room: a new source
+        /// never resets a source still inside its minute, and is refused until room is made.
+        /// </summary>
+        [Fact]
+        public void TheSignatureBudget_AtCapacity_NeverResetsASourceInsideItsMinute()
+        {
+            var priorMax = BtcReportSignatureBudget.MaxSources;
+            var now = 5_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            BtcReportSignatureBudget.MaxSources = 3;
+            try
+            {
+                for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                    Assert.True(BtcReportSignatureBudget.TryTake("spent"));
+                Assert.False(BtcReportSignatureBudget.TryTake("spent"));
+                Assert.True(BtcReportSignatureBudget.TryTake("b"));
+                now += 30_000;
+                Assert.True(BtcReportSignatureBudget.TryTake("c"));
+
+                Assert.False(BtcReportSignatureBudget.TryTake("new"));   // full, and every minute still running
+                Assert.False(BtcReportSignatureBudget.TryTake("spent")); // not reset by the attempt
+
+                now += 30_000; // "spent" and "b" have had their minute; "c" has not
+                Assert.True(BtcReportSignatureBudget.TryTake("new"));
+                Assert.True(BtcReportSignatureBudget.TryTake("spent"));  // a new minute of its own
+                Assert.True(BtcReportSignatureBudget.TryTake("c"));
+            }
+            finally { BtcReportSignatureBudget.MaxSources = priorMax; }
+        }
+
+        /// <summary>
+        /// Members' budgets are kept apart from the sources' table: with every source slot taken by callers still inside
+        /// their minute, a member at its registered address is still checked, and a new source is still refused.
+        /// </summary>
+        [Fact]
+        public async Task TheSignatureRoute_SourcesFillingTheirTable_NeverRefuseAMemberAtItsAddress()
+        {
+            await Start();
+            var priorMax = BtcReportSignatureBudget.MaxSources;
+            var now = 13_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            BtcReportSignatureBudget.RegisteredIpForTests = (member, _) => member == Signers[1].Address ? "10.0.0.2" : null;
+            BtcReportSignatureBudget.MaxSources = 4;
+            try
+            {
+                var hash = new string('d', 64);
+                BtcReportSignatures.NotePlanned(hash);
+                // Junk from three fresh /64s: three sources and the shared budget fill the table.
+                for (var i = 0; i < 3; i++)
+                    Assert.Equal(BtcReportSignatures.NotValidReason, Handle(hash, Signers[0], i.ToString("x").PadLeft(64, 'e'), $"2001:db8:cccc:{i:x}::1").Value<string>("Message"));
+                Assert.Equal(BtcReportSignatures.NoBudgetReason, Handle(hash, Signers[0], "abcd".PadLeft(64, 'e'), "2001:db8:cccc:ff::1").Value<string>("Message"));
+
+                var member = Handle(hash, Signers[1], hash, "10.0.0.2");
+                Assert.True(member.Value<bool>("Success"), member.Value<string>("Message"));
+                Assert.Single(BtcReportSignatures.For(hash, 0));
+            }
+            finally
+            {
+                BtcReportSignatureBudget.MaxSources = priorMax;
+                BtcReportSignatureBudget.RegisteredIpForTests = null;
+            }
+        }
+
+        /// <summary>A member's own budget still ends at its per-minute count and starts again the next minute.</summary>
+        [Fact]
+        public void TheSignatureBudget_AMembersOwnBudget_IsBoundedAMinute()
+        {
+            var now = 15_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            BtcReportSignatureBudget.RegisteredIpForTests = (member, _) => member == Signers[1].Address ? "10.0.0.2" : null;
+            try
+            {
+                var at = IPAddress.Parse("10.0.0.2");
+                for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                    Assert.True(BtcReportSignatureBudget.TryTakeFor(Signers[1].Address, at, 1));
+                Assert.False(BtcReportSignatureBudget.TryTakeFor(Signers[1].Address, at, 1));
+                now += 60_000;
+                Assert.True(BtcReportSignatureBudget.TryTakeFor(Signers[1].Address, at, 1));
+            }
+            finally { BtcReportSignatureBudget.RegisteredIpForTests = null; }
+        }
+
+        /// <summary>
+        /// A member's answer is read up to its first invalid signature, and a member whose answers carry invalid ones
+        /// is no longer read that epoch: every honest signer asks a member that never signs, in every round.
+        /// </summary>
+        [Fact]
+        public async Task AMemberAnsweringWithInvalidSignatures_IsNoLongerRead()
+        {
+            await Start();
+            var hash = new string('a', 64);
+            BtcReportSignatures.NotePlanned(hash);
+            string Sig(V v, string h) => SignatureService.CreateSignature(BtcReport.SigningMessage(h), v.Key, v.Pub);
+            BtcReportSignature Entry(V v, string h) => new() { ValidatorAddress = v.Address, Signature = Sig(v, h) };
+            var members = new HashSet<string>(Signers.Select(v => v.Address), StringComparer.Ordinal);
+            var other = new string('b', 64);
+            var junkAnswerer = Signers[3].Address;
+
+            // Junk first: the rest of the answer is not read.
+            Assert.Equal(0, BtcReportService.TakeAnswer(hash, 0, junkAnswerer, new List<BtcReportSignature> { Entry(Signers[0], other), Entry(Signers[1], hash) }, members, Tip));
+            Assert.Empty(BtcReportSignatures.For(hash, 0));
+            for (var i = 1; i < BtcReportSignatures.MaxJunkAnswersPerMemberAnEpoch; i++)
+                BtcReportService.TakeAnswer(hash, 0, junkAnswerer, new List<BtcReportSignature> { Entry(Signers[i % 3], i.ToString("x").PadLeft(64, 'c')) }, members, Tip);
+            Assert.False(BtcReportSignatures.ReadsAnswersFrom(0, junkAnswerer));
+            // Not read again this epoch, even with good signatures.
+            Assert.Equal(0, BtcReportService.TakeAnswer(hash, 0, junkAnswerer, new List<BtcReportSignature> { Entry(Signers[1], hash) }, members, Tip));
+            Assert.Empty(BtcReportSignatures.For(hash, 0));
+            Assert.True(BtcReportSignatures.ReadsAnswersFrom(1, junkAnswerer));
+
+            // An honest member's answer is read whole.
+            Assert.Equal(2, BtcReportService.TakeAnswer(hash, 0, Signers[2].Address, new List<BtcReportSignature> { Entry(Signers[1], hash), Entry(Signers[2], hash) }, members, Tip));
+            Assert.Equal(2, BtcReportSignatures.For(hash, 0).Count);
         }
 
         /// <summary>A report with an empty signature entry is refused by the parser, not thrown from its canonical form's sort.</summary>
@@ -176,9 +508,11 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             var hash = new string('e', 64);
+            BtcReportSignatures.NotePlanned(hash);
             var good = SignatureService.CreateSignature(BtcReport.SigningMessage(hash), Signers[0].Key, Signers[0].Pub);
             Assert.True(BtcReportSignatures.Accept(hash, 0, Signers[0].Address, good, Tip).Ok);
-            var (ok, why) = BtcReportSignatures.Accept(hash, 0, Signers[0].Address, "not a signature at all", Tip);
+            var otherHash = SignatureService.CreateSignature(BtcReport.SigningMessage(new string('f', 64)), Signers[0].Key, Signers[0].Pub);
+            var (ok, why) = BtcReportSignatures.Accept(hash, 0, Signers[0].Address, otherHash, Tip);
             Assert.True(ok);
             Assert.Equal("held", why);
             Assert.Equal(good, Assert.Single(BtcReportSignatures.For(hash, 0)).Signature);
@@ -192,6 +526,7 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             var hash = new string('a', 64);
+            BtcReportSignatures.NotePlanned(hash);
             string Sig(V v, string h) => SignatureService.CreateSignature(BtcReport.SigningMessage(h), v.Key, v.Pub);
 
             Assert.True(BtcReportSignatures.Accept(hash, 0, Signers[1].Address, Sig(Signers[1], hash), Tip).Ok);
@@ -209,14 +544,41 @@ namespace VerifiedXCore.Tests
             Assert.Contains("not a report hash", BtcReportSignatures.Accept(hash.ToUpperInvariant(), 0, Signers[2].Address, Sig(Signers[2], hash), Tip).Why);
             Assert.Contains("is not the current epoch", BtcReportSignatures.Accept(hash, 3, Signers[2].Address, Sig(Signers[2], hash), Tip).Why);
             Assert.Equal(2, BtcReportSignatures.For(hash, 0).Count);
+        }
 
-            // A signer cannot make this node hold signatures without end: the oldest of its reports gives way.
-            for (var i = 0; i < BtcReportSignatures.MaxReportsPerSigner; i++)
+        [Fact]
+        public async Task TheSignatureRoute_SentSignaturesThatCannotBeRead_AddsOnlySoManyLinesToTheErrorLog()
+        {
+            await Start();
+            var clock = VerifiedXCore.Utilities.LogFile.Clock;
+            VerifiedXCore.Utilities.LogFile.Clock = () => 30 * 60_000; // one minute, however long the test takes
+            try
             {
-                var other = i.ToString("x").PadLeft(64, 'c');
-                Assert.True(BtcReportSignatures.Accept(other, 0, Signers[1].Address, Sig(Signers[1], other), Tip).Ok);
+                using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+                var client = server.CreateClient();
+                var hash = new string('e', 64);
+                BtcReportSignatures.NotePlanned(hash);
+                // A listed signer's address with a signature whose key half is not Base58: the verifier would throw and log,
+                // but it is not in the one spelling a signer writes, so it is refused before the verifier.
+                var body = JsonConvert.SerializeObject(new BtcReportSignatureMessage
+                {
+                    ReportHash = hash, SignerEpoch = 0, ValidatorAddress = Signers[0].Address, Signature = "AAAA.0OIl",
+                });
+                var sent = 3 * VerifiedXCore.Utilities.LogFile.MaxLinesPerSourceAMinute;
+                for (var i = 0; i < sent; i++)
+                {
+                    var r = await client.PostAsync("/frost/btcreport/signature", new StringContent(body, Encoding.UTF8, "application/json"));
+                    Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+                }
+                // The log is written behind the request: give a line that should not be there a moment to appear.
+                await Task.Delay(500);
+                var lines = Directory.EnumerateFiles(Globals.CustomPath!, "errorlog.txt", SearchOption.AllDirectories)
+                    .SelectMany(f => { using var s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); using var t = new StreamReader(s); return t.ReadToEnd().Split('\n'); })
+                    .Where(l => l.Contains("[SignatureService.VerifySignature]")).ToArray();
+
+                Assert.DoesNotContain(lines, l => l.Contains("Error with sig verify"));
             }
-            Assert.Equal(Signers[0].Address, Assert.Single(BtcReportSignatures.For(hash, 0)).ValidatorAddress);
+            finally { VerifiedXCore.Utilities.LogFile.Clock = clock; }
         }
 
         [Fact]
@@ -224,6 +586,7 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             var hash = new string('d', 64);
+            BtcReportSignatures.NotePlanned(hash);
             BtcReportSignatureMessage From(V v, string h) => new()
             {
                 ReportHash = h, SignerEpoch = 0, ValidatorAddress = v.Address,

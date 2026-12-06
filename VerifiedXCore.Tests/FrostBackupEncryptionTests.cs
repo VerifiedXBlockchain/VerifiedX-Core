@@ -94,6 +94,58 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void A_blob_is_bound_to_its_contract_as_associated_data_not_only_through_its_nonce()
+        {
+            // The random nonce is kept with the blob, so the contract reaches the cipher only as associated data: the same
+            // key, nonce and ciphertext written without it, or bound to another contract, are not read.
+            var service = typeof(FrostKeyBackupService);
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            var encryptionKey = (byte[])service.GetMethod("DeriveEncryptionKey", flags)!.Invoke(null, new object[] { _address })!;
+            var store = Key("02" + new string('d', 64));
+            var plaintext = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new { store.KeyPackage, store.PubkeyPackage, store.GroupPublicKey, store.ParticipantOrderJson }));
+            string Written(byte[]? associatedData)
+            {
+                var nonce = RandomNumberGenerator.GetBytes(12);
+                var ciphertext = new byte[plaintext.Length];
+                var tag = new byte[16];
+                VerifiedXCore.Privacy.CrossPlatformAesGcm.Encrypt(encryptionKey, nonce, plaintext, ciphertext, tag, associatedData);
+                return FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(nonce.Concat(tag).Concat(ciphertext).ToArray());
+            }
+
+            Assert.Equal(store.GroupPublicKey, FrostKeyBackupService.DecryptKeyPackage(_address, "sc-1", Written(Encoding.UTF8.GetBytes("vfx-frost-backup|sc-1")))!.GroupPublicKey);
+            Assert.Null(FrostKeyBackupService.DecryptKeyPackage(_address, "sc-1", Written(null)));
+            Assert.Null(FrostKeyBackupService.DecryptKeyPackage(_address, "sc-1", Written(Encoding.UTF8.GetBytes("vfx-frost-backup|sc-2"))));
+        }
+
+        [Fact]
+        public void A_blob_of_the_current_form_is_never_read_as_one_of_the_earlier_form()
+        {
+            // The earlier form binds nothing as associated data. A current blob with its marker taken off is read as that
+            // form, under the nonce the earlier form derives, and its tag does not hold: the binding cannot be dropped so.
+            var (blob, _) = FrostKeyBackupService.EncryptKeyPackage(_address, "sc-1", Key("02" + new string('a', 64)));
+            var unmarked = blob!.Substring(FrostKeyBackupService.RandomNonceBlobPrefix.Length);
+            Assert.Null(FrostKeyBackupService.DecryptKeyPackage(_address, "sc-1", unmarked));
+            // Nor with the nonce cut off, which leaves tag then ciphertext as the earlier form lays them out.
+            Assert.Null(FrostKeyBackupService.DecryptKeyPackage(_address, "sc-1", Convert.ToBase64String(Raw(blob).Skip(12).ToArray())));
+            Assert.NotNull(FrostKeyBackupService.DecryptKeyPackage(_address, "sc-1", blob));
+
+            // And a marked blob that fails as the current form is not tried as the earlier one: a blob of the earlier
+            // form, which opens on its own, is not read once the marker is put in front of it.
+            var service = typeof(FrostKeyBackupService);
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            var encryptionKey = (byte[])service.GetMethod("DeriveEncryptionKey", flags)!.Invoke(null, new object[] { _address })!;
+            var nonce = (byte[])service.GetMethod("DeriveNonce", flags)!.Invoke(null, new object[] { encryptionKey, "sc-1" })!;
+            var store = Key("02" + new string('e', 64));
+            var plaintext = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new { store.KeyPackage, store.PubkeyPackage, store.GroupPublicKey, store.ParticipantOrderJson }));
+            var ciphertext = new byte[plaintext.Length];
+            var tag = new byte[16];
+            VerifiedXCore.Privacy.CrossPlatformAesGcm.Encrypt(encryptionKey, nonce, plaintext, ciphertext, tag, null);
+            var legacy = Convert.ToBase64String(tag.Concat(ciphertext).ToArray());
+            Assert.NotNull(FrostKeyBackupService.DecryptKeyPackage(_address, "sc-1", legacy));
+            Assert.Null(FrostKeyBackupService.DecryptKeyPackage(_address, "sc-1", FrostKeyBackupService.RandomNonceBlobPrefix + legacy));
+        }
+
+        [Fact]
         public void A_backup_for_an_id_with_no_key_on_chain_is_not_judged_by_one()
         {
             Assert.Null(FrostKeyBackupService.GroupKeyRefusal("made-up-session", "02" + new string('a', 64)));

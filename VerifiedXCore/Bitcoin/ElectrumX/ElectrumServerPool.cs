@@ -107,7 +107,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         {
             // Always TLS, as every caller did before this pool existed; UseSsl from config.txt was never honored and
             // configs in the field rely on that (a bare host:port there means an SSL port).
-            var client = new Client(server.Host, server.Port, true);
+            var client = new Client(server.Host, server.Port, true, server.CertSha256);
             if (timeout is TimeSpan t)
             {
                 client.ConnectTimeout = t;

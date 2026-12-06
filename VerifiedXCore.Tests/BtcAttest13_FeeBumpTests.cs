@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
         private readonly V _holder = NewKey();
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly Func<VaultWithdrawalRow, VaultPin, Task<(bool, string)>> _realSign = BtcWithdrawalSigner.SignAndBroadcast;
-        private readonly Func<string, Task<bool?>> _realKnown = BtcWithdrawalSigner.KnownOnBitcoin;
+        private readonly Func<VerifiedXCore.Bitcoin.Attestation.VaultPin, Task<NBitcoin.Transaction?>> _realKnown = BtcWithdrawalSigner.SignedCopyOnBitcoin;
 
         public BtcAttest13_FeeBumpTests() : base(realMainnetRules: false)
         {
@@ -52,7 +52,7 @@ namespace VerifiedXCore.Tests
         {
             FrostWithdrawalSigningTracker.ResetForTests();
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _realKnown;
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _realKnown;
             BtcWithdrawalSigner.ForgetAttempts();
             Globals.BTCNetwork = _priorNetwork;
             base.Dispose();
@@ -185,7 +185,7 @@ namespace VerifiedXCore.Tests
 
             var led = new List<string>();
             BtcWithdrawalSigner.SignAndBroadcast = (r, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             var newest = row.Pins[1];
             foreach (var signer in Signers)
                 await BtcWithdrawalSigner.TickAsync(signer.Address, newest.PinnedAtVfxHeight + 8 * BtcWithdrawalSigner.TurnBlocks);
@@ -246,7 +246,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains("Only the Bitcoin transaction fixed in state", why);
             var led = new List<string>();
             BtcWithdrawalSigner.SignAndBroadcast = (_, p) => { led.Add(p.Txid); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             await BtcWithdrawalSigner.TickAsync(Signers[1].Address, second.PinnedAtVfxHeight + 4 * BtcWithdrawalSigner.TurnBlocks);
             Assert.Equal(new[] { second.Txid }, led);
 

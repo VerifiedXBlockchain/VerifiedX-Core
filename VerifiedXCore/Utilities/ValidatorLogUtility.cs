@@ -10,7 +10,6 @@ namespace VerifiedXCore.Utilities
         {
             try
             {
-                bool writeLog = true;
                 var databaseLocation = Globals.IsTestNet != true ? "Databases" : "DatabasesTestNet";
                 var mainFolderPath = Globals.IsTestNet != true ? "RBX" : "RBXTest";
 
@@ -44,24 +43,11 @@ namespace VerifiedXCore.Utilities
                 }
                 if (firstEntry == true)
                 {
-                    LogFile.Append(path + "validatorlog.txt", Environment.NewLine + " ");
+                    LogFile.Append(path + "validatorlog.txt", Environment.NewLine + " ", null);
                 }
 
-                if (File.Exists(path + "validatorlog.txt"))
-                {
-                    var bytes = LogFile.Length(path + "validatorlog.txt");
-                    var totalMB = bytes / 1024 / 1024;
-                    if (totalMB > 100)
-                        writeLog = false;
-                    else
-                        writeLog = true;
-                }
-
-                if (writeLog)
-                {
-                    LogFile.Append(path + "validatorlog.txt", Environment.NewLine + text);
-                    VFXLogging.LogInfo(message, location, false, true);
-                }
+                LogFile.Append(path + "validatorlog.txt", Environment.NewLine + text, location);
+                VFXLogging.LogInfo(message, location, false, true);
 
                     
             }

@@ -190,6 +190,10 @@ namespace VerifiedXCore.Services
             return (function, uid);
         }
 
+        /// <summary>Whether Data starts or ends with a character <see cref="string.Trim()"/> removes (what a trimming store drops).</summary>
+        public static bool DataHasEdgeWhitespace(string? data) =>
+            !string.IsNullOrEmpty(data) && (char.IsWhiteSpace(data[0]) || char.IsWhiteSpace(data[^1]));
+
         /// <summary>
         /// Whether a transaction's Data, read as JSON, carries a comment. The rules here read Data with JToken.Parse,
         /// which returns a leading comment as the root, while the code that runs a call skips it: such Data reads as no
@@ -378,7 +382,7 @@ namespace VerifiedXCore.Services
             if (tx == null || height < Globals.PathAuditRulesHeight || !ContractFunctionTypes.Contains(tx.TransactionType) || string.IsNullOrEmpty(tx.Data))
                 return null;
             JObject j;
-            try { j = JObject.Parse(tx.Data); }
+            try { j = ConsensusData.ParseObjectNoDates(tx.Data, height); } // a date's text length must not follow the time zone
             catch { return null; } // not an object: the type's own rules judge it
             static T? Read<T>(Func<T?> field) where T : class { try { return field(); } catch { return null; } }
             var function = Read(() => j["Function"]?.ToString());
@@ -694,8 +698,8 @@ namespace VerifiedXCore.Services
                     return $"This vBTC V2 vault's UID was not made within the last {WatchedVaultUidFreshSeconds / 3600} hours. Run the key ceremony again for a new vault.";
                 // And a vault burned just before burning stopped cannot come back: no vault is created under a UID
                 // from before these rules (a UID may be dated up to an hour ahead of its transaction).
-                var before = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(Globals.PathAuditRulesHeight - 1);
-                if (before != null && made < before.Timestamp + 3600 + Globals.MaxFutureSkewSeconds)
+                var before = VerifiedXCore.Data.BlockchainData.PathAuditRulesBlockTime(Globals.PathAuditRulesHeight - 1, height);
+                if (before != null && made < before.Value + 3600 + Globals.MaxFutureSkewSeconds)
                     return "This vBTC V2 vault's UID was made before the present rules started. Run the key ceremony again for a new vault.";
             }
             return null;
@@ -952,7 +956,8 @@ namespace VerifiedXCore.Services
                 requireKeyPackageHash: height >= Globals.PathAuditRulesHeight, // every participant finished with the same key package
                 // An S3C vault's few attesting validators prove they hold its key: otherwise they could name any Taproot
                 // address as theirs (fourth review, round 11).
-                requireKeyPossession: height >= Globals.PathAuditRulesHeight && feature?.IsS3C == true);
+                requireKeyPossession: height >= Globals.PathAuditRulesHeight && feature?.IsS3C == true,
+                pair: VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairActive(height)); // from its height a public key signs at exactly 55%
             if (ceremonyError != null) return ceremonyError;
             // A public vault's key never needs (nearly) all of its holders: at all of them any one could freeze its
             // Bitcoin for good, and the new key that would replace it must be swept by that same key. The creator chose
@@ -962,6 +967,14 @@ namespace VerifiedXCore.Services
                 && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParseProof(feature.DKGProof) is { } proof
                 && proof.Threshold > VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(proof.Participants?.Count ?? 0))
                 return $"A public vault's key signs with at most {VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(proof.Participants?.Count ?? 0)} of its {proof.Participants?.Count ?? 0} holders; this one needs {proof.Threshold}.";
+            // ... and from BridgeVaultKeyFloorHeight with no fewer: a public vault can back vBTC.b, which the Base contract
+            // mints only on two thirds of its validators, and a key a bare majority signs with was the weakest in the bridge.
+            // From VaultKeyPairHeight the exact 55% above takes its place.
+            if (VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.KeyFloorActive(height) && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairActive(height)
+                && feature != null && !feature.IsS3C
+                && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.ParseProof(feature.DKGProof) is { } floorProof
+                && floorProof.Threshold < VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(floorProof.Participants?.Count ?? 0))
+                return $"A public vault's key signs with {VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThreshold(floorProof.Participants?.Count ?? 0)} of its {floorProof.Participants?.Count ?? 0} holders; this one signs with {floorProof.Threshold}.";
             return null;
         }
 
@@ -1448,7 +1461,7 @@ namespace VerifiedXCore.Services
         /// the completion checks were lower-bound or upper-bound only (or absent), and a negative payment debited the
         /// buyer "negatively" and credited its recipient negatively - minting VFX or draining an arbitrary account.
         /// </summary>
-        public static string? SaleAmounts(Transaction tx)
+        public static string? SaleAmounts(Transaction tx, long? height = null)
         {
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data)) return null;
             try
@@ -1460,7 +1473,7 @@ namespace VerifiedXCore.Services
                     var soldFor = jobj["SoldFor"]?.ToObject<decimal?>();
                     return soldFor is > 0M ? null : "Sale price must be greater than zero.";
                 }
-                foreach (var (p, _) in SameBlockDebitGuard.SalePaidTransactions(tx))
+                foreach (var (p, _) in SameBlockDebitGuard.SalePaidTransactions(tx, height))
                     if (p.Amount <= 0M || p.Fee < 0M)
                         return "Every sale payment must have a positive amount and a non-negative fee.";
             }
@@ -1802,13 +1815,16 @@ namespace VerifiedXCore.Services
 
         public const string TokenVotedTwiceInBlock = "A block carries one token vote per holder and topic";
 
-        /// <summary>The (holder, topic) a TokenVoteTopicCast() votes for, read as its apply reads it; null for any other transaction.</summary>
-        public static string? TokenVoteKey(Transaction tx)
+        /// <summary>
+        /// The (holder, topic) a TokenVoteTopicCast() votes for, read as its apply reads it at <paramref name="height"/> (a
+        /// date-shaped topic id as its text from DataDatesAsTextHeight); null for any other transaction.
+        /// </summary>
+        public static string? TokenVoteKey(Transaction tx, long height)
         {
             if (tx?.Data == null || !ContractFunctionTypes.Contains(tx.TransactionType)) return null;
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = ConsensusData.ParseObjectNoDates(tx.Data, height);
                 if ((string?)jobj["Function"] != "TokenVoteTopicCast()") return null;
                 var holder = jobj["FromAddress"]?.ToObject<string?>();
                 var topic = jobj["TopicUID"]?.ToObject<string?>();
@@ -1832,7 +1848,7 @@ namespace VerifiedXCore.Services
             // From VoteTopicRulesHeight one TokenVoteTopicCast() per (holder, topic) in a block: each was judged against
             // the votes stored before the block, and the apply counts every one, so two raised the tally by two while one
             // vote row was kept.
-            if (height >= Globals.VoteTopicRulesHeight && TokenVoteKey(tx) is { } voteKey)
+            if (height >= Globals.VoteTopicRulesHeight && TokenVoteKey(tx, height) is { } voteKey)
                 return state.TokenVotes.Add(voteKey) ? null : $"{TokenVotedTwiceInBlock}: {voteKey.Replace('\u001d', '/')}";
             // From TokenMintRulesHeight one TokenMint() per contract in a block: each is judged against the supply and
             // balance before the block, so a second could overflow at apply after the first (balance written, supply not).

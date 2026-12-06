@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
     /// rule and signed by the old key's holders.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest21_VaultRekeyTests : BtcAttestTestBase
+    public partial class BtcAttest21_VaultRekeyTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -1073,9 +1073,10 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Runs <paramref name="body"/> on an exit drawing 0.002 from each of two vaults, X and Y, recorded and pinned on both
         /// before X's re-key, to the address that re-key gives X; X is then re-keyed. Withdrawal destinations are re-checked
-        /// from the start, as on the custom testnet; <see cref="Globals.WithdrawalOwnScriptAttributionHeight"/> as given.
+        /// from the start, as on the custom testnet; <see cref="Globals.WithdrawalOwnScriptAttributionHeight"/> as given. A
+        /// <paramref name="burner"/> is carried as the exit's Base burner (recorded from Globals.ExitPartRefundHeight).
         /// </summary>
-        private async Task WithATwoVaultExitToTheNextKey(bool fromTheHeight, Func<TwoVaultExit, Task> body)
+        private async Task WithATwoVaultExitToTheNextKey(bool fromTheHeight, Func<TwoVaultExit, Task> body, string? burner = null)
         {
             var prior = (Globals.WithdrawalOwnScriptAttributionHeight, Globals.WithdrawalDestinationRecheckHeight, Globals.BridgeIntraBlockGuardHeight, Globals.BridgeVoidKeepsLocksHeight);
             var caster = Signers[0];
@@ -1116,6 +1117,12 @@ namespace VerifiedXCore.Tests
                         new() { LockId = yLock, SmartContractUID = y.Uid, UnlockAmount = 0.002M },
                     },
                 });
+                if (burner != null)
+                {
+                    var data = JObject.Parse(exit.Data);
+                    data["BaseBurner"] = burner;
+                    exit.Data = JsonConvert.SerializeObject(data);
+                }
                 exit.Fee = 0; exit.Build(); exit.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(exit.Hash, caster.Key, caster.Pub);
                 await Mine(exit);
                 var record = VBTCBridgeBtcExitState.GetByBurnHash(burn)!;

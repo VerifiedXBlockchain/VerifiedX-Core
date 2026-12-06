@@ -1,3 +1,5 @@
+using VerifiedXCore.Utilities;
+
 namespace VerifiedXCore.Bitcoin.FROST.Models
 {
     #region DKG Messages
@@ -7,20 +9,27 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     /// </summary>
     public class FrostDKGStartRequest
     {
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SessionId { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SmartContractUID { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string LeaderAddress { get; set; }
         public long Timestamp { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string LeaderSignature { get; set; }
+        [JsonBound(ListSize.KeyHolders, Bytes = FrostRequestBodyLimits.NameBytes)]
         public List<string> ParticipantAddresses { get; set; }
         public int RequiredThreshold { get; set; }
         /// <summary>A re-key's ceremony (plan 8.8): the vault the new key is for. Null for a vault's creation.</summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string? RekeyOf { get; set; }
         /// <summary>
         /// The leader's signature over the whole start (<see cref="FrostDkgLeaderAuth.StartMessage"/>). Given by a leader
         /// whose key is on the coordinating node (always for a re-key); the session's Round 2 set and share batch must
         /// then be signed by the leader too. A web wallet's pre-signed start has none.
         /// </summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string? BodySignature { get; set; }
     }
 
@@ -84,16 +93,31 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public static bool IsTagged(string? sessionId) =>
             sessionId != null && sessionId.Length > 17 && sessionId[16] == ':' && sessionId.Take(16).All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
 
+        /// <summary>The session id under which an earlier build's key recovery signature reads as a start's leader signature.</summary>
+        public const string LegacyRecoverySessionId = "frost-recovery";
+
+        /// <summary>The start of the session ids under which a key ceremony abort's signature reads as a start's leader signature.</summary>
+        public const string AbortSessionIdPrefix = "ABORT.";
+
         /// <summary>
         /// Why a start's session id is refused: a tagged id names another leader, or comes without the leader's signature
         /// over the whole start (every tagged id is made on the leader's own node, which always signs: an unsigned copy
         /// under it, carried to a finished ceremony before the leader's start arrived, held the id; fourth review,
         /// round 8), or a re-key's id is not tagged with its leader. Untagged ids (a web wallet's pre-signed creations,
-        /// older coordinators) are taken for creations.
+        /// older coordinators) are taken for creations, except <see cref="LegacyRecoverySessionId"/> and ids beginning
+        /// <see cref="AbortSessionIdPrefix"/>.
         /// </summary>
         public static string? SessionIdRefusal(string? sessionId, string? leaderAddress, bool rekey, bool bodySigned)
         {
             var id = sessionId ?? "";
+            // A key recovery request from a build before this one was signed over "frost-recovery.{address}.{timestamp}",
+            // which is also a start's leader message under this id: no ceremony runs under it.
+            if (string.Equals(id, LegacyRecoverySessionId, StringComparison.Ordinal))
+                return "This session id is reserved.";
+            // A key ceremony abort is signed over "ABORT.{sessionId}.{leader}.{timestamp}", which is also a start's leader
+            // message under the id "ABORT.{sessionId}": no ceremony runs under such an id.
+            if (id.StartsWith(AbortSessionIdPrefix, StringComparison.Ordinal))
+                return "This session id is reserved.";
             var tagged = IsTagged(id);
             if (tagged && !string.Equals(id.Substring(0, 16), LeaderTag(leaderAddress), StringComparison.Ordinal))
                 return "This session id belongs to another leader.";
@@ -111,9 +135,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     /// <summary>A key ceremony's leader gives up a failed attempt (<c>POST /frost/dkg/abort</c>).</summary>
     public class FrostDKGAbortRequest
     {
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SessionId { get; set; } = "";
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string LeaderAddress { get; set; } = "";
         public long Timestamp { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string LeaderSignature { get; set; } = "";
 
         /// <summary>What the leader signs: distinct from a start's "{sessionId}.{leader}.{timestamp}", so a start's signature does not abort.</summary>
@@ -126,10 +153,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     /// </summary>
     public class FrostDKGRound1Message
     {
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SessionId { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string ValidatorAddress { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.SmallBodyBytes)]
         public string CommitmentData { get; set; }  // Base64 encoded commitment
         public long Timestamp { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string ValidatorSignature { get; set; }
     }
 
@@ -139,11 +170,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     /// </summary>
     public class FrostDKGShareMessage
     {
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SessionId { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string FromValidatorAddress { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string ToValidatorAddress { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.SmallBodyBytes)]
         public string EncryptedShare { get; set; }  // Encrypted with recipient's public key
         public long Timestamp { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string ValidatorSignature { get; set; }
     }
 
@@ -153,10 +189,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     /// </summary>
     public class FrostDKGRound3Message
     {
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SessionId { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string ValidatorAddress { get; set; }
         public bool Verified { get; set; }  // true if all shares verified successfully
         public long Timestamp { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string ValidatorSignature { get; set; }
     }
 
@@ -184,21 +223,30 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     /// </summary>
     public class FrostSigningStartRequest
     {
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SessionId { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string MessageHash { get; set; }  // Bitcoin transaction sighash (BIP 341)
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SmartContractUID { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string? CeremonyId { get; set; }  // MPC ceremony ID — key packages are stored under this ID
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string LeaderAddress { get; set; }
         public long Timestamp { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string LeaderSignature { get; set; }
         /// <summary>The leader's signature over the whole start (<see cref="FrostDkgLeaderAuth.SigningStartMessage"/>); required for a vault the chain watches (round 17).</summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string? ContentSignature { get; set; }
+        [JsonBound(ListSize.KeyHolders, Bytes = FrostRequestBodyLimits.NameBytes)]
         public List<string> SignerAddresses { get; set; }
         public int RequiredThreshold { get; set; }
         /// <summary>
         /// FIND-028: VFX withdrawal request TX hash. When set, validators enforce one-time signing
         /// per withdrawal to prevent double-spend attacks. Null for non-withdrawal signings (e.g. bridge exits).
         /// </summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.ReferenceBytes)]
         public string? WithdrawalRequestHash { get; set; }
 
         /// <summary>
@@ -215,6 +263,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// first sign/start for a withdrawal; later inputs must match it, so a fake "input k" carrying
         /// a different transaction's sighash is refused.
         /// </summary>
+        [JsonBound(ListSize.TransactionInputs, Bytes = FrostRequestBodyLimits.NameBytes)]
         public List<string>? AllInputSighashes { get; set; }
 
         /// <summary>
@@ -222,6 +271,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// conflict rule: while a signed withdrawal tx is outstanding for a contract, a DIFFERENT
         /// withdrawal's tx must spend at least one of its inputs (so at most one can confirm).
         /// </summary>
+        [JsonBound(ListSize.TransactionInputs, Bytes = FrostRequestBodyLimits.NameBytes)]
         public List<string>? TxInputOutpoints { get; set; }
 
         /// <summary>
@@ -229,6 +279,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// when the witness is added, so this is also the final broadcast txid — validators use it to
         /// detect on-chain confirmation and release the contract-level pin.
         /// </summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string? BtcTxId { get; set; }
 
         /// <summary>
@@ -236,9 +287,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// from this plus <see cref="Prevouts"/> and refuse to sign a MessageHash they cannot reproduce,
         /// or a transaction whose inputs/outputs are not an authorized spend of the contract vault.
         /// </summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.SigningBodyBytes)]
         public string? UnsignedTxHex { get; set; }
 
         /// <summary>Prevout (value + scriptPubKey) of every input, in input order. REQUIRED.</summary>
+        [JsonBound(ListSize.TransactionInputs)]
         public List<VerifiedXCore.Bitcoin.Models.PinnedWithdrawalCoin>? Prevouts { get; set; }
     }
 
@@ -252,12 +305,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
     public class FrostSigningAbortRequest
     {
         /// <summary>The leader's signature over <see cref="FrostDkgLeaderAuth.SigningAbortMessage"/> (a watched vault's session; round 18).</summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string? ContentSignature { get; set; }
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string SessionId { get; set; } = "";
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
         public string LeaderAddress { get; set; } = "";
         /// <summary>The timestamp from the ORIGINAL start message.</summary>
         public long Timestamp { get; set; }
         /// <summary>The ORIGINAL start signature (replayed).</summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string LeaderSignature { get; set; } = "";
     }
 

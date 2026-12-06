@@ -38,6 +38,10 @@ namespace VerifiedXCore
             Globals.VaultRewriteRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.VaultRewriteRulesHeight;
             Globals.VaultBurnRuleHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.VaultBurnRuleHeight;
             Globals.PathAuditRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.PathAuditRulesHeight;
+            // Testnet blocks 399 and 400 (devnet's are set in ApplyCustomTestNetHeights).
+            Globals.PathAuditRulesTimesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.PathAuditRulesTimesHeight;
+            Globals.PathAuditRulesPriorBlockTime = Globals.IsTestNet ? 1_792_730_900L : Globals.PathAuditRulesPriorBlockTime;
+            Globals.PathAuditRulesBlockTime = Globals.IsTestNet ? 1_792_730_913L : Globals.PathAuditRulesBlockTime;
             Globals.ContractBodyLimitsHeight = Globals.IsTestNet ? Globals.ContractBodyLimitsTestnetHeight : Globals.ContractBodyLimitsHeight;
             Globals.JsonCommentDataRuleHeight = Globals.IsTestNet ? Globals.JsonCommentDataRuleTestnetHeight : Globals.JsonCommentDataRuleHeight;
             Globals.WithdrawalDestinationRecheckHeight = Globals.IsTestNet ? Globals.WithdrawalDestinationRecheckTestnetHeight : Globals.WithdrawalDestinationRecheckHeight;
@@ -55,6 +59,40 @@ namespace VerifiedXCore
             Globals.BridgeBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeBurnRefundTestnetHeight : Globals.BridgeBurnRefundHeight;
             Globals.ExitMinPayoutHeight = Globals.IsTestNet ? Globals.ExitMinPayoutTestnetHeight : Globals.ExitMinPayoutHeight;
             Globals.ExitPartRefundHeight = Globals.IsTestNet ? Globals.ExitPartRefundTestnetHeight : Globals.ExitPartRefundHeight;
+            Globals.ExitPartUnpaidRefundHeight = Globals.IsTestNet ? Globals.ExitPartUnpaidRefundTestnetHeight : Globals.ExitPartUnpaidRefundHeight;
+            Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
+            Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
+            Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
+            Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
+            Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
+            Globals.VreeRungReplaceHeight = Globals.IsTestNet ? Globals.VreeRungReplaceTestnetHeight : Globals.VreeRungReplaceHeight;
+            Globals.RekeyDueTimeHeight = Globals.IsTestNet ? Globals.RekeyDueTimeTestnetHeight : Globals.RekeyDueTimeHeight;
+            Globals.ExitShareGivenBackHeight = Globals.IsTestNet ? Globals.ExitShareGivenBackTestnetHeight : Globals.ExitShareGivenBackHeight;
+            Globals.RekeyDueTimeBackfillHeight = Globals.IsTestNet ? Globals.RekeyDueTimeBackfillTestnetHeight : Globals.RekeyDueTimeBackfillHeight;
+            Globals.KeyAbovePairHeight = Globals.IsTestNet ? Globals.KeyAbovePairTestnetHeight : Globals.KeyAbovePairHeight;
+            Globals.WithdrawalUniqueIdUnpaddedHeight = Globals.IsTestNet ? Globals.WithdrawalUniqueIdUnpaddedTestnetHeight : Globals.WithdrawalUniqueIdUnpaddedHeight;
+            Globals.ExitBurnerRequiredHeight = Globals.IsTestNet ? Globals.ExitBurnerRequiredTestnetHeight : Globals.ExitBurnerRequiredHeight;
+            Globals.SalePaymentsReadAsAppliedHeight = Globals.IsTestNet ? Globals.SalePaymentsReadAsAppliedTestnetHeight : Globals.SalePaymentsReadAsAppliedHeight;
+            Globals.BridgeAllocationsDrawnHeight = Globals.IsTestNet ? Globals.BridgeAllocationsDrawnTestnetHeight : Globals.BridgeAllocationsDrawnHeight;
+            Globals.SiblingKeyHeight = Globals.IsTestNet ? Globals.SiblingKeyTestnetHeight : Globals.SiblingKeyHeight;
+            Globals.SignerEndorsementHeight = Globals.IsTestNet ? Globals.SignerEndorsementTestnetHeight : Globals.SignerEndorsementHeight;
+            Globals.SignerSetCapHeight = Globals.IsTestNet ? Globals.SignerSetCapTestnetHeight : Globals.SignerSetCapHeight;
+            Globals.DepositMaturityHeight = Globals.IsTestNet ? Globals.DepositMaturityTestnetHeight : Globals.DepositMaturityHeight;
+            Globals.RewindMustDivergeHeight = Globals.IsTestNet ? Globals.RewindMustDivergeTestnetHeight : Globals.RewindMustDivergeHeight;
+            Globals.ExitReopenFromVoidingBlockHeight = Globals.IsTestNet ? Globals.ExitReopenFromVoidingBlockTestnetHeight : Globals.ExitReopenFromVoidingBlockHeight;
+            Globals.BtcTxMoneyRangeHeight = Globals.IsTestNet ? Globals.BtcTxMoneyRangeTestnetHeight : Globals.BtcTxMoneyRangeHeight;
+            Globals.BtcHeaderLimitsHeight = Globals.IsTestNet ? Globals.BtcHeaderLimitsTestnetHeight : Globals.BtcHeaderLimitsHeight;
+            Globals.FreezeRecreatedCoinHeight = Globals.IsTestNet ? Globals.FreezeRecreatedCoinTestnetHeight : Globals.FreezeRecreatedCoinHeight;
+            Globals.ShownPaymentHoldsItsCoinsHeight = Globals.IsTestNet ? Globals.ShownPaymentHoldsItsCoinsTestnetHeight : Globals.ShownPaymentHoldsItsCoinsHeight;
+            Globals.RekeyEligibleBeforeBlockHeight = Globals.IsTestNet ? Globals.RekeyEligibleBeforeBlockTestnetHeight : Globals.RekeyEligibleBeforeBlockHeight;
+            Globals.CertificateCheckBoundHeight = Globals.IsTestNet ? Globals.CertificateCheckBoundTestnetHeight : Globals.CertificateCheckBoundHeight;
+            Globals.RetiredKeyHealthHeight = Globals.IsTestNet ? Globals.RetiredKeyHealthTestnetHeight : Globals.RetiredKeyHealthHeight;
+            Globals.DataEdgeWhitespaceHeight = Globals.IsTestNet ? Globals.DataEdgeWhitespaceTestnetHeight : Globals.DataEdgeWhitespaceHeight;
+            Globals.DataDatesAsTextHeight = Globals.IsTestNet ? Globals.DataDatesAsTextTestnetHeight : Globals.DataDatesAsTextHeight;
+            Globals.VaultShortfallSharedFromStartHeight = Globals.IsTestNet ? Globals.VaultShortfallSharedFromStartTestnetHeight : Globals.VaultShortfallSharedFromStartHeight;
+            Globals.BridgeVaultKeyFloorHeight = Globals.IsTestNet ? Globals.BridgeVaultKeyFloorTestnetHeight : Globals.BridgeVaultKeyFloorHeight;
+            Globals.RekeyCeremonyTimeHeight = Globals.IsTestNet ? Globals.RekeyCeremonyTimeTestnetHeight : Globals.RekeyCeremonyTimeHeight;
+            Globals.VaultKeyPairHeight = Globals.IsTestNet ? Globals.VaultKeyPairTestnetHeight : Globals.VaultKeyPairHeight;
             Globals.PoolUnlockCreditsAddressHeight = Globals.IsTestNet ? Globals.PoolUnlockCreditsAddressTestnetHeight : Globals.PoolUnlockCreditsAddressHeight;
             Globals.BridgeLockEvmAddressHeight = Globals.IsTestNet ? Globals.BridgeLockEvmAddressTestnetHeight : Globals.BridgeLockEvmAddressHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = Globals.IsTestNet ? Globals.WithdrawalOwnScriptAttributionTestnetHeight : Globals.WithdrawalOwnScriptAttributionHeight;
@@ -114,6 +152,10 @@ namespace VerifiedXCore
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
+            // A bridge exit names the Base address that burned only from ExitPartRefundHeight, and from
+            // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
+            // never before the first, on any network.
+            Globals.VaultShortfallSharedFromStartHeight = Math.Max(Globals.VaultShortfallSharedFromStartHeight, Globals.ExitPartRefundHeight);
         }
 
         /// <summary>
@@ -141,6 +183,29 @@ namespace VerifiedXCore
         /// upgrade every Marigold node first.
         /// </summary>
         public const long CustomTestNetLateRulesHeight = 30_000;
+
+        /// <summary>
+        /// Rules added once Marigold had passed <see cref="CustomTestNetLateRulesHeight"/> take effect from this block, for the
+        /// same reason: a rule dated before the tip would judge blocks mined before the nodes ran it. Set on 2026-12-01 with
+        /// Marigold's tip at 51,143, room to upgrade every Marigold node first.
+        /// </summary>
+        public const long CustomTestNetDecemberRulesHeight = 60_000;
+
+        /// <summary>
+        /// Marigold's height for the rules of the Bitcoin attestation batch of December 2026: above its tip on the day they
+        /// merge (Marigold passed CustomTestNetDecemberRulesHeight with them still open), so no block mined before the nodes
+        /// ran them is judged by them. Set on 2026-12-04: Marigold's tip was 59,456 late on 2026-12-03 and moves about 5,000 a
+        /// day; checked against the tip on merge day.
+        /// </summary>
+        public const long CustomTestNetDecemberLateRulesHeight = 80_000;
+
+        /// <summary>
+        /// Marigold's height for the follow-up rules of 2026-12-05: above its tip on the day they merge (Marigold nears
+        /// CustomTestNetDecemberLateRulesHeight before they can be on every node), so no block mined before the nodes ran
+        /// them is judged by them. Marigold's tip was 59,456 late on 2026-12-03 and moves about 5,000 a day; checked against
+        /// the tip on merge day.
+        /// </summary>
+        public const long CustomTestNetFollowUpRulesHeight = 100_000;
 
         /// <summary>
         /// <see cref="BaseCasterCatchUpHeight"/> on the live testnet: unset until the release that carries it, then the first
@@ -180,12 +245,22 @@ namespace VerifiedXCore
         public const string CustomTestNetMembershipAnchorRecordHash = "";
 
         /// <summary>
+        /// <see cref="ExitPartUnpaidRefundHeight"/> on Marigold. Added with Marigold's tip about 46,100 (2026-11-30, about
+        /// 7,000 blocks a day), so a later block again: 72,000 leaves a few days to upgrade every Marigold node first. Move it
+        /// if the devnet is near it before the rollout.
+        /// </summary>
+        public const long CustomTestNetExitPartUnpaidRefundHeight = 72_000;
+
+        /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
         /// Program.cs and the Warden first apply the heights, so it applies them again once it has.
         /// </summary>
         private static void ApplyCustomTestNetHeights()
         {
             const long h = CustomTestNetRulesHeight;
+            // The devnet chain's blocks 399 and 400 (Globals.PathAuditRulesPriorBlockTime): its path-audit rules start at 400 as on testnet.
+            Globals.PathAuditRulesPriorBlockTime = 1_795_472_868L;
+            Globals.PathAuditRulesBlockTime = 1_795_472_874L;
             Globals.TXHeightRule3 = h;
             // Testnet 7,400 (LedgerRulesBatchTestnetHeight)
             Globals.ReserveRecoverReadsEveryRowHeight = h;
@@ -240,6 +315,40 @@ namespace VerifiedXCore
             Globals.BridgeBurnRefundHeight = CustomTestNetLateRulesHeight;
             Globals.ExitMinPayoutHeight = CustomTestNetLateRulesHeight;
             Globals.ExitPartRefundHeight = CustomTestNetLateRulesHeight;
+            Globals.ExitPartUnpaidRefundHeight = CustomTestNetExitPartUnpaidRefundHeight;
+            Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
+            Globals.OrphanedPaymentBookingHeight = CustomTestNetDecemberRulesHeight;
+            Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
+            Globals.ReplacementRealSizeHeight = CustomTestNetDecemberRulesHeight;
+            Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
+            Globals.VreeRungReplaceHeight = CustomTestNetDecemberRulesHeight;
+            Globals.RekeyDueTimeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.ExitShareGivenBackHeight = CustomTestNetFollowUpRulesHeight;
+            Globals.RekeyDueTimeBackfillHeight = CustomTestNetFollowUpRulesHeight;
+            Globals.KeyAbovePairHeight = CustomTestNetFollowUpRulesHeight;
+            Globals.WithdrawalUniqueIdUnpaddedHeight = CustomTestNetFollowUpRulesHeight;
+            Globals.ExitBurnerRequiredHeight = CustomTestNetFollowUpRulesHeight;
+            Globals.SalePaymentsReadAsAppliedHeight = CustomTestNetFollowUpRulesHeight;
+            Globals.BridgeAllocationsDrawnHeight = CustomTestNetFollowUpRulesHeight;
+            Globals.SiblingKeyHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.SignerEndorsementHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.SignerSetCapHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.DepositMaturityHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.RewindMustDivergeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.ExitReopenFromVoidingBlockHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.BtcTxMoneyRangeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.BtcHeaderLimitsHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.FreezeRecreatedCoinHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.ShownPaymentHoldsItsCoinsHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.RekeyEligibleBeforeBlockHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.CertificateCheckBoundHeight = CustomTestNetDecemberRulesHeight;
+            Globals.RetiredKeyHealthHeight = CustomTestNetDecemberRulesHeight;
+            Globals.DataEdgeWhitespaceHeight = CustomTestNetDecemberRulesHeight;
+            Globals.DataDatesAsTextHeight = CustomTestNetDecemberRulesHeight;
+            Globals.VaultShortfallSharedFromStartHeight = CustomTestNetDecemberRulesHeight;
+            Globals.BridgeVaultKeyFloorHeight = CustomTestNetDecemberRulesHeight;
+            Globals.RekeyCeremonyTimeHeight = CustomTestNetDecemberLateRulesHeight;
+            Globals.VaultKeyPairHeight = CustomTestNetDecemberLateRulesHeight;
             Globals.PoolUnlockCreditsAddressHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockEvmAddressHeight = CustomTestNetLateRulesHeight;
             Globals.WithdrawalOwnScriptAttributionHeight = CustomTestNetLateRulesHeight;

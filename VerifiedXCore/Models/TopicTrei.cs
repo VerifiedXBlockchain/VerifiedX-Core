@@ -375,17 +375,17 @@ namespace VerifiedXCore.Models
                 ConcurrentBag<Vote> topicVotes = new ConcurrentBag<Vote>();
                 if (topic != null)
                 {
-                    var startBlock = topic.BlockHeight;
                     var endDate = topic.VotingEndDate.ToUnixTimeSeconds();
-
-                    var endBlock = BlockchainData.GetBlocks().Query().Where(x => x.Timestamp <= endDate).OrderByDescending(x => x.Height).FirstOrDefault().Height;
-                    bool audit = true;
                     bool updateTopic = false;
 
-                    while (audit)
+                    // From the topic's block up to the last made by the end of voting (block times only grow), at most to the
+                    // tip. A height this node does not hold is passed over: the walk used to wait on it for ever.
+                    var tip = Globals.LastBlock?.Height ?? -1;
+                    for (var height = topic.BlockHeight; height <= tip; height++)
                     {
-                        var block = BlockchainData.GetBlockByHeight(startBlock);
-                        if (block != null)
+                        var block = BlockchainData.GetBlockByHeight(height);
+                        if (block == null) continue;
+                        if (block.Timestamp > endDate) break;
                         {
                             var transactions = block.Transactions.Where(x => x.TransactionType == TransactionType.VOTE).ToList();
                             if (transactions.Any())
@@ -402,11 +402,6 @@ namespace VerifiedXCore.Models
                                     }
                                 }
                             }
-
-                            startBlock += 1;
-
-                            if (startBlock > endBlock)
-                                audit = false;
                         }
                     }
 

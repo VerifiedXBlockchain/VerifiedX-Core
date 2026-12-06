@@ -115,7 +115,7 @@ namespace VerifiedXCore.Tests
                 }
             });
             _servers.Add(server);
-            Globals.ClientSettings = _servers.Select(s => new ClientSettings { Host = "127.0.0.1", Port = s.Port, UseSsl = true }).ToList();
+            Globals.ClientSettings = _servers.Select(s => new ClientSettings { Host = "127.0.0.1", Port = s.Port, UseSsl = true, CertSha256 = s.CertSha256 }).ToList();
         }
 
         private void ServerWithHeights(IEnumerable<string> unspent, List<(NBitcoin.Transaction Tx, int Height)> history)
@@ -137,7 +137,7 @@ namespace VerifiedXCore.Tests
                 }
             });
             _servers.Add(server);
-            Globals.ClientSettings = _servers.Select(x => new ClientSettings { Host = "127.0.0.1", Port = x.Port, UseSsl = true }).ToList();
+            Globals.ClientSettings = _servers.Select(x => new ClientSettings { Host = "127.0.0.1", Port = x.Port, UseSsl = true, CertSha256 = x.CertSha256 }).ToList();
         }
 
         private string Coin0 => $"{Id(_funding)}:0";
@@ -638,6 +638,8 @@ namespace VerifiedXCore.Tests
             private readonly Func<JObject, JToken?> _handler;
             private readonly CancellationTokenSource _stop = new();
             public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+            /// <summary>The self-signed certificate's fingerprint, pinned by the client as a real self-signed server would be.</summary>
+            public string CertSha256 => _cert.GetCertHashString(HashAlgorithmName.SHA256).ToLowerInvariant();
 
             public LoopbackElectrum(Func<JObject, JToken?> handler)
             {

@@ -38,7 +38,7 @@ namespace VerifiedXCore.Services
 
                 // One block per height (AttestationGuard): a block accepted after this node signed another one at the
                 // height — e.g. the majority block adopted by fork resolution — is already certified without us.
-                if (!AttestationGuard.TryClaim(block.Height, block.Hash))
+                if (!AttestationGuard.TryClaim(block))
                     return;
 
                 var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);

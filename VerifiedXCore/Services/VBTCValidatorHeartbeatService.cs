@@ -29,6 +29,22 @@ namespace VerifiedXCore.Services
         public const long HEARTBEAT_TX_INTERVAL = 500;
 
         /// <summary>
+        /// A heartbeat's data: what every heartbeat carries and, from <see cref="Globals.SignerEndorsementHeight"/>, this
+        /// validator's endorsement of the Bitcoin report it signed last when that is of this epoch or the one before
+        /// (<see cref="Bitcoin.Attestation.BtcSignerAttendance"/>). Unchanged otherwise.
+        /// </summary>
+        internal static string HeartbeatData(object fields, long height)
+        {
+            var endorsement = Bitcoin.Attestation.BtcReportService.LatestEndorsement;
+            var epoch = Bitcoin.Attestation.BtcAttestRules.EpochOf(height);
+            if (height < Globals.SignerEndorsementHeight || endorsement == null || (endorsement.Epoch != epoch && endorsement.Epoch != epoch - 1))
+                return JsonConvert.SerializeObject(fields);
+            var data = Newtonsoft.Json.Linq.JObject.FromObject(fields);
+            data[Bitcoin.Attestation.BtcSignerAttendance.HeartbeatField] = Newtonsoft.Json.Linq.JObject.FromObject(endorsement);
+            return data.ToString(Formatting.None);
+        }
+
+        /// <summary>
         /// How many blocks to wait after coming online before sending a heartbeat TX.
         /// Kept short so the network learns about the validator quickly.
         /// </summary>
@@ -189,6 +205,10 @@ namespace VerifiedXCore.Services
                 // A validator that cannot take part in a ceremony does not announce itself (FrostLibraryGate).
                 if (!Bitcoin.FROST.FrostLibraryGate.Ready)
                     return false;
+                // A validator whose own ports read closed does not announce itself as active; it does again from the
+                // heartbeat after the validator loop finds them open (ValidatorService.StartupValidators).
+                if (!Globals.PortsOpened)
+                    return false;
 
                 // Guard: Check if there's already a pending heartbeat TX in the mempool
                 var mempool = TransactionData.GetPool();
@@ -239,7 +259,7 @@ namespace VerifiedXCore.Services
                     Fee = 0M.ToNormalizeDecimal(),
                     Nonce = sTreiAcct.Nonce,
                     TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT,
-                    Data = JsonConvert.SerializeObject(new
+                    Data = HeartbeatData(new
                     {
                         ValidatorAddress = validator.Address,
                         IPAddress = ipAddress,
@@ -249,7 +269,7 @@ namespace VerifiedXCore.Services
                         PreviousIPAddress = previousIP,
                         IsS3C = Globals.IsS3CValidator,   // S3C §3.3/§3.4 — present on every heartbeat
                         Signature = signature
-                    })
+                    }, Globals.LastBlock.Height + 1)
                 };
 
                 heartbeatTx.Build();

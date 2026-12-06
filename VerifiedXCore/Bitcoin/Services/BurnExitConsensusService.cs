@@ -295,6 +295,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static ProcessedBurnRecord? ProcessedBurnForTests(string baseBurnTxHash) =>
             _processedBurns.TryGetValue(baseBurnTxHash, out var r) ? r : null;
 
+        /// <summary>Whether this node holds a record of the burn, in any state (a failed one is held until it is pruned).</summary>
+        internal static bool Tracks(string baseBurnTxHash) => _processedBurns.ContainsKey(baseBurnTxHash);
+
         /// <summary>
         /// Whether the chain has redeemed this burn or holds an exit for it. After a restart the watcher reads back over
         /// a stretch of Base (round 23); burns already paid there are passed over, not voted on again.
@@ -1134,7 +1137,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
             }
             LogUtility.Log($"[BurnExitConsensus] VfxPoolUnlock: vfxDest={vfxDestinationAddress}, credit={creditAddress}, amount={record.Amount}, burn={record.BaseBurnTxHash}", "BurnExitConsensusService.ExecuteVfxPoolUnlock()");
-            var allocations = BridgePoolUnlockService.ComputeUnlockAllocationPlan(record.Amount, VBTCService.NextBlockHeight, credited);
+            var allocations = BridgePoolUnlockService.ComputeUnlockAllocationPlan(record.Amount, VBTCService.NextBlockHeight, credited, record.BaseBurnTxHash);
 
             if (allocations == null || allocations.Count == 0)
             {
@@ -1302,8 +1305,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // ----------------------------------------------------------------
                 // First without the vaults whose coins could not pay the last attempt; with them if there is no other way.
                 var allocations = (vaultsThatCouldNotPay.Count == 0 ? null : BridgePoolUnlockService.ComputeExitAllocationPlan(
-                        record.Amount, new HashSet<string>(excludedContracts.Concat(vaultsThatCouldNotPay)), VBTCService.NextBlockHeight, record.BtcDestination))
-                    ?? BridgePoolUnlockService.ComputeExitAllocationPlan(record.Amount, excludedContracts, VBTCService.NextBlockHeight, record.BtcDestination);
+                        record.Amount, new HashSet<string>(excludedContracts.Concat(vaultsThatCouldNotPay)), VBTCService.NextBlockHeight, record.BtcDestination, record.BaseBurnTxHash))
+                    ?? BridgePoolUnlockService.ComputeExitAllocationPlan(record.Amount, excludedContracts, VBTCService.NextBlockHeight, record.BtcDestination, record.BaseBurnTxHash);
                 if (allocations == null || allocations.Count == 0)
                 {
                     record.Status = BurnExitStatus.Failed;
@@ -1403,7 +1406,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         // This is best-effort — may not match the original locks exactly.
                         ErrorLogUtility.LogError($"[BurnExitConsensus] No stored AllocationsJson for {record.BaseBurnTxHash}. Using fresh allocation (best-effort).",
                             "BurnExitConsensusService.ExecuteBtcExit()");
-                        retryAllocations = BridgePoolUnlockService.ComputeAllocationPlan(record.Amount, excludedContracts)
+                        retryAllocations = BridgePoolUnlockService.ComputeCommittedAllocationPlan(record.Amount, excludedContracts) // gives locks back: committed balances
                             ?? new List<PoolUnlockAllocation>();
                     }
 
@@ -1467,7 +1470,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 else
                 {
-                    roundAllocations = BridgePoolUnlockService.ComputeAllocationPlan(remainingAmount, excludedContracts)
+                    roundAllocations = BridgePoolUnlockService.ComputeAllocationPlan(remainingAmount, excludedContracts, record.BaseBurnTxHash)
                         ?? new List<PoolUnlockAllocation>();
                 }
 

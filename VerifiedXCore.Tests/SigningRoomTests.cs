@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
     /// keys.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class SigningRoomTests : BtcAttestTestBase
+    public partial class SigningRoomTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -534,6 +534,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AnOlderVaultsRequesters_HoldPlacesOfTheirOwnVaultOnly()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the room rules behind the refusal of unwatched vaults (reset by the base class)
             var crowded = await CreateVault(H1 - 50, keyHolders: Signers);
             var quiet = await CreateVault(H1 - 49, keyHolders: Signers);
             await Start();

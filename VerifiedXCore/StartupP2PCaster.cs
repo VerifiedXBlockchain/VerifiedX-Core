@@ -48,6 +48,9 @@ namespace VerifiedXCore
 
             app.UseRouting();
 
+            // An action marked [OperatorRoute] answers the operator at the machine only, before its body is read.
+            Utilities.OperatorRoutes.UseOperatorRoutes(app);
+
             // A body is held to its action's model before the model binder builds anything from it.
             app.Use(Utilities.BoundedJsonBodies.ForActions(Utilities.BoundedJson.ValidatorApi, Utilities.BoundedJson.ValidatorApiBodies));
 

@@ -506,6 +506,24 @@ namespace VerifiedXCore.Bitcoin.Services
         /// a separate FROST signing ceremony for each input, since each input's sighash
         /// commits to the input index and differs per-input.
         /// </summary>
+        /// <summary>
+        /// The holders asked for the inputs still to sign: without the ones that had not answered in time for the last
+        /// input, while the rest are as many as the key signs with (asked again, a slow holder costs every input the same
+        /// wait). The list is left as it is for a key the chain holds no row for: how many it signs with is not known here.
+        /// </summary>
+        /// <summary>New sessions a signing run opens for one input when holders withhold Round 2, each without them.</summary>
+        internal const int MaxWithheldRetries = 3;
+
+        /// <summary>Tests only: stands in for one input's signing ceremony (sighash, holders asked, input).</summary>
+        internal static Func<string, List<VBTCValidator>, int, Task<FrostCeremonyOutcome>>? CeremonyForTests;
+
+        internal static List<VBTCValidator> WithoutSlowHolders(List<VBTCValidator> validators, IReadOnlyCollection<string> slow, string scUID)
+        {
+            if (slow.Count == 0 || VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) is not { } key) return validators;
+            var rest = validators.Where(v => !slow.Contains(v.ValidatorAddress, StringComparer.Ordinal)).ToList();
+            return rest.Count >= Math.Max(1, VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key)) ? rest : validators;
+        }
+
         public static async Task<(bool Success, string SignedTxHex, string TxHash, string ErrorMessage, FrostCeremonyOutcome? Ceremony)>
             SignTransactionWithFROST(
                 NBitcoin.Transaction unsignedTx,
@@ -620,6 +638,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         .ToList()
                 };
 
+                var slowSoFar = new HashSet<string>(StringComparer.Ordinal);
                 // FIND-020 Fix: Sign each input individually with its own BIP341 sighash.
                 // Each input has a unique sighash because the input index is part of the BIP341 preimage.
                 for (int i = 0; i < unsignedTx.Inputs.Count; i++)
@@ -647,18 +666,54 @@ namespace VerifiedXCore.Bitcoin.Services
                         return (false, string.Empty, string.Empty, $"FROST signing failed for input {i}: {mismatch.Describe()}", mismatch);
                     }
 
-                    // Coordinate FROST signing ceremony for this input's sighash
-                    var ceremonyOutcome = await FrostMPCService.CoordinateSigningCeremony(
-                        sighashHex,
-                        scUID,
-                        validators,
-                        threshold,
-                        ceremonyId,
-                        coordinatorAddress,
-                        withdrawalRequestHash,
-                        inputAuth,
-                        inputIndex: i,
-                        txContext: txContext);
+                    if (FrostMPCService.RunDeadline.Value.IsCancellationRequested)
+                        return (false, string.Empty, string.Empty, $"FROST signing failed for input {i}: the signing run's deadline passed", null);
+
+                    // An input this key already signed with this sighash (an earlier attempt that failed at a later input)
+                    // is not signed again: the signature is the same whoever made it.
+                    if (FrostSignatureStore.TryGet(frostGroupPublicKey, sighashHex, out var kept))
+                    {
+                        unsignedTx.Inputs[i].WitScript = new WitScript(Op.GetPushOp(VerifiedXCore.Utilities.BoundedDecode.Hex(kept, 64)));
+                        continue;
+                    }
+
+                    // Coordinate FROST signing ceremony for this input's sighash. A holder that committed in Round 1 and
+                    // gave no share fails the session; a new session goes on at once without it while the rest are still as
+                    // many as the key signs with (a start the wallet signed in advance cannot open a new session).
+                    FrostCeremonyOutcome ceremonyOutcome;
+                    var withheldSoFar = new HashSet<string>(StringComparer.Ordinal);
+                    for (var attempt = 0; ; attempt++)
+                    {
+                        ceremonyOutcome = CeremonyForTests != null ? await CeremonyForTests(sighashHex, validators, i) : await FrostMPCService.CoordinateSigningCeremony(
+                            sighashHex,
+                            scUID,
+                            validators,
+                            threshold,
+                            ceremonyId,
+                            coordinatorAddress,
+                            withdrawalRequestHash,
+                            inputAuth,
+                            inputIndex: i,
+                            txContext: txContext);
+
+                        validators = WithoutSlowHolders(validators, ceremonyOutcome.SlowHolders, scUID);
+                        // An attempt that fails at a later input names the holders that were slow for any input before it
+                        // too, so the next attempt does not ask them again.
+                        slowSoFar.UnionWith(ceremonyOutcome.SlowHolders);
+                        ceremonyOutcome.SlowHolders = slowSoFar.ToList();
+
+                        if (ceremonyOutcome.Success || ceremonyOutcome.FailureCode != FrostCeremonyFailureCode.Round2SharesWithheld
+                            || inputAuth != null || attempt >= MaxWithheldRetries || FrostMPCService.RunDeadline.Value.IsCancellationRequested)
+                            break;
+                        withheldSoFar.UnionWith(ceremonyOutcome.Withholders ?? new List<string>());
+                        var without = WithoutSlowHolders(validators, withheldSoFar, scUID);
+                        if (without.Count == validators.Count) break;           // nobody can be left out: the run ends as before
+                        validators = without;
+                        LogUtility.Log($"[FROST] Input {i}: Round 2 withheld by {string.Join(",", ceremonyOutcome.Withholders ?? new List<string>())}; a new session goes on without them ({validators.Count} holders).",
+                            "BitcoinTransactionService.SignTransactionWithFROST()");
+                    }
+                    if (withheldSoFar.Count > 0)
+                        ceremonyOutcome.Withholders = withheldSoFar.Union(ceremonyOutcome.Withholders ?? new List<string>(), StringComparer.Ordinal).ToList();
 
                     if (!ceremonyOutcome.Success)
                     {
@@ -710,6 +765,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     // Create Taproot key-path witness: just the 64-byte Schnorr signature (SIGHASH_DEFAULT omits the byte)
                     var witness = new WitScript(Op.GetPushOp(aggregateSignatureBytes));
                     unsignedTx.Inputs[i].WitScript = witness;
+                    FrostSignatureStore.Keep(frostGroupPublicKey, sighashHex, signingResult.SchnorrSignature);
                 }
 
                 string signedTxHex = unsignedTx.ToHex();
@@ -730,8 +786,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Stands in for the Electrum server's broadcast in tests: given the hex, the txid it answers, or its error.</summary>
         internal static Func<string, Task<(string? TxHash, string? Error)>>? BroadcastHexForTests;
 
+        /// <summary>How one Electrum server is sent a signed transaction: the txid it answers, or its error. Replaced in tests.</summary>
+        internal static Func<ClientSettings, string, Task<(string? TxHash, string? Error)>> BroadcastToServer = async (server, txHex) =>
+        {
+            BlockchainTransactionBroadcastResult? answer = null;
+            await ElectrumServerPool.AttemptAsync(server, async c => answer = await c.Broadcast(txHex));
+            return (answer?.TxHash, answer?.ErrorMessage);
+        };
+
         /// <summary>
-        /// Broadcasts a signed Bitcoin transaction to the network. The txid returned is the signed transaction's own hash:
+        /// Broadcasts a signed Bitcoin transaction to every distinct Electrum host, and succeeds when one of them answers
+        /// with it. The txid returned is the signed transaction's own hash:
         /// a server that answers with any other txid has not broadcast this transaction, and the broadcast fails with both
         /// hashes in its error, so no caller records a payment under a txid the server chose.
         /// </summary>
@@ -750,17 +815,23 @@ namespace VerifiedXCore.Bitcoin.Services
                     (echoed, error) = await BroadcastHexForTests(txHex);
                 else
                 {
-                    var client = await GetElectrumClient();
-                    if (client == null)
+                    // Sent to every distinct configured host, not one: a host can take a transaction and never pass it
+                    // on. Not only the hosts the pool rates healthy either, since hosts reporting a high tip would leave
+                    // only themselves. Two ports of one host are one host.
+                    var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var servers = (Globals.ClientSettings ?? new List<ClientSettings>()).Where(s => hosts.Add((s.Host ?? "").Trim())).ToList();
+                    if (servers.Count == 0)
                     {
                         return (false, string.Empty, "No Electrum server available");
                     }
 
-                    using (client)
-                    {
-                        var broadcastResult = await client.Broadcast(txHex);
-                        (echoed, error) = (broadcastResult?.TxHash, broadcastResult?.ErrorMessage);
-                    }
+                    var answers = await Task.WhenAll(servers.Select(s => BroadcastToServer(s, txHex)));
+                    // One host that answers the signed transaction's own txid is enough. Otherwise a host's other txid is
+                    // reported as the mismatch it is, and failing that the hosts' errors.
+                    var answered = answers.FirstOrDefault(a => string.Equals(a.TxHash?.Trim(), txHash, StringComparison.OrdinalIgnoreCase)).TxHash
+                        ?? answers.FirstOrDefault(a => !string.IsNullOrEmpty(a.TxHash)).TxHash;
+                    var errors = servers.Zip(answers).Where(p => !string.IsNullOrEmpty(p.Second.Error)).Select(p => $"{p.First.Host}: {p.Second.Error}").ToList();
+                    (echoed, error) = (answered, errors.Count > 0 ? string.Join("; ", errors) : null);
                 }
 
                 if (!string.IsNullOrEmpty(echoed))

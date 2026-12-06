@@ -43,9 +43,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Why a withdrawal transaction is refused on a vault the chain watches; null when it is not refused here
-        /// (other vaults, other types, or a transaction these rules allow).
+        /// (other vaults, other types, or a transaction these rules allow). Judged for the block at <paramref name="atHeight"/>,
+        /// the next one when not given.
         /// </summary>
-        public static string? Refusal(Transaction tx)
+        public static string? Refusal(Transaction tx, long? atHeight = null)
         {
             try
             {
@@ -103,7 +104,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     case TransactionType.VBTC_V2_WITHDRAWAL_VOTE:
                         return IsWatched(tx) ? "Withdrawals from this vault are not cancelled by vote." : null;
                     case TransactionType.VBTC_V2_COIN_PIN:
-                        return FeeBumpRefusal(tx, out _, out _, out _, out _);
+                        return FeeBumpRefusal(tx, atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1, out _, out _, out _, out _);
                     case TransactionType.VBTC_V2_WITHDRAWAL_CANCEL:
                     {
                         if (!IsWatched(tx)) return null;
@@ -234,8 +235,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Every Bitcoin transaction state has fixed for a payment of a vault the chain watches, live or dead: a withdrawal
         /// by its request hash, one vault's part of a bridge exit by its signing reference. Empty when state holds none.
+        /// Of several exits a reference could name, <paramref name="txid"/> (the transaction asked for) says which.
         /// </summary>
-        public static List<string> TxidsFixedFor(string scUID, string signingReference)
+        public static List<string> TxidsFixedFor(string scUID, string signingReference, string? txid = null)
         {
             // A signing session names its key; a later key of a vault has its own UID, and the rows are kept under the vault's.
             var vault = BtcVaultKeys.VaultOf(scUID) ?? scUID;
@@ -243,13 +245,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VaultWithdrawalRow? row;
             if ((signingReference ?? "").StartsWith(VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase))
             {
-                var (exit, _, _) = VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.ResolveBtcExitForContract(signingReference!, vault);
+                var (exit, _, _) = VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.ResolveBtcExitForContract(signingReference!, vault, txid);
                 row = exit == null ? null : BtcAttestStore.Withdrawal(ExitRefOf(exit, vault));
             }
             else
                 // A withdrawal's row is named by its request and vault; a sweep's by its reference alone.
                 row = BtcAttestStore.Withdrawal(RefOf(signingReference ?? "", vault)) ?? BtcAttestStore.Withdrawal(signingReference ?? "");
             return row?.Pins.Select(p => p.Txid).Where(t => !string.IsNullOrEmpty(t)).ToList() ?? new List<string>();
+        }
+
+        /// <summary>Every Bitcoin transaction state has fixed for one vault's part of an exit, live or dead.</summary>
+        public static List<string> TxidsOfExitPart(VBTCBridgeBtcExitState exit, string scUID)
+        {
+            var vault = BtcVaultKeys.VaultOf(scUID) ?? scUID;
+            vault = Stored(vault) ?? vault;
+            return BtcAttestStore.Withdrawal(ExitRefOf(exit, vault))?.Pins.Select(p => p.Txid).Where(t => !string.IsNullOrEmpty(t)).ToList() ?? new List<string>();
         }
 
         /// <summary>The contract's UID as state holds it (a lookup ignores case; the tables here are keyed by the stored spelling).</summary>
@@ -426,6 +436,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         ErrorLogUtility.LogError($"Withdrawal {row.Ref} on {row.SmartContractUID} is paid by its earlier transaction {spend.Txid}, voided before by a spend Bitcoin no longer contains; its other transactions are given up.",
                             "BtcWithdrawals.ShownWithoutAHolder()");
+                        // Held by its payment's coins as a settlement through them is, so that a rewind dropping this
+                        // transaction too opens it again (from ShownPaymentHoldsItsCoinsHeight; before it, it stayed settled).
+                        if (vfxHeight >= Globals.ShownPaymentHoldsItsCoinsHeight)
+                            HoldItsPaymentsCoins(row, spend.Txid, pin.Inputs, db);
                         Settle(row, spend.Txid, report, vfxHeight, db);
                         continue;
                     }
@@ -481,6 +495,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         ExpireExit(row, vfxHeight, db); // an exit is failed as a whole, once
                 }
                 RetryWaitingForTakeover(vfxHeight, db);
+                PayBackShares(vfxHeight, db); // from Globals.VaultShortfallSharedFromStartHeight
                 RefundUnpaidExitParts(vfxHeight, db); // from Globals.ExitPartRefundHeight
                 RaiseStuckExitFees(vfxHeight, db); // and sweeps' (plan 8.8)
                 PlanAllSweeps(vfxHeight, db);
@@ -537,7 +552,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 NoteWaiting(row, ownVault, db);
                 return false;
             }
-            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, row.AmountSats, db);
+            row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db);
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, out var reason, db);
             if (tx == null)
             {
@@ -570,7 +585,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 : null;
         }
 
-        /// <summary>What a withdrawal's or exit part's Bitcoin transaction pays out of the vault: its amount less its share of a sweep shortfall.</summary>
+        /// <summary>What a withdrawal's or exit part's Bitcoin transaction pays out of the vault: its amount less its share of the vault's shortfall.</summary>
         internal static long PayableSats(VaultWithdrawalRow row) => row.AmountSats - Math.Max(0, row.ShortfallShareSats);
 
         private static void NoteWaiting(VaultWithdrawalRow row, string? reason, LiteDatabase? db)
@@ -631,6 +646,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.State = VaultWithdrawalState.Settled;
             row.SettledTxid = txid;
             row.ClosedAtVfxHeight = vfxHeight;
+            NoteShareToReturn(row, txid, vfxHeight, db);
             BtcAttestStore.SaveWithdrawal(row, db);
             ReleasePinnedCoins(row, db); // those of the request's other transactions; the ones this transaction spent are Spent already
             CloseWhatRestedOnItsOtherTransactions(row, txid, vfxHeight, db);
@@ -690,7 +706,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (request == null)
             {
                 // The row here holds the requester and the amount: the refund does not depend on the other table.
-                var owed = row.AmountSats / BtcAttestBalance.SatsPerBtc;
+                var owed = (row.AmountSats - TakeBackReturnedShare(row, db)) / BtcAttestBalance.SatsPerBtc;
                 var written = StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, row.Requester, owed);
                 ErrorLogUtility.LogError($"Withdrawal {row.Ref} closed ({state}) but its request row is missing; {owed} refunded to {row.Requester} from the attested record ({(written ? "written" : "NOT written")}).", "BtcWithdrawals.Close()");
                 return;
@@ -699,10 +715,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             request.Status = VBTCWithdrawalStatus.Cancelled;
             request.IsCompleted = true;
             VBTCWithdrawalRequest.Save(request, true);
-            if (!StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, request.RequestorAddress, request.Amount))
-                ErrorLogUtility.LogError($"Refund of {request.Amount} to {request.RequestorAddress} on {row.SmartContractUID} could not be written.", "BtcWithdrawals.Close()");
+            // What was already paid back to the requester of its share (it was settled, the share was paid back, and a
+            // Bitcoin reorganisation deeper than the share's wait then undid the settlement) is not refunded a second time.
+            var refund = request.Amount - TakeBackReturnedShare(row, db) / BtcAttestBalance.SatsPerBtc;
+            if (refund > 0M && !StateData.RefundVbtcWithdrawalEscrow(row.SmartContractUID, request.RequestorAddress, refund))
+                ErrorLogUtility.LogError($"Refund of {refund} to {request.RequestorAddress} on {row.SmartContractUID} could not be written.", "BtcWithdrawals.Close()");
             NoteOnLocalRecord(request, completed: false);
-            SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} closed ({state}): {why}. {request.Amount} refunded to {request.RequestorAddress}.", "BtcWithdrawals.Close()");
+            SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} closed ({state}): {why}. {refund} refunded to {request.RequestorAddress}.", "BtcWithdrawals.Close()");
         }
 
         /// <summary>
@@ -791,6 +810,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
+            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade,
         };
     }
 }

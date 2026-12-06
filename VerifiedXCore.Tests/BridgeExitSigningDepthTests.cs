@@ -45,6 +45,7 @@ namespace VerifiedXCore.Tests
 
         public BridgeExitSigningDepthTests()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the rules behind the refusal of unwatched vaults
             _tempRoot = Path.Combine(Path.GetTempPath(), $"exitdepth_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             _priorCustomPath = Globals.CustomPath;
@@ -102,6 +103,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             try { DbContext.CloseDB(); } catch { }
             Globals.BootstrapCasterAddresses.Remove(_leader);
             FrostSigningAuthorization.BlockHoldsRequest = _priorHolds;
@@ -166,6 +168,25 @@ namespace VerifiedXCore.Tests
             FrostSigningAuthorization.BlockHoldsRequest = (_, _) => false; // a reorg took the EXIT_TO_BTC out
             Assert.Contains("no longer in block", AuthorizeExit().Reason);
             Assert.Contains("no longer in block", FrostSigningAuthorization.BridgeExitNoLongerSignable(ExitReference, _vault)!);
+        }
+        [Fact]
+        public void AnUnwatchedVaultsExit_IsRefusedAtEveryHeight()
+        {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false; // the refusal itself is under test here
+            var priorFreeze = Globals.BitcoinAttestationHeight;
+            try
+            {
+                Globals.LastBlock = new Block { Height = AppliedAt + FrostSigningAuthorization.WithdrawalSigningDepth };
+                foreach (var freeze in new[] { Globals.LastBlock.Height + 2, Globals.LastBlock.Height + 1 }) // before the freeze, and from it
+                {
+                    Globals.BitcoinAttestationHeight = freeze;
+                    var (ok, reason) = AuthorizeExit();
+                    Assert.False(ok);
+                    Assert.Contains("is not watched by the chain", reason);
+                    Assert.Contains("is not watched by the chain", FrostSigningAuthorization.BridgeExitNoLongerSignable(ExitReference, _vault)!);
+                }
+            }
+            finally { Globals.BitcoinAttestationHeight = priorFreeze; }
         }
     }
 }

@@ -130,14 +130,40 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AMintThatRevertedInABlock_IsFailed()
+        public async Task AMintThatRevertsInABlock_HasItsSignaturesCollectedAgain_AndIsFailedOnlyAfterTheLastAttempt()
         {
-            var record = NewLock();
+            LockMintedOnBaseForTests = _ => Task.FromResult<bool?>(false);
+
+            // The contract's signer lists changed after the gas estimate: the mint reverts in a block, and the one sent
+            // with signatures collected again is minted.
+            var record = NewLock(BridgeLockStatus.Locked);
+            var collected = 0;
+            var sentWith = new List<string>();
+            SendMintForTests = r =>
+            {
+                var set = string.Join(",", r.ValidatorSignatures!.Keys);
+                sentWith.Add(set);
+                return Task.FromResult(set == "old-signer" ? "0xreverted" : "0xminted");
+            };
+            MintReceiptForTests = hash => Task.FromResult<bool?>(hash == "0xminted");
+            await CollectAndMint(record, "",
+                () => Task.FromResult<(Dictionary<string, string>?, int)>((new Dictionary<string, string> { [++collected == 1 ? "old-signer" : "new-signer"] = "0xsig" }, 1)),
+                () => SubmitMintWithProofAsUser(record, "xOwner", "0xbase"));
+            Assert.Equal(2, collected);
+            Assert.Equal(new[] { "old-signer", "new-signer" }, sentWith);
+            Assert.Equal(BridgeLockStatus.Minted, Stored(record).Status);
+
+            // Every attempt reverts: the lock is failed after the last one, and not before.
+            var reverting = NewLock(BridgeLockStatus.Locked);
+            collected = 0;
             SendMintForTests = _ => Task.FromResult("0xreverted");
             MintReceiptForTests = _ => Task.FromResult<bool?>(false);
-
-            Assert.Equal(MintSend.Reverted, (await SubmitMintWithProofAsUser(record, "xOwner", "0xbase")).Outcome);
-            Assert.Equal(BridgeLockStatus.Failed, Stored(record).Status);
+            await CollectAndMint(reverting, "",
+                () => { collected++; return Task.FromResult<(Dictionary<string, string>?, int)>((new Dictionary<string, string> { ["s"] = "0xsig" }, 1)); },
+                () => SubmitMintWithProofAsUser(reverting, "xOwner", "0xbase"));
+            Assert.Equal(MintAttempts, collected);
+            Assert.Equal(BridgeLockStatus.Failed, Stored(reverting).Status);
+            Assert.Contains("reverted", Stored(reverting).ErrorMessage);
         }
 
         // ── A mint Base refuses before it is sent ───────────────────────────────────────────────────────────
@@ -310,15 +336,57 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BridgeLockStatus.AttestationReady, Stored(inNoBlock).Status); // the caster's loop submits it again
             Assert.Null(Stored(inNoBlock).FinalizedAtUtc);
 
+            // Reverted, of a lock the contract has not minted: its signatures are collected again (the caster's collector
+            // takes a pending lock), against the contract's signer lists as they are now.
             var reverted = NewLock(BridgeLockStatus.ProofSubmitted, "0xc");
             await BaseBridgeMintSubmissionService.ResolveSentMintAsync(reverted.LockId, "0xc", receipt: false);
-            Assert.Equal(BridgeLockStatus.AttestationReady, Stored(reverted).Status);
+            Assert.Equal(BridgeLockStatus.AttestationPending, Stored(reverted).Status);
+
+            // Reverted, and the contract cannot be asked: back to ready, as before.
+            LockMintedOnBaseForTests = _ => Task.FromResult<bool?>(null);
+            var revertedUnasked = NewLock(BridgeLockStatus.ProofSubmitted, "0xe");
+            await BaseBridgeMintSubmissionService.ResolveSentMintAsync(revertedUnasked.LockId, "0xe", receipt: false);
+            Assert.Equal(BridgeLockStatus.AttestationReady, Stored(revertedUnasked).Status);
 
             // Reverted, or in no block, because another submission of the lock was there first: minted.
             LockMintedOnBaseForTests = _ => Task.FromResult<bool?>(true);
             var mintedByAnother = NewLock(BridgeLockStatus.ProofSubmitted, "0xd");
             await BaseBridgeMintSubmissionService.ResolveSentMintAsync(mintedByAnother.LockId, "0xd", receipt: false);
             Assert.Equal(BridgeLockStatus.Minted, Stored(mintedByAnother).Status);
+        }
+
+        [Fact]
+        public async Task ACastersMintBaseRefuses_HasItsSignaturesCollectedAgain_UnlessTheContractCannotBeAsked()
+        {
+            var priorValidator = Globals.ValidatorAddress;
+            var priorRpc = BaseBridgeService.BaseRpcUrl;
+            var priorContract = BaseBridgeService.ContractAddress;
+            try
+            {
+                var account = AccountData.CreateNewAccount()!;
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < deadline && AccountData.GetSingleAccount(account.Address) == null) await Task.Delay(20);
+                Globals.ValidatorAddress = account.Address;
+                BaseBridgeService.BaseRpcUrl = "http://127.0.0.1:1"; // nothing answers there: the submission fails before anything is sent
+                BaseBridgeService.ContractAddress = "0x00000000000000000000000000000000000000bb";
+
+                LockMintedOnBaseForTests = _ => Task.FromResult<bool?>(false);
+                var refused = NewLock();
+                Assert.False((await BaseBridgeMintSubmissionService.ManualSubmitMintWithProof(refused.LockId)).Success);
+                Assert.Equal(BridgeLockStatus.AttestationPending, Stored(refused).Status);
+
+                // When the contract cannot be asked whether it has minted the lock, the lock is back to ready, as before.
+                LockMintedOnBaseForTests = _ => Task.FromResult<bool?>(null);
+                var unasked = NewLock();
+                Assert.False((await BaseBridgeMintSubmissionService.ManualSubmitMintWithProof(unasked.LockId)).Success);
+                Assert.Equal(BridgeLockStatus.AttestationReady, Stored(unasked).Status);
+            }
+            finally
+            {
+                Globals.ValidatorAddress = priorValidator;
+                BaseBridgeService.BaseRpcUrl = priorRpc;
+                BaseBridgeService.ContractAddress = priorContract;
+            }
         }
 
         [Fact]

@@ -40,8 +40,9 @@ namespace VerifiedXCore.Tests
         private readonly long _priorExitTakeover = Globals.ExitPartTakeoverHeight;
         private readonly long _priorBurnRefund = Globals.BridgeBurnRefundHeight;
         private readonly long _priorMinPayout = Globals.ExitMinPayoutHeight;
+        private readonly long _priorFullReference = Globals.BridgeExitFullReferenceHeight;
         private readonly Func<VaultWithdrawalRow, VaultPin, Task<(bool, string)>> _realSign = BtcWithdrawalSigner.SignAndBroadcast;
-        private readonly Func<string, Task<bool?>> _realKnown = BtcWithdrawalSigner.KnownOnBitcoin;
+        private readonly Func<VerifiedXCore.Bitcoin.Attestation.VaultPin, Task<NBitcoin.Transaction?>> _realKnown = BtcWithdrawalSigner.SignedCopyOnBitcoin;
 
         /// <summary>The caster that sends the exits.</summary>
         private V Caster => Signers[0];
@@ -62,13 +63,15 @@ namespace VerifiedXCore.Tests
         {
             BtcAttestRules.ExitReopenBurialBlocksOverride = null;
             BtcWithdrawalSigner.SignAndBroadcast = _realSign;
-            BtcWithdrawalSigner.KnownOnBitcoin = _realKnown;
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _realKnown;
             BtcWithdrawalSigner.ForgetAttempts();
             Globals.BootstrapCasterAddresses.Remove(Caster.Address);
             Globals.BridgeIntraBlockGuardHeight = _priorGuard;
             Globals.ExitPartTakeoverHeight = _priorExitTakeover;
             Globals.BridgeBurnRefundHeight = _priorBurnRefund;
             Globals.ExitMinPayoutHeight = _priorMinPayout;
+            Globals.ExitPartUnpaidRefundHeight = _priorUnpaidRefund;
+            Globals.BridgeExitFullReferenceHeight = _priorFullReference;
             foreach (var signer in Signers.Skip(1)) Globals.BootstrapCasterAddresses.Remove(signer.Address); // seated by the refund tests
             Globals.BTCNetwork = _priorNetwork;
             base.Dispose();
@@ -2991,12 +2994,15 @@ namespace VerifiedXCore.Tests
                 }
 
                 var owner = Signers[1];
-                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsPerOwner + 5; i++)
+                // Made-up ids are kept up to a bound: past it the newcomer is refused, and what is held stays.
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
                     Assert.Equal(System.Net.HttpStatusCode.OK, await Store(owner, $"made-up-{i}"));
+                for (var i = FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + 5; i++)
+                    Assert.Equal((System.Net.HttpStatusCode)429, await Store(owner, $"made-up-{i}"));
                 var kept = FrostPeerKeyBackup.GetBackupsForOwner(owner.Address);
-                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsPerOwner, kept.Count(b => b.Unbound));
-                Assert.DoesNotContain(kept, b => b.SmartContractUID == "made-up-0");          // the oldest made way
-                Assert.Contains(kept, b => b.SmartContractUID == $"made-up-{FrostPeerKeyBackup.MaxUnboundBackupsPerOwner + 4}");
+                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace, kept.Count(b => b.Unbound));
+                Assert.Contains(kept, b => b.SmartContractUID == "made-up-0");
+                Assert.DoesNotContain(kept, b => b.SmartContractUID == $"made-up-{FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + 4}");
 
                 Assert.Equal(System.Net.HttpStatusCode.OK, await Store(owner, vault.Uid));      // a contract it holds a share of
                 Assert.False(Assert.Single(FrostPeerKeyBackup.GetBackupsForOwner(owner.Address), b => b.SmartContractUID == vault.Uid).Unbound);
@@ -3077,7 +3083,7 @@ namespace VerifiedXCore.Tests
             // The signer loop takes the exit's part as it takes a withdrawal.
             var led = new List<(VaultWithdrawalRow Row, VaultPin Pin)>();
             BtcWithdrawalSigner.SignAndBroadcast = (row, p) => { led.Add((row, p)); return Task.FromResult((true, p.Txid)); };
-            BtcWithdrawalSigner.KnownOnBitcoin = _ => Task.FromResult<bool?>(false);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
             var txids = await BtcWithdrawalSigner.TickAsync(Signers[1].Address, pin.PinnedAtVfxHeight + 4 * BtcWithdrawalSigner.TurnBlocks);
             Assert.Equal(new[] { pin.Txid }, txids);
             var (ledRow, ledPin) = Assert.Single(led);

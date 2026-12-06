@@ -437,7 +437,7 @@ namespace VerifiedXCore.P2P
             {
                 if (!ConnectLock.TryAdd(url, true))
                     return;
-                hubConnection = new HubConnectionBuilder()
+                hubConnection = new HubConnectionBuilder().WithBoundedReplies()
                        .WithUrl(url, options =>
                        {
                            options.StayAtItsHost();
@@ -653,7 +653,7 @@ namespace VerifiedXCore.P2P
             try
             {
                 var url = "http://" + peerIP + ":" + Globals.Port + "/blockchain";
-                var connection = new HubConnectionBuilder().WithUrl(url, options => options.StayAtItsHost()).Build();
+                var connection = new HubConnectionBuilder().WithBoundedReplies().WithUrl(url, options => options.StayAtItsHost()).Build();
                 string response = "";
                 await connection.StartAsync();
                 response = await connection.InvokeAsync<string>("PingBackPeer");
@@ -1110,7 +1110,7 @@ namespace VerifiedXCore.P2P
                     return false;
                 }
 
-                var beaconHubConnection = new HubConnectionBuilder()
+                var beaconHubConnection = new HubConnectionBuilder().WithBoundedReplies()
                 .WithUrl(url, options => {
                     options.Headers.Add("beaconRef", beaconRef);
                     options.Headers.Add("walver", Globals.CLIVersion);
@@ -1214,7 +1214,7 @@ namespace VerifiedXCore.P2P
                     throw new HubException("Cannot connect without a Beacon Reference");
                 }
 
-                hubBeaconConnection = new HubConnectionBuilder()
+                hubBeaconConnection = new HubConnectionBuilder().WithBoundedReplies()
                 .WithUrl(url, options => {
                     options.Headers.Add("beaconRef", beaconRef);
                     options.Headers.Add("walver", Globals.CLIVersion);

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
@@ -43,14 +44,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Signs the pinned transaction with the vault's signers and broadcasts it. Replaceable for tests.</summary>
         internal static Func<VaultWithdrawalRow, VaultPin, Task<(bool Ok, string Detail)>> SignAndBroadcast = SignAndBroadcastWithFrostAsync;
 
-        /// <summary>Whether Bitcoin already knows a transaction (in a block or waiting for one); null when nobody could say. Replaceable for tests.</summary>
-        internal static Func<string, Task<bool?>> KnownOnBitcoin = async txid =>
+        /// <summary>
+        /// Pinned transactions this node holds signed: from a ceremony it led, or shown by a host and checked. Sent again
+        /// with no ceremony; let go when the withdrawal leaves Pinned.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, string> SignedCopies = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// A copy of a pinned transaction that some Electrum host has, every input of which verifies against the pinned
+        /// coins; null when no host has one. Replaceable for tests.
+        /// </summary>
+        internal static Func<VaultPin, Task<NBitcoin.Transaction?>> SignedCopyOnBitcoin = SignedCopyFromHostsAsync;
+
+        /// <summary>How one host is asked for a transaction's raw hex; null when it has none or does not answer. Replaceable for tests.</summary>
+        internal static Func<ClientSettings, string, Task<string?>> FetchRawTx = async (server, txid) =>
         {
-            // Two hosts must know it: every signer of every vault asks the same servers, so one server's word stopped
-            // them all from ever sending it. Signing and sending a pinned transaction Bitcoin already has changes nothing
-            // (only the pinned transaction is signed, so it is the same transaction).
-            var seen = await BitcoinTransactionService.GetTransactionConfirmationsCorroborated(txid, stopWhenKnown: true);
-            return seen.Known >= BitcoinTransactionService.ConfirmationAgreementRequired ? true : null;
+            var (ok, answer) = await ElectrumServerPool.AttemptAsync(server, c => c.GetRawTx(txid));
+            return ok ? answer?.RawTx : null;
         };
 
         /// <summary>
@@ -62,6 +72,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static TimeSpan WithheldFor => WithheldForOverride ?? TimeSpan.FromMinutes(60);
         /// <summary>Tests only.</summary>
         internal static TimeSpan? WithheldForOverride;
+        /// <summary>
+        /// How long this node leads the signing of one pinned transaction before it gives the attempt up. The inputs are
+        /// signed one after another and nothing of a part-signed transaction is kept, so the time grows with the inputs:
+        /// a fixed one shorter than an honest run would leave a transaction of many inputs never signed. Replaceable for tests.
+        /// </summary>
+        internal static Func<int, TimeSpan> LeadDeadline = inputs => TimeSpan.FromSeconds(60 + 30 * Math.Max(1, inputs));
         /// <summary>Which of the key's holders answer now. Replaceable for tests.</summary>
         internal static Func<List<VBTCValidator>, Task<List<VBTCValidator>>> Reachable = FrostMPCService.ProbeValidatorReachability;
         /// <summary>Tests only: runs the ceremony instead of ExecuteFROSTWithdrawal, given the holders asked and the threshold.</summary>
@@ -96,10 +112,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     // Asked every pass, not once at start: a node may start validating later, and a wallet that is
                     // unlocked after start has no validator address until then. (The loop used to end here for good.)
-                    if (!string.IsNullOrEmpty(Globals.ValidatorAddress)
+                    // As a key holder, not only as a validator: a holder that has stopped validating still leads the
+                    // signing of its keys' coins (FrostHolderIdentity).
+                    var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current;
+                    // Where the key holders are, kept while they are active: asked for their share after they exit.
+                    if (!string.IsNullOrEmpty(me)) VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.NoteActiveHolders();
+                    if (!string.IsNullOrEmpty(me)
                         && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.BitcoinAttestationRecordHeight
                         && VBTCCancellationVoteService.NodeIsAtNetworkHeight().Ready)
-                        await TickAsync(Globals.ValidatorAddress, Globals.LastBlock!.Height);
+                        await TickAsync(me, Globals.LastBlock!.Height);
                 }
                 catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal signer loop: {ex}", "BtcWithdrawalSigner.RunLoop()"); }
                 try { await Task.Delay(TimeSpan.FromSeconds(LoopSeconds), ct); } catch { return; }
@@ -110,8 +131,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static async Task<List<string>> TickAsync(string me, long tipHeight)
         {
             var led = new List<string>();
+            var pinned = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Pinned).OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
             {
+              pinned.UnionWith(row.Pins.Where(p => !p.Dead).Select(p => p.Txid));
               // One withdrawal that cannot be led (a fault in its vault's data, a signer that throws) must not stop
               // the ones after it: the rows are taken oldest first, so it would stop them on every pass.
               try
@@ -133,13 +156,42 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Led by this node a moment ago: give Bitcoin's relay and the other signers time before trying again.
                 if (Attempts.TryGetValue(pin.Txid, out var last) && DateTime.UtcNow - last.At < TimeSpan.FromMinutes(last.Broadcast ? 30 : 3))
                     continue;
-                if (await KnownOnBitcoin(pin.Txid) == true)
+                // Held signed (this node's own copy, or one a host shows whose every input verifies): sent again to every
+                // host, with no ceremony. A host's word that Bitcoin has the transaction is not asked for: it proves
+                // nothing, and the unsigned pinned transaction has the same txid. With no signed copy, this node leads.
+                var copy = SignedCopies.TryGetValue(pin.Txid, out var held) ? held : (await SignedCopyOnBitcoin(pin))?.ToHex();
+                if (copy != null)
                 {
-                    Attempts[pin.Txid] = (DateTime.UtcNow, true);
+                    SignedCopies[pin.Txid] = copy;
+                    var sent = await BitcoinTransactionService.BroadcastTransaction(NBitcoin.Transaction.Parse(copy, Globals.BTCNetwork));
+                    Attempts[pin.Txid] = (DateTime.UtcNow, sent.Success);
+                    if (!sent.Success)
+                        LogUtility.Log($"Withdrawal {row.RequestHash} on {row.SmartContractUID}: the signed pinned transaction {pin.Txid} was sent again and no host took it ({sent.ErrorMessage}).", "BtcWithdrawalSigner.TickAsync()");
                     continue;
                 }
 
-                var (ok, detail) = await SignAndBroadcast(row, pin);
+                // The rows are led one after another: a run that does not end would keep every row after it from being led.
+                var deadline = LeadDeadline(pin.Inputs.Count);
+                var lead = new CancellationTokenSource(deadline);
+                bool ok;
+                string detail;
+                FrostMPCService.RunDeadline.Value = lead.Token;
+                try
+                {
+                    var run = SignAndBroadcast(row, pin);
+                    if (await Task.WhenAny(run, Task.Delay(Timeout.InfiniteTimeSpan, lead.Token)) == run)
+                    {
+                        (ok, detail) = await run;
+                        lead.Dispose();
+                    }
+                    else
+                    {
+                        // The run sees its deadline and ends on its own; nothing waits for it.
+                        _ = run.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                        (ok, detail) = (false, $"not finished within {deadline.TotalSeconds:0} seconds for {pin.Inputs.Count} input(s); given up so that the withdrawals after it are led");
+                    }
+                }
+                finally { FrostMPCService.RunDeadline.Value = default; }
                 Attempts[pin.Txid] = (DateTime.UtcNow, ok);
                 led.Add(pin.Txid);
                 if (ok)
@@ -156,8 +208,87 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Attempts.TryRemove(old.Key, out _);
             foreach (var old in Withheld.Where(w => w.Value.Values.All(at => DateTime.UtcNow - at >= WithheldFor)).ToList())
                 Withheld.TryRemove(old.Key, out _);
+            foreach (var settled in SignedCopies.Keys.Where(txid => !pinned.Contains(txid)).ToList())
+                SignedCopies.TryRemove(settled, out _);
             return led;
         }
+
+        /// <summary>Asks each distinct host for the pinned transaction and takes the first copy every input of which verifies.</summary>
+        private static async Task<NBitcoin.Transaction?> SignedCopyFromHostsAsync(VaultPin pin)
+        {
+            var spent = SpentByPin(pin);
+            if (spent == null) return null;
+            // Every configured host, not only those the pool rates healthy: hosts reporting a high tip would otherwise
+            // leave only themselves on the list.
+            // All asked at once, and the first valid copy taken: a host that does not answer costs one timeout per pass,
+            // not one per host. Two ports of one host are one host.
+            var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var asking = (Globals.ClientSettings ?? new List<ClientSettings>())
+                .Where(server => hosts.Add((server.Host ?? "").Trim()))
+                .Select(server => FetchRawTx(server, pin.Txid)).ToList();
+            while (asking.Count > 0)
+            {
+                var answered = await Task.WhenAny(asking);
+                asking.Remove(answered);
+                string? hex;
+                try { hex = await answered; }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Asking an Electrum host for the pinned transaction {pin.Txid} failed: {ex.Message}", "BtcWithdrawalSigner.SignedCopyFromHostsAsync()");
+                    continue;
+                }
+                var copy = ValidlySigned(hex, pin.Txid, spent);
+                if (copy != null) return copy;
+            }
+            return null;
+        }
+
+        /// <summary>The outputs a pinned transaction spends as state holds them (value, and the script of the key they are under), by outpoint; null when one is not in state.</summary>
+        private static Dictionary<string, NBitcoin.TxOut>? SpentByPin(VaultPin pin)
+        {
+            var key = BtcVaultKeys.KeyOfCoins(pin.Inputs);
+            if (key == null) return null;
+            var script = NBitcoin.Script.FromHex(key.ScriptHex);
+            var spent = new Dictionary<string, NBitcoin.TxOut>(StringComparer.Ordinal);
+            foreach (var outpoint in pin.Inputs)
+            {
+                var coin = BtcAttestStore.Coin(outpoint);
+                if (coin == null) return null;
+                spent[outpoint] = new NBitcoin.TxOut(NBitcoin.Money.Satoshis(coin.ValueSats), script);
+            }
+            return spent;
+        }
+
+        /// <summary>
+        /// The transaction in <paramref name="hex"/> when it is the pinned one (its txid) and every input carries a valid
+        /// signature over the pinned coins; else null. The txid alone does not cover the signatures.
+        /// </summary>
+        private static NBitcoin.Transaction? ValidlySigned(string? hex, string txid, Dictionary<string, NBitcoin.TxOut> spent)
+        {
+            if (string.IsNullOrWhiteSpace(hex)) return null;
+            NBitcoin.Transaction tx;
+            try { tx = NBitcoin.Transaction.Parse(hex, Globals.BTCNetwork); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"A copy of the pinned transaction {txid} from an Electrum host could not be read: {ex.Message}", "BtcWithdrawalSigner.ValidlySigned()");
+                return null;
+            }
+            if (!string.Equals(tx.GetHash().ToString(), txid, StringComparison.OrdinalIgnoreCase)) return null;
+            var outputs = new NBitcoin.TxOut[tx.Inputs.Count];
+            for (var i = 0; i < tx.Inputs.Count; i++)
+                if (!spent.TryGetValue(BtcAttestStore.OutpointKey(tx.Inputs[i].PrevOut.Hash.ToString(), tx.Inputs[i].PrevOut.N), out outputs[i]!))
+                    return null;
+            var validator = tx.CreateValidator(outputs);
+            for (var i = 0; i < tx.Inputs.Count; i++)
+                if (validator.ValidateInput(i).Error != null) return null;
+            return tx;
+        }
+
+        /// <summary>Tests only: whether this node holds the pinned transaction signed.</summary>
+        internal static bool HoldsSignedCopy(string txid) => SignedCopies.ContainsKey(txid);
+
+        /// <summary>Tests only.</summary>
+        internal static void ForgetSignedCopies() => SignedCopies.Clear();
 
         /// <summary>
         /// The validators that hold the shares of the key a UID names (the participants of its key ceremony): a vault's
@@ -176,10 +307,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// signers sorted by a hash of the transaction id and their address, so it differs for every withdrawal and
         /// nobody is first every time.
         /// </summary>
-        public static int Turn(string txid, string signer, IReadOnlyCollection<string> signers)
+        public static int Turn(string txid, string signer, IReadOnlyCollection<string> signers) => Order(txid, signers).IndexOf(signer);
+
+        /// <summary>The signers in their line for one transaction (<see cref="Turn"/>), sorted once.</summary>
+        public static List<string> Order(string txid, IReadOnlyCollection<string> signers)
         {
             string Key(string address) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(txid + "|" + address)));
-            return signers.OrderBy(Key, StringComparer.Ordinal).ToList().IndexOf(signer);
+            return signers.OrderBy(Key, StringComparer.Ordinal).ToList();
         }
 
         internal static void ForgetAttempts() => Attempts.Clear();
@@ -206,7 +340,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
                 if (exit == null) return (false, "the bridge exit is not in state");
-                reference = BtcWithdrawals.ExitSigningReference(exit.BaseBurnTxHash, row.SmartContractUID);
+                reference = BtcWithdrawals.ExitSigningReference(exit, row.SmartContractUID);
                 destination = exit.BtcDestination;
                 amount = row.AmountSats / BtcAttestBalance.SatsPerBtc;
                 feeRate = row.FeeRate;
@@ -238,31 +372,49 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var snapshot = BtcVaultKeys.Holders(script);
             var registered = VBTCValidatorRegistry.GetActiveValidators().Where(v => snapshot.Contains(v.ValidatorAddress, StringComparer.Ordinal)).ToList();
             // A holder that has exited (the reason a key is replaced) may still run and still hold its share; it is asked
-            // at the address this node last knew for it. Sweeps of a replaced key depend on exactly these.
-            foreach (var holder in snapshot.Where(a => registered.All(r => r.ValidatorAddress != a)))
-                if (Globals.NetworkValidators.TryGetValue(holder, out var known) && !string.IsNullOrEmpty(known.IPAddress))
-                    registered.Add(new VBTCValidator { ValidatorAddress = holder, IPAddress = known.IPAddress, IsActive = true });
+            // at the address this node last knew for it, kept beyond the in-memory list (FrostHolderEndpoints). Sweeps of
+            // a replaced key depend on exactly these.
+            VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.Note(registered);
+            registered.AddRange(VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.OfInactive(snapshot, registered));
             var reachable = await Reachable(registered);
             if (reachable.Count == 0) return (false, $"none of the key's {snapshot.Count} signers is reachable");
             // Holders that withheld their share in this node's last ceremonies for this transaction are left out while
             // the rest still meet the key's threshold: asked again, one such holder failed every attempt.
-            var signers = SignersToAsk(pin.Txid, reachable, BtcVaultKeys.MinSigners(script), Globals.ValidatorAddress);
-            var madeAt = script.Generation > 0 ? script.CreatedAtVfxHeight : vault.Feature.ProofBlockHeight; // the height a vault names is its creator's word: never after the tip
-            var threshold = VBTCThresholdCalculator.CalculateAdjustedThreshold(snapshot.Count, signers.Count,
-                Math.Max(0, Math.Min(madeAt, Globals.LastBlock?.Height ?? 0)), Globals.LastBlock?.Height ?? 0);
+            var needed = BtcVaultKeys.MinSigners(script);
+            var signers = SignersToAsk(pin.Txid, reachable, needed, VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current);
+            // A key signs with a number of its holders fixed when it was made, however long ago it last signed: with
+            // fewer reachable nothing can be signed, and no ceremony is led.
+            if (signers.Count < needed) return (false, $"{signers.Count} of the key's {snapshot.Count} signers are reachable, and it signs with {needed}");
+            // The ceremony counts the holders the key signs with; the share it is given is never lowered for time passed.
+            var tip = Globals.LastBlock?.Height ?? 0;
+            var threshold = VBTCThresholdCalculator.CalculateAdjustedThreshold(snapshot.Count, signers.Count, tip, tip);
 
             var result = CeremonyForTests != null
                 ? await CeremonyForTests(signers, threshold)
                 : await BitcoinTransactionService.ExecuteFROSTWithdrawal(
                     script.DepositAddress, destination, amount, feeRate, BtcVaultKeys.KeyUidOf(script), signers, threshold,
-                    broadcast: true, coordinatorAddress: Globals.ValidatorAddress, withdrawalRequestHash: reference,
+                    broadcast: true, coordinatorAddress: VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current, withdrawalRequestHash: reference,
                     pinnedUnsignedTxHex: pin.TxHex, pinnedCoins: coins);
             if (result.Ceremony?.FailureCode == FrostCeremonyFailureCode.Round2SharesWithheld)
                 NoteWithheld(pin.Txid, result.Ceremony.Withholders, signers);
             // A holder whose share does not verify stalls every attempt the same way: it is left out the same way.
             if (result.Ceremony?.FailureCode == FrostCeremonyFailureCode.Round2InvalidShares)
                 NoteWithheld(pin.Txid, result.Ceremony.InvalidShareHolders, signers);
+            // So is one that had not answered when the ceremony went on without it, in an attempt that then failed for
+            // another reason. When a holder is named for its share, the slow ones are asked again: left out with it, they
+            // could leave fewer than the key signs with, and then every holder is asked again, the named one too.
+            if (!result.Success && result.Ceremony?.SlowHolders.Count > 0
+                && result.Ceremony.FailureCode != FrostCeremonyFailureCode.Round2SharesWithheld
+                && result.Ceremony.FailureCode != FrostCeremonyFailureCode.Round2InvalidShares)
+                NoteWithheld(pin.Txid, result.Ceremony.SlowHolders, signers);
+            // And one that answered with something that is not a commitment.
+            if (!result.Success && result.Ceremony?.UnreadableCommitmentHolders.Count > 0)
+                NoteWithheld(pin.Txid, result.Ceremony.UnreadableCommitmentHolders, signers);
             if (result.Success) Withheld.TryRemove(pin.Txid, out _);
+            // Signed, whether or not its broadcast went through: kept, so that it is sent again with no new ceremony.
+            var spent = string.IsNullOrEmpty(result.SignedTxHex) ? null : SpentByPin(pin);
+            if (spent != null && ValidlySigned(result.SignedTxHex, pin.Txid, spent) != null)
+                SignedCopies[pin.Txid] = result.SignedTxHex;
             if (!result.Success) return (false, result.ErrorMessage);
             return string.Equals(result.TxHash, pin.Txid, StringComparison.OrdinalIgnoreCase)
                 ? (true, result.TxHash)

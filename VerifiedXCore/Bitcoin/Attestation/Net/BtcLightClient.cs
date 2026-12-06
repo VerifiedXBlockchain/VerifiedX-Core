@@ -14,7 +14,7 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
     ///
     /// Only validators that sign reports run this. Every other node judges a report from the report itself.
     /// </summary>
-    public sealed class BtcLightClient : IBtcChainView, IDisposable
+    public sealed class BtcLightClient : IBtcStableView, IDisposable
     {
         /// <summary>
         /// Peers kept connected, as many as a Bitcoin node keeps outbound. Each one is a few kilobytes a minute, and
@@ -32,6 +32,11 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         /// few times a year): the explorers are then asked as well, as one more source to be checked like the others.
         /// </summary>
         public const int StaleTipSeconds = 90 * 60;
+        /// <summary>
+        /// The most headers of a branch that does not yet outweigh the best chain kept while one source is asked for
+        /// more of it: sixty full validator answers, about a megabyte, for one source's turn only.
+        /// </summary>
+        public const int MaxPendingBranchHeaders = 12_000;
         /// <summary>Tests shorten these.</summary>
         internal TimeSpan StaleAfter = TimeSpan.FromSeconds(StaleTipSeconds);
         internal TimeSpan ValidatorRound = TimeSpan.FromSeconds(ValidatorRoundSeconds);
@@ -68,6 +73,14 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         private readonly object _recentLock = new();
         private List<IPEndPoint> _candidates = new();
         private DateTime _candidatesAt = DateTime.MinValue;
+
+        /// <summary>
+        /// Held while headers are added to the chain, and by a reader that needs every one of its reads to be of one chain
+        /// (<see cref="ReadStable"/>). The waits on the network are outside it.
+        /// </summary>
+        private readonly object _viewLock = new();
+
+        public T ReadStable<T>(Func<T> read) { lock (_viewLock) return read(); }
 
         public BtcHeaderChain Chain => _chain;
         public long TipHeight => _chain.TipHeight;
@@ -302,22 +315,45 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
 
             foreach (var source in sources)
             {
+                // A heavier branch can need more headers than one answer holds (12 from an explorer, 200 from a
+                // validator) before it outweighs what it would replace, and each answer alone is then a side branch.
+                // Its headers are kept for the rest of this source's turn, the source is asked to go on from the last
+                // of them, and the branch so far is offered again with what comes next. Never kept past the turn, and
+                // never more than MaxPendingBranchHeaders.
+                List<BtcHeader>? pending = null;
                 for (var round = 0; round < 60 && !ct.IsCancellationRequested; round++)
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(30));
-                    var headers = await source.GetHeadersAsync(_chain.Locator(), timeout.Token);
+                    var locator = _chain.Locator();
+                    if (pending != null) locator.Insert(0, pending[^1].Hash);
+                    var headers = await source.GetHeadersAsync(locator, timeout.Token);
                     if (headers == null)
                     {
-                        if (IsPeer(source)) Drop(source, "no answer to a header request", TimeSpan.FromMinutes(10));
+                        if (IsPeer(source))
+                        {
+                            // A peer that broke the protocol is avoided as one serving headers that are not Bitcoin.
+                            if (source.Offence is { } offence) Drop(source, offence, TimeSpan.FromHours(6));
+                            else Drop(source, "no answer to a header request", TimeSpan.FromMinutes(10));
+                        }
                         // A validator that does not answer, or answers with more than an answer holds, is not asked
                         // again for ten minutes (it may only be restarting).
                         else if (fromValidators.Contains(source)) _avoidUntil[source.Name] = DateTime.UtcNow + TimeSpan.FromMinutes(10);
                         break;
                     }
                     if (headers.Count == 0) break;
+                    var run = pending != null && headers[0].PrevHash == pending[^1].Hash ? pending.Concat(headers).ToList() : headers;
+                    pending = null;
 
-                    var outcome = _chain.Add(headers, out var reason);
+                    BtcHeaderAdd outcome;
+                    string? reason;
+                    lock (_viewLock) outcome = _chain.Add(run, out reason);
+                    if (outcome == BtcHeaderAdd.SideBranch)
+                    {
+                        if (run.Count > MaxPendingBranchHeaders) break;
+                        pending = run;
+                        continue;
+                    }
                     if (outcome == BtcHeaderAdd.Extended || outcome == BtcHeaderAdd.Reorganised)
                     {
                         LastHeaderAtUtc = DateTime.UtcNow;

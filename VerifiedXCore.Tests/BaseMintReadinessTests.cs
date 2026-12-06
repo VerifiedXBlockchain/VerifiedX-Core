@@ -56,6 +56,11 @@ namespace VerifiedXCore.Tests
         /// <summary>A caster on the contract that this node has no address for, in the place of the contract's third.</summary>
         private readonly K _stranger = NewKey("10.0.8.9");
         private bool _thirdCasterIsAStranger;
+        /// <summary>ETH the holder's derived Base address holds for gas, as Base would answer.</summary>
+        private decimal _gasEth = 0.01M;
+        /// <summary>Each mint this node started after a lock: the lock and the Base address it sends mintWithProof from.</summary>
+        private readonly List<(string LockId, string From)> _mintsStarted = new();
+        private readonly SemaphoreSlim _mintStarted = new(0);
 
         public BaseMintReadinessTests()
         {
@@ -105,11 +110,20 @@ namespace VerifiedXCore.Tests
                 : null);
             _nodes = new SignerNodes(_validators.Concat(_casters).ToDictionary(k => k.Ip, k => k.Address));
             NodeHttp.PeerHandlerForTests = _nodes;
+            BaseBridgeService.EthBalanceForTests = _ => Task.FromResult((true, _gasEth, "OK"));
+            UserBridgeMintService.MintAfterLockForTests = (record, _, from) =>
+            {
+                lock (_mintsStarted) _mintsStarted.Add((record.LockId, from));
+                _mintStarted.Release();
+                return Task.CompletedTask;
+            };
         }
 
         public void Dispose()
         {
             NodeHttp.PeerHandlerForTests = _priorHandler;
+            BaseBridgeService.EthBalanceForTests = null;
+            UserBridgeMintService.MintAfterLockForTests = null;
             BaseBridgeService.ReadSignerViewForTests = null;
             BaseBridgeService.ContractAddress = _priorContract;
             Globals.ValidatorAddress = _priorValidator;
@@ -265,23 +279,147 @@ namespace VerifiedXCore.Tests
             await Made(3);
             _nodes.Down.Clear();
 
-            // A caster the contract lists that this node has no address for was not asked: it is not held against the lock
-            // (one caster is ready, one is down), but it does not stand in for two that are known and gone.
+            // A caster the contract lists that this node has no address for cannot be asked, and this node could not collect
+            // its signature for the mint either: it is not counted. With the two known casters ready, that is enough.
             _thirdCasterIsAStranger = true;
-            _nodes.Down.Add(_casters[1].Ip);
             await Made(4);
-            _nodes.Down.Add(_casters[0].Ip);
-            await Refused("0 of its 3 casters are ready to sign a mint, and it needs 2 and 2 (1 more could not be asked");
+            // One known caster down leaves one ready and one this node cannot reach: Base needs two, so nothing is locked.
+            _nodes.Down.Add(_casters[1].Ip);
+            await Refused("1 of its 3 casters are ready to sign a mint, and it needs 2 and 2 (1 more could not be asked");
         }
 
-        /// <summary>A node with no bridge contract configured has nothing to ask: its lock is made as before.</summary>
+        /// <summary>The holder's lock as a wallet signs it and sends it raw (TXV1Controller.SendRawTransaction).</summary>
+        private async Task<JObject> SendRawLock(long nonce)
+        {
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(),
+                FromAddress = _holder.Address,
+                ToAddress = _holder.Address,
+                Amount = 0.0M.ToNormalizeDecimal(),                             // as the raw route reads it (GetTxHash gives the same)
+                Nonce = nonce,
+                TransactionType = TransactionType.VBTC_V2_BRIDGE_LOCK,
+                Data = JsonConvert.SerializeObject(new
+                {
+                    Function = "VBTCBridgeLock()",
+                    ContractUID = Vault,
+                    LockId = Guid.NewGuid().ToString("N"),
+                    Amount = VBTCService.MinBridgeLockSats / 100_000_000M,
+                    AmountSats = VBTCService.MinBridgeLockSats,
+                    EvmDestination = "0x" + new string('3', 40),
+                }),
+            };
+            tx.Data = JToken.Parse(tx.Data).ToString(Formatting.None);             // the text the raw route reads the call as, at any height
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _holder.Key, _holder.Pub);
+            // As a wallet sends it: Data is the call itself, in the exact text that was signed, not a string of it.
+            var envelope = JObject.Parse(JsonConvert.SerializeObject(tx));
+            envelope["Data"] = "__DATA__";
+            var bodyText = envelope.ToString(Formatting.None).Replace("\"__DATA__\"", tx.Data);
+            var body = System.Text.Json.JsonSerializer.Deserialize<object>(bodyText,
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+            return JObject.Parse(await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(body));
+        }
+
+        /// <summary>
+        /// A lock signed by the wallet and sent raw is held to the same check as one this node makes: while Base cannot
+        /// mint it, it is not taken into the mempool or sent on; once Base can, it is.
+        /// </summary>
         [Fact]
-        public async Task ANodeWithNoBridgeContract_LocksAsBefore()
+        public async Task ALockSentRaw_IsTakenOnlyWhileBaseCanMintIt()
+        {
+            _nodes.Down.UnionWith(_casters.Take(2).Select(c => c.Ip));
+            var refused = await SendRawLock(nonce: 0);
+            Assert.Equal("Fail", (string?)refused["Result"]);
+            Assert.Contains("Base cannot mint a bridge lock right now", (string?)refused["Message"]);
+            Assert.Equal(0, Pooled());
+
+            _nodes.Down.Clear();
+            var taken = await SendRawLock(nonce: 0);
+            Assert.True("Success" == (string?)taken["Result"], taken.ToString());
+            Assert.Equal(1, Pooled());
+        }
+
+        /// <summary>
+        /// A node with no bridge contract configured could not mint a lock on Base, so it makes none: the route refuses before
+        /// anything is locked, sent or reserved, and no signer is asked.
+        /// </summary>
+        [Fact]
+        public async Task ANodeWithNoBridgeContract_LocksNothing()
         {
             BaseBridgeService.ContractAddress = "";
-            _nodes.Down.UnionWith(_validators.Concat(_casters).Select(k => k.Ip));
-            await Made(1);
+            var answer = await BridgeToBase();
+            Assert.False(answer.Value<bool>("Success"), answer.ToString());
+            Assert.Contains("Base bridge not configured", answer.Value<string>("Message"));
+            Assert.Equal(0, Pooled());
+            Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
             Assert.Equal(0, _nodes.Asked);
+            Assert.Empty(_mintsStarted);
+        }
+
+        // ── The REST route bridges as the wallet route does ─────────────────────────────────────────────────
+
+        /// <summary>
+        /// A lock made through the REST route is minted by this node, as one made through the wallet route is: once it is
+        /// broadcast, this node starts collecting its signatures and sends mintWithProof from the holder's derived Base
+        /// address. Before, the route only saved the lock, and on a node that is not a caster nothing ever minted it.
+        /// </summary>
+        [Fact]
+        public async Task ALockMadeThroughTheRestRoute_IsMintedByThisNode_FromTheHoldersBaseAddress()
+        {
+            var answer = await BridgeToBase();
+            Assert.True(answer.Value<bool>("Success"), answer.ToString());
+            var lockId = answer.Value<string>("LockId")!;
+
+            // The mint runs in the background: wait for it to start.
+            Assert.True(await _mintStarted.WaitAsync(TimeSpan.FromSeconds(10)), "no mint was started for the lock");
+            var started = Assert.Single(_mintsStarted);
+            Assert.Equal(lockId, started.LockId);
+            Assert.Equal(ValidatorEthKeyService.DeriveBaseAddressFromAccount(_holder.Address), started.From);
+
+            var record = BridgeLockRecord.GetByLockId(lockId)!;
+            var pooled = TransactionData.GetPool().FindOne(x => x.FromAddress == _holder.Address && x.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK);
+            Assert.Equal(pooled.Hash, record.VfxLockTxHash);
+            Assert.Equal(pooled.Hash, answer.Value<string>("VfxLockTxHash"));
+        }
+
+        /// <summary>
+        /// When the holder's derived Base address has no ETH to pay for the mint, the route refuses before anything is
+        /// broadcast and names the address to fund: no lock is sent, recorded or reserved, and no signer is asked.
+        /// </summary>
+        [Fact]
+        public async Task ABaseAddressWithNoGas_IsRefusedBeforeAnythingIsBroadcast_NamingTheAddressToFund()
+        {
+            _gasEth = 0M;
+            var answer = await BridgeToBase();
+            Assert.False(answer.Value<bool>("Success"), answer.ToString());
+            var baseAddress = ValidatorEthKeyService.DeriveBaseAddressFromAccount(_holder.Address);
+            Assert.Contains(baseAddress, answer.Value<string>("Message"));
+            Assert.Contains("no ETH for gas", answer.Value<string>("Message"));
+            Assert.Equal(0, Pooled());
+            Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
+            Assert.Equal(0, _nodes.Asked);
+            Assert.Empty(_mintsStarted);
+
+            // Funded, the same request goes through.
+            _gasEth = 0.01M;
+            await Made(1);
+        }
+
+        /// <summary>The route answers a lock with the same fields as before, so callers that read them keep working.</summary>
+        [Fact]
+        public async Task TheRestRoutesAnswer_KeepsItsFields()
+        {
+            var answer = await BridgeToBase();
+            Assert.True(answer.Value<bool>("Success"), answer.ToString());
+            Assert.Equal(
+                new[] { "Success", "Message", "LockId", "VfxLockTxHash", "SmartContractUID", "Amount", "AmountSats", "EvmDestination", "Status", "BridgeEnabled" },
+                answer.Properties().Select(p => p.Name).ToArray());
+            Assert.Equal(Vault, answer.Value<string>("SmartContractUID"));
+            Assert.Equal(VBTCService.MinBridgeLockSats, answer.Value<long>("AmountSats"));
+            Assert.Equal("0x" + new string('3', 40), answer.Value<string>("EvmDestination"));
+            Assert.False(string.IsNullOrEmpty(answer.Value<string>("Status")));
         }
     }
 }

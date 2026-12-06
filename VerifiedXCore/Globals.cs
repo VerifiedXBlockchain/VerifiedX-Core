@@ -387,6 +387,17 @@ namespace VerifiedXCore
         public static long PathAuditRulesHeight = FundLossAuditHeight;
 
         /// <summary>
+        /// The times of the block before <see cref="PathAuditRulesHeight"/> and of the block at it, as this network's chain
+        /// holds them (mainnet blocks 7,568,349 and 7,568,350; testnet and devnet values in GlobalsNetworkHeights.cs), and the
+        /// height they belong to. Rules that measure from the start of the path-audit rules read this node's own copy of those
+        /// blocks; a node past them that does not hold one reads these instead, so it judges as every other node does
+        /// (<see cref="Data.BlockchainData.PathAuditRulesBlockTime"/>).
+        /// </summary>
+        public static long PathAuditRulesTimesHeight = FundLossAuditHeight;
+        public static long PathAuditRulesPriorBlockTime = 1_792_817_998L;
+        public static long PathAuditRulesBlockTime = 1_792_818_013L;
+
+        /// <summary>
         /// From this height a block may not carry a contract body past the size, nesting and call limits of
         /// LedgerIntegrityRules.ContractBodyAllowed; mempool admission applies them at every height. Older builds mined
         /// such bodies on testnet (blocks 140762 and 146639), so the limits judge only blocks from here on. Above the tip
@@ -622,6 +633,329 @@ namespace VerifiedXCore
         /// </summary>
         public static long ExitPartRefundHeight = long.MaxValue;
         public const long ExitPartRefundTestnetHeight = 261_100L;
+
+        /// <summary>
+        /// From this height (with <see cref="ExitPartRefundHeight"/>, whose recorded burner it needs) two more parts of an exit
+        /// that is paying (another part paid, pinned or refunded) are refunded to the exit's burner, as a part refunded by rule
+        /// is (VBTCBridgeRefundState "{burn}#{vault}", EXIT_PART_UNPAID): a part closed void as never payable (its destination
+        /// is an address of its own vault), when it is closed; and a part never pinned that is still waiting past the exit's
+        /// window, after one more try on its vault's free coins. An exit with a part refunded by rule is never failed by
+        /// rule. Below it such parts give their locks back unrefunded, or wait for good. A consensus change to apply. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitPartUnpaidRefundHeight = long.MaxValue;
+        public const long ExitPartUnpaidRefundTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// A bridge exit applied at or after this height is named to its vaults' signers by its whole burn id
+        /// ("btcexit_{burn id}_{vault}"); an earlier one keeps the burn's first 16 characters, which two burns can share
+        /// (BtcWithdrawals.ExitSigningReference). No block or transaction changes meaning, but a signer gives a share only
+        /// for the exact reference, so an exit from this height is signed only by key holders that run this rule: set it
+        /// once enough of them do. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeExitFullReferenceHeight = long.MaxValue;
+        public const long BridgeExitFullReferenceTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a vault's Bitcoin payment the chain keeps as made for nothing open can be booked against the
+        /// withdrawal request it was made for (VBTC_V2_PAYMENT_BOOKED): after a rewind removed the request, its requester is
+        /// debited, never below zero. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long OrphanedPaymentBookingHeight = long.MaxValue;
+        public const long OrphanedPaymentBookingTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
+        /// "1"s in its key, no whitespace or stray bits in its Base64, no longer DER lengths or padded integers. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CanonicalSignatureHeight = long.MaxValue;
+        public const long CanonicalSignatureTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a Bitcoin transaction the chain fixes in place of others on the same coins (a release, a fee
+        /// raise, a withdrawal or sweep taking a stopped withdrawal's coins) must pay a higher fee rate than each of them by
+        /// their real signed sizes, as Bitcoin nodes judge a replacement (BtcCanonicalWithdrawal.Outbids). Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ReplacementRealSizeHeight = long.MaxValue;
+        public const long ReplacementRealSizeTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height, where the membership chain judges a block's height (MembershipChain), a block taken by download behind
+        /// the tip needs its committee certificate, as the next block on a synced node does (BlockValidatorService.DownloadNeedsCertificate).
+        /// The committee there is read from the blocks below the block, the same on every node, so a node catching up no longer takes
+        /// a block no committee signed from the peer it syncs from.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DownloadCertificateHeight = long.MaxValue;
+        public const long DownloadCertificateTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a later rung of an election keeps the members of the rung before it and replaces only those its electors
+        /// found unreachable (VreeElection.Composition): the record names them (Replaced), and every elector that signs it has found
+        /// each one down by its own probe. A rung no longer draws a fresh window of the ranking, so an elector who withholds its
+        /// signature can delay an election but not choose who sits.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VreeRungReplaceHeight = long.MaxValue;
+        public const long VreeRungReplaceTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a block certificate is judged by at most one entry for each committee member, and only until enough
+        /// have verified (ConsensusCertificateVerifier.CountAttestations), in block validation and in fork choice: a certificate
+        /// padded with entries for a member cost one signature check each.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CertificateCheckBoundHeight = long.MaxValue;
+        public const long CertificateCheckBoundTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a vault's retired keys are looked at with its current one while they still hold coins: a retired
+        /// key too few of whose holders count to sign is marked stranded (BtcVaultKeys.CheckHealth), its coins stop backing the
+        /// vault's vBTC (BtcAttestBalance.DepositBtc), and the vault takes no new bridge lock (BtcVaultKeys.StrandedLockRefusal).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RetiredKeyHealthHeight = long.MaxValue;
+        public const long RetiredKeyHealthTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a block may not carry a transaction whose Data starts or ends with whitespace (admission refuses one
+        /// at any height): the block store trimmed text before the store kept it as given, so such a block failed its hash on every
+        /// node that took it from a peer's store.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DataEdgeWhitespaceHeight = long.MaxValue;
+        public const long DataEdgeWhitespaceTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height the remaining rules and state steps that read a transaction's Data through JObject keep date-shaped
+        /// text as the text it is (ConsensusData.ParseObjectNoDates): JObject.Parse read an ISO 8601 date with an offset in the
+        /// node's own time zone, so nodes in different time zones could judge one block differently.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DataDatesAsTextHeight = long.MaxValue;
+        public const long DataDatesAsTextTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a watched vault that holds less Bitcoin than its holders are owed shares the difference among
+        /// its payments from the first one: a withdrawal or bridge-exit part fixed or settled at or after it leaves its
+        /// share of the shortfall in the vault whatever caused the shortfall (BtcWithdrawals.ShortfallShare). Below it the
+        /// share starts only once the vault has paid a sweep's Bitcoin fee, and until then such a vault pays in full in
+        /// the order its holders withdraw. From it, too, what a settled payment left of its share is recorded as owed to
+        /// who asked for the payment, behind every holder's claim: once the vault holds more than it owes, and the
+        /// payment's Bitcoin transaction is buried (BtcAttestRules.ShareReturnBlocks), it is paid back oldest first, to a
+        /// withdrawal's requester as vBTC, to a bridge exit's burner as a refund on Base under "{burn}#{vault}#share"
+        /// with the same amount given back on the part's locks (BtcWithdrawals.PayBackShares). Below it the share is the
+        /// owner's for good. A bridge exit names its burner only from ExitPartRefundHeight, so this height is never
+        /// before that one (GlobalsNetworkHeights). A consensus change to apply: the amount of the transaction the chain
+        /// fixes for a payment changes, and so do balances and bridge refunds. Unset (long.MaxValue) on mainnet and
+        /// testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultShortfallSharedFromStartHeight = long.MaxValue;
+        public const long VaultShortfallSharedFromStartTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a vault that can lock for the bridge is as strong as the bridge's own rule. Its key signs with
+        /// the re-key count (67% of its holders, never all) and a re-key of it takes the same 90% of the eligible validators
+        /// a creation does. A public key below that count falls due for replacement, and a bridge lock is refused on a vault
+        /// whose key is below it or due (FrostDkgAttestation.KeyFloorActive, BtcVaultKeys.BridgeLockKeyRefusal). Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeVaultKeyFloorHeight = long.MaxValue;
+        public const long BridgeVaultKeyFloorTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a re-key is refused unless the ceremony time in its new key's UID can be read as a number and
+        /// is not later than the re-key transaction's own time plus the clock skew every transaction is allowed
+        /// (BtcVaultKeys.CeremonyTimeRefusal). Before it, a time too large to read is not judged at all and a time may lie
+        /// any distance ahead. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyCeremonyTimeHeight = long.MaxValue;
+        public const long RekeyCeremonyTimeTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a public vault's key, made new or by re-key, takes at least 90% of the eligible validators and
+        /// signs at exactly 55% of its holders, both counted in integers (FrostDkgAttestation.PairActive). Before it a
+        /// re-key signs at 67%, which a group under a third of the holders can freeze by withholding, and the key has no
+        /// other path to its coins. Keys made before the height keep their count until they are replaced. Unset
+        /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultKeyPairHeight = long.MaxValue;
+        public const long VaultKeyPairTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a rewind's headers must leave the stored chain at the height it rewinds to: its first header is not the
+        /// stored one there (BtcChainRules.BranchRefusal, as a report's header replacement already required). A rewind of the stored
+        /// headers plus the next real one carried more work and passed, undoing applied deposits and settlements with no reorg.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RewindMustDivergeHeight = long.MaxValue;
+        public const long RewindMustDivergeTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a voided exit part's burial wait starts at the block of the report part that voided it: while a report
+        /// split in several parts is applied, the pending block (BtcWithdrawals.VoidExitPart). The events-through height read before
+        /// moves only with the last part, so the wait could start up to a whole wait early and the part be paid twice after a reorg.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitReopenFromVoidingBlockHeight = long.MaxValue;
+        public const long ExitReopenFromVoidingBlockTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a reported transaction must pass Bitcoin's own transaction rules (BtcTxRules: each output and the outputs
+        /// together at most 21 million BTC, no coin spent twice), and a report may not take a vault's held total past 21 million BTC. A
+        /// report proves a transaction is in a buried block, not that the block is valid: an invalid one could credit any amount.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BtcTxMoneyRangeHeight = long.MaxValue;
+        public const long BtcTxMoneyRangeTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a report's or a rewind's headers must also meet the two Bitcoin header rules that are not about earlier
+        /// headers (BtcChainRules.LimitsRefusal): version 4 or more, and timed at most two hours after the report transaction's own
+        /// time. Without them, signers with some hashpower could time headers ahead before a retarget and make a branch cheaper.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BtcHeaderLimitsHeight = long.MaxValue;
+        public const long BtcHeaderLimitsTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a coin a report makes again after a rewind orphaned it is taken as of the report's block when a spend
+        /// too large to carry spends it there (BtcReportVerifier.DeriveFreezes). Its stored row kept the height of the dropped branch,
+        /// so the freeze was skipped and Bitcoin the vault no longer had kept counting as backing until a backfill.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long FreezeRecreatedCoinHeight = long.MaxValue;
+        public const long FreezeRecreatedCoinTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a withdrawal or exit part settled by an earlier transaction of its own that did not hold its coin
+        /// (BtcWithdrawals.ShownWithoutAHolder) is first pinned to that transaction's coins, as a settlement through them is
+        /// (HoldItsPaymentsCoins). A rewind dropping that transaction too then opens it again; before, it stayed settled and paid.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ShownPaymentHoldsItsCoinsHeight = long.MaxValue;
+        public const long ShownPaymentHoldsItsCoinsTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a re-key's participants are judged as the block before left the bonds (ValidatorBond.CeremonyEligibleBefore),
+        /// so a participant's exit earlier in the same block no longer makes apply skip a re-key block validation accepted, and a producer
+        /// with one colluding participant can no longer keep a failing key from being replaced.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyEligibleBeforeBlockHeight = long.MaxValue;
+        public const long RekeyEligibleBeforeBlockTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height an epoch's Bitcoin report signer set holds at most BtcAttestRules.MaxSignerSet validators; when more are
+        /// eligible the seats are drawn by the chain's VRF mix (BtcAttestApply.DrawSeats). Above about 1,200 signers a full report part
+        /// and the signatures it needs no longer fit one transaction, and Bitcoin attestation stopped for good.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SignerSetCapHeight = long.MaxValue;
+        public const long SignerSetCapTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a Bitcoin report signer endorses, in its heartbeat, the report it signed last, and members that neither
+        /// signed a mined report nor endorsed a mined or majority-endorsed one sit out later epochs until they do, at most a third of the
+        /// eligible (BtcSignerAttendance). Seats kept by heartbeats alone could withhold, unseen, and a third of them stalled attestation.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SignerEndorsementHeight = long.MaxValue;
+        public const long SignerEndorsementTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a credited Bitcoin coin counts toward what its vault's owner can spend only once buried as deep as its
+        /// block's credits ask (BtcDepositMaturity): the usual depth up to 10 BTC a block, then 12, 36 and 144 blocks, a coinbase 100.
+        /// A deposit of any size was spendable after the usual depth, so a large one made a Bitcoin double spend worth more than it cost.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DepositMaturityHeight = long.MaxValue;
+        public const long DepositMaturityTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a vault records, besides its current key, a key made for one of its replaced keys on another branch
+        /// (a re-key mined only on a branch the network left): coins paid to it are the vault's again and are swept to the current key.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SiblingKeyHeight = long.MaxValue;
+        public const long SiblingKeyTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height the time of the block in which a vault key falls due is kept on its row, and a re-key's
+        /// ceremony time is held to it on every node; a key that fell due before it has no time kept and is not held to one.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyDueTimeHeight = long.MaxValue;
+        public const long RekeyDueTimeTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a vault key that fell due before Globals.RekeyDueTimeHeight, and so has no due time kept, gets the time
+        /// of the block at this height as its due time, in a health check run on that block: its re-key's ceremony was held to no
+        /// lower bound on any node. Set at or after RekeyDueTimeHeight.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyDueTimeBackfillHeight = long.MaxValue;
+        public const long RekeyDueTimeBackfillTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height, with the vault key pair live (Globals.VaultKeyPairHeight), a public vault's key that signs with more
+        /// than the pair's count of its holders (a key re-keyed at 67%, or a creator's higher threshold) is due for a new key:
+        /// fewer than a third of its holders could hold its coins, and the pair reached only keys made after it.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long KeyAbovePairHeight = long.MaxValue;
+        public const long KeyAbovePairTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a withdrawal request's UniqueId has no whitespace at either end. The store trims a row's text when it
+        /// keeps it, and the reuse check looked the UniqueId up as given: a padded one passed it and was filed under the unpadded key,
+        /// so one requester could gather many rows under one key and make every later request under it read them all.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long WithdrawalUniqueIdUnpaddedHeight = long.MaxValue;
+        public const long WithdrawalUniqueIdUnpaddedTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a bridge exit to Bitcoin names the Base address that burned (BaseBurner). A part that can never be paid
+        /// (its destination is its own vault's) or that its vault cannot pay is refunded to that address; an exit without it
+        /// completed on its other parts and that part's share went to nobody.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitBurnerRequiredHeight = long.MaxValue;
+        public const long ExitBurnerRequiredTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a sale completion's payments are picked from its Data as the apply reads it
+        /// (ConsensusData.ParseObjectNoDates): read with date parsing on, a payment whose Data looked like a date was rewritten
+        /// in the node's time zone and could gain or lose the 1/2 or 2/2 tag, so nodes in different zones judged the sale differently.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SalePaymentsReadAsAppliedHeight = long.MaxValue;
+        public const long SalePaymentsReadAsAppliedTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a bridge transaction whose Allocations is an array that cannot be read as allocations is refused in a block,
+        /// as builds before Globals.BridgeAllocationsArrayHeight refused it, and an exit failed by rule, voided or given its share back
+        /// gives back only what it drew from its locks (DrawnAllocationsJson), not what it asked for.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeAllocationsDrawnHeight = long.MaxValue;
+        public const long BridgeAllocationsDrawnTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a bridge exit part's share given back to its burner and its locks (BtcWithdrawals.PayBackShares) is
+        /// recorded on the part, lock by lock, and every later step that pays, refunds or gives back the part (fixed again,
+        /// refunded by rule, voided, failed) takes it off: after a Bitcoin reorganisation deeper than the share's wait the part
+        /// owes what is left, not its whole amount. Set at or after BridgeAllocationsDrawnHeight.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitShareGivenBackHeight = long.MaxValue;
+        public const long ExitShareGivenBackTestnetHeight = long.MaxValue;
 
         /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it

@@ -439,6 +439,16 @@ namespace VerifiedXCore.Services
             => Globals.LastBlock != null && AtSyncedTip(block.Height, Globals.LastBlock.Height, Globals.IsChainSynced);
 
         /// <summary>
+        /// Whether a block taken by download behind the tip still needs its certificate: from
+        /// <see cref="Globals.DownloadCertificateHeight"/>, at a height the membership chain judges. There the committee is read
+        /// from the blocks below this one, the same on every node that holds them, and the blocks are stored and served with
+        /// their certificates, so a node catching up can ask for one. Below the chain's start the committee is this node's own
+        /// records, which can differ from the ones that signed, so the exemption stays there.
+        /// </summary>
+        internal static bool DownloadNeedsCertificate(Block block)
+            => block.Height >= Globals.DownloadCertificateHeight && MembershipChain.ActiveAt(block.Height);
+
+        /// <summary>
         /// A caster's commit rule (pure). With an agreed hash for the height, the block must match it — at the live tip
         /// even when the caller asked to skip the caster check (the download loop does). Without one, a live-tip block
         /// is refused on the normal commit path (agreement still pending), and accepted from a download only when it
@@ -717,6 +727,12 @@ namespace VerifiedXCore.Services
                 return false;
             }
 
+            // Nor by a node whose block store misses blocks: rules that read older blocks would judge from what it lacks.
+            if (Globals.DatabaseCorruptionDetected)
+            {
+                return false;
+            }
+
             // Nor on a withdrawal store a rebuild left unfinished (it is rebuilt again meanwhile).
             if (VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks())
             {
@@ -915,8 +931,10 @@ namespace VerifiedXCore.Services
                 // Except for the next block on a synced node (AtSyncedTip), whatever the path and however long the chain
                 // has stalled: there the certificate exists (ValidateBlocks tops it up first) and is required.
                 // A block carrying an election record has no such exemption: it is the record's first block, and its certificate is what ties the two.
+                // Nor, from DownloadCertificateHeight, has a block whose committee the membership chain gives (DownloadNeedsCertificate).
                 var heldBeforeCertificate = HeldRecord(); // before the committee is read: a record that arrives after this is a newer one
-                if (!validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null) && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
+                if (!validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null || DownloadNeedsCertificate(block))
+                    && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                 {
                     // The next block's certificate, refused on who may attest or how many must: the committee is this
                     // node's record's. A missing certificate, or one for another block, is refused under any record.
@@ -1364,6 +1382,9 @@ namespace VerifiedXCore.Services
                             return known;
                         }
 
+                        // Each sibling's contract call is read once for the block, not once per pair of one sender's transactions.
+                        var siblingCalls = new TransactionUtility.ScDataOnce();
+
                         var heldBeforeTransactions = HeldRecord(); // before any transaction's committee is read
                         foreach (Transaction blkTransaction in orderedTransactions)
                         {
@@ -1540,10 +1561,10 @@ namespace VerifiedXCore.Services
                                                                             scUID = (string?)scData["ContractUID"];
                                                                             if (otx.Data != null)
                                                                             {
-                                                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
+                                                                                var memscInfo = siblingCalls.Info(otx);
                                                                                 if (memscInfo.Item2)
                                                                                 {
-                                                                                    var ottxDataArray = JsonConvert.DeserializeObject<JArray>(otx.Data);
+                                                                                    var ottxDataArray = memscInfo.Item5;
                                                                                     if (ottxDataArray != null)
                                                                                     {
                                                                                         var ottxData = ottxDataArray[0];
@@ -1586,10 +1607,10 @@ namespace VerifiedXCore.Services
                                                                             scUID = (string?)scData["ContractUID"];
                                                                             if (otx.Data != null)
                                                                             {
-                                                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
+                                                                                var memscInfo = siblingCalls.Info(otx);
                                                                                 if (memscInfo.Item2)
                                                                                 {
-                                                                                    var ottxDataArray = JsonConvert.DeserializeObject<JArray>(otx.Data);
+                                                                                    var ottxDataArray = memscInfo.Item5;
                                                                                     if (ottxDataArray != null)
                                                                                     {
                                                                                         var ottxData = ottxDataArray[0];
@@ -1637,10 +1658,10 @@ namespace VerifiedXCore.Services
                                                                         {
                                                                             if (otx.Data != null)
                                                                             {
-                                                                                var memscInfo = TransactionUtility.GetSCTXFunctionAndUID(otx);
+                                                                                var memscInfo = siblingCalls.Info(otx);
                                                                                 if (!memscInfo.Item2 && memscInfo.Item1)
                                                                                 {
-                                                                                    var jobj = JObject.Parse(otx.Data);
+                                                                                    var jobj = siblingCalls.Object(otx);
                                                                                     var otscUID = jobj["ContractUID"]?.ToObject<string?>();
                                                                                     var otFunction = jobj["Function"]?.ToObject<string?>();
 
@@ -1877,8 +1898,6 @@ namespace VerifiedXCore.Services
                         if (validateOnly)
                             return result;
 
-                        undoCarriedRecord = null; // the block is taken: its record stays
-
                         //For testing purposes
                         //if (block.Height == 272333)
                         //{
@@ -1886,6 +1905,7 @@ namespace VerifiedXCore.Services
                         //}
 
                         await BlockchainData.AddBlock(block, updateCLI);//add block to chain.
+                        undoCarriedRecord = null; // the block is stored: its record stays (a block not stored is refused, and the records it replaced are put back)
                         committedHeight = block.Height;
                         Nodes.BlockcasterNode.NoteBlockCommitted(); // DESYNC-CLOCK-FIX: every commit path (message 7, gossip, HeightSync, download) refreshes the stall clock
                         UpdateMemBlocks(block);//update mem blocks
@@ -2296,6 +2316,7 @@ namespace VerifiedXCore.Services
             bool result = false;
 
             if (block == null) return result; //null block submitted. reject 
+            if (Globals.DatabaseCorruptionDetected) return result; // a node whose block store misses blocks produces none (ValidateBlockOnce)
 
             if (block.Height != 0)
             {

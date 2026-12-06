@@ -26,12 +26,17 @@ namespace VerifiedXCore.Data
             // DateTime/DateTimeOffset RegisterType handlers to Global — most databases rely on
             // LiteDB's default DateTime handling and changing it would alter their on-disk format.
             BsonMapper.Global = new BsonMapper(null, LegacyTypeNameBinder.Instance);
+            StringMapBson.Register(BsonMapper.Global);
         }
 
         /// <summary>Mapper for the DBs that need ISO-8601 DateTime round-tripping; includes the legacy type-name binder.</summary>
         private static BsonMapper CreateDbMapper()
         {
             var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance);
+            StringMapBson.Register(mapper);
+            // Text is stored as given. The mapper's default trims it, and a transaction's hash covers its Data verbatim: a
+            // block whose Data ended in a space was valid as received and failed its hash as read back and served.
+            mapper.TrimWhitespace = false;
             mapper.RegisterType<DateTime>(
                 value => value.ToString("o", CultureInfo.InvariantCulture),
                 bson => DateTime.ParseExact(bson, "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
@@ -159,6 +164,28 @@ namespace VerifiedXCore.Data
             pool.EnsureIndexSafe(x => x.TransactionType, false);
         }
 
+        /// <summary>
+        /// The withdrawal-request indexes, made wherever the database is opened: at start, and when a chain-reference
+        /// migration recreates it (without them the requests are read by scanning every row until the next start).
+        /// </summary>
+        private static void EnsureWithdrawalRequestIndexes(string caller)
+        {
+            var vbtcWithdrawalRequests = DB_VBTCWithdrawalRequests.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest>(RSRV_VBTC_WITHDRAWAL_REQUESTS);
+            vbtcWithdrawalRequests.EnsureIndexSafe(x => x.TransactionHash);
+            vbtcWithdrawalRequests.EnsureIndexSafe(x => x.RequestorAddress);
+            // The contract UID as a request's transaction spelled it has no length before the path-audit rules: indexed
+            // only up to 200 characters (round 34; a plain index made by round 33 is dropped).
+            DropIndexOn(DB_VBTCWithdrawalRequests, RSRV_VBTC_WITHDRAWAL_REQUESTS, "$.SmartContractUID");
+            try { vbtcWithdrawalRequests.EnsureIndex(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.ShortUidIndexName, VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.ShortUidIndexExpression); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request contract index: {ex.Message}", caller); }
+            // The owner's add-back reads a vault's Completed rows; its requested and cancelled rows are never deleted.
+            try { vbtcWithdrawalRequests.EnsureIndex(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedShortUidIndexName, VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedShortUidIndexExpression); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request completed index: {ex.Message}", caller); }
+            // A request's UniqueId is looked up under its requester and contract; a requester's other rows are never deleted.
+            try { VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EnsureKeyHashes(DB_VBTCWithdrawalRequests); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request key index: {ex.Message}", caller); }
+        }
+
         /// <summary>Drops <paramref name="collection"/>'s index on <paramref name="expression"/>, if it has one (round 34).</summary>
         private static void DropIndexOn(LiteDatabase db, string collection, string expression)
         {
@@ -248,25 +275,14 @@ namespace VerifiedXCore.Data
             // every row ever written (fifth review, round 28).
             rsrvTransactions.EnsureIndexSafe(x => x.ReserveTransactionStatus);
             rsrvTransactions.EnsureIndexSafe(x => x.FromAddress);
+            // The snapshot reads the rows changed since a slot's height.
+            rsrvTransactions.EnsureIndexSafe(x => x.LastModifiedHeight);
             try { rsrvTransactions.EnsureIndex(ReserveTransactions.DueIndexName, ReserveTransactions.DueIndexExpression); } // round 34
             catch (Exception ex) { ErrorLogUtility.LogError($"Reserve due index: {ex.Message}", "DbContext.Initialize()"); }
             // Withdrawal requests had no index: every request, settlement, owner balance and vault creation read every
             // request row ever stored, on every node, and the table only grows (fifth review, round 33). Readers keep the
             // order they read rows in before (by Id) wherever more than one can match.
-            var vbtcWithdrawalRequests = DB_VBTCWithdrawalRequests.GetCollection<VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest>(RSRV_VBTC_WITHDRAWAL_REQUESTS);
-            vbtcWithdrawalRequests.EnsureIndexSafe(x => x.TransactionHash);
-            vbtcWithdrawalRequests.EnsureIndexSafe(x => x.RequestorAddress);
-            // The contract UID as a request's transaction spelled it has no length before the path-audit rules: indexed
-            // only up to 200 characters (round 34; a plain index made by round 33 is dropped).
-            DropIndexOn(DB_VBTCWithdrawalRequests, RSRV_VBTC_WITHDRAWAL_REQUESTS, "$.SmartContractUID");
-            try { vbtcWithdrawalRequests.EnsureIndex(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.ShortUidIndexName, VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.ShortUidIndexExpression); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request contract index: {ex.Message}", "DbContext.Initialize()"); }
-            // The owner's add-back reads a vault's Completed rows; its requested and cancelled rows are never deleted.
-            try { vbtcWithdrawalRequests.EnsureIndex(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedShortUidIndexName, VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.CompletedShortUidIndexExpression); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request completed index: {ex.Message}", "DbContext.Initialize()"); }
-            // A request's UniqueId is looked up under its requester and contract; a requester's other rows are never deleted.
-            try { VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EnsureKeyHashes(DB_VBTCWithdrawalRequests); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request key index: {ex.Message}", "DbContext.Initialize()"); }
+            EnsureWithdrawalRequestIndexes("DbContext.Initialize()");
             // Token votes likewise: each vote cast read every vote ever cast in validation and again in apply, and a vote
             // costs one fee (round 33). Only fields whose every value is bounded are indexed: LiteDB refuses an index key
             // over 1,023 bytes and the write is lost, so a node with the index dropped a row a node without it kept (a
@@ -615,8 +631,7 @@ namespace VerifiedXCore.Data
             DB_Bitcoin = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_BITCOIN, Connection = ConnectionType.Direct, ReadOnly = false });
             DB_TokenizedWithdrawals = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_TOKENIZED_WITHDRAWALS, Connection = ConnectionType.Direct, ReadOnly = false });
             DB_VBTCWithdrawalRequests = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, Connection = ConnectionType.Direct, ReadOnly = false });
-            try { VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EnsureKeyHashes(DB_VBTCWithdrawalRequests); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Withdrawal request key index: {ex.Message}", "DbContext.MigrateDbNewChainRef()"); }
+            EnsureWithdrawalRequestIndexes("DbContext.MigrateDbNewChainRef()");
             DB_vBTC = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_VBTC, Connection = ConnectionType.Direct, ReadOnly = false });
             VerifiedXCore.Bitcoin.Models.VBTCWithdrawalCancellation.EnsureIndexes(DB_vBTC);
             DB_Shares = new LiteDatabase(new ConnectionString { Filename = path + RSRV_DB_SHARES, Connection = ConnectionType.Direct, ReadOnly = false });

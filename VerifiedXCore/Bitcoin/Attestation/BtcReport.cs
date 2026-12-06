@@ -72,6 +72,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// (Globals.ExitPartRefundHeight). Counted in Bitcoin blocks, as the burial is, so no state but the part's is read.
         /// </summary>
         public static int ExitPartRefundBlocks => ExitPartRefundBlocksOverride ?? QuietBlocks;
+        /// <summary>
+        /// Bitcoin blocks the transaction that settled a payment must be buried under before the part of the payment's
+        /// shortfall share it did not pay may be paid back to who asked for it (Globals.VaultShortfallSharedFromStartHeight).
+        /// A reorganisation can undo a settlement; what has been paid back, vBTC already spent or a refund minted on
+        /// Base, cannot be taken back.
+        /// </summary>
+        public static int ShareReturnBlocks => ShareReturnBlocksOverride ?? QuietBlocks;
+        /// <summary>Tests only.</summary>
+        internal static int? ShareReturnBlocksOverride;
         /// <summary>Tests only.</summary>
         internal static int? ExitPartRefundBlocksOverride;
         /// <summary>Tests only: a shorter wait, so that a run of a few hundred blocks reaches it.</summary>
@@ -124,6 +133,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Signatures needed from a set of this size: two thirds, rounded up, and never fewer than <see cref="MinSigners"/>.</summary>
         public static int RequiredSignatures(int setSize) => Math.Max(MinSigners, (2 * setSize + 2) / 3);
+
+        /// <summary>
+        /// The most validators in one epoch's signer set (from <see cref="Globals.SignerSetCapHeight"/>). Every signature of
+        /// a full set (about 270 characters each), with the largest part a report can carry, fits in
+        /// <see cref="MaxReportTxBytes"/>: a report signed by the whole set can always be mined. Without a cap, above about
+        /// 1,200 signers even the two thirds required no longer fit beside a full part, and reporting stopped for good.
+        /// When more validators are eligible, the seats are drawn (<see cref="BtcAttestApply.DrawSeats"/>).
+        /// </summary>
+        public static int MaxSignerSet => MaxSignerSetOverride ?? 600;
+        internal static int? MaxSignerSetOverride;
     }
 
     public sealed class BtcReportSignature
@@ -243,12 +262,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return JsonConvert.SerializeObject(this, Canonical);
         }
 
-        /// <summary>What the validators sign: the SHA-256 of the canonical text without the signatures, lowercase hex.</summary>
+        /// <summary>
+        /// The text encoding a report is hashed in: UTF-8 that refuses a lone UTF-16 surrogate instead of writing a
+        /// replacement character for it, so that two texts never share one hash. For any other text the bytes are the
+        /// same as <see cref="Encoding.UTF8"/>'s (neither writes a byte-order mark here).
+        /// </summary>
+        internal static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+        /// <summary>
+        /// What the validators sign: the SHA-256 of the canonical text without the signatures, lowercase hex. Throws
+        /// when the text holds a lone surrogate; <see cref="TryParse"/> refuses such a text, so a parsed report never does.
+        /// </summary>
         public string Hash()
         {
             var held = Signatures;
             Signatures = null;
-            try { return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(this, Canonical)))).ToLowerInvariant(); }
+            try { return Convert.ToHexString(SHA256.HashData(StrictUtf8.GetBytes(JsonConvert.SerializeObject(this, Canonical)))).ToLowerInvariant(); }
             finally { Signatures = held; }
         }
 
@@ -277,6 +306,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 report = null;
                 reason = "the Bitcoin report is not in its canonical form";
+                return false;
+            }
+            // Text that UTF-8 cannot carry (a lone surrogate) has no hash of its own. No field of a valid report holds one.
+            try { StrictUtf8.GetByteCount(data); }
+            catch (EncoderFallbackException)
+            {
+                report = null;
+                reason = "the Bitcoin report is not valid text";
                 return false;
             }
             return true;

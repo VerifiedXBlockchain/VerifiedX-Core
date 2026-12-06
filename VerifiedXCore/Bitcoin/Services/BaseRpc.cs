@@ -172,9 +172,24 @@ namespace VerifiedXCore.Bitcoin.Services
 
         // ── The clients ──────────────────────────────────────────────────────────────────
 
-        private static Web3 Client(string url) => new Web3(url);
+        /// <summary>
+        /// The longest one call to a provider is waited for. The node set none of its own, so every read of Base, and each
+        /// loop that waits on one (the burn watch, the signer-set sync, a mint's checks), was bounded only by whatever the
+        /// RPC library's default happened to be. It is the library's present default, now the node's own.
+        /// </summary>
+        internal static TimeSpan RpcTimeout = TimeSpan.FromSeconds(20);
 
-        private static Web3 Client(Account account, string url) => new Web3(account, url);
+        private static Web3 Client(string url)
+        {
+            Nethereum.JsonRpc.Client.ClientBase.ConnectionTimeout = RpcTimeout;
+            return new Web3(url);
+        }
+
+        private static Web3 Client(Account account, string url)
+        {
+            Nethereum.JsonRpc.Client.ClientBase.ConnectionTimeout = RpcTimeout;
+            return new Web3(account, url);
+        }
 
         // ── The chain id ─────────────────────────────────────────────────────────────────
 

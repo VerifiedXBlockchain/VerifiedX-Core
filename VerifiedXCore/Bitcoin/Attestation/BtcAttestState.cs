@@ -64,6 +64,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long HealthCheckedAtVfxHeight { get; set; }
         /// <summary>The block from which the key had too few healthy holders to be kept (a re-key may be made); 0 while it has enough.</summary>
         public long RekeyDueSinceVfxHeight { get; set; }
+        /// <summary>
+        /// The time of the block from which the key was due (<see cref="RekeyDueSinceVfxHeight"/>), kept from
+        /// <see cref="Globals.RekeyDueTimeHeight"/>: a re-key's ceremony is held to it on every node, whether or not the node
+        /// holds that block. 0 while the key is not due, and for a key that fell due before the height.
+        /// </summary>
+        public long RekeyDueSinceTimestamp { get; set; }
+        /// <summary>
+        /// For a retired key, from <see cref="Globals.RetiredKeyHealthHeight"/>: the block from which fewer of its holders
+        /// counted than sign with it, so coins under it cannot be moved; 0 while enough count. Coins under it, the ones it
+        /// held and any paid to its address since, do not back the vault's vBTC meanwhile (<see cref="BtcVaultKeys.BackingSats"/>).
+        /// </summary>
+        public long StrandedSinceVfxHeight { get; set; }
+        /// <summary>
+        /// For a key made on another branch to replace one of the vault's replaced keys (a re-key mined only on a branch
+        /// the network left, Globals.SiblingKeyHeight): the script of the key it was made to replace. Such a key is never the
+        /// vault's current key: it is recorded retired, and what is paid to it is swept to the current key. Null otherwise.
+        /// </summary>
+        public string? SiblingOfScriptHex { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -116,6 +134,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? FreeOf { get; set; }
         /// <summary>The deposit script the coin pays (which of the vault's keys signs for it). Null: the vault's first script.</summary>
         public string? ScriptHex { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.DepositMaturityHeight"/>: the VFX block that credited the coin; 0 for a coin credited before.
+        /// Such a coin counts toward what its vault's owner can spend only once it is buried as deep as its value asks
+        /// (<see cref="BtcDepositMaturity"/>).
+        /// </summary>
+        public long CreditedAtVfxHeight { get; set; }
+        /// <summary>
+        /// Paid by a transaction that also spent a coin of the same vault: a withdrawal's change, a sweep's output. Only the
+        /// vault's signers could make it, so nobody outside can double spend it, and it counts at the usual depth.
+        /// </summary>
+        public bool VaultMade { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -141,6 +170,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// nobody else was charged for them, so they fall on the owner's figure.
         /// </summary>
         public long SweepFeeSats { get; set; }
+        /// <summary>
+        /// What this vault has paid back to the requesters of settled withdrawals of the share they were not paid
+        /// (<see cref="VaultWithdrawalRow.ShareReturnSats"/>), in all. Taken off the owner's figure: a completed
+        /// withdrawal is added back to it in full, and this part of it went back to the requester.
+        /// </summary>
+        public long ShareReturnSats { get; set; }
+        /// <summary>
+        /// What this vault's settled payments recorded as owed and have not been paid back
+        /// (<see cref="VaultWithdrawalRow.ShareReturnSats"/> of rows not yet paid back), in all. Taken off what the owner
+        /// can spend: it is the vault's to pay back before any of it is the owner's.
+        /// </summary>
+        public long ShareOwedSats { get; set; }
         public long LastModifiedHeight { get; set; }
 
         /// <summary>What the vault holds on Bitcoin: unspent coins and coins pinned to a withdrawal not yet confirmed.</summary>
@@ -174,7 +215,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long AtVfxHeight { get; set; }
         /// <summary>Validator addresses, ordinal order.</summary>
         public List<string> Addresses { get; set; } = new();
+        /// <summary>From <see cref="Globals.SignerEndorsementHeight"/>: eligible validators left out of this epoch's set for not taking part (<see cref="BtcSignerAttendance"/>).</summary>
+        public List<string>? Benched { get; set; }
+        /// <summary>The hashes of the reports and rewinds mined under this epoch's signatures.</summary>
+        public List<string>? MinedReports { get; set; }
+        /// <summary>The validators whose signatures those mined reports carried.</summary>
+        public List<string>? SignedMined { get; set; }
+        /// <summary>The reports its members (and benched validators) endorsed in their heartbeats, the newest few each.</summary>
+        public Dictionary<string, List<ReportEndorsementEntry>>? Endorsements { get; set; }
         public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>One endorsement a heartbeat carried: a report hash and the endorser's signature over it, a report signature.</summary>
+    public sealed class ReportEndorsementEntry
+    {
+        public string ReportHash { get; set; } = "";
+        public string Signature { get; set; } = "";
+        public long AtVfxHeight { get; set; }
     }
 
     public enum VaultWithdrawalState
@@ -257,11 +314,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>For a sweep: the script of the key it moves coins from.</summary>
         public string? SweepFromScriptHex { get; set; }
         /// <summary>
-        /// Sats of this withdrawal (or exit part) that stay in the vault to make good Bitcoin fees of moving the vault to a
-        /// new key that its owner's figure could not carry (plan 8.8): its share of that shortfall, fixed when it was
-        /// pinned. Its Bitcoin transaction pays <see cref="AmountSats"/> less this.
+        /// Sats of this withdrawal (or exit part) that stay in the vault to make good what the vault holds less than its
+        /// holders are owed (BtcWithdrawals.ShortfallShare): its share of that shortfall, fixed when it was pinned, and for
+        /// an exit part fixed again after its share was given back, that given-back share as well
+        /// (BtcWithdrawals.ShareLeftUnpaid). Its Bitcoin transaction pays <see cref="AmountSats"/> less this.
         /// </summary>
         public long ShortfallShareSats { get; set; }
+        /// <summary>
+        /// From Globals.VaultShortfallSharedFromStartHeight: the part of <see cref="ShortfallShareSats"/> the transaction
+        /// that settled this row did not pay, recorded as owed to who asked for the payment. A claim behind every
+        /// holder's: it is paid back only once the vault holds more than it owes (BtcWithdrawals.PayBackShares), to a
+        /// withdrawal's requester as vBTC, to a bridge exit's burner as a refund on Base. 0 when nothing is owed.
+        /// </summary>
+        public long ShareReturnSats { get; set; }
+        /// <summary>
+        /// The Bitcoin height the chain must have reported through before <see cref="ShareReturnSats"/> may be paid back:
+        /// the settling transaction's block and <see cref="BtcAttestRules.ShareReturnBlocks"/> more. Also the order they
+        /// are paid back in, oldest first. 0 when nothing is waiting.
+        /// </summary>
+        public long ShareReturnDueBitcoinHeight { get; set; }
+        /// <summary>The block <see cref="ShareReturnSats"/> was paid back in; 0 while it has not been.</summary>
+        public long ShareReturnedAtVfxHeight { get; set; }
+        /// <summary>
+        /// For a bridge exit part whose share was paid back (from Globals.ExitShareGivenBackHeight): what was given back on
+        /// each of its locks, the same amount refunded to its burner. The part owes that much less from then on
+        /// (BtcWithdrawals.ShareGivenBackSats). Null for any other row.
+        /// </summary>
+        public List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>? ShareGivenBackOnLocks { get; set; }
         /// <summary>
         /// A bridge exit part's share of its holder's least payout (Globals.ExitMinPayoutHeight): ceil(minimum x part / exit),
         /// what its first transaction must pay at least and what a fee raise does not go below. 0: none.
@@ -366,6 +445,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             withdrawals.EnsureIndex(x => x.RequestHash);
             withdrawals.EnsureIndex(x => x.LastModifiedHeight);
             withdrawals.EnsureIndex(x => x.RequestVfxHeight); // the sweep rate reads the last thousand blocks' requests only
+            withdrawals.EnsureIndex(x => x.ShareReturnDueBitcoinHeight); // 0 on every row with nothing owed: those are never read
             // A vault's rows in one state are read without its rows in every other state, which are never deleted.
             try { withdrawals.EnsureIndex(VaultStateIndexName, VaultStateIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal vault and state index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -414,11 +494,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static VaultDepositScriptRow? ScriptRowForVault(string? scUID, LiteDatabase? db = null) =>
             string.IsNullOrEmpty(scUID) ? null : ScriptRowsForVault(scUID, db).LastOrDefault();
 
-        /// <summary>Every key the vault has had, oldest first.</summary>
+        /// <summary>
+        /// Every key the vault has had, oldest first. A key made on another branch for a replaced key comes before the key of
+        /// its generation on this branch (<see cref="VaultDepositScriptRow.SiblingOfScriptHex"/>), so the last is always the
+        /// vault's current key and the first its key of creation.
+        /// </summary>
         public static List<VaultDepositScriptRow> ScriptRowsForVault(string? scUID, LiteDatabase? db = null) =>
             string.IsNullOrEmpty(scUID) ? new List<VaultDepositScriptRow>()
                 : (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Find(x => x.SmartContractUID == scUID)
-                    .OrderBy(r => r.Generation).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+                    .OrderBy(r => r.Generation).ThenBy(r => r.SiblingOfScriptHex == null ? 1 : 0).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
 
         /// <summary>The key a coin is held under: the script it pays (the vault's first script for a coin recorded without one).</summary>
         public static VaultDepositScriptRow? ScriptRowOfCoin(VaultCoinRow? coin, LiteDatabase? db = null) =>
@@ -505,6 +589,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
         }
 
+        public static void AddShareReturn(string scUID, long sats, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var total = Total(scUID, d);
+            total.ShareReturnSats += sats;
+            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
+        }
+
+        public static void AddShareOwed(string scUID, long sats, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var total = Total(scUID, d);
+            total.ShareOwedSats += sats;
+            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
+        }
+
+        /// <summary>Settled rows with a share recorded as owed whose wait is over now that Bitcoin is reported through <paramref name="bitcoinHeight"/>.</summary>
+        public static List<VaultWithdrawalRow> ShareReturnsDue(long bitcoinHeight, LiteDatabase? db = null) =>
+            // One range on the indexed field: the rows with nothing waiting (0, nearly all of them) are never read.
+            bitcoinHeight < 1 ? new List<VaultWithdrawalRow>()
+                : (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals)
+                    .Find(LiteDB.Query.Between(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 1L, bitcoinHeight)).ToList();
+
         public static void AddSweepFee(string scUID, long sats, LiteDatabase? db = null)
         {
             var d = db ?? Db;
@@ -561,6 +670,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Concat(col.Find(LiteDB.Query.EQ(VaultStateIndexExpression, scUID)))
                 .Where(x => x.State == state && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
+                .ToList();
+        }
+
+        /// <summary>
+        /// The vault's settled withdrawals whose share is still owed back (recorded, not yet paid back). Read through the
+        /// index on <see cref="VaultWithdrawalRow.ShareReturnDueBitcoinHeight"/>, which is above 0 exactly while a share is
+        /// owed: settled rows with nothing owed (nearly all of them) are never loaded.
+        /// </summary>
+        public static List<VaultWithdrawalRow> SharesStillOwed(string scUID, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var collation = d.Collation;
+            return d.GetCollection<VaultWithdrawalRow>(Withdrawals)
+                .Find(LiteDB.Query.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
+                .Where(x => x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
+                    && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
                 .ToList();
         }
 

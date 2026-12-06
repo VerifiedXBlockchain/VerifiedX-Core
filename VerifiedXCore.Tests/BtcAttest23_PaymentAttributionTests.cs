@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
     /// paid, settles it; one nothing was open for is kept and settles the request or exit applied later for it.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest23_PaymentAttributionTests : BtcAttestTestBase
+    public partial class BtcAttest23_PaymentAttributionTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";

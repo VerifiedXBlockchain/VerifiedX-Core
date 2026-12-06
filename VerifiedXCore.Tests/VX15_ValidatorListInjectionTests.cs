@@ -70,6 +70,7 @@ namespace VerifiedXCore.Tests
             };
             Globals.BannedIPs ??= new ConcurrentDictionary<string, Peers>();
             Globals.ValAPIPort = _stub.Port;
+            NetworkValidator.LivenessDialsLocalAddressesForTests = true; // the stub listens on this machine
             Globals.NetworkValidators.Clear();
             ValidatorListExchange.ClearPending();
             Fund(_validator.Address);
@@ -78,6 +79,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             _stub.Dispose();
+            NetworkValidator.LivenessDialsLocalAddressesForTests = false;
             Globals.NetworkValidators.Clear();
             ValidatorListExchange.ClearPending();
             Globals.LastBlock = _priorLastBlock;

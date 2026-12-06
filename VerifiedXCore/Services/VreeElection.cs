@@ -31,6 +31,8 @@ namespace VerifiedXCore.Services
         public const string ScheduledRotationChangeType = "ScheduledRotation";
         public const string MaintenanceHoldChangeType = "MaintenanceHold";
         public const int SchemeVersionV1 = 1;
+        /// <summary>A later rung keeps the members of the one before and replaces only those found unreachable (<see cref="Composition"/>).</summary>
+        public const int SchemeVersionV2 = 2;
 
         /// <summary>Tip age at which rung 0 opens: every existing self-heal runs first.</summary>
         public const long ElectSeconds = 300;
@@ -90,7 +92,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>The election's fields, appended to the signed payload of a record that has them.</summary>
         public static string PayloadSuffix(CasterMembershipRecord r) =>
-            $"|VREE-V1|{NetworkId}|{ConsensusMessageFormatter.NormalizeHash(r.EpochHash)}|{r.Rung}|{r.SchemeVersion}|{r.LapseHeight}|{r.HoldSeconds}";
+            $"|VREE-V1|{NetworkId}|{ConsensusMessageFormatter.NormalizeHash(r.EpochHash)}|{r.Rung}|{r.SchemeVersion}|{r.LapseHeight}|{r.HoldSeconds}"
+            + (r.SchemeVersion >= SchemeVersionV2 ? $"|{string.Join(",", r.Replaced ?? new List<string>())}" : "");
 
         // ── Thresholds ──────────────────────────────────────────────────────────────────────────
 
@@ -136,6 +139,125 @@ namespace VerifiedXCore.Services
             return Enumerable.Range(0, Math.Min(RungSize, n)).Select(i => ranked[(start + i) % n]).ToList();
         }
 
+        // ── Scheme 2: a later rung replaces only unreachable members ────────────────────────────
+        //
+        // Under scheme 1 every rung drew a fresh window of five from the ranking, so electors able to block ratification
+        // could withhold their signatures, rung after rung, until a window gave them a majority of the seats, then sign it.
+        // Under scheme 2 a rung is the ranking's first five, passing over the members the record names as replaced, and an
+        // elector signs it only when its own probe found every one of them down. Withholding signatures then only delays
+        // an election (the seed reset ends a long stall); it no longer chooses who sits.
+
+        /// <summary>Whether an election record taking effect at <paramref name="effectiveHeight"/> is under scheme 2.</summary>
+        public static bool ReplacesUnreachable(long effectiveHeight) => effectiveHeight >= Globals.VreeRungReplaceHeight;
+
+        /// <summary>The signature scheme of an election record taking effect at <paramref name="effectiveHeight"/>.</summary>
+        public static int SchemeFor(long effectiveHeight) => ReplacesUnreachable(effectiveHeight) ? SchemeVersionV2 : SchemeVersionV1;
+
+        /// <summary>A scheme-2 rung's members: the first five of the ranking, passing over the replaced.</summary>
+        public static List<string> Composition(IReadOnlyList<string> ranked, IEnumerable<string>? replaced)
+        {
+            var skip = new HashSet<string>(replaced ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
+            return ranked.Where(a => !skip.Contains(a)).Take(RungSize).ToList();
+        }
+
+        /// <summary>
+        /// Why <paramref name="replaced"/> cannot be the replaced members of scheme-2 rung <paramref name="rung"/>, or null.
+        /// Rung 0 replaces nobody and every later rung somebody: a rung whose members all answer is not followed by another.
+        /// Each replaced member is a candidate, named once, in rank order, that sat in the rung when it was replaced (the list
+        /// is one some sequence of replacements gives); at most five a rung, and five candidates must be left to sit.
+        /// </summary>
+        public static string? ReplacedRefusal(IReadOnlyList<string> ranked, int rung, IReadOnlyList<string>? replaced)
+        {
+            replaced ??= Array.Empty<string>();
+            if (rung < 0) return "no such rung";
+            if (rung == 0) return replaced.Count == 0 ? null : "rung 0 replaces nobody";
+            if (replaced.Count == 0) return $"rung {rung} replaces nobody: a later rung only replaces members found unreachable";
+            if (replaced.Count > (long)RungSize * rung) return $"rung {rung} replaces {replaced.Count} members, more than {RungSize} a rung";
+            if (ranked.Count - replaced.Count < Math.Min(RungSize, ranked.Count)) return "too few candidates are left to fill the rung";
+            var place = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (var i = 0; i < ranked.Count; i++) place[ranked[i]] = i;
+            // The j-th replaced member in rank order sat in the rung only if fewer than five members not replaced rank above
+            // it: its place is below five plus the j replaced above it. That holds for every entry exactly when the list is one
+            // a sequence of replacements, each of a member then sitting, can give.
+            var last = -1;
+            for (var j = 0; j < replaced.Count; j++)
+            {
+                var a = replaced[j];
+                if (a == null || !place.TryGetValue(a, out var p)) return $"{a} is not a candidate of this election";
+                if (p <= last) return "the replaced members are not distinct and in rank order";
+                if (p >= RungSize + j) return $"{a} did not sit in the rung it is replaced from";
+                last = p;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// The members a node that finds <paramref name="down"/> down would replace for rung <paramref name="rung"/>: from the
+        /// first five, each member found down is passed over for the next ranked one, until the members all answer, five a
+        /// rung are used, or no candidate would be left. In rank order; empty for rung 0 or when no member is down.
+        /// </summary>
+        public static List<string> ReplacementsFor(IReadOnlyList<string> ranked, int rung, Func<string, bool> down)
+        {
+            var replaced = new List<string>();
+            if (rung <= 0) return replaced;
+            while (replaced.Count < (long)RungSize * rung && ranked.Count - replaced.Count - 1 >= Math.Min(RungSize, ranked.Count))
+            {
+                var next = Composition(ranked, replaced).FirstOrDefault(down);
+                if (next == null) break;
+                replaced.Add(next);
+            }
+            var place = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (var i = 0; i < ranked.Count; i++) place[ranked[i]] = i;
+            return replaced.OrderBy(a => place[a]).ToList();
+        }
+
+        /// <summary>
+        /// The replacements a collector proposes from the electors' answers (<paramref name="views"/>, each what one elector
+        /// found down). An elector signs a list only when it found every entry down, so the list must be backed whole by
+        /// <paramref name="need"/> of the same electors: from the first five, in rank order, the first member found down by
+        /// enough of the electors that back the list so far is passed over, and those electors back the list from then on.
+        /// The same answers give the same list on every collector. In rank order; empty when none is backed.
+        /// </summary>
+        public static List<string> AgreedReplacements(IReadOnlyList<string> ranked, int rung, IReadOnlyList<HashSet<string>> views, int need)
+        {
+            var replaced = new List<string>();
+            if (rung <= 0) return replaced;
+            IReadOnlyList<HashSet<string>> backers = views;
+            while (replaced.Count < (long)RungSize * rung && ranked.Count - replaced.Count - 1 >= Math.Min(RungSize, ranked.Count))
+            {
+                string? next = null;
+                List<HashSet<string>>? nextBackers = null;
+                foreach (var member in Composition(ranked, replaced))
+                {
+                    var backing = backers.Where(v => v.Contains(member)).ToList();
+                    if (backing.Count >= need) { next = member; nextBackers = backing; break; }
+                }
+                if (next == null) break;
+                replaced.Add(next);
+                backers = nextBackers!;
+            }
+            var place = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (var i = 0; i < ranked.Count; i++) place[ranked[i]] = i;
+            return replaced.OrderBy(a => place[a]).ToList();
+        }
+
+        /// <summary>
+        /// The candidates a probe found down at the tip: no answer, or an answer at another height. A member of a rung of this
+        /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>).
+        /// A candidate whose address was not probed is not found down.
+        /// </summary>
+        public static HashSet<string> DownAmong(IEnumerable<(string Address, string Ip, bool Seated)> candidates, IEnumerable<NetworkStallSurvey.Reply> replies, long tipHeight)
+        {
+            var byIp = replies.GroupBy(r => r.Ip, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+            var down = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (address, ip, seated) in candidates)
+            {
+                if (!byIp.TryGetValue(ip, out var reply)) continue;
+                if (reply.Height != tipHeight || (seated && !reply.Casting)) down.Add(address);
+            }
+            return down;
+        }
+
         // ── The epoch ───────────────────────────────────────────────────────────────────────────
 
         /// <summary>Whether an address counts as an elector at a height, from its bond (<see cref="ValidatorBond.AgedAt"/>). Test seam.</summary>
@@ -168,9 +290,14 @@ namespace VerifiedXCore.Services
             public int RatifyNeeded => RatifyNeed(Electors.Count);
             public bool Dark => Electors.Count < MinElectors;
 
-            /// <summary>The record of rung <paramref name="rung"/> as this node computes it. There is no other valid one.</summary>
-            public CasterMembershipRecord Build(CasterMembershipRecord prev, int rung, long effective)
+            /// <summary>
+            /// The record of rung <paramref name="rung"/> as this node computes it. Under scheme 1 there is no other valid one;
+            /// under scheme 2 it is the one passing over <paramref name="replaced"/> (<see cref="Composition"/>).
+            /// </summary>
+            public CasterMembershipRecord Build(CasterMembershipRecord prev, int rung, long effective, IReadOnlyList<string>? replaced = null)
             {
+                var scheme = SchemeFor(effective);
+                var members = scheme >= SchemeVersionV2 ? Composition(Ranked, replaced) : RungMembers(Ranked, rung);
                 var record = new CasterMembershipRecord
                 {
                     RecordSeq = prev.RecordSeq + 1,
@@ -178,11 +305,12 @@ namespace VerifiedXCore.Services
                     PrevRecordHash = prev.RecordHash,
                     ChangeType = ChangeType,
                     ChangedAddress = "",
-                    Casters = RungMembers(Ranked, rung).Select(CasterEntry).OrderBy(c => c.Address, StringComparer.Ordinal).ToList(),
+                    Casters = members.Select(CasterEntry).OrderBy(c => c.Address, StringComparer.Ordinal).ToList(),
                     EpochHash = EpochHash,
                     Rung = rung,
-                    SchemeVersion = SchemeVersionV1,
+                    SchemeVersion = scheme,
                     LapseHeight = ChangeType == EmergencyElectionChangeType ? effective + TermBlocks : 0,
+                    Replaced = scheme >= SchemeVersionV2 ? (replaced ?? Array.Empty<string>()).ToList() : new List<string>(),
                 };
                 record.RecordHash = CasterMembershipStore.ComputeRecordHash(record);
                 return record;
@@ -369,7 +497,13 @@ namespace VerifiedXCore.Services
                 return null;
             }
 
-            public CasterMembershipRecord Build(int rung) => Epoch.Build(Prev, rung, EffectiveFor(rung));
+            public CasterMembershipRecord Build(int rung, IReadOnlyList<string>? replaced = null) => Epoch.Build(Prev, rung, EffectiveFor(rung), replaced);
+
+            /// <summary>How long rung <paramref name="rung"/> has been open by this node's stall clock (<see cref="ClockRungAt"/>).</summary>
+            public long SecondsOpen(int rung) => TipAgeSeconds - (ElectSeconds + RungSeconds * (IsRotation ? rung - 1L : rung));
+
+            /// <summary>Whether rung <paramref name="rung"/> of this election is under scheme 2.</summary>
+            public bool ReplacesUnreachable(int rung) => VreeElection.ReplacesUnreachable(EffectiveFor(Math.Max(rung, 0)));
         }
 
         /// <summary>The rung open at a tip age. A rotation's rung 0 is open from the lapse; its later rungs start on the stall clock, one up.</summary>
@@ -436,10 +570,15 @@ namespace VerifiedXCore.Services
             public bool HoldActive { get; init; }
             /// <summary>It saw a ratified rung for this election within <see cref="RatifiedHoldSeconds"/>.</summary>
             public bool RatifiedHold { get; init; }
+            /// <summary>The candidates its own fresh probe found down at the tip (<see cref="DownAmong"/>).</summary>
+            public HashSet<string> Down { get; init; } = new(StringComparer.Ordinal);
         }
 
-        /// <summary>Why a validator may not sign rung <paramref name="rung"/> of the election in view, or null. Each rule answers for itself.</summary>
-        public static string? SignRefusal(ElectionView view, int rung, SignFacts facts)
+        /// <summary>
+        /// Why a validator may not sign rung <paramref name="rung"/> of the election in view, passing over
+        /// <paramref name="replaced"/> (scheme 2), or null. Each rule answers for itself.
+        /// </summary>
+        public static string? SignRefusal(ElectionView view, int rung, SignFacts facts, IReadOnlyList<string>? replaced = null)
         {
             if (!Active(view.EffectiveFor(Math.Max(rung, 0))))
                 return "election not active at this height";
@@ -463,6 +602,16 @@ namespace VerifiedXCore.Services
                 return $"rule 6: rung {rung} is above the rung open by the tip's age ({view.TimestampRung})";
             if (facts.RatifiedHold)
                 return "rule 7: a ratified rung was seen within the hold";
+            // Scheme 2: a member is passed over only when this validator's own probe found it down. Electors that withhold
+            // their signatures on a rung whose members answer cannot have it replaced: they need the honest electors for that.
+            if (view.ReplacesUnreachable(rung))
+            {
+                if (ReplacedRefusal(view.Epoch.Ranked, rung, replaced) is { } shape)
+                    return $"rule 9: {shape}";
+                foreach (var a in replaced ?? Array.Empty<string>())
+                    if (!facts.Down.Contains(a))
+                        return $"rule 9: {a} was not found down by this validator's probe at the tip";
+            }
             return null;
         }
 
@@ -582,10 +731,15 @@ namespace VerifiedXCore.Services
             if (epoch.Dark) return $"electorate of {epoch.Electors.Count} is below {MinElectors}";
             if (c.Rung < 0) return "no such rung";
             if (c.Casters == null || c.Casters.Count < CasterMembershipStore.MinCommitteeSize) return "the rung has too few members";
-            if (c.SchemeVersion != SchemeVersionV1) return "unknown signature scheme";
+            if (c.SchemeVersion != SchemeFor(c.EffectiveFromHeight)) return "unknown signature scheme";
+            if (c.SchemeVersion >= SchemeVersionV2)
+            {
+                if (ReplacedRefusal(epoch.Ranked, c.Rung, c.Replaced) is { } replacedRefusal) return replacedRefusal;
+            }
+            else if (c.Replaced is { Count: > 0 }) return "a rung of scheme 1 replaces nobody";
             if (!string.Equals(c.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase)) return "prevRecordHash mismatch";
             if (!string.Equals(c.EpochHash, epoch.EpochHash, StringComparison.OrdinalIgnoreCase)) return "epoch hash mismatch";
-            if (epoch.Build(prev, c.Rung, c.EffectiveFromHeight).RecordHash != c.RecordHash || CasterMembershipStore.ComputeRecordHash(c) != c.RecordHash)
+            if (epoch.Build(prev, c.Rung, c.EffectiveFromHeight, c.Replaced).RecordHash != c.RecordHash || CasterMembershipStore.ComputeRecordHash(c) != c.RecordHash)
                 return "record is not the rung this chain gives";
 
             // A collector puts on the record exactly the signatures it verified (CollectRungAsync), so an honest record

@@ -613,7 +613,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(tx.Data))
                 return false;
 
-            var jobjMulti = JObject.Parse(tx.Data);
+            var jobjMulti = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, tx.Height);
             if (jobjMulti["Function"]?.ToObject<string?>() == VBTCService.MultiWithdrawalFunction)
             {
                 return TryBuildMultiRequestRows(tx, jobjMulti, out rows);
@@ -793,7 +793,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private static void ReplayComplete(Transaction tx, RebuildResult result)
         {
             if (string.IsNullOrEmpty(tx.Data)) { result.Skipped++; return; }
-            var jobj = JObject.Parse(tx.Data);
+            var jobj = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, tx.Height);
             var completeScUID = jobj["ContractUID"]?.ToObject<string?>();
             var withdrawalRequestHash = jobj["WithdrawalRequestHash"]?.ToObject<string?>();
             var btcTxHash = jobj["BTCTransactionHash"]?.ToObject<string?>();
@@ -901,7 +901,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // A vault the chain watches holds no cancellation vote: its cancel took effect when mined, and the outcome
             // is applied from the attestation table (ApplyAttestedOutcomes). No cancellation record is created for it.
             string? cancelledOn = null;
-            try { cancelledOn = JObject.Parse(tx.Data)["ContractUID"]?.ToObject<string?>(); } catch { }
+            try { cancelledOn = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, tx.Height)["ContractUID"]?.ToObject<string?>(); } catch { }
             if (Attestation.BtcAttestBalance.IsAttestedVault(SmartContractStateTrei.GetSmartContractState(cancelledOn ?? "")?.SmartContractUID ?? cancelledOn))
             {
                 result.Skipped++;
@@ -915,7 +915,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
             }
 
-            var jobj = JObject.Parse(tx.Data);
+            var jobj = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, tx.Height);
             var scUID = jobj["ContractUID"]?.ToObject<string?>();
             var withdrawalRequestHash = jobj["WithdrawalRequestHash"]?.ToObject<string?>();
             var failureProof = jobj["FailureProof"]?.ToObject<string?>() ?? "";
@@ -957,7 +957,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
             }
 
-            var jobj = JObject.Parse(tx.Data);
+            var jobj = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, tx.Height);
             var cancellationUID = jobj["CancellationUID"]?.ToObject<string?>();
             var approve = jobj["Approve"]?.ToObject<bool?>() ?? false;
             if (string.IsNullOrEmpty(cancellationUID)) { result.Skipped++; return; }

@@ -480,7 +480,7 @@ namespace VerifiedXCore.Tests
                 var p = "04" + Convert.ToHexString(k.publicKey().toString()).ToLowerInvariant();
                 return (Pub: p, Address: VerifiedXCore.Data.AccountData.GetHumanAddress(p));
             }).OrderBy(k => k.Address, StringComparer.Ordinal).ToList();
-            var r1 = Enumerable.Range(1, 3).Select(i => FrostNative.DKGRound1Generate((ushort)i, 3, 3)).ToList();
+            var r1 = Enumerable.Range(1, 3).Select(i => FrostNative.DKGRound1Generate((ushort)i, 3, 2)).ToList(); // 67% of three, never all three
             Assert.All(r1, r => Assert.Equal(FrostNative.SUCCESS, r.Item3));
             var priorValidator = Globals.ValidatorAddress;
             var priorSynced = Globals.IsChainSynced;
@@ -753,6 +753,18 @@ namespace VerifiedXCore.Tests
             });
             var response = await client.PostAsync("/frost/dkg/start", new StringContent(body, Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("The request body is refused", (string)JObject.Parse(await response.Content.ReadAsStringAsync())["Message"]!); // held to its model before the route reads it
+            Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(sessionId));
+
+            // One short enough to be read and longer than a contract id is: the route's own rule.
+            sessionId = Guid.NewGuid().ToString();
+            body = JsonConvert.SerializeObject(new FrostDKGStartRequest
+            {
+                SessionId = sessionId, SmartContractUID = new string('a', 120), LeaderAddress = "xLeader", LeaderSignature = "sig", Timestamp = _now,
+                ParticipantAddresses = new List<string> { "xV1", "xV2" }, RequiredThreshold = 67,
+            });
+            response = await client.PostAsync("/frost/dkg/start", new StringContent(body, Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
             Assert.Contains("Invalid SmartContractUID", (string)JObject.Parse(await response.Content.ReadAsStringAsync())["Message"]!);
             Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(sessionId));
 
@@ -806,17 +818,22 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSessionStorage.DKGSessions.TryAdd(copy.SessionId, copy));
             try
             {
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(copy.SessionId, "other"));    // the same start: nothing to replace
+                bool? Replace(string hash) => FrostSessionStorage.ReplaceWithSignedStart(
+                    new DKGSession { SessionId = copy.SessionId, SmartContractUID = "sc", LeaderAddress = "xL", StartTimestamp = _now, LastProgressTimestamp = _now, StartBodyHash = hash, LeaderSigned = true },
+                    hash, _ => true);
+                Assert.Null(Replace("other"));    // the same start: nothing to replace
                 copy.IsCompleted = true;
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(copy.SessionId, "signed"));   // finished
+                Assert.Null(Replace("signed"));   // finished
                 copy.IsCompleted = false; copy.LeaderSigned = true;
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(copy.SessionId, "signed"));   // signed already
+                Assert.Null(Replace("signed"));   // signed already
                 copy.LeaderSigned = false;
-                Assert.True(FrostSessionStorage.MakeWayForSignedStart(copy.SessionId, "signed"));
-                Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(copy.SessionId));
+                Assert.Same(copy, FrostSessionStorage.DKGSessions[copy.SessionId]);
+                Assert.True(Replace("signed"));
+                Assert.NotSame(copy, FrostSessionStorage.DKGSessions[copy.SessionId]);
+                Assert.True(FrostSessionStorage.DKGSessions[copy.SessionId].LeaderSigned);
                 Assert.True(copy.IsAborted);
-                Assert.False(FrostSessionStorage.DkgStartWasSeen(copy.SessionId));                    // the signed start can open it
-                Assert.True(FrostSessionStorage.MakeWayForSignedStart(Guid.NewGuid().ToString(), "x")); // nothing there: nothing in the way
+                Assert.True(FrostSessionStorage.DkgStartWasSeen(copy.SessionId));                     // the id stays taken, by the signed start
+                Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(new DKGSession { SessionId = Guid.NewGuid().ToString(), LeaderAddress = "xL" }, "x", _ => true)); // nothing there: nothing replaced
             }
             finally { FrostSessionStorage.DKGSessions.TryRemove(copy.SessionId, out _); }
         }
@@ -835,8 +852,8 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSessionStorage.DKGSessions.TryAdd(reported.SessionId, reported));
             try
             {
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(same.SessionId, "same"));
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(reported.SessionId, "signed"));
+                Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(new DKGSession { SessionId = same.SessionId, LeaderAddress = "xL", LeaderSigned = true, StartBodyHash = "same" }, "same", _ => true));
+                Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(new DKGSession { SessionId = reported.SessionId, LeaderAddress = "xL", LeaderSigned = true, StartBodyHash = "signed" }, "signed", _ => true));
                 Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(same.SessionId));
                 Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(reported.SessionId));
             }

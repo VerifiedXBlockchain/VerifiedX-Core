@@ -77,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// </summary>
     public static class BtcReportVerifier
     {
-        public static BtcReportOutcome Verify(BtcReport report, long vfxHeight, LiteDatabase? db = null)
+        public static BtcReportOutcome Verify(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null)
         {
             db ??= BtcAttestStore.Db;
             if (report == null) return BtcReportOutcome.Fail("no report");
@@ -164,7 +164,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!BtcHeader.TryParse(hex, out var header) || header == null || !string.Equals(header.Hex, hex, StringComparison.Ordinal))
                     return BtcReportOutcome.Fail("a header is not 80 bytes of lowercase hex");
                 height++;
-                var reason = rules.Validate(header, height, Lookup);
+                var reason = rules.Validate(header, height, Lookup)
+                    ?? (vfxHeight >= Globals.BtcHeaderLimitsHeight ? BtcChainRules.LimitsRefusal(header, height, reportTime) : null);
                 if (reason != null) return BtcReportOutcome.Fail(reason);
                 accepted[height] = header;
                 newHeaders.Add((height, header));
@@ -174,12 +175,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             if (report.ReplaceAbove != 0)
             {
-                // The replacing branch must carry more work than the branch it replaces.
-                var oldWork = BigInteger.Zero;
-                for (var h = replacesFrom; h <= meta.TipHeight; h++)
-                    oldWork += BtcAttestStore.HeaderAt(h, db)?.Work() ?? BigInteger.Zero;
-                var newWork = newHeaders.Aggregate(BigInteger.Zero, (sum, x) => sum + x.Item2.Work());
-                if (newWork <= oldWork) return BtcReportOutcome.Fail("the replacing headers do not carry more work than the headers they replace");
+                // The replacing branch leaves the stored chain at its base and carries more work than what it replaces.
+                var branchRefusal = BtcChainRules.BranchRefusal(baseHeight, meta.TipHeight, newHeaders, h => BtcAttestStore.HeaderAt(h, db), mustDiverge: true);
+                if (branchRefusal != null) return BtcReportOutcome.Fail(branchRefusal);
                 return new BtcReportOutcome { ReportHash = hash, NewHeaders = newHeaders, ReplacesFromHeight = replacesFrom, NewTipHeight = newTip, NewTipHash = newTipHash };
             }
 
@@ -285,7 +283,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (ev.TxHex == null)
                 {
                     if (ev.Txid == null && ev.Spends == null) return BtcReportOutcome.Fail("an event carries its transaction and its proof");
-                    var spendOnly = VerifySpendOnly(ev, blockHeader, depth, block, scopedVault?.SmartContractUID, overlay, effects, db);
+                    var spendOnly = VerifySpendOnly(ev, blockHeader, depth, block, scopedVault?.SmartContractUID, overlay, effects, db, vfxHeight);
                     if (spendOnly != null) return BtcReportOutcome.Fail($"spend-only event at position {ev.Position}: {spendOnly}");
                     continue;
                 }
@@ -294,6 +292,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var inclusion = BtcTxInclusion.Verify(blockHeader, ev.TxHex, ev.Position, ev.Branch, depth, out var tx, out var id);
                 if (inclusion != null) return BtcReportOutcome.Fail($"event at position {ev.Position}: {inclusion}");
                 var txid = id!;
+                // A transaction Bitcoin refuses on its own sits only in a block Bitcoin refuses, however much work is on it.
+                if (vfxHeight >= Globals.BtcTxMoneyRangeHeight && BtcTxRules.Refusal(tx!) is { } refused)
+                    return BtcReportOutcome.Fail($"transaction {txid} is not valid Bitcoin: {refused}");
                 var isCoinbase = tx!.IsCoinBase;
                 if (isCoinbase != (ev.Position == 0)) return BtcReportOutcome.Fail("only the transaction at position 0 is a coinbase");
                 var spends = isCoinbase ? new List<string>() : tx.Inputs.Select(i => BtcAttestStore.OutpointKey(i.PrevOut.Hash.ToString(), i.PrevOut.N)).ToList();
@@ -302,6 +303,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var added = DeriveEffects(txid, isCoinbase, spends, outputs, block, scopedVault?.SmartContractUID, overlay, effects, db, ev.TxHex);
                 if (added == 0)
                     return BtcReportOutcome.Fail($"transaction {txid} touches no vault coin{(scopedVault != null ? " of " + scopedVault.SmartContractUID : "")}; a report carries only transactions that do");
+            }
+
+            // No vault holds more than can exist: its totals stay within a long, and no credit is unbounded. What it holds is
+            // followed through the effects in order, so a payment that spends its coins and returns change counts once.
+            if (vfxHeight >= Globals.BtcTxMoneyRangeHeight)
+            {
+                var held = new Dictionary<string, long>(StringComparer.Ordinal);
+                var status = new Dictionary<string, VaultCoinStatus?>(StringComparer.Ordinal); // each coin as this report leaves it so far
+                foreach (var effect in effects)
+                {
+                    if (!held.TryGetValue(effect.SmartContractUID, out var sats)) sats = BtcAttestStore.Total(effect.SmartContractUID, db).HeldSats;
+                    // As applying moves the totals (SaveCoin): a new coin counts; a spent or frozen one stops counting only if
+                    // it counted (unspent or pinned), not when it was frozen already. Each is at most MaxMoney, so no step overflows.
+                    if (effect.IsSpend || effect.IsFreeze)
+                    {
+                        var before = status.TryGetValue(effect.Outpoint, out var touched) ? touched : BtcAttestStore.Coin(effect.Outpoint, db)?.Status;
+                        if (before is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned) sats -= effect.Sats;
+                        status[effect.Outpoint] = effect.IsSpend ? VaultCoinStatus.Spent : VaultCoinStatus.Frozen;
+                    }
+                    else
+                    {
+                        sats += effect.Sats;
+                        status[effect.Outpoint] = VaultCoinStatus.Unspent;
+                    }
+                    if (sats > BtcTxRules.MaxMoney) return BtcReportOutcome.Fail($"vault {effect.SmartContractUID} would hold more than {BtcTxRules.MaxMoney} satoshis");
+                    held[effect.SmartContractUID] = sats;
+                }
             }
 
             return new BtcReportOutcome
@@ -319,7 +347,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// replacing branch carries more work than the one it replaces, and two thirds of the epoch's signers say this
         /// is the branch to follow. It carries no events; the new branch's blocks are reported afterwards like any others.
         /// </summary>
-        public static BtcReportOutcome VerifyRewind(BtcReport report, long vfxHeight, LiteDatabase? db = null)
+        public static BtcReportOutcome VerifyRewind(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null)
         {
             db ??= BtcAttestStore.Db;
             if (report == null) return BtcReportOutcome.Fail("no rewind");
@@ -358,17 +386,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!BtcHeader.TryParse(hex, out var header) || header == null || !string.Equals(header.Hex, hex, StringComparison.Ordinal))
                     return BtcReportOutcome.Fail("a header is not 80 bytes of lowercase hex");
                 height++;
-                var reason = rules.Validate(header, height, Lookup);
+                var reason = rules.Validate(header, height, Lookup)
+                    ?? (vfxHeight >= Globals.BtcHeaderLimitsHeight ? BtcChainRules.LimitsRefusal(header, height, reportTime) : null);
                 if (reason != null) return BtcReportOutcome.Fail(reason);
                 accepted[height] = header;
                 newHeaders.Add((height, header));
             }
 
-            var oldWork = BigInteger.Zero;
-            for (var h = to + 1; h <= meta.TipHeight; h++)
-                oldWork += BtcAttestStore.HeaderAt(h, db)?.Work() ?? BigInteger.Zero;
-            var newWork = newHeaders.Aggregate(BigInteger.Zero, (sum, x) => sum + x.Item2.Work());
-            if (newWork <= oldWork) return BtcReportOutcome.Fail("the replacing headers do not carry more work than the headers they replace");
+            // The same rule as a report's header replacement: from RewindMustDivergeHeight the branch must also leave the
+            // stored chain at the rewind point, so stored headers re-carried with one more on top undo nothing.
+            var branchRefusal = BtcChainRules.BranchRefusal(to, meta.TipHeight, newHeaders, h => BtcAttestStore.HeaderAt(h, db),
+                mustDiverge: vfxHeight >= Globals.RewindMustDivergeHeight);
+            if (branchRefusal != null) return BtcReportOutcome.Fail(branchRefusal);
 
             return new BtcReportOutcome
             {
@@ -425,7 +454,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// once, in ordinal order. Null when it holds.
         /// </summary>
         private static string? VerifySpendOnly(BtcReportEvent ev, BtcHeader header, int depth, long block, string? scopedVault,
-            Dictionary<string, VaultCoinStatus> overlay, List<BtcCoinEffect> effects, LiteDatabase db)
+            Dictionary<string, VaultCoinStatus> overlay, List<BtcCoinEffect> effects, LiteDatabase db, long vfxHeight)
         {
             if (ev.Txid == null || ev.Spends == null || ev.Spends.Count == 0) return "it names its txid and the vault coins it spends";
             if (ev.Spends.Count > BtcAttestRules.MaxSpendsPerEvent) return $"it names at most {BtcAttestRules.MaxSpendsPerEvent} coins";
@@ -436,10 +465,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!IsOutpointKey(ev.Spends[i])) return $"{ev.Spends[i]} is not an outpoint (lowercase txid:vout)";
                 if (i > 0 && string.CompareOrdinal(ev.Spends[i - 1], ev.Spends[i]) >= 0) return "the coins are listed once each, in ordinal order";
             }
-            var added = DeriveFreezes(ev.Txid, ev.Spends, block, scopedVault, overlay, effects, db, int.MaxValue);
+            var added = DeriveFreezes(ev.Txid, ev.Spends, block, scopedVault, overlay, effects, db, int.MaxValue, RecreatedCoinIsOfThisBlock(vfxHeight));
             return added == ev.Spends.Count ? null
                 : $"it names a coin that is not a recorded unspent or pinned coin{(scopedVault != null ? " of " + scopedVault : "")}";
         }
+
+        /// <summary>Whether a block at <paramref name="vfxHeight"/> takes a coin made again by its report as of the report's block (<see cref="Globals.FreezeRecreatedCoinHeight"/>).</summary>
+        internal static bool RecreatedCoinIsOfThisBlock(long vfxHeight) => vfxHeight >= Globals.FreezeRecreatedCoinHeight;
 
         /// <summary>
         /// The coins of <paramref name="spends"/> that are recorded (or created earlier in this report) and unspent or
@@ -447,7 +479,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the scanner both call this, so they cannot disagree.
         /// </summary>
         internal static int DeriveFreezes(string txid, IReadOnlyList<string> spends, long block, string? scopedVault,
-            Dictionary<string, VaultCoinStatus> overlay, List<BtcCoinEffect> effects, LiteDatabase? db, int max)
+            Dictionary<string, VaultCoinStatus> overlay, List<BtcCoinEffect> effects, LiteDatabase? db, int max, bool recreatedIsOfThisBlock = false)
         {
             var before = effects.Count;
             foreach (var outpoint in spends)
@@ -456,7 +488,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var coin = BtcAttestStore.Coin(outpoint, db);
                 var status = overlay.TryGetValue(outpoint, out var touched) ? touched : coin?.Status;
                 if (status != VaultCoinStatus.Unspent && status != VaultCoinStatus.Pinned) continue; // unknown, spent, orphaned or frozen already
-                if (coin != null && coin.CreatedInHeight > block) continue; // a transaction cannot spend a coin made after its block (#293)
+                // A transaction cannot spend a coin made after its block (#293). A coin whose stored row is orphaned gets here
+                // only because this report made it again: its stored height is the block of the branch a rewind dropped, and
+                // the coin is of this block (from FreezeRecreatedCoinHeight; before it, the old height skipped the freeze).
+                if (coin != null && !(recreatedIsOfThisBlock && coin.Status == VaultCoinStatus.Orphaned) && coin.CreatedInHeight > block) continue;
                 var created = coin == null ? effects.First(e => !e.IsSpend && !e.IsFreeze && e.Outpoint == outpoint) : null;
                 var owner = coin?.SmartContractUID ?? created!.SmartContractUID;
                 if (scopedVault != null && owner != scopedVault) continue;

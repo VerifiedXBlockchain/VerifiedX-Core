@@ -529,6 +529,7 @@ namespace VerifiedXCore
             StartupService.HDWalletCheck();// checks for HD wallet
             StartupService.EncryptedWalletCheck(); //checks if wallet is encrypted
             VerifiedXCore.Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13: e.g. started with encpass=
+            VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
             VerifiedXCore.Services.WalletEncryptionService.RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
 
             // Security-audit replay precondition (VX-01/VX-02 ship ungated): scan every stored block
@@ -786,6 +787,10 @@ namespace VerifiedXCore
                 ErrorLogUtility.LogError(openApiRefusal, "Program.Main()");
             }
 
+            // The operator's routes (validator API and signing server) take a request only with this node's operator token.
+            if (VerifiedXCore.Utilities.OperatorRoutes.EnsureToken() is { } operatorTokenPath)
+                LogUtility.Log($"Operator routes need the header {VerifiedXCore.Utilities.OperatorRoutes.TokenHeader} with the token in {operatorTokenPath}", "Program.Main()");
+
             var builder = Host.CreateDefaultBuilder(args)
                 .ConfigureServices((context, services) => { 
 
@@ -864,6 +869,13 @@ namespace VerifiedXCore
                 ////_ = ValidatorService.StartValidatorServer();
                 //_ = ValidatorService.StartupValidators();
                 //_ = Task.Run(ValidatorService.BlockHeightCheckLoop);
+            }
+            else if (!string.IsNullOrEmpty(VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current))
+            {
+                // Not validating, but holding a share of a recorded vault key: its holders must still sign (a replaced key's
+                // sweep, withdrawals pinned under it) and vouch for what they signed, so the signing server runs for them.
+                Globals.IsFrostValidator = true;
+                _ = VerifiedXCore.Bitcoin.FROST.FrostServer.Start();
             }
             
             Globals.StopAllTimers = true;

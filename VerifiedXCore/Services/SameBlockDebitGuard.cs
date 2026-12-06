@@ -72,7 +72,7 @@ namespace VerifiedXCore.Services
                 // An NFT sale completion's apply also debits the buyer for the inner payments (seller, royalty payee)
                 // on top of the outer Amount + Fee (Amount is 0 there). One entry per transaction, so a lone sale is
                 // judged only by the per-transaction rules (fourth review: sale + VFX send in one block went negative).
-                var native = tx.Amount + tx.Fee + SaleCompletionPayments(tx);
+                var native = tx.Amount + tx.Fee + SaleCompletionPayments(tx, judged);
                 if (native > 0M)
                     debits.Add((new DebitKey(LedgerKind.Native, NativeUid, tx.FromAddress), native));
             }
@@ -116,6 +116,16 @@ namespace VerifiedXCore.Services
                             return debits;
                         foreach (var (uid, amt) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx))
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, uid, tx.FromAddress), amt));
+                        return debits;
+                    }
+
+                    case TransactionType.VBTC_V2_PAYMENT_BOOKED:
+                    {
+                        // A booking debits its booked request's requester on the vault it names, as the request would.
+                        if (Bitcoin.Attestation.BtcPaymentBooking.Active(judged)
+                            && Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _) && booking != null
+                            && Bitcoin.Attestation.BtcPaymentBooking.DebitOf(booking) is { } booked)
+                            debits.Add((new DebitKey(LedgerKind.VbtcV2, booking.ContractUID, booked.Requester), booked.Amount));
                         return debits;
                     }
 
@@ -373,6 +383,13 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state)
         {
+            // Debits that add up past the largest decimal are more than any balance holds: an overspend, refused like one.
+            try { return Register(tx, state); }
+            catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more within block than a balance can hold."); }
+        }
+
+        private static (bool Ok, string Reason) Register(Transaction tx, State state)
+        {
             if (tx == null || state == null)
                 return (true, "");
             // NEW-24: the same signed transaction may appear only once in a block - nothing refused a repeat, so a producer
@@ -457,12 +474,13 @@ namespace VerifiedXCore.Services
                 }
             }
 
-            foreach (var (key, sum, n) in byKey)
+            // Every new total is worked out before any is kept, so a transaction that is refused leaves none behind.
+            var totals = byKey.Select(d => (d.Key, Spent: (state.Spent.TryGetValue(d.Key, out var spent) ? spent : 0M) + d.Sum,
+                Count: (state.Count.TryGetValue(d.Key, out var count) ? count : 0) + d.N)).ToList();
+            foreach (var (key, spent, count) in totals)
             {
-                state.Spent.TryGetValue(key, out var spent);
-                state.Count.TryGetValue(key, out var count);
-                state.Spent[key] = spent + sum;
-                state.Count[key] = count + n;
+                state.Spent[key] = spent;
+                state.Count[key] = count;
             }
             state.Senders.Add(sender);
             if (isSweep) state.Swept.Add(sender);
@@ -505,21 +523,26 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The buyer debits StateData.CompleteSaleSmartContract writes beyond the outer transaction.</summary>
-        public static decimal SaleCompletionPayments(Transaction tx) =>
-            SalePaidTransactions(tx).Sum(p => p.Tx.Amount + p.Tx.Fee);
+        public static decimal SaleCompletionPayments(Transaction tx, long? height = null) =>
+            SalePaidTransactions(tx, height).Sum(p => p.Tx.Amount + p.Tx.Fee);
 
         /// <summary>
         /// The inner transactions StateData.CompleteSaleSmartContract pays, as it selects them: with the data's Royalty
-        /// flag true, the first "1/2" (seller) and first "2/2" (royalty payee); otherwise the first one (seller).
+        /// flag true, the first "1/2" (seller) and first "2/2" (royalty payee); otherwise the first one (seller). From
+        /// Globals.SalePaymentsReadAsAppliedHeight the Data is read as the apply reads it (ConsensusData.ParseObjectNoDates):
+        /// read with date parsing on, an inner payment whose Data looked like a date was rewritten in the node's time zone
+        /// and could gain or lose its tag, so nodes in different zones picked different payments. <paramref name="height"/>
+        /// is the height the sale is judged at (the tip + 1 when not given).
         /// </summary>
-        public static List<(Transaction Tx, bool ToRoyaltyPayee)> SalePaidTransactions(Transaction tx)
+        public static List<(Transaction Tx, bool ToRoyaltyPayee)> SalePaidTransactions(Transaction tx, long? height = null)
         {
             var paid = new List<(Transaction, bool)>();
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data))
                 return paid;
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var judged = height ?? ((Globals.LastBlock?.Height ?? 0) + 1);
+                var jobj = judged >= Globals.SalePaymentsReadAsAppliedHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : JObject.Parse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string?>();
                 if (function != "Sale_Complete()" && function != "M_Sale_Complete()")
                     return paid;
@@ -587,6 +610,12 @@ namespace VerifiedXCore.Services
         /// holder's balance? (Siblings are taken from the same sender; the proposal and block checks cover the rest.)
         /// </summary>
         public static (bool Ok, string Reason) CheckAgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
+        {
+            try { return AgainstPending(tx, pendingFromSameSender); }
+            catch (OverflowException) { return (false, $"{ReasonPrefix}: {tx?.FromAddress} debits more than a balance can hold."); }
+        }
+
+        private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender)
         {
             var debits = GetDebits(tx); // admission: judged at the tip + 1
             if (debits.Count == 0)

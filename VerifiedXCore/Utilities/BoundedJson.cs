@@ -33,6 +33,12 @@ namespace VerifiedXCore.Utilities
         Validators,
         /// <summary>One entry per transaction of a block (<see cref="BoundedJson.BlockTransactionItems"/>).</summary>
         BlockTransactions,
+        /// <summary>One entry per caster membership record since the genesis record (<see cref="BoundedJson.RecordHistoryItems"/>).</summary>
+        RecordHistory,
+        /// <summary>One entry per holder of a vault's key (<see cref="BoundedJson.KeyHolderItems"/>).</summary>
+        KeyHolders,
+        /// <summary>One entry per input of a Bitcoin transaction (<see cref="BoundedJson.TransactionInputItems"/>).</summary>
+        TransactionInputs,
     }
 
     /// <summary>
@@ -86,10 +92,32 @@ namespace VerifiedXCore.Utilities
         /// <summary>The Arbiter's signing request: one Bitcoin transaction and the coins it spends.</summary>
         public static readonly JsonShape Arbiter = new(MaxDepth: 16, MaxItems: 16_384, MaxContainers: 16_448, MaxStringBytes: 1024 * 1024, ObjectRoot: true);
 
+        /// <summary>
+        /// A membership history is one record per committee change since its era's genesis record, and grows for as long as
+        /// the era lasts; a peer answers a node with no record with all of it. The byte limit of the answer is the tighter
+        /// bound (CasterDiscoveryService.MaxMembershipReplyBytes).
+        /// </summary>
+        public const int RecordHistoryItems = 65_536;
+
+        /// <summary>
+        /// A key has at most as many holders as a key ceremony takes. A few more are read, so that a list just past it is
+        /// answered by its route, which says what the limit is.
+        /// </summary>
+        public const int KeyHolderItems = Bitcoin.FROST.FrostDkgAttestation.MaxParticipants + 16;
+
+        /// <summary>
+        /// The most inputs a transaction Bitcoin relays can have: 100,000 virtual bytes at no less than 41 an input,
+        /// rounded up.
+        /// </summary>
+        public const int TransactionInputItems = 2_500;
+
         public static int ItemsFor(ListSize size) => size switch
         {
             ListSize.Validators => ValidatorItems,
             ListSize.BlockTransactions => BlockTransactionItems,
+            ListSize.RecordHistory => RecordHistoryItems,
+            ListSize.KeyHolders => KeyHolderItems,
+            ListSize.TransactionInputs => TransactionInputItems,
             _ => CommitteeItems,
         };
 
@@ -328,10 +356,13 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>
         /// For hosts whose routes read their bodies themselves: each path's shape, or null to leave it alone. A host that
-        /// already bounds the bodies it holds (the FROST server) passes no <paramref name="inProgress"/>.
+        /// already bounds the bodies it holds (the FROST server) passes no <paramref name="inProgress"/>. With
+        /// <paramref name="modelFor"/>, the body of a path that names a model is held to the bounds the model's
+        /// properties declare (<see cref="JsonBoundAttribute"/>), as an action's body is.
         /// </summary>
-        public static Func<HttpContext, Func<Task>, Task> ForPaths(Func<PathString, JsonShape?> shapeFor, BodiesInProgress? inProgress = null) => (context, next) =>
-            shapeFor(context.Request.Path) is { } shape ? CheckAsync(context, next, shape, null, inProgress) : next();
+        public static Func<HttpContext, Func<Task>, Task> ForPaths(Func<PathString, JsonShape?> shapeFor, BodiesInProgress? inProgress = null,
+            Func<PathString, Type?>? modelFor = null) => (context, next) =>
+            shapeFor(context.Request.Path) is { } shape ? CheckAsync(context, next, shape, modelFor?.Invoke(context.Request.Path), inProgress) : next();
 
         private static async Task CheckAsync(HttpContext context, Func<Task> next, JsonShape shape, Type? model, BodiesInProgress? inProgress)
         {
@@ -459,23 +490,26 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// The whole body. The server's own limit on its length still applies while it is read: room for an announced
-        /// length is made only when the server takes a body that long, so a length announced past it is refused by the
-        /// server's read, not allocated here first.
+        /// The whole body. The server's own limit on its length still applies while it is read: an announced length is
+        /// read only when the server takes a body that long, so a length announced past it is refused by the server's
+        /// read. Room grows with the bytes that arrive, up to the announced length, so a body announced and not sent
+        /// holds no more than its first <see cref="BodiesInProgress.UncountedBytes"/>.
         /// </summary>
         private static async Task<(byte[] Bytes, int Length)> ReadAsync(Stream body, long? announced, long? serverLimit)
         {
             if (announced is > 0 && serverLimit != null && announced <= serverLimit && announced <= int.MaxValue)
             {
-                var exact = new byte[announced.Value];
+                var length = (int)announced.Value;
+                var buffer = new byte[Math.Min(length, BodiesInProgress.UncountedBytes)];
                 var read = 0;
-                while (read < exact.Length)
+                while (read < length)
                 {
-                    var got = await body.ReadAsync(exact.AsMemory(read));
+                    if (read == buffer.Length) Array.Resize(ref buffer, (int)Math.Min(length, 2L * buffer.Length));
+                    var got = await body.ReadAsync(buffer.AsMemory(read));
                     if (got == 0) break;
                     read += got;
                 }
-                return (exact, read);
+                return (buffer, read);
             }
             using var copy = new MemoryStream();
             await body.CopyToAsync(copy);

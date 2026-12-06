@@ -117,6 +117,47 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return null;
         }
 
+        /// <summary>The lowest block version Bitcoin requires (BIP 34, 66 and 65), long in force on every network followed here.</summary>
+        public const int MinVersion = 4;
+
+        /// <summary>
+        /// Why <paramref name="header"/>, at <paramref name="height"/>, breaks one of the two Bitcoin header rules that
+        /// <see cref="Validate"/> leaves out because they are not about earlier headers, or null: a version below
+        /// <see cref="MinVersion"/>, and a time more than two hours after <paramref name="notAfterTime"/>. Bitcoin Core
+        /// reads the second against its own clock; a report reads it against the report transaction's own time, which
+        /// block validation holds to its block's time, so every node reaches the same verdict. Without it, signers with
+        /// some hashpower could time headers far ahead before a retarget and make a branch cheaper to mine.
+        /// </summary>
+        public static string? LimitsRefusal(BtcHeader header, long height, long notAfterTime)
+        {
+            if (header.Version < MinVersion) return $"header at {height} has version {header.Version}; Bitcoin requires {MinVersion} or more";
+            if (header.Time > notAfterTime + Net.BtcHeaderChain.MaxFutureSeconds)
+                return $"header at {height} is timed {header.Time}, more than two hours after the report's own time {notAfterTime}";
+            return null;
+        }
+
+        /// <summary>
+        /// Why <paramref name="branch"/>, headers carried above <paramref name="baseHeight"/> and each already checked by
+        /// <see cref="Validate"/>, cannot replace the stored headers from <paramref name="baseHeight"/> + 1 to
+        /// <paramref name="tipHeight"/>; null when it can. The one rule for every replacing branch, a report's header
+        /// replacement and a rewind alike: the branch leaves the stored chain at its base (its first header is not the
+        /// stored one there), and it carries more work than the headers it replaces. Stored headers re-carried with one
+        /// more on top carry more work but replace nothing. <paramref name="stored"/> reads the stored header at a height.
+        /// <paramref name="mustDiverge"/> is false only for a rewind below <see cref="Globals.RewindMustDivergeHeight"/>.
+        /// </summary>
+        public static string? BranchRefusal(long baseHeight, long tipHeight, IReadOnlyList<(long Height, BtcHeader Header)> branch,
+            Func<long, BtcHeader?> stored, bool mustDiverge)
+        {
+            if (mustDiverge && branch.Count > 0 && string.Equals(stored(baseHeight + 1)?.Hash, branch[0].Header.Hash, StringComparison.Ordinal))
+                return $"the replacing branch's first header is the stored header at {baseHeight + 1}: it does not leave the stored chain at {baseHeight}";
+            var oldWork = BigInteger.Zero;
+            for (var h = baseHeight + 1; h <= tipHeight; h++)
+                oldWork += stored(h)?.Work() ?? BigInteger.Zero;
+            var newWork = branch.Aggregate(BigInteger.Zero, (sum, x) => sum + x.Header.Work());
+            if (newWork <= oldWork) return "the replacing headers do not carry more work than the headers they replace";
+            return null;
+        }
+
         /// <summary>
         /// Checks <paramref name="header"/> as the block at <paramref name="height"/>. <paramref name="at"/> returns the
         /// header already accepted at a height, or null. Null reason on success.

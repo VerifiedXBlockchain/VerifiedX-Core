@@ -98,7 +98,8 @@ namespace VerifiedXCore.Tests
         private async Task<HttpResponseMessage> PostRound2(DKGSession session)
         {
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
-            var package = JsonConvert.SerializeObject(new { header = new { version = 0 }, commitment = new[] { new string('0', 66) }, proof_of_knowledge = new string('1', 128) });
+            // In the library's own form, as Round 2 takes only that (the coefficient and proof need not be real here).
+            var package = JsonConvert.SerializeObject(new { header = new { version = 0, ciphersuite = "FROST-secp256k1-SHA256-TR-v1" }, commitment = new[] { new string('0', 66) }, proof_of_knowledge = new string('1', 128) });
             var set = JsonConvert.SerializeObject(new Dictionary<string, string> { ["x1"] = package, ["x2"] = package });
             return await server.CreateClient().PostAsync($"/frost/dkg/round2/{session.SessionId}", new StringContent(set, Encoding.UTF8, "application/json"));
         }
@@ -232,7 +233,7 @@ namespace VerifiedXCore.Tests
             var stored = source.IndexOf("FrostSessionStorage.MarkDkgStage(session, FrostSessionStorage.DkgStage.Round2);", StringComparison.Ordinal);
             Assert.True(stored > 0);
             Assert.InRange(source.IndexOf("round2Reserved?.Dispose();", stored, StringComparison.Ordinal) - stored, 1, 200);
-            var started = source.IndexOf("FrostSessionStorage.MakeRoomForDkgState(session, 0, dkgNow, out var startTaken, starting: true)", StringComparison.Ordinal);
+            var started = source.IndexOf("FrostSessionStorage.MakeRoomForDkgState(session, 0, dkgNow, out var startTaken, starting: true, replaces: heldToReplace)", StringComparison.Ordinal);
             Assert.True(started > 0); // a start counts what it keeps before the session is kept
             Assert.True(source.IndexOf("FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session)", started, StringComparison.Ordinal) > started);
             var kept = source.IndexOf("var round1Kept = session.Round1Commitments.TryAdd", StringComparison.Ordinal);

@@ -132,7 +132,7 @@ namespace VerifiedXCore.Services
                 if ((blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.WithdrawalUniqueIdRulesHeight)
                 {
                     var wdUniqueId = jobj["UniqueId"]?.ToObject<string?>() ?? txRequest.Hash;
-                    var reuseError = VBTCWithdrawalRequest.UniqueIdReuseError(requesterAddress, wdUniqueId, input.SCUID, txRequest.Hash);
+                    var reuseError = VBTCWithdrawalRequest.UniqueIdReuseError(requesterAddress, wdUniqueId, input.SCUID, txRequest.Hash, blockHeight);
                     if (reuseError != null)
                         return (false, reuseError);
                 }
@@ -204,11 +204,11 @@ namespace VerifiedXCore.Services
             if (!(sc.PurchaseAmount > 0M))
                 return "Sale price must be greater than zero.";
 
-            var amountError = LedgerIntegrityRules.SaleAmounts(txRequest);
+            var amountError = LedgerIntegrityRules.SaleAmounts(txRequest, height);
             if (amountError != null)
                 return amountError;
 
-            var paid = SameBlockDebitGuard.SalePaidTransactions(txRequest);
+            var paid = SameBlockDebitGuard.SalePaidTransactions(txRequest, height);
             if (paid.Count == 0 || (contractRoyalty && paid.Count != 2))
                 return "Sale payments are missing.";
 
@@ -240,7 +240,7 @@ namespace VerifiedXCore.Services
             // taken from the price the listing recorded, never from the entries the completion brings.
             if ((height ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.SalePaymentSharesHeight)
             {
-                if ((JObject.Parse(txRequest.Data)["Transactions"] as JArray)?.Count != paid.Count)
+                if ((ConsensusData.ParseObjectNoDates(txRequest.Data, height ?? ((Globals.LastBlock?.Height ?? 0) + 1))["Transactions"] as JArray)?.Count != paid.Count)
                     return "A sale completion may carry only the payments it makes.";
                 var price = sc.PurchaseAmount!.Value;
                 var royaltyRate = contractRoyalty ? ((RoyaltyFeature)royaltyFeat!.FeatureFeatures).RoyaltyAmount : 0M;
@@ -259,6 +259,8 @@ namespace VerifiedXCore.Services
 
         public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
         {
+            // The signatures in it are judged at its block's height (SignatureSpelling).
+            using var spelling = blockHeight is { } judged ? SignatureSpelling.Judging(judged) : null;
             bool txResult = false;
             bool runReserveCheck = true;
             // The time this transaction's rules are judged at: its block's timestamp in block validation from
@@ -294,6 +296,12 @@ namespace VerifiedXCore.Services
             // refused before any rule or contract code reads it: at admission always, in a block from JsonCommentDataRuleHeight.
             if ((blockHeight == null || blockHeight >= Globals.JsonCommentDataRuleHeight) && LedgerIntegrityRules.DataHasJsonComment(txRequest.Data))
                 return (false, "A transaction's Data may not carry a JSON comment.");
+
+            // Data that starts or ends with whitespace was stored without it by nodes whose block store trims text, so a block
+            // carrying it failed its hash wherever it was served from storage: refused at admission always, in a block from
+            // DataEdgeWhitespaceHeight.
+            if ((blockHeight == null || blockHeight >= Globals.DataEdgeWhitespaceHeight) && LedgerIntegrityRules.DataHasEdgeWhitespace(txRequest.Data))
+                return (false, "A transaction's Data may not start or end with whitespace.");
 
             // From StrictDataReaderHeight Data that is a JSON object or array is read by one strict reader in validation
             // and in state application; Data that reader refuses is refused here, before any rule reads it, on admission
@@ -425,7 +433,7 @@ namespace VerifiedXCore.Services
             // Only from the recording height (no vault is watched before it): both read the transaction's data first and
             // refuse what they cannot read, which older builds did not do for historical blocks (fourth review, round 4).
             var watchedWithdrawalRefusal = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
-                ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.Refusal(txRequest) ?? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(txRequest)
+                ? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.Refusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) ?? VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(txRequest)
                 : null;
             if (watchedWithdrawalRefusal != null)
                 return (false, watchedWithdrawalRefusal);
@@ -728,7 +736,7 @@ namespace VerifiedXCore.Services
                             {
                                 if (!skip)
                                 {
-                                    var scDataArray = JsonConvert.DeserializeObject<JArray>(txRequest.Data);
+                                    var scDataArray = ConsensusData.ParseArrayNoDates(txRequest.Data, dataReaderHeight);
                                     scData = scDataArray[0];
 
                                     function = (string?)scData["Function"];
@@ -742,7 +750,7 @@ namespace VerifiedXCore.Services
                             {
                                 if(!skip)
                                 {
-                                    var jobj = JObject.Parse(txData);
+                                    var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                                     scUID = jobj["ContractUID"]?.ToObject<string?>();
                                     function = jobj["Function"]?.ToObject<string?>();
                                 }
@@ -1159,8 +1167,8 @@ namespace VerifiedXCore.Services
                                             // at admission a second one waiting in the pool is refused.
                                             if (blockHeight == null && !blockDownloads && !blockVerify
                                                 && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.VoteTopicRulesHeight
-                                                && LedgerIntegrityRules.TokenVoteKey(txRequest) is { } voteKey
-                                                && TransactionData.GetPool().Find(x => x.FromAddress == txRequest.FromAddress && x.Hash != txRequest.Hash).Any(p => LedgerIntegrityRules.TokenVoteKey(p) == voteKey))
+                                                && LedgerIntegrityRules.TokenVoteKey(txRequest, dataReaderHeight) is { } voteKey
+                                                && TransactionData.GetPool().Find(x => x.FromAddress == txRequest.FromAddress && x.Hash != txRequest.Hash).Any(p => LedgerIntegrityRules.TokenVoteKey(p, dataReaderHeight) == voteKey))
                                                 return (txResult, $"{LedgerIntegrityRules.TokenVotedTwiceInBlock}: this holder's vote on this topic is already pending.");
 
                                             break;
@@ -1402,7 +1410,7 @@ namespace VerifiedXCore.Services
                                             if (txRequest.FromAddress.StartsWith("xRBX") || txRequest.ToAddress.StartsWith("xRBX"))
                                                 return (txResult, "Reserve accounts cannot send or receive legacy vBTC (V1). Use vBTC V2 transfers.");
 
-                                            var jobj = JObject.Parse(txData);
+                                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                                             var signatureInput = jobj["SignatureInput"]?.ToObject<string?>();
                                             var amount = jobj["Amount"]?.ToObject<decimal?>();
                                             var inputs = jobj["Inputs"]?.ToObject<List<VBTCTransferInput>?>();
@@ -1500,7 +1508,7 @@ namespace VerifiedXCore.Services
 
                                     case "TokenizedWithdrawalRequest()" :
                                         {
-                                            var jobj = JObject.Parse(txData);
+                                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                                             var tw = jobj["TokenizedWithdrawal"]?.ToObject<TokenizedWithdrawals?>();
 
                                             if(tw == null)
@@ -1554,7 +1562,7 @@ namespace VerifiedXCore.Services
                                                     {
                                                         try
                                                         {
-                                                            var existingData = JObject.Parse(existingTx.Data);
+                                                            var existingData = ConsensusData.ParseObjectNoDates(existingTx.Data, dataReaderHeight);
                                                             var existingTW = existingData["TokenizedWithdrawal"]?.ToObject<TokenizedWithdrawals?>();
 
                                                             if (existingTW != null &&
@@ -1607,7 +1615,7 @@ namespace VerifiedXCore.Services
 
                                     case "TokenizedWithdrawalComplete()":
                                         {
-                                            var jobj = JObject.Parse(txData);
+                                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                                             var uniqueId = jobj["UniqueId"]?.ToObject<string?>();
                                             var txHash = jobj["TransactionHash"]?.ToObject<string?>();
 
@@ -1774,7 +1782,7 @@ namespace VerifiedXCore.Services
                     var txData = txRequest.Data;
                     try
                     {
-                        var jobj = JObject.Parse(txData);
+                        var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var function = (string?)jobj["Function"];
                         if (function == null)
                             return (txResult, "SC Function cannot be null.");
@@ -1870,7 +1878,7 @@ namespace VerifiedXCore.Services
                                 return (txResult, "Amount Sold For cannot be null.");
 
                             // NEW-17: a negative price let the completion's payment be negative (VFX minted).
-                            var salePriceError = LedgerIntegrityRules.SaleAmounts(txRequest);
+                            var salePriceError = LedgerIntegrityRules.SaleAmounts(txRequest, blockHeight);
                             if (salePriceError != null)
                                 return (txResult, salePriceError);
 
@@ -2010,7 +2018,7 @@ namespace VerifiedXCore.Services
                                 var saleRulesHeight = blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1);
                                 if (saleRulesHeight >= Globals.SaleCompleteContractRulesHeight)
                                 {
-                                    var saleAmountError = LedgerIntegrityRules.SaleAmounts(txRequest);
+                                    var saleAmountError = LedgerIntegrityRules.SaleAmounts(txRequest, blockHeight);
                                     if (saleAmountError != null)
                                         return (txResult, saleAmountError);
                                 }
@@ -2205,7 +2213,7 @@ namespace VerifiedXCore.Services
                     {
                         try
                         {
-                            var jobj = JObject.Parse(txData);
+                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                             var function = (string)jobj["Function"];
 
                             if (function == "AdnrCreate()")
@@ -2488,7 +2496,7 @@ namespace VerifiedXCore.Services
                             if (txRequest.FromAddress.StartsWith("xRBX"))
                                 return (txResult, "A reserve account may not performing voting actions.");
 
-                            var jobj = JObject.Parse(txData);
+                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                             if(jobj != null)
                             {
                                 var function = (string)jobj["Function"];
@@ -2639,7 +2647,7 @@ namespace VerifiedXCore.Services
                             if (txRequest.FromAddress.StartsWith("xRBX"))
                                 return (txResult, "A reserve account may not performing voting actions.");
 
-                            var jobj = JObject.Parse(txData);
+                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                             if (jobj != null)
                             {
                                 var function = (string)jobj["Function"];
@@ -2729,7 +2737,7 @@ namespace VerifiedXCore.Services
                             if (txRequest.ToAddress != "DecShop_Base")
                                 return (txResult, "To Address must be DecShop_Base.");
 
-                            var jobj = JObject.Parse(txData);
+                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                             if (jobj != null)
                             {
                                 var function = (string?)jobj["Function"];
@@ -2861,7 +2869,7 @@ namespace VerifiedXCore.Services
                             if (!txRequest.FromAddress.StartsWith("xRBX"))
                                 return (txResult, "Not a valid Reserve Account address. Must start with 'xRBX'");
 
-                            var jobj = JObject.Parse(txData);
+                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                             if (jobj != null)
                             {
                                 var function = (string?)jobj["Function"];
@@ -3093,7 +3101,7 @@ namespace VerifiedXCore.Services
                         }
                         else try
                         {
-                            var scDataArray = JsonConvert.DeserializeObject<JArray>(txData);
+                            var scDataArray = ConsensusData.ParseArrayNoDates(txData, dataReaderHeight);
                             if (scDataArray != null && scDataArray.Count > 0)
                             {
                                 var scData = scDataArray[0];
@@ -3104,7 +3112,7 @@ namespace VerifiedXCore.Services
                         catch
                         {
                             // Try JObject fallback
-                            var jobj = JObject.Parse(txData);
+                            var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                             function = jobj["Function"]?.ToObject<string>() ?? "";
                             scUID = jobj["ContractUID"]?.ToObject<string>() ?? "";
                         }
@@ -3336,7 +3344,7 @@ namespace VerifiedXCore.Services
                                     {
                                         try
                                         {
-                                            var existingData = JObject.Parse(existingReserveTx.Data);
+                                            var existingData = ConsensusData.ParseObjectNoDates(existingReserveTx.Data, dataReaderHeight);
                                             if (existingData["ContractUID"]?.ToObject<string>() == scUID)
                                                 return (txResult, $"A reserve vBTC transfer for contract {scUID} is already pending in the mempool.");
                                         }
@@ -3432,7 +3440,7 @@ namespace VerifiedXCore.Services
                 {
                     try
                     {
-                        var jobj = JObject.Parse(txData);
+                        var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
                         var ipAddress = jobj["IPAddress"]?.ToObject<string>();
                         
@@ -3507,7 +3515,7 @@ namespace VerifiedXCore.Services
                 {
                     try
                     {
-                        var jobj = JObject.Parse(txData);
+                        var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
                         
                         if (string.IsNullOrEmpty(validatorAddress))
@@ -3571,7 +3579,7 @@ namespace VerifiedXCore.Services
                 {
                     try
                     {
-                        var jobj = JObject.Parse(txData);
+                        var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var validatorAddress = jobj["ValidatorAddress"]?.ToObject<string>();
                         var ipAddress = jobj["IPAddress"]?.ToObject<string>();
 
@@ -3630,7 +3638,7 @@ namespace VerifiedXCore.Services
                 {
                     try
                     {
-                        var jobj = JObject.Parse(txData);
+                        var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
 
                         // vBTC V2 multi-contract withdrawal request: ONE TX opening a withdrawal
                         // across N contracts (Inputs array) to a single Bitcoin destination, each
@@ -3704,7 +3712,7 @@ namespace VerifiedXCore.Services
                             if ((blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.WithdrawalUniqueIdRulesHeight)
                             {
                                 var wdUniqueId = jobj["UniqueId"]?.ToObject<string?>() ?? txRequest.Hash; // the apply's fallback
-                                var reuseError = VBTCWithdrawalRequest.UniqueIdReuseError(requesterAddress, wdUniqueId, scUID, txRequest.Hash);
+                                var reuseError = VBTCWithdrawalRequest.UniqueIdReuseError(requesterAddress, wdUniqueId, scUID, txRequest.Hash, blockHeight);
                                 if (reuseError != null)
                                     return (txResult, reuseError);
                             }
@@ -3740,7 +3748,7 @@ namespace VerifiedXCore.Services
                             {
                                 try
                                 {
-                                    var existingData = JObject.Parse(existingTx.Data);
+                                    var existingData = ConsensusData.ParseObjectNoDates(existingTx.Data, dataReaderHeight);
                                     var existingScUID = existingData["ContractUID"]?.ToObject<string>();
                                     if (existingScUID == scUID)
                                     {
@@ -3838,7 +3846,7 @@ namespace VerifiedXCore.Services
                 {
                     try
                     {
-                        var jobj = JObject.Parse(txData);
+                        var jobj = ConsensusData.ParseObjectNoDates(txData, dataReaderHeight);
                         var scUID = jobj["ContractUID"]?.ToObject<string>();
                         var withdrawalRequestHash = jobj["WithdrawalRequestHash"]?.ToObject<string>();
                         var btcTxHash = jobj["BTCTransactionHash"]?.ToObject<string>();
@@ -3967,7 +3975,7 @@ namespace VerifiedXCore.Services
                 {
                     try
                     {
-                        var jobj = JObject.Parse(txRequest.Data);
+                        var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, dataReaderHeight);
                         var scUID = jobj["ContractUID"]?.ToObject<string?>();
                         var withdrawalRequestHash = jobj["WithdrawalRequestHash"]?.ToObject<string?>();
 
@@ -4010,7 +4018,7 @@ namespace VerifiedXCore.Services
                 {
                     try
                     {
-                        var jobj = JObject.Parse(txRequest.Data);
+                        var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, dataReaderHeight);
                         var cancellationUID = jobj["CancellationUID"]?.ToObject<string?>();
 
                         if (string.IsNullOrEmpty(cancellationUID))
@@ -4063,7 +4071,7 @@ namespace VerifiedXCore.Services
 
                 try
                 {
-                    var jobj = JObject.Parse(txRequest.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, dataReaderHeight);
                     var fn = jobj["Function"]?.ToObject<string>();
                     if (fn != "VBTCBridgeLock()")
                         return (txResult, "Invalid Function for vBTC V2 bridge lock.");
@@ -4109,6 +4117,10 @@ namespace VerifiedXCore.Services
                     // that bridge exits are paid from (plan 8.8).
                     if (Bitcoin.Attestation.BtcVaultKeys.CannotSignRefusal(lockScState?.SmartContractUID ?? scUID) is { } cannotSign)
                         return (txResult, cannotSign);
+                    // From BridgeVaultKeyFloorHeight (in admission, the block it would enter) a vault backs vBTC.b only while its
+                    // key signs with the re-key count and is not due for replacement.
+                    if (Bitcoin.Attestation.BtcVaultKeys.BridgeLockKeyRefusal(lockScState?.SmartContractUID ?? scUID, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight) is { } weakKey)
+                        return (txResult, weakKey);
 
                     if (txRequest.FromAddress != txRequest.ToAddress)
                         return (txResult, "Bridge lock must be a self-transaction (from == to).");
@@ -4182,7 +4194,7 @@ namespace VerifiedXCore.Services
 
                 try
                 {
-                    var jobj = JObject.Parse(txRequest.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, dataReaderHeight);
                     var fn = jobj["Function"]?.ToObject<string>();
                     if (fn != "VBTCBridgeUnlock()")
                         return (txResult, "Invalid Function for vBTC V2 bridge unlock.");
@@ -4288,7 +4300,7 @@ namespace VerifiedXCore.Services
 
                 try
                 {
-                    var jobj = JObject.Parse(txRequest.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, dataReaderHeight);
                     var fn = jobj["Function"]?.ToObject<string>();
                     if (fn != "VBTCBridgePoolUnlock()")
                         return (txResult, "Invalid Function for vBTC V2 bridge pool unlock.");
@@ -4414,7 +4426,7 @@ namespace VerifiedXCore.Services
 
                 try
                 {
-                    var jobj = JObject.Parse(txRequest.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, dataReaderHeight);
                     if (jobj["Function"]?.ToObject<string>() != "VBTCBridgeExitToBTC()")
                         return (txResult, "Invalid Function for bridge exit to BTC.");
 
@@ -4480,12 +4492,17 @@ namespace VerifiedXCore.Services
 
                     // From Globals.ExitPartRefundHeight the Base address that burned, when carried, is written as a refund names it.
                     var exitBurner = "";
-                    if (exitGateHeight >= Globals.ExitPartRefundHeight && jobj["BaseBurner"] is { } exitBurnerToken)
+                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight) && jobj["BaseBurner"] is { } exitBurnerToken)
                     {
                         if (exitBurnerToken.Type != JTokenType.String || !BridgeBurnRefundRules.IsBurnerAddress(exitBurnerToken.ToObject<string>()))
                             return (txResult, "A bridge exit's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).");
                         exitBurner = exitBurnerToken.ToObject<string>()!;
                     }
+                    // From Globals.ExitBurnerRequiredHeight it is carried: a part refunded by rule (never payable, or unpaid after
+                    // a void) is refunded to it, and an exit without it completed on its other parts with that share paid to
+                    // nobody. A caster reads it from the burn on Base before it votes, so an exit can always name it.
+                    if (exitGateHeight >= Globals.ExitBurnerRequiredHeight && string.IsNullOrEmpty(exitBurner))
+                        return (txResult, "A bridge exit names the Base address that burned (BaseBurner).");
 
                     if (exitStrict)
                     {
@@ -4589,7 +4606,7 @@ namespace VerifiedXCore.Services
 
                 try
                 {
-                    var jobj = JObject.Parse(txRequest.Data);
+                    var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, dataReaderHeight);
                     var fnName = jobj["Function"]?.ToObject<string>();
                     if (fnName != "VBTCBridgeExitToBTCComplete()" && fnName != "VBTCBridgeExitToBTCFail()")
                         return (txResult, "Invalid Function for bridge exit to BTC complete/fail.");
@@ -4724,7 +4741,7 @@ namespace VerifiedXCore.Services
         internal static string? VoteWithdrawalRowMissing(Transaction vote, long height, bool inBlock)
         {
             if (height < Globals.PathAuditRulesHeight) return null;
-            var voted = VBTCWithdrawalCancellation.GetCancellation(JObject.Parse(vote.Data)["CancellationUID"]?.ToObject<string?>() ?? "");
+            var voted = VBTCWithdrawalCancellation.GetCancellation(ConsensusData.ParseObjectNoDates(vote.Data, height)["CancellationUID"]?.ToObject<string?>() ?? "");
             if (voted == null || VBTCWithdrawalRequest.GetByTransactionHash(voted.WithdrawalRequestHash, voted.SmartContractUID) != null) return null;
             if (inBlock) ReportWithdrawalStoreGap(voted.WithdrawalRequestHash, voted.SmartContractUID, vote);
             return NoWithdrawalRequestReason(voted.WithdrawalRequestHash, voted.SmartContractUID);

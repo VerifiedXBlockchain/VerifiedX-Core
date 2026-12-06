@@ -360,10 +360,15 @@ namespace VerifiedXCore.Bitcoin.Models
         /// Consensus: the reason a request from <paramref name="address"/> on <paramref name="scUID"/> under
         /// <paramref name="uniqueId"/> reuses a key under which a DIFFERENT request was already mined, or null. Local
         /// pre-registration rows (no TransactionHash) and the same request re-validated do not count. Reads mined rows
-        /// only, which exist on every node.
+        /// only, which exist on every node. From Globals.WithdrawalUniqueIdUnpaddedHeight a UniqueId with whitespace at
+        /// either end is refused first: the store keeps it trimmed, so it would be filed under another key than the one
+        /// looked up here. <paramref name="height"/> is the height the request is judged at (the tip + 1 when not given).
         /// </summary>
-        public static string? UniqueIdReuseError(string? address, string? uniqueId, string? scUID, string? requestTxHash)
+        public static string? UniqueIdReuseError(string? address, string? uniqueId, string? scUID, string? requestTxHash, long? height = null)
         {
+            if (uniqueId != null && uniqueId != uniqueId.Trim()
+                && (height ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.WithdrawalUniqueIdUnpaddedHeight)
+                return $"A withdrawal request's UniqueId has no spaces at either end; \"{uniqueId}\" does.";
             if (string.IsNullOrEmpty(address) || string.IsNullOrEmpty(uniqueId) || string.IsNullOrEmpty(scUID))
                 return null;
             var vwrDb = GetVBTCWithdrawalRequestDb();
@@ -1036,9 +1041,11 @@ namespace VerifiedXCore.Bitcoin.Models
     /// </summary>
     public class PinnedWithdrawalCoin
     {
+        [VerifiedXCore.Utilities.JsonBound(Bytes = VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.NameBytes)]
         public string TxId { get; set; } = "";
         public uint Vout { get; set; }
         public ulong ValueSats { get; set; }
+        [VerifiedXCore.Utilities.JsonBound(Bytes = VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.ReferenceBytes)]
         public string ScriptPubKeyHex { get; set; } = "";
 
         public NBitcoin.Coin ToCoin()

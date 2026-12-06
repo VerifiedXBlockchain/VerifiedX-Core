@@ -24,6 +24,7 @@ namespace VerifiedXCore.Tests
     {
         private const string Companion = "8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c:1790800000";
         private const string Deposit = "bc1pcompanionvaultaddress00000000000000000000000000000000000";
+        private static readonly string GroupKey = "02" + new string('a', 64);   // the key of the wallet's own ceremony (the fixture vault's)
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
 
@@ -35,7 +36,7 @@ namespace VerifiedXCore.Tests
             Globals.CustomPath = _tempRoot;
             DbContext.Initialize();
             // What the wallet holds right after CreateVBTCContract: a local record with the deposit address.
-            VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = Companion, OwnerAddress = "xRequester", DepositAddress = Deposit, LinkedContractUID = "s3c:1" });
+            VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = Companion, OwnerAddress = "xRequester", DepositAddress = Deposit, FrostGroupPublicKey = GroupKey, LinkedContractUID = "s3c:1" });
         }
 
         public void Dispose()
@@ -114,8 +115,8 @@ namespace VerifiedXCore.Tests
         {
             const string second = "9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d:1790800100";
             SetCreated(Companion, TimeUtil.GetTime() - 100);                              // pending
-            VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = second, OwnerAddress = "xRequester", DepositAddress = "bc1psecond", LinkedContractUID = "s3c:1", CreateTxTimestamp = TimeUtil.GetTime() - 100 });
-            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = second, ContractData = "x", MinterAddress = "xRequester", OwnerAddress = "xRequester" });
+            VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = second, OwnerAddress = "xRequester", DepositAddress = "bc1psecond", FrostGroupPublicKey = GroupKey, LinkedContractUID = "s3c:1", CreateTxTimestamp = TimeUtil.GetTime() - 100 });
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = second, ContractData = VbtcTestContracts.VaultContractData(second, "xRequester", "bc1psecond"), MinterAddress = "xRequester", OwnerAddress = "xRequester" });
             Assert.Equal(second, S3CAutoBridgeService.DiscoverCompanion("xRequester", "s3c:1")?.SmartContractUID);
         }
 

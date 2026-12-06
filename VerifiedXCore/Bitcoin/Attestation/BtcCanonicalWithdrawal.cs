@@ -59,6 +59,51 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long VSize(int inputs) => (115L * inputs + 194) / 2;
 
         /// <summary>
+        /// A transaction's virtual size on Bitcoin once the vault has signed it. Every input is a Taproot key-path spend
+        /// whose witness is one 64-byte signature (the default sighash), so the size is known before anyone signs: the
+        /// unsigned bytes, the segwit marker and flag, and 66 witness bytes an input. A transaction Bitcoin showed with its
+        /// witness is measured as it is. Never above <see cref="VSize"/>, which assumes two of the largest outputs; a
+        /// transaction with one output, or a smaller one, is smaller. The estimate when the bytes cannot be read.
+        /// </summary>
+        public static long SignedVSize(string? txHex, int inputs)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(txHex)) return VSize(inputs);
+                var tx = Transaction.Parse(txHex, FrostDkgAttestation.ConsensusNetwork);
+                if (tx.HasWitness) return tx.GetVirtualSize();
+                var weight = 4L * (txHex.Length / 2) + 2 + 66L * tx.Inputs.Count;
+                return (weight + 3) / 4;
+            }
+            catch { return VSize(inputs); }
+        }
+
+        /// <summary>
+        /// Whether Bitcoin nodes take <paramref name="replacement"/> in place of <paramref name="replaced"/>, which spends
+        /// some of the same coins: it pays a higher fee rate by their real signed sizes (<see cref="SignedVSize"/>). A rate
+        /// named for both is not enough: the estimate they share is the real size of neither, and a payment with one small
+        /// output is so much smaller that a release, a takeover or a sweep at a higher named rate could pay less per byte.
+        /// The fee in all is checked by each caller against the estimate, which no real size exceeds.
+        /// </summary>
+        public static bool Outbids(BtcCanonicalTx replacement, VaultPin replaced) =>
+            replacement.FeeSats * SignedVSize(replaced.TxHex, replaced.Inputs.Count) > replaced.FeeSats * SignedVSize(replacement.TxHex, replacement.Inputs.Count);
+
+        /// <summary>
+        /// The first of <paramref name="replaced"/> that <paramref name="replacement"/> does not outbid (<see cref="Outbids"/>),
+        /// or null; always null below <see cref="Globals.ReplacementRealSizeHeight"/>, where named rates were compared.
+        /// </summary>
+        public static VaultPin? NotOutbid(BtcCanonicalTx replacement, IEnumerable<VaultPin> replaced, long vfxHeight) =>
+            vfxHeight < Globals.ReplacementRealSizeHeight ? null : replaced.FirstOrDefault(p => !Outbids(replacement, p));
+
+        /// <summary>
+        /// The lowest rate, sat/vB, at which a transaction built like <paramref name="replacement"/> (its fee the rate times
+        /// <see cref="VSize"/>) outbids <paramref name="replaced"/>.
+        /// </summary>
+        public static long LowestOutbiddingRate(BtcCanonicalTx replacement, VaultPin replaced) =>
+            replaced.FeeSats * SignedVSize(replacement.TxHex, replacement.Inputs.Count)
+                / (VSize(replacement.Inputs.Count) * SignedVSize(replaced.TxHex, replaced.Inputs.Count)) + 1;
+
+        /// <summary>
         /// The highest fee rate a withdrawal's Bitcoin transaction may be fixed at, sat/vB. Above anything Bitcoin has
         /// asked for, and under the 10,000 sat/vB at which Bitcoin nodes refuse to send a transaction on as a likely
         /// mistake: a withdrawal fixed above that could not be broadcast, and every way out of it (a raise, a release,
@@ -185,6 +230,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 reason = $"its Bitcoin fee of {tx.FeeSats} sats could not replace the transaction(s) holding the coins ({needed} sats needed)";
                 return null;
             }
+            // And a higher rate than each of them by real sizes: otherwise Bitcoin keeps whichever of them it has.
+            if (NotOutbid(tx, takeable.Where(t => chosen.Any(c => c.Outpoint == t.Coin.Outpoint)).SelectMany(t => t.Holders).SelectMany(h => h.Pins.Where(p => !p.Dead)), vfxHeight) is { } holding)
+            {
+                reason = $"at {feeRate} sat/vB it pays less per byte on Bitcoin than transaction {holding.Txid}, which holds the coins";
+                return null;
+            }
             takenFrom = replaced.Keys.ToList();
             return tx;
         }
@@ -227,7 +278,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     foreach (var (coin, holders) in takeable.Where(t => withTaken.Inputs.Contains(t.Coin.Outpoint)))
                         foreach (var holder in holders)
                             replaced[holder.Ref] = holder.Pins.Last(p => !p.Dead).FeeSats;
-                    if (replaced.Count == 0 || withTaken.FeeSats >= replaced.Values.Sum() + VSize(withTaken.Inputs.Count))
+                    if (replaced.Count == 0 || (withTaken.FeeSats >= replaced.Values.Sum() + VSize(withTaken.Inputs.Count)
+                        && NotOutbid(withTaken, takeable.Where(t => withTaken.Inputs.Contains(t.Coin.Outpoint)).SelectMany(t => t.Holders).SelectMany(h => h.Pins.Where(p => !p.Dead)), vfxHeight) == null))
                     {
                         takenFrom = replaced.Keys.ToList();
                         return withTaken;

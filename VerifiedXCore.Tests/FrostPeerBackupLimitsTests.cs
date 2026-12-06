@@ -109,26 +109,26 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void Recovery_answers_in_progress_are_bounded_for_each_network_and_in_all()
+        public void Recovery_answers_in_progress_are_bounded_for_each_validator_and_in_all()
         {
             var answers = FrostPeerKeyBackup.AnswersInProgress;
             var before = answers.Held;
             var places = new List<IDisposable>();
             try
             {
-                // One network: as many answers as its share holds a batch each, and then no more.
+                // One validator: as many answers as its share holds a batch each, and then no more.
                 var fits = 0;
                 while (true)
                 {
-                    var place = answers.Hold("203.0.113", FrostPeerKeyBackup.AnswerBatchBytes, null);
+                    var place = answers.Hold("xValidatorA", FrostPeerKeyBackup.AnswerBatchBytes, null);
                     if (!place.Granted) break;
                     places.Add(place);
                     fits++;
                 }
                 Assert.InRange(fits, 4, 16);
-                var other = answers.Hold("198.51.100", FrostPeerKeyBackup.AnswerBatchBytes, null);
+                var other = answers.Hold("xValidatorB", FrostPeerKeyBackup.AnswerBatchBytes, null);
                 places.Add(other);
-                Assert.True(other.Granted); // another network is not held up by it
+                Assert.True(other.Granted); // another validator is not held up by it
             }
             finally { foreach (var p in places) p.Dispose(); }
             Assert.Equal(before, answers.Held);

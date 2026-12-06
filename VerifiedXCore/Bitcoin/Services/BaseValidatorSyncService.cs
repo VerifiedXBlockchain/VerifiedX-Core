@@ -148,7 +148,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (pending == null) return (null, "Could not read the Base contract");
                 // Judged on what this node already knows of the pending removal: a request never makes it read Base for more.
                 if (LiveTargetOf(pending, tip, view.AdminNonce) == null) return (null, "No pending removal names a validator or caster that is still live");
-                return (new Authorized(VbtcbTypedData.CancelPendingDigest(view.AdminNonce, chainId, BaseBridgeService.ContractAddress), action, null, epoch, view.AdminNonce.ToString()), "");
+                return (new Authorized(VetoDigest(pending, view.AdminNonce, chainId, BaseBridgeService.ContractAddress), action, null, epoch, view.AdminNonce.ToString()), "");
             }
 
             if (casters)
@@ -161,6 +161,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (null, "Not the caster change this node computes for the epoch");
                 // A caster left out of the additions waits an epoch: only a member collecting signatures leaves one out.
                 if (targets.Length < casterPlan.Add.Count && !RequestedByMember(req, view)) return (null, PartOfTheAdditionsReason);
+                if (targets.Length < casterPlan.Add.Count
+                    && await LeftOutRefusalAsync(action, casterPlan.Add, targets, removing, epoch, view,
+                        VbtcbTypedData.UpdateCastersDigest(casterPlan.Add.ToArray(), removing, epoch, view.AdminNonce, chainId, BaseBridgeService.ContractAddress)) is { } casterLeftOut)
+                    return (null, casterLeftOut);
                 var castersAfter = view.CasterList.Count - removing.Length + targets.Length;
                 if (castersAfter < BaseSignerSetPolicy.MinCasters || castersAfter > BaseSignerSetPolicy.MaxCasters)
                     return (null, "The caster change would leave the contract outside 3 to 10 casters");
@@ -189,6 +193,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!InPlanOrder(targets, plan.Adds)) return (null, "Not an addition this node computes for the epoch");
                 // A validator left out of the additions waits an epoch: only a member collecting signatures leaves one out.
                 if (targets.Length < plan.Adds.Count && !RequestedByMember(req, view)) return (null, PartOfTheAdditionsReason);
+                if (targets.Length < plan.Adds.Count
+                    && await LeftOutRefusalAsync(action, plan.Adds, targets, null, epoch, view,
+                        VbtcbTypedData.AddValidatorsDigest(plan.Adds.ToArray(), epoch, view.AdminNonce, chainId, BaseBridgeService.ContractAddress)) is { } leftOutSigns)
+                    return (null, leftOutSigns);
                 if (!asMember && !targets.Contains(myBase, StringComparer.OrdinalIgnoreCase))
                     return (null, "Only a validator or caster on the contract, or one being added, signs an addition");
                 if (asMember && BaseSignerSignLog.WentThrough(BaseBridgeService.ContractAddress, epoch, view.Validators, view.Validators))
@@ -257,7 +265,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// nonce the pending removal was proposed under): the node does not veto what its operator approved, for that
         /// validator. <paramref name="adminNonce"/> is the contract's now. Reads nothing from Base.
         /// From V5, also the first caster a caster replacement would seat that is not in the current caster record. Null
-        /// for a removal proposed before V5: the contract never executes it, and cancelPending would also drop a pending upgrade.
+        /// for a removal proposed before V5: the contract never executes it.
         /// </summary>
         internal static string? LiveTargetOf(BaseBridgeService.PendingRemoval pending, long tip, System.Numerics.BigInteger adminNonce)
         {
@@ -276,6 +284,21 @@ namespace VerifiedXCore.Bitcoin.Services
                 pending, adminNonce, BaseRemovalProposal.ProposedUnder(pending));
             return live.LiveValidator(pending.Validators.Where(v => !named.Contains((v ?? "").Trim().ToLowerInvariant())));
         }
+
+        /// <summary>
+        /// Whether a veto of this pending removal names what it cancels: on a V5 contract, which gives a pending removal
+        /// the admin nonce it was proposed under (an earlier contract has no such number, and a removal proposed before
+        /// the upgrade has none either and is not vetoed at all). There the veto is cancelPendingKinds for the removal
+        /// alone, so that a pending upgrade or upgrade delay stays pending; cancelPending drops all three. An earlier
+        /// contract has only cancelPending.
+        /// </summary>
+        internal static bool VetoNamesItsKinds(BaseBridgeService.PendingRemoval pending) => pending.Nonce > 0;
+
+        /// <summary>What a member signs to veto this pending removal: the same on the member asked and the member asking.</summary>
+        internal static byte[] VetoDigest(BaseBridgeService.PendingRemoval pending, System.Numerics.BigInteger adminNonce, long chainId, string contractAddress) =>
+            VetoNamesItsKinds(pending)
+                ? VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, adminNonce, chainId, contractAddress)
+                : VbtcbTypedData.CancelPendingDigest(adminNonce, chainId, contractAddress);
 
         /// <summary>This node's signature on the request, or null and why not (see <see cref="AuthorizeAsync"/>).</summary>
         public static async Task<(string? Signature, string Reason)> SignValidatorUpdateAsync(ValidatorUpdateSignRequest? req)
@@ -306,6 +329,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {""inputs"":[{""internalType"":""address[]"",""name"":""newValidators"",""type"":""address[]""},{""internalType"":""uint256"",""name"":""vfxBlockHeight"",""type"":""uint256""},{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""},{""internalType"":""bytes[]"",""name"":""newValidatorSignatures"",""type"":""bytes[]""}],""name"":""addValidatorBatch"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""},
             {""inputs"":[{""internalType"":""address[]"",""name"":""oldValidators"",""type"":""address[]""},{""internalType"":""uint256"",""name"":""vfxBlockHeight"",""type"":""uint256""},{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""}],""name"":""removeValidatorBatch"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""},
             {""inputs"":[{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""}],""name"":""cancelPending"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""},
+            {""inputs"":[{""internalType"":""uint256"",""name"":""kinds"",""type"":""uint256""},{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""}],""name"":""cancelPendingKinds"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""},
             {""inputs"":[{""internalType"":""address[]"",""name"":""add"",""type"":""address[]""},{""internalType"":""address[]"",""name"":""remove"",""type"":""address[]""},{""internalType"":""uint256"",""name"":""vfxBlockHeight"",""type"":""uint256""},{""internalType"":""bytes[]"",""name"":""signatures"",""type"":""bytes[]""},{""internalType"":""bytes[]"",""name"":""newCasterSignatures"",""type"":""bytes[]""}],""name"":""updateCasters"",""outputs"":[],""stateMutability"":""nonpayable"",""type"":""function""}
         ]";
 
@@ -327,7 +351,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Minutes each member waits after the one before it, in an order drawn from the proposal, before it gathers the
-        /// veto and sends cancelPending itself: one sender at a time inside the proposal's 48 hours, the next stepping in when
+        /// veto and sends the cancellation itself: one sender at a time inside the proposal's 48 hours, the next stepping in when
         /// one is down or has no gas.
         /// </summary>
         public const int CancelTurnMinutes = 10;
@@ -341,7 +365,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// A pending proposeRemoval that names a member this node sees live (a caster still in the committee, a validator
         /// still seen on VFX) is how a group could push the other out while it is running, after 48 hours. Every member that
         /// sees one asks the others for their veto (each signs only when it sees the same itself) and, in its turn, sends
-        /// cancelPending once either group's blocking minority signed. A proposal that only clears dark members is left.
+        /// the cancellation once either group's blocking minority signed (<see cref="VetoNamesItsKinds"/>: for the removal
+        /// alone on a V5 contract). A proposal that only clears dark members is left.
         /// </summary>
         internal static async Task CancelHostileRemovalAsync()
         {
@@ -383,7 +408,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return view.Validators.Count(set.Contains) >= validatorVeto || view.CasterList.Count(set.Contains) >= casterVeto;
             }
             var nonce = view.AdminNonce.ToString();
-            var digest = VbtcbTypedData.CancelPendingDigest(view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
+            var digest = VetoDigest(pending, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
             var sigs = await CollectAsync("CANCEL", Array.Empty<string>(), epoch, nonce, members, ipOf, myBase, view, digest, null, Vetoed);
             if (!Vetoed(sigs.Keys))
             {
@@ -391,8 +416,92 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
             }
             LogUtility.Log($"[BaseValidatorSync] Cancelling the pending removal that names {live}, still live.", "BaseValidatorSyncService");
-            await SubmitAsync("cancelPending", new object[] { sigs.Values.Select(HexBytes).ToList() });
+            // On a V5 contract only the removal is cancelled: an upgrade or upgrade delay pending beside it is left pending.
+            if (VetoNamesItsKinds(pending))
+                await SubmitAsync("cancelPendingKinds", new object[] { new System.Numerics.BigInteger(VbtcbTypedData.PendingRemoval), sigs.Values.Select(HexBytes).ToList() });
+            else
+                await SubmitAsync("cancelPending", new object[] { sigs.Values.Select(HexBytes).ToList() });
         }
+
+        /// <summary>Where each validator and caster, on the contract or joining it, is asked: by Base address, lowercase.</summary>
+        private static Dictionary<string, string> AddressesOf(BaseBridgeService.SignerView view, long epoch, long tip)
+        {
+            var ipOf = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
+                .Select(v => (Base: BaseSignerSetPolicy.BaseAddressOf(v.FrostPublicKey).ToLowerInvariant(), v.IPAddress))
+                .Where(x => x.Base.Length > 0 && !string.IsNullOrEmpty(x.IPAddress))
+                .GroupBy(x => x.Base).ToDictionary(g => g.Key, g => g.First().IPAddress);
+            foreach (var s in UserBridgeMintService.ContractSigners(view))   // casters too, at the address their record gives
+                ipOf.TryAdd(s.BaseAddress.ToLowerInvariant(), s.IPAddress);
+            foreach (var c in VerifiedXCore.Services.CasterMembershipStore.GetForHeight(epoch)?.Casters ?? new List<VerifiedXCore.Models.CasterInfo>())
+                if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey) is { Length: > 0 } b && !string.IsNullOrEmpty(c.PeerIP))
+                    ipOf.TryAdd(b.ToLowerInvariant(), c.PeerIP);                // casters joining the contract
+            return ipOf;
+        }
+
+        internal const string LeftOutSignsReason =
+            "A candidate left out of the epoch's additions signs its own seat on the full list when this node asks it";
+
+        /// <summary>
+        /// The longest a signer waits for the candidates it asks: well inside the peer deadline of the member that asked it,
+        /// so a candidate that takes the request and never answers does not make this node's signature arrive too late.
+        /// </summary>
+        internal static TimeSpan LeftOutDeadline = TimeSpan.FromSeconds(4);
+
+        /// <summary>At most this many answers are kept; past it the oldest go.</summary>
+        private const int LeftOutAnswersKept = 1_024;
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, bool Signs, long Epoch)> _leftOutAnswers = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Why this node refuses to sign a part of the epoch's additions, or null. A list is shortened for one reason: a
+        /// newcomer that does not sign its own seat. So before signing one, this node asks each candidate left out for its own
+        /// signature over the full list itself, all of them at once, every one to the end of the deadline. One that gives it
+        /// is not absent, and the part is refused: a member collecting signatures cannot have honest nodes leave out a
+        /// candidate that is there, and whichever list lands first, none of them names who gets in. Each answer is kept for
+        /// the list it was given for (its digest is in the key): one that signed, for as long as the epoch; one that did not
+        /// answer, for a minute. So a collector asking many nodes does not have each candidate asked many times by one node.
+        /// </summary>
+        private static async Task<string?> LeftOutRefusalAsync(string action, IReadOnlyList<string> full, string[] targets, string[]? removes, long epoch,
+            BaseBridgeService.SignerView view, byte[] fullDigest)
+        {
+            var leftOut = full.Where(c => !targets.Contains(c, StringComparer.OrdinalIgnoreCase)).Select(c => c.ToLowerInvariant()).Distinct().ToList();
+            if (leftOut.Count == 0) return null;
+            var nonce = view.AdminNonce.ToString();
+            var list = Convert.ToHexString(fullDigest);
+            string Key(string c) => $"{action}|{epoch}|{nonce}|{list}|{c}";
+            var now = DateTime.UtcNow;
+            PruneLeftOutAnswers(epoch, now);
+            if (leftOut.FirstOrDefault(c => _leftOutAnswers.TryGetValue(Key(c), out var known) && known.Signs) is { } signedBefore)
+                return $"{LeftOutSignsReason}: {signedBefore}";
+            var ipOf = AddressesOf(view, epoch, Globals.LastBlock?.Height ?? -1);
+            var ask = leftOut.Where(c => !(_leftOutAnswers.TryGetValue(Key(c), out var known) && now - known.At < TimeSpan.FromMinutes(1)) && ipOf.ContainsKey(c)).ToList();
+            var fullList = full.ToArray();
+            // Every candidate asked is waited for, to the deadline: a check cut short because another signed first would
+            // be kept as "did not answer", and a member could then leave out only that one.
+            var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(ask,
+                (c, ct) => AskAsync(ipOf[c], action, fullList, epoch, nonce, fullDigest, c, removes, ct),
+                signature => signature != null, enough: ask.Count, perPeer: LeftOutDeadline, grace: TimeSpan.Zero);
+            foreach (var c in ask)
+                _leftOutAnswers[Key(c)] = (DateTime.UtcNow, answers.TryGetValue(c, out var signature) && signature != null, epoch);
+            var signs = ask.FirstOrDefault(c => answers.TryGetValue(c, out var signature) && signature != null);
+            return signs == null ? null : $"{LeftOutSignsReason}: {signs}";
+        }
+
+        /// <summary>Drops the answers of other epochs and the "did not answer" ones past their minute; past the limit, the oldest.</summary>
+        private static void PruneLeftOutAnswers(long epoch, DateTime now)
+        {
+            foreach (var entry in _leftOutAnswers.ToArray())
+                if (entry.Value.Epoch != epoch || (!entry.Value.Signs && now - entry.Value.At > TimeSpan.FromMinutes(1)))
+                    _leftOutAnswers.TryRemove(entry.Key, out _);
+            var over = _leftOutAnswers.Count - LeftOutAnswersKept;
+            if (over > 0)
+                foreach (var entry in _leftOutAnswers.ToArray().OrderBy(e => e.Value.At).Take(over))
+                    _leftOutAnswers.TryRemove(entry.Key, out _);
+        }
+
+        internal static int LeftOutAnswersHeld => _leftOutAnswers.Count;
+
+        internal static void ForgetLeftOutAnswers() => _leftOutAnswers.Clear();
 
         /// <summary>
         /// One step: when it is this node's turn, it sends the epoch's caster change, else its validator removal, or once there
@@ -419,15 +528,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var turn = members.OrderBy(m => BaseSignerSetPolicy.RankOf(epochHash, m), StringComparer.Ordinal).ToList().IndexOf(myBase.ToLowerInvariant());
             if (tip < epoch + BaseSignerSetPolicy.SettleBlocks + (long)turn * SubmitTurnBlocks) return;
 
-            var ipOf = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
-                .Select(v => (Base: BaseSignerSetPolicy.BaseAddressOf(v.FrostPublicKey).ToLowerInvariant(), v.IPAddress))
-                .Where(x => x.Base.Length > 0 && !string.IsNullOrEmpty(x.IPAddress))
-                .GroupBy(x => x.Base).ToDictionary(g => g.Key, g => g.First().IPAddress);
-            foreach (var s in UserBridgeMintService.ContractSigners(view))   // casters too, at the address their record gives
-                ipOf.TryAdd(s.BaseAddress.ToLowerInvariant(), s.IPAddress);
-            foreach (var c in VerifiedXCore.Services.CasterMembershipStore.GetForHeight(epoch)?.Casters ?? new List<VerifiedXCore.Models.CasterInfo>())
-                if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey) is { Length: > 0 } b && !string.IsNullOrEmpty(c.PeerIP))
-                    ipOf.TryAdd(b.ToLowerInvariant(), c.PeerIP);                // casters joining the contract
+            var ipOf = AddressesOf(view, epoch, tip);
             var nonce = view.AdminNonce.ToString();
 
             // The casters' change goes first (a contract upgraded from V3 has none, and nothing else changes until it has),
@@ -467,9 +568,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 own.Clear();
                 var digest = VbtcbTypedData.AddValidatorsDigest(adds, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-                foreach (var a in adds)
-                    if (ipOf.TryGetValue(a, out var ip) && await AskAsync(ip, "ADD", adds, epoch, nonce, digest, a) is { } sig)
-                        own[a] = sig;
+                var list = adds;
+                foreach (var (a, sig) in await AskEachAsync(list.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "ADD", list, epoch, nonce, digest, m, cancel: ct)))
+                    own[a] = sig;
                 allSigned = own.Count == adds.Length;
                 if (!allSigned) adds = adds.Where(own.ContainsKey).ToArray();   // signed over the longer list: asked again
             }
@@ -503,9 +604,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 seat.Clear();
                 var roundDigest = VbtcbTypedData.UpdateCastersDigest(add, remove, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-                foreach (var a in add)
-                    if (ipOf.TryGetValue(a, out var ip) && await AskAsync(ip, "CASTERS", add, epoch, nonce, roundDigest, a, remove) is { } sig)
-                        seat[a] = sig;
+                var list = add;
+                foreach (var (a, sig) in await AskEachAsync(list.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "CASTERS", list, epoch, nonce, roundDigest, m, remove, ct)))
+                    seat[a] = sig;
                 allSigned = seat.Count == add.Length;
                 if (!allSigned) add = add.Where(seat.ContainsKey).ToArray();   // signed over the longer list: asked again
             }
@@ -542,25 +643,49 @@ namespace VerifiedXCore.Bitcoin.Services
             var sigs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var (mine, _) = await SignValidatorUpdateAsync(SignedRequest(action, targets, removes, epoch, nonce));
             if (mine != null) sigs[myBase] = mine;
-            foreach (var m in members)
+            bool Done(IEnumerable<string> signed) => done?.Invoke(signed) ?? UserBridgeMintService.Enough(view, view.RequiredMintSignatures, signed);
+            if (Done(sigs.Keys)) return sigs;
+
+            // The members are asked together and the wait ends once the signatures that have come meet the thresholds. Asked
+            // one after another, each member that did not answer added its whole deadline to the collection.
+            var asked = members.Where(m => !sigs.ContainsKey(m) && ipOf.ContainsKey(m)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var signedSoFar = new HashSet<string>(sigs.Keys, StringComparer.OrdinalIgnoreCase);
+            var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked,
+                async (m, ct) => (Member: m, Signature: await AskAsync(ipOf[m], action, targets, epoch, nonce, digest, m, removes, ct)),
+                answer =>
+                {
+                    if (answer.Signature == null) return false;
+                    lock (signedSoFar) { signedSoFar.Add(answer.Member); return Done(signedSoFar.ToList()); }
+                },
+                enough: 1, perPeer: VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);
+            // Taken in the contract's order, and no more than the thresholds need: the contract checks every one sent.
+            foreach (var m in asked)
             {
-                if (done?.Invoke(sigs.Keys) ?? UserBridgeMintService.Enough(view, view.RequiredMintSignatures, sigs.Keys)) break;
-                if (sigs.ContainsKey(m) || !ipOf.TryGetValue(m, out var ip)) continue;
-                if (await AskAsync(ip, action, targets, epoch, nonce, digest, m, removes) is { } sig) sigs[m] = sig;
+                if (Done(sigs.Keys)) break;
+                if (answers.TryGetValue(m, out var answer) && answer.Signature != null) sigs[m] = answer.Signature;
             }
             return sigs;
+        }
+
+        /// <summary>Asks each of them for its own signature at once, each within the peer deadline, and returns the ones given.</summary>
+        private static async Task<List<(string Member, string Signature)>> AskEachAsync(IEnumerable<string> members, Func<string, CancellationToken, Task<string?>> ask)
+        {
+            var asked = members.ToList();
+            var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked, ask, signature => signature != null,
+                enough: asked.Count, perPeer: VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);
+            return asked.Where(m => answers.TryGetValue(m, out var signature) && signature != null).Select(m => (m, answers[m]!)).ToList();
         }
 
         private static string Tally(BaseBridgeService.SignerView view, Dictionary<string, string> sigs) =>
             $"{view.Validators.Count(sigs.ContainsKey)}/{view.RequiredMintSignatures} validator and {view.CasterList.Count(sigs.ContainsKey)}/{view.RequiredCasterSignatures} caster signatures";
 
         /// <summary>One validator's signature over the digest, or null when it refuses, cannot be reached, or signs with another key.</summary>
-        private static async Task<string?> AskAsync(string ip, string action, string[] targets, long epoch, string nonce, byte[] digest, string expectedSigner, string[]? removes = null)
+        private static async Task<string?> AskAsync(string ip, string action, string[] targets, long epoch, string nonce, byte[] digest, string expectedSigner, string[]? removes = null, CancellationToken cancel = default)
         {
             try
             {
                 var body = Newtonsoft.Json.JsonConvert.SerializeObject(SignedRequest(action, targets, removes, epoch, nonce));
-                var text = await VerifiedXCore.Utilities.NodeHttp.PostForShortReplyAsync($"http://{ip.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignValidatorUpdate", body);
+                var text = await VerifiedXCore.Utilities.NodeHttp.PostForShortReplyAsync($"http://{ip.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignValidatorUpdate", body, cancel);
                 if (text == null) return null;
                 if (text.TrimStart().StartsWith("\"")) text = Newtonsoft.Json.JsonConvert.DeserializeObject<string>(text) ?? "";
                 var sig = Newtonsoft.Json.Linq.JObject.Parse(text)["Signature"]?.ToString();
@@ -592,16 +717,44 @@ namespace VerifiedXCore.Bitcoin.Services
                 var gas = await fn.EstimateGasAsync(ethAccount.Address, null, null, args);
                 txHash = await fn.SendTransactionAsync(ethAccount.Address, new Nethereum.Hex.HexTypes.HexBigInteger(gas.Value * 12 / 10), null, null, args);
                 // Wait for it, so the next step reads the contract after it rather than sending it again.
-                for (var i = 0; i < 60; i++)
+                var receipt = await PollAsync(() => web3.Eth.Transactions.GetTransactionReceipt.SendRequestAsync(txHash), ReceiptPollEvery, ReceiptWait);
+                if (receipt != null)
                 {
-                    await Task.Delay(3_000);
-                    var receipt = await web3.Eth.Transactions.GetTransactionReceipt.SendRequestAsync(txHash);
-                    if (receipt == null) continue;
                     LogUtility.Log($"[BaseValidatorSync] {function} {txHash} {(receipt.Status?.Value == 1 ? "confirmed" : "reverted")} in Base block {receipt.BlockNumber?.Value}", "BaseValidatorSyncService");
                     return;
                 }
             }
             LogUtility.Log($"[BaseValidatorSync] Sent {function}: {txHash}", "BaseValidatorSyncService");
+        }
+
+        internal static readonly TimeSpan ReceiptPollEvery = TimeSpan.FromSeconds(3);
+
+        /// <summary>
+        /// How long a change this validator sent is waited for. It was 60 polls, however long each took: with a provider
+        /// that answered each one slowly the sync loop, and the veto that runs in it, stood still for many times this.
+        /// </summary>
+        internal static readonly TimeSpan ReceiptWait = TimeSpan.FromMinutes(3);
+
+        /// <summary>
+        /// Asks <paramref name="read"/> every <paramref name="every"/> until it gives an answer or <paramref name="limit"/>
+        /// has passed, whichever comes first. A read still open at the limit is left; null when no answer came in time.
+        /// </summary>
+        internal static async Task<T?> PollAsync<T>(Func<Task<T?>> read, TimeSpan every, TimeSpan limit) where T : class
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                var left = limit - waited.Elapsed;
+                if (left <= every) return null;
+                await Task.Delay(every);
+                var reading = read();
+                if (await Task.WhenAny(reading, Task.Delay(limit - waited.Elapsed > TimeSpan.Zero ? limit - waited.Elapsed : TimeSpan.Zero)) != reading)
+                {
+                    _ = reading.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    return null;
+                }
+                if (await reading is { } answer) return answer;
+            }
         }
 
         private static byte[] HexBytes(string hex) => Convert.FromHexString(hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? hex[2..] : hex);

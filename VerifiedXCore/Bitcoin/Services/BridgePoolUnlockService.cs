@@ -51,8 +51,106 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Locks below this are passed over first, and used only when no plan can be made without them.</summary>
         public const decimal PlanDustBtc = 0.0001M;
 
-        public static List<PoolUnlockAllocation>? ComputeAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs = null) =>
-            PlanCandidates(exitAmountBtc, excludeContractUIDs).FirstOrDefault(p => p != null);
+        /// <summary>
+        /// The queue-order plan on every lock (the older vaults' exit and its later rounds), planned around the locks pending
+        /// bridge transactions draw on (<see cref="Reserving"/>). <paramref name="forBurn"/>: the burn being planned.
+        /// </summary>
+        public static List<PoolUnlockAllocation>? ComputeAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs = null, string? forBurn = null) =>
+            Reserving(forBurn, pool => PlanCandidates(exitAmountBtc, excludeContractUIDs, pool).FirstOrDefault(p => p != null));
+
+        /// <summary>
+        /// The same plan on the locks' committed balances alone. Only for the fail of an exit stored before exits kept their
+        /// plan: it gives locks back rather than drawing on them, so locks pending draws are not to be avoided there.
+        /// </summary>
+        public static List<PoolUnlockAllocation>? ComputeCommittedAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs = null) =>
+            PlanCandidates(exitAmountBtc, excludeContractUIDs, Pool()).FirstOrDefault(p => p != null);
+
+        // ── Locks pending draws ─────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The bridge transactions that draw on locks when they are mined.</summary>
+        private static bool Draws(TransactionType type) =>
+            type == TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK || type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC || type == TransactionType.VBTC_V2_BRIDGE_UNLOCK;
+
+        /// <summary>
+        /// The locks the bridge transactions in this node's mempool draw on, keyed as consensus matches a lock
+        /// (BridgeIntraBlockGuard.AllocatedLockIds), with the amount they draw there (null when a transaction names the lock
+        /// without an amount: all of it). A transaction redeeming <paramref name="forBurn"/> (by BaseBridgeService.CanonicalBurnId)
+        /// is left out: a burn's own earlier unlock or exit does not stand in its way. Test seam.
+        /// </summary>
+        internal static Func<string?, Dictionary<string, decimal?>> PendingDraws = forBurn =>
+        {
+            var drawn = new Dictionary<string, decimal?>(StringComparer.Ordinal);
+            var own = BaseBridgeService.CanonicalBurnId(forBurn);
+            var height = VBTCService.NextBlockHeight; // read as the next block would read them
+            List<Transaction> pending;
+            try { pending = TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK || x.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC || x.TransactionType == TransactionType.VBTC_V2_BRIDGE_UNLOCK).ToList(); }
+            catch { return drawn; }
+            foreach (var tx in pending)
+            {
+                if (!Draws(tx.TransactionType) || string.IsNullOrWhiteSpace(tx.Data)) continue;
+                Newtonsoft.Json.Linq.JObject data;
+                try { data = ConsensusData.ParseObject(tx.Data, height); }
+                catch { continue; }
+                if (own != null && (BaseBridgeService.CanonicalBurnId(data["ExitBurnTxHash"]?.ToString()) == own
+                                    || BaseBridgeService.CanonicalBurnId(data["BaseBurnTxHash"]?.ToString()) == own)) continue;
+                var amounts = new Dictionary<string, decimal>(StringComparer.Ordinal);
+                try
+                {
+                    var allocations = data["Allocations"] is { } listed ? ConsensusData.ToObject<List<PoolUnlockAllocation>>(listed, height) : null;
+                    foreach (var a in allocations ?? new List<PoolUnlockAllocation>())
+                    {
+                        var id = BridgeIntraBlockGuard.NormalizeLockId(a?.LockId);
+                        if (id.Length > 0) amounts[id] = (amounts.TryGetValue(id, out var sum) ? sum : 0M) + Math.Max(0M, a!.UnlockAmount);
+                    }
+                }
+                catch { amounts.Clear(); }
+                foreach (var id in BridgeIntraBlockGuard.AllocatedLockIds(data))
+                {
+                    decimal? draw = amounts.TryGetValue(id, out var amount) ? amount : null;
+                    drawn[id] = drawn.TryGetValue(id, out var before) && before is decimal b && draw is decimal d ? b + d
+                        : drawn.ContainsKey(id) ? null : draw;
+                }
+            }
+            return drawn;
+        };
+
+        private static int VaultCount(List<PoolUnlockAllocation> plan) => plan.Select(a => a.SmartContractUID).Distinct(StringComparer.Ordinal).Count();
+
+        /// <summary>
+        /// The plan <paramref name="plan"/> makes, around the locks pending bridge transactions in this node's mempool draw on.
+        /// Consensus lets a block draw on a lock once, so plans that all start at the oldest lock were paid one a block while
+        /// other locks could pay them. In order: the plan on the locks no pending transaction draws on; then on what each lock
+        /// holds after its pending draws; then the plan on the committed balances, as before, so a burn that can be paid is
+        /// never failed for want of a free lock (that last one waits its turn on a drawn lock). The first two are taken only
+        /// when they draw on no more vaults than the committed plan: each vault is a Bitcoin fee on an exit and a separate
+        /// position on an unlock, which costs the holder a fee a vault when it withdraws. A committed plan that draws on no
+        /// pending lock is taken as it is. Which locks pay is the handling caster's choice, not a rule consensus applies.
+        /// </summary>
+        private static List<PoolUnlockAllocation>? Reserving(string? forBurn, Func<List<VBTCBridgeLockState>, List<PoolUnlockAllocation>?> plan)
+        {
+            var committed = Pool();
+            var asBefore = plan(committed);
+            if (asBefore == null) return null;
+            var drawn = PendingDraws(forBurn);
+            if (drawn.Count == 0 || !asBefore.Any(a => drawn.ContainsKey(BridgeIntraBlockGuard.NormalizeLockId(a.LockId)))) return asBefore;
+            var free = committed.Where(l => !drawn.ContainsKey(BridgeIntraBlockGuard.NormalizeLockId(l.LockId))).ToList();
+            var leftover = committed.Select(l =>
+            {
+                if (!drawn.TryGetValue(BridgeIntraBlockGuard.NormalizeLockId(l.LockId), out var draw)) return l;
+                if (draw is not decimal amount) return null;
+                var copy = new VBTCBridgeLockState
+                {
+                    LockId = l.LockId, SmartContractUID = l.SmartContractUID, OwnerAddress = l.OwnerAddress, Amount = l.Amount, AmountSats = l.AmountSats,
+                    UnlockedAmount = l.UnlockedAmount + amount, UnlockedAmountSats = l.UnlockedAmountSats + (long)Math.Round(amount * 100_000_000M, 0, MidpointRounding.ToZero),
+                    LockTimestamp = l.LockTimestamp, LockBlockHeight = l.LockBlockHeight, IsUnlocked = l.IsUnlocked, IsBlacklisted = l.IsBlacklisted,
+                };
+                return copy.RemainingAmount > 0M ? copy : null;
+            }).Where(l => l != null).Select(l => l!).ToList();
+            foreach (var pool in new[] { free, leftover })
+                if (plan(pool) is { } around && VaultCount(around) <= VaultCount(asBefore))
+                    return around;
+            return asBefore;
+        }
 
         /// <summary>
         /// The plans tried, in order: dust passed over; every lock in order; the largest first (more locks at the front
@@ -207,9 +305,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// made again without it (BtcVaultLedger.UnlockShareRefusal): consensus refuses that share. Null when no plan
         /// is left: a burn too small to give its destination a position is not paid from a watched vault.
         /// </summary>
-        public static List<PoolUnlockAllocation>? ComputeUnlockAllocationPlan(decimal amountBtc, long height, string? destination = null)
+        public static List<PoolUnlockAllocation>? ComputeUnlockAllocationPlan(decimal amountBtc, long height, string? destination = null, string? forBurn = null) =>
+            Reserving(forBurn, pool => UnlockPlanOn(pool, amountBtc, height, destination));
+
+        private static List<PoolUnlockAllocation>? UnlockPlanOn(List<VBTCBridgeLockState> pool, decimal amountBtc, long height, string? destination)
         {
-            var pool = Pool();
             var vaults = pool.Select(l => l.SmartContractUID).Distinct(StringComparer.Ordinal).ToList();
             var leftOut = vaults
                 .Where(c => Attestation.BtcLegacyFreeze.Active(height) && Attestation.BtcLegacyFreeze.IsLegacyVault(c)
@@ -256,12 +356,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// on is refused, and a burn to such an address was refused at every attempt and never paid (fifth review,
         /// round 23).
         /// </summary>
-        public static List<PoolUnlockAllocation>? ComputeExitAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, long height, string? btcDestination = null)
+        public static List<PoolUnlockAllocation>? ComputeExitAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, long height, string? btcDestination = null, string? forBurn = null) =>
+            Reserving(forBurn, pool => ExitPlanOn(pool, exitAmountBtc, excludeContractUIDs, height, btcDestination));
+
+        private static List<PoolUnlockAllocation>? ExitPlanOn(List<VBTCBridgeLockState> pool, decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, long height, string? btcDestination)
         {
             if (!Attestation.BtcAttestRules.Recording(height))
-                return ComputeAllocationPlan(exitAmountBtc, excludeContractUIDs);
+                return PlanCandidates(exitAmountBtc, excludeContractUIDs, pool).FirstOrDefault(p => p != null);
 
-            var pool = Pool();
             var contracts = pool.Select(l => l.SmartContractUID).Distinct(StringComparer.Ordinal).ToList();
             var watched = contracts.Where(c => Attestation.BtcAttestBalance.IsAttestedVault(c)).ToHashSet(StringComparer.Ordinal);
             var older = contracts.Where(c => !watched.Contains(c)).ToHashSet(StringComparer.Ordinal);

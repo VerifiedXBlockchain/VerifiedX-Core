@@ -205,6 +205,7 @@ namespace VerifiedXCore.Commands
                                     await Keystore.GenerateKeystoreAddresses();
                                     Globals.IsWalletEncrypted = true;
                                     Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13
+                                    VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                                     VerifiedXCore.Services.WalletEncryptionService.RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
 
                                     Console.WriteLine("Encrypting Wallet has completed...");
@@ -343,6 +344,7 @@ namespace VerifiedXCore.Commands
 
                             if (sigVerify)
                             {
+                                VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                                 Console.WriteLine($"Password has been entered and will be stored for {Globals.PasswordClearTime} minutes.");
                                 break;
                             }
@@ -1684,6 +1686,7 @@ namespace VerifiedXCore.Commands
                             else if (!string.IsNullOrEmpty(password))
                             {
                                 Globals.EncryptPassword = password.ToSecureString();
+                                VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                                 Console.WriteLine("Creating new addresses. Please wait...");
                                 await Keystore.GenerateKeystoreAddresses(false);
                                 var account = await Keystore.GetNextKeystore();

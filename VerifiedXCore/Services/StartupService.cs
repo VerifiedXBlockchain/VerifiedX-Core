@@ -347,6 +347,7 @@ namespace VerifiedXCore.Services
                     {
                         password = "";
                         exit = true;
+                        VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                     }
                     else
                     {
@@ -407,6 +408,7 @@ namespace VerifiedXCore.Services
                         Globals.AdjudicatePrivateKey = privateKey;
                         password = "";
                         exit = true;
+                        VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                     }
                     else
                     {
@@ -1578,18 +1580,17 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Flags a block store that does not hold every height from genesis once (<see cref="BlockchainData.BlockStoreGap"/>).
+        /// A flagged node validates, produces and signs no block (BlockValidatorService, ConsensusCertificateHelper) until
+        /// its store is rebuilt from peers: rules that read older blocks would give it verdicts of its own.
+        /// </summary>
         internal static void CheckForDuplicateBlocks()
         {
-            var blockChain = BlockchainData.GetBlocks();
-            var count = blockChain.Count();
-            var HeightIsOkay = count > 0 ? (count - blockChain.Max("Height").AsInt64) == 1 : true;
-            if(!HeightIsOkay)
-            {
-                LogUtility.Log("Duplicate Blocks Found!", "StartupService: dupBlocksList.Count != 0 / meaning dup found!");
-                //Reset blocks and all balances and redownload chain. No exception here.
-                Console.WriteLine("Duplicate Blocks Found!");
-                Globals.DatabaseCorruptionDetected = true;
-            }
+            if (BlockchainData.BlockStoreGap() is not { } why) return;
+            LogUtility.Log($"Block store damaged: {why}. This node validates and signs no block until it is re-synced.", "StartupService.CheckForDuplicateBlocks()");
+            Console.WriteLine($"Block store damaged: {why}. Re-sync this node's blocks from peers; it validates and signs no block until then.");
+            Globals.DatabaseCorruptionDetected = true;
         }
 
         internal static void ResetEntireChain()

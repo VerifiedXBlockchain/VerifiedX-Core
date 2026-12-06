@@ -82,12 +82,17 @@ namespace VerifiedXCore.Tests
             BaseBridgeService.ContractAddress = Proxy;
             BaseBridgeService.BaseChainId = 8453;
             VBTCValidatorRegistry.InvalidateCache();
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
         }
 
         public void Dispose()
         {
+            // Members are asked together, and the asker goes on once enough have signed: a node still answering then (in
+            // this process, reading this test's databases) finishes before they are closed.
+            System.Threading.SpinWait.SpinUntil(() => ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
             BaseBridgeService.ReadSignerViewForTests = null;
             BaseBridgeService.ReadPendingRemovalForTests = null;
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
             BaseValidatorSyncService.Clock = () => DateTime.UtcNow;
             BaseBridgeService.ContractAddress = _priorContract;
             BaseBridgeService.BaseChainId = _priorChainId;
@@ -101,6 +106,17 @@ namespace VerifiedXCore.Tests
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        /// <summary>
+        /// One pass of the node's own loop, and then the in-process network at rest. The pass asks the members together and
+        /// goes on once enough have signed; a member still answering then does so in this process, as
+        /// Globals.ValidatorAddress, and the test waits for it before it reads or sets anything the member shares with it.
+        /// </summary>
+        private static async Task Settled(Task pass)
+        {
+            await pass;
+            System.Threading.SpinWait.SpinUntil(() => ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
         }
 
         private static V NewKey()
@@ -363,6 +379,16 @@ namespace VerifiedXCore.Tests
             Contract(8, _me, _seed2, _seed3, seed4, seed5);
             var adds = BaseSignerSetPolicy.ForEpoch(Epoch, new[] { _me.Base, _seed2.Base, _seed3.Base, seed4.Base, seed5.Base })!.Adds.ToArray();
             Assert.Equal(2, adds.Length);
+            // The newcomers answer at their registered addresses; the one the part leaves out is down to start with.
+            var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
+                .Concat(new[] { seed4, seed5 }.Select((v, i) => (v, ip: $"10.0.1.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
+            var network = new ValidatorNetwork(at);
+            var leftOutIp = at.Single(kv => kv.Value.Base == adds[0]).Key;
+            network.Down.Add(leftOutIp);
+            var priorFactory = Globals.HttpClientFactory;
+            Globals.HttpClientFactory = network;
+            try
+            {
 
             // In full: signed, whoever asks.
             SignedBy(_me, await AskSigned(null, "ADD", adds, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(adds, Epoch, 8, 8453, Proxy));
@@ -376,8 +402,28 @@ namespace VerifiedXCore.Tests
             copied.RequesterSignature = overTheFullList;
             Assert.Equal(BaseValidatorSyncService.PartOfTheAdditionsReason, Refusal(await BaseValidatorSyncService.AuthorizeAsync(copied) is var (a, r) && a == null
                 ? (HttpStatusCode.Forbidden, new JObject { ["Message"] = r }) : (HttpStatusCode.OK, new JObject())));
-            // ... at a member's request: signed.
+            // ... at a member's request, the newcomer it leaves out being down: signed.
             SignedBy(_me, await AskSigned(_seed2, "ADD", part, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(part, Epoch, 8, 8453, Proxy));
+
+            // But a newcomer that is there signs its own seat on the full list when this node asks it: a member cannot have
+            // it left out, whoever collects and whichever list would land first.
+            network.Down.Clear();
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
+            var refused = Refusal(await AskSigned(_seed2, "ADD", part, Epoch, 8));
+            Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, refused);
+            Assert.Contains(adds[0], refused);
+
+            // One that takes the request and never answers is absent, and costs this node the short wait only: its
+            // signature still reaches the member that asked within that member's deadline.
+            network.Silent.Add(leftOutIp);
+            BaseValidatorSyncService.ForgetLeftOutAnswers();
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            SignedBy(_me, await AskSigned(_seed2, "ADD", part, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(part, Epoch, 8, 8453, Proxy));
+            took.Stop();
+            Assert.True(took.Elapsed < BaseValidatorSyncService.LeftOutDeadline + TimeSpan.FromSeconds(2), $"took {took.Elapsed.TotalSeconds:F1} s");
+            Assert.True(took.Elapsed < VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout / 2);
+            }
+            finally { Globals.HttpClientFactory = priorFactory; }
         }
 
         [Fact]
@@ -443,9 +489,22 @@ namespace VerifiedXCore.Tests
         /// <summary>Routes each request to the validator API as the node at that IP answers it; unreachable IPs fail.</summary>
         private sealed class ValidatorNetwork : System.Net.Http.IHttpClientFactory
         {
-            private readonly TestServer _server = new(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            private readonly TestServer _server = new(new WebHostBuilder().UseStartup<StartupP2PCaster>()) { PreserveExecutionContext = true }; // a node that asks another while answering is known to be answering
             private readonly Dictionary<string, V> _at;
             public readonly HashSet<string> Down = new();
+            /// <summary>By IP: nodes that take a request and never answer it.</summary>
+            public readonly HashSet<string> Silent = new();
+            /// <summary>One node answers at a time: each answers as Globals.ValidatorAddress, which the process has one of.</summary>
+            private readonly System.Threading.SemaphoreSlim _oneAnswering = new(1, 1);
+            /// <summary>
+            /// A node that, while answering, asks another (a signer checking a left-out candidate itself) waits for that answer:
+            /// separate processes would answer it at once. Such asks take their own turn, one at a time.
+            /// </summary>
+            private readonly System.Threading.SemaphoreSlim _oneAskedWhileAnswering = new(1, 1);
+            private static readonly System.Threading.AsyncLocal<bool> _answering = new();
+            private static int _answeringCount;
+            /// <summary>How many requests the nodes of any such network are still answering.</summary>
+            public static int Answering => System.Threading.Volatile.Read(ref _answeringCount);
             /// <summary>By IP: the form (VbtcbSignatureForms) the node there hands its signatures back in.</summary>
             public readonly Dictionary<string, string> Reencode = new();
             public ValidatorNetwork(Dictionary<string, V> at) => _at = at;
@@ -458,7 +517,12 @@ namespace VerifiedXCore.Tests
                 {
                     var ip = request.RequestUri!.Host;
                     if (_net.Down.Contains(ip) || !_net._at.TryGetValue(ip, out var v)) throw new System.Net.Http.HttpRequestException("unreachable");
+                    if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
                     var body = await request.Content!.ReadAsStringAsync(ct);
+                    var turn = _answering.Value ? _net._oneAskedWhileAnswering : _net._oneAnswering;
+                    await turn.WaitAsync(ct);
+                    _answering.Value = true;
+                    System.Threading.Interlocked.Increment(ref _answeringCount);
                     var caller = Globals.ValidatorAddress;
                     Globals.ValidatorAddress = v.Address;                         // the node at that IP answers
                     try
@@ -484,7 +548,7 @@ namespace VerifiedXCore.Tests
                         }
                         return new System.Net.Http.HttpResponseMessage((HttpStatusCode)ctx.Response.StatusCode) { Content = new System.Net.Http.StringContent(text) };
                     }
-                    finally { Globals.ValidatorAddress = caller; }
+                    finally { Globals.ValidatorAddress = caller; System.Threading.Interlocked.Decrement(ref _answeringCount); turn.Release(); }
                 }
             }
         }
@@ -512,7 +576,7 @@ namespace VerifiedXCore.Tests
 
                 // The departed validator is removed with 2/3 of the contract's validators signing.
                 Contract(7, _me, _seed2, _seed3, _gone);
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (removeFn, removeArgs) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", removeFn);
                 Assert.Equal(new[] { _gone.Base }, (List<string>)removeArgs[0]);
@@ -527,16 +591,16 @@ namespace VerifiedXCore.Tests
                 var order = new[] { _me, _seed2, _seed3 }.OrderBy(v => BaseSignerSetPolicy.RankOf(EpochHash, v.Base), StringComparer.Ordinal).ToList();
                 Globals.ValidatorAddress = order[2].Address;
                 Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 2 * BaseValidatorSyncService.SubmitTurnBlocks - 1, Timestamp = TimeUtil.GetTime() };
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 Assert.Empty(sent);                                                // third in order: not yet
 
                 network.Down.Add(at.Single(x => x.Value == newcomer).Key);        // the newcomer is down: no seat this time
                 Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 2 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 Assert.Empty(sent);
 
                 network.Down.Clear();
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (addFn, addArgs) = Assert.Single(sent);
                 Assert.Equal("addValidatorBatch", addFn);
                 Assert.Equal(new[] { first }, (List<string>)addArgs[0]);
@@ -586,7 +650,7 @@ namespace VerifiedXCore.Tests
                 Contract(7, validators, Array.Empty<V>());
                 Assert.Equal(BaseValidatorSyncService.NoCastersYetReason, Refusal(await Ask("REMOVE", new[] { _gone.Base }, Epoch, 7)));
                 Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (initFn, initArgs) = Assert.Single(sent);
                 Assert.Equal("updateCasters", initFn);
                 Assert.Equal(casters.Select(c => c.Base).OrderBy(a => a), ((List<string>)initArgs[0]).OrderBy(a => a));
@@ -602,7 +666,7 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("Only a validator or caster on the contract", Refusal(await Ask("REMOVE", new[] { _gone.Base }, Epoch, 7)));
 
                 Globals.ValidatorAddress = _me.Address;
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", fn);
                 var signers = ((List<byte[]>)args[2]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
@@ -665,7 +729,7 @@ namespace VerifiedXCore.Tests
                 SignedBy(c[0], await AskCasters(new[] { c[4].Base }, new[] { c[3].Base }, boundary, 9), digest);
 
                 Globals.ValidatorAddress = _me.Address;
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Equal(new[] { c[4].Base }, (List<string>)args[0]);
@@ -682,6 +746,95 @@ namespace VerifiedXCore.Tests
                 BaseValidatorSyncService.SubmitForTests = null;
                 Globals.HttpClientFactory = priorFactory;
             }
+        }
+
+        /// <summary>
+        /// The validator in turn asks the contract's members for their signatures all at once and goes on when those that
+        /// have come meet both thresholds. Asked one after another, a member that took the request and never answered held
+        /// the collection for its whole deadline, and the veto of a hostile removal waits behind the same collection.
+        /// </summary>
+        [Fact]
+        public async Task AMemberThatTakesTheRequestAndNeverAnswers_DoesNotHoldTheCollection()
+        {
+            var casters = new[] { NewKey(), NewKey(), NewKey() };
+            foreach (var c in casters)
+                AccountData.GetAccounts().InsertSafe(new Account { Address = c.Address, PublicKey = c.Pub, PrivateKey = "0" + c.Key.secret.ToString("x") });
+            var record = new CasterMembershipRecord
+            {
+                RecordSeq = 1, EffectiveFromHeight = 0,
+                Casters = casters.Select((c, i) => new CasterInfo { Address = c.Address, PeerIP = $"10.0.5.{i + 1}", PublicKey = c.Pub }).ToList(),
+            };
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(record.RecordSeq, record);
+            VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+
+            var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
+                .Concat(casters.Select((c, i) => (v: c, ip: $"10.0.5.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
+            var network = new ValidatorNetwork(at);
+            network.Silent.Add("10.0.5.1");                                        // the first caster in the contract's order
+            var sent = new List<(string Function, object[] Args)>();
+            var priorFactory = Globals.HttpClientFactory;
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
+            var validators = new[] { _me, _seed2, _seed3, _gone };
+            var digest = VbtcbTypedData.RemoveValidatorsDigest(new[] { _gone.Base }, Epoch, 7, 8453, Proxy);
+            try
+            {
+                Contract(7, validators, casters);
+                Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
+                Globals.ValidatorAddress = _me.Address;
+
+                var took = System.Diagnostics.Stopwatch.StartNew();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
+                took.Stop();
+
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("removeValidatorBatch", fn);
+                var signers = ((List<byte[]>)args[2]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
+                Assert.Equal(3, signers.Count(s => new[] { _me, _seed2, _seed3 }.Any(v => v.Base == s)));
+                Assert.Equal(2, signers.Count(s => casters.Skip(1).Any(c => c.Base == s)));   // the two that answered: a majority of three
+                Assert.Equal(5, signers.Count);                                              // and no more than the thresholds need
+                Assert.True(took.Elapsed < VerifiedXCore.Utilities.NodeHttp.PeerReplyTimeout / 2, $"the collection took {took.Elapsed.TotalSeconds:F1} s");
+            }
+            finally
+            {
+                DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(record.RecordSeq);
+                VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
+                BaseValidatorSyncService.SubmitForTests = null;
+                Globals.HttpClientFactory = priorFactory;
+            }
+        }
+
+        /// <summary>
+        /// A change this validator sent to Base is waited for by the clock. It was waited for 60 polls, each as long as
+        /// the provider took to answer it, with the signer-set loop and its veto standing still meanwhile.
+        /// </summary>
+        [Fact]
+        public async Task TheWaitForASentChange_EndsAtItsLimit_HoweverSlowlyEachPollIsAnswered()
+        {
+            Assert.Equal(TimeSpan.FromMinutes(3), BaseValidatorSyncService.ReceiptWait);
+
+            // A provider that takes five seconds over every poll: the wait ends at the limit, not after the poll.
+            var polls = 0;
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            var none = await BaseValidatorSyncService.PollAsync<string>(async () => { polls++; await Task.Delay(5_000); return "late"; },
+                TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(400));
+            Assert.Null(none);
+            Assert.Equal(1, polls);
+            Assert.True(took.Elapsed < TimeSpan.FromSeconds(2), $"waited {took.Elapsed.TotalSeconds:F1} s");
+
+            // One that has nothing yet is asked again, and its answer is returned when it comes.
+            polls = 0;
+            Assert.Equal("receipt", await BaseValidatorSyncService.PollAsync(() => Task.FromResult(++polls < 3 ? null : "receipt"),
+                TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(5)));
+            Assert.Equal(3, polls);
+
+            // One that never has it is asked until the limit and no longer.
+            polls = 0;
+            took.Restart();
+            Assert.Null(await BaseValidatorSyncService.PollAsync(() => { polls++; return Task.FromResult<string?>(null); },
+                TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(400)));
+            Assert.InRange(polls, 2, 8);
+            Assert.True(took.Elapsed < TimeSpan.FromSeconds(2));
         }
 
         private static async Task<(HttpStatusCode Code, JObject Body)> AskCasters(IEnumerable<string> add, IEnumerable<string> remove, long epoch, int nonce)
@@ -861,7 +1014,7 @@ namespace VerifiedXCore.Tests
                 SignedBy(c[0], await AskCasters(newcomers, Array.Empty<string>(), boundary, 9), digest);
 
                 Globals.ValidatorAddress = _me.Address;
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Equal(newcomers, (List<string>)args[0]);
@@ -874,7 +1027,7 @@ namespace VerifiedXCore.Tests
                 // Only the first newcomer landed: the second waits for the next boundary, from this node's loop and route alike.
                 sent.Clear();
                 Contract(10, validators, c.Take(3).Append(c.Single(k => k.Base == newcomers[0])).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 Assert.DoesNotContain(sent, s => s.Function == "updateCasters");
                 Assert.Contains("already signed a caster change", Refusal(await AskCasters(new[] { newcomers[1] }, Array.Empty<string>(), boundary, 10)));
             }
@@ -998,7 +1151,7 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorAddress = c[0].Address;
                 SignedBy(c[0], await AskCasters(newcomers, Array.Empty<string>(), boundary, 9), digest);
                 Globals.ValidatorAddress = _me.Address;
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Equal(newcomers, (List<string>)args[0]);
@@ -1034,7 +1187,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 Contract(11, validators, casters);
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", fn);
                 var removed = (List<string>)args[0];
@@ -1046,7 +1199,7 @@ namespace VerifiedXCore.Tests
                 var third = BaseSignerSetPolicy.ForEpoch(Epoch, left.Select(v => v.Base))!.Removes;
                 Assert.Single(third);
                 Contract(12, left, casters);
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 Assert.Empty(sent);
                 Globals.ValidatorAddress = _seed2.Address;
                 Assert.Contains("already signed a removal", Refusal(await Ask("REMOVE", third, Epoch, 12)));
@@ -1099,7 +1252,7 @@ namespace VerifiedXCore.Tests
             {
                 // Only c[4] is due to join, and it does not answer: the validator that left VFX is removed all the same.
                 Contract(9, validators.Append(_gone).ToArray(), c.Take(3).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", fn);
                 Assert.Equal(new[] { _gone.Base }, (List<string>)args[0]);
@@ -1107,11 +1260,20 @@ namespace VerifiedXCore.Tests
                 // A swap whose newcomer does not answer still removes the caster that left the committee.
                 sent.Clear();
                 Contract(10, validators, c.Take(4).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Empty((List<string>)args[0]);
                 Assert.Equal(new[] { c[3].Base }, (List<string>)args[1]);
+
+                // Once c[4] answers, a member asking for the change without it is refused: c[4] signs its own seat when this
+                // node asks it, so it is not absent.
+                at["10.0.4.5"] = c[4];
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                var withoutIt = BaseValidatorSyncService.SignedRequest("CASTERS", Array.Empty<string>(), new[] { c[3].Base }, boundary, "10");
+                var (ok, why) = await BaseValidatorSyncService.AuthorizeAsync(withoutIt);
+                Assert.Null(ok);
+                Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, why);
             }
             finally
             {
@@ -1165,7 +1327,7 @@ namespace VerifiedXCore.Tests
                 network.Reencode[at.Single(x => x.Value == other).Key] = form;    // the first newcomer in the plan's order
                 network.Reencode[at.Single(x => x.Value == _seed2).Key] = form;   // and a member asked before the threshold is met
 
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
 
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("addValidatorBatch", fn);
@@ -1183,7 +1345,7 @@ namespace VerifiedXCore.Tests
                 // In the form the contract counts, the same two are kept: both newcomers join in one batch.
                 sent.Clear();
                 network.Reencode.Clear();
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 (fn, args) = Assert.Single(sent);
                 Assert.Equal("addValidatorBatch", fn);
                 Assert.Equal(adds, (List<string>)args[0]);
@@ -1239,7 +1401,7 @@ namespace VerifiedXCore.Tests
             {
                 // Only c[4] is due to join: the validator that left VFX is removed all the same.
                 Contract(9, validators.Append(_gone).ToArray(), c.Take(3).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("removeValidatorBatch", fn);
                 Assert.Equal(new[] { _gone.Base }, (List<string>)args[0]);
@@ -1247,7 +1409,7 @@ namespace VerifiedXCore.Tests
                 // A swap whose newcomer is left out still removes the caster that left the committee.
                 sent.Clear();
                 Contract(10, validators, c.Take(4).ToArray());
-                await BaseValidatorSyncService.SyncOnceAsync();
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
                 (fn, args) = Assert.Single(sent);
                 Assert.Equal("updateCasters", fn);
                 Assert.Empty((List<string>)args[0]);
@@ -1296,9 +1458,9 @@ namespace VerifiedXCore.Tests
             async Task Watch()                                                    // as the loop runs it: before and after every turn came
             {
                 BaseValidatorSyncService.Clock = () => t0;
-                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                 BaseValidatorSyncService.Clock = () => t0.AddDays(1);
-                if (sent.Count == 0) await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                if (sent.Count == 0) await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
             }
             try
             {
@@ -1315,8 +1477,11 @@ namespace VerifiedXCore.Tests
                 network.Down.UnionWith(new[] { "10.0.0.2", "10.0.0.3" });        // the other validators knocked offline: the casters' veto alone
                 await Watch();
                 network.Down.Clear();
+                // This contract gives its pending removal no nonce (an earlier one than V5): the veto is cancelPending, as before.
+                Assert.False(BaseValidatorSyncService.VetoNamesItsKinds(hostile));
                 var (fn, args) = Assert.Single(sent);
                 Assert.Equal("cancelPending", fn);
+                Assert.Single(args);
                 var signers = ((List<byte[]>)args[0]).Select(b => ValidatorEthKeyService.RecoverSigner(cancelDigest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
                 Assert.True(signers.Count(s => casters.Any(k => k.Base == s)) >= 2);
 
@@ -1337,9 +1502,24 @@ namespace VerifiedXCore.Tests
                 // committee member is not.
                 var stranger = NewKey();
                 Contract(16, validators, casters);
-                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
-                    Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { stranger.Base } });
-                SignedBy(_me, await Ask("CANCEL", Array.Empty<string>(), Epoch, 16), VbtcbTypedData.CancelPendingDigest(16, 8453, Proxy));
+                // One pending removal, read alike every time (each Pending() has an eta of its own, and the members' turns are drawn from it).
+                var seatsAStranger = Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { stranger.Base } };
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(seatsAStranger);
+                // On a V5 contract the veto names what it cancels: the removal alone, so an upgrade pending beside it stays.
+                var kindsDigest = VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, 16, 8453, Proxy);
+                Assert.NotEqual(Convert.ToHexString(VbtcbTypedData.CancelPendingDigest(16, 8453, Proxy)), Convert.ToHexString(kindsDigest));
+                SignedBy(_me, await Ask("CANCEL", Array.Empty<string>(), Epoch, 16), kindsDigest);
+                sent.Clear();
+                await Watch();
+                var (kindsFn, kindsArgs) = Assert.Single(sent);
+                Assert.Equal("cancelPendingKinds", kindsFn);
+                Assert.Equal(2, kindsArgs.Length);
+                Assert.Equal(new System.Numerics.BigInteger(4), (System.Numerics.BigInteger)kindsArgs[0]);                 // PENDING_REMOVAL, and no other kind
+                Assert.Equal(VbtcbTypedData.PendingRemoval, (int)(System.Numerics.BigInteger)kindsArgs[0]);
+                var kindsSigners = ((List<byte[]>)kindsArgs[1]).Select(b => ValidatorEthKeyService.RecoverSigner(kindsDigest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
+                Assert.True(kindsSigners.Count >= 2);
+                Assert.All(kindsSigners, signer => Assert.Contains(validators.Concat(casters), k => k.Base == signer));   // every signature is a member's, over the kinds message
+                sent.Clear();
                 Contract(17, validators, casters);
                 BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
                     Pending(Array.Empty<string>(), new[] { dark.Base }) with { Nonce = 7, CasterAdds = new[] { casters[0].Base } });
@@ -1370,6 +1550,7 @@ namespace VerifiedXCore.Tests
             {
                 c.Request.Method = "POST";
                 c.Request.Path = "/valapi/validator/SignBaseAdminAction";
+                c.Request.Headers[VerifiedXCore.Utilities.OperatorRoutes.TokenHeader] = VerifiedXCore.Utilities.OperatorRoutes.Token;
                 c.Request.ContentType = "application/json";
                 c.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request)));
                 c.Connection.RemoteIpAddress = IPAddress.Parse(from);
@@ -1467,9 +1648,9 @@ namespace VerifiedXCore.Tests
                     var pending = new BaseBridgeService.PendingRemoval(new[] { key.Base }, Array.Empty<string>(), new System.Numerics.BigInteger(Random.Shared.NextInt64(1, long.MaxValue)));
                     BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(pending);
                     BaseValidatorSyncService.Clock = () => t0;
-                    await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                    await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                     BaseValidatorSyncService.Clock = () => t0.AddDays(1);        // every member's turn has come
-                    if (sent.Count == 0) await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                    if (sent.Count == 0) await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                     return sent.ToList();
                 }
                 Assert.Equal(new[] { "cancelPending" }, await LoopFor("last seen 10000 blocks back, funded"));
@@ -1577,9 +1758,9 @@ namespace VerifiedXCore.Tests
                 _sent.Clear();
                 PendingIs(pending);
                 BaseValidatorSyncService.Clock = () => _t0;
-                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                 BaseValidatorSyncService.Clock = () => _t0.AddDays(1);
-                if (_sent.Count == 0) await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                if (_sent.Count == 0) await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
                 return _sent.ToList();
             }
 
@@ -1631,7 +1812,7 @@ namespace VerifiedXCore.Tests
             // Named by anyone but the node's own operator: no signature, and the veto stands.
             desk.PendingIs(desk.Nothing);
             var (remoteCode, remote) = await OperatorSign(new { Action = "PROPOSE_REMOVAL", Validators = targets, NotSigningOnBase = targets, VfxBlockHeight = Epoch }, from: "203.0.113.7");
-            Assert.Equal(HttpStatusCode.Unauthorized, remoteCode);
+            Assert.Equal(HttpStatusCode.Forbidden, remoteCode);
             Assert.Null(remote["Signature"]?.Value<string>());
             desk.ContractAt(31);
             Assert.Equal(Vetoed, await desk.Loop(desk.Removal(30, Epoch, targets)));

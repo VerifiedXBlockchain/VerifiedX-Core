@@ -87,7 +87,12 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 // 1. Resolve or create the companion (§12.2).
-                var companion = DiscoverCompanion(s.RequesterAddress, s.S3CContractUID);
+                var companion = DiscoverCompanion(s.RequesterAddress, s.S3CContractUID, out var taken);
+                if (taken != null)
+                {
+                    Set(s, S3CAutoBridgeStatus.Abandoned, $"The vault on chain under the companion's UID {taken} is not the one this wallet created; it is never used, and nothing moved. A retry creates a new companion.");
+                    return;
+                }
                 if (companion == null)
                 {
                     Set(s, S3CAutoBridgeStatus.CreatingCompanion);
@@ -121,7 +126,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 // address from the confirmation-gated GetMPCDepositAddress. Nothing has moved yet if this gives up.
                 var waitSeconds = companion == null ? CompanionConfirmMaxSeconds
                     : (int)Math.Clamp(CreationDeadline(companion) - TimeUtil.GetTime() + CeremonyPollSeconds, 0, CompanionConfirmMaxSeconds);
-                var confirmedDeposit = await WaitForCompanionOnChain(s.PublicScUID!, waitSeconds, CeremonyPollSeconds);
+                var confirmedDeposit = await WaitForCompanionOnChain(s.PublicScUID!, waitSeconds, CeremonyPollSeconds, s.RequesterAddress);
+                if (string.IsNullOrEmpty(confirmedDeposit) && VBTCContractV2.GetContract(s.PublicScUID!)?.TakenByAnotherVault == true)
+                {
+                    Set(s, S3CAutoBridgeStatus.Abandoned, $"The vault on chain under the companion's UID {s.PublicScUID} is not the one this wallet created; it is never used, and nothing moved. A retry creates a new companion.");
+                    return;
+                }
                 if (string.IsNullOrEmpty(confirmedDeposit))
                 {
                     var dead = companion != null && StateOf(companion, TimeUtil.GetTime()) == CompanionState.Dead;
@@ -188,7 +198,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
         // ── NEW-26 (follow-up): a companion is on chain, pending, or dead - decided by time, not by this node's mempool ──
 
-        internal enum CompanionState { OnChain, Pending, Dead }
+        /// <summary>Taken: a vault that is not this wallet's (another owner or another key) is on chain under the companion's UID.</summary>
+        internal enum CompanionState { OnChain, Pending, Dead, Taken }
 
         /// <summary>Longest a finished ceremony can wait for its contract to be created (controller cleanup: active + terminal TTL).</summary>
         private const long CeremonyLifetimeSeconds = 2 * 3600;
@@ -208,9 +219,25 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal static CompanionState StateOf(VBTCContractV2 c, long now)
         {
-            if (!string.IsNullOrEmpty(c.SmartContractUID) && SmartContractStateTrei.GetSmartContractState(c.SmartContractUID) != null)
-                return CompanionState.OnChain;
+            if (c.TakenByAnotherVault) return CompanionState.Taken;
+            // On chain only as the vault this wallet created: its owner and the key of the wallet's own ceremony. A contract
+            // under the UID that cannot be read as a vault is judged by time, as if nothing were there.
+            var vault = string.IsNullOrEmpty(c.SmartContractUID) ? null : VBTCChainView.GetVault(c.SmartContractUID);
+            if (vault != null)
+                return VBTCChainView.IsVaultOf(vault, c) ? CompanionState.OnChain : CompanionState.Taken;
             return now <= CreationDeadline(c) ? CompanionState.Pending : CompanionState.Dead;
+        }
+
+        /// <summary>Records that the vault on chain under a companion's UID is not this wallet's, so it is never used again.</summary>
+        private static void MarkTaken(VBTCContractV2 c)
+        {
+            if (c.TakenByAnotherVault) return;
+            c.TakenByAnotherVault = true;
+            VBTCContractV2.UpdateContract(c);
+            var onChain = VBTCChainView.GetVault(c.SmartContractUID);
+            ErrorLogUtility.LogError($"[S3C AutoBridge] The vault on chain under companion {c.SmartContractUID} is not the one this wallet created "
+                + $"(owner {onChain?.OwnerAddress ?? "?"}, expected {c.OwnerAddress}; key {onChain?.Feature.FrostGroupPublicKey ?? "?"}, expected {c.FrostGroupPublicKey}). "
+                + "It is never used and no Bitcoin is sent to it.", "S3CAutoBridgeService.MarkTaken");
         }
 
         // §12.2: scan the requester's owned contracts for an existing public companion linked to the S3C.
@@ -218,14 +245,27 @@ namespace VerifiedXCore.Bitcoin.Services
         // waited for (a retry must not create a duplicate while it is pending); a dead one (its creation can never be mined)
         // is ignored, so a retry creates a new one. Local records are never deleted: a creation this node dropped can still
         // be mined through a peer, and then the companion is found and served as usual.
-        internal static VBTCContractV2? DiscoverCompanion(string requester, string s3cUID)
+        internal static VBTCContractV2? DiscoverCompanion(string requester, string s3cUID) => DiscoverCompanion(requester, s3cUID, out _);
+
+        /// <summary>
+        /// The same, and reports in <paramref name="newlyTaken"/> the UID of a record found in this call to have another
+        /// vault on chain under it (now marked, and never returned); null if none.
+        /// </summary>
+        internal static VBTCContractV2? DiscoverCompanion(string requester, string s3cUID, out string? newlyTaken)
         {
+            newlyTaken = null;
             var linked = VBTCContractV2.GetContractsByOwner(requester)?
-                .Where(c => !c.IsS3C && c.LinkedContractUID == s3cUID && !string.IsNullOrEmpty(c.SmartContractUID)).ToList();
+                .Where(c => !c.IsS3C && c.LinkedContractUID == s3cUID && !string.IsNullOrEmpty(c.SmartContractUID) && !c.TakenByAnotherVault).ToList();
             if (linked == null || linked.Count == 0) return null;
             var now = TimeUtil.GetTime();
-            return linked.FirstOrDefault(c => StateOf(c, now) == CompanionState.OnChain)
-                ?? linked.FirstOrDefault(c => StateOf(c, now) == CompanionState.Pending);
+            var states = linked.ToDictionary(c => c, c => StateOf(c, now));
+            foreach (var c in linked.Where(c => states[c] == CompanionState.Taken))
+            {
+                MarkTaken(c);
+                newlyTaken ??= c.SmartContractUID;
+            }
+            return linked.FirstOrDefault(c => states[c] == CompanionState.OnChain)
+                ?? linked.FirstOrDefault(c => states[c] == CompanionState.Pending);
         }
 
         // §12.2: create a public companion linked to the S3C contract via the live ceremony path
@@ -279,9 +319,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// NEW-26 (follow-up): the companion's deposit address once its contract is on chain, polling up to
         /// <paramref name="maxSeconds"/>; null if it never confirms. Uses GetMPCDepositAddress, which answers only for a
-        /// contract in chain state.
+        /// contract in chain state, and only for the vault this wallet created under the UID (owned by
+        /// <paramref name="requester"/> when given). A vault that is not that one is never waited for: the local record is
+        /// marked and null is returned at once.
         /// </summary>
-        internal static async Task<string?> WaitForCompanionOnChain(string companionScUID, int maxSeconds, int pollSeconds)
+        internal static async Task<string?> WaitForCompanionOnChain(string companionScUID, int maxSeconds, int pollSeconds, string? requester = null)
         {
             var controller = new VBTCController();
             var waited = 0;
@@ -289,10 +331,17 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 try
                 {
-                    var obj = JObject.Parse(await controller.GetMPCDepositAddress(companionScUID));
+                    var obj = JObject.Parse(await controller.GetMPCDepositAddress(companionScUID, requester));
                     var address = obj["DepositAddress"]?.ToObject<string>();
                     if (obj["Success"]?.ToObject<bool>() == true && !string.IsNullOrEmpty(address))
                         return address;
+                    if (obj["NotTheExpectedVault"]?.ToObject<bool>() == true)
+                    {
+                        var local = VBTCContractV2.GetContract(companionScUID);
+                        if (local != null) MarkTaken(local);
+                        else ErrorLogUtility.LogError($"[S3C AutoBridge] The vault on chain under companion {companionScUID} is not owned by {requester}; no Bitcoin is sent to it.", "S3CAutoBridgeService.WaitForCompanionOnChain");
+                        return null;
+                    }
                 }
                 catch { }
                 if (waited >= maxSeconds) return null;

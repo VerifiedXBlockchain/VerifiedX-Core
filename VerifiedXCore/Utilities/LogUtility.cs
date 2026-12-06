@@ -10,12 +10,14 @@ namespace VerifiedXCore.Utilities
 {
     public class LogUtility
     {
-        private static ConcurrentQueue<(string Message, string Location, string FileName, DateTime Time)> FileQueue = new ConcurrentQueue<(string, string, string, DateTime)>();
+        private static ConcurrentQueue<(string Text, string FileName)> FileQueue = new ConcurrentQueue<(string, string)>();
 
         /// <summary>
         /// Log lines quote what callers sent (a lock id, an address), and the queue drains only as fast as the disk takes
         /// it: a flood of requests with megabyte fields grew memory until the process ended. A line keeps its first
         /// <see cref="MaxMessageChars"/> characters, and past <see cref="MaxQueued"/> waiting lines new ones are dropped.
+        /// A line is counted against its source's minute (<see cref="LogFile.MaxLinesPerSourceAMinute"/>) before it is
+        /// queued, so one place logging at will fills neither the file nor the queue the other places' lines wait in.
         /// </summary>
         public const int MaxMessageChars = 4096;
         public const int MaxQueued = 20_000;
@@ -34,7 +36,9 @@ namespace VerifiedXCore.Utilities
             message = Shorten(message);
             if (location != null && location.Length > MaxMessageChars)
                 location = location.Substring(0, MaxMessageChars);
-            FileQueue.Enqueue((message, location, fileName, DateTime.Now));
+            var text = Environment.NewLine + "[" + DateTime.Now + "]" + " : " + "[" + location + "]" + " : " + message;
+            if (LogFile.WithinSourceBudget(fileName, location, text) is not { } within) return;
+            FileQueue.Enqueue((within, fileName));
         }
 
         public static void LogQueue(string message, string location, string fileName, bool log)
@@ -92,8 +96,8 @@ namespace VerifiedXCore.Utilities
                     {
                         try
                         {
-                            var text = "[" + content.Time + "]" + " : " + "[" + content.Location + "]" + " : " + content.Message;
-                            await LogFile.AppendAsync(path + content.FileName, Environment.NewLine + text);
+                            // Counted against its source when it was queued.
+                            await LogFile.AppendAsync(path + content.FileName, content.Text, source: null);
                         }
                         catch (Exception ex)
                         {
@@ -146,7 +150,7 @@ namespace VerifiedXCore.Utilities
                 }
                 if (firstEntry == true)
                 {
-                    await LogFile.AppendAsync(path + "rbxlog.txt", Environment.NewLine + " ");
+                    await LogFile.AppendAsync(path + "rbxlog.txt", Environment.NewLine + " ", null);
                 }
 
                 await LogEnqueue(message, location, "rbxlog.txt", true);

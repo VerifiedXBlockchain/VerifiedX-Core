@@ -12,7 +12,6 @@ namespace VerifiedXCore.Utilities
         {
             try
             {
-                bool writeLog = true;
                 var databaseLocation = Globals.IsTestNet != true ? "Databases" : "DatabasesTestNet";
                 var mainFolderPath = Globals.IsTestNet != true ? "RBX" : "RBXTest";
 
@@ -47,21 +46,8 @@ namespace VerifiedXCore.Utilities
                     Directory.CreateDirectory(path);
                 }
                 
-                if (File.Exists(path + "errorlog.txt")) 
-                { 
-                    var bytes = LogFile.Length(path + "errorlog.txt");
-                    var totalMB = bytes / 1024 / 1024;
-                    if (totalMB > 100)
-                        writeLog = false; 
-                    else
-                        writeLog = true;
-                }
-
-                if (writeLog)
-                {
-                    await LogFile.AppendAsync(path + "errorlog.txt", Environment.NewLine + text);
-                    //VFXLogging.LogInfo(message, location);
-                }
+                // A file of any size is written to: LogFile moves a full one aside first.
+                await LogFile.AppendAsync(path + "errorlog.txt", Environment.NewLine + text, location);
                     
 
             }

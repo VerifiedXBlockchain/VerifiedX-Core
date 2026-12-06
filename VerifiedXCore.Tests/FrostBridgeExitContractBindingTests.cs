@@ -142,6 +142,29 @@ namespace VerifiedXCore.Tests
             Assert.Contains("Ambiguous", reason);
         }
 
+        /// <summary>
+        /// A vault the chain does not watch has no fixed transaction to tell two exits apart by. An exit that is paid or
+        /// failed is not the one being signed, so a later burn sharing its prefix is still resolved.
+        /// </summary>
+        [Fact]
+        public void ABurnPrefixSharedWithAnExitThatIsOver_NamesTheOpenExit()
+        {
+            const string later = "0x1111111111111111ffffffffffffffffffffffffffffffffffffffffffffffff";
+            var paid = InsertExit(Burn, 0.5M, TwoContractPlan());
+            paid.IsComplete = true;
+            paid.BtcTxHash = new string('a', 64);
+            Assert.True(VBTCBridgeBtcExitState.GetCollection().Update(paid));
+            InsertExit(later, 0.1M, TwoContractPlan(), "L9");
+
+            var (exit, cap, reason) = FrostSigningAuthorization.ResolveBtcExitForContract(Ref(BurnPrefix, "BBBBBBBB"), ContractB);
+            Assert.True(exit != null, reason);
+            Assert.Equal(later, exit!.BaseBurnTxHash);
+            Assert.True(cap > 0);
+
+            // A record of the paid exit's transaction is its own, and does not count as one for the open exit.
+            Assert.Contains(paid.BtcTxHash, FrostSigningAuthorization.TxidsOfOtherExits(Ref(BurnPrefix, "BBBBBBBB"), ContractB, null));
+        }
+
         [Fact]
         public void LegacyRecordWithoutPlan_IsRefused_ForEveryContract()
         {

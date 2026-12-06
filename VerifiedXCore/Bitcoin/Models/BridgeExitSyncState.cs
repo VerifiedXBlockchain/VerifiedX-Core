@@ -89,5 +89,19 @@ namespace VerifiedXCore.Bitcoin.Models
     {
         public string BurnId { get; set; } = "";
         public long BaseBlock { get; set; }
+
+        /// <summary>
+        /// The burn as this node read it on Base, so that the watch can hand it back to the casters' consensus while the
+        /// node runs (BaseBridgeExitWatchService.RetakeOpenBurns). Null on a burn kept before these were: it is taken
+        /// again only when Base is read past it, which fills them in.
+        /// </summary>
+        public VerifiedXCore.Bitcoin.Services.BurnExitConsensusService.BurnExitType? ExitType { get; set; }
+        public decimal Amount { get; set; }
+        public string Burner { get; set; } = "";
+        /// <summary>The Bitcoin address of a Bitcoin exit, or the VFX address of a pool unlock.</summary>
+        public string Destination { get; set; } = "";
+
+        /// <summary>Whether the burn's fields were kept, so it can be handed back without reading Base.</summary>
+        public bool CanBeRetaken => ExitType != null && Amount > 0 && Burner.Length > 0 && Destination.Length > 0;
     }
 }

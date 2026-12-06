@@ -25,6 +25,13 @@ namespace VerifiedXCore.Bitcoin.Models
         public long FirstSignedAt { get; set; }
         /// <summary>An operator confirmed that nothing signed for this withdrawal before exact spellings can still pay (see <see cref="NeedsOperatorRelease"/>).</summary>
         public bool OperatorReleased { get; set; }
+        /// <summary>
+        /// When this validator proved the transaction of this record can never confirm (one of its coins is spent by a
+        /// confirmed transaction) and cleared its pin; 0 while it has not. The pin is not made again from this record after
+        /// a restart: pins live in memory, and one made again was checked against Electrum every five minutes for nothing
+        ///. The record itself is kept: it still answers for the signing.
+        /// </summary>
+        public long PinReleasedAt { get; set; }
 
         public const string CollectionName = "rsrv_frost_signed_evidence";
 
@@ -66,11 +73,21 @@ namespace VerifiedXCore.Bitcoin.Models
         /// under any other spelling an earlier version signed it under (padded or in another case; for a bridge exit, a
         /// longer, shorter or 0x-prefixed burn hash). A record whose spelling could name this payment counts as one for it.
         /// </summary>
-        public static List<FrostSignedWithdrawalEvidence> ForPayment(string scUID, string reference)
+        /// <param name="throwIfUnreadable">
+        /// Throw when the records cannot be read instead of answering "none", for a caller about to give a share: "none"
+        /// from a failed read would let it sign a second transaction for a payment it signed for.
+        /// </param>
+        public static List<FrostSignedWithdrawalEvidence> ForPayment(string scUID, string reference, bool throwIfUnreadable = false)
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(reference)) return new();
-            try { return Coll()?.Find(x => x.ScUID == scUID).Where(x => SamePayment(x.WithdrawalRequestHash, reference)).ToList() ?? new(); }
-            catch { return new(); }
+            try
+            {
+                var c = Coll();
+                if (c == null)
+                    return throwIfUnreadable ? throw new System.IO.IOException("the signing evidence store is not open") : new();
+                return c.Find(x => x.ScUID == scUID).Where(x => SamePayment(x.WithdrawalRequestHash, reference)).ToList();
+            }
+            catch when (!throwIfUnreadable) { return new(); }
         }
 
         /// <summary>
@@ -99,10 +116,11 @@ namespace VerifiedXCore.Bitcoin.Models
             if (string.Equals(r, reference.Trim(), StringComparison.OrdinalIgnoreCase)) return true;
             var exit = FROST.FrostSigningAuthorization.BtcExitPrefix;
             if (!r.StartsWith(exit, StringComparison.OrdinalIgnoreCase) || !reference.Trim().StartsWith(exit, StringComparison.OrdinalIgnoreCase)) return false;
-            // A bridge exit is named by its burn hash's prefix (the vault is the record's own): prefixes of one hash overlap.
-            var a = ExitBurnPart(r);
-            var b = ExitBurnPart(reference.Trim());
-            return a.Length > 0 && b.Length > 0 && (a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal));
+            // A bridge exit is named by its burn hash or a prefix of it (the vault is the record's own), and for one of
+            // several burns in a transaction by its position too: prefixes of one hash overlap, at the same position.
+            var (a, aPosition) = Services.BaseBridgeService.SplitBurnId(ExitBurnPart(r));
+            var (b, bPosition) = Services.BaseBridgeService.SplitBurnId(ExitBurnPart(reference.Trim()));
+            return a.Length > 0 && b.Length > 0 && aPosition == bPosition && (a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal));
         }
 
         private static string ExitBurnPart(string reference)
@@ -113,6 +131,9 @@ namespace VerifiedXCore.Bitcoin.Models
             return p.StartsWith("0x") ? p.Substring(2) : p;
         }
 
+        /// <summary>A store fault, for tests: <see cref="Record"/> writes nothing and says so.</summary>
+        internal static bool WriteFailsForTests;
+
         /// <summary>
         /// One record per transaction signed for the payment; signing the same transaction again refreshes its record. A
         /// second transaction used to be written over the first, so a validator that signed two forgot the first: a third
@@ -122,6 +143,7 @@ namespace VerifiedXCore.Bitcoin.Models
         public static bool Record(string scUID, string withdrawalRequestHash, string? btcTxId, IEnumerable<string>? outpoints)
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash)) return false;
+            if (WriteFailsForTests) return false;
             try
             {
                 var c = Coll();
@@ -187,6 +209,36 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public bool NeedsOperatorRelease(long? exactSince) =>
             !OperatorReleased && (FirstSignedAt == 0 || (exactSince.HasValue && FirstSignedAt < exactSince.Value));
+
+        /// <summary>
+        /// Notes, on this validator's records of <paramref name="btcTxId"/> for one payment of a vault (every record of the
+        /// payment when no transaction is named), that its pin was cleared on proof that the transaction can never confirm.
+        /// Returns how many records were marked.
+        /// </summary>
+        public static int NotePinReleased(string scUID, string withdrawalRequestHash, string? btcTxId)
+        {
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash)) return 0;
+            try
+            {
+                var c = Coll();
+                if (c == null) return 0;
+                var txid = (btcTxId ?? string.Empty).Trim();
+                var n = 0;
+                foreach (var r in c.Find(x => x.ScUID == scUID && x.WithdrawalRequestHash == withdrawalRequestHash).ToList())
+                {
+                    if (txid.Length > 0 && !string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (r.PinReleasedAt > 0) continue;
+                    r.PinReleasedAt = TimeUtil.GetTime();
+                    if (c.Update(r)) n++;
+                }
+                return n;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"FrostSignedWithdrawalEvidence.NotePinReleased failed for {scUID}/{withdrawalRequestHash}: {ex.Message}", "FrostSignedWithdrawalEvidence");
+                return 0;
+            }
+        }
 
         /// <summary>Marks every record this validator holds for one payment as released by its operator; returns how many.</summary>
         public static int ReleaseByOperator(string scUID, string reference)

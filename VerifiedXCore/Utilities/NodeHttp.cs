@@ -34,16 +34,34 @@ namespace VerifiedXCore.Utilities
         internal static IServiceCollection AddNodeHttpClients(IServiceCollection services, Func<HttpMessageHandler> outsideService)
         {
             services.AddHttpClient();
-            services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(builder =>
-                builder.PrimaryHandler = builder.Name == OutsideService ? outsideService() : NewHandler()));
+            services.ConfigureAll<HttpClientFactoryOptions>(options =>
+            {
+                options.HttpMessageHandlerBuilderActions.Add(builder =>
+                    builder.PrimaryHandler = builder.Name == OutsideService ? outsideService() : NewHandler());
+                options.HttpClientActions.Add(client => client.Timeout = FactoryClientTimeout);
+            });
             return services;
         }
+
+        /// <summary>
+        /// The longest a request made with a client from the factory takes, unless its call site sets another limit. The
+        /// HTTP library's own default is 100 seconds, and a call site that set nothing waited that long for a node or a
+        /// service that took the request and did not answer.
+        /// </summary>
+        public static readonly TimeSpan FactoryClientTimeout = TimeSpan.FromSeconds(30);
 
         /// <summary>The longest a request to another node for a short answer takes, body included.</summary>
         public static readonly TimeSpan PeerReplyTimeout = TimeSpan.FromSeconds(10);
 
         /// <summary>The most bytes of another node's short answer (a signature, a refusal with its reason) that are read.</summary>
         public const int MaxPeerReplyBytes = 16 * 1024;
+
+        /// <summary>
+        /// The most bytes of another node's answer that carries one block: the largest block this node takes, and room
+        /// for its certificate. A node that sends more is not read further.
+        /// </summary>
+        public static int MaxBlockAnswerBytes =>
+            (int)Math.Min(int.MaxValue - 1L, (Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760L) + 256 * 1024);
 
         /// <summary>Tests only: the handler requests to other nodes go through.</summary>
         internal static HttpMessageHandler? PeerHandlerForTests;
@@ -57,15 +75,17 @@ namespace VerifiedXCore.Utilities
         /// answers with another status or with more than <paramref name="maxBytes"/>. The status is looked at before any
         /// of the body is read, no more than the limit and one byte is read, and one deadline covers the whole exchange,
         /// body included: a node that does not answer, or sends its headers and then stalls, ends the wait with an
-        /// <see cref="OperationCanceledException"/>.
+        /// <see cref="OperationCanceledException"/>. With <paramref name="via"/>, the request goes through that client,
+        /// which is disposed when the exchange ends.
         /// </summary>
-        public static async Task<string?> PostForShortReplyAsync(string url, string json, CancellationToken cancel = default, TimeSpan? timeout = null, int maxBytes = MaxPeerReplyBytes)
+        public static async Task<string?> PostForShortReplyAsync(string url, string json, CancellationToken cancel = default, TimeSpan? timeout = null, int maxBytes = MaxPeerReplyBytes,
+            HttpClient? via = null)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             deadline.CancelAfter(timeout ?? PeerReplyTimeout);
             using var content = new StringContent(json, Encoding.UTF8, "application/json");
             using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
-            using var client = PeerClient();
+            using var client = via ?? PeerClient();
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             if (!response.IsSuccessStatusCode) return null;
             return await Bitcoin.Attestation.Net.BtcValidatorSource.ReadBoundedAsync(response.Content, maxBytes, deadline.Token);

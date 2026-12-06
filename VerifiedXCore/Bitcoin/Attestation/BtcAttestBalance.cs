@@ -33,8 +33,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The vault's attested Bitcoin, in BTC: its unspent coins, and its coins pinned to a withdrawal that has not
         /// confirmed yet (that withdrawal is already debited on the ledger, so the coin counts until it is spent).
         /// </summary>
+        /// <remarks>Less the coins under a retired key that too few of its holders are left to move (<see cref="BtcVaultKeys.StrandedSats"/>,
+        /// from <see cref="Globals.RetiredKeyHealthHeight"/>): they back nothing while they cannot be signed out. And less the
+        /// coins credited from <see cref="Globals.DepositMaturityHeight"/> that are not yet buried as deep as their value asks
+        /// (<see cref="BtcDepositMaturity.YoungSats"/>): until then they cannot be transferred, withdrawn or locked for the
+        /// bridge, so a Bitcoin double spend of a large deposit cannot be cashed out first.</remarks>
         public static decimal DepositBtc(string scUID, LiteDatabase? db = null) =>
-            BtcAttestStore.Total(scUID, db).HeldSats / SatsPerBtc;
+            (BtcVaultKeys.BackingSats(scUID, db) - BtcDepositMaturity.YoungSats(scUID, db)) / SatsPerBtc;
+
+        /// <summary>The coins of the vault not yet buried as deep as their value asks, in BTC (<see cref="BtcDepositMaturity"/>).</summary>
+        public static decimal YoungBtc(string scUID, LiteDatabase? db = null) =>
+            BtcDepositMaturity.YoungSats(scUID, db) / SatsPerBtc;
 
         /// <summary>
         /// What the vault has paid out for bridge exits, in BTC: part of its owner's ledger figure. A lock for the bridge
@@ -47,12 +56,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Everything added back to the owner's ledger figure for Bitcoin that left the vault and was already charged
         /// to somebody on the ledger: what bridge exits paid out (<see cref="SettledExitBtc"/>), and the Bitcoin fees of
-        /// releases, each taken out of its requester's refund.
+        /// releases, each taken out of its requester's refund. Less what the vault has paid back to the requesters of
+        /// settled withdrawals of the share they were not paid (<see cref="VaultDepositTotalRow.ShareReturnSats"/>): each
+        /// completed withdrawal is added back in full elsewhere, and that part of it went back to its requester. Less
+        /// what is recorded as owed and not yet paid back (<see cref="VaultDepositTotalRow.ShareOwedSats"/>): the owner
+        /// cannot spend it, since the vault pays it back first (<see cref="OwedBackBtc"/>).
         /// </summary>
         public static decimal OwnerAddBackBtc(string scUID, LiteDatabase? db = null)
         {
             var total = BtcAttestStore.Total(scUID, db);
-            return (total.SettledExitSats + total.ReleaseFeeSats) / SatsPerBtc;
+            return (total.SettledExitSats + total.ReleaseFeeSats - total.ShareReturnSats - total.ShareOwedSats) / SatsPerBtc;
         }
+
+        /// <summary>What the vault's settled payments recorded as owed and have not been paid back, in BTC.</summary>
+        public static decimal OwedBackBtc(string scUID, LiteDatabase? db = null) =>
+            BtcAttestStore.Total(scUID, db).ShareOwedSats / SatsPerBtc;
     }
 }

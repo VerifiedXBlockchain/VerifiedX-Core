@@ -126,6 +126,11 @@ namespace VerifiedXCore.Models
                         ErrorLogUtility.LogError($"Validator advertisement for {validator.Address} from peer {advertisingPeerIP} refused: its address is not an IP address", "NetworkValidator.AddValidatorToPool");
                         return false;
                     }
+                    if (!IsValidatorDialTarget(validatorIp, validator.Address))
+                    {
+                        ErrorLogUtility.LogError($"Validator advertisement for {validator.Address} from peer {advertisingPeerIP} refused: its address is shared address space or this node's own", "NetworkValidator.AddValidatorToPool");
+                        return false;
+                    }
                     validator.IPAddress = validatorIp;
                 }
 
@@ -232,6 +237,14 @@ namespace VerifiedXCore.Models
                         // HAL-11 Fix: Require multiple sources for full trust
                         if (pendingVal.ConfirmingSources.Count >= GetRequiredConfirmations())
                         {
+                            // After the liveness sweep, a pending entry is promoted only when it answers at its address,
+                            // as a new entry is admitted only then; one that does not, or has no address, stays pending.
+                            if (Globals.ValidatorLivenessSweepComplete && !await CheckValidatorLiveness(pendingVal.IPAddress))
+                            {
+                                LogUtility.Log($"Validator {validator.Address} at {pendingVal.IPAddress} not promoted: the post-sweep liveness check failed (unreachable or outdated version)", "NetworkValidator.AddValidatorToPool");
+                                return false;
+                            }
+
                             // Promote to fully trusted validator
                             pendingVal.IsFullyTrusted = true;
                             pendingVal.LastSeen = TimeUtil.GetTime(); // HAL-26 Fix: Set initial last seen
@@ -575,17 +588,13 @@ namespace VerifiedXCore.Models
 
             LogUtility.Log($"POST-SYNC LIVENESS SWEEP: Starting. Checking {validators.Length} validators at synced height {syncedHeight}", "NetworkValidator.RunPostSyncLivenessSweep");
 
-            using var client = VerifiedXCore.Utilities.NodeHttp.NewClient();
-            client.Timeout = TimeSpan.FromSeconds(3);
-
             foreach (var kvp in validators)
             {
                 // Skip self
                 if (kvp.Key == Globals.ValidatorAddress)
                     continue;
 
-                var ip = kvp.Value.IPAddress?.Replace("::ffff:", "");
-                if (string.IsNullOrEmpty(ip))
+                if (!TryGetLivenessTarget(kvp.Value.IPAddress, out var ip))
                 {
                     toRemove.Add(kvp.Key);
                     continue;
@@ -593,19 +602,17 @@ namespace VerifiedXCore.Models
 
                 try
                 {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
                     var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetWalletVersion";
-                    var resp = await client.GetAsync(uri, cts.Token);
-
-                    if (!resp.IsSuccessStatusCode)
+                    // A short answer within the deadline, as CheckValidatorLiveness reads it: null for another status or a longer answer.
+                    var peerVersion = await VerifiedXCore.Utilities.NodeHttp.GetForShortReplyAsync(uri, timeout: TimeSpan.FromMilliseconds(1500));
+                    if (peerVersion == null)
                     {
                         toRemove.Add(kvp.Key);
-                        LogUtility.Log($"LIVENESS-SWEEP: {kvp.Key} at {ip} — HTTP {resp.StatusCode}. Removing.", "NetworkValidator.RunPostSyncLivenessSweep");
+                        LogUtility.Log($"LIVENESS-SWEEP: {kvp.Key} at {ip} — unsuccessful status or an answer longer than a version. Removing.", "NetworkValidator.RunPostSyncLivenessSweep");
                         continue;
                     }
 
                     // Version check — reject outdated major versions
-                    var peerVersion = await resp.Content.ReadAsStringAsync();
                     if (!string.IsNullOrEmpty(peerVersion))
                     {
                         var cleanVersion = peerVersion.Trim().Trim('"');
@@ -642,26 +649,60 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>
+        /// The address a liveness check dials for a validator: true when the advertised text is an IPv4 address and
+        /// nothing else (<see cref="InputValidationHelper.TryGetPeerIP"/>) and that address is a public one
+        /// (<see cref="InputValidationHelper.ValidateValidatorIPAddress"/>, the rule validator addresses already meet for
+        /// FROST): never this machine, a private or link-local network, or an unspecified, multicast or reserved
+        /// address. The same on every network.
+        /// </summary>
+        internal static bool TryGetLivenessTarget(string? ipAddress, out string ip)
+        {
+            if (!InputValidationHelper.TryGetPeerIP(ipAddress, out ip))
+                return false;
+            if (LivenessDialsLocalAddressesForTests || (InputValidationHelper.ValidateValidatorIPAddress(ip, out _) && IsValidatorDialTarget(ip, null)))
+                return true;
+            ip = "";
+            return false;
+        }
+
+        /// <summary>
+        /// Whether this node dials another validator at <paramref name="ip"/> (dotted IPv4, already a public address by
+        /// <see cref="InputValidationHelper.TryGetPeerIP"/>): not in the shared address space 100.64.0.0/10 (RFC 6598,
+        /// carrier NAT, not reachable from the internet), and not this node's own public address unless the entry is
+        /// this node's own (<paramref name="validatorAddress"/>). Node-local: it decides what this node stores and dials,
+        /// not what a block or transaction may carry.
+        /// </summary>
+        internal static bool IsValidatorDialTarget(string ip, string? validatorAddress)
+        {
+            if (!System.Net.IPAddress.TryParse(ip, out var parsed) || parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                return false;
+            var bytes = parsed.GetAddressBytes();
+            if (bytes[0] == 100 && (bytes[1] & 0xC0) == 64)
+                return false;
+            if (validatorAddress != null && validatorAddress == Globals.ValidatorAddress)
+                return true;
+            return !(InputValidationHelper.TryGetPeerIP(Globals.ReportedIP, out var own) && own == ip);
+        }
+
+        /// <summary>Tests only: liveness checks also dial a test's own listener on this machine.</summary>
+        internal static bool LivenessDialsLocalAddressesForTests;
+
+        /// <summary>
         /// Perform a single-validator liveness + version check. Returns true if the validator
         /// is reachable and running a compatible version. Used by P2P gossip to gate new additions.
         /// </summary>
         public static async Task<bool> CheckValidatorLiveness(string ipAddress)
         {
-            if (!InputValidationHelper.TryGetPeerIP(ipAddress, out var ip))
+            if (!TryGetLivenessTarget(ipAddress, out var ip))
                 return false;
 
             try
             {
-                using var client = VerifiedXCore.Utilities.NodeHttp.NewClient();
-                client.Timeout = TimeSpan.FromSeconds(3);
-                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
                 var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetWalletVersion";
-                var resp = await client.GetAsync(uri, cts.Token);
-
-                if (!resp.IsSuccessStatusCode)
+                var peerVersion = await VerifiedXCore.Utilities.NodeHttp.GetForShortReplyAsync(uri, timeout: TimeSpan.FromMilliseconds(1500));
+                if (peerVersion == null)
                     return false;
 
-                var peerVersion = await resp.Content.ReadAsStringAsync();
                 if (!string.IsNullOrEmpty(peerVersion))
                 {
                     var cleanVersion = peerVersion.Trim().Trim('"');

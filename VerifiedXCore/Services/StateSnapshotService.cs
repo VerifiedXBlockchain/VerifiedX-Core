@@ -69,7 +69,9 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "topic", SourceDb = () => DbContext.DB_TopicTrei, SourceColl = DbContext.RSRV_TOPIC_TREI },
             new SnapColl { Tag = "vote", SourceDb = () => DbContext.DB_Vote, SourceColl = DbContext.RSRV_VOTE },
             new SnapColl { Tag = "tokenvote", SourceDb = () => DbContext.DB_Wallet, SourceColl = DbContext.RSRV_TOKEN_VOTE },
-            new SnapColl { Tag = "rsrvtx", SourceDb = () => DbContext.DB_Reserve, SourceColl = DbContext.RSRV_RESERVE_TRANSACTIONS },
+            // Delayed reserve sends: a row is kept after it settles (only its status changes), so the collection only grows.
+            // Copied by stamp, not whole. A row is never deleted on its own, so no tombstones are needed.
+            new SnapColl { Tag = "rsrvtx", SourceDb = () => DbContext.DB_Reserve, SourceColl = DbContext.RSRV_RESERVE_TRANSACTIONS, DiffTracked = true },
             new SnapColl { Tag = "rsrvtxcb", SourceDb = () => DbContext.DB_Reserve, SourceColl = DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK },
             new SnapColl { Tag = "tokwd", SourceDb = () => DbContext.DB_TokenizedWithdrawals, SourceColl = DbContext.RSRV_TOKENIZED_WITHDRAWALS },
             new SnapColl { Tag = "vbtcwd", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS },

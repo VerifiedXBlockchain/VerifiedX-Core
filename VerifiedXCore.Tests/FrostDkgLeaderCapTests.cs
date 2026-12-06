@@ -97,9 +97,9 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSessionStorage.HasInProgressDkgForContractByOtherLeader("sc-retry", "xIntruder", "new-session"));
             // The same leader retrying is not refused; its stale session is dropped.
             Assert.False(FrostSessionStorage.HasInProgressDkgForContractByOtherLeader("sc-retry", "xOwner", "new-session"));
-            Assert.Equal(1, FrostSessionStorage.SupersedeOwnDkgSessions("sc-retry", "xOwner", "new-session"));
+            Assert.Equal(1, FrostSessionStorage.SupersedeOwnDkgSessions("sc-retry", "xOwner", "new-session", bySignedStart: false));
             Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(id));
-            Assert.Equal(0, FrostSessionStorage.SupersedeOwnDkgSessions("sc-retry", "xOwner", "new-session"));
+            Assert.Equal(0, FrostSessionStorage.SupersedeOwnDkgSessions("sc-retry", "xOwner", "new-session", bySignedStart: false));
         }
 
         [Fact]

@@ -3,6 +3,7 @@ using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Utilities;
+using KeystoreCrypto = VerifiedXCore.Services.KeystoreCrypto;
 
 namespace VerifiedXCore.Bitcoin.FROST.Models
 {
@@ -50,11 +51,128 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         #region Database Methods
 
+        /// <summary>The database whose key records were last given their indexes (<see cref="GetDb"/>).</summary>
+        private static object? _indexed;
+
+        /// <summary>
+        /// The key records, indexed by the contract (or ceremony) id they are filed under and by group key: every lookup
+        /// names one of the two, and without an index each one read every record held. The indexes are made once for a
+        /// database (on an existing store, the first call reads it through once). If they cannot be made the store works
+        /// as before, unindexed.
+        /// </summary>
         private static ILiteCollection<FrostValidatorKeyStore> GetDb()
         {
-            var db = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            var database = DbContext.DB_vBTC;
+            var db = database.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            if (!ReferenceEquals(Volatile.Read(ref _indexed), database))
+            {
+                try
+                {
+                    db.EnsureIndex(x => x.SmartContractUID);
+                    db.EnsureIndex(x => x.GroupPublicKey);
+                    db.EnsureIndex(GroupKeyTrimmedIndex, "TRIM($.GroupPublicKey)");
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Indexing the FROST key records failed; lookups read the whole store until it succeeds: {ex.Message}", "FrostValidatorKeyStore.GetDb");
+                }
+                Volatile.Write(ref _indexed, database);
+            }
             return db;
         }
+
+        /// <summary>
+        /// The records filed under an id, oldest first: the order a lookup took its first match in before the index
+        /// (through a non-unique index the first match is in no fixed order).
+        /// </summary>
+        internal static ILiteQueryable<FrostValidatorKeyStore> FiledUnder(string smartContractUID) =>
+            GetDb().Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id);
+
+        /// <summary>The index of each record's group key as it matches a contract's (<see cref="FrostDkgGuard.KeyPackageMatchesContract"/>): trimmed.</summary>
+        private const string GroupKeyTrimmedIndex = "GroupKeyTrimmed";
+
+        /// <summary>The records of a group key, oldest first.</summary>
+        internal static ILiteQueryable<FrostValidatorKeyStore> OfGroupKey(string groupPublicKey) =>
+            GetDb().Query().Where(x => x.GroupPublicKey == groupPublicKey).OrderBy(x => x.Id);
+
+        #region At rest: the share follows the wallet's encryption
+
+        // With an encrypted wallet, KeyPackage is written sealed under the wallet password (KeystoreCrypto, as Bitcoin keys
+        // are in BitcoinKeystore) and opened when it is read, while that password is in memory. A share is never dropped
+        // for want of the password (a finished ceremony's share cannot be made again): one written while the wallet is
+        // locked is kept as it is and sealed at the next unlock. A share from before the wallet was encrypted is sealed the
+        // same way. An unencrypted wallet keeps its VFX key in the clear on the same disk, and
+        // its shares are stored as before.
+
+        /// <summary>The in-memory password, only when the wallet is encrypted and it IS the wallet password (never seal under a typo).</summary>
+        private static string? WalletPassword()
+        {
+            if (!Globals.IsWalletEncrypted || Globals.EncryptPassword == null || Globals.EncryptPassword.Length == 0) return null;
+            var password = Globals.EncryptPassword.ToUnsecureString();
+            return VerifiedXCore.Services.WalletEncryptionService.IsWalletPassword(password) ? password : null;
+        }
+
+        private FrostValidatorKeyStore Copy() => (FrostValidatorKeyStore)MemberwiseClone();
+
+        /// <summary>The record as it is written: a copy with the share sealed when the wallet is encrypted and unlocked.</summary>
+        private static FrostValidatorKeyStore ForDisk(FrostValidatorKeyStore record)
+        {
+            if (string.IsNullOrEmpty(record.KeyPackage) || KeystoreCrypto.IsSealed(record.KeyPackage)) return record;
+            var password = WalletPassword();
+            if (password == null) return record;
+            var row = record.Copy();
+            row.KeyPackage = KeystoreCrypto.Seal(record.KeyPackage, password);
+            return row;
+        }
+
+        /// <summary>
+        /// A record as read, with its share opened. While the wallet is locked the share stays sealed: the record is still
+        /// there (nothing takes it for a missing share and makes or restores another), and nothing can sign with it.
+        /// </summary>
+        private static FrostValidatorKeyStore? Opened(FrostValidatorKeyStore? record)
+        {
+            if (record == null || !KeystoreCrypto.IsSealed(record.KeyPackage)) return record;
+            var password = WalletPassword();
+            if (password == null) return record;
+            if (KeystoreCrypto.TryOpen(record.KeyPackage, password, out var share))
+                record.KeyPackage = share;
+            else
+                ErrorLogUtility.LogError($"[FROST KeyStore] The key share for contract {record.SmartContractUID} does not open under the wallet password.",
+                    "FrostValidatorKeyStore.Opened");
+            return record;
+        }
+
+        /// <summary>
+        /// Seals every share still stored in the clear when the wallet is encrypted and its password is in memory. Called
+        /// where the Bitcoin keys are sealed (at startup, at unlock and when the wallet is encrypted) and where the console
+        /// takes the wallet password (the startup prompts and the unlock command). Returns how many it sealed.
+        /// </summary>
+        public static int SealPlaintextSharesIfUnlocked()
+        {
+            if (WalletPassword() == null) return 0;
+            var sealedCount = 0;
+            try
+            {
+                lock (SaveGate)
+                {
+                    var db = GetDb();
+                    foreach (var record in db.FindAll().Where(r => !string.IsNullOrEmpty(r.KeyPackage) && !KeystoreCrypto.IsSealed(r.KeyPackage)).ToList())
+                    {
+                        var row = ForDisk(record);
+                        if (KeystoreCrypto.IsSealed(row.KeyPackage) && db.UpdateSafe(row)) sealedCount++;
+                    }
+                }
+                if (sealedCount > 0)
+                    LogUtility.Log($"[FROST KeyStore] Sealed {sealedCount} key share(s) under the wallet password.", "FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked");
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Sealing FROST key shares failed: {ex.Message}", "FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked");
+            }
+            return sealedCount;
+        }
+
+        #endregion
 
         /// <summary>
         /// Save or update a validator's key package for a specific contract.
@@ -80,13 +198,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             try
             {
                 var db = GetDb();
-                var existing = db.FindOne(x =>
-                    x.SmartContractUID == keyStore.SmartContractUID &&
-                    x.ValidatorAddress == keyStore.ValidatorAddress);
+                var existing = Opened(FiledUnder(keyStore.SmartContractUID).Where(x => x.ValidatorAddress == keyStore.ValidatorAddress).FirstOrDefault());
 
                 if (existing == null)
                 {
-                    db.InsertSafe(keyStore);
+                    var row = ForDisk(keyStore);
+                    db.InsertSafe(row);
+                    keyStore.Id = row.Id;
                 }
                 else
                 {
@@ -97,7 +215,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         return false;
                     }
                     keyStore.Id = existing.Id;
-                    db.UpdateSafe(keyStore);
+                    db.UpdateSafe(ForDisk(keyStore));
                 }
 
                 LogUtility.Log($"[FROST KeyStore] Saved key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress}", 
@@ -171,10 +289,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                return db.FindOne(x => 
-                    x.SmartContractUID == smartContractUID && 
-                    x.ValidatorAddress == validatorAddress);
+                return Opened(FiledUnder(smartContractUID).Where(x => x.ValidatorAddress == validatorAddress).FirstOrDefault());
             }
             catch (Exception ex)
             {
@@ -190,9 +305,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                var record = db.FindOne(x => x.SmartContractUID == smartContractUID);
-                return record?.PubkeyPackage;
+                return FiledUnder(smartContractUID).Select(x => x.PubkeyPackage).FirstOrDefault();
             }
             catch (Exception ex)
             {
@@ -209,10 +322,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                return db.FindOne(x =>
-                    x.GroupPublicKey == groupPublicKey &&
-                    x.ValidatorAddress == validatorAddress);
+                return Opened(OfGroupKey(groupPublicKey).Where(x => x.ValidatorAddress == validatorAddress).FirstOrDefault());
             }
             catch (Exception ex)
             {
@@ -226,6 +336,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static bool UpdateSmartContractUID(long recordId, string newSmartContractUID, bool boundToTheVaultsKey = false)
         {
+            // Under the save lock: a share sealed between this read and this write would be put back in the clear.
+            lock (SaveGate) return UpdateSmartContractUIDUnderGate(recordId, newSmartContractUID, boundToTheVaultsKey);
+        }
+
+        private static bool UpdateSmartContractUIDUnderGate(long recordId, string newSmartContractUID, bool boundToTheVaultsKey)
+        {
             try
             {
                 var db = GetDb();
@@ -233,8 +349,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (record != null)
                 {
                     // Never relabel onto a contract that already has a record with a DIFFERENT group key.
-                    var collision = db.FindOne(x => x.SmartContractUID == newSmartContractUID && x.ValidatorAddress == record.ValidatorAddress && x.Id != record.Id);
-                    if (collision != null && !CanReplace(collision, record, out var why, boundToTheVaultsKey))
+                    var opened = Opened(record.Copy())!; // compared and backed up by its share; written back as stored
+                    var collision = Opened(FiledUnder(newSmartContractUID).Where(x => x.ValidatorAddress == record.ValidatorAddress && x.Id != record.Id).FirstOrDefault());
+                    if (collision != null && !CanReplace(collision, opened, out var why, boundToTheVaultsKey))
                     {
                         ErrorLogUtility.LogError($"[FROST KeyStore] REFUSED to relabel record {recordId} onto {newSmartContractUID}: {why}", "FrostValidatorKeyStore.UpdateSmartContractUID");
                         return false;
@@ -242,6 +359,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
                     var oldUID = record.SmartContractUID;
                     record.SmartContractUID = newSmartContractUID;
+                    opened.SmartContractUID = newSmartContractUID;
                     db.UpdateSafe(record);
                     LogUtility.Log($"[FROST KeyStore] Updated SCUID from {oldUID} → {newSmartContractUID} for validator {record.ValidatorAddress}",
                         "FrostValidatorKeyStore.UpdateSmartContractUID");
@@ -257,7 +375,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                                 await FrostKeyBackupService.BroadcastBackupToValidators(
                                     record.ValidatorAddress,
                                     newSmartContractUID,
-                                    record,
+                                    opened,
                                     validators);
                             }
                         }
@@ -287,8 +405,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             try
             {
-                var db = GetDb();
-                var record = db.FindOne(x => x.SmartContractUID == smartContractUID);
+                var record = FiledUnder(smartContractUID).Select(x => new { x.Id, x.ParticipantOrderJson }).FirstOrDefault();
                 if (record == null) return false;
                 return !string.IsNullOrWhiteSpace(record.ParticipantOrderJson);
             }
@@ -300,6 +417,47 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
+        /// Where each share is filed (its contract, the address it is held under, its group key), with no share opened:
+        /// what is needed to tell which address this node holds a key under, without the cost of opening sealed shares.
+        /// </summary>
+        public static List<(string SmartContractUID, string ValidatorAddress, string GroupPublicKey)> Filings()
+        {
+            try
+            {
+                return GetDb().FindAll().Where(r => !string.IsNullOrEmpty(r.KeyPackage) && !string.IsNullOrEmpty(r.ValidatorAddress))
+                    .Select(r => (r.SmartContractUID ?? "", r.ValidatorAddress, r.GroupPublicKey ?? "")).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to read FROST key filings: {ex.Message}", "FrostValidatorKeyStore.Filings");
+                return new();
+            }
+        }
+
+        /// <summary>
+        /// The filings (as <see cref="Filings"/>) of the records filed under <paramref name="smartContractUID"/> or carrying
+        /// <paramref name="groupPublicKey"/>, found through the indexes: only those records are read, not every one held.
+        /// </summary>
+        internal static List<(string SmartContractUID, string ValidatorAddress, string GroupPublicKey)> FilingsOf(string? smartContractUID, string? groupPublicKey)
+        {
+            try
+            {
+                var found = new List<FrostValidatorKeyStore>();
+                if (!string.IsNullOrEmpty(smartContractUID)) found.AddRange(FiledUnder(smartContractUID).ToList());
+                if (!string.IsNullOrWhiteSpace(groupPublicKey))
+                    found.AddRange(GetDb().Query().Where("TRIM($.GroupPublicKey) = @0", new BsonValue(groupPublicKey.Trim())).ToList());
+                return found.GroupBy(r => r.Id).Select(g => g.First()).OrderBy(r => r.Id)
+                    .Where(r => !string.IsNullOrEmpty(r.KeyPackage) && !string.IsNullOrEmpty(r.ValidatorAddress))
+                    .Select(r => (r.SmartContractUID ?? "", r.ValidatorAddress, r.GroupPublicKey ?? "")).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to read FROST key filings: {ex.Message}", "FrostValidatorKeyStore.FilingsOf");
+                return new();
+            }
+        }
+
+        /// <summary>
         /// Get all key packages stored locally (for retroactive backup broadcast)
         /// </summary>
         public static List<FrostValidatorKeyStore> GetAllKeyPackages()
@@ -307,12 +465,28 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             try
             {
                 var db = GetDb();
-                return db.FindAll().ToList();
+                return db.FindAll().Select(r => Opened(r)!).ToList();
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Failed to get all FROST key packages: {ex.Message}", "FrostValidatorKeyStore.GetAllKeyPackages");
                 return new List<FrostValidatorKeyStore>();
+            }
+        }
+
+        /// <summary>The ids this node holds shares under, each with when its newest share there was made, read without opening any share.</summary>
+        internal static List<(string Uid, long CreatedTimestamp)> HeldContractUids()
+        {
+            try
+            {
+                return GetDb().FindAll().Where(r => !string.IsNullOrEmpty(r.SmartContractUID))
+                    .GroupBy(r => r.SmartContractUID, StringComparer.Ordinal)
+                    .Select(g => (g.Key, g.Max(r => r.CreatedTimestamp))).ToList();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to list FROST key package ids: {ex.Message}", "FrostValidatorKeyStore.HeldContractUids");
+                return new List<(string, long)>();
             }
         }
 

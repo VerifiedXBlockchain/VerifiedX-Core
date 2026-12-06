@@ -66,19 +66,51 @@ namespace VerifiedXCore.Bitcoin.Attestation
             part.RequestHash == exit.ExitTxHash && part.RequestVfxHeight == exit.ExitVfxHeight;
 
         /// <summary>
-        /// The reference the signing ceremony uses for one vault's part of an exit (as the casters have always named it): the
-        /// burn's first 16 characters, and for one of several burns in a Base transaction its position too
-        /// (<see cref="Services.BaseBridgeService.BurnSigningPrefix"/>); without it the signers refused a positioned exit as
-        /// not canonical (#290).
+        /// The reference the signing ceremony uses for one vault's part of an exit. The tracker, the signing records, the
+        /// sessions and the pins all key on it, so it has to name one payment. An exit applied from
+        /// Globals.BridgeExitFullReferenceHeight is named by its whole burn id. An earlier one keeps the reference it has
+        /// been signed under (as the casters have always named it): the burn's first 16 characters, and for one of several
+        /// burns in a Base transaction its position too (<see cref="Services.BaseBridgeService.BurnSigningPrefix"/>);
+        /// without it the signers refused a positioned exit as not canonical (#290).
         /// </summary>
-        public static string ExitSigningReference(string burnHash, string scUID) =>
-            $"{FROST.FrostSigningAuthorization.BtcExitPrefix}{Services.BaseBridgeService.BurnSigningPrefix(burnHash)}_{scUID[..Math.Min(8, scUID.Length)]}";
+        public static string ExitSigningReference(VBTCBridgeBtcExitState exit, string scUID) =>
+            ExitSigningReference(exit.BaseBurnTxHash, scUID, NamedByWholeBurn(exit));
 
-        private static List<PoolUnlockAllocation> AllocationsOf(VBTCBridgeBtcExitState? exit)
+        /// <summary>As above for the exit state holds for a burn; the short reference when it holds none.</summary>
+        public static string ExitSigningReference(string burnHash, string scUID) =>
+            VBTCBridgeBtcExitState.GetByBurnHash(burnHash) is { } exit ? ExitSigningReference(exit, scUID) : ExitSigningReference(burnHash, scUID, wholeBurn: false);
+
+        private static string ExitSigningReference(string burnHash, string scUID, bool wholeBurn) =>
+            $"{FROST.FrostSigningAuthorization.BtcExitPrefix}{(wholeBurn ? (burnHash ?? "").Trim() : Services.BaseBridgeService.BurnSigningPrefix(burnHash))}_{scUID[..Math.Min(8, scUID.Length)]}";
+
+        /// <summary>Whether an exit's signing reference carries its whole burn id (<see cref="ExitSigningReference(VBTCBridgeBtcExitState, string)"/>).</summary>
+        public static bool NamedByWholeBurn(VBTCBridgeBtcExitState exit) => exit.ExitVfxHeight >= Globals.BridgeExitFullReferenceHeight;
+
+        internal static List<PoolUnlockAllocation> AllocationsOf(VBTCBridgeBtcExitState? exit)
         {
-            if (exit == null || string.IsNullOrWhiteSpace(exit.AllocationsJson)) return new List<PoolUnlockAllocation>();
-            try { return JsonConvert.DeserializeObject<List<PoolUnlockAllocation>>(exit.AllocationsJson) ?? new List<PoolUnlockAllocation>(); }
+            return ReadAllocations(exit?.AllocationsJson);
+        }
+
+        /// <summary>A list of allocations as this node wrote it to an exit's record; empty when there is none or it cannot be read.</summary>
+        private static List<PoolUnlockAllocation> ReadAllocations(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return new List<PoolUnlockAllocation>();
+            try { return JsonConvert.DeserializeObject<List<PoolUnlockAllocation>>(json) ?? new List<PoolUnlockAllocation>(); }
             catch { return new List<PoolUnlockAllocation>(); }
+        }
+
+        /// <summary>
+        /// What an exit gives back to its locks when it is failed, voided or returns a share: from
+        /// <see cref="Globals.BridgeAllocationsDrawnHeight"/> only what it drew (<see cref="VBTCBridgeBtcExitState.DrawnAllocationsJson"/>).
+        /// An exit recorded before <see cref="Globals.BridgeAllocationsArrayHeight"/> could hold a part whose lock was already
+        /// drawn when it was applied; giving that part back took the amount off a draw someone else had made, and the lock
+        /// could be drawn for it again. A row written before the drawn parts were kept (null) drew every part. Before the
+        /// height, every part asked for, as before.
+        /// </summary>
+        internal static List<PoolUnlockAllocation> GivenBackAllocationsOf(VBTCBridgeBtcExitState? exit, long vfxHeight)
+        {
+            if (exit == null || vfxHeight < Globals.BridgeAllocationsDrawnHeight || exit.DrawnAllocationsJson == null) return AllocationsOf(exit);
+            return ReadAllocations(exit.DrawnAllocationsJson);
         }
 
         /// <summary>The vault a lock belongs to, from the lock's own record (never from what a transaction says).</summary>
@@ -296,13 +328,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 string? reason = "the destination is not a Bitcoin address on this network";
                 // As for a withdrawal: not on a key that cannot sign (the exit then fails by rule and its locks are
-                // restored), and leaving its share of a sweep shortfall in the vault.
+                // restored), and leaving its share of the vault's shortfall in the vault.
                 var cannotSign = BtcVaultKeys.CannotSignRefusal(part.SmartContractUID, db);
                 if (cannotSign != null) reason = cannotSign;
                 // Nor to an address of the vault itself (a re-key can give it one after the exit was recorded).
                 var ownVault = cannotSign == null ? OwnVaultDestination(part, vfxHeight, db) : null;
                 if (ownVault != null) reason = ownVault;
-                part.ShortfallShareSats = ShortfallShare(part.SmartContractUID, part.AmountSats, db);
+                part.ShortfallShareSats = ShareLeftUnpaid(part, vfxHeight, db);
                 var tx = string.IsNullOrEmpty(part.DestinationScriptHex) || cannotSign != null || ownVault != null
                     ? null
                     : BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), part.FeeRate, out reason, db);
@@ -312,8 +344,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // moves a pinned part. Not pinned, it waits, and the exit fails by rule and its locks come back. A part fixed
                 // again while its exit is paying is pinned as it can be: it never expires, and pays once fees fall.
                 // Nor below its share of the holder's least payout (Globals.ExitMinPayoutHeight), first pinned or fixed again
-                // while its exit is paying: the exit then fails by rule and may be refunded, or the part waits and, from
-                // Globals.ExitPartRefundHeight, is refunded.
+                // while its exit is paying: the exit then fails by rule and may be refunded, or the part waits and is refunded
+                // (from Globals.ExitPartRefundHeight a part reopened after a void; from Globals.ExitPartUnpaidRefundHeight also
+                // one never pinned, past the exit's window: RefundUnpaidExitParts).
                 if (tx != null && part.MinPayoutShareSats > 0 && tx.DestinationSats < part.MinPayoutShareSats)
                 {
                     reason = $"its transaction would pay {tx.DestinationSats} sats, below the {part.MinPayoutShareSats} sats of the holder's minimum payout that fall to this part";
@@ -416,7 +449,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void ExpireExit(VaultWithdrawalRow anyPart, long vfxHeight, LiteDatabase? db)
         {
             var exitTxHash = anyPart.RequestHash;
-            var parts = OpenParts(BtcAttestStore.ExitParts(exitTxHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal), vfxHeight, db);
+            // From ExitPartUnpaidRefundHeight a part closed as never payable can be refunded too, and it is left out of the open
+            // parts: an exit with any part refunded is paying for good, never failed, or its burn could be exited again and that
+            // part paid on top of its refund. Its parts still waiting are refunded by rule (RefundUnpaidExitParts).
+            var allParts = BtcAttestStore.ExitParts(exitTxHash, anyPart.RequestVfxHeight, db);
+            if (vfxHeight >= Globals.ExitPartUnpaidRefundHeight && allParts.Any(RefundedByRule)) return;
+            var parts = OpenParts(allParts.OrderBy(p => p.Ref, StringComparer.Ordinal), vfxHeight, db);
             if (parts.Count == 0 || parts.Any(p => p.State != VaultWithdrawalState.Waiting)) return;
             if (vfxHeight >= Globals.ExitPartTakeoverHeight && parts.Any(p => p.ReopenedAtBitcoinHeight > 0))
             {
@@ -446,7 +484,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // A part closed as never payable gave its locks back when it was voided; only the open parts' locks come back here.
             var openVaults = parts.Select(p => p.SmartContractUID).ToHashSet(StringComparer.Ordinal);
-            foreach (var allocation in AllocationsOf(exit).Where(a => vfxHeight < Globals.ExitPartTakeoverHeight || openVaults.Contains(VaultOfLock(a) ?? "")))
+            foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => vfxHeight < Globals.ExitPartTakeoverHeight || openVaults.Contains(VaultOfLock(a) ?? "")), allParts))
                 VBTCBridgeLockState.RestoreUnlock(allocation.LockId, allocation.UnlockAmount, SatsOf(allocation.UnlockAmount));
             exit.IsComplete = true;
             exit.BtcTxHash = $"{VBTCBridgeBtcExitState.FailedMarkerPrefix}expired@{vfxHeight}";
@@ -474,14 +512,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// closed part (ReviveVoidedExitParts takes only waiting ones), as a voided withdrawal whose requester was refunded
         /// stays closed. An exit recorded without a burner has nobody to refund and keeps waiting. A function of state and
         /// height: every node closes the same parts at the same block.
+        /// From Globals.ExitPartUnpaidRefundHeight a part of a paying exit that was never pinned (its exit became paying when
+        /// another part claimed a payment already made, ClaimRememberedPayment, and its own vault could not pay it, or not at
+        /// its share of the holder's minimum payout) is taken the same way once it is past the exit's window
+        /// (<see cref="VBTCWithdrawalRequest.EXPIRY_BLOCKS"/>): an exit that is paying is never failed by rule, so without this
+        /// it waited for good with its locks drawn. It has no signed transaction, so there is no voiding spend to wait on.
         /// </summary>
         private static void RefundUnpaidExitParts(long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.ExitPartRefundHeight || vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var through = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0;
+            var neverPinnedToo = vfxHeight >= Globals.ExitPartUnpaidRefundHeight;
             foreach (var stranded in BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db)
-                         .Where(r => r.IsBridgeExit && r.ReopenedAtBitcoinHeight > 0
-                             && through >= r.ReopenedAtBitcoinHeight + BtcAttestRules.ExitReopenBurialBlocks + BtcAttestRules.ExitPartRefundBlocks)
+                         .Where(r => r.IsBridgeExit
+                             && (r.ReopenedAtBitcoinHeight > 0
+                                 ? through >= r.ReopenedAtBitcoinHeight + BtcAttestRules.ExitReopenBurialBlocks + BtcAttestRules.ExitPartRefundBlocks
+                                 : neverPinnedToo && NeverPinnedPastItsWindow(r, vfxHeight)))
                          .OrderBy(r => r.Ref, StringComparer.Ordinal).ToList())
             {
                 var exit = VBTCBridgeBtcExitState.GetByBurnHash(stranded.ExitBurnHash ?? "");
@@ -492,24 +538,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var part = BtcAttestStore.Withdrawal(stranded.Ref, db);
                 if (part == null || part.State != VaultWithdrawalState.Waiting) continue;
 
-                var why = $"its vault could not pay it {BtcAttestRules.ExitPartRefundBlocks} Bitcoin blocks after the spend that voided its transaction was buried; refunded to {exit.BaseBurner}";
+                var why = part.ReopenedAtBitcoinHeight > 0
+                    ? $"its vault could not pay it {BtcAttestRules.ExitPartRefundBlocks} Bitcoin blocks after the spend that voided its transaction was buried; refunded to {exit.BaseBurner}"
+                    : $"its vault could not pay it within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks while the rest of its exit was paid ({part.WaitingReason}); refunded to {exit.BaseBurner}";
                 part.State = VaultWithdrawalState.Void;
                 part.ClosedAtVfxHeight = vfxHeight;
                 part.ExitRefundedAtVfxHeight = vfxHeight;
                 part.WaitingReason = why;
                 BtcAttestStore.SaveWithdrawal(part, db);
-                foreach (var allocation in AllocationsOf(exit).Where(a => VaultOfLock(a) == part.SmartContractUID))
+                foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == part.SmartContractUID), new[] { part }))
                     GiveBackVoided(allocation, vfxHeight, why);
-                VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
-                {
-                    RefundId = VBTCBridgeRefundState.PartRefundId(exit.BaseBurnTxHash, part.SmartContractUID),
-                    BaseBurnTxHash = exit.BaseBurnTxHash,
-                    BaseBurner = exit.BaseBurner,
-                    AmountSats = part.AmountSats,
-                    Reason = VBTCBridgeRefundState.ExitPartUnpaidReason,
-                    VfxTxHash = exit.ExitTxHash,
-                    VfxHeight = vfxHeight,
-                });
+                RecordPartRefund(exit, part, vfxHeight);
 
                 var parts = BtcAttestStore.ExitParts(part.RequestHash, part.RequestVfxHeight, db);
                 if (parts.All(p => p.State == VaultWithdrawalState.Settled || ClosedAsNeverPayable(p, vfxHeight, db) || RefundedByRule(p)))
@@ -523,6 +562,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
+        /// <summary>
+        /// The chain's refund of what one part still owes to the exit's burner, under "{burn}#{vault}": the record the
+        /// validators sign for the vBTCb contract's refundBurn. Its satoshis less a share already refunded with its locks
+        /// (<see cref="OwedSats"/>); nothing is recorded when that leaves nothing.
+        /// </summary>
+        private static void RecordPartRefund(VBTCBridgeBtcExitState exit, VaultWithdrawalRow part, long vfxHeight)
+        {
+            var owed = OwedSats(part);
+            if (owed <= 0) return;
+            VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
+            {
+                RefundId = VBTCBridgeRefundState.PartRefundId(exit.BaseBurnTxHash, part.SmartContractUID),
+                BaseBurnTxHash = exit.BaseBurnTxHash,
+                BaseBurner = exit.BaseBurner!,
+                AmountSats = owed,
+                Reason = VBTCBridgeRefundState.ExitPartUnpaidReason,
+                VfxTxHash = exit.ExitTxHash,
+                VfxHeight = vfxHeight,
+            });
+        }
+
+        /// <summary>
+        /// A waiting exit part that never had a transaction (none fixed, no payment claimed, never reopened) and was requested
+        /// more than <see cref="VBTCWithdrawalRequest.EXPIRY_BLOCKS"/> blocks ago: past the window in which an exit not paying
+        /// would have been failed by rule (OnBlockStart).
+        /// </summary>
+        private static bool NeverPinnedPastItsWindow(VaultWithdrawalRow part, long vfxHeight) =>
+            part.ReopenedAtBitcoinHeight == 0 && part.Pins.Count == 0 && part.RequestVfxHeight < vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+
         /// <summary>A part reopened after its transactions were voided, whose voiding spend is not yet buried.</summary>
         private static bool VoidingSpendNotBuried(VaultWithdrawalRow part, LiteDatabase? db) =>
             part.ReopenedAtBitcoinHeight > 0
@@ -534,7 +602,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void SettleExitPart(VaultWithdrawalRow row, string txid, Transaction report, long vfxHeight, LiteDatabase? db)
         {
-            BtcAttestStore.AddSettledExit(row.SmartContractUID, row.AmountSats, db);
+            // Less a share already paid back (PayBackShares took it off this figure): settled again after a Bitcoin
+            // reorganisation deeper than the share's wait, the part counts for what it paid and no more.
+            BtcAttestStore.AddSettledExit(row.SmartContractUID, row.AmountSats - (row.ShareReturnedAtVfxHeight > 0 ? row.ShareReturnSats : 0), db);
             // Bitcoin has left a vault for this burn: it can never back another exit or unlock, whatever happens to the rest.
             VBTCBridgeConsumedBurn.TryMarkConsumed(row.ExitBurnHash, "BTC_EXIT_COMPLETE", report?.Hash ?? "", vfxHeight);
 
@@ -587,7 +657,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// A part closed void that can never be paid: its destination is a script of its own vault (<see cref="PaysOwnVault"/>,
-        /// from <see cref="Globals.WithdrawalOwnScriptAttributionHeight"/>). Its exit counts it as done.
+        /// from <see cref="Globals.WithdrawalOwnScriptAttributionHeight"/>). Its exit counts it as done; from
+        /// <see cref="Globals.ExitPartUnpaidRefundHeight"/>, closed while another part of its exit is paying, it is refunded to the burner.
         /// </summary>
         private static bool ClosedAsNeverPayable(VaultWithdrawalRow part, long vfxHeight, LiteDatabase? db) =>
             part.State == VaultWithdrawalState.Void && PaysOwnVault(part, part.DestinationScriptHex, vfxHeight, db);
@@ -600,7 +671,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var others = parts.Where(p => p.Ref != row.Ref).ToList();
             // A part whose destination is an address of its own vault can never be paid (it is not fixed again, and its
             // transaction would only pay the vault): from WithdrawalOwnScriptAttributionHeight it is not reopened. It stays
-            // void, its locks come back, and the exit completes once its other parts are paid.
+            // void, its locks come back, and the exit completes once its other parts are paid (from ExitPartUnpaidRefundHeight,
+            // refunded to the burner when another part is paying).
             var neverPayable = ClosedAsNeverPayable(row, vfxHeight, db);
             // From ExitPartTakeoverHeight a part that had a transaction is reopened even when nothing else of its exit is
             // paying: its exit fails (ExpireExit) only once the voiding spend is buried, so that its signed transaction
@@ -611,7 +683,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 row.State = VaultWithdrawalState.Waiting;
                 row.ClosedAtVfxHeight = 0;
-                row.ReopenedAtBitcoinHeight = BtcAttestStore.GetMeta(db)?.EventsThroughHeight ?? 0; // saved before the coins changed: the voiding report's block
+                // The voiding report's block (the meta is saved before the coins change). A part of a report split in several
+                // moves only the pending block: the events-through height still names an earlier block, and the wait counted
+                // from it ended up to a whole wait early. From ExitReopenFromVoidingBlockHeight the pending block is read.
+                var meta = BtcAttestStore.GetMeta(db);
+                row.ReopenedAtBitcoinHeight = meta == null ? 0
+                    : vfxHeight >= Globals.ExitReopenFromVoidingBlockHeight && meta.PendingNextPart != 0 ? meta.PendingPartBlockHeight
+                    : meta.EventsThroughHeight;
                 row.WaitingReason = othersPaying
                     ? $"its transaction was voided ({why}); fixed again on the vault's free coins once that spend is buried"
                     : $"its transaction was voided ({why}); once that spend is buried it is fixed again on the vault's free coins, or its exit fails and its locks come back";
@@ -622,7 +700,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return;
             }
 
-            foreach (var allocation in AllocationsOf(exit).Where(a => VaultOfLock(a) == row.SmartContractUID))
+            foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID), new[] { row }))
                 GiveBackVoided(allocation, vfxHeight, why);
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
             var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
@@ -635,19 +713,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     refixed.ClosedAtVfxHeight = vfxHeight;
                     refixed.WaitingReason = $"the exit failed: {why}";
                     BtcAttestStore.SaveWithdrawal(refixed, db);
-                    foreach (var allocation in AllocationsOf(exit).Where(a => VaultOfLock(a) == refixed.SmartContractUID))
+                    foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == refixed.SmartContractUID), new[] { refixed }))
                         GiveBackVoided(allocation, vfxHeight, why);
                 }
                 exit.IsComplete = true;
                 exit.BtcTxHash = $"{VBTCBridgeBtcExitState.FailedMarkerPrefix}void@{vfxHeight}";
                 VBTCBridgeBtcExitState.Update(exit);
             }
-            else if (neverPayable && !exit.IsComplete && parts.All(p => p.State == VaultWithdrawalState.Settled || ClosedAsNeverPayable(p, vfxHeight, db) || RefundedByRule(p)))
+            else if (neverPayable && !exit.IsComplete)
             {
-                // Every other part is paid already: the exit is complete, paid in the parts that could be paid.
-                exit.IsComplete = true;
-                exit.BtcTxHash = string.Join(",", parts.Where(p => p.State == VaultWithdrawalState.Settled).OrderBy(p => p.Ref, StringComparer.Ordinal).Select(p => p.SettledTxid));
-                VBTCBridgeBtcExitState.Update(exit);
+                // From ExitPartUnpaidRefundHeight the part is refunded to the burner: its vBTC.b was burned on Base and nothing
+                // left its vault for it. Below it the exit completed on its other parts and that share was nobody's.
+                if (vfxHeight >= Globals.ExitPartUnpaidRefundHeight && !string.IsNullOrEmpty(exit.BaseBurner) && !RefundedByRule(row))
+                {
+                    row.ExitRefundedAtVfxHeight = vfxHeight;
+                    row.WaitingReason = $"{why}; refunded to {exit.BaseBurner}";
+                    BtcAttestStore.SaveWithdrawal(row, db);
+                    RecordPartRefund(exit, row, vfxHeight);
+                }
+                if (parts.All(p => p.State == VaultWithdrawalState.Settled || ClosedAsNeverPayable(p, vfxHeight, db) || RefundedByRule(p)))
+                {
+                    // Every other part is paid already: the exit is complete, paid in the parts that could be paid.
+                    exit.IsComplete = true;
+                    exit.BtcTxHash = string.Join(",", parts.Where(p => p.State == VaultWithdrawalState.Settled).OrderBy(p => p.Ref, StringComparer.Ordinal).Select(p => p.SettledTxid));
+                    VBTCBridgeBtcExitState.Update(exit);
+                }
             }
             ErrorLogUtility.LogError($"Bridge exit for burn {exit.BaseBurnTxHash}: the part on vault {row.SmartContractUID} was voided ({why}). Its locks were restored" + (vfxHeight < Globals.BridgeVoidKeepsLocksHeight ? " and taken out of use." : "; its vault is left out of exit plans for a day.")
                 + (anyOpen || anyPaid ? " Other parts of this exit are paid or will be." : " The exit was marked failed and can be made again."),

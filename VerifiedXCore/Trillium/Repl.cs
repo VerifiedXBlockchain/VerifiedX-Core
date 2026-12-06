@@ -38,6 +38,14 @@ namespace VerifiedXCore.Trillium
 			}
 		}
 
+		/// <summary>The one console command code may send: it clears this interpreter's earlier submissions.</summary>
+		public const string ResetCommand = "#reset";
+
+		/// <summary>
+		/// Runs contract code. A one-line text starting with '#' is a console command and is never carried out here, except
+		/// <see cref="ResetCommand"/>: contract text reaches this from chain data, and "#load path" read a file from this
+		/// node's disk and ran it. The operator's console uses <see cref="RunConsoleCommand"/>.
+		/// </summary>
 		public EvaluationResult? Run(string text)
 		{
 			if (string.IsNullOrEmpty(text))
@@ -45,17 +53,26 @@ namespace VerifiedXCore.Trillium
 
 			if (!text.Contains(Environment.NewLine) && text.StartsWith("#"))
 			{
+				if (string.Equals(text.Trim(), ResetCommand, StringComparison.Ordinal))
+					EvaluateMetaCommand(ResetCommand);
+				return null;
+			}
+
+			var result = EvaluateSubmission(text);
+			_submissionHistory.Add(text);
+			_submissionHistoryIndex = 0;
+			return result;
+		}
+
+		/// <summary>The operator's console: a one-line text starting with '#' is carried out as a console command, anything else is run as code.</summary>
+		public EvaluationResult? RunConsoleCommand(string text)
+		{
+			if (!string.IsNullOrEmpty(text) && !text.Contains(Environment.NewLine) && text.StartsWith("#"))
+			{
 				EvaluateMetaCommand(text);
 				return null;
 			}
-			else
-			{
-				var result = EvaluateSubmission(text);
-				_submissionHistory.Add(text);
-				_submissionHistoryIndex = 0;
-				return result;
-			}
-
+			return Run(text);
 		}
 
 		private sealed class SubmissionView

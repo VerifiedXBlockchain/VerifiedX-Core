@@ -16,7 +16,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     public static class BtcAttestTx
     {
         public static bool IsAttestationType(TransactionType type) =>
-            type == TransactionType.VBTC_V2_BTC_REPORT || type == TransactionType.VBTC_V2_BTC_REORG || type == TransactionType.VBTC_V2_VAULT_REKEY;
+            type == TransactionType.VBTC_V2_BTC_REPORT || type == TransactionType.VBTC_V2_BTC_REORG || type == TransactionType.VBTC_V2_VAULT_REKEY
+            || type == TransactionType.VBTC_V2_PAYMENT_BOOKED;
     }
 
     /// <summary>
@@ -30,7 +31,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Runs before a block's transactions. At the recording height it sets up the Bitcoin view from the checkpoint;
         /// at the first block of every epoch it stores the signer set.
         /// </summary>
-        public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
+        public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null, long blockTimestamp = 0)
         {
             if (!BtcAttestRules.Recording(vfxHeight)) return;
             try
@@ -41,8 +42,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     StoreSignerSet(vfxHeight, db);
                 // Which vault keys have too few holders left (plan 8.8). Every 100 blocks: an exit takes effect in less than
                 // an epoch, and a key must be found due while its old holders can still sign.
-                if (vfxHeight % BtcVaultKeys.HealthCheckBlocks == 0 || BtcAttestRules.IsEpochStart(vfxHeight))
-                    BtcVaultKeys.CheckHealth(vfxHeight, db);
+                // And at RekeyDueTimeBackfillHeight itself, so a key already due has its time from that very block.
+                if (vfxHeight % BtcVaultKeys.HealthCheckBlocks == 0 || BtcAttestRules.IsEpochStart(vfxHeight) || vfxHeight == Globals.RekeyDueTimeBackfillHeight)
+                    BtcVaultKeys.CheckHealth(vfxHeight, db, blockTimestamp);
                 if (vfxHeight == Globals.BridgeVoidKeepsLocksHeight)
                     VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GiveBackVoidBlacklisted(); // locks blacklisted by voids before it
                 BtcWithdrawals.OnBlockStart(vfxHeight, db); // requests never pinned and past their window: closed, refunded
@@ -97,8 +99,42 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Where(a => !string.IsNullOrEmpty(a))
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
-            BtcAttestStore.SaveSignerSet(new AttestationSignerSetRow { Epoch = BtcAttestRules.EpochOf(vfxHeight), AtVfxHeight = vfxHeight, Addresses = addresses }, db);
+            // From SignerEndorsementHeight members that did not take part sit out (BtcSignerAttendance): judged before the
+            // seats are drawn, so a validator that signs keeps its chance of a seat.
+            List<string>? benched = null;
+            if (vfxHeight >= Globals.SignerEndorsementHeight)
+            {
+                benched = BtcSignerAttendance.Bench(BtcAttestRules.EpochOf(vfxHeight), addresses, db);
+                addresses = addresses.Except(benched, StringComparer.Ordinal).ToList();
+            }
+            if (vfxHeight >= Globals.SignerSetCapHeight && addresses.Count > BtcAttestRules.MaxSignerSet)
+                addresses = DrawSeats(addresses, BtcAttestRules.MaxSignerSet, SeatSeed(vfxHeight));
+            BtcAttestStore.SaveSignerSet(new AttestationSignerSetRow { Epoch = BtcAttestRules.EpochOf(vfxHeight), AtVfxHeight = vfxHeight, Addresses = addresses, Benched = benched }, db);
         }
+
+        /// <summary>
+        /// What an epoch's seats are drawn by when more validators are eligible than the set holds: the chain's VRF mix as
+        /// the block before the epoch left it (a producer can withhold its block but not choose that value), or the block's
+        /// hash where the chain has no mix. Not known until that block, two days after every eligible stake was locked, so
+        /// keys made to score well in an epoch cannot be funded and aged for it in time.
+        /// </summary>
+        internal static string SeatSeed(long vfxHeight)
+        {
+            var before = BlockchainData.GetBlockByHeight(vfxHeight - 1);
+            return before?.VrfMix ?? before?.Hash ?? "";
+        }
+
+        /// <summary>
+        /// <paramref name="seats"/> of <paramref name="eligible"/>, each ranked by SHA-256 of the seed and its address, the
+        /// lowest taken; returned in address order. The same on every node; every eligible validator has the same chance.
+        /// </summary>
+        internal static List<string> DrawSeats(IReadOnlyCollection<string> eligible, int seats, string seed) =>
+            eligible
+                .OrderBy(a => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(seed + "|" + a))), StringComparer.Ordinal)
+                .ThenBy(a => a, StringComparer.Ordinal)
+                .Take(seats)
+                .OrderBy(a => a, StringComparer.Ordinal)
+                .ToList();
 
         /// <summary>
         /// Registers a newly created vault's deposit script so its Bitcoin is watched. Called when a contract creation
@@ -166,7 +202,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (!BtcReport.TryParse(tx?.Data, out var report, out var parseReason) || report == null)
                 return BtcReportOutcome.Fail(parseReason ?? "the Bitcoin report does not parse");
-            var outcome = BtcReportVerifier.Verify(report, vfxHeight, db);
+            var outcome = BtcReportVerifier.Verify(report, vfxHeight, tx!.Timestamp, db);
             if (!outcome.Ok)
             {
                 ErrorLogUtility.LogError($"Bitcoin report {tx!.Hash} at block {vfxHeight} was not applied: {outcome.Error}", "BtcAttestApply.ApplyReport()");
@@ -224,6 +260,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         Outpoint = effect.Outpoint, SmartContractUID = effect.SmartContractUID, ValueSats = effect.Sats,
                         PinnedToRef = existing?.PinnedToRef, AlsoPinnedTo = existing?.AlsoPinnedTo?.ToList(),
                         CreatedInHeight = effect.BitcoinHeight, IsCoinbase = effect.IsCoinbase, ScriptHex = effect.ScriptHex,
+                        CreditedAtVfxHeight = vfxHeight >= Globals.DepositMaturityHeight ? vfxHeight : 0,
+                        VaultMade = outcome.Effects.Any(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID),
                     };
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db);
@@ -252,6 +290,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             BtcAttestStore.SaveMeta(meta, db);
             // The coins have moved: settle what Bitcoin now shows, void what can no longer confirm, pin what was waiting.
+            BtcSignerAttendance.OnMined(report, outcome.ReportHash!, vfxHeight, db);
             BtcWithdrawals.OnCoinsChanged(outcome.Effects, tx!, vfxHeight, db);
             return outcome;
         }
@@ -266,7 +305,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (!BtcReport.TryParse(tx?.Data, out var report, out var parseReason) || report == null)
                 return BtcReportOutcome.Fail(parseReason ?? "the Bitcoin rewind does not parse");
-            var outcome = BtcReportVerifier.VerifyRewind(report, vfxHeight, db);
+            var outcome = BtcReportVerifier.VerifyRewind(report, vfxHeight, tx!.Timestamp, db);
             if (!outcome.Ok)
             {
                 ErrorLogUtility.LogError($"Bitcoin rewind {tx!.Hash} at block {vfxHeight} was not applied: {outcome.Error}", "BtcAttestApply.ApplyRewind()");
@@ -279,6 +318,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // The events first, while the state still shows what they did.
             BtcWithdrawals.OnRewind(to, tx!, vfxHeight, db);
+            BtcSignerAttendance.OnMined(report, outcome.ReportHash!, vfxHeight, db);
 
             foreach (var (height, header) in outcome.NewHeaders)
                 BtcAttestStore.SaveHeader(height, header, vfxHeight, db);
@@ -309,6 +349,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
+            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade,
         };
     }
 }

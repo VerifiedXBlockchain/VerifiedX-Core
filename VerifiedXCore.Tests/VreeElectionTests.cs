@@ -21,7 +21,7 @@ namespace VerifiedXCore.Tests
     /// signatures and the real record store; one process stands in for many nodes through the seams of VreeService.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class VreeElectionTests : IDisposable
+    public partial class VreeElectionTests : IDisposable
     {
         private const long SeedHeight = 1_000;
         private const long H = 20_000;
@@ -39,6 +39,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorCertEnforce = Globals.CertEnforceHeight;
         private readonly long _priorSeedHeight = Globals.VrfSeedHeight;
         private readonly long _priorActivation = Globals.VreeActivationHeight;
+        private readonly long _priorRungReplace = Globals.VreeRungReplaceHeight;
         private readonly string _priorChainRef = BlockchainData.ChainRef;
         private readonly Func<long, string?> _priorHashAt = VrfSeed.BlockHashAt;
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
@@ -107,6 +108,7 @@ namespace VerifiedXCore.Tests
             Globals.CertEnforceHeight = _priorCertEnforce;
             Globals.VrfSeedHeight = _priorSeedHeight;
             Globals.VreeActivationHeight = _priorActivation;
+            Globals.VreeRungReplaceHeight = _priorRungReplace;
             Globals.BlockCasters = _priorBag;
             BlockchainData.ChainRef = _priorChainRef;
             VrfSeed.BlockHashAt = _priorHashAt;
@@ -854,6 +856,42 @@ namespace VerifiedXCore.Tests
 
             Assert.False(await BlockValidatorService.ValidateBlock(block, false));
             Assert.Equal("BlockValidatorService.ValidateBlock()-10", StepsSince(since).LastOrDefault()); // the rebuilt hash covers the merkle root
+
+            CasterMembershipStore.InvalidateCache();
+            Assert.Equal(rung0.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+            Assert.Equal(rung0.Casters.Select(c => c.Address).OrderBy(a => a, StringComparer.Ordinal),
+                Globals.BlockCasters.Select(p => p.ValidatorAddress!).OrderBy(a => a, StringComparer.Ordinal));
+            Assert.True(Globals.IsBlockCaster);
+        }
+
+        /// <summary>
+        /// The same when the block is valid and only its write to the store fails: it is refused at the write, and the
+        /// sibling and the caster set are put back. The undo was dropped before the write, so the block's committee stayed.
+        /// </summary>
+        [Fact]
+        public async Task ABlockWhoseWriteFailsAfterItsRecordReplacedASibling_PutsTheSiblingAndTheCasterSetBack()
+        {
+            var rung0 = Ratified(0);
+            Assert.True(CasterMembershipStore.TryAppend(rung0, out _));
+            StallAt(H, 700);
+            var rung3 = Ratified(3);
+            var outgoing = rung0.Casters.First(c => rung3.Casters.All(z => z.Address != c.Address)).Address;
+            Globals.ValidatorAddress = outgoing;
+            Globals.IsBlockCaster = true;
+
+            var height = Globals.LastBlock.Height + 1;
+            var reward = new Transaction
+            {
+                FromAddress = "Coinbase_BlkRwd", ToAddress = _electors[11].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
+            };
+            reward.Build();
+            var block = ProducedBlock(_electors[11], Members(rung3).Take(3), rung3, transactions: new List<Transaction> { reward });
+            var since = DateTime.UtcNow;
+            BlockchainData.FailBlockInsertForTests = () => true;
+            try { Assert.False(await BlockValidatorService.ValidateBlock(block, false)); }
+            finally { BlockchainData.FailBlockInsertForTests = null; }
+            Assert.Equal(new[] { "BlockValidatorService.ValidateBlock()-14" }, StepsSince(since)); // refused at the write, every check passed
 
             CasterMembershipStore.InvalidateCache();
             Assert.Equal(rung0.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
@@ -2170,6 +2208,80 @@ namespace VerifiedXCore.Tests
             Assert.Equal(12, status.ReachSet);
             Assert.Equal(12, status.AckCount);
             Assert.Null(status.StandDown);
+        }
+
+        /// <summary>
+        /// A certificate kept as received can carry padding: entries from made-up keys after the committee's own. A probe
+        /// carrying more than validators take is refused by every one of them as oversized, and the caster would stand down
+        /// with the validators all reachable. The probe carries the entries that count instead; the stored block is unchanged.
+        /// </summary>
+        [Fact]
+        public async Task APaddedCertificate_IsProbedWithTheEntriesThatCount_AndEveryValidatorAcknowledges()
+        {
+            var tip = CertifiedTipOf(_committee, H, 5);
+            var stored = tip.ConsensusCertificate!;
+            var msg = ConsensusMessageFormatter.FormatAttestationV1(tip.Height, tip.Hash, tip.Validator, tip.PrevHash);
+            for (var i = 0; i < 20; i++)
+            {
+                var madeUp = new PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(madeUp.publicKey().toString()).ToLowerInvariant();
+                stored.Attestations.Add(new CasterAttestation { CasterAddress = AccountData.GetHumanAddress(pub), Signature = SignatureService.CreateSignature(msg, madeUp, pub) });
+            }
+            Assert.Equal(23, stored.Attestations.Count);
+
+            var carried = new List<int>();
+            RouteProbes();
+            var answer = VreeService.HttpPost;
+            VreeService.HttpPost = (ip, path, json) =>
+            {
+                lock (carried) carried.Add(JsonConvert.DeserializeObject<VreeProbe>(json)!.Certificate!.Attestations.Count);
+                return answer(ip, path, json);
+            };
+            Globals.IsBlockCaster = true;
+            await VreeService.ProbeOnceAsync(tip, CommitteeSet(), _committee[0].Address, TimeUtil.GetTime());
+
+            Assert.Equal(12, VreeService.Status().AckCount);
+            Assert.All(carried, n => Assert.Equal(3, n));                         // the committee's three, not the padding
+            Assert.Equal(23, tip.ConsensusCertificate!.Attestations.Count);        // the block keeps what it holds
+        }
+
+        /// <summary>
+        /// Before the certificate check is bounded, a member's entry counts when its signature verifies, wherever it stands:
+        /// a stored certificate can name each member first with a signature that does not verify and then with its own. The
+        /// probe carries those later entries, as the block was counted, and every validator acknowledges.
+        /// </summary>
+        [Fact]
+        public async Task APaddedCertificate_WhoseMembersSignLaterInIt_IsProbedWithTheirSignatures_BeforeTheCheckIsBounded()
+        {
+            Assert.True(H < Globals.CertificateCheckBoundHeight);
+            var tip = CertifiedTipOf(_committee, H, 5);
+            var stored = tip.ConsensusCertificate!;
+            var msg = ConsensusMessageFormatter.FormatAttestationV1(tip.Height, tip.Hash, tip.Validator, tip.PrevHash);
+            var badFirst = new List<CasterAttestation>();
+            for (var i = 0; i < 7; i++)
+                foreach (var signed in stored.Attestations)
+                {
+                    var madeUp = new PrivateKey("secp256k1");
+                    var pub = "04" + Convert.ToHexString(madeUp.publicKey().toString()).ToLowerInvariant();
+                    badFirst.Add(new CasterAttestation { CasterAddress = signed.CasterAddress, Signature = SignatureService.CreateSignature(msg, madeUp, pub) });
+                }
+            stored.Attestations.InsertRange(0, badFirst);
+            Assert.Equal(24, stored.Attestations.Count);
+            Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(tip));     // the block's verifier counts the later entries
+
+            var carried = new List<int>();
+            RouteProbes();
+            var answer = VreeService.HttpPost;
+            VreeService.HttpPost = (ip, path, json) =>
+            {
+                lock (carried) carried.Add(JsonConvert.DeserializeObject<VreeProbe>(json)!.Certificate!.Attestations.Count);
+                return answer(ip, path, json);
+            };
+            Globals.IsBlockCaster = true;
+            await VreeService.ProbeOnceAsync(tip, CommitteeSet(), _committee[0].Address, TimeUtil.GetTime());
+
+            Assert.Equal(12, VreeService.Status().AckCount);
+            Assert.All(carried, n => Assert.Equal(3, n));
         }
 
         [Fact]

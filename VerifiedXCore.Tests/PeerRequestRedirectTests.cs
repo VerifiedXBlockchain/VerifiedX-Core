@@ -81,6 +81,7 @@ namespace VerifiedXCore.Tests
             Globals.ValAPIPort = _peer.Port;
             Globals.Port = _peer.Port;
             Globals.HttpClientFactory = StartupClients();
+            NetworkValidator.LivenessDialsLocalAddressesForTests = true; // the peer listens on this machine
             AttestationGuard.ResetForTests();
         }
 
@@ -89,6 +90,7 @@ namespace VerifiedXCore.Tests
             foreach (var host in _hosts) { try { host.Dispose(); } catch { } }
             _peer.Dispose();
             _elsewhere.Dispose();
+            NetworkValidator.LivenessDialsLocalAddressesForTests = false;
             AttestationGuard.ResetForTests();
             Globals.ReleaseSignerAddresses = _priorSigners;
             Globals.GitHubLatestReleaseAssetsDict.Clear();
@@ -253,6 +255,27 @@ namespace VerifiedXCore.Tests
             Assert.Null(await VreeService.HttpGet("127.0.0.1", "Health"));
 
             await AssertThePeerWasAskedAndNothingWentElsewhere();
+        }
+
+        /// <summary>
+        /// A client made by the node's factory has the node's own limit for a request. With the HTTP library's default a
+        /// call site that set no limit waited 100 seconds for a node or a service that took the request and did not answer.
+        /// A call site that sets its own limit keeps it.
+        /// </summary>
+        [Fact]
+        public void AClientFromTheFactory_HasTheNodesLimitForARequest_UnlessItsCallSiteSetsAnother()
+        {
+            Assert.Equal(TimeSpan.FromSeconds(30), NodeHttp.FactoryClientTimeout);
+            var factory = StartupClients();
+            using var plain = factory.CreateClient();
+            using var outside = factory.CreateClient(NodeHttp.OutsideService);
+            Assert.Equal(NodeHttp.FactoryClientTimeout, plain.Timeout);
+            Assert.Equal(NodeHttp.FactoryClientTimeout, outside.Timeout);
+
+            outside.Timeout = TimeSpan.FromMinutes(10);                                // as the release download does
+            Assert.Equal(TimeSpan.FromMinutes(10), outside.Timeout);
+            using var next = factory.CreateClient(NodeHttp.OutsideService);
+            Assert.Equal(NodeHttp.FactoryClientTimeout, next.Timeout);                 // and the next client is not left with it
         }
 
         [Fact]

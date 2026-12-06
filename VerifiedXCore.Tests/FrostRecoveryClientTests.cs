@@ -198,6 +198,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal(FrostKeyBackupService.MaxUnboundItemsPerAnswer, kept.Count(i => i.SmartContractUID.StartsWith("made-up-")));
         }
 
+        [Fact]
+        public async Task An_answer_carrying_every_backup_a_peer_keeps_before_their_vaults_exist_is_read_in_full()
+        {
+            // A peer keeps this many of an owner's backups under ids that name no contract yet; the owner gets them all back.
+            var most = VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace;
+            var items = Enumerable.Range(0, most).Select(i => (object)new { SmartContractUID = "ceremony-" + i, EncryptedBlob = "blob" + i, PlaintextHash = "", Version = 1 }).ToList();
+            var answer = JsonConvert.SerializeObject(new { Success = true, Backups = items });
+
+            var read = (await FrostKeyBackupService.ReadRecoveryAnswerAsync(new MemoryStream(Encoding.UTF8.GetBytes(answer)), default, _ => false))!;
+
+            Assert.True(read.Complete);
+            Assert.Equal(Enumerable.Range(0, most).Select(i => "ceremony-" + i), read.Items.Select(i => i.SmartContractUID));
+        }
+
         private static string AnswerOf(int contracts) => "{\"Success\":true,\"Backups\":[" + string.Join(",", Enumerable.Range(0, contracts).Select(i =>
             JsonConvert.SerializeObject(new { SmartContractUID = "sc-" + i, EncryptedBlob = new string('e', 16 * 1024), PlaintextHash = "", Version = 1 }))) + "]}";
 
@@ -240,7 +254,7 @@ namespace VerifiedXCore.Tests
             var source = File.ReadAllText(Path.Combine(RepoRoot(), "VerifiedXCore", "Bitcoin", "Services", "FrostKeyBackupService.cs"));
             var loop = source.IndexOf("await Task.WhenAll(peers.Select(async validator =>", StringComparison.Ordinal);
             Assert.True(loop > 0);
-            Assert.InRange(source.IndexOf("SignedRecoveryRequest(validatorAddress)", loop, StringComparison.Ordinal) - loop, 1, 400);
+            Assert.InRange(source.IndexOf("SignedRecoveryRequest(validatorAddress, validator.ValidatorAddress)", loop, StringComparison.Ordinal) - loop, 1, 400);
         }
 
         private static string RepoRoot([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>

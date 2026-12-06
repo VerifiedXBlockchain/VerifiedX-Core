@@ -33,6 +33,7 @@ namespace VerifiedXCore.Tests
 
         public FrostRound2BridgeExitStateTests()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = true; // the rules behind the refusal of unwatched vaults
             _tempRoot = Path.Combine(Path.GetTempPath(), $"r2exit_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
@@ -52,6 +53,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            FrostSigningAuthorization.UnwatchedVaultsSignedForTests = false;
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
             Globals.FrostFFIAvailable = _priorLibrary;

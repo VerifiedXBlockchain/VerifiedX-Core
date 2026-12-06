@@ -142,7 +142,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     OwnerAddress = ownerAddress,
                     Status = CeremonyStatus.Initiated,
                     InitiatedTimestamp = currentTime,
-                    RequiredThreshold = 51,
+                    RequiredThreshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false),
                     ProgressPercentage = 0,
                     CurrentRound = 0
                 };
@@ -506,7 +506,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 return JsonConvert.SerializeObject(new
                 {
                     Success = ok,
-                    Message = ok ? $"Exit transaction sent{(stopped ? ", and this node has stopped validating" : "")}. The stake unlocks {VerifiedXCore.Services.ValidatorBond.ExitWaitBlocks} blocks after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults, keep its node and key shares: their withdrawals still need its signature." : message,
+                    Message = ok ? $"Exit transaction sent{(stopped ? ", and this node has stopped validating" : "")}. The stake unlocks {VerifiedXCore.Services.ValidatorBond.ExitWaitBlocks} blocks after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults that hold coins, keep its node running with its key shares: it keeps signing for them, and their withdrawals still need its signature." : message,
                     ExitTxHash = ok ? message : null,
                     Bond = VerifiedXCore.Services.ValidatorBond.Describe(address.Trim()),
                 });
@@ -578,7 +578,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     OwnerAddress = ownerAddress,
                     Status = CeremonyStatus.Initiated,
                     InitiatedTimestamp = currentTime,
-                    RequiredThreshold = 51,
+                    RequiredThreshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: forcePublic ? false : Globals.UseS3C),
                     ProgressPercentage = 0,
                     CurrentRound = 0,
                     // S3C §7.1: global config sets the default; companion creation forces public.
@@ -1193,10 +1193,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// Get MPC-generated deposit address for a vBTC V2 contract
         /// </summary>
         /// <param name="scUID">Smart contract UID</param>
+        /// <param name="expectedOwner">Optional: the owner the vault must have; the address is refused if it has another.</param>
         /// <returns>Deposit address and MPC public key data</returns>
         [HttpGet("GetMPCDepositAddress/{scUID}")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
-        public async Task<string> GetMPCDepositAddress(string scUID)
+        public async Task<string> GetMPCDepositAddress(string scUID, string? expectedOwner = null)
         {
             try
             {
@@ -1228,6 +1229,28 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 }
 
+                // The vault on chain must be the one this node's record of the UID describes: the key it was created with,
+                // and, for a vault this wallet created itself, its owner (a holder's record names the minter, and the vault
+                // may have changed hands since). A caller may also name the owner it expects. Otherwise no address is given.
+                var localRecord = VBTCContractV2.GetContract(scUID);
+                var notThisWalletsVault = localRecord != null
+                    && ((!string.IsNullOrEmpty(localRecord.FrostGroupPublicKey) && !string.Equals(vault.Feature.FrostGroupPublicKey, localRecord.FrostGroupPublicKey, StringComparison.OrdinalIgnoreCase))
+                        || (localRecord.CreateTxHash != null && !Services.VBTCChainView.IsVaultOf(vault, localRecord)));
+                var notExpectedOwner = !string.IsNullOrEmpty(expectedOwner) && !string.Equals(vault.OwnerAddress, expectedOwner, StringComparison.Ordinal);
+                if (notThisWalletsVault || notExpectedOwner)
+                {
+                    return JsonConvert.SerializeObject(new
+                    {
+                        Success = false,
+                        NotTheExpectedVault = true,
+                        Message = notThisWalletsVault
+                            ? "DO NOT DEPOSIT: the vault on chain under this UID does not match this node's record of it (its owner or its key differs)."
+                            : "DO NOT DEPOSIT: the vault on chain under this UID has a different owner than expected.",
+                        SmartContractUID = scUID,
+                        OwnerAddress = vault.OwnerAddress
+                    });
+                }
+
                 // Bitcoin sent to a frozen vault is never credited; a caller about to deposit must be told.
                 var depositKind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID);
                 return JsonConvert.SerializeObject(new
@@ -1246,7 +1269,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     FrostGroupPublicKey = (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(scUID) is { } currentKey
                         ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(currentKey) : vault.Feature.FrostGroupPublicKey) ?? string.Empty,
                     RequiredThreshold = vault.Feature.RequiredThreshold,
-                    DKGProof = vault.Feature.DKGProof ?? string.Empty
+                    DKGProof = vault.Feature.DKGProof ?? string.Empty,
+                    // Who the vault belongs to, and whether this answer compared it: true only when the caller named the
+                    // owner it expects or this wallet created a vault under the UID (a holder's record checks only the key).
+                    // A caller depositing for a given owner compares OwnerAddress when it is false.
+                    OwnerAddress = vault.OwnerAddress,
+                    OwnerChecked = !string.IsNullOrEmpty(expectedOwner) || localRecord?.CreateTxHash != null
                 });
             }
             catch (Exception ex)
@@ -2346,6 +2374,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (attestedAnswer != null)
                     return JsonConvert.SerializeObject(attestedAnswer);
 
+                // A vault the chain does not watch: its signers refuse every withdrawal of it, so nothing is built for one.
+                if (FROST.FrostSigningAuthorization.UnwatchedVaultRefusal(payload.SmartContractUID) is { } unwatched)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = unwatched });
+
                 // Look up withdrawal request to return details for confirmation. Contract-scoped:
                 // a multi-contract request has one row per vault under this hash, and this prepares
                 // the ceremony for one of them.
@@ -3180,6 +3212,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 _pendingRawVbtcTxs[tx.Hash] = tx;
 
+                var requestedSats = (long)(payload.Amount * VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.SatsPerBtc);
+                var expectedPayoutSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedPayoutSats(payload.SmartContractUID, requestedSats, Services.VBTCService.NextBlockHeight);
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
@@ -3191,6 +3225,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     TransactionType = tx.TransactionType.ToString(),
                     // What is being signed: a wallet rebuilds the hash from these fields and shows the user the Data.
                     Data = tx.Data,
+                    // What the vault would pay this request as it stands now, before the Bitcoin fee: less than the
+                    // amount while the vault holds less Bitcoin than its holders are owed. The request is debited in
+                    // full. The rest is recorded as owed to the requester and comes back as vBTC only if the vault
+                    // later holds more than it owes, no sooner than the payment is buried on Bitcoin.
+                    AmountSats = requestedSats,
+                    ExpectedPayoutSats = expectedPayoutSats,
+                    OwedBackSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedReturnSats(requestedSats, expectedPayoutSats, Services.VBTCService.NextBlockHeight),
+                    OwedBackPaidOnlyFromSurplus = true,
+                    OwedBackNoSoonerThanBitcoinBlocks = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.ShareReturnBlocks,
                     Message = "Sign the Hash field and submit via SendRawRequestWithdrawalTx."
                 });
             }
@@ -3336,6 +3379,18 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Function = isMultiShape ? Services.VBTCService.MultiWithdrawalFunction : "VBTCWithdrawalRequest()",
                     IsMultiContract = isMultiShape,
                     Allocations = allocations,
+                    // What each vault would pay its part as it stands now, before the Bitcoin fee: less than the part
+                    // while that vault holds less Bitcoin than its holders are owed. Each part is debited in full. The
+                    // rest is recorded as owed to the requester and comes back as vBTC only if that vault later holds
+                    // more than it owes, no sooner than the payment is buried on Bitcoin.
+                    ExpectedPayouts = allocations.Select(a =>
+                    {
+                        var partSats = (long)(a.Amount * VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.SatsPerBtc);
+                        var payoutSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedPayoutSats(a.SCUID, partSats, Services.VBTCService.NextBlockHeight);
+                        return new { a.SCUID, AmountSats = partSats, ExpectedPayoutSats = payoutSats, OwedBackSats = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExpectedReturnSats(partSats, payoutSats, Services.VBTCService.NextBlockHeight) };
+                    }).ToList(),
+                    OwedBackPaidOnlyFromSurplus = true,
+                    OwedBackNoSoonerThanBitcoinBlocks = VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.ShareReturnBlocks,
                     // Each allocated vault is paid out by its OWN Bitcoin transaction, so FeeRate is
                     // charged once per entry here — surfaced so the wallet can show the real cost.
                     BitcoinTransactions = allocations.Count,
@@ -3509,6 +3564,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var attestedAnswer = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.CompletionAnswer(payload.SmartContractUID, payload.WithdrawalRequestHash);
                 if (attestedAnswer != null)
                     return JsonConvert.SerializeObject(attestedAnswer);
+
+                // A vault the chain does not watch: its signers refuse every withdrawal of it, so nothing is built for one.
+                if (FROST.FrostSigningAuthorization.UnwatchedVaultRefusal(payload.SmartContractUID) is { } unwatched)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = unwatched });
 
                 // Reclaim: a tx that took back a withheld withdrawal's coins is completed only once it confirms —
                 // until then the withheld tx can still replace it, and a mined completion would stand unpaid.
@@ -3932,7 +3991,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (rawShortfall != null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = rawShortfall });
 
-                var threshold = 51; // Default base threshold for DKG ceremonies
+                var threshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false); // the percentage the ceremony is asked for
 
                 // Generate session ID and ceremony ID
                 var sessionId = Guid.NewGuid().ToString();
@@ -4049,7 +4108,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     OwnerAddress = payload.OwnerAddress,
                     Status = CeremonyStatus.Initiated,
                     InitiatedTimestamp = TimeUtil.GetTime(),
-                    RequiredThreshold = 51,
+                    RequiredThreshold = FrostDkgAttestation.CreationThresholdPercent(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight, isS3C: false),
                     ProgressPercentage = 0,
                     CurrentRound = 0
                 };
@@ -5461,8 +5520,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         #region Base Bridge Operations
 
         /// <summary>
-        /// Lock vBTC for bridging to Base. Creates a bridge lock record and optionally
-        /// triggers immediate relay to mint vBTC.b on Base Sepolia.
+        /// Lock vBTC for bridging to Base, the same way as the wallet route (/wallet/api/vbtc/bridge/toBase): this node
+        /// checks that the owner's derived Base address has ETH for gas before anything is broadcast, then broadcasts the
+        /// lock and, once it confirms, collects the validators' signatures and sends mintWithProof from that address.
         /// </summary>
         /// <param name="payload">Bridge lock request</param>
         /// <returns>Lock ID and status</returns>
@@ -5514,36 +5574,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 }
 
-                var lockId = Guid.NewGuid().ToString("N");
-                var amountSats = (long)(payload.Amount * 100_000_000M);
+                var bridge = await Services.UserBridgeMintService.ExecuteBridgeToBase(
+                    payload.SmartContractUID, payload.OwnerAddress, payload.Amount, payload.EvmDestination);
+                if (!bridge.Success)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = bridge.Message, LockId = bridge.LockId });
 
-                var txResult = await Services.VBTCService.CreateBridgeLockTx(
-                    payload.SmartContractUID,
-                    payload.OwnerAddress,
-                    payload.Amount,
-                    payload.EvmDestination,
-                    lockId);
-
-                if (!txResult.Success)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = txResult.TxHashOrError, LockId = lockId });
-
-                var vfxTxHash = txResult.TxHashOrError;
-
-                var lockRecord = new BridgeLockRecord
-                {
-                    LockId = lockId,
-                    SmartContractUID = payload.SmartContractUID,
-                    OwnerAddress = payload.OwnerAddress,
-                    Amount = payload.Amount,
-                    AmountSats = amountSats,
-                    EvmDestination = payload.EvmDestination,
-                    Status = BridgeLockStatus.Locked,
-                    CreatedAtUtc = TimeUtil.GetTime(),
-                    VfxLockTxHash = vfxTxHash,
-                    VfxLockConfirmedOnChain = false
-                };
-
-                if (!BridgeLockRecord.Save(lockRecord))
+                var lockId = bridge.LockId;
+                var vfxTxHash = bridge.VfxTxHash;
+                if (BridgeLockRecord.GetByLockId(lockId) == null)
                 {
                     return JsonConvert.SerializeObject(new
                     {
@@ -5553,15 +5591,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         VfxLockTxHash = vfxTxHash
                     });
                 }
+                var amountSats = (long)(payload.Amount * 100_000_000M);
 
                 LogUtility.Log($"[BaseBridge] VFX bridge lock broadcast. LockId: {lockId}, Tx: {vfxTxHash}, Amount: {payload.Amount} BTC, To: {payload.EvmDestination}",
                     "VBTCController.BridgeToBase");
-
-                string status;
-                if (VbtcBaseBridge.IsEnabled)
-                    status = "VFX lock broadcast. After the lock confirms on-chain, validators sign mint attestations and casters submit mintWithProof on Base.";
-                else
-                    status = "VFX lock broadcast. Configure BaseBridgeRpcUrl and BaseBridgeContract in config.txt for Base mint (VBTCb).";
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -5573,7 +5606,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Amount = payload.Amount,
                     AmountSats = amountSats,
                     EvmDestination = payload.EvmDestination,
-                    Status = status,
+                    Status = bridge.Message,
                     BridgeEnabled = VbtcBaseBridge.IsEnabled
                 });
             }

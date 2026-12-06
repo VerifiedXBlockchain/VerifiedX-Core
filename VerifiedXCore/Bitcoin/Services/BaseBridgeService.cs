@@ -139,9 +139,13 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>Tests only: answers in place of Base for an address's ETH balance.</summary>
+        internal static Func<string, Task<(bool Success, decimal BalanceEth, string Message)>>? EthBalanceForTests;
+
         /// <summary>Native ETH balance on Base (read-only).</summary>
         public static async Task<(bool Success, decimal BalanceEth, string Message)> GetEthBalanceAsync(string evmAddress)
         {
+            if (EthBalanceForTests != null) return await EthBalanceForTests(evmAddress);
             try
             {
                 if (!CanReadEth)

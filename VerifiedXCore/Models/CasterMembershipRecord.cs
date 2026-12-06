@@ -39,7 +39,10 @@ namespace VerifiedXCore.Models
         public string ChangedAddress { get; set; } = "";
 
         /// <summary>Signatures over the canonical payload from members of the PREVIOUS record's set
-        /// (for an election or a rotation: from the electorate, see <see cref="Services.VreeElection"/>).</summary>
+        /// (for an election or a rotation: from the electorate, see <see cref="Services.VreeElection"/>).
+        /// An election carries two thirds of the electorate's, so the list is bounded by the validator set, not by the
+        /// committee: with more than 96 electors a ratified election was refused as a request body.</summary>
+        [VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.Validators)]
         public List<RecordSignature> Signatures { get; set; } = new();
 
         // The fields below are read, and covered by the hash, only for the ChangeTypes of VreeElection.
@@ -54,6 +57,10 @@ namespace VerifiedXCore.Models
         public long LapseHeight { get; set; }
         /// <summary>MaintenanceHold: how long the hold lasts, in seconds (0 for every other record).</summary>
         public long HoldSeconds { get; set; }
+        /// <summary>An election rung of scheme 2: the ranked electors it passes over because its electors found them
+        /// unreachable, in rank order (empty for rung 0). Covered by the hash from scheme 2 only.</summary>
+        [VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.Validators)]
+        public List<string> Replaced { get; set; } = new();
     }
 
     /// <summary>One rotation signature: signer must be a member of the previous record's caster set.</summary>
@@ -74,6 +81,8 @@ namespace VerifiedXCore.Models
     public class MembershipRecordResponse
     {
         public long HeadSeq { get; set; } = -1;
+        /// <summary>Asked from before the genesis record, the whole history.</summary>
+        [VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.RecordHistory)]
         public List<CasterMembershipRecord> Records { get; set; } = new();
     }
 }

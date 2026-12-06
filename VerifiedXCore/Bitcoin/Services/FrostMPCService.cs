@@ -24,16 +24,29 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Tests only: the client the signing ceremony's requests go through.</summary>
         internal static HttpClient SigningHttpForTests { get => _httpClient; set => _httpClient = value; }
 
+        /// <summary>The longest one holder is waited for in a phase of a signing ceremony.</summary>
+        internal static TimeSpan SigningPeerDeadline = TimeSpan.FromSeconds(30);
+        /// <summary>
+        /// Once enough holders have answered a phase, how much longer the others get. A holder that takes a request and
+        /// does not answer it then costs a ceremony this, and no longer the whole of <see cref="SigningPeerDeadline"/>.
+        /// </summary>
+        internal static TimeSpan SigningGrace = TimeSpan.FromSeconds(3);
+        /// <summary>The longest one holder is waited for when it is asked again for a share it has not sent.</summary>
+        internal static TimeSpan SharePollDeadline = TimeSpan.FromSeconds(10);
+        /// <summary>
+        /// The deadline of the run this ceremony is part of (a transaction signed input after input), when its caller
+        /// set one: the ceremony stops waiting when it passes.
+        /// </summary>
+        internal static readonly AsyncLocal<CancellationToken> RunDeadline = new();
+
         /// <summary>
         /// Dedicated long-timeout HttpClient for DKG Round 2 share generation.
         /// FROST crypto with 85+ participants involves generating 84 secret shares per validator,
         /// which can take significant time. 90-second timeout accommodates this.
         /// </summary>
-        private static readonly HttpClient _ceremonyHttpClient = FrostPeerHttp.ForCeremonies(
-            TimeSpan.FromSeconds(90),
-            // An honest Round 2 output is a few hundred bytes per participant; a larger answer fails its sender, not its
-            // recipients (fifth review, round 13).
-            maxResponseBytes: 64L * 1024 * 1024);
+        // An honest Round 2 output is a few hundred bytes per participant; a larger answer fails its sender, not its
+        // recipients.
+        private static readonly HttpClient _ceremonyHttpClient = FrostPeerHttp.ForCeremonies(TimeSpan.FromSeconds(90));
 
         #region Validator Reachability
 
@@ -41,7 +54,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Dedicated short-timeout HttpClient for health check probes.
         /// Uses a 5-second timeout so we don't wait 30 seconds per offline validator.
         /// </summary>
-        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5));
+        private static readonly HttpClient _probeHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.ShortAnswerBytes);
+
+        /// <summary>The client a vault's pins are read through: a short request whose answer grows with the vault's signed withdrawals.</summary>
+        private static HttpClient _pinsHttpClient = FrostPeerHttp.ForShortRequests(TimeSpan.FromSeconds(5), FrostPeerHttp.PinsAnswerBytes);
+
+        /// <summary>Tests only: the client a vault's pins are read through.</summary>
+        internal static HttpClient PinsHttpForTests { get => _pinsHttpClient; set => _pinsHttpClient = value; }
 
         /// <summary>
         /// Probe all validators to find which ones are actually reachable on the FROST port.
@@ -135,26 +154,27 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (!InputValidationHelper.ValidateValidatorIPAddress(validator.IPAddress, out _))
                         return;
-                    var response = await _probeHttpClient.GetAsync($"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/pins/{Uri.EscapeDataString(scUID)}");
+                    var response = await _pinsHttpClient.GetAsync($"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/pins/{Uri.EscapeDataString(scUID)}");
                     if (!response.IsSuccessStatusCode)
                         return;
-                    var body = JObject.Parse(await response.Content.ReadAsStringAsync());
-                    if (body["Success"]?.ToObject<bool>() != true)
+                    // Read as the fields a pin has and nothing else: whatever more an answer holds is passed over, not kept.
+                    var body = JsonConvert.DeserializeObject<PinsAnswer>(await response.Content.ReadAsStringAsync());
+                    if (body?.Success != true)
                         return;
                     Interlocked.Increment(ref answered);
 
-                    foreach (var p in body["Pins"] as JArray ?? new JArray())
+                    foreach (var p in body.Pins ?? new List<PinAnswer?>())
                     {
-                        var wrh = p["WithdrawalRequestHash"]?.ToObject<string>() ?? "";
+                        var wrh = p?.WithdrawalRequestHash ?? "";
                         if (string.IsNullOrEmpty(wrh))
                             continue;
-                        var reclaimable = p["Reclaimable"]?.ToObject<bool>() == true;
-                        var outpoints = p["Outpoints"]?.ToObject<List<string>>() ?? new List<string>();
+                        var reclaimable = p!.Reclaimable == true;
+                        var outpoints = (p.Outpoints ?? new List<string?>()).Where(o => o != null).Select(o => o!).ToList();
                         merged.AddOrUpdate(wrh,
                             _ => new ContractPinView
                             {
                                 WithdrawalRequestHash = wrh,
-                                BtcTxId = p["BtcTxId"]?.ToObject<string>() ?? "",
+                                BtcTxId = p.BtcTxId ?? "",
                                 Outpoints = outpoints.Select(o => o.ToLowerInvariant()).ToHashSet(),
                                 Reclaimable = reclaimable
                             },
@@ -169,14 +189,31 @@ namespace VerifiedXCore.Bitcoin.Services
                             });
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Unreachable or older validator: it contributes nothing; its refusal (if any) surfaces at signing.
+                    // Unreachable or older validator, or an answer that could not be read: it contributes nothing; its
+                    // refusal (if any) surfaces at signing.
+                    LogUtility.Log($"[FROST MPC] Pins of {scUID} not read from {validator.ValidatorAddress}: {ex.Message}", "FrostMPCService.FetchContractPins");
                 }
             });
 
             await Task.WhenAll(tasks);
             return (answered > 0, merged.Values.ToList());
+        }
+
+        /// <summary>A validator's answer to a request for a vault's pins, as far as it is read.</summary>
+        private sealed class PinsAnswer
+        {
+            public bool? Success { get; set; }
+            public List<PinAnswer?>? Pins { get; set; }
+        }
+
+        private sealed class PinAnswer
+        {
+            public string? WithdrawalRequestHash { get; set; }
+            public string? BtcTxId { get; set; }
+            public List<string?>? Outpoints { get; set; }
+            public bool? Reclaimable { get; set; }
         }
 
         #endregion
@@ -370,18 +407,38 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// A request answered "busy" (503: the session's lock was held past the validator's wait) is asked again twice
         /// before the answer counts against the validator: requests anyone can send can hold that lock a while (fifth
-        /// review, round 16).
+        /// review, round 16). The tries share one deadline, the client's limit for a single request: a validator that
+        /// answered "busy" just inside that limit each time was otherwise waited for three times over, and one that stays
+        /// inside it is never the one left out.
         /// </summary>
-        private static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3)
+        internal static async Task<HttpResponseMessage> SendRetryingBusy(HttpClient client, Func<HttpRequestMessage> make, int tries = 3)
         {
+            using var deadline = new CancellationTokenSource(client.Timeout);
             for (var i = 1; ; i++)
             {
                 using var request = make();
-                var response = await client.SendAsync(request);
+                var response = await client.SendAsync(request, deadline.Token);
                 if (response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable || i >= tries) return response;
                 response.Dispose();
-                await Task.Delay(TimeSpan.FromSeconds(2));
+                await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
             }
+        }
+
+        /// <summary>
+        /// The hash of the public key package the holders of the vault's key attested when they made it, when the chain has
+        /// it: the vault still signs with the key it was created with, and that key's proof names the package. Null
+        /// otherwise (an older proof, or a vault that has moved to a later key, whose package this proof does not name).
+        /// </summary>
+        internal static string? AttestedPackageHash(string scUID)
+        {
+            try
+            {
+                var hash = FrostDkgAttestation.ParseProof(VBTCChainView.GetVault(scUID)?.Feature?.DKGProof)?.PublicKeyPackageHash;
+                if (string.IsNullOrEmpty(hash)) return null;
+                var current = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowsForVault(scUID).LastOrDefault(r => r.RetiredAtVfxHeight == 0);
+                return current != null && current.Generation != 0 ? null : hash;
+            }
+            catch { return null; }
         }
 
         /// <summary>The participants no share can be sealed to: no registered key, or one that does not derive the address.</summary>
@@ -447,7 +504,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         LogUtility.Log("[FROST MPC] Round 1 commitment check unavailable (native library); continuing without it.", "FrostMPCService.RunDkgAttempt");
                     else
                         foreach (var address in invalid)
-                            attempt.Failed[address] = "invalid Round 1 commitment (proof of knowledge)";
+                            attempt.Failed[address] = "invalid Round 1 commitment (its form or its proof of knowledge)";
                 }
                 if (attempt.Failed.Count > 0)
                 {
@@ -470,7 +527,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Results: every participant must have finished with the same key and attested it.
                 progressCallback?.Invoke(3, 85);
-                attempt.Result = await AggregateDKGResult(sessionId, contractUid, validators, threshold, leaderAddress, attempt.Failed, rekeyOf);
+                attempt.Result = await AggregateDKGResult(sessionId, contractUid, validators, threshold, leaderAddress, attempt.Failed, rekeyOf,
+                    requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments);
                 if (attempt.Result == null)
                     await AbortDkgAttempt(sessionId, leaderAddress, validators, preSignedAuth);
                 if (attempt.Result == null)
@@ -923,15 +981,23 @@ namespace VerifiedXCore.Bitcoin.Services
         /// key and to have returned a valid attestation (NEW-26 consensus); participants that did not finish, report a
         /// different key than the majority, or attest invalidly are added to <paramref name="failed"/> and no result is
         /// returned. The Taproot address must be the group key's (FrostDkgAttestation.DeriveTaprootAddress).
+        ///
+        /// Where the vault's creation must show that its participants hold the key (<paramref name="requirePossession"/>:
+        /// FrostDkgAttestation.PossessionRequiredAtTip), each participant's possession proof is checked as it is collected,
+        /// the way block validation will check it: a participant that returned none, one that does not verify for this
+        /// vault, or one for another constant term than its own Round 1 commitment's is added to
+        /// <paramref name="failed"/>. Stored unchecked, one such proof failed the vault's creation with nobody named.
         /// </summary>
-        private static async Task<FrostDKGResult?> AggregateDKGResult(
+        internal static async Task<FrostDKGResult?> AggregateDKGResult(
             string sessionId,
             string contractUid,
             List<VBTCValidator> validators,
             int threshold,
             string leaderAddress,
             Dictionary<string, string> failed,
-            string? rekeyOf = null)
+            string? rekeyOf = null,
+            bool requirePossession = false,
+            IReadOnlyDictionary<string, string>? round1Commitments = null)
         {
             LogUtility.Log($"[FROST MPC] Collecting DKG results from {validators.Count} validators...", "FrostMPCService.AggregateDKGResult");
 
@@ -988,6 +1054,17 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var r in results.Where(r => !failed.ContainsKey(r.Key) && r.Value.KeyPackageHash != keyPackageHashOfAll))
                 failed[r.Key] = "finished with a different public key package (it was given other commitments)";
 
+            // A possession proof is judged per participant, against the key the majority finished with. Where the
+            // creation needs none, a proof that does not hold is left out, as a missing one is.
+            foreach (var v in validators.Where(v => !failed.ContainsKey(v.ValidatorAddress)))
+            {
+                var refusal = PossessionProofRefusal(possession.TryGetValue(v.ValidatorAddress, out var held) ? held : null, contractUid, leaderAddress, groupPublicKey,
+                    round1Commitments != null && round1Commitments.TryGetValue(v.ValidatorAddress, out var commitment) ? commitment : null);
+                if (refusal == null) continue;
+                possession.TryRemove(v.ValidatorAddress, out _);
+                if (requirePossession) failed[v.ValidatorAddress] = refusal;
+            }
+
             // NEW-26: the address must be the group key's Taproot address (consensus derives it the same way).
             try
             {
@@ -1027,6 +1104,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // participants hold the key (consensus asks it of an S3C vault; rounds 11-12). A re-key's proof needs none.
             var round1Proofs = rekeyOf == null && participants.All(p => possession.ContainsKey(p))
                 ? participants.ToDictionary(p => p, p => possession[p], StringComparer.Ordinal) : null;
+            // Every proof holds on its own; together they must be the group key's, as block validation will ask.
+            if (requirePossession && FrostDkgAttestation.KeyPossessionRefusal(new FrostDkgAttestation.Proof { Round1Proofs = round1Proofs }, participants, groupPublicKey, contractUid, leaderAddress) is { } possessionRefusal)
+            {
+                ErrorLogUtility.LogError($"FROST DKG: the participants' possession proofs for {contractUid} do not stand together: {possessionRefusal}", "FrostMPCService.AggregateDKGResult");
+                return null;
+            }
             var dkgProof = FrostDkgAttestation.BuildProof(contractUid, groupPublicKey, taprootAddress, leaderAddress, signingThreshold, participants, attestations, keyPackageHashOfAll, round1Proofs);
             LogUtility.Log($"[FROST MPC] DKG aggregation complete. GroupPubKey: {groupPublicKey.Substring(0, 16)}..., Address: {taprootAddress}",
                 "FrostMPCService.AggregateDKGResult");
@@ -1042,6 +1125,25 @@ namespace VerifiedXCore.Bitcoin.Services
                 ParticipantAddresses = validators.Select(v => v.ValidatorAddress).ToList(),
                 Threshold = threshold
             };
+        }
+
+        /// <summary>
+        /// Why one participant's possession proof does not stand for this vault, or null: it is there, its signature is its
+        /// constant term's over this vault's possession message, and the term is the first coefficient of the Round 1
+        /// commitment the participant gave this ceremony (when the coordinator holds it).
+        /// </summary>
+        internal static string? PossessionProofRefusal(FrostDkgAttestation.Round1Proof? proof, string contractUid, string owner, string groupPublicKey, string? round1Commitment)
+        {
+            if (proof == null)
+                return "returned no proof that it holds its part of the key";
+            if (!FrostDkgAttestation.PossessionProofHolds(proof, contractUid, owner, groupPublicKey))
+                return "returned a proof of holding its part of the key that does not verify for this vault";
+            if (round1Commitment == null) return null;
+            string? term = null;
+            // The commitment is a participant's own text: read within the bounds a package is held to.
+            try { term = (VerifiedXCore.Utilities.BoundedJson.Parse(round1Commitment, FrostRequestBodyLimits.PackageShape)["commitment"] as JArray)?[0]?.Value<string>(); } catch { }
+            return string.Equals(term, proof.ConstantTerm, StringComparison.OrdinalIgnoreCase) ? null
+                : "returned a proof of holding a key part that is not the one its Round 1 commitment names";
         }
 
         #endregion
@@ -1070,6 +1172,56 @@ namespace VerifiedXCore.Bitcoin.Services
             int inputIndex = 0,
             FrostSigningTxContext? txContext = null)
         {
+            var slow = new List<string>();
+            var unreadable = new List<string>();
+            var outcome = await CoordinateSigningCeremony(messageHash, scUID, validators, threshold, ceremonyId, coordinatorAddress, withdrawalRequestHash, preSignedAuth, inputIndex, txContext, slow, unreadable);
+            outcome.SlowHolders = slow.Distinct(StringComparer.Ordinal).ToList();
+            outcome.UnreadableCommitmentHolders = unreadable.Distinct(StringComparer.Ordinal).ToList();
+            return outcome;
+        }
+
+        /// <summary>Where a holder ranks for Round 2 in a session: by the session id and its address, the same on every look.</summary>
+        internal static string SigningRank(string sessionId, string address) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(sessionId + "|" + address)));
+
+        /// <summary>
+        /// How many holders' answers let a phase go on without waiting for the rest. For a key the chain holds a row
+        /// for: the ceremony's count, and never fewer than the key signs with (a share set smaller than that cannot be
+        /// aggregated). For any other key every holder asked is waited for, as before.
+        /// </summary>
+        internal static int EnoughToGoOn(string scUID, int asked, int requiredCount)
+        {
+            var key = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID);
+            return key == null ? asked : Math.Min(asked, Math.Max(requiredCount, VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key)));
+        }
+
+        /// <summary>
+        /// How many holders a ceremony needs in every phase. For a key the chain holds a row for: as many as the key
+        /// signs with, whatever share of the holders asked the ceremony was given (fewer cannot sign, and the others
+        /// are not needed). For any other key, and for a row that names no such number, the given share of the holders
+        /// asked, as before.
+        /// </summary>
+        internal static int RequiredCount(string scUID, int asked, int threshold)
+        {
+            var key = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID);
+            var signsWith = key == null ? 0 : VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(key);
+            return signsWith > 0 ? signsWith : GetRequiredValidatorCount(asked, threshold);
+        }
+
+        private static async Task<FrostCeremonyOutcome> CoordinateSigningCeremony(
+            string messageHash,
+            string scUID,
+            List<VBTCValidator> validators,
+            int threshold,
+            string? ceremonyId,
+            string? coordinatorAddress,
+            string? withdrawalRequestHash,
+            PreSignedLeaderAuth? preSignedAuth,
+            int inputIndex,
+            FrostSigningTxContext? txContext,
+            List<string> slow,
+            List<string> unreadableSoFar)
+        {
             if (!FrostLibraryGate.Ready)
                 return new FrostCeremonyOutcome { FailureCode = FrostCeremonyFailureCode.LibraryUnavailable, Detail = FrostLibraryGate.Unavailable, InputIndex = inputIndex };
 
@@ -1097,16 +1249,40 @@ namespace VerifiedXCore.Bitcoin.Services
                     : !string.IsNullOrEmpty(Globals.ValidatorAddress) ? Globals.ValidatorAddress
                     : validators.First().ValidatorAddress;
 
-                var requiredCount = GetRequiredValidatorCount(validators.Count, threshold);
+                var requiredCount = RequiredCount(scUID, validators.Count, threshold);
+
+                // Fewer holders than the key signs with cannot sign, whatever share of them the ceremony was given:
+                // nothing is sent, so no holder opens a session or makes a nonce for a ceremony that cannot end.
+                if (validators.Count < requiredCount)
+                {
+                    LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=start — not started: {validators.Count} holder(s) to ask, {requiredCount} required", "FrostMPCService.CoordinateSigningCeremony");
+                    return FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.StartInsufficientResponses, sessionId,
+                        "fewer holders can be asked than the key signs with", 0, requiredCount, validators.Count, null, inputIndex);
+                }
 
                 LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=start — starting ceremony. Validators: {validators.Count}, required: {requiredCount}, PreSignedSession: {preSignedAuth?.SessionId != null}", "FrostMPCService.CoordinateSigningCeremony");
 
                 // Phase 1: Broadcast signing start
-                var (startCount, startFailures, startTimestamp, startSignature) = await BroadcastSigningStart(sessionId, messageHash, scUID, leaderAddress, validators, threshold, ceremonyId, withdrawalRequestHash, preSignedAuth, inputIndex, txContext);
+                var cancel = RunDeadline.Value;
+                var enough = EnoughToGoOn(scUID, validators.Count, requiredCount);
+                var (startCount, startFailures, startTimestamp, startSignature, started) = await BroadcastSigningStart(sessionId, messageHash, scUID, leaderAddress, validators, threshold, ceremonyId, withdrawalRequestHash, preSignedAuth, inputIndex, txContext, enough, cancel);
                 abortTimestamp = startTimestamp;
                 abortSignature = startSignature;
                 abortLeader = leaderAddress;
                 startBroadcast = startCount > 0;
+
+                // The holders that had not answered when enough others had: the ceremony goes on without them. They may
+                // still open the session when the request reaches them, so they are told it is over for them.
+                var unanswered = validators.Where(v => !started.Contains(v.ValidatorAddress) && startFailures.All(f => f.ValidatorAddress != v.ValidatorAddress)).ToList();
+                if (unanswered.Count > 0)
+                {
+                    slow.AddRange(unanswered.Select(v => v.ValidatorAddress));
+                    if (!string.IsNullOrEmpty(startSignature)) _ = BroadcastSigningAbort(sessionId, leaderAddress, startTimestamp, startSignature, unanswered);
+                }
+                // A holder that refused the start is named like one that had not answered: the inputs still to sign,
+                // and the next attempt after a failed one, leave it out while the rest are as many as the key signs with.
+                slow.AddRange(startFailures.Select(f => f.ValidatorAddress));
+                var asked = validators.Where(v => started.Contains(v.ValidatorAddress)).ToList();
 
                 if (startCount < requiredCount)
                 {
@@ -1123,18 +1299,43 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 // Phase 2: Signing Round 1 - Nonce commitments
-                var round1Nonces = await CollectSigningRound1Nonces(sessionId, validators);
+                var (round1Nonces, withoutNonce, unreadable) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel);
+                slow.AddRange(withoutNonce);
+                // A holder that answered with something that is not a commitment is named, and left out of what is signed
+                // next as a slow one is: unnamed, it was asked again every attempt and every attempt failed with nobody named.
+                slow.AddRange(unreadable);
+                unreadableSoFar.AddRange(unreadable);
+                if (unreadable.Count > 0)
+                    LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=r1 not-a-commitment=[{string.Join(",", unreadable)}]", "FrostMPCService.CoordinateSigningCeremony");
                 if (round1Nonces == null || round1Nonces.Count < requiredCount)
                 {
                     var got = round1Nonces?.Count ?? 0;
                     LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=r1 ok={got}/{requiredCount}/{validators.Count} code={FrostCeremonyFailureCode.Round1InsufficientNonces}", "FrostMPCService.CoordinateSigningCeremony");
                     AbortCeremony();
                     return FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.Round1InsufficientNonces, sessionId,
-                        "insufficient nonce commitments", got, requiredCount, validators.Count, null, inputIndex);
+                        unreadable.Count > 0 ? $"insufficient nonce commitments; not a commitment from: {string.Join(", ", unreadable)}" : "insufficient nonce commitments",
+                        got, requiredCount, validators.Count, null, inputIndex);
                 }
 
                 // Phase 3: Signing Round 2 - Signature shares
-                var round2Shares = await CollectSigningRound2Shares(sessionId, validators, round1Nonces, leaderAddress, startTimestamp, startSignature);
+                // For a key the chain records, exactly as many as it signs with go on to Round 2: every share is made over
+                // the whole commitment set, so each holder past that number only adds a way for the session to fail (and
+                // the commitments each is sent grow with the square of the set). They are ranked by the session id, new for
+                // every attempt, so which holders sign rotates and answering first buys no place. The rest are told the
+                // session is over below.
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) is { } signingKey
+                    && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MinSigners(signingKey) is var signsWith && signsWith > 0
+                    && round1Nonces.Count > signsWith)
+                {
+                    var chosen = round1Nonces.Keys.OrderBy(a => SigningRank(sessionId, a), StringComparer.Ordinal).Take(signsWith).ToHashSet(StringComparer.Ordinal);
+                    round1Nonces = round1Nonces.Where(kv => chosen.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
+                }
+                var committed = asked.Where(v => round1Nonces.ContainsKey(v.ValidatorAddress)).ToList();
+                // A holder that took the start and is not in the commitment set is sent no Round 2: it is told the session
+                // is over, or the session it opened would keep one of this leader's places there until it lapsed.
+                var leftOut = asked.Where(v => !round1Nonces.ContainsKey(v.ValidatorAddress)).ToList();
+                if (leftOut.Count > 0 && !string.IsNullOrEmpty(startSignature)) _ = BroadcastSigningAbort(sessionId, leaderAddress, startTimestamp, startSignature, leftOut);
+                var round2Shares = await CollectSigningRound2Shares(sessionId, committed, round1Nonces, leaderAddress, startTimestamp, startSignature, cancel);
                 // Only the holders in the commitment set sign this session: a share from one whose commitment was not
                 // taken has nothing to aggregate against, and is not counted.
                 round2Shares = round2Shares?.Where(kv => round1Nonces.ContainsKey(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
@@ -1166,7 +1367,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // FIND-026 Fix: Pass scUID and ordered signer addresses for correct pubkey package lookup
                 // and FROST Identifier remapping
                 var signerAddresses = validators.Select(v => v.ValidatorAddress).ToList();
-                var (signingResult, aggCode, aggDetail, invalidShareHolders) = await AggregateSignature(sessionId, messageHash, scUID, signerAddresses, validators, threshold, round2Shares, round1Nonces, ceremonyId);
+                var (signingResult, aggCode, aggDetail, invalidShareHolders) = await AggregateSignature(sessionId, messageHash, scUID, signerAddresses, asked, threshold, round2Shares, round1Nonces, ceremonyId); // a package this node lacks is asked of every holder that took the start (it is public, and the more asked the likelier an answer)
                 if (signingResult != null)
                 {
                     LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} phase=agg — ceremony completed successfully", "FrostMPCService.CoordinateSigningCeremony");
@@ -1183,6 +1384,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     round2Shares.Count, requiredCount, validators.Count, null, inputIndex);
                 aggOutcome.InvalidShareHolders = invalidShareHolders;
                 return aggOutcome;
+            }
+            catch (OperationCanceledException) when (RunDeadline.Value.IsCancellationRequested)
+            {
+                LogUtility.Log($"[FROST MPC] sid={sessionId} input={inputIndex} wrh={Shorten(withdrawalRequestHash)} — given up: the run's deadline passed", "FrostMPCService.CoordinateSigningCeremony");
+                AbortCeremony();
+                return FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.CoordinatorException, sessionId, "the signing run's deadline passed", inputIndex: inputIndex);
             }
             catch (Exception ex)
             {
@@ -1267,18 +1474,20 @@ namespace VerifiedXCore.Bitcoin.Services
         /// signature, session collision), which is the single most useful diagnostic in a failed
         /// ceremony.
         /// </summary>
-        private static async Task<(int SuccessCount, List<FrostValidatorFailure> Failures, long Timestamp, string LeaderSignature)> BroadcastSigningStart(
+        private static async Task<(int SuccessCount, List<FrostValidatorFailure> Failures, long Timestamp, string LeaderSignature, HashSet<string> Started)> BroadcastSigningStart(
             string sessionId,
             string messageHash,
             string scUID,
             string leaderAddress,
             List<VBTCValidator> validators,
             int threshold,
-            string? ceremonyId = null,
-            string? withdrawalRequestHash = null,
-            PreSignedLeaderAuth? preSignedAuth = null,
-            int inputIndex = 0,
-            FrostSigningTxContext? txContext = null)
+            string? ceremonyId,
+            string? withdrawalRequestHash,
+            PreSignedLeaderAuth? preSignedAuth,
+            int inputIndex,
+            FrostSigningTxContext? txContext,
+            int enough,
+            CancellationToken cancel)
         {
             // Sign with leader's key using deterministic message format
             // Any VFX wallet owner can be the leader — not just validators
@@ -1326,13 +1535,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (preSignedAuth == null || string.IsNullOrEmpty(preSignedAuth.StartSignature))
                     startRequest.ContentSignature = VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDkgLeaderAuth.SigningStartMessage(startRequest));
 
-                var tasks = validators.Select(async validator =>
+                // Enough holders taking the start lets the ceremony go on: the rest get a short grace, and a holder that
+                // takes the request and never answers it no longer holds the ceremony for the client's whole timeout.
+                var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync<VBTCValidator, (bool Success, FrostValidatorFailure? Failure)>(validators, async (validator, ct) =>
                 {
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/sign/start";
                         LogUtility.Log($"[FROST MPC] Signing start → contacting {validator.ValidatorAddress} at {url}", "FrostMPCService.BroadcastSigningStart");
-                        var response = await _httpClient.PostAsJsonAsync(url, startRequest);
+                        var response = await _httpClient.PostAsJsonAsync(url, startRequest, ct);
                         if (!response.IsSuccessStatusCode)
                         {
                             var errorBody = await response.Content.ReadAsStringAsync();
@@ -1347,6 +1558,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         }
                         return (Success: true, Failure: (FrostValidatorFailure?)null);
                     }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } // cut off: no answer
                     catch (Exception ex)
                     {
                         LogUtility.Log($"[FROST MPC] Signing start EXCEPTION contacting {validator.ValidatorAddress} ({validator.IPAddress}): {ex.Message}",
@@ -1358,20 +1570,22 @@ namespace VerifiedXCore.Bitcoin.Services
                             Message = ex.Message
                         });
                     }
-                });
+                }, r => r.Success, enough, SigningPeerDeadline, SigningGrace, cancel);
 
-                var results = await Task.WhenAll(tasks);
+                var results = answers.Values.ToList();
                 var successCount = results.Count(r => r.Success);
                 var failures = results.Where(r => r.Failure != null).Select(r => r.Failure!).ToList();
+                var started = answers.Where(a => a.Value.Success).Select(a => a.Key.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
                 var requiredCount = GetRequiredValidatorCount(validators.Count, threshold);
 
                 LogUtility.Log($"[FROST MPC] Signing start: {successCount}/{validators.Count} responded (required: {requiredCount})", "FrostMPCService.BroadcastSigningStart");
-                return (successCount, failures, timestamp, signingLeaderSignature);
+                return (successCount, failures, timestamp, signingLeaderSignature, started);
             }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Signing start error: {ex.Message}", "FrostMPCService.BroadcastSigningStart");
-                return (0, new List<FrostValidatorFailure> { new FrostValidatorFailure { ValidatorAddress = "coordinator", HttpStatus = 0, Message = ApiErrorText.For(ex) } }, timestamp, signingLeaderSignature);
+                return (0, new List<FrostValidatorFailure> { new FrostValidatorFailure { ValidatorAddress = "coordinator", HttpStatus = 0, Message = ApiErrorText.For(ex) } }, timestamp, signingLeaderSignature, new HashSet<string>(StringComparer.Ordinal));
             }
         }
 
@@ -1404,25 +1618,54 @@ namespace VerifiedXCore.Bitcoin.Services
             catch { return false; }
         }
 
-        private static async Task<Dictionary<string, string>?> CollectSigningRound1Nonces(
+        /// <summary>
+        /// A Round 2 signature share in the form the FROST library writes one: its header for this ciphersuite and nothing
+        /// else besides "share", a scalar below the curve's order in 64 lowercase hex digits. A share in any other form
+        /// failed aggregation with nobody named; it is now no share, and its holder is named as withholding one.
+        /// </summary>
+        internal static bool IsSignatureShare(string? json)
+        {
+            if (string.IsNullOrEmpty(json) || json.Length > 256) return false;
+            try
+            {
+                // A peer's text: read within the bounds a package is held to.
+                if (VerifiedXCore.Utilities.BoundedJson.Parse(json, FrostRequestBodyLimits.PackageShape) is not JObject o || o.Count != 2) return false;
+                if (o["header"] is not JObject h || h.Count != 2
+                    || h["version"]?.Type != JTokenType.Integer || (long)h["version"]! != 0
+                    || h["ciphersuite"]?.Type != JTokenType.String || (string?)h["ciphersuite"] != "FROST-secp256k1-SHA256-TR-v1")
+                    return false;
+                if (o["share"]?.Type != JTokenType.String) return false;
+                var hex = (string)o["share"]!;
+                if (hex.Length != 64 || hex.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f'))) return false;
+                return string.CompareOrdinal(hex, Secp256k1Order) < 0; // equal-length lowercase hex: text order is number order
+            }
+            catch { return false; }
+        }
+
+        /// <summary>The order of the secp256k1 group, in lowercase hex.</summary>
+        private const string Secp256k1Order = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+
+        private static async Task<(Dictionary<string, string>? Nonces, List<string> Unanswered, List<string> Unreadable)> CollectSigningRound1Nonces(
             string sessionId,
-            List<VBTCValidator> validators)
+            List<VBTCValidator> validators,
+            int enough,
+            CancellationToken cancel)
         {
             try
             {
-                var nonces = new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
                 
                 LogUtility.Log($"[FROST MPC] Collecting Round 1 nonces from {validators.Count} validators (parallel)...", "FrostMPCService.CollectSigningRound1Nonces");
-                await Task.Delay(1500);
+                await Task.Delay(1500, cancel);
 
                 // FIND-015 Fix: Use actual server response format
                 // Server GET /frost/sign/round1/{sessionId} returns {Success, SessionId, Nonces: {addr:data}, ...}
-                var nonceTasks = validators.Select(async validator =>
+                // The commitment set is the holders that answer in time: once enough have, the rest get a short grace.
+                var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync<VBTCValidator, (string? Commitment, bool Unreadable)>(validators, async (validator, ct) =>
                 {
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/sign/round1/{sessionId}";
-                        var response = await _httpClient.GetAsync(url);
+                        var response = await _httpClient.GetAsync(url, ct);
                         
                         if (response.IsSuccessStatusCode)
                         {
@@ -1436,30 +1679,42 @@ namespace VerifiedXCore.Bitcoin.Services
                                 // Each validator answers for its own commitment only: one that sent another holder's
                                 // entry could put a commitment that holder never made into the set, so that holder
                                 // refuses Round 2 and is taken for one that withheld its share.
-                                var data = noncesObj[validator.ValidatorAddress]?.Value<string>();
                                 // One the library cannot read is no commitment: sent on, every other holder had to
                                 // refuse the set and was named for withholding its share.
-                                if (IsSigningCommitment(data))
-                                    nonces.TryAdd(validator.ValidatorAddress, data!);
+                                if (noncesObj.TryGetValue(validator.ValidatorAddress, out var own))
+                                {
+                                    var data = own.Type == JTokenType.String ? own.Value<string>() : null;
+                                    if (IsSigningCommitment(data))
+                                        return (data, false);
+                                    // It answered for itself with anything else (another type, JSON null included): that
+                                    // holder is named, not taken for slow.
+                                    return (null, true);
+                                }
                             }
                         }
                     }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } // cut off: no answer
                     catch (Exception ex)
                     {
                         LogUtility.Log($"[FROST MPC] Failed to collect nonce from {validator.ValidatorAddress}: {ex.Message}", "FrostMPCService.CollectSigningRound1Nonces");
                     }
-                });
+                    return (null, false);
+                }, answer => answer.Commitment != null, enough, SigningPeerDeadline, SigningGrace, cancel);
 
-                await Task.WhenAll(nonceTasks);
-
-                var nonceResult = nonces.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+                var nonceResult = answers.Where(a => a.Value.Commitment != null).ToDictionary(a => a.Key.ValidatorAddress, a => a.Value.Commitment!);
+                // A holder that answered without a commitment of its own (an error status, a reply that does not read, no entry
+                // for itself) is named with those that did not answer: unnamed, it was asked again every attempt.
+                var unanswered = validators.Where(v => !answers.TryGetValue(v, out var a) || (a.Commitment == null && !a.Unreadable))
+                    .Select(v => v.ValidatorAddress).ToList();
+                var unreadable = answers.Where(a => a.Value.Unreadable).Select(a => a.Key.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal).ToList();
                 LogUtility.Log($"[FROST MPC] Collected {nonceResult.Count}/{validators.Count} nonces", "FrostMPCService.CollectSigningRound1Nonces");
-                return nonceResult.Count > 0 ? nonceResult : null;
+                return (nonceResult.Count > 0 ? nonceResult : null, unanswered, unreadable);
             }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Nonce collection error: {ex.Message}", "FrostMPCService.CollectSigningRound1Nonces");
-                return null;
+                return (null, new List<string>(), new List<string>());
             }
         }
 
@@ -1472,7 +1727,8 @@ namespace VerifiedXCore.Bitcoin.Services
             Dictionary<string, string> nonces,
             string leaderAddress,
             long startTimestamp,
-            string startSignature)
+            string startSignature,
+            CancellationToken cancel = default)
         {
             try
             {
@@ -1495,7 +1751,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         AddLeaderAuthHeaders(round2Req, leaderAddress, startTimestamp, startSignature);
                         // A watched vault's session takes Round 2 on the leader's signature over the nonce set (round 18).
                         if (round2BodySignature != null) round2Req.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.SigningContentHeader, round2BodySignature);
-                        var response = await _httpClient.SendAsync(round2Req);
+                        using var postDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                        postDeadline.CancelAfter(SigningPeerDeadline);
+                        var response = await _httpClient.SendAsync(round2Req, postDeadline.Token);
                         
                         if (response.IsSuccessStatusCode)
                         {
@@ -1513,7 +1771,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                     && json["ShareGenerated"]?.Value<bool>() == true)
                                 {
                                     var share = json["SignatureShare"]?.Value<string>();
-                                    if (!string.IsNullOrEmpty(share))
+                                    if (IsSignatureShare(share))
                                     {
                                         lock (shares)
                                         {
@@ -1576,14 +1834,19 @@ namespace VerifiedXCore.Bitcoin.Services
 
                     // FIND-015 Fix: Collect signature shares using actual server response format
                     // Server GET /frost/sign/share/{sessionId} returns {Success, SessionId, Shares: {addr:data}, ...}
-                    var pollTasks = validators.Select(async validator =>
+                    cancel.ThrowIfCancellationRequested();
+                    List<VBTCValidator> missing;
+                    lock (shares) missing = validators.Where(v => !shares.ContainsKey(v.ValidatorAddress)).ToList();
+                    var pollTasks = missing.Select(async validator =>
                     {
                         try
                         {
                             var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/sign/share/{sessionId}";
                             using var shareReq = new HttpRequestMessage(HttpMethod.Get, url);
                             AddLeaderAuthHeaders(shareReq, leaderAddress, startTimestamp, startSignature);
-                            var response = await _httpClient.SendAsync(shareReq);
+                            using var pollDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                            pollDeadline.CancelAfter(SharePollDeadline);
+                            var response = await _httpClient.SendAsync(shareReq, pollDeadline.Token);
                             
                             if (response.IsSuccessStatusCode)
                             {
@@ -1598,7 +1861,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                     {
                                         // Its own share only, as for the commitments.
                                         var data = sharesObj[validator.ValidatorAddress]?.Value<string>();
-                                        if (!string.IsNullOrEmpty(data) && !shares.ContainsKey(validator.ValidatorAddress))
+                                        if (IsSignatureShare(data) && !shares.ContainsKey(validator.ValidatorAddress))
                                             shares[validator.ValidatorAddress] = data;
                                     }
                                 }
@@ -1620,7 +1883,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 LogUtility.Log($"[FROST MPC] Final signature share collection: {shares.Count}/{validators.Count}", "FrostMPCService.CollectSigningRound2Shares");
-                return shares.Count > 0 ? shares : null;
+                // None at all is an answer too: every holder in the set withheld its share, and is named for it (null was
+                // read as nothing to judge, and nobody was named).
+                return shares;
             }
             catch (Exception ex)
             {
@@ -1756,7 +2021,18 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (string.IsNullOrEmpty(pubkeyPackage))
                 {
                     LogUtility.Log($"[FROST MPC] Tier 5: Fetching pubkey package from validators...", "FrostMPCService.AggregateSignature");
-                    foreach (var validator in validators)
+                    // Every holder is asked at once, each within the share poll's deadline. Asked one after another, each
+                    // holder that took the request and did not answer cost the client's whole limit, twice (one lookup by
+                    // the vault, one by the ceremony), before the next was asked.
+                    // A package is the key's only when it is the one its holders attested (the hash in the key's proof on
+                    // chain). Where the chain has that hash, the first package that matches it ends the wait, and one that
+                    // does not match is not an answer. Where it has none (an older key), every holder is waited for, the
+                    // first in the list is taken as before, and it is used for this run only: kept, a wrong one would be
+                    // used again on every later run without the holders ever being asked.
+                    var attested = AttestedPackageHash(scUID);
+                    bool IsTheKeys(string? given) => !string.IsNullOrEmpty(given) && (attested == null || FrostDkgAttestation.KeyPackageHash(given) == attested);
+                    var asked = validators.ToList();
+                    var packages = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked, async (validator, ct) =>
                     {
                         try
                         {
@@ -1764,42 +2040,40 @@ namespace VerifiedXCore.Bitcoin.Services
                             foreach (var lookupId in new[] { scUID, ceremonyId }.Where(id => !string.IsNullOrEmpty(id)))
                             {
                                 var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/key/pubkey/{lookupId}";
-                                var response = await _httpClient.GetAsync(url);
-                                if (response.IsSuccessStatusCode)
-                                {
-                                    var responseBody = await response.Content.ReadAsStringAsync();
-                                    var json = JObject.Parse(responseBody);
-                                    var pp = json["PubkeyPackage"]?.Value<string>();
-                                    if (!string.IsNullOrEmpty(pp))
-                                    {
-                                        pubkeyPackage = pp;
-                                        LogUtility.Log($"[FROST MPC] Found pubkey package from validator {validator.ValidatorAddress} (lookup: {lookupId})", "FrostMPCService.AggregateSignature");
-
-                                        // Cache it locally so we don't need to fetch again
-                                        try
-                                        {
-                                            var localContract = VBTCContractV2.GetContract(scUID);
-                                            if (localContract != null)
-                                            {
-                                                localContract.FrostPubkeyPackage = pp;
-                                                VBTCContractV2.UpdateContract(localContract);
-                                                LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
-                                            }
-                                        }
-                                        catch (Exception cacheEx)
-                                        {
-                                            LogUtility.Log($"[FROST MPC] Warning: Failed to cache pubkey package locally: {cacheEx.Message}", "FrostMPCService.AggregateSignature");
-                                        }
-
-                                        break;
-                                    }
-                                }
+                                using var response = await _httpClient.GetAsync(url, ct);
+                                if (!response.IsSuccessStatusCode) continue;
+                                var pp = JObject.Parse(await response.Content.ReadAsStringAsync(ct))["PubkeyPackage"]?.Value<string>();
+                                if (IsTheKeys(pp)) return pp;
+                                if (!string.IsNullOrEmpty(pp))
+                                    LogUtility.Log($"[FROST MPC] {validator.ValidatorAddress} gave a pubkey package that is not the one this key's holders attested; not used", "FrostMPCService.AggregateSignature");
                             }
-                            if (!string.IsNullOrEmpty(pubkeyPackage)) break;
                         }
-                        catch (Exception fetchEx)
+                        catch (Exception fetchEx) when (!ct.IsCancellationRequested)
                         {
                             LogUtility.Log($"[FROST MPC] Failed to fetch pubkey package from {validator.ValidatorAddress}: {fetchEx.Message}", "FrostMPCService.AggregateSignature");
+                        }
+                        return null;
+                    }, pp => !string.IsNullOrEmpty(pp), enough: attested != null ? 1 : asked.Count, perPeer: SharePollDeadline, grace: TimeSpan.Zero, RunDeadline.Value);
+                    var from = asked.FirstOrDefault(v => packages.TryGetValue(v, out var given) && !string.IsNullOrEmpty(given));
+                    if (from != null)
+                    {
+                        pubkeyPackage = packages[from];
+                        LogUtility.Log($"[FROST MPC] Found pubkey package from validator {from.ValidatorAddress}{(attested != null ? " (the one the key's holders attested)" : " (this key's proof names no package; used for this run only)")}", "FrostMPCService.AggregateSignature");
+
+                        // Cache it locally so we don't need to fetch again
+                        if (attested != null) try
+                        {
+                            var localContract = VBTCContractV2.GetContract(scUID);
+                            if (localContract != null)
+                            {
+                                localContract.FrostPubkeyPackage = pubkeyPackage;
+                                VBTCContractV2.UpdateContract(localContract);
+                                LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
+                            }
+                        }
+                        catch (Exception cacheEx)
+                        {
+                            LogUtility.Log($"[FROST MPC] Warning: Failed to cache pubkey package locally: {cacheEx.Message}", "FrostMPCService.AggregateSignature");
                         }
                     }
                 }
@@ -1969,8 +2243,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The address list whose sorted order gives each signer its DKG identifier. Prefers the coordinator's stored
         /// DKG order, then the contract's DKG participants, then the reachable signers (only correct when every DKG
-        /// participant is among them). Contract participants are used only when their count matches the pubkey
-        /// package's verifying shares, so a snapshot that differs from the DKG set never replaces the old behaviour.
+        /// participant is among them). Contract participants, each counted once, are used only when their count matches
+        /// the pubkey package's verifying shares, so a snapshot that differs from the DKG set never replaces the old behaviour.
         /// </summary>
         internal static List<string> ResolveAggregationOrder(
             List<string>? storedOrder,
@@ -1984,6 +2258,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 source = "stored DKG order";
                 return storedOrder;
             }
+
+            // A contract's snapshot is checked against its DKG proof as a set (FrostDkgAttestation.Canonical), so it may
+            // repeat an address. The participants are that set: each address once.
+            if (contractParticipants != null && FrostDkgAttestation.Canonical(contractParticipants) is var distinct && distinct.Count != contractParticipants.Count)
+                contractParticipants = distinct;
 
             if (contractParticipants != null && contractParticipants.Count > 0)
             {
