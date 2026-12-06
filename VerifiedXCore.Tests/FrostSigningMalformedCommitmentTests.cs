@@ -66,11 +66,11 @@ namespace VerifiedXCore.Tests
                     lock (Round2Bodies) Round2Bodies.Add(set);
                     var readable = JsonConvert.DeserializeObject<Dictionary<string, string>>(set)!.Values.All(v => v != Sent["xB"]);
                     body = me == "xB" || readable
-                        ? new { Success = true, ShareGenerated = true, SignatureShare = "share-" + me, SessionId = session }
+                        ? new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session }
                         : (object)new { Success = false };
                 }
                 else if (path.StartsWith("/frost/sign/share/"))
-                    body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = "share-" + me } };
+                    body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
             }
         }

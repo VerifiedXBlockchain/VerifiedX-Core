@@ -74,9 +74,9 @@ namespace VerifiedXCore.Tests
                 if (path.StartsWith("/frost/sign/round1/"))
                     body = me == HasNoCommitment ? new { Success = false } : new { Success = true, SessionId = session, Nonces = new Dictionary<string, string> { [me] = _commitment } };
                 else if (path.StartsWith("/frost/sign/round2/"))
-                    body = new { Success = true, ShareGenerated = true, SignatureShare = "share-" + me, SessionId = session };
+                    body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
                 else if (path.StartsWith("/frost/sign/share/"))
-                    body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = "share-" + me } };
+                    body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
             }
 
