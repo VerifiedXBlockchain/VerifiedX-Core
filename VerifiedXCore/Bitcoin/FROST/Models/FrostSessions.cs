@@ -389,9 +389,6 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         public static bool DkgStartWasSeen(string? sessionId) => !string.IsNullOrEmpty(sessionId) && SeenDkgStarts.ContainsKey(sessionId);
 
-        /// <summary>Forgets a start, so its session id can be opened again (an unsigned copy replaced by its leader's signed start).</summary>
-        public static void ForgetDkgStart(string sessionId) => SeenDkgStarts.TryRemove(sessionId, out _);
-
         /// <summary>
         /// Whether the signed start of <paramref name="leaderAddress"/> (<paramref name="signedHash"/>) may replace the session
         /// held under its id: one that a copy without the leader's full signature opened under the same leader, unless it is
@@ -409,20 +406,36 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             DKGSessions.TryGetValue(sessionId, out var held) && SignedStartReplaces(held, signedHash, leaderAddress) ? held : null;
 
         /// <summary>
-        /// The leader's signed start (<paramref name="signedHash"/>) replaces a session of the same id that a copy without the
-        /// leader's full signature opened (<see cref="SignedStartReplaces"/>): a participant could otherwise open a validator's
-        /// session first with content of its choosing, or the leader's own content with a Round 2 set of its own, and the
-        /// leader's start was refused or ran on that set. Called once every other check of the start has passed, the leader's
-        /// signatures among them. True when it was replaced (or there was nothing to replace).
+        /// The leader's signed start (<paramref name="kept"/>, <paramref name="signedHash"/>) takes the place of a session of
+        /// the same id that a copy without the leader's full signature opened (<see cref="SignedStartReplaces"/>): a participant
+        /// could otherwise open a validator's session first with content of its choosing, or the leader's own content with a
+        /// Round 2 set of its own, and the leader's start was refused or ran on that set. Called once every other check of the
+        /// start has passed, the leader's signatures among them. The held session is swapped out only if it is still the one
+        /// that was judged (two replacements at once: one wins), and it is given up only once <paramref name="settle"/> has
+        /// settled the start's place; when that fails it is put back as it was. Null when there was nothing to replace (or
+        /// another replacement got there first), true when the start took its place, false when it was refused for room.
         /// </summary>
-        public static bool MakeWayForSignedStart(string sessionId, string signedHash, string? leaderAddress)
+        public static bool? ReplaceWithSignedStart(DKGSession kept, string signedHash, Func<DKGSession, bool> settle)
         {
-            if (!DKGSessions.TryGetValue(sessionId, out var held)) return true;
-            if (!SignedStartReplaces(held, signedHash, leaderAddress)) return false;
-            AbortDkg(held);
-            DKGSessions.TryRemove(sessionId, out _);
-            ForgetDkgStart(sessionId);
-            return true;
+            if (!DKGSessions.TryGetValue(kept.SessionId, out var held)) return null;
+            // The held session's gate is kept throughout, so no share batch is taken (and nothing reported or finished) in it
+            // between its judgement and its end; one busy with a batch has done something, and is not replaced.
+            if (!held.Gate.Wait(0)) return null;
+            try
+            {
+                if (!SignedStartReplaces(held, signedHash, kept.LeaderAddress)) return null;
+                if (!DKGSessions.TryUpdate(kept.SessionId, kept, held)) return null;
+                KeepsItsPlaceAfterStart(kept); // a signed session always stays
+                if (!settle(kept))
+                {
+                    // The start gave its place back (removed): the held session keeps the place it had.
+                    if (!DKGSessions.TryAdd(held.SessionId, held)) AbortDkg(held);
+                    return false;
+                }
+                AbortDkg(held);
+                return true;
+            }
+            finally { held.Gate.Release(); }
         }
 
         /// <summary>Tests only.</summary>

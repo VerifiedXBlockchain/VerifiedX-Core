@@ -143,7 +143,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Never mined on this chain: booked once, and the request itself is refused after it (its row is there).
             if (BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, scUID), db) != null || VBTCWithdrawalRequest.GetByTransactionHash(request.Hash, scUID) != null)
                 return $"withdrawal request {request.Hash} on vault {scUID} is already on this chain";
-            if (VBTCWithdrawalRequest.UniqueIdReuseError(request.FromAddress, one.UniqueId, scUID, request.Hash) is { } reused)
+            if (VBTCWithdrawalRequest.UniqueIdReuseError(request.FromAddress, one.UniqueId, scUID, request.Hash, vfxHeight) is { } reused)
                 return reused;
 
             // The payment: kept by the chain as made for nothing open, not taken since, still within its window.

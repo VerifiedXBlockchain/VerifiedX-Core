@@ -525,5 +525,36 @@ namespace VerifiedXCore.Tests
             Assert.Contains(rows, r => r.SmartContractUID == "wdrebuild:2" && r.Amount == 0.2M);
             Assert.All(rows, r => Assert.Equal(tx.Hash, r.TransactionHash));
         }
+
+        /// <summary>
+        /// The multi-contract request asks the same UniqueId question as the single one, at the block's height: from
+        /// WithdrawalUniqueIdUnpaddedHeight a UniqueId with spaces at an end is refused; below it, as before, however far the
+        /// node's own tip is past it.
+        /// </summary>
+        [Fact]
+        public async Task Multi_FromTheUnpaddedHeight_AUniqueIdWithSpacesAtAnEnd_IsRefused_JudgedAtTheBlocksHeight()
+        {
+            var (priorRules, priorUnpadded) = (Globals.WithdrawalUniqueIdRulesHeight, Globals.WithdrawalUniqueIdUnpaddedHeight);
+            try
+            {
+                Globals.WithdrawalUniqueIdRulesHeight = 1;
+                Globals.WithdrawalUniqueIdUnpaddedHeight = TestHeight;
+                Globals.LastBlock = new Block { Height = TestHeight + 50 };              // the node's tip is past the height
+                SeedContract("abcdef09:1", "xSomeOwner", ("+", Requestor, 1.0M));
+                var data = Newtonsoft.Json.Linq.JObject.Parse(MultiData(0.5M, new[] { ("abcdef09:1", 0.5M) }));
+                data["UniqueId"] = " padded-" + Guid.NewGuid().ToString("N");
+                var tx = BuildTx(data.ToString(Formatting.None));
+
+                var below = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, TestHeight - 1);
+                Assert.DoesNotContain("no spaces at either end", below.Item2);
+                var atHeight = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, TestHeight);
+                Assert.False(atHeight.Item1);
+                Assert.Contains("no spaces at either end", atHeight.Item2);
+                var admission = await TransactionValidatorService.VerifyTX(tx);
+                Assert.False(admission.Item1);
+                Assert.Contains("no spaces at either end", admission.Item2);
+            }
+            finally { (Globals.WithdrawalUniqueIdRulesHeight, Globals.WithdrawalUniqueIdUnpaddedHeight) = (priorRules, priorUnpadded); }
+        }
     }
 }

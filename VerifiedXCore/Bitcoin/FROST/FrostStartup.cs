@@ -1010,11 +1010,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 // A copy with other content, unsigned and under this leader, that got here first: the signed start,
                                 // every check passed, takes its place.
-                                if (leaderSignedStart && FrostSessionStorage.MakeWayForSignedStart(request.SessionId, startBodyHash, request.LeaderAddress)
-                                    && FrostSessionStorage.NoteDkgStart(request.SessionId, dkgNow) && FrostSessionStorage.DKGSessions.TryAdd(request.SessionId, session))
+                                var replaced = leaderSignedStart
+                                    ? FrostSessionStorage.ReplaceWithSignedStart(session, startBodyHash, kept => SettleDkgPlace(dkgPlaceTaken, kept, request.LeaderAddress))
+                                    : null;
+                                if (replaced != null)
                                 {
-                                    FrostSessionStorage.KeepsItsPlaceAfterStart(session); // a signed session always stays
-                                    if (!SettleDkgPlace(dkgPlaceTaken, session, request.LeaderAddress))
+                                    if (replaced == false)
                                     {
                                         context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                         await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = string.IsNullOrEmpty(request.RekeyOf) ? FrostSessionStorage.DkgRoomFullReason : FrostSessionStorage.RekeyRoomFullReason }));
@@ -3502,6 +3503,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // A signed request is taken once: sent again, by its owner or by anyone it passed, it is refused
+                            // before the contract's snapshot is read (that runs the contract).
+                            if (!FrostPeerKeyBackup.NoteStoreRequest(signMessage, timestamp, now))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This store request was already received." }));
+                                return;
+                            }
+
                             // S3C §8: residency — this node stores a backup ONLY for a contract whose
                             // DKG snapshot it belongs to. Enforces "S3C key material lives only on S3C
                             // infra" regardless of who broadcasts. Legacy no-snapshot contracts: accept.
@@ -3765,6 +3775,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (withdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase)
                     && FrostSigningAuthorization.TxidsOfOtherExits(withdrawalRequestHash, scUID, requestedTxId) is { Count: > 0 } ofOtherExits)
                     allRecords = allRecords.Where(e => string.IsNullOrEmpty(e.BtcTxId) || e.NeedsOperatorRelease(exactSince) || !ofOtherExits.Contains(e.BtcTxId.Trim())).ToList();
+                // A record from before exact spellings, not released, may be the only trace of two transactions (one signed
+                // under another spelling was recorded over): no share is given for this payment at all, not even for the
+                // transaction it names (its missing inputs would complete it while the other can still pay). Asked before a
+                // watched vault's records are narrowed to the ones state does not explain, which passed over such a record
+                // when it named no transaction, the requested one, one state fixes, or one spending a requested coin.
+                if (allRecords.FirstOrDefault(e => e.NeedsOperatorRelease(exactSince)) is { } unreleased)
+                    return (false, $"This validator signed {(string.IsNullOrEmpty(unreleased.BtcTxId) ? "a transaction" : $"transaction {unreleased.BtcTxId}")} for this withdrawal before exact spellings; a transaction signed then under another spelling may have been recorded over it. " +
+                        "An operator confirms none can pay and releases it (POST /frost/evidence/release/{scUID}?withdrawal=...&confirm=true on this node).");
                 var records = allRecords.Where(e => !string.IsNullOrEmpty(e.BtcTxId)).ToList();
                 bool IsRequested(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence e) =>
                     string.Equals(e.BtcTxId, (requestedTxId ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
@@ -3789,12 +3807,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                     allRecords = records;
                 }
                 var dead = new List<(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence Record, string Detail)>();
-                // A record from before exact spellings, not released, may be the only trace of two transactions (one signed
-                // under another spelling was recorded over): no share is given for this payment at all, not even for the
-                // transaction it names (its missing inputs would complete it while the other can still pay).
-                if (allRecords.FirstOrDefault(e => e.NeedsOperatorRelease(exactSince)) is { } unreleased)
-                    return (false, $"This validator signed {(string.IsNullOrEmpty(unreleased.BtcTxId) ? "a transaction" : $"transaction {unreleased.BtcTxId}")} for this withdrawal before exact spellings; a transaction signed then under another spelling may have been recorded over it. " +
-                        "An operator confirms none can pay and releases it (POST /frost/evidence/release/{scUID}?withdrawal=...&confirm=true on this node).");
                 foreach (var evidence in records.Where(e => !IsRequested(e)))
                 {
                     var (ok, reason, detail) = await CheckPriorSignedRecordAsync(scUID, evidence);

@@ -903,6 +903,51 @@ namespace VerifiedXCore
         public const long RekeyDueTimeBackfillTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height, with the vault key pair live (Globals.VaultKeyPairHeight), a public vault's key that signs with more
+        /// than the pair's count of its holders (a key re-keyed at 67%, or a creator's higher threshold) is due for a new key:
+        /// fewer than a third of its holders could hold its coins, and the pair reached only keys made after it.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long KeyAbovePairHeight = long.MaxValue;
+        public const long KeyAbovePairTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a withdrawal request's UniqueId has no whitespace at either end. The store trims a row's text when it
+        /// keeps it, and the reuse check looked the UniqueId up as given: a padded one passed it and was filed under the unpadded key,
+        /// so one requester could gather many rows under one key and make every later request under it read them all.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long WithdrawalUniqueIdUnpaddedHeight = long.MaxValue;
+        public const long WithdrawalUniqueIdUnpaddedTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a bridge exit to Bitcoin names the Base address that burned (BaseBurner). A part that can never be paid
+        /// (its destination is its own vault's) or that its vault cannot pay is refunded to that address; an exit without it
+        /// completed on its other parts and that part's share went to nobody.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitBurnerRequiredHeight = long.MaxValue;
+        public const long ExitBurnerRequiredTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a sale completion's payments are picked from its Data as the apply reads it
+        /// (ConsensusData.ParseObjectNoDates): read with date parsing on, a payment whose Data looked like a date was rewritten
+        /// in the node's time zone and could gain or lose the 1/2 or 2/2 tag, so nodes in different zones judged the sale differently.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SalePaymentsReadAsAppliedHeight = long.MaxValue;
+        public const long SalePaymentsReadAsAppliedTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a bridge transaction whose Allocations is an array that cannot be read as allocations is refused in a block,
+        /// as builds before Globals.BridgeAllocationsArrayHeight refused it, and an exit failed by rule, voided or given its share back
+        /// gives back only what it drew from its locks (DrawnAllocationsJson), not what it asked for.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeAllocationsDrawnHeight = long.MaxValue;
+        public const long BridgeAllocationsDrawnTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a reserve's Recover() reads each pending NFT_TX row's call as the dispatchers read it. Below it
         /// a row whose Data was not an array of objects made the recovery throw part-way, so every later row, the balance
         /// sweep, the contract re-own and the vBTC sweep never ran, and the reserve stayed under its vault key. Active from LedgerRulesBatchHeight.

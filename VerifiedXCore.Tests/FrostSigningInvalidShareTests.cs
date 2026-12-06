@@ -36,6 +36,10 @@ namespace VerifiedXCore.Tests
             public readonly Dictionary<string, string> AddressOf = new() { ["10.0.0.1"] = "xAlpha", ["10.0.0.2"] = "xBravo", ["10.0.0.3"] = "xCharlie" };
             private readonly Dictionary<string, string> _keyPackages;
             private readonly string? _cheater;
+            /// <summary>A holder that answers Round 2 with text that is not a share, and the text.</summary>
+            public (string Holder, string Text)? Garbled;
+            /// <summary>Every holder answers Round 2 with text that is not a share.</summary>
+            public bool AllGarbled;
             private readonly Dictionary<string, string> _commitments = new();
             private readonly Dictionary<string, string> _nonceSecrets = new();
             private Dictionary<string, string>? _shares;
@@ -73,7 +77,12 @@ namespace VerifiedXCore.Tests
             }
 
             private string ShareOf(string me, Dictionary<string, string> shares) =>
-                me == _cheater ? shares[AddressOf.Values.First(a => a != me)] : shares[me];
+                AllGarbled ? "not a share"
+                : Garbled is { } g && g.Holder == me ? g.Text
+                : me == _cheater ? shares[AddressOf.Values.First(a => a != me)] : shares[me];
+
+            /// <summary>The shares the library made for each holder over the last set sent (after a ceremony).</summary>
+            public Dictionary<string, string>? MadeShares => _shares;
 
             private Dictionary<string, string>? _lastSent;
 
@@ -97,10 +106,10 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        private static async Task<FrostCeremonyOutcome> Ceremony(string? cheater)
+        private static async Task<FrostCeremonyOutcome> Ceremony(string? cheater, (string Holder, string Text)? garbled = null, Action<Holders>? after = null, bool allGarbled = false)
         {
             var (keyPackages, pubkeyPackage) = FrostAggregateParticipantOrderTests.RealDkg();
-            var handler = new Holders(keyPackages, cheater);
+            var handler = new Holders(keyPackages, cheater) { Garbled = garbled, AllGarbled = allGarbled };
             var validators = handler.AddressOf.Select(kv => new VBTCValidator { ValidatorAddress = kv.Value, IPAddress = kv.Key, IsActive = true }).ToList();
             var priorHttp = FrostMPCService.SigningHttpForTests;
             var priorFfi = Globals.FrostFFIAvailable;
@@ -121,7 +130,9 @@ namespace VerifiedXCore.Tests
                     ParticipantOrderJson = JsonConvert.SerializeObject(FrostAggregateParticipantOrderTests.DkgParticipants),
                     CreatedTimestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(),
                 }));
-                return await FrostMPCService.CoordinateSigningCeremony(MessageHash, ScUid, validators, 51, coordinatorAddress: "xLeader");
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(MessageHash, ScUid, validators, 51, coordinatorAddress: "xLeader");
+                after?.Invoke(handler);
+                return outcome;
             }
             finally
             {
@@ -150,6 +161,45 @@ namespace VerifiedXCore.Tests
             Assert.True(outcome.FailureCode == FrostCeremonyFailureCode.Round2InvalidShares, outcome.Describe());
             Assert.Equal(new[] { "xBravo" }, outcome.InvalidShareHolders);
             Assert.True(outcome.IsRetryable);                                     // the contract is not blacklisted for it
+        }
+
+        /// <summary>
+        /// A Round 2 answer that is not a signature share in the library's form (not JSON, or a scalar at or above the
+        /// curve's order) failed aggregation with nobody named. It is now no share: its holder is named as withholding one,
+        /// and a new session leaves it out. Every share the library makes is taken.
+        /// </summary>
+        [Theory]
+        [InlineData("not a share")]
+        [InlineData("{\"header\":{\"version\":0,\"ciphersuite\":\"FROST-secp256k1-SHA256-TR-v1\"},\"share\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}")]
+        [InlineData("{\"header\":{\"version\":0,\"ciphersuite\":\"FROST-secp256k1-SHA256-TR-v1\"},\"share\":\"00\"}")]
+        public async Task AShareThatIsNotOne_IsNotTaken_AndItsHolderIsNamed(string text)
+        {
+            Assert.False(FrostMPCService.IsSignatureShare(text));
+            var outcome = await Ceremony(cheater: null, garbled: ("xBravo", text));
+            Assert.Equal(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
+            Assert.Equal(new[] { "xBravo" }, outcome.Withholders);
+        }
+
+        [Fact]
+        public async Task EveryShareTheLibraryMakes_IsAShare()
+        {
+            Dictionary<string, string>? made = null;
+            var outcome = await Ceremony(cheater: null, after: h => made = h.MadeShares);
+            Assert.True(outcome.Success, outcome.Describe());
+            Assert.NotNull(made);
+            Assert.All(made!.Values, share => Assert.True(FrostMPCService.IsSignatureShare(share), share));
+            Assert.True(FrostMPCService.IsSignatureShare(FrostTestShares.Of("x")));
+            Assert.False(FrostMPCService.IsSignatureShare(made.Values.First().Replace("TR-v1", "TR-v2")));
+            Assert.False(FrostMPCService.IsSignatureShare(made.Values.First().Replace("}", ",\"extra\":1}")));
+        }
+
+        /// <summary>When no holder's answer is a share, every holder in the commitment set is named as withholding one.</summary>
+        [Fact]
+        public async Task WhenNoAnswerIsAShare_EveryHolderInTheSetIsNamed()
+        {
+            var outcome = await Ceremony(cheater: null, allGarbled: true);
+            Assert.Equal(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
+            Assert.Equal(new[] { "xAlpha", "xBravo", "xCharlie" }, outcome.Withholders!.OrderBy(w => w, StringComparer.Ordinal));
         }
     }
 }
