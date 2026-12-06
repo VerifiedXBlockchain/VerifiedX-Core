@@ -894,6 +894,15 @@ namespace VerifiedXCore
         public const long RekeyDueTimeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a bridge exit to Bitcoin names the Base address that burned (BaseBurner). A part that can never be paid
+        /// (its destination is its own vault's) or that its vault cannot pay is refunded to that address; an exit without it
+        /// completed on its other parts and that part's share went to nobody.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ExitBurnerRequiredHeight = long.MaxValue;
+        public const long ExitBurnerRequiredTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a sale completion's payments are picked from its Data as the apply reads it
         /// (ConsensusData.ParseObjectNoDates): read with date parsing on, a payment whose Data looked like a date was rewritten
         /// in the node's time zone and could gain or lose the 1/2 or 2/2 tag, so nodes in different zones judged the sale differently.

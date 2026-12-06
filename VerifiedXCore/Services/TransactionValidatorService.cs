@@ -4492,12 +4492,17 @@ namespace VerifiedXCore.Services
 
                     // From Globals.ExitPartRefundHeight the Base address that burned, when carried, is written as a refund names it.
                     var exitBurner = "";
-                    if (exitGateHeight >= Globals.ExitPartRefundHeight && jobj["BaseBurner"] is { } exitBurnerToken)
+                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight) && jobj["BaseBurner"] is { } exitBurnerToken)
                     {
                         if (exitBurnerToken.Type != JTokenType.String || !BridgeBurnRefundRules.IsBurnerAddress(exitBurnerToken.ToObject<string>()))
                             return (txResult, "A bridge exit's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).");
                         exitBurner = exitBurnerToken.ToObject<string>()!;
                     }
+                    // From Globals.ExitBurnerRequiredHeight it is carried: a part refunded by rule (never payable, or unpaid after
+                    // a void) is refunded to it, and an exit without it completed on its other parts with that share paid to
+                    // nobody. A caster reads it from the burn on Base before it votes, so an exit can always name it.
+                    if (exitGateHeight >= Globals.ExitBurnerRequiredHeight && string.IsNullOrEmpty(exitBurner))
+                        return (txResult, "A bridge exit names the Base address that burned (BaseBurner).");
 
                     if (exitStrict)
                     {
