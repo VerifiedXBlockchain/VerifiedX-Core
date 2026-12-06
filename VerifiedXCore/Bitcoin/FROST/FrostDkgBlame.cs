@@ -53,7 +53,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             try
             {
-                var share = JObject.Parse(round2PackageJson ?? "")["signing_share"];
+                var share = VerifiedXCore.Utilities.BoundedJson.Parse(round2PackageJson ?? "", FrostRequestBodyLimits.PackageShape)["signing_share"];
                 if (share?.Type != JTokenType.String) return null;
                 var hex = ((string)share!).ToLowerInvariant();
                 if (hex.Length != 64 || !hex.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return null;
