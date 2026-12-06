@@ -102,10 +102,10 @@ namespace VerifiedXCore.Tests
                 {
                     var set = await request.Content!.ReadAsStringAsync(ct);
                     lock (Round2Bodies) Round2Bodies.Add(set);
-                    body = new { Success = true, ShareGenerated = true, SignatureShare = "share-" + me, SessionId = session };
+                    body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
                 }
                 else if (path.StartsWith("/frost/sign/share/"))
-                    body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = "share-" + me } };
+                    body = new { Success = true, SessionId = session, Shares = new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } };
                 var text = Pads.Contains(me) ? Padded(body, PadBytes) : JsonConvert.SerializeObject(body);
                 if (Stream != null && Pads.Contains(me)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = Stream.Content(text) };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(text, Encoding.UTF8, "application/json") };

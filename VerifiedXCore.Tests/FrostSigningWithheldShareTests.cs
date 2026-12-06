@@ -50,10 +50,10 @@ namespace VerifiedXCore.Tests
                 {
                     var sent = await request.Content!.ReadAsStringAsync(ct);
                     lock (Round2Bodies) Round2Bodies.Add(sent);
-                    body = me == "xW" ? new { Success = false } : new { Success = true, ShareGenerated = true, SignatureShare = "share-" + me, SessionId = session };
+                    body = me == "xW" ? new { Success = false } : new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
                 }
                 else if (path.StartsWith("/frost/sign/share/"))
-                    body = new { Success = true, SessionId = session, Shares = me == "xW" ? new Dictionary<string, string>() : new Dictionary<string, string> { [me] = "share-" + me } };
+                    body = new { Success = true, SessionId = session, Shares = me == "xW" ? new Dictionary<string, string>() : new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
             }
         }
