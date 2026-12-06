@@ -92,11 +92,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 BridgeLockRecord.Save(record);
 
                 // Fire and forget: background task to wait for confirmation, collect sigs, submit mint
+                var mintAfterLock = MintAfterLockForTests ?? WaitCollectAndMint;
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await WaitCollectAndMint(record, ownerAddress, userBaseAddress);
+                        await mintAfterLock(record, ownerAddress, userBaseAddress);
                     }
                     catch (Exception ex)
                     {
@@ -116,6 +117,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 return (false, $"Error: {ApiErrorText.For(ex)}", null);
             }
         }
+
+        /// <summary>Tests only: runs in place of the background wait, collection and mint that follows a lock.</summary>
+        internal static Func<BridgeLockRecord, string, string, Task>? MintAfterLockForTests;
 
         /// <summary>
         /// Background: wait for VFX lock confirmation → collect attestations → submit mintWithProof.
