@@ -75,15 +75,17 @@ namespace VerifiedXCore.Utilities
         /// answers with another status or with more than <paramref name="maxBytes"/>. The status is looked at before any
         /// of the body is read, no more than the limit and one byte is read, and one deadline covers the whole exchange,
         /// body included: a node that does not answer, or sends its headers and then stalls, ends the wait with an
-        /// <see cref="OperationCanceledException"/>.
+        /// <see cref="OperationCanceledException"/>. With <paramref name="via"/>, the request goes through that client,
+        /// which is disposed when the exchange ends.
         /// </summary>
-        public static async Task<string?> PostForShortReplyAsync(string url, string json, CancellationToken cancel = default, TimeSpan? timeout = null, int maxBytes = MaxPeerReplyBytes)
+        public static async Task<string?> PostForShortReplyAsync(string url, string json, CancellationToken cancel = default, TimeSpan? timeout = null, int maxBytes = MaxPeerReplyBytes,
+            HttpClient? via = null)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             deadline.CancelAfter(timeout ?? PeerReplyTimeout);
             using var content = new StringContent(json, Encoding.UTF8, "application/json");
             using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
-            using var client = PeerClient();
+            using var client = via ?? PeerClient();
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             if (!response.IsSuccessStatusCode) return null;
             return await Bitcoin.Attestation.Net.BtcValidatorSource.ReadBoundedAsync(response.Content, maxBytes, deadline.Token);
