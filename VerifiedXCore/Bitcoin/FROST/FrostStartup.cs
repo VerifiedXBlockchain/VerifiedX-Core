@@ -4570,7 +4570,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if ((entry.Value?.ToString()?.Length ?? 0) > FrostDkgBlame.MaxDealerEntryLength) continue;
                 try
                 {
-                    if (Newtonsoft.Json.Linq.JObject.Parse(entry.Value?.ToString() ?? "")[identifier] != null) return true;
+                    // Held to the shape the entry is opened with under the lock, so this read builds no more than that one does.
+                    if (VerifiedXCore.Utilities.BoundedJson.Parse(entry.Value?.ToString() ?? "", FrostRequestBodyLimits.PackageMapShape) is Newtonsoft.Json.Linq.JObject shares
+                        && shares[identifier] != null) return true;
                 }
                 catch { }
             }
