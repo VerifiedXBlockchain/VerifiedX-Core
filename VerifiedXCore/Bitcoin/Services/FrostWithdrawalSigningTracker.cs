@@ -82,7 +82,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Runs <paramref name="body"/> under the lock of the record held for <paramref name="key"/>, made if there is none.
         /// A record dropped to make room is dropped under its own lock, so one taken here is still the one held once its lock
-        /// is had; if it was dropped first, the one held now (or a new one) is taken instead. A record is made only under
+        /// is had; if it was dropped first, the one held now (or a new one) is taken instead. Records leave the map only under
+        /// their own lock (<see cref="DropUnderItsLock"/>), so a call made while holding a record's lock finds that record and
+        /// does not wait for <see cref="CapacityLock"/>, which <see cref="MakeRoom"/> holds while it takes record locks. A record is made only under
         /// <see cref="CapacityLock"/>, after room is made for it: a caller that found its record and then lost it to another
         /// start's <see cref="MakeRoom"/> made it again past <see cref="MaxRecords"/>. When no room can be made,
         /// <paramref name="whenFull"/> answers instead; with none given the record is made anyway (a signed share is recorded
@@ -112,6 +114,18 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private static void WithRecord(string key, string scUID, string withdrawalRequestHash, Action<WithdrawalRecord> body, bool skipWhenFull = false) =>
             WithRecord(key, scUID, withdrawalRequestHash, record => { body(record); return 0; }, skipWhenFull ? () => 0 : null);
+
+        /// <summary>
+        /// Drops the record held for <paramref name="key"/> under its own lock, when <paramref name="mayGo"/> says so then. Every
+        /// record leaves the map under its lock, so a thread holding a record's lock always finds it held and never waits for
+        /// <see cref="CapacityLock"/> while it holds one (<see cref="MakeRoom"/> takes them in the other order).
+        /// </summary>
+        private static bool DropUnderItsLock(string key, Func<WithdrawalRecord, bool> mayGo)
+        {
+            if (!_withdrawals.TryGetValue(key, out var record)) return false;
+            lock (record.Lock)
+                return mayGo(record) && _withdrawals.TryRemove(new KeyValuePair<string, WithdrawalRecord>(key, record));
+        }
 
         /// <summary>Tests only: runs when a start finds its record already held, before it takes the record's lock.</summary>
         internal static Action<string>? AfterRecordFoundForTests;
@@ -527,7 +541,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash))
                 return;
-            _withdrawals.TryRemove(BuildKey(scUID, withdrawalRequestHash), out _);
+            DropUnderItsLock(BuildKey(scUID, withdrawalRequestHash), _ => true);
             ClearContractPin(scUID, withdrawalRequestHash, reason);
         }
 
@@ -707,9 +721,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 .ToList();
 
             foreach (var key in expired)
-            {
-                _withdrawals.TryRemove(key, out _);
-            }
+                DropUnderItsLock(key, record => now - record.LastActivity > RECORD_EXPIRY_SECONDS); // judged again under its lock
 
             if (expired.Count > 0)
             {
