@@ -71,9 +71,11 @@ namespace VerifiedXCore.Tests
 
             ErrorLogUtility.LogError("written after all", "ErrorLogBounds.Place");
 
+            // The error log is written behind the call: wait for the line itself, not for the move before it.
+            static bool Written(string file) =>
+                File.Exists(file) && File.ReadAllLines(file).Any(l => l.EndsWith("[ErrorLogBounds.Place] : written after all"));
             var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (DateTime.UtcNow < deadline && !File.Exists(path + ".1")) await Task.Delay(50);
-            await Task.Delay(200);
+            while (DateTime.UtcNow < deadline && !Written(path)) await Task.Delay(50);
             Assert.True(File.Exists(path + ".1"));
             Assert.Equal(101L * 1024 * 1024, new FileInfo(path + ".1").Length);
             Assert.Contains(File.ReadAllLines(path), l => l.EndsWith("[ErrorLogBounds.Place] : written after all"));
