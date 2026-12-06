@@ -256,6 +256,42 @@ namespace VerifiedXCore.Tests
             finally { Globals.DataDatesAsTextHeight = prior; }
         }
 
+        /// <summary>
+        /// The store trims a row's text when it keeps it, and the reuse check looked the UniqueId up as given: a padded
+        /// UniqueId passed it and was filed under the unpadded key, so one requester could gather many rows under one key.
+        /// From Globals.WithdrawalUniqueIdUnpaddedHeight a UniqueId with spaces at either end is refused, at admission and
+        /// in a block.
+        /// </summary>
+        [Fact]
+        public async Task FromTheUnpaddedHeight_AUniqueIdWithSpacesAtAnEnd_IsRefused_AtAdmissionAndInABlock()
+        {
+            var uniqueId = Guid.NewGuid().ToString("N");
+            Assert.True(VBTCWithdrawalRequest.Save(MinedRow(uniqueId, "HP", 1.0M, Gate - 10, VBTCWithdrawalStatus.Completed)));
+            var prior = Globals.WithdrawalUniqueIdUnpaddedHeight;
+            try
+            {
+                Globals.WithdrawalUniqueIdUnpaddedHeight = Gate + 10;
+                // Below the height a padded UniqueId passes the reuse check, though the store keeps it as the mined key.
+                var (_, below) = await TransactionValidatorService.VerifyTX(Request(" " + uniqueId, 0.0001M), blockVerify: true, blockHeight: Gate + 9);
+                Assert.DoesNotContain("cannot be reused", below);
+                Assert.DoesNotContain("no spaces at either end", below);
+
+                foreach (var padded in new[] { " " + uniqueId, uniqueId + " ", "  " + uniqueId + "  " })
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(Request(padded, 0.0001M), blockVerify: true, blockHeight: Gate + 10);
+                    Assert.False(ok);
+                    Assert.Contains("no spaces at either end", why);
+                }
+                Globals.LastBlock = new Block { Height = Gate + 9 };                       // admission, for the block at the height
+                var (admitted, admittedWhy) = await TransactionValidatorService.VerifyTX(Request(uniqueId + " ", 0.0001M));
+                Assert.False(admitted);
+                Assert.Contains("no spaces at either end", admittedWhy);
+                var (_, fresh) = await TransactionValidatorService.VerifyTX(Request("a b " + Guid.NewGuid().ToString("N"), 0.0001M));
+                Assert.DoesNotContain("no spaces at either end", fresh);                // a space inside is the request's own
+            }
+            finally { Globals.WithdrawalUniqueIdUnpaddedHeight = prior; }
+        }
+
         [Fact]
         public async Task BlockPath_JudgesAtTheBlocksHeight()
         {

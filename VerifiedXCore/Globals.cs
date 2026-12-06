@@ -894,6 +894,15 @@ namespace VerifiedXCore
         public const long RekeyDueTimeTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a withdrawal request's UniqueId has no whitespace at either end. The store trims a row's text when it
+        /// keeps it, and the reuse check looked the UniqueId up as given: a padded one passed it and was filed under the unpadded key,
+        /// so one requester could gather many rows under one key and make every later request under it read them all.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long WithdrawalUniqueIdUnpaddedHeight = long.MaxValue;
+        public const long WithdrawalUniqueIdUnpaddedTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a bridge exit to Bitcoin names the Base address that burned (BaseBurner). A part that can never be paid
         /// (its destination is its own vault's) or that its vault cannot pay is refunded to that address; an exit without it
         /// completed on its other parts and that part's share went to nobody.
