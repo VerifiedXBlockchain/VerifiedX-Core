@@ -62,7 +62,7 @@ namespace VerifiedXCore.Utilities
         /// back the minute before; a single note when the source has just used its minute up; or null for a line held back.
         /// A line with no source (a blank separator, or a batch of lines from many places) is written as it is.
         /// </summary>
-        private static string? WithinSourceBudget(string path, string? source, string text)
+        internal static string? WithinSourceBudget(string path, string? source, string text)
         {
             if (string.IsNullOrEmpty(source)) return text;
             var name = source.Length > 128 ? source.Substring(0, 128) : source;
@@ -123,8 +123,7 @@ namespace VerifiedXCore.Utilities
                 await gate.Lock.WaitAsync();
                 try
                 {
-                    RotateIfFull(path);
-                    await File.AppendAllTextAsync(path, text);
+                    if (RotateIfFull(path)) await File.AppendAllTextAsync(path, text);
                 }
                 finally { gate.Lock.Release(); }
             }
@@ -143,8 +142,7 @@ namespace VerifiedXCore.Utilities
                 gate.Lock.Wait();
                 try
                 {
-                    RotateIfFull(path);
-                    File.AppendAllText(path, text);
+                    if (RotateIfFull(path)) File.AppendAllText(path, text);
                 }
                 finally { gate.Lock.Release(); }
             }
@@ -173,15 +171,20 @@ namespace VerifiedXCore.Utilities
             return cut.Length <= limit ? cut : cut.Substring(0, limit);
         }
 
-        private static void RotateIfFull(string path)
+        /// <summary>
+        /// Moves a full log aside. False when the file is full and could not be moved (held open by another program,
+        /// say): the line is then not written, so a log that cannot rotate stops growing at its bound.
+        /// </summary>
+        private static bool RotateIfFull(string path)
         {
             try
             {
-                if (Length(path) < MaxFileBytes) return;
+                if (Length(path) < MaxFileBytes) return true;
                 File.Move(path, path + ".1", overwrite: true);
+                return true;
             }
-            catch (IOException) { /* moved by another process, or held open: written to as it is */ }
-            catch (UnauthorizedAccessException) { }
+            catch (IOException) { return false; } // held open, or moved by another process meanwhile
+            catch (UnauthorizedAccessException) { return false; }
         }
     }
 }
