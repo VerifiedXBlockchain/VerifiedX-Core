@@ -185,11 +185,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 () => SubmitMintWithProofAsUser(record, ownerAddress, userBaseAddress));
 
         /// <summary>
-        /// Collects a lock's signatures and submits its mint. When Base refuses the mint before anything is sent, the
-        /// signatures are collected afresh and it is submitted again, up to <see cref="MintAttempts"/> times: the
-        /// contract counts signatures against its signer lists as they are when the mint runs, so signatures collected
-        /// before a change of those lists, or in a form the contract does not read, are replaced by ones it counts.
-        /// Only after the last refusal is the lock marked failed.
+        /// Collects a lock's signatures and submits its mint. When Base refuses the mint before anything is sent, or the
+        /// sent mint reverts in a block, the signatures are collected afresh and it is submitted again, up to
+        /// <see cref="MintAttempts"/> times: the contract counts signatures against its signer lists as they are when the
+        /// mint runs, so signatures collected before a change of those lists, or in a form the contract does not read,
+        /// are replaced by ones it counts. Only after the last refusal or revert is the lock marked failed.
         /// </summary>
         internal static async Task CollectAndMint(BridgeLockRecord record, string tag,
             Func<Task<(Dictionary<string, string>? Signatures, int Required)>> collect, Func<Task<(MintSend Outcome, string? Reason)>> submit)
@@ -260,15 +260,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 LogUtility.Log($"[UserBridgeMint] {tag}Attestations ready for {lockId}: {signatures.Count}/{requiredSigs}", "UserBridgeMintService");
 
                 var (outcome, reason) = await submit();
-                if (outcome != MintSend.Refused) return;
-                // Refused because an earlier submission of this lock went through after all: it is minted.
+                if (outcome != MintSend.Refused && outcome != MintSend.Reverted) return;
+                // Refused or reverted because an earlier submission of this lock went through after all: it is minted.
                 if (await MintedAfterAll(lockId, tag)) return;
                 if (attempt >= MintAttempts)
                 {
                     BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed, errorMessage: $"Mint submission error: {reason}");
                     return;
                 }
-                LogUtility.Log($"[UserBridgeMint] {tag}Base refused the mint for {lockId} ({reason}); collecting signatures again ({attempt}/{MintAttempts}).", "UserBridgeMintService");
+                LogUtility.Log($"[UserBridgeMint] {tag}Base {(outcome == MintSend.Reverted ? "reverted" : "refused")} the mint for {lockId} ({reason}); collecting signatures again ({attempt}/{MintAttempts}).", "UserBridgeMintService");
                 await Task.Delay(MintRetryDelayMs);
             }
         }
@@ -652,7 +652,8 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 // Reverted because another submission of this lock was in a block first: it is minted.
                 if (await MintedAfterAll(lockId, "")) return (MintSend.Confirmed, null);
-                BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed, errorMessage: $"mintWithProof TX reverted: {txHash}");
+                // Otherwise the caller collects the signatures again, or marks the lock failed after its last attempt.
+                BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.ProofSubmitted, errorMessage: $"mintWithProof TX reverted: {txHash}");
                 LogUtility.Log($"[UserBridgeMint] mintWithProof REVERTED for lock {lockId}: {txHash}", "UserBridgeMintService");
                 return (MintSend.Reverted, $"mintWithProof TX reverted: {txHash}");
             }

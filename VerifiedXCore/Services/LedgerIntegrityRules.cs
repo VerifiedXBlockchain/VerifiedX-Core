@@ -1461,7 +1461,7 @@ namespace VerifiedXCore.Services
         /// the completion checks were lower-bound or upper-bound only (or absent), and a negative payment debited the
         /// buyer "negatively" and credited its recipient negatively - minting VFX or draining an arbitrary account.
         /// </summary>
-        public static string? SaleAmounts(Transaction tx)
+        public static string? SaleAmounts(Transaction tx, long? height = null)
         {
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data)) return null;
             try
@@ -1473,7 +1473,7 @@ namespace VerifiedXCore.Services
                     var soldFor = jobj["SoldFor"]?.ToObject<decimal?>();
                     return soldFor is > 0M ? null : "Sale price must be greater than zero.";
                 }
-                foreach (var (p, _) in SameBlockDebitGuard.SalePaidTransactions(tx))
+                foreach (var (p, _) in SameBlockDebitGuard.SalePaidTransactions(tx, height))
                     if (p.Amount <= 0M || p.Fee < 0M)
                         return "Every sale payment must have a positive amount and a non-negative fee.";
             }

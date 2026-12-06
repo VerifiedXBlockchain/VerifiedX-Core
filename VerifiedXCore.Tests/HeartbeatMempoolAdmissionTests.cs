@@ -18,7 +18,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// Validator heartbeats are free. The mempool holds one registration or heartbeat per validator, takes no heartbeat
-    /// larger than an honest one needs, and a fee-paying transaction displaces same-rated free ones when the pool is full.
+    /// larger than an honest one needs, and a fee-paying transaction displaces free ones, whatever their rating, when the pool is full.
     /// Driven through a peer's SendTxToMempool, as a relayed transaction arrives.
     /// </summary>
     [Collection("DbContextSequential")]
@@ -166,16 +166,17 @@ namespace VerifiedXCore.Tests
             Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Register(""), TransactionData.GetPool(), out var honestWhy), honestWhy);
         }
 
-        [Fact]
-        public async Task APoolFullOfFreeHeartbeats_TakesAFeePayingTransfer_ButNotAnotherFreeHeartbeat()
+        /// <summary>
+        /// Fills the pool to within 300 bytes of its size cap with three relayed heartbeats and free heartbeats from other
+        /// validators (pooled before the per-validator rule, or each at the cap from its own funded validator: either way
+        /// they are rated A and pay nothing).
+        /// </summary>
+        private async Task FillWithFreeHeartbeats()
         {
-            await Start();
             foreach (var v in Signers.Take(3))
                 await Relay(Heartbeat(v));
             Assert.Equal(3, TransactionData.GetPool().Count());
 
-            // Free heartbeats from other validators filling the rest of the pool (pooled before this rule, or each at the cap
-            // from its own funded validator: either way they are rated A, as a transfer is, and pay nothing).
             var pool = TransactionData.GetPool();
             const int Rows = 50;
             var remaining = Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes - 300;
@@ -201,13 +202,37 @@ namespace VerifiedXCore.Tests
             var late = Heartbeat(Signers[3]);
             await Relay(late);
             Assert.False(IsPooled(late));
+        }
 
-            // A transfer paying its fee, rated as the heartbeats are, is taken: free heartbeats make room for it.
-            var transfer = Transfer(0.1M);
-            Assert.Equal(TransactionRating.A, await TransactionRatingService.GetTransactionRating(transfer));
+        private async Task AssertFullPoolTakesTransfer(decimal amount, TransactionRating rating)
+        {
+            var transfer = Transfer(amount);
+            Assert.Equal(rating, await TransactionRatingService.GetTransactionRating(transfer));
             await Relay(transfer);
-            Assert.True(IsPooled(transfer), "the fee-paying transfer was refused by a pool full of free heartbeats");
+            Assert.True(IsPooled(transfer), $"the fee-paying transfer rated {rating} was refused by a pool full of free heartbeats");
             Assert.True(MempoolEvictionUtility.GetMempoolStats().sizeBytes <= Globals.MaxMempoolSizeBytes);
+        }
+
+        [Fact]
+        public async Task APoolFullOfFreeHeartbeats_TakesAFeePayingTransfer_ButNotAnotherFreeHeartbeat()
+        {
+            await Start();
+            await FillWithFreeHeartbeats();
+            // A transfer paying its fee, rated as the heartbeats are, is taken: free heartbeats make room for it.
+            await AssertFullPoolTakesTransfer(0.1M, TransactionRating.A);
+        }
+
+        /// <summary>
+        /// A transfer under 0.1 VFX is rated below the free heartbeats; paying its fee, it still makes room among them.
+        /// </summary>
+        [Theory]
+        [InlineData(0.05, TransactionRating.B)]
+        [InlineData(0.0005, TransactionRating.D)]
+        public async Task APoolFullOfFreeHeartbeats_TakesAFeePayingTransferRatedBelowThem(double amount, TransactionRating rating)
+        {
+            await Start();
+            await FillWithFreeHeartbeats();
+            await AssertFullPoolTakesTransfer((decimal)amount, rating);
         }
     }
 }

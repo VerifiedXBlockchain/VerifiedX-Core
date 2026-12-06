@@ -1618,6 +1618,33 @@ namespace VerifiedXCore.Bitcoin.Services
             catch { return false; }
         }
 
+        /// <summary>
+        /// A Round 2 signature share in the form the FROST library writes one: its header for this ciphersuite and nothing
+        /// else besides "share", a scalar below the curve's order in 64 lowercase hex digits. A share in any other form
+        /// failed aggregation with nobody named; it is now no share, and its holder is named as withholding one.
+        /// </summary>
+        internal static bool IsSignatureShare(string? json)
+        {
+            if (string.IsNullOrEmpty(json) || json.Length > 256) return false;
+            try
+            {
+                // A peer's text: read within the bounds a package is held to.
+                if (VerifiedXCore.Utilities.BoundedJson.Parse(json, FrostRequestBodyLimits.PackageShape) is not JObject o || o.Count != 2) return false;
+                if (o["header"] is not JObject h || h.Count != 2
+                    || h["version"]?.Type != JTokenType.Integer || (long)h["version"]! != 0
+                    || h["ciphersuite"]?.Type != JTokenType.String || (string?)h["ciphersuite"] != "FROST-secp256k1-SHA256-TR-v1")
+                    return false;
+                if (o["share"]?.Type != JTokenType.String) return false;
+                var hex = (string)o["share"]!;
+                if (hex.Length != 64 || hex.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f'))) return false;
+                return string.CompareOrdinal(hex, Secp256k1Order) < 0; // equal-length lowercase hex: text order is number order
+            }
+            catch { return false; }
+        }
+
+        /// <summary>The order of the secp256k1 group, in lowercase hex.</summary>
+        private const string Secp256k1Order = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+
         private static async Task<(Dictionary<string, string>? Nonces, List<string> Unanswered, List<string> Unreadable)> CollectSigningRound1Nonces(
             string sessionId,
             List<VBTCValidator> validators,
@@ -1675,7 +1702,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 }, answer => answer.Commitment != null, enough, SigningPeerDeadline, SigningGrace, cancel);
 
                 var nonceResult = answers.Where(a => a.Value.Commitment != null).ToDictionary(a => a.Key.ValidatorAddress, a => a.Value.Commitment!);
-                var unanswered = validators.Where(v => !answers.ContainsKey(v)).Select(v => v.ValidatorAddress).ToList();
+                // A holder that answered without a commitment of its own (an error status, a reply that does not read, no entry
+                // for itself) is named with those that did not answer: unnamed, it was asked again every attempt.
+                var unanswered = validators.Where(v => !answers.TryGetValue(v, out var a) || (a.Commitment == null && !a.Unreadable))
+                    .Select(v => v.ValidatorAddress).ToList();
                 var unreadable = answers.Where(a => a.Value.Unreadable).Select(a => a.Key.ValidatorAddress).OrderBy(a => a, StringComparer.Ordinal).ToList();
                 LogUtility.Log($"[FROST MPC] Collected {nonceResult.Count}/{validators.Count} nonces", "FrostMPCService.CollectSigningRound1Nonces");
                 return (nonceResult.Count > 0 ? nonceResult : null, unanswered, unreadable);
@@ -1741,7 +1771,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                     && json["ShareGenerated"]?.Value<bool>() == true)
                                 {
                                     var share = json["SignatureShare"]?.Value<string>();
-                                    if (!string.IsNullOrEmpty(share))
+                                    if (IsSignatureShare(share))
                                     {
                                         lock (shares)
                                         {
@@ -1831,7 +1861,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                     {
                                         // Its own share only, as for the commitments.
                                         var data = sharesObj[validator.ValidatorAddress]?.Value<string>();
-                                        if (!string.IsNullOrEmpty(data) && !shares.ContainsKey(validator.ValidatorAddress))
+                                        if (IsSignatureShare(data) && !shares.ContainsKey(validator.ValidatorAddress))
                                             shares[validator.ValidatorAddress] = data;
                                     }
                                 }
@@ -1853,7 +1883,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 LogUtility.Log($"[FROST MPC] Final signature share collection: {shares.Count}/{validators.Count}", "FrostMPCService.CollectSigningRound2Shares");
-                return shares.Count > 0 ? shares : null;
+                // None at all is an answer too: every holder in the set withheld its share, and is named for it (null was
+                // read as nothing to judge, and nobody was named).
+                return shares;
             }
             catch (Exception ex)
             {

@@ -81,6 +81,11 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             var burn = NormalizeBurn(RedeemedBurn(tx.TransactionType, jobj, at));
+            // From Globals.BridgeAllocationsDrawnHeight an Allocations array the typed reader cannot read refuses the
+            // transaction, as the reader before Globals.BridgeAllocationsArrayHeight did by throwing: AllocatedLockIds read it
+            // as no allocations, so a node with that rule took a block that every node without it refused.
+            if (at >= Globals.BridgeAllocationsDrawnHeight && UnreadableAllocations(jobj))
+                return (false, $"{UnreadableAllocationsPrefix}: its Allocations array cannot be read as allocations.");
             var lockIds = at >= Globals.BridgeAllocationsArrayHeight ? AllocatedLockIds(jobj) : ExtractLockIds(jobj, asApply: at >= Globals.PathAuditRulesHeight);
 
             // Check everything first, then register, so a rejected tx leaves the state untouched.
@@ -137,6 +142,20 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             var ids = (read ?? new()).Select(a => a?.LockId).Append(jobj["LockId"]?.ToString());
             return ids.Select(NormalizeLockId).Where(id => id.Length > 0).Distinct(StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>The reason a bridge transaction with an Allocations array that cannot be read is refused in a block.</summary>
+        public const string UnreadableAllocationsPrefix = "Bridge transaction refused";
+
+        /// <summary>
+        /// Whether Allocations is an array the typed reader cannot read (an element that is not an allocation, an amount
+        /// that is not a number), read as <see cref="ExtractLockIds"/> reads it for apply. Any other shape is not this rule's.
+        /// </summary>
+        internal static bool UnreadableAllocations(JObject jobj)
+        {
+            if (jobj["Allocations"] is not JArray allocs) return false;
+            try { allocs.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(); return false; }
+            catch { return true; }
         }
 
         /// <summary>A lock id as the lock look-up matches it: trimmed, any case.</summary>

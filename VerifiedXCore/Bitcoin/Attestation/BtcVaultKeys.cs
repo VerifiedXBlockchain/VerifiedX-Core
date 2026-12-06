@@ -465,6 +465,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Why a re-key transaction made at <paramref name="txTimestamp"/> is not taken at <paramref name="vfxHeight"/>, or
+        /// null: <see cref="Refusal"/>, then <see cref="CeremonyTimeRefusal"/>. Admission, a block's validation, its apply and
+        /// the mempool's look for a re-key already held all ask this one question; the mempool's once asked only the first
+        /// half, so a held re-key that the second refused kept a valid one out.
+        /// </summary>
+        public static string? RekeyRefusal(BtcRekey rekey, long txTimestamp, long vfxHeight, out VaultDepositScriptRow? newKey, LiteDatabase? db = null) =>
+            Refusal(rekey, vfxHeight, out newKey, db) ?? CeremonyTimeRefusal(rekey, txTimestamp, vfxHeight);
+
+        /// <summary>
         /// Why a re-key is refused for the ceremony time in its new key's UID, against the time of the transaction that
         /// carries it; null when the time stands, and before <see cref="Globals.RekeyCeremonyTimeHeight"/>. The time must
         /// read as a number and not lie ahead of the transaction's own by more than the skew a transaction's time is
@@ -587,7 +596,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ErrorLogUtility.LogError($"Re-key {tx?.Hash} at block {vfxHeight} was not applied: {parseReason}", "BtcVaultKeys.ApplyRekey()");
                 return;
             }
-            var refusal = Refusal(rekey, vfxHeight, out var newKey, db) ?? CeremonyTimeRefusal(rekey, tx!.Timestamp, vfxHeight);
+            var refusal = RekeyRefusal(rekey, tx!.Timestamp, vfxHeight, out var newKey, db);
             if (refusal != null || newKey == null)
             {
                 ErrorLogUtility.LogError($"Re-key {tx!.Hash} of vault {rekey.ContractUID} at block {vfxHeight} was not applied: {refusal}", "BtcVaultKeys.ApplyRekey()");

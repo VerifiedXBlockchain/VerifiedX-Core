@@ -666,6 +666,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .ToList();
         }
 
+        /// <summary>
+        /// The vault's settled withdrawals whose share is still owed back (recorded, not yet paid back). Read through the
+        /// index on <see cref="VaultWithdrawalRow.ShareReturnDueBitcoinHeight"/>, which is above 0 exactly while a share is
+        /// owed: settled rows with nothing owed (nearly all of them) are never loaded.
+        /// </summary>
+        public static List<VaultWithdrawalRow> SharesStillOwed(string scUID, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var collation = d.Collation;
+            return d.GetCollection<VaultWithdrawalRow>(Withdrawals)
+                .Find(LiteDB.Query.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
+                .Where(x => x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
+                    && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
+                .ToList();
+        }
+
         public static List<VaultWithdrawalRow> WithdrawalsInState(VaultWithdrawalState state, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(x => x.State == state).ToList();
 
