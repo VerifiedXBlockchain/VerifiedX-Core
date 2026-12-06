@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
@@ -126,6 +127,54 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The vault's key made ten holders strong, signing with seven (the pair's count of ten is six, and ten running spare
+        /// two): the four signers and six more validators, registered on chain. Returns the ten.
+        /// </summary>
+        private List<V> TenHoldersSigningWithSeven(string vault)
+        {
+            var holders = Signers.Concat(Enumerable.Range(0, 6).Select(_ => NewKey())).ToList();
+            var h = Tip + 1;
+            foreach (var v in holders.Skip(Signers.Count))
+            {
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = h, Hash = $"h{h}-{Guid.NewGuid():N}",
+                    Transactions = new System.Collections.Generic.List<VfxTx> { Lifecycle(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER, h) } });
+                h++;
+            }
+            var key = BtcAttestStore.ScriptRowForVault(vault)!;
+            key.Holders = holders.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            key.MinSigners = 7;
+            BtcAttestStore.SaveScript(key);
+            Assert.Equal(6, FrostDkgAttestation.PairThreshold(10));
+            Assert.Equal(2, BtcVaultKeys.SpareBeforeRekey(10, 7));
+            return holders;
+        }
+
+        /// <summary>
+        /// The above-pair rule waits for the pair (a re-key before it is made at 67%, which would be above the pair again),
+        /// and leaves an S3C vault's key, its owner's matter, alone: neither is due while all its holders run.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AKeyAboveThePair_IsNotDue_WhileThePairIsNotLive_OrWhenItIsAnS3CVaults(bool s3c)
+        {
+            var (priorPair, priorAbove) = (Globals.VaultKeyPairHeight, Globals.KeyAbovePairHeight);
+            try
+            {
+                await Start();
+                var vault = s3c ? await CreateS3CVault(H1 + 1) : (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+                var holders = TenHoldersSigningWithSeven(vault);
+                Globals.KeyAbovePairHeight = Tip + 1;
+                Globals.VaultKeyPairHeight = s3c ? Tip + 1 : long.MaxValue;              // the S3C case has the pair live
+                await ToNextEpoch(holders);
+                var key = BtcAttestStore.ScriptRowForVault(vault)!;
+                Assert.Equal(10, key.HealthyHolders);
+                Assert.Equal(0, key.RekeyDueSinceVfxHeight);
+            }
+            finally { (Globals.VaultKeyPairHeight, Globals.KeyAbovePairHeight) = (priorPair, priorAbove); }
+        }
+
+        /// <summary>
         /// The pair made only keys after it sign at 55%: a public key re-keyed at 67% before it, or made at a creator's higher
         /// count, kept a count that fewer than a third of its holders can block, and nothing made it due while its holders
         /// ran. From KeyAbovePairHeight, with the pair live, such a key is due; its re-key at the pair's count is not.
@@ -141,24 +190,12 @@ namespace VerifiedXCore.Tests
             {
                 await Start();
                 var vault = await CreateVault(H1 + 1, keyHolders: Signers);
-                var holders = Signers.Concat(Enumerable.Range(0, 6).Select(_ => NewKey())).ToList();
-                var h = Tip + 1;
-                foreach (var v in holders.Skip(Signers.Count))                          // the six others register on chain
-                {
-                    BlockchainData.GetBlocks().InsertSafe(new Block { Height = h, Hash = $"h{h}-{Guid.NewGuid():N}", Transactions = new System.Collections.Generic.List<VfxTx> { Lifecycle(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER, h) } });
-                    h++;
-                }
-                var key = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
-                key.Holders = holders.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
-                key.MinSigners = 7;
-                BtcAttestStore.SaveScript(key);
-                Assert.Equal(6, FrostDkgAttestation.PairThreshold(10));
-                Assert.Equal(2, BtcVaultKeys.SpareBeforeRekey(10, 7));                // ten running: nothing gone
+                var holders = TenHoldersSigningWithSeven(vault.Uid);
 
                 Globals.VaultKeyPairHeight = Tip + 1;
                 Globals.KeyAbovePairHeight = fromTheHeight ? Tip + 1 : long.MaxValue;
                 await ToNextEpoch(holders);
-                key = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                var key = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
                 Assert.Equal(10, key.HealthyHolders);
                 Assert.Equal(fromTheHeight ? Tip : 0, key.RekeyDueSinceVfxHeight);
                 if (!fromTheHeight) return;
