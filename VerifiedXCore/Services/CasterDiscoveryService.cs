@@ -2499,11 +2499,15 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>One peer's membership records after a seq (GetMembershipRecord), or null when it does not answer, or answers with what <see cref="ParseMembershipReply"/> refuses. Replaceable for tests.</summary>
+        /// <remarks>A peer is asked only at an address <see cref="InputValidationHelper.TryGetPeerIP"/> reads: the addresses
+        /// asked include the ones listed in the held membership record, which record validation does not check the form of.</remarks>
         internal static Func<string, long, Task<MembershipRecordResponse?>> FetchMembershipResponse = async (ip, sinceSeq) =>
         {
+            if (!InputValidationHelper.TryGetPeerIP(ip, out var peerIp))
+                return null;
             using var client = Globals.HttpClientFactory.CreateClient();
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            var url = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetMembershipRecord/{sinceSeq}";
+            var url = $"http://{peerIp}:{Globals.ValAPIPort}/valapi/validator/GetMembershipRecord/{sinceSeq}";
             // Headers only: the body is read below, up to the limit, not buffered whole first.
             using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             if (!resp.IsSuccessStatusCode) return null;
@@ -2554,9 +2558,10 @@ namespace VerifiedXCore.Services
             // Straggler healing (owner request): push missing records to peers behind our head.
             foreach (var r in responses.Where(x => x.HeadSeq < head.RecordSeq))
             {
+                // Pushed to an address only (TryGetPeerIP), as the pull above asks one.
+                if (!InputValidationHelper.TryGetPeerIP(r.Ip, out var ip)) continue;
                 var missing = CasterMembershipStore.GetSince(r.HeadSeq);
                 if (missing.Count == 0) continue;
-                var ip = r.Ip;
                 _ = Task.Run(async () =>
                 {
                     foreach (var rec in missing.OrderBy(x => x.RecordSeq))
