@@ -403,6 +403,58 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Members' budgets are kept apart from the sources' table: with every source slot taken by callers still inside
+        /// their minute, a member at its registered address is still checked, and a new source is still refused.
+        /// </summary>
+        [Fact]
+        public async Task TheSignatureRoute_SourcesFillingTheirTable_NeverRefuseAMemberAtItsAddress()
+        {
+            await Start();
+            var priorMax = BtcReportSignatureBudget.MaxSources;
+            var now = 13_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            BtcReportSignatureBudget.RegisteredIpForTests = (member, _) => member == Signers[1].Address ? "10.0.0.2" : null;
+            BtcReportSignatureBudget.MaxSources = 4;
+            try
+            {
+                var hash = new string('d', 64);
+                BtcReportSignatures.NotePlanned(hash);
+                // Junk from three fresh /64s: three sources and the shared budget fill the table.
+                for (var i = 0; i < 3; i++)
+                    Assert.Equal(BtcReportSignatures.NotValidReason, Handle(hash, Signers[0], i.ToString("x").PadLeft(64, 'e'), $"2001:db8:cccc:{i:x}::1").Value<string>("Message"));
+                Assert.Equal(BtcReportSignatures.NoBudgetReason, Handle(hash, Signers[0], "abcd".PadLeft(64, 'e'), "2001:db8:cccc:ff::1").Value<string>("Message"));
+
+                var member = Handle(hash, Signers[1], hash, "10.0.0.2");
+                Assert.True(member.Value<bool>("Success"), member.Value<string>("Message"));
+                Assert.Single(BtcReportSignatures.For(hash, 0));
+            }
+            finally
+            {
+                BtcReportSignatureBudget.MaxSources = priorMax;
+                BtcReportSignatureBudget.RegisteredIpForTests = null;
+            }
+        }
+
+        /// <summary>A member's own budget still ends at its per-minute count and starts again the next minute.</summary>
+        [Fact]
+        public void TheSignatureBudget_AMembersOwnBudget_IsBoundedAMinute()
+        {
+            var now = 15_000_000L;
+            BtcReportSignatureBudget.NowMs = () => now;
+            BtcReportSignatureBudget.RegisteredIpForTests = (member, _) => member == Signers[1].Address ? "10.0.0.2" : null;
+            try
+            {
+                var at = IPAddress.Parse("10.0.0.2");
+                for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                    Assert.True(BtcReportSignatureBudget.TryTakeFor(Signers[1].Address, at, 1));
+                Assert.False(BtcReportSignatureBudget.TryTakeFor(Signers[1].Address, at, 1));
+                now += 60_000;
+                Assert.True(BtcReportSignatureBudget.TryTakeFor(Signers[1].Address, at, 1));
+            }
+            finally { BtcReportSignatureBudget.RegisteredIpForTests = null; }
+        }
+
+        /// <summary>
         /// A member's answer is read up to its first invalid signature, and a member whose answers carry invalid ones
         /// is no longer read that epoch: every honest signer asks a member that never signs, in every round.
         /// </summary>
