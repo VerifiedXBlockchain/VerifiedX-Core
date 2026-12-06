@@ -51,6 +51,29 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task A_full_log_that_cannot_be_moved_aside_is_not_written_to()
+        {
+            var path = Path.Combine(_dir, "stuck.txt");
+            using (var f = new FileStream(path, FileMode.CreateNew)) f.SetLength(LogFile.MaxFileBytes);
+            Directory.CreateDirectory(path + ".1"); // the move aside fails, as for a file another program holds open
+
+            await LogFile.AppendAsync(path, Environment.NewLine + "[stuck] a line", "Stuck.Place");
+            LogFile.Append(path, Environment.NewLine + "[stuck] another", "Stuck.Place");
+            LogFile.AppendLines(path, new[] { "[stuck] a batch" });
+
+            Assert.Equal(LogFile.MaxFileBytes, new FileInfo(path).Length);
+        }
+
+        [Fact]
+        public async Task A_log_under_its_size_is_written_whatever_is_beside_it()
+        {
+            var path = Path.Combine(_dir, "notfull.txt");
+            Directory.CreateDirectory(path + ".1");
+            await LogFile.AppendAsync(path, Environment.NewLine + "[ok] a line", "NotFull.Place");
+            Assert.Contains("[ok] a line", File.ReadAllLines(path));
+        }
+
+        [Fact]
         public void Lines_written_together_are_each_cut()
         {
             var path = Path.Combine(_dir, "casterlog.txt");

@@ -209,7 +209,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 catch { registered = null; } // unreadable registry: the caller is budgeted as anyone else
                 if (registered != null && System.Net.IPAddress.TryParse(registered, out var at)
                     && string.Equals(VerifiedXCore.Utilities.RemoteIp.Text(at), callerText, StringComparison.Ordinal))
-                    return TryTake("member:" + member);
+                    return TryTakeMember(member);
             }
             var source = VerifiedXCore.Utilities.RemoteIp.Group(caller, v4Bits: 32) ?? "unknown";
             // The shared budget is taken last, so a source past its own never uses it up for the rest.
@@ -221,33 +221,48 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only.</summary>
         internal static Func<long> NowMs = () => Environment.TickCount64;
 
+        /// <summary>
+        /// Members' own budgets, kept apart from the sources' table so that many sources filling theirs never refuse a
+        /// member at its registered address. A key here is only ever an active validator at its registered address, so
+        /// the table is bounded by the signer set; finished minutes are dropped once it holds
+        /// <see cref="MemberEntriesBeforePruning"/>.
+        /// </summary>
+        private static readonly Dictionary<string, (long WindowStartMs, int Used)> UsedByMembers = new(StringComparer.Ordinal);
+        internal const int MemberEntriesBeforePruning = 1_000;
+
         public static bool TryTake(string source) => TryTake(source, ChecksPerSourceAMinute);
 
-        private static bool TryTake(string source, int perMinute)
+        private static bool TryTake(string source, int perMinute) => TryTake(Used, source, perMinute, MaxSources);
+
+        private static bool TryTakeMember(string member) =>
+            TryTake(UsedByMembers, member, ChecksPerSourceAMinute, capacity: null);
+
+        /// <param name="capacity">Keys tracked at once; a new key past it is refused. Null: never refused.</param>
+        private static bool TryTake(Dictionary<string, (long WindowStartMs, int Used)> table, string key, int perMinute, int? capacity)
         {
             lock (Used)
             {
                 var now = NowMs();
-                if (!Used.TryGetValue(source, out var entry) || now - entry.WindowStartMs >= 60_000)
+                if (!table.TryGetValue(key, out var entry) || now - entry.WindowStartMs >= 60_000)
                 {
-                    if (!Used.ContainsKey(source) && Used.Count >= MaxSources)
+                    if (!table.ContainsKey(key) && table.Count >= (capacity ?? MemberEntriesBeforePruning))
                     {
                         // Only finished windows make room: clearing would hand sources still inside theirs a new budget.
-                        foreach (var done in Used.Where(u => now - u.Value.WindowStartMs >= 60_000).Select(u => u.Key).ToList())
-                            Used.Remove(done);
-                        if (Used.Count >= MaxSources) return false;
+                        foreach (var done in table.Where(u => now - u.Value.WindowStartMs >= 60_000).Select(u => u.Key).ToList())
+                            table.Remove(done);
+                        if (capacity != null && table.Count >= capacity) return false;
                     }
                     entry = (now, 0);
                 }
                 if (entry.Used >= perMinute) return false;
-                Used[source] = (entry.WindowStartMs, entry.Used + 1);
+                table[key] = (entry.WindowStartMs, entry.Used + 1);
                 return true;
             }
         }
 
         public static void Clear()
         {
-            lock (Used) Used.Clear();
+            lock (Used) { Used.Clear(); UsedByMembers.Clear(); }
             _registeredIps = null;
         }
     }

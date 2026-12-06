@@ -490,23 +490,26 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// The whole body. The server's own limit on its length still applies while it is read: room for an announced
-        /// length is made only when the server takes a body that long, so a length announced past it is refused by the
-        /// server's read, not allocated here first.
+        /// The whole body. The server's own limit on its length still applies while it is read: an announced length is
+        /// read only when the server takes a body that long, so a length announced past it is refused by the server's
+        /// read. Room grows with the bytes that arrive, up to the announced length, so a body announced and not sent
+        /// holds no more than its first <see cref="BodiesInProgress.UncountedBytes"/>.
         /// </summary>
         private static async Task<(byte[] Bytes, int Length)> ReadAsync(Stream body, long? announced, long? serverLimit)
         {
             if (announced is > 0 && serverLimit != null && announced <= serverLimit && announced <= int.MaxValue)
             {
-                var exact = new byte[announced.Value];
+                var length = (int)announced.Value;
+                var buffer = new byte[Math.Min(length, BodiesInProgress.UncountedBytes)];
                 var read = 0;
-                while (read < exact.Length)
+                while (read < length)
                 {
-                    var got = await body.ReadAsync(exact.AsMemory(read));
+                    if (read == buffer.Length) Array.Resize(ref buffer, (int)Math.Min(length, 2L * buffer.Length));
+                    var got = await body.ReadAsync(buffer.AsMemory(read));
                     if (got == 0) break;
                     read += got;
                 }
-                return (exact, read);
+                return (buffer, read);
             }
             using var copy = new MemoryStream();
             await body.CopyToAsync(copy);
