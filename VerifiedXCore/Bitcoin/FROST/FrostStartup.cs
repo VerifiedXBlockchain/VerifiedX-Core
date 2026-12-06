@@ -3964,6 +3964,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (withdrawalRequestHash.StartsWith(FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase)
                     && FrostSigningAuthorization.TxidsOfOtherExits(withdrawalRequestHash, scUID, requestedTxId) is { Count: > 0 } ofOtherExits)
                     allRecords = allRecords.Where(e => string.IsNullOrEmpty(e.BtcTxId) || e.NeedsOperatorRelease(exactSince) || !ofOtherExits.Contains(e.BtcTxId.Trim())).ToList();
+                // A record from before exact spellings, not released, may be the only trace of two transactions (one signed
+                // under another spelling was recorded over): no share is given for this payment at all, not even for the
+                // transaction it names (its missing inputs would complete it while the other can still pay). Asked before a
+                // watched vault's records are narrowed to the ones state does not explain, which passed over such a record
+                // when it named no transaction, the requested one, one state fixes, or one spending a requested coin.
+                if (allRecords.FirstOrDefault(e => e.NeedsOperatorRelease(exactSince)) is { } unreleased)
+                    return (false, $"This validator signed {(string.IsNullOrEmpty(unreleased.BtcTxId) ? "a transaction" : $"transaction {unreleased.BtcTxId}")} for this withdrawal before exact spellings; a transaction signed then under another spelling may have been recorded over it. " +
+                        "An operator confirms none can pay and releases it (POST /frost/evidence/release/{scUID}?withdrawal=...&confirm=true on this node).");
                 var records = allRecords.Where(e => !string.IsNullOrEmpty(e.BtcTxId)).ToList();
                 bool IsRequested(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence e) =>
                     string.Equals(e.BtcTxId, (requestedTxId ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
@@ -3988,12 +3996,6 @@ namespace VerifiedXCore.Bitcoin.FROST
                     allRecords = records;
                 }
                 var dead = new List<(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence Record, string Detail)>();
-                // A record from before exact spellings, not released, may be the only trace of two transactions (one signed
-                // under another spelling was recorded over): no share is given for this payment at all, not even for the
-                // transaction it names (its missing inputs would complete it while the other can still pay).
-                if (allRecords.FirstOrDefault(e => e.NeedsOperatorRelease(exactSince)) is { } unreleased)
-                    return (false, $"This validator signed {(string.IsNullOrEmpty(unreleased.BtcTxId) ? "a transaction" : $"transaction {unreleased.BtcTxId}")} for this withdrawal before exact spellings; a transaction signed then under another spelling may have been recorded over it. " +
-                        "An operator confirms none can pay and releases it (POST /frost/evidence/release/{scUID}?withdrawal=...&confirm=true on this node).");
                 foreach (var evidence in records.Where(e => !IsRequested(e)))
                 {
                     var (ok, reason, detail) = await CheckPriorSignedRecordAsync(scUID, evidence);
