@@ -10,6 +10,7 @@ using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 using VfxTx = VerifiedXCore.Models.Transaction;
 
@@ -744,8 +745,8 @@ namespace VerifiedXCore.Tests
             // A held copy without enough signers holds nothing out, and admitting a good copy takes it out.
             pool.DeleteMany(x => x.Hash == first.Hash || x.Hash == second.Hash);
             Assert.True((await TransactionValidatorService.VerifyTX(first)).Item1);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(first, pool, out var firstWhy), firstWhy);
             Assert.Null(pool.FindOne(x => x.Hash == unsigned.Hash));
-            pool.InsertSafe(first);
             Assert.Null(pool.FindOne(x => x.Hash == second.Hash));
             await Accepted(second, H1 + 2);
 
@@ -772,6 +773,41 @@ namespace VerifiedXCore.Tests
             // The report is in: what is left of it in the mempool can no longer be mined and goes.
             Assert.Empty(await TransactionData.ProcessTxPool());
             Assert.Empty(pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT));
+        }
+
+        /// <summary>
+        /// Two copies of one report that both passed verification before either was inserted (they arrived together): the
+        /// insert takes the first and refuses the second, on a peer's path and on this node's own, and the first stays.
+        /// </summary>
+        [Fact]
+        public async Task TwoCopiesVerifiedTogether_TheMempoolTakesTheFirstOnly()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000));
+            _btc.MineEmpty(3);
+            var report = Forward(at);
+            var first = Signed(report);
+            var second = Tx(report);
+            second.Timestamp += 1;
+            second.Build();
+            var third = Tx(report);
+            third.Timestamp += 2;
+            third.Build();
+            foreach (var tx in new[] { first, second, third })
+            {
+                tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx); // none held yet: each passes
+                Assert.True(ok, why);
+            }
+
+            var pool = TransactionData.GetPool();
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(first, pool, out var firstWhy), firstWhy);
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(second, pool, out var secondWhy));
+            Assert.Contains("already in the mempool", secondWhy);
+            Assert.False(await TransactionData.AddToPool(third));
+
+            Assert.Equal(first.Hash, Assert.Single(pool.Find(x => x.TransactionType == TransactionType.VBTC_V2_BTC_REPORT)).Hash);
         }
 
         /// <summary>

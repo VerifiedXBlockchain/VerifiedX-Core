@@ -123,8 +123,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     LogUtility.Log($"[MintSubmission] Error submitting mintWithProof for lock {record.LockId}: {ex.Message}",
                         "BaseBridgeMintSubmissionService.ProcessAttestationReadyRecords");
-                    BridgeLockRecord.UpdateStatus(record.LockId, BridgeLockStatus.AttestationReady,
-                        errorMessage: $"Mint submission failed: {ex.Message}");
+                    // A lock sent back to have its signatures collected again stays so.
+                    if (BridgeLockRecord.GetByLockId(record.LockId)?.Status != BridgeLockStatus.AttestationPending)
+                        BridgeLockRecord.UpdateStatus(record.LockId, BridgeLockStatus.AttestationReady,
+                            errorMessage: $"Mint submission failed: {ex.Message}");
                 }
             }
         }
@@ -132,18 +134,28 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// What a lock becomes once its sent mint's receipt is known (true: in a block and succeeded; false: reverted;
         /// null: in no block). Minted when Base holds the mint in a block, or when the contract says it has minted the
-        /// lock (another submission was first). Otherwise back to ready, so that it is submitted again: the contract is
-        /// asked first then, and mints a lock once.
+        /// lock (another submission was first). A mint that reverted, of a lock the contract says it has not minted, has
+        /// its signatures collected again (<see cref="BridgeLockStatus.AttestationPending"/>): the contract counts them
+        /// against its signer lists as they are when the mint runs, and the same signatures sent again would be refused
+        /// again. Otherwise back to ready, so that it is submitted again: the contract is asked first then, and mints a
+        /// lock once.
         /// </summary>
         internal static async Task ResolveSentMintAsync(string lockId, string txHash, bool? receipt)
         {
-            if (receipt == true || await UserBridgeMintService.LockMintedOnBaseAsync(lockId) == true)
+            var minted = receipt == true ? true : await UserBridgeMintService.LockMintedOnBaseAsync(lockId);
+            if (minted == true)
             {
                 BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Minted, baseTxHash: txHash, errorMessage: "");
                 LogUtility.Log($"[MintSubmission] mintWithProof CONFIRMED for lock {lockId}: {txHash}", "BaseBridgeMintSubmissionService.SubmitMintWithProof");
                 return;
             }
             var why = receipt == false ? $"mintWithProof TX reverted: {txHash}" : $"mintWithProof TX {txHash} was in no Base block within the wait";
+            if (receipt == false && minted == false)
+            {
+                BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.AttestationPending, errorMessage: why);
+                LogUtility.Log($"[MintSubmission] {why} (lock {lockId}); its signatures are collected again.", "BaseBridgeMintSubmissionService.SubmitMintWithProof");
+                return;
+            }
             BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.AttestationReady, errorMessage: why);
             LogUtility.Log($"[MintSubmission] {why} (lock {lockId}); it is submitted again.", "BaseBridgeMintSubmissionService.SubmitMintWithProof");
         }
@@ -268,8 +280,18 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             catch (Exception ex)
             {
-                // Revert status back to AttestationReady so it can be retried
-                BridgeLockRecord.UpdateStatus(record.LockId, BridgeLockStatus.AttestationReady,
+                // Base refused the mint (its gas estimate, say) or it could not be sent. Unless the contract says it has
+                // minted the lock, the lock has its signatures collected again: ones collected before a change of the
+                // contract's signer lists are refused however often they are sent. When the contract cannot be asked, the
+                // lock is back to ready, to be submitted again.
+                bool? minted;
+                try { minted = await UserBridgeMintService.LockMintedOnBaseAsync(record.LockId); }
+                catch (Exception askEx)
+                {
+                    LogUtility.Log($"[MintSubmission] Could not ask Base whether lock {record.LockId} is minted: {askEx.Message}", "BaseBridgeMintSubmissionService.SubmitMintWithProof");
+                    minted = null;
+                }
+                BridgeLockRecord.UpdateStatus(record.LockId, minted == false ? BridgeLockStatus.AttestationPending : BridgeLockStatus.AttestationReady,
                     errorMessage: $"Mint submission error: {ex.Message}");
                 throw;
             }

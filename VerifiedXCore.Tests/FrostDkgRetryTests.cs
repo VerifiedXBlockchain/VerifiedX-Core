@@ -325,6 +325,12 @@ namespace VerifiedXCore.Tests
             var recipientPub = Convert.ToHexString(recipientKey.PubKey.ToBytes()).ToLowerInvariant();
             var sealedPadded = FrostShareCrypto.Seal(padded.ToString(), recipientPub, "s", Id(2), out var key);
             Assert.True(FrostDkgBlame.DisputedShareIsGood(sealedPadded, key, recipientPub, "s", Id(2), commitments[1]));
+            // Wider than a package can be: neither side takes it, so the coordinator rules with the recipient.
+            var wide = (JObject)shares[1][Id(2)]!.DeepClone();
+            wide["padding"] = new JArray(Enumerable.Repeat(0, FrostSessionStorage.MAX_PARTICIPANTS + 17));
+            Assert.Null(FrostDkgBlame.CanonicalShare(wide.ToString()));
+            var sealedWide = FrostShareCrypto.Seal(wide.ToString(), recipientPub, "s", Id(2), out var wideKey);
+            Assert.False(FrostDkgBlame.DisputedShareIsGood(sealedWide, wideKey, recipientPub, "s", Id(2), commitments[1]));
         }
 
         /// <summary>

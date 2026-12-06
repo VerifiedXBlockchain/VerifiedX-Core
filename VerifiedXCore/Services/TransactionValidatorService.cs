@@ -204,11 +204,11 @@ namespace VerifiedXCore.Services
             if (!(sc.PurchaseAmount > 0M))
                 return "Sale price must be greater than zero.";
 
-            var amountError = LedgerIntegrityRules.SaleAmounts(txRequest);
+            var amountError = LedgerIntegrityRules.SaleAmounts(txRequest, height);
             if (amountError != null)
                 return amountError;
 
-            var paid = SameBlockDebitGuard.SalePaidTransactions(txRequest);
+            var paid = SameBlockDebitGuard.SalePaidTransactions(txRequest, height);
             if (paid.Count == 0 || (contractRoyalty && paid.Count != 2))
                 return "Sale payments are missing.";
 
@@ -1878,7 +1878,7 @@ namespace VerifiedXCore.Services
                                 return (txResult, "Amount Sold For cannot be null.");
 
                             // NEW-17: a negative price let the completion's payment be negative (VFX minted).
-                            var salePriceError = LedgerIntegrityRules.SaleAmounts(txRequest);
+                            var salePriceError = LedgerIntegrityRules.SaleAmounts(txRequest, blockHeight);
                             if (salePriceError != null)
                                 return (txResult, salePriceError);
 
@@ -2018,7 +2018,7 @@ namespace VerifiedXCore.Services
                                 var saleRulesHeight = blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1);
                                 if (saleRulesHeight >= Globals.SaleCompleteContractRulesHeight)
                                 {
-                                    var saleAmountError = LedgerIntegrityRules.SaleAmounts(txRequest);
+                                    var saleAmountError = LedgerIntegrityRules.SaleAmounts(txRequest, blockHeight);
                                     if (saleAmountError != null)
                                         return (txResult, saleAmountError);
                                 }
@@ -4492,12 +4492,17 @@ namespace VerifiedXCore.Services
 
                     // From Globals.ExitPartRefundHeight the Base address that burned, when carried, is written as a refund names it.
                     var exitBurner = "";
-                    if (exitGateHeight >= Globals.ExitPartRefundHeight && jobj["BaseBurner"] is { } exitBurnerToken)
+                    if ((exitGateHeight >= Globals.ExitPartRefundHeight || exitGateHeight >= Globals.ExitBurnerRequiredHeight) && jobj["BaseBurner"] is { } exitBurnerToken)
                     {
                         if (exitBurnerToken.Type != JTokenType.String || !BridgeBurnRefundRules.IsBurnerAddress(exitBurnerToken.ToObject<string>()))
                             return (txResult, "A bridge exit's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).");
                         exitBurner = exitBurnerToken.ToObject<string>()!;
                     }
+                    // From Globals.ExitBurnerRequiredHeight it is carried: a part refunded by rule (never payable, or unpaid after
+                    // a void) is refunded to it, and an exit without it completed on its other parts with that share paid to
+                    // nobody. A caster reads it from the burn on Base before it votes, so an exit can always name it.
+                    if (exitGateHeight >= Globals.ExitBurnerRequiredHeight && string.IsNullOrEmpty(exitBurner))
+                        return (txResult, "A bridge exit names the Base address that burned (BaseBurner).");
 
                     if (exitStrict)
                     {

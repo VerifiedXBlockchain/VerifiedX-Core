@@ -101,7 +101,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var outcome = BtcReportVerifier.Verify(report, height, tx.Timestamp);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin report refused: {outcome.Error}");
-                    if (admission) DropOtherCopies(tx, outcome.ReportHash);
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.VBTC_V2_BTC_REORG:
@@ -117,14 +116,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var outcome = BtcReportVerifier.VerifyRewind(rewind, height, tx.Timestamp);
                     if (!outcome.Ok)
                         return (false, $"Bitcoin rewind refused: {outcome.Error}");
-                    if (admission) DropOtherCopies(tx, outcome.ReportHash);
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.VBTC_V2_VAULT_REKEY:
                 {
                     if (!BtcRekey.TryParse(tx.Data, out var rekey, out var parseReason) || rekey == null)
                         return (false, parseReason ?? "The re-key does not parse.");
-                    var refusal = BtcVaultKeys.Refusal(rekey, height, out _) ?? BtcVaultKeys.CeremonyTimeRefusal(rekey, tx.Timestamp, height);
+                    var refusal = BtcVaultKeys.RekeyRefusal(rekey, tx.Timestamp, height, out _);
                     if (refusal != null)
                         return (false, $"Re-key refused: {refusal}");
                     if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
@@ -148,6 +146,44 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 default:
                     return (false, "This Bitcoin attestation transaction type is not enabled yet.");
             }
+        }
+
+        /// <summary>
+        /// The first-copy rule, asked under <see cref="MempoolEvictionUtility.AdmitLock"/> right before a report or rewind is
+        /// inserted (by every path that inserts one): why it is refused, or null. Changes nothing. Admission checks for a
+        /// held copy before verifying too, to spare the signature checks, but two copies arriving together can both pass
+        /// that check; here only one can.
+        /// </summary>
+        internal static string? FirstCopyRefusal(Transaction tx)
+        {
+            if (ReportHashOf(tx) is not { } reportHash)
+                return null;
+            if (CopyInMempool(tx, reportHash, (Globals.LastBlock?.Height ?? 0) + 1))
+                return tx.TransactionType == TransactionType.VBTC_V2_BTC_REPORT
+                    ? "This Bitcoin report is already in the mempool."
+                    : "This Bitcoin rewind is already in the mempool.";
+            return null;
+        }
+
+        /// <summary>
+        /// Takes out the other copies of the report or rewind <paramref name="tx"/> carries, once it is in the mempool:
+        /// called under <see cref="MempoolEvictionUtility.AdmitLock"/> right after the insert, so a copy refused or not
+        /// inserted takes nothing out.
+        /// </summary>
+        internal static void DropCopiesReplacedBy(Transaction tx)
+        {
+            if (ReportHashOf(tx) is { } reportHash)
+                DropOtherCopies(tx, reportHash);
+        }
+
+        /// <summary>The hash of the report or rewind <paramref name="tx"/> carries; null for any other transaction.</summary>
+        private static string? ReportHashOf(Transaction tx)
+        {
+            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG)
+                return null;
+            if (!BtcReport.TryParse(tx.Data, out var report, out _) || report == null)
+                return null; // refused by its verification, which every path ran first
+            return report.Hash();
         }
 
         /// <summary>
@@ -235,7 +271,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY).ToList())
                     if (held.Hash != exceptHash && BtcRekey.TryParse(held.Data, out var other, out _) && other != null
                         && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal)
-                        && BtcVaultKeys.Refusal(other, height, out _) == null)
+                        && BtcVaultKeys.RekeyRefusal(other, held.Timestamp, height, out _) == null)
                         return true;
             }
             catch { }

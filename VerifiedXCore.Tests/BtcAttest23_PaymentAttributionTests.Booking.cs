@@ -425,7 +425,8 @@ namespace VerifiedXCore.Tests
                 });
                 await Apply(Tip + Signers.Count);                                        // the registrations are below the tip now
                 VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
-                NodeHttp.PeerHandlerForTests = holders;
+                // The holders are asked through this node's short-request pool to validators, as every FROST peer request is.
+                VerifiedXCore.Bitcoin.FROST.FrostPeerHttp.ShortHandlerForTests = holders;
 
                 // Its requester holds nothing on the vault: the carry books nothing, and the payment stays made for nothing.
                 Assert.Empty(await VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.ResubmitDueAsync());
@@ -456,7 +457,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                NodeHttp.PeerHandlerForTests = null;
+                VerifiedXCore.Bitcoin.FROST.FrostPeerHttp.ShortHandlerForTests = null;
                 Globals.NetworkValidators.TryRemove(Signers[3].Address, out _);
                 Globals.ValidatorAddress = priorValidator;
                 Globals.OrphanedPaymentBookingHeight = prior;

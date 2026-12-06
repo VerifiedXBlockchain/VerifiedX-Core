@@ -113,7 +113,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var message = Message(payment.SmartContractUID, payment.Txid, requestHash);
             var answers = await PeerAsk.AskAsync(peers, async (peer, ct) =>
             {
-                var text = await NodeHttp.PostForShortReplyAsync($"http://{peer.IPAddress.Replace("::ffff:", "")}:{Globals.FrostValidatorPort}/frost/booking/attest", body, ct);
+                // Through this node's short-request pool to validators, so it opens no more connections to one than its FROST server gives a source.
+                var text = await NodeHttp.PostForShortReplyAsync($"http://{peer.IPAddress.Replace("::ffff:", "")}:{Globals.FrostValidatorPort}/frost/booking/attest", body, ct,
+                    via: FROST.FrostPeerHttp.ForShortRequests(System.Threading.Timeout.InfiniteTimeSpan));
                 if (text == null) return null;
                 var answer = BoundedJson.Parse(text, FROST.FrostRequestBodyLimits.SmallShape);
                 var signature = answer["Signature"]?.ToString();

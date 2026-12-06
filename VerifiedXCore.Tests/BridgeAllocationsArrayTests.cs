@@ -39,6 +39,8 @@ namespace VerifiedXCore.Tests
         private readonly long _priorBinding = Globals.BridgeBurnBindingHeight;
         private readonly long _priorGuard = Globals.BridgeIntraBlockGuardHeight;
         private readonly long _priorArray = Globals.BridgeAllocationsArrayHeight;
+        private readonly long _priorDrawn = Globals.BridgeAllocationsDrawnHeight;
+        private readonly long _priorFailKeeps = Globals.BridgeFailKeepsLocksHeight;
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly List<V> _casters = Enumerable.Range(0, Casters).Select(_ => NewKey()).ToList();
 
@@ -60,6 +62,8 @@ namespace VerifiedXCore.Tests
             foreach (var caster in _casters) Globals.BootstrapCasterAddresses.Remove(caster.Address);
             Globals.BTCNetwork = _priorNetwork;
             Globals.BridgeAllocationsArrayHeight = _priorArray;
+            Globals.BridgeAllocationsDrawnHeight = _priorDrawn;
+            Globals.BridgeFailKeepsLocksHeight = _priorFailKeeps;
             Globals.BridgeIntraBlockGuardHeight = _priorGuard;
             Globals.BridgeBurnBindingHeight = _priorBinding;
             base.Dispose();
@@ -262,6 +266,85 @@ namespace VerifiedXCore.Tests
             var second = Record(secondBurn);
             Assert.NotNull(second);
             Assert.Equal("[]", second!.DrawnAllocationsJson);
+        }
+        /// <summary>
+        /// An Allocations array that cannot be read was refused in a block by every build before the array rule (its reader
+        /// threw), and taken by builds with it, which read it as no allocations: nodes of the two kinds split on a bridge
+        /// unlock carrying one beside its LockId. From Globals.BridgeAllocationsDrawnHeight the guard refuses it again; a
+        /// readable array is claimed lock by lock as before.
+        /// </summary>
+        [Fact]
+        public async Task FromTheDrawnHeight_ABridgeTransactionWhoseAllocationsArrayCannotBeRead_IsRefused_AsBeforeTheArrayRule()
+        {
+            await Start();
+            var gate = Tip + 1;
+            Globals.BridgeAllocationsArrayHeight = gate;
+            Globals.BridgeAllocationsDrawnHeight = gate + 1;
+            var lockId = Lock(0.004M);
+            VfxTx Unlock(JToken allocations) => new VfxTx { TransactionType = TransactionType.VBTC_V2_BRIDGE_UNLOCK, Hash = Guid.NewGuid().ToString("N"),
+                Data = new JObject { ["Function"] = "VBTCBridgeUnlock()", ["ExitBurnTxHash"] = NewBurn(), ["LockId"] = lockId, ["Allocations"] = allocations }.ToString(Formatting.None) };
+            foreach (var unreadable in new JToken[]
+            {
+                new JArray(new JObject { ["LockId"] = lockId, ["UnlockAmount"] = "not an amount" }),
+                new JArray(1),
+                JArray.Parse("[[]]"),
+            })
+            {
+                var unlock = Unlock(unreadable);
+                Assert.ThrowsAny<Exception>(() => BridgeIntraBlockGuard.ExtractLockIds(JObject.Parse(unlock.Data), asApply: true)); // the older reader
+                Assert.True(BridgeIntraBlockGuard.TryRegister(unlock, new BridgeIntraBlockGuard.State(), gate).Ok);              // the array rule alone took it
+                var (ok, why) = BridgeIntraBlockGuard.TryRegister(unlock, new BridgeIntraBlockGuard.State(), gate + 1);
+                Assert.False(ok);
+                Assert.Contains("Allocations array cannot be read", why);
+            }
+            // Readable arrays, and shapes that are not arrays, are judged as before: the lock is claimed once.
+            var readable = Unlock(JArray.FromObject(new[] { new PoolUnlockAllocation { LockId = lockId, SmartContractUID = Vault, UnlockAmount = 0.004M } }));
+            Assert.False(BothTaken(readable, Unlock(new JObject()), gate + 1));
+            Assert.True(BridgeIntraBlockGuard.TryRegister(Unlock(new JArray()), new BridgeIntraBlockGuard.State(), gate + 1).Ok);
+        }
+        /// <summary>A committee caster's failure of an exit, naming the parts that failed.</summary>
+        private VfxTx Fail(string burn, string lockId, decimal amount)
+        {
+            var caster = _casters[0];
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = caster.Address, ToAddress = caster.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
+                Data = JsonConvert.SerializeObject(new
+                {
+                    Function = "VBTCBridgeExitToBTCFail()", BaseBurnTxHash = burn, ExitTxHash = "x", Reason = "test",
+                    FailedAllocations = new[] { new PoolUnlockAllocation { LockId = lockId, SmartContractUID = Vault, UnlockAmount = amount } },
+                }),
+            };
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, caster.Key, caster.Pub);
+            return tx;
+        }
+
+        /// <summary>
+        /// An exit recorded beside another that drew its lock first drew nothing. Failed by a caster, it gave that lock back,
+        /// taking the amount off the first exit's draw. From Globals.BridgeAllocationsDrawnHeight a failure gives back only
+        /// the locks the exit drew; it still closes the exit, so its burn can be exited again.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AFailedExit_GivesBackOnlyTheLocksItDrew_FromTheDrawnHeight(bool fromTheHeight)
+        {
+            await Start();
+            Globals.BridgeFailKeepsLocksHeight = 1;
+            var lockId = Lock(0.004M);
+            var firstBurn = NewBurn();
+            var secondBurn = NewBurn();
+            await Apply(Tip + 1, Exit(firstBurn, lockId, 0.004M), Exit(secondBurn, lockId, 0.004M, sender: 1));
+            Assert.Equal("[]", Record(secondBurn)!.DrawnAllocationsJson);
+            Assert.Equal(0.004M, Held(lockId).UnlockedAmount);
+
+            Globals.BridgeAllocationsDrawnHeight = fromTheHeight ? Tip + 1 : long.MaxValue;
+            await Apply(Tip + 1, Fail(secondBurn, lockId, 0.004M));
+            Assert.True(Record(secondBurn)!.IsFailedRecord);
+            // From the height the lock stays drawn by the first exit; below it the failure handed the draw back.
+            Assert.Equal(fromTheHeight ? 0.004M : 0M, Held(lockId).UnlockedAmount);
         }
     }
 }

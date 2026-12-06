@@ -204,7 +204,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
                         if (exit == null || !IsPartOf(row, exit)) break; // nothing later is paid ahead of it
                         var restored = 0L;
-                        foreach (var allocation in AllocationsOf(exit).Where(a => VaultOfLock(a) == row.SmartContractUID).OrderBy(a => a.LockId, StringComparer.Ordinal))
+                        foreach (var allocation in GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID).OrderBy(a => a.LockId, StringComparer.Ordinal))
                         {
                             var held = VBTCBridgeLockState.GetByLockId(allocation.LockId);
                             if (held == null || held.IsBlacklisted) continue;

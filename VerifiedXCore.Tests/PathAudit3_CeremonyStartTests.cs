@@ -818,17 +818,22 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSessionStorage.DKGSessions.TryAdd(copy.SessionId, copy));
             try
             {
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(copy.SessionId, "other", "xL"));    // the same start: nothing to replace
+                bool? Replace(string hash) => FrostSessionStorage.ReplaceWithSignedStart(
+                    new DKGSession { SessionId = copy.SessionId, SmartContractUID = "sc", LeaderAddress = "xL", StartTimestamp = _now, LastProgressTimestamp = _now, StartBodyHash = hash, LeaderSigned = true },
+                    hash, _ => true);
+                Assert.Null(Replace("other"));    // the same start: nothing to replace
                 copy.IsCompleted = true;
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(copy.SessionId, "signed", "xL"));   // finished
+                Assert.Null(Replace("signed"));   // finished
                 copy.IsCompleted = false; copy.LeaderSigned = true;
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(copy.SessionId, "signed", "xL"));   // signed already
+                Assert.Null(Replace("signed"));   // signed already
                 copy.LeaderSigned = false;
-                Assert.True(FrostSessionStorage.MakeWayForSignedStart(copy.SessionId, "signed", "xL"));
-                Assert.False(FrostSessionStorage.DKGSessions.ContainsKey(copy.SessionId));
+                Assert.Same(copy, FrostSessionStorage.DKGSessions[copy.SessionId]);
+                Assert.True(Replace("signed"));
+                Assert.NotSame(copy, FrostSessionStorage.DKGSessions[copy.SessionId]);
+                Assert.True(FrostSessionStorage.DKGSessions[copy.SessionId].LeaderSigned);
                 Assert.True(copy.IsAborted);
-                Assert.False(FrostSessionStorage.DkgStartWasSeen(copy.SessionId));                    // the signed start can open it
-                Assert.True(FrostSessionStorage.MakeWayForSignedStart(Guid.NewGuid().ToString(), "x", "xL")); // nothing there: nothing in the way
+                Assert.True(FrostSessionStorage.DkgStartWasSeen(copy.SessionId));                     // the id stays taken, by the signed start
+                Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(new DKGSession { SessionId = Guid.NewGuid().ToString(), LeaderAddress = "xL" }, "x", _ => true)); // nothing there: nothing replaced
             }
             finally { FrostSessionStorage.DKGSessions.TryRemove(copy.SessionId, out _); }
         }
@@ -847,8 +852,8 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSessionStorage.DKGSessions.TryAdd(reported.SessionId, reported));
             try
             {
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(same.SessionId, "same", "xL"));
-                Assert.False(FrostSessionStorage.MakeWayForSignedStart(reported.SessionId, "signed", "xL"));
+                Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(new DKGSession { SessionId = same.SessionId, LeaderAddress = "xL", LeaderSigned = true, StartBodyHash = "same" }, "same", _ => true));
+                Assert.Null(FrostSessionStorage.ReplaceWithSignedStart(new DKGSession { SessionId = reported.SessionId, LeaderAddress = "xL", LeaderSigned = true, StartBodyHash = "signed" }, "signed", _ => true));
                 Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(same.SessionId));
                 Assert.True(FrostSessionStorage.DKGSessions.ContainsKey(reported.SessionId));
             }
