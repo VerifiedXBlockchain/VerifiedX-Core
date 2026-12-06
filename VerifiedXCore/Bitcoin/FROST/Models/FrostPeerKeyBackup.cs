@@ -280,10 +280,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return true;
         }
 
-        /// <summary>Whether a stored row has a field longer than any owner's node writes. Its form is not judged here.</summary>
+        /// <summary>
+        /// Whether a stored row has a field longer than any owner's node writes. Its form is not judged here. Any field
+        /// kept empty is read back as null (a hash or a group key the request left out), which is no length at all.
+        /// </summary>
         public static bool ExceedsLengths(FrostPeerKeyBackup backup) =>
-            backup.OwnerAddress.Length > MaxIdChars || backup.SmartContractUID.Length > MaxIdChars || backup.EncryptedBlob.Length > MaxBlobChars
-            || (backup.PlaintextHash?.Length ?? 0) > PlaintextHashChars || backup.GroupPublicKey.Length > MaxGroupKeyChars; // a hash kept empty is read back as null
+            (backup.OwnerAddress?.Length ?? 0) > MaxIdChars || (backup.SmartContractUID?.Length ?? 0) > MaxIdChars
+            || (backup.EncryptedBlob?.Length ?? 0) > MaxBlobChars
+            || (backup.PlaintextHash?.Length ?? 0) > PlaintextHashChars || (backup.GroupPublicKey?.Length ?? 0) > MaxGroupKeyChars;
 
         /// <summary>
         /// The owner's backups. A row kept before the field limits that is longer than any owner's node writes is deleted

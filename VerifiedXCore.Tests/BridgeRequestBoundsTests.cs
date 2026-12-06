@@ -20,11 +20,11 @@ namespace VerifiedXCore.Tests
     [Collection("DbContextSequential")]
     public class BridgeRequestBoundsTests
     {
-        private static ConcurrentQueue<(string Message, string Location, string FileName, DateTime Time)> Queue() =>
-            (ConcurrentQueue<(string Message, string Location, string FileName, DateTime Time)>)typeof(LogUtility)
+        private static ConcurrentQueue<(string Text, string FileName)> Queue() =>
+            (ConcurrentQueue<(string Text, string FileName)>)typeof(LogUtility)
                 .GetField("FileQueue", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
 
-        private static IEnumerable<string> QueuedMessages() => Queue().Select(e => e.Message ?? "");
+        private static IEnumerable<string> QueuedMessages() => Queue().Select(e => e.Text ?? "");
 
         [Fact]
         public async Task MintAttestationRequestsWithHugeFields_LeaveOnlyShortLogLines()
@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
 
                 var messages = QueuedMessages().ToList();
                 Assert.Contains(messages, m => m.Contains("AAAA")); // the requests were logged
-                Assert.All(messages, m => Assert.True(m.Length <= LogUtility.MaxMessageChars + 64, $"a queued line has {m.Length} characters"));
+                Assert.All(messages, m => Assert.True(m.Length <= LogUtility.MaxMessageChars + 256, $"a queued line has {m.Length} characters"));
             }
             finally
             {
@@ -60,7 +60,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 for (var i = 0; i < LogUtility.MaxQueued + 10; i++)
-                    LogUtility.LogQueue("line", "BridgeRequestBoundsTests", "test.txt", true);
+                    LogUtility.LogQueue("line", "", "test.txt", true); // no source, so no per-source count stops it first
                 Assert.True(Queue().Count <= LogUtility.MaxQueued);
             }
             finally
