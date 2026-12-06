@@ -70,6 +70,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 {
                     db.EnsureIndex(x => x.SmartContractUID);
                     db.EnsureIndex(x => x.GroupPublicKey);
+                    db.EnsureIndex(GroupKeyTrimmedIndex, "TRIM($.GroupPublicKey)");
                 }
                 catch (Exception ex)
                 {
@@ -86,6 +87,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         internal static ILiteQueryable<FrostValidatorKeyStore> FiledUnder(string smartContractUID) =>
             GetDb().Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id);
+
+        /// <summary>The index of each record's group key as it matches a contract's (<see cref="FrostDkgGuard.KeyPackageMatchesContract"/>): trimmed.</summary>
+        private const string GroupKeyTrimmedIndex = "GroupKeyTrimmed";
 
         /// <summary>The records of a group key, oldest first.</summary>
         internal static ILiteQueryable<FrostValidatorKeyStore> OfGroupKey(string groupPublicKey) =>
@@ -440,7 +444,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 var found = new List<FrostValidatorKeyStore>();
                 if (!string.IsNullOrEmpty(smartContractUID)) found.AddRange(FiledUnder(smartContractUID).ToList());
-                if (!string.IsNullOrWhiteSpace(groupPublicKey)) found.AddRange(OfGroupKey(groupPublicKey.Trim()).ToList());
+                if (!string.IsNullOrWhiteSpace(groupPublicKey))
+                    found.AddRange(GetDb().Query().Where("TRIM($.GroupPublicKey) = @0", new BsonValue(groupPublicKey.Trim())).ToList());
                 return found.GroupBy(r => r.Id).Select(g => g.First()).OrderBy(r => r.Id)
                     .Where(r => !string.IsNullOrEmpty(r.KeyPackage) && !string.IsNullOrEmpty(r.ValidatorAddress))
                     .Select(r => (r.SmartContractUID ?? "", r.ValidatorAddress, r.GroupPublicKey ?? "")).ToList();
