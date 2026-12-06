@@ -7,7 +7,8 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// A place in the code that logs at will is held to its minute's lines before they wait in the shared log queue, so the
-    /// other places' lines still get in; and an error log of any size is still written to, a full one being moved aside.
+    /// other places' lines still get in; and the error, validator, API, adj and smart-contract logs are written to at any
+    /// size, a full one being moved aside.
     /// </summary>
     [Collection("DbContextSequential")]
     public class LogQueueAndErrorLogBoundsTests : IDisposable
@@ -61,24 +62,37 @@ namespace VerifiedXCore.Tests
             Assert.EndsWith("[QueueBounds.Loud] : a minute later", last);
         }
 
-        [Fact]
-        public async Task An_error_log_past_the_old_cutoff_is_moved_aside_and_written_again()
+        [Theory]
+        [InlineData("errorlog.txt")]
+        [InlineData("validatorlog.txt")]
+        [InlineData("apilog.txt")]
+        [InlineData("adjlog.txt")]
+        [InlineData("sclog.txt")]
+        public async Task A_log_past_the_old_cutoff_is_moved_aside_and_written_again(string file)
         {
+            Action<string, string> log = file switch
+            {
+                "errorlog.txt" => ErrorLogUtility.LogError,
+                "validatorlog.txt" => (m, l) => ValidatorLogUtility.Log(m, l),
+                "apilog.txt" => (m, l) => APILogUtility.Log(m, l),
+                "adjlog.txt" => (m, l) => AdjLogUtility.Log(m, l),
+                _ => (m, l) => SCLogUtility.Log(m, l),
+            };
             var dir = Path.Combine(_tempRoot, Globals.IsTestNet != true ? "RBX" : "RBXTest", Globals.IsTestNet != true ? "Databases" : "DatabasesTestNet");
             Directory.CreateDirectory(dir);
-            var path = Path.Combine(dir, "errorlog.txt");
+            var path = Path.Combine(dir, file);
             using (var f = new FileStream(path, FileMode.CreateNew)) f.SetLength(101L * 1024 * 1024);
 
-            ErrorLogUtility.LogError("written after all", "ErrorLogBounds.Place");
+            log("written after all", "OldCutoff.Place");
 
-            // The error log is written behind the call: wait for the line itself, not for the move before it.
-            static bool Written(string file) =>
-                File.Exists(file) && File.ReadAllLines(file).Any(l => l.EndsWith("[ErrorLogBounds.Place] : written after all"));
+            // The log is written behind the call: wait for the line itself, not for the move before it.
+            static bool Written(string at) =>
+                File.Exists(at) && File.ReadAllLines(at).Any(l => l.EndsWith("[OldCutoff.Place] : written after all"));
             var deadline = DateTime.UtcNow.AddSeconds(10);
             while (DateTime.UtcNow < deadline && !Written(path)) await Task.Delay(50);
             Assert.True(File.Exists(path + ".1"));
             Assert.Equal(101L * 1024 * 1024, new FileInfo(path + ".1").Length);
-            Assert.Contains(File.ReadAllLines(path), l => l.EndsWith("[ErrorLogBounds.Place] : written after all"));
+            Assert.True(Written(path));
         }
     }
 }
