@@ -40,6 +40,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorGuard = Globals.BridgeIntraBlockGuardHeight;
         private readonly long _priorArray = Globals.BridgeAllocationsArrayHeight;
         private readonly long _priorDrawn = Globals.BridgeAllocationsDrawnHeight;
+        private readonly long _priorFailKeeps = Globals.BridgeFailKeepsLocksHeight;
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
         private readonly List<V> _casters = Enumerable.Range(0, Casters).Select(_ => NewKey()).ToList();
 
@@ -62,6 +63,7 @@ namespace VerifiedXCore.Tests
             Globals.BTCNetwork = _priorNetwork;
             Globals.BridgeAllocationsArrayHeight = _priorArray;
             Globals.BridgeAllocationsDrawnHeight = _priorDrawn;
+            Globals.BridgeFailKeepsLocksHeight = _priorFailKeeps;
             Globals.BridgeIntraBlockGuardHeight = _priorGuard;
             Globals.BridgeBurnBindingHeight = _priorBinding;
             base.Dispose();
@@ -299,6 +301,50 @@ namespace VerifiedXCore.Tests
             var readable = Unlock(JArray.FromObject(new[] { new PoolUnlockAllocation { LockId = lockId, SmartContractUID = Vault, UnlockAmount = 0.004M } }));
             Assert.False(BothTaken(readable, Unlock(new JObject()), gate + 1));
             Assert.True(BridgeIntraBlockGuard.TryRegister(Unlock(new JArray()), new BridgeIntraBlockGuard.State(), gate + 1).Ok);
+        }
+        /// <summary>A committee caster's failure of an exit, naming the parts that failed.</summary>
+        private VfxTx Fail(string burn, string lockId, decimal amount)
+        {
+            var caster = _casters[0];
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = caster.Address, ToAddress = caster.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
+                Data = JsonConvert.SerializeObject(new
+                {
+                    Function = "VBTCBridgeExitToBTCFail()", BaseBurnTxHash = burn, ExitTxHash = "x", Reason = "test",
+                    FailedAllocations = new[] { new PoolUnlockAllocation { LockId = lockId, SmartContractUID = Vault, UnlockAmount = amount } },
+                }),
+            };
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, caster.Key, caster.Pub);
+            return tx;
+        }
+
+        /// <summary>
+        /// An exit recorded beside another that drew its lock first drew nothing. Failed by a caster, it gave that lock back,
+        /// taking the amount off the first exit's draw. From Globals.BridgeAllocationsDrawnHeight a failure gives back only
+        /// the locks the exit drew; it still closes the exit, so its burn can be exited again.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AFailedExit_GivesBackOnlyTheLocksItDrew_FromTheDrawnHeight(bool fromTheHeight)
+        {
+            await Start();
+            Globals.BridgeFailKeepsLocksHeight = 1;
+            var lockId = Lock(0.004M);
+            var firstBurn = NewBurn();
+            var secondBurn = NewBurn();
+            await Apply(Tip + 1, Exit(firstBurn, lockId, 0.004M), Exit(secondBurn, lockId, 0.004M, sender: 1));
+            Assert.Equal("[]", Record(secondBurn)!.DrawnAllocationsJson);
+            Assert.Equal(0.004M, Held(lockId).UnlockedAmount);
+
+            Globals.BridgeAllocationsDrawnHeight = fromTheHeight ? Tip + 1 : long.MaxValue;
+            await Apply(Tip + 1, Fail(secondBurn, lockId, 0.004M));
+            Assert.True(Record(secondBurn)!.IsFailedRecord);
+            // From the height the lock stays drawn by the first exit; below it the failure handed the draw back.
+            Assert.Equal(fromTheHeight ? 0.004M : 0M, Held(lockId).UnlockedAmount);
         }
     }
 }
