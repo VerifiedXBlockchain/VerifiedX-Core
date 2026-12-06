@@ -12,7 +12,6 @@ namespace VerifiedXCore.Utilities
         {
             try
             {
-                bool writeLog = true;
                 var databaseLocation = Globals.IsTestNet != true ? "Databases" : "DatabasesTestNet";
                 var mainFolderPath = Globals.IsTestNet != true ? "RBX" : "RBXTest";
                 var text = "[" + DateTime.Now.ToString() + "]" + " : " + "[" + location + "]" + " : " + message;
@@ -48,18 +47,7 @@ namespace VerifiedXCore.Utilities
                     await LogFile.AppendAsync(path + "apilog.txt", Environment.NewLine + " ", null);
                 }
 
-                if (File.Exists(path + "apilog.txt"))
-                {
-                    var bytes = LogFile.Length(path + "apilog.txt");
-                    var totalMB = bytes / 1024 / 1024;
-                    if (totalMB > 100)
-                        writeLog = false;
-                    else
-                        writeLog = true;
-                }
-
-                if(writeLog)
-                    await LogFile.AppendAsync(path + "apilog.txt", Environment.NewLine + text, location);
+                await LogFile.AppendAsync(path + "apilog.txt", Environment.NewLine + text, location);
             }
             catch (Exception ex)
             {
