@@ -82,7 +82,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>
         /// The vault's locks that are neither unlocked nor blacklisted, whose vault UID equals <paramref name="scUID"/> as the
         /// database compares it. Read through <see cref="OpenLockIndexExpression"/>, so a vault's closed locks (kept for
-        /// good) are not loaded; a UID the index does not key (empty, or over 200 characters) is read as before.
+        /// good) are not loaded: the open locks keyed under the UID, and every open lock of a UID too long to key (one that
+        /// can still compare equal to a short UID, as one padded with characters the collation passes over), each checked
+        /// against the UID. A UID asked for that the index does not key (empty, or over 200 characters) is read as before.
         /// </summary>
         public static List<VBTCBridgeLockState> OpenLocksOf(string? scUID)
         {
@@ -91,6 +93,8 @@ namespace VerifiedXCore.Bitcoin.Models
                 return col.Find(x => x.SmartContractUID == scUID).Where(x => !x.IsUnlocked && !x.IsBlacklisted).ToList();
             var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
             return col.Find(LiteDB.Query.EQ(OpenLockIndexExpression, scUID))
+                .Concat(col.Find(LiteDB.Query.EQ(OpenLockIndexExpression, "|long")))
+                .GroupBy(x => x.LockId, StringComparer.Ordinal).Select(g => g.First())
                 .Where(x => !x.IsUnlocked && !x.IsBlacklisted && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
                 .ToList();
         }

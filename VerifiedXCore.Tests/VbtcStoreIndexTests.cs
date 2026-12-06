@@ -202,7 +202,10 @@ namespace VerifiedXCore.Tests
                         });
                     }
             var locks = VBTCBridgeLockState.GetCollection();
-            foreach (var uid in new[] { vault, vault.ToUpperInvariant(), "other:1790000000" })
+            // A UID too long for the index that the collation still takes for the vault's (padded with characters it passes over).
+            var padded = vault + new string('​', 200);
+            Assert.True(padded.Length > 200);
+            foreach (var uid in new[] { vault, vault.ToUpperInvariant(), "other:1790000000", padded, new string('z', 250) })
                 foreach (var (unlocked, blacklisted) in new[] { (false, false), (true, false), (false, true), (true, true) })
                 {
                     n++;
@@ -221,6 +224,7 @@ namespace VerifiedXCore.Tests
                     expected.Add(bridgeLock.OwnerAddress);
 
             Assert.True(expected.Count >= 6, $"the old query found {expected.Count}");
+            Assert.Contains(locks.Find(x => x.SmartContractUID == vault), l => l.SmartContractUID == padded && !l.IsUnlocked && !l.IsBlacklisted); // the old query counted it
             Assert.Equal(expected.OrderBy(a => a, StringComparer.Ordinal), VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.OpenClaimants(vault).OrderBy(a => a, StringComparer.Ordinal));
             Assert.Contains(VBTCBridgeLockState.OpenLockIndexName, DbContext.DB_VBTCWithdrawalRequests.GetCollection("$indexes")
                 .Find(Query.EQ("collection", VBTCBridgeLockState.CollectionName)).Select(d => d["name"].AsString));
