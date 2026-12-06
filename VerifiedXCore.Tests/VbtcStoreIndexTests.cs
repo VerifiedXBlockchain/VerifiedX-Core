@@ -177,5 +177,53 @@ namespace VerifiedXCore.Tests
             Assert.Equal("xA", VBTCWithdrawalRequest.GetByTransactionHash("req", "vault")!.RequestorAddress);
             Assert.Equal("xA", VBTCWithdrawalRequest.GetByTransactionHash("req")!.RequestorAddress);
         }
+
+        /// <summary>
+        /// The holder limit's count of a vault's open claimants (BtcVaultLedger.OpenClaimants) read every withdrawal row and
+        /// every bridge lock the vault ever had; both are kept for good, so a transfer's validation grew with the vault's
+        /// history. It now reads only open rows through indexes, and finds the same claimants as the old query.
+        /// </summary>
+        [Fact]
+        public void OpenClaimants_ReadThroughIndexes_AreTheOldQuerysClaimants()
+        {
+            const string vault = "abcdef0123456789abcdef0123456789:1790000000";
+            var rows = DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Withdrawals);
+            var states = Enum.GetValues<VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState>();
+            var n = 0;
+            foreach (var uid in new[] { vault, vault.ToUpperInvariant(), "other:1790000000" })
+                foreach (var state in states)
+                    foreach (var (sweep, exit, owed, returned) in new[] { (false, false, 0L, 0L), (false, false, 500L, 0L), (false, false, 500L, 7L), (true, false, 0L, 0L), (false, true, 0L, 0L) })
+                    {
+                        n++;
+                        rows.Insert(new VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalRow
+                        {
+                            Ref = "r" + n, SmartContractUID = uid, State = state, Requester = "xRequester" + n, IsSweep = sweep, IsBridgeExit = exit,
+                            ShareReturnSats = owed, ShareReturnedAtVfxHeight = returned, ShareReturnDueBitcoinHeight = owed > 0 && returned == 0 ? 900 : 0,
+                        });
+                    }
+            var locks = VBTCBridgeLockState.GetCollection();
+            foreach (var uid in new[] { vault, vault.ToUpperInvariant(), "other:1790000000" })
+                foreach (var (unlocked, blacklisted) in new[] { (false, false), (true, false), (false, true), (true, true) })
+                {
+                    n++;
+                    locks.Insert(new VBTCBridgeLockState { LockId = "l" + n, SmartContractUID = uid, OwnerAddress = "xLocker" + n, IsUnlocked = unlocked, IsBlacklisted = blacklisted });
+                }
+
+            // The old query, word for word.
+            var expected = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var row in rows.Find(x => x.SmartContractUID == vault))
+                if ((row.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting || row.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned
+                        || (row.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Settled && row.ShareReturnSats > 0 && row.ShareReturnedAtVfxHeight == 0))
+                    && !row.IsSweep && !row.IsBridgeExit && !string.IsNullOrEmpty(row.Requester))
+                    expected.Add(row.Requester);
+            foreach (var bridgeLock in locks.Find(x => x.SmartContractUID == vault))
+                if (!bridgeLock.IsUnlocked && !bridgeLock.IsBlacklisted && !string.IsNullOrEmpty(bridgeLock.OwnerAddress))
+                    expected.Add(bridgeLock.OwnerAddress);
+
+            Assert.True(expected.Count >= 6, $"the old query found {expected.Count}");
+            Assert.Equal(expected.OrderBy(a => a, StringComparer.Ordinal), VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.OpenClaimants(vault).OrderBy(a => a, StringComparer.Ordinal));
+            Assert.Contains(VBTCBridgeLockState.OpenLockIndexName, DbContext.DB_VBTCWithdrawalRequests.GetCollection("$indexes")
+                .Find(Query.EQ("collection", VBTCBridgeLockState.CollectionName)).Select(d => d["name"].AsString));
+        }
     }
 }

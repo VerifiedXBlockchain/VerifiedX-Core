@@ -68,7 +68,31 @@ namespace VerifiedXCore.Bitcoin.Models
             var c = DbContext.DB_VBTCWithdrawalRequests.GetCollection<VBTCBridgeLockState>(CollectionName);
             c.EnsureIndex(x => x.OwnerAddress, false);
             c.EnsureIndex(x => x.ExitBurnTxHash, false); // the locks an exit drew: whether a burn was used reads only these
+            c.EnsureIndex(OpenLockIndexName, OpenLockIndexExpression, false); // a vault's open locks: unlocked ones are never read
             return c;
+        }
+
+        /// <summary>
+        /// The index on a lock that is still open (not unlocked, not blacklisted): its vault UID when that is at most 200
+        /// characters; every closed lock under one key and an open lock of a longer UID under another, neither a UID.
+        /// </summary>
+        internal const string OpenLockIndexExpression = "IIF($.IsUnlocked = true OR $.IsBlacklisted = true, '|closed', IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long'))";
+        internal const string OpenLockIndexName = "OpenLockVault";
+
+        /// <summary>
+        /// The vault's locks that are neither unlocked nor blacklisted, whose vault UID equals <paramref name="scUID"/> as the
+        /// database compares it. Read through <see cref="OpenLockIndexExpression"/>, so a vault's closed locks (kept for
+        /// good) are not loaded; a UID the index does not key (empty, or over 200 characters) is read as before.
+        /// </summary>
+        public static List<VBTCBridgeLockState> OpenLocksOf(string? scUID)
+        {
+            var col = GetCollection();
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200)
+                return col.Find(x => x.SmartContractUID == scUID).Where(x => !x.IsUnlocked && !x.IsBlacklisted).ToList();
+            var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
+            return col.Find(LiteDB.Query.EQ(OpenLockIndexExpression, scUID))
+                .Where(x => !x.IsUnlocked && !x.IsBlacklisted && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
+                .ToList();
         }
 
         public static VBTCBridgeLockState? GetByLockId(string lockId)
