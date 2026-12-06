@@ -140,5 +140,30 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.RekeyDueTimeHeight, Globals.RekeyDueTimeBackfillHeight) = (priorDue, priorBackfill); }
         }
+
+        /// <summary>
+        /// A re-key carried by the backfill block itself is judged in validation against the key as the block before left it
+        /// (no time kept), and the block's start then gives the key its time: its apply judges it the same way, so it is
+        /// applied and not passed over. From the next block the time binds.
+        /// </summary>
+        [Fact]
+        public async Task AReKeyInTheBackfillBlock_IsAppliedAsItWasValidated()
+        {
+            var (priorDue, priorBackfill) = (Globals.RekeyDueTimeHeight, Globals.RekeyDueTimeBackfillHeight);
+            try
+            {
+                var (vault, here) = await DueVault();
+                var at = Tip + 1;
+                if (at % BtcVaultKeys.HealthCheckBlocks == 0) at++;
+                Globals.RekeyDueTimeHeight = at;
+                Globals.RekeyDueTimeBackfillHeight = at;
+                var early = RekeyWithUidTail(vault, here, Tail(BeforeDue(TimeUtil.GetTime())));
+                var (ok, why) = await Verify(early, at);
+                Assert.True(ok, why);                                               // no time kept before the block
+                await Apply(at, early);
+                Assert.Equal(2, BtcAttestStore.ScriptRowsForVault(vault).Count);    // applied, as validated
+            }
+            finally { (Globals.RekeyDueTimeHeight, Globals.RekeyDueTimeBackfillHeight) = (priorDue, priorBackfill); }
+        }
     }
 }
