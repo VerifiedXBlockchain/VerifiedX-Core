@@ -465,5 +465,36 @@ namespace VerifiedXCore.Tests
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.SignedFor = priorSignedFor;
             }
         }
+
+        /// <summary>
+        /// A booking records the request it books, so it asks the UniqueId question too, at the block's height: from
+        /// WithdrawalUniqueIdUnpaddedHeight a booked request whose UniqueId has spaces at an end is refused; below it, as
+        /// before, however far the node's own tip is past it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheUnpaddedHeight_ABookingOfARequestWithAPaddedUniqueId_IsRefused_JudgedAtTheBlocksHeight()
+        {
+            var (priorBooking, priorUnpadded) = (Globals.OrphanedPaymentBookingHeight, Globals.WithdrawalUniqueIdUnpaddedHeight);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                Globals.OrphanedPaymentBookingHeight = Tip + 1;
+                var gate = Tip + 2;
+                Globals.WithdrawalUniqueIdUnpaddedHeight = gate;
+                var request = SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    new { Function = "VBTCWithdrawalRequest()", ContractUID = vault.Uid, BTCAddress = BtcDest, Amount = 0.0003M, FeeRate = 10, UniqueId = "padded-" + Guid.NewGuid().ToString("N") + " " });
+                var txid = new string('a', 64);
+                var booking = BtcPaymentBooking.Create(request, vault.Uid, txid, Vouch(vault.Uid, txid, request.Hash, Signers.Take(3)));
+                Globals.LastBlock = new VfxBlock { Height = gate + 50, Hash = Globals.LastBlock.Hash, Timestamp = Globals.LastBlock.Timestamp }; // the tip is past it
+
+                var (_, below) = await Verify(booking, gate - 1);
+                Assert.DoesNotContain("no spaces at either end", below);
+                var (ok, why) = await Verify(booking, gate);
+                Assert.False(ok);
+                Assert.Contains("no spaces at either end", why);
+            }
+            finally { (Globals.OrphanedPaymentBookingHeight, Globals.WithdrawalUniqueIdUnpaddedHeight) = (priorBooking, priorUnpadded); }
+        }
     }
 }
