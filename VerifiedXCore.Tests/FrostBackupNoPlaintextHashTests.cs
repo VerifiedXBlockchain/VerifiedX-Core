@@ -264,5 +264,41 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, result.Restored);
             Assert.Equal("secret-share-of-vault-nohash:4", FrostValidatorKeyStore.GetKeyPackage("vault-nohash:4", _me)!.KeyPackage);
         }
+
+        [Fact]
+        public async Task A_copy_kept_with_no_group_key_is_in_the_peers_answer_with_the_owners_other_copies()
+        {
+            // Two store requests, signed so: one with a group key, one with none at all. The peer keeps both, and the
+            // empty group key comes back from its store as null.
+            var withKey = Share("vault-nogroupkey:1");
+            var (withKeyBlob, _) = FrostKeyBackupService.EncryptKeyPackage(_me, withKey.SmartContractUID, withKey);
+            var withoutKey = Share("vault-nogroupkey:2");
+            var (withoutKeyBlob, _) = FrostKeyBackupService.EncryptKeyPackage(_me, withoutKey.SmartContractUID, withoutKey);
+            string Request(string contract, string blob, string? groupKey)
+            {
+                var timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime();
+                var message = FrostKeyBackupService.BuildStoreSignMessage(_me, contract, timestamp, 1, groupKey, null, blob);
+                var signature = VerifiedXCore.Services.SignatureService.CreateSignature(message, _key, _pub);
+                return groupKey == null
+                    ? JsonConvert.SerializeObject(new { OwnerAddress = _me, SmartContractUID = contract, EncryptedBlob = blob, Version = 1, Timestamp = timestamp, Signature = signature })
+                    : JsonConvert.SerializeObject(new { OwnerAddress = _me, SmartContractUID = contract, EncryptedBlob = blob, Version = 1, GroupPublicKey = groupKey, Timestamp = timestamp, Signature = signature });
+            }
+            Assert.Equal(HttpStatusCode.OK, await StoreAtPeer(Request(withKey.SmartContractUID, withKeyBlob!, withKey.GroupPublicKey)));
+            Assert.Equal(HttpStatusCode.OK, await StoreAtPeer(Request(withoutKey.SmartContractUID, withoutKeyBlob!, null)));
+            Assert.True(string.IsNullOrEmpty(FrostPeerKeyBackup.GetBackup(_me, withoutKey.SmartContractUID)!.GroupPublicKey));
+
+            // The peer's answer as its recover route writes it holds both, and both are recovered from it.
+            using var answer = new MemoryStream();
+            Assert.Equal(2, await FrostPeerKeyBackup.WriteRecoveryAnswerAsync(answer, _me));
+            answer.Position = 0;
+            var read = await FrostKeyBackupService.ReadRecoveryAnswerAsync(answer, namesAContract: _ => true);
+            Assert.NotNull(read);
+            Assert.Equal(2, read!.Items.Count);
+
+            FrostKeyBackupService.FetchFromPeerForTests = _ => Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(read.Items);
+            var result = await FrostKeyBackupService.RecoverKeysFromPeersWithRetry(_me, TwoPeers());
+            Assert.Equal(2, result.Restored);
+            Assert.Equal("secret-share-of-vault-nogroupkey:2", FrostValidatorKeyStore.GetKeyPackage("vault-nogroupkey:2", _me)!.KeyPackage);
+        }
     }
 }

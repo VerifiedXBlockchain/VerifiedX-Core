@@ -345,6 +345,39 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Fact]
+        public async Task A_body_announced_long_and_sent_slowly_holds_memory_for_what_has_arrived_not_for_its_announced_length()
+        {
+            var port = FrostConnectionLimitsTests.FreePortPair();
+            var limits = Limits();
+            using var host = Server(port, limits);
+            await host.StartAsync();
+            var held = new List<TcpClient>();
+            try
+            {
+                // Share batches announced at the most their route takes, each with only its first 128 KB sent (past
+                // the first 64 KB, what arrives is counted).
+                const int connections = 8, sent = 128 * 1024;
+                var route = "/frost/dkg/shares/" + _sessionId;
+                var announced = FrostRequestBodyLimits.MaxBytesFor(route);
+                var opening = Headers(route, announced) + Json(announced)[..sent];
+                var allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+                for (var i = 0; i < connections; i++)
+                    held.Add(await BeginAsync(port, opening));
+                // Every byte sent has been read by the shape check, which made its room before reading.
+                Assert.True(SpinWait.SpinUntil(() => limits.Bodies.Counted() == connections * sent, TimeSpan.FromSeconds(10)));
+                var allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+
+                // Room for the announced lengths would be 64 MB; room for what arrived is at most about twice it, a few MB.
+                Assert.True(allocated < connections * (long)announced / 4, $"{allocated:N0} bytes allocated for {connections * sent:N0} bytes received");
+            }
+            finally
+            {
+                foreach (var client in held) client.Dispose();
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
         [Theory]
         [InlineData("")]
         [InlineData("Content-Length: 1\r\n")] // a length written beside the pieces does not make the body shorter
