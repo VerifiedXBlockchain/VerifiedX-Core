@@ -53,7 +53,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/FROST/FrostShareCrypto.cs|json-parse"] = 1,
             ["Bitcoin/FROST/FrostSigningAuthorization.cs|contract-state"] = 1,
             ["Bitcoin/FROST/FrostSigningAuthorization.cs|json-parse"] = 2,
-            ["Bitcoin/FROST/FrostStartup.cs|body-read"] = 16,
+            ["Bitcoin/FROST/FrostStartup.cs|body-read"] = 15,
             ["Bitcoin/FROST/FrostStartup.cs|hex"] = 1,
             ["Bitcoin/FROST/FrostStartup.cs|json-parse"] = 21,
             ["Bitcoin/FROST/Models/FrostSessions.cs|json-parse"] = 2,
