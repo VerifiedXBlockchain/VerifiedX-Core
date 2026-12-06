@@ -3701,6 +3701,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // A signed request is taken once: sent again, by its owner or by anyone it passed, it is refused
+                            // before the contract's snapshot is read (that runs the contract).
+                            if (!FrostPeerKeyBackup.NoteStoreRequest(signMessage, timestamp, now))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This store request was already received." }));
+                                return;
+                            }
+
                             // S3C §8: residency — this node stores a backup ONLY for a contract whose
                             // DKG snapshot it belongs to. Enforces "S3C key material lives only on S3C
                             // infra" regardless of who broadcasts. Legacy no-snapshot contracts: accept.
