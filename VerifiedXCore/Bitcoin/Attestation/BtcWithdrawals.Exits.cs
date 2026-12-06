@@ -334,7 +334,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Nor to an address of the vault itself (a re-key can give it one after the exit was recorded).
                 var ownVault = cannotSign == null ? OwnVaultDestination(part, vfxHeight, db) : null;
                 if (ownVault != null) reason = ownVault;
-                part.ShortfallShareSats = ShortfallShare(part.SmartContractUID, OwedSats(part), vfxHeight, db);
+                part.ShortfallShareSats = ShareLeftUnpaid(part, vfxHeight, db);
                 var tx = string.IsNullOrEmpty(part.DestinationScriptHex) || cannotSign != null || ownVault != null
                     ? null
                     : BtcCanonicalWithdrawal.Build(part.SmartContractUID, part.DestinationScriptHex, PayableSats(part), part.FeeRate, out reason, db);

@@ -315,8 +315,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? SweepFromScriptHex { get; set; }
         /// <summary>
         /// Sats of this withdrawal (or exit part) that stay in the vault to make good what the vault holds less than its
-        /// holders are owed (BtcWithdrawals.ShortfallShare): its share of that shortfall, fixed when it was pinned. Its
-        /// Bitcoin transaction pays <see cref="AmountSats"/> less this.
+        /// holders are owed (BtcWithdrawals.ShortfallShare): its share of that shortfall, fixed when it was pinned, and for
+        /// an exit part fixed again after its share was given back, that given-back share as well
+        /// (BtcWithdrawals.ShareLeftUnpaid). Its Bitcoin transaction pays <see cref="AmountSats"/> less this.
         /// </summary>
         public long ShortfallShareSats { get; set; }
         /// <summary>

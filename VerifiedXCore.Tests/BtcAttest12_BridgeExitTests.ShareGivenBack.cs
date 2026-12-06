@@ -72,7 +72,11 @@ namespace VerifiedXCore.Tests
 
                 // Bitcoin drops the block that paid the part, and the coin it spent goes to another transaction.
                 await Reorganise(settledAt - 1);
-                Assert.Equal(VaultWithdrawalState.Pinned, Part(burn, shortVault.Uid).State);
+                part = Part(burn, shortVault.Uid);
+                Assert.Equal(VaultWithdrawalState.Pinned, part.State);
+                // Its transaction stays what it was, and so does what a fee raise of it would pay.
+                Assert.Equal(66_666, BtcWithdrawals.PayableSats(part));
+                Assert.Equal(66_666, part.Pins[0].DestinationSats + part.Pins[0].FeeSats);
                 var voidedAt = _btc.Mine(Pay(new[] { new OutPoint(held, 0) }, (Elsewhere(), 199_000)));
                 await Report(voidedAt);
                 Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, shortVault.Uid).State);
@@ -85,7 +89,7 @@ namespace VerifiedXCore.Tests
                     await PastTheBurialAndTheWait();
                     part = Part(burn, shortVault.Uid);
                     Assert.Equal(VaultWithdrawalState.Pinned, part.State);
-                    Assert.Equal(0, part.ShortfallShareSats);
+                    Assert.Equal(fromTheHeight ? 33_334 : 0, part.ShortfallShareSats); // the share given back, and none of the vault's now
                     var again = part.Pins[^1];
                     Assert.NotEqual(part.Pins[0].Txid, again.Txid);
                     Assert.Equal(owed, again.DestinationSats + again.FeeSats);

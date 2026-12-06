@@ -266,6 +266,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long OwedSats(VaultWithdrawalRow row) => row.AmountSats - ShareGivenBackSats(row);
 
         /// <summary>
+        /// The part of a row's amount a transaction fixed for it now leaves unpaid (<see cref="VaultWithdrawalRow.ShortfallShareSats"/>):
+        /// a share already given back (<see cref="ShareGivenBackSats"/>) and the row's share of the vault's shortfall on what
+        /// it still owes (<see cref="ShortfallShare"/>). A transaction fixed before the share was given back keeps the share it
+        /// was fixed with, which holds what was given back: its payout is unchanged by the giving back, a fee raise included.
+        /// </summary>
+        internal static long ShareLeftUnpaid(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db = null, long paidOutSats = 0) =>
+            ShareGivenBackSats(row) + ShortfallShare(row.SmartContractUID, OwedSats(row), vfxHeight, db, paidOutSats);
+
+        /// <summary>
         /// The locks an exit gives back for <paramref name="parts"/>, less what their shares given back already restored on
         /// each lock (<see cref="ShareGivenBackSats"/>): restored twice, a lock would be freed of a draw another exit made. An
         /// allocation nothing was given back on is returned as it is.

@@ -125,7 +125,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void ShareOfWaiting(VaultWithdrawalRow row, long leftTheVaultSats, long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight >= Globals.VaultShortfallSharedFromStartHeight && row.State == VaultWithdrawalState.Waiting && !row.IsSweep)
-                row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, OwedSats(row), vfxHeight, db, leftTheVaultSats);
+                row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db, leftTheVaultSats);
         }
 
         /// <summary>What a transaction took out of a vault: the coins it spent less what it paid back to an address of the vault.</summary>
@@ -166,7 +166,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex) || payment.ClaimedByRef != null || payment.Dropped)
                 return false;
-            row.ShortfallShareSats = ShortfallShare(row.SmartContractUID, OwedSats(row), vfxHeight, db);
+            row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db);
             var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
             if (paid == null) return false;
             payment.ClaimedByRef = row.Ref;
