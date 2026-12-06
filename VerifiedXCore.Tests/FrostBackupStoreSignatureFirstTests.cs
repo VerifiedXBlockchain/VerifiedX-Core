@@ -87,6 +87,7 @@ namespace VerifiedXCore.Tests
                 ContractData = VbtcTestContracts.VaultContractData(VaultElsewhere, _owner, "bc1qfixture2", GroupKey, snapshot: new[] { _owner, "xAnotherValidator00000000000000" }),
             });
             SmartContractMain.DecompileForTests = _ => Interlocked.Increment(ref _contractRuns);
+            FrostPeerKeyBackup.ForgetStoreRequests();
         }
 
         public void Dispose()
@@ -159,6 +160,56 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.Forbidden, elsewhere);
             Assert.Contains("not in the contract's DKG snapshot", elsewhereBody);
             Assert.Null(FrostPeerKeyBackup.GetBackup(_owner, VaultElsewhere));
+        }
+
+        /// <summary>A store request its owner signed, as one body: the same text can be sent to any node, any number of times.</summary>
+        private string OwnerSignedBody(string vault, long timestamp)
+        {
+            var blob = FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(new byte[200]);
+            var hash = new string('a', 64);
+            var message = FrostKeyBackupService.BuildStoreSignMessage(_owner, vault, timestamp, 1, GroupKey, hash, blob);
+            return JsonConvert.SerializeObject(new
+            {
+                OwnerAddress = _owner, SmartContractUID = vault, EncryptedBlob = blob, PlaintextHash = hash, GroupPublicKey = GroupKey,
+                Version = 1, Timestamp = timestamp, Signature = SignatureService.CreateSignature(message, _ownerKey, _ownerPub),
+            });
+        }
+
+        private static async Task<(HttpStatusCode Status, string Body)> PostAsync(string body)
+        {
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var answer = await server.CreateClient().PostAsync("/frost/backup/store", new StringContent(body, Encoding.UTF8, "application/json"));
+            return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
+        }
+
+        [Fact]
+        public async Task A_signed_store_request_sent_again_is_refused_before_any_contract_runs()
+        {
+            var now = TimeUtil.GetTime();
+            var request = OwnerSignedBody(Vault, now);
+            var (first, firstBody) = await PostAsync(request);
+            Assert.Equal(HttpStatusCode.OK, first);
+            Assert.Contains("\"Success\":true", firstBody);
+            var runs = _contractRuns;
+            Assert.True(runs > 0);
+
+            // The same signed request again, within its window: refused, and no contract runs for it.
+            var (again, againBody) = await PostAsync(request);
+            Assert.Equal(HttpStatusCode.Conflict, again);
+            Assert.Contains("already received", againBody);
+            Assert.Equal(runs, _contractRuns);
+
+            // A request for a vault the node holds no share of, sent again: the second costs nothing either.
+            var elsewhere = OwnerSignedBody(VaultElsewhere, now);
+            Assert.Equal(HttpStatusCode.Forbidden, (await PostAsync(elsewhere)).Status);
+            runs = _contractRuns;
+            Assert.Equal(HttpStatusCode.Conflict, (await PostAsync(elsewhere)).Status);
+            Assert.Equal(runs, _contractRuns);
+
+            // The owner's next request (signed anew) is taken as before.
+            var (next, nextBody) = await PostAsync(OwnerSignedBody(Vault, now + 1));
+            Assert.Equal(HttpStatusCode.OK, next);
+            Assert.Contains("\"Success\":true", nextBody);
         }
     }
 }

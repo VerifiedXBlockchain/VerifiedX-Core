@@ -19,6 +19,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static readonly SocketsHttpHandler Ceremonies = new() { MaxConnectionsPerServer = CeremonyConnectionsPerValidator, AllowAutoRedirect = false };
         private static readonly SocketsHttpHandler Short = new() { MaxConnectionsPerServer = ShortConnectionsPerValidator, AllowAutoRedirect = false };
 
+        /// <summary>Tests only: the handler that short-request clients made while it is set go through, in place of the pool.</summary>
+        internal static HttpMessageHandler? ShortHandlerForTests;
+
         /// <summary>
         /// The longest answer read from a validator to a ceremony request: what the longest signing request may be (<see cref="FrostRequestBodyLimits.SigningBodyBytes"/>). The longest honest
         /// answers are one entry a participant (a nonce or share set, a key package, an attestation) or one dealer's
@@ -48,7 +51,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public static HttpClient ForShortRequests(TimeSpan timeout, long? maxResponseBytes = null)
         {
-            var client = new HttpClient(Short, disposeHandler: false) { Timeout = timeout };
+            var client = new HttpClient(ShortHandlerForTests ?? Short, disposeHandler: false) { Timeout = timeout };
             if (maxResponseBytes != null) client.MaxResponseContentBufferSize = maxResponseBytes.Value;
             return client;
         }

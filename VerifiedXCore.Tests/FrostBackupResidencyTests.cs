@@ -313,11 +313,14 @@ namespace VerifiedXCore.Tests
         // ---- a peer ----
 
         /// <summary>A store request from the owner for <paramref name="contract"/>, at the real route of this node, which is <paramref name="peer"/>.</summary>
+        private int _stores;
+
         private async Task<HttpStatusCode> StoreAt(string peer, string contract)
         {
             Globals.ValidatorAddress = peer;
             var timestamp = TimeUtil.GetTime();
-            var blob = FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("backup of " + contract));
+            // Each call is a new request, as each of the owner's sends is (a node takes one request once).
+            var blob = FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(Encoding.UTF8.GetBytes($"backup of {contract} #{++_stores}"));
             var hash = new string('a', 64);
             var message = FrostKeyBackupService.BuildStoreSignMessage(_me, contract, timestamp, 1, GroupKey, hash, blob);
             var body = JsonConvert.SerializeObject(new

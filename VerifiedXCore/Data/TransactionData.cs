@@ -380,7 +380,10 @@ namespace VerifiedXCore.Data
                     LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {overLimit}", "TransactionData.AddToPool()");
                     return false;
                 }
-                return TransactionPool.InsertSafe(transaction) != null;
+                if (TransactionPool.InsertSafe(transaction) == null)
+                    return false;
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction);
+                return true;
             }
         }
 

@@ -28,6 +28,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             FrostWithdrawalSigningTracker.MaxRecords = _priorMax;
+            FrostWithdrawalSigningTracker.AfterRecordFoundForTests = null;
             FrostWithdrawalSigningTracker.ResetForTests();
         }
 
@@ -83,6 +84,36 @@ namespace VerifiedXCore.Tests
             Assert.Equal(4, FrostWithdrawalSigningTracker.RecordCount);
             FrostWithdrawalSigningTracker.RecordSigningCompleted(Vault, "newcomer", "session-newcomer", 0, "aa11");
             Assert.True(Start("newcomer", "bb22").Blocked);                              // its signed input holds
+        }
+
+        /// <summary>
+        /// A start that found its record held went on to take it without the capacity lock; if another start's room-making
+        /// dropped it in between, it was made again past the limit. Now it is made only where there is room: with none, the
+        /// start is refused, and a failure reported for a dropped record makes none.
+        /// </summary>
+        [Fact]
+        public void A_start_whose_record_is_dropped_while_it_looks_makes_no_record_past_the_limit()
+        {
+            Assert.False(Start("raced").Blocked);
+            FrostWithdrawalSigningTracker.RecordSigningFailed(Vault, "raced", "session-raced", 0); // a record no payment needs
+            for (var i = 0; i < 3; i++) Assert.False(Start("busy-" + i).Blocked);
+            Assert.Equal(4, FrostWithdrawalSigningTracker.RecordCount);
+            try
+            {
+                FrostWithdrawalSigningTracker.AfterRecordFoundForTests = _ =>
+                {
+                    FrostWithdrawalSigningTracker.AfterRecordFoundForTests = null;
+                    Assert.False(Start("newcomer").Blocked);                            // takes the failed record's place
+                };
+                var raced = Start("raced");                                             // found its record, then lost it
+                Assert.True(raced.Blocked);
+                Assert.Equal(FrostWithdrawalSigningTracker.NoRoomReason, raced.Reason);
+                Assert.Equal(4, FrostWithdrawalSigningTracker.RecordCount);
+
+                FrostWithdrawalSigningTracker.RecordSigningFailed(Vault, "raced", "session-raced", 0);
+                Assert.Equal(4, FrostWithdrawalSigningTracker.RecordCount);
+            }
+            finally { FrostWithdrawalSigningTracker.AfterRecordFoundForTests = null; }
         }
 
         [Fact]

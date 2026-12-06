@@ -4513,7 +4513,17 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"ApplyVBTCBridgeExitToBTCFail: the exit for burn {baseBurnTxHash} is not open; nothing is given back.", "StateData.ApplyVBTCBridgeExitToBTCFail()");
                     return;
                 }
-                foreach (var alloc in failedAllocations)
+                // From Globals.BridgeAllocationsDrawnHeight a failed part gives its lock back only if the exit drew it: the
+                // single-lock shape draws none, and an exit recorded before the array rule could hold a part whose lock was
+                // already drawn. Giving that back took the amount off another draw. The failure still closes the exit as before.
+                var givenBack = failedAllocations;
+                if (blockHeight >= Globals.BridgeAllocationsDrawnHeight)
+                {
+                    var drawn = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.GivenBackAllocationsOf(VBTCBridgeBtcExitState.GetByBurnTxHash(baseBurnTxHash.Trim()), blockHeight)
+                        .Select(a => a.LockId).ToHashSet(StringComparer.Ordinal);
+                    givenBack = failedAllocations.Where(a => a != null && drawn.Contains(a.LockId)).ToList();
+                }
+                foreach (var alloc in givenBack)
                 {
                     long allocSats = (long)(alloc.UnlockAmount * 100_000_000M);
                     if (blockHeight >= Globals.BridgeFailKeepsLocksHeight)

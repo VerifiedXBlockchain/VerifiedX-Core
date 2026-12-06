@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
@@ -128,6 +129,38 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(fromTheHeight ? 1 : 2, BtcAttestStore.ScriptRowsForVault(vault).Count);
             }
             finally { Globals.RekeyCeremonyTimeHeight = prior; }
+        }
+        /// <summary>
+        /// The mempool's look for a re-key already held asked only the first half of a re-key's rules: one admitted below
+        /// RekeyCeremonyTimeHeight whose ceremony time lies ahead, still held at the height, kept every valid re-key of the
+        /// vault out at admission. It now asks the whole question, as admission and blocks do.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AHeldReKeyThatTheCeremonyTimeRefuses_DoesNotKeepAValidOneOut()
+        {
+            var prior = Globals.RekeyCeremonyTimeHeight;
+            try
+            {
+                var (vault, here) = await DueVault();
+                var now = TimeUtil.GetTime();
+                var farAhead = RekeyWithUidTail(vault, here, Tail(now + 86_400), now);
+                var ordinary = RekeyWithUidTail(vault, here, Tail(now - 30), now);
+
+                Globals.RekeyCeremonyTimeHeight = Tip + 2;
+                Assert.True((await TransactionValidatorService.VerifyTX(farAhead)).Item1); // admitted below the height
+                VerifiedXCore.Data.TransactionData.GetPool().InsertSafe(farAhead);
+                Assert.True(BtcAttestTxValidator.RekeyInMempool(vault, Tip + 1));
+
+                Globals.RekeyCeremonyTimeHeight = Tip + 1;                               // the height is reached, still held
+                Assert.False(BtcAttestTxValidator.RekeyInMempool(vault, Tip + 1));
+                var (admitted, why) = await TransactionValidatorService.VerifyTX(ordinary);
+                Assert.True(admitted, why);
+            }
+            finally
+            {
+                Globals.RekeyCeremonyTimeHeight = prior;
+                VerifiedXCore.Data.TransactionData.GetPool().DeleteAll();
+            }
         }
     }
 }
