@@ -142,7 +142,13 @@ namespace VerifiedXCore.Utilities
             try
             {
                 // Both ways this rewinds (the rollback and the snapshot restore below) remove the newest blocksToRollback
-                // blocks. Checked while the interlock is held: block validation drops blocks then, so the tip cannot move.
+                // blocks. Checked once no validation is under way: from then on block validation drops blocks while the
+                // interlock is held, so the tip cannot move.
+                if (!await DrainValidationAsync())
+                {
+                    LogCertifiedTipRefusal(caller, "a block validation under way did not finish; nothing is rewound");
+                    return false;
+                }
                 var crossing = ElectionCrossingRefusal(Globals.LastBlock.Height, blocksToRollback);
                 if (crossing != null)
                 {
@@ -759,6 +765,23 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal static string? ElectionCrossingRefusal(long tipHeight, long blocks) =>
             blocks < 1 ? null : ForkDetectionService.CrossingRefusalAt(tipHeight - blocks + 1, tipHeight, null);
+
+        /// <summary>How long a rewind waits for a block validation already under way.</summary>
+        internal static int ValidationDrainTimeoutMs = 30_000;
+
+        /// <summary>
+        /// Called with the recovery interlock held, before the tip a rewind removes is read. A block validation that took
+        /// the validation lock before the interlock was taken is past its recovery guard and may still commit a block (one
+        /// an election takes effect at, too); this waits for it. A validation that takes the lock later sees the interlock
+        /// and drops its block. False when the one under way does not finish in time: the caller then rewinds nothing.
+        /// </summary>
+        internal static async Task<bool> DrainValidationAsync()
+        {
+            if (!await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(ValidationDrainTimeoutMs))
+                return false;
+            BlockValidatorService.ValidateBlockSemaphore.Release();
+            return true;
+        }
 
         private static long _lastCertifiedTipRefusalLog;
 

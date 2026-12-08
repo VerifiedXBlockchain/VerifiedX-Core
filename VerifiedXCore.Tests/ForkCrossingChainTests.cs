@@ -196,7 +196,31 @@ namespace VerifiedXCore.Tests
             }
             finally { ForkRecoveryUtility.ResetEscalation(); }
 
-            await ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile");   // one block, above the election
+            // A block validation already under way (it holds the validation lock) may still commit a block: the recovery
+            // reads the tip only once it is done, and rewinds nothing if it does not finish in time.
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            var released = false;
+            var priorDrain = ForkRecoveryUtility.ValidationDrainTimeoutMs;
+            try
+            {
+                ForkRecoveryUtility.ValidationDrainTimeoutMs = 200;
+                Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile"));
+                Assert.Equal(above.Hash, Globals.LastBlock.Hash);
+                ForkRecoveryUtility.ValidationDrainTimeoutMs = priorDrain;
+
+                var recovery = ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile");   // one block, above the election
+                await Task.Delay(500);
+                Assert.False(recovery.IsCompleted);
+                Assert.Equal(above.Hash, Globals.LastBlock.Hash);
+                BlockValidatorService.ValidateBlockSemaphore.Release();
+                released = true;
+                await recovery;
+            }
+            finally
+            {
+                ForkRecoveryUtility.ValidationDrainTimeoutMs = priorDrain;
+                if (!released) BlockValidatorService.ValidateBlockSemaphore.Release();
+            }
             Assert.Equal(electionAt, Tip);
             Assert.Equal(electionBlock, Globals.LastBlock.Hash);
             Assert.Null(BlockchainData.GetBlockByHeight(electionAt + 1));

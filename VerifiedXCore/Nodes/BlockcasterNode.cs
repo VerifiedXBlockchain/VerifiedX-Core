@@ -4976,7 +4976,13 @@ namespace VerifiedXCore.Nodes
                 }
                 holdsRecovery = true;
 
-                // The rollback below removes the tip: not when that crosses a ratified election record.
+                // The rollback below removes the tip: not when that crosses a ratified election record. Read once a
+                // block validation already under way has committed what it will.
+                if (!await ForkRecoveryUtility.DrainValidationAsync())
+                {
+                    ForkRecoveryUtility.LogCertifiedTipRefusal("CasterSelfHeal", "a block validation under way did not finish; nothing is rolled back");
+                    return;
+                }
                 var crossing = ForkRecoveryUtility.ElectionCrossingRefusal(Globals.LastBlock.Height, 1);
                 if (crossing != null)
                 {
