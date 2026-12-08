@@ -1008,7 +1008,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Why a reorg onto <paramref name="remote"/> at the divergence must not cross the ratified record this node's chain is under, or null.</summary>
-        public static string? CrossingRefusal(CasterMembershipRecord? head, long divergenceHeight, long tipHeight, Block remote, Func<long, CasterMembershipRecord?> bySeq)
+        public static string? CrossingRefusal(CasterMembershipRecord? head, long divergenceHeight, long tipHeight, Block? remote, Func<long, CasterMembershipRecord?> bySeq)
         {
             // The newest election at or above the divergence that this chain has started, however many ordinary records followed it.
             for (var r = head; r != null && r.EffectiveFromHeight >= divergenceHeight; r = bySeq(r.RecordSeq - 1))
