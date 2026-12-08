@@ -160,6 +160,41 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(ForkDetectionService.CrossingRefusalAt(Tip, Tip, NextBlock(null, null)));
         }
 
+        /// <summary>
+        /// A reorg waits for a block validation already under way before it rewinds. A block that validation commits meanwhile
+        /// is counted: the reorg rolls back to the divergence from the tip it finds, not the tip it started at, and adopts the
+        /// other branch.
+        /// </summary>
+        [Fact(Timeout = 60_000)]
+        public async Task AReorg_CountsABlockCommittedWhileItWaited()
+        {
+            await StartTheChain();
+            var divergence = Tip + 1;
+            var mine = NextBlock(null, null);
+            await Task.Delay(1_100);   // another second: another block
+            var other = NextBlock(Casters.Skip(1).Take(3), null);
+            Assert.NotEqual(mine.Hash, other.Hash);
+            BlockchainData.GetBlocks().InsertSafe(mine);
+            Globals.LastBlock = mine;
+
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();   // a validation under way
+            Task<bool> reorg;
+            try
+            {
+                reorg = ForkRecoveryUtility.ReorgToBranchAsync(divergence, other.Hash, "127.0.0.1", "ForkCorrection", other);
+                await Task.Delay(300);
+                Assert.False(reorg.IsCompleted);
+                var committed = NextBlock(null, null);                       // what it commits before it lets go
+                BlockchainData.GetBlocks().InsertSafe(committed);
+                Globals.LastBlock = committed;
+            }
+            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+
+            await reorg;
+            Assert.Equal(other.Hash, BlockchainData.GetBlockByHeight(divergence)?.Hash);
+            Assert.Null(BlockchainData.GetBlockByHeight(divergence + 1));
+        }
+
         // ── Self-heal ──────────────────────────────────────────────────────────────────────────
 
         private static void SetRecoveryFailures(int failures) =>

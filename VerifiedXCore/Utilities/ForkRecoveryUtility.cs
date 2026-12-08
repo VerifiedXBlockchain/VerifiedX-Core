@@ -474,6 +474,13 @@ namespace VerifiedXCore.Utilities
                     LogUtility.Log($"[{caller}] REORG-REFUSED before rollback: {crossing}", $"{caller}.Reorg");
                     return false;
                 }
+                // A validation that was under way may have added a block: the rollback reaches the divergence from the tip now.
+                depth = (int)(Globals.LastBlock.Height - divergenceHeight + 1);
+                if (depth < 1 || depth > ForkChoiceUtility.MAX_REORG_DEPTH)
+                {
+                    LogUtility.Log($"[{caller}] REORG-REFUSED: depth {depth} outside bound 1..{ForkChoiceUtility.MAX_REORG_DEPTH} once validation under way was done (divergence {divergenceHeight}, tip {Globals.LastBlock.Height}).", $"{caller}.Reorg");
+                    return false;
+                }
 
                 var wasResyncing = Globals.IsResyncing;
                 Globals.IsResyncing = true;
@@ -615,6 +622,7 @@ namespace VerifiedXCore.Utilities
                     LogUtility.Log($"[{caller}] DEEP-REORG-REFUSED before the restore: {crossing}", $"{caller}.DeepReorg");
                     return false;
                 }
+                depth = Globals.LastBlock.Height - divergenceHeight + 1; // a validation that was under way may have added a block
 
                 var wasResyncing = Globals.IsResyncing;
                 var wasStopTimers = Globals.StopAllTimers;
