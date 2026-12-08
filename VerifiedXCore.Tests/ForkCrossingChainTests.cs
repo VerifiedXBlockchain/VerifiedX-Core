@@ -185,6 +185,18 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(ForkRecoveryUtility.ElectionCrossingRefusal(Tip, 2));
             Assert.Null(ForkRecoveryUtility.ElectionCrossingRefusal(Tip, 1));
 
+            // A certified correction pushed by a caster reorgs through the shared reorg, not through fork choice: the block it
+            // brings at the election's height carries no record, so it outranks nothing and the reorg rolls nothing back.
+            var parent = BlockchainData.GetBlockByHeight(electionAt - 1)!;
+            Globals.LastBlock = parent;
+            var correction = NextBlock(null, null);
+            Globals.LastBlock = above;
+            Assert.Null(ForkRecoveryUtility.ReplacementRefusal(correction, electionAt, correction.Hash));
+            Assert.False(await ForkRecoveryUtility.ReorgToBranchAsync(electionAt, correction.Hash, "127.0.0.1", "ForkCorrection", correction));
+            Assert.Equal(above.Hash, Globals.LastBlock.Hash);
+            Assert.Equal(electionBlock, BlockchainData.GetBlockByHeight(electionAt)?.Hash);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+
             try
             {
                 Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "BlockValidatorService.HEIGHT-GAP", 2));   // rollback

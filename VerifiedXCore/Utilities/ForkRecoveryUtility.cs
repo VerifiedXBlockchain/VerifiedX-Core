@@ -468,6 +468,12 @@ namespace VerifiedXCore.Utilities
                     _consecutiveRecoveryFailures++;
                     return false;
                 }
+                var crossing = await ReorgCrossingRefusalAsync(divergenceHeight, prefetched!);
+                if (crossing != null)
+                {
+                    LogUtility.Log($"[{caller}] REORG-REFUSED before rollback: {crossing}", $"{caller}.Reorg");
+                    return false;
+                }
 
                 var wasResyncing = Globals.IsResyncing;
                 Globals.IsResyncing = true;
@@ -601,6 +607,12 @@ namespace VerifiedXCore.Utilities
                 {
                     LogUtility.Log($"[{caller}] DEEP-REORG-REFUSED before the restore: {refusal}", $"{caller}.DeepReorg");
                     _consecutiveRecoveryFailures++;
+                    return false;
+                }
+                var crossing = await ReorgCrossingRefusalAsync(divergenceHeight, prefetched!);
+                if (crossing != null)
+                {
+                    LogUtility.Log($"[{caller}] DEEP-REORG-REFUSED before the restore: {crossing}", $"{caller}.DeepReorg");
                     return false;
                 }
 
@@ -765,6 +777,19 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal static string? ElectionCrossingRefusal(long tipHeight, long blocks) =>
             blocks < 1 ? null : ForkDetectionService.CrossingRefusalAt(tipHeight - blocks + 1, tipHeight, null);
+
+        /// <summary>
+        /// Why a reorg onto <paramref name="replacement"/> at <paramref name="divergenceHeight"/> must not rewind, or null: the
+        /// rule fork choice applies (ForkDetectionService.CrossingRefusalAt), here at the shared reorg itself so a caller
+        /// that is not fork choice (a pushed fork correction) is held to it too. Read with the interlock held and once a
+        /// block validation under way is done, so the tip judged is the tip rewound.
+        /// </summary>
+        private static async Task<string?> ReorgCrossingRefusalAsync(long divergenceHeight, Models.Block replacement)
+        {
+            if (!await DrainValidationAsync())
+                return "a block validation under way did not finish; nothing is rewound";
+            return ForkDetectionService.CrossingRefusalAt(divergenceHeight, Globals.LastBlock.Height, replacement);
+        }
 
         /// <summary>How long a rewind waits for a block validation already under way.</summary>
         internal static int ValidationDrainTimeoutMs = 30_000;
