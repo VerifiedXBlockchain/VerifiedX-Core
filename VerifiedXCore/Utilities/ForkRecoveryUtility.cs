@@ -141,6 +141,15 @@ namespace VerifiedXCore.Utilities
             bool success = false;
             try
             {
+                // Both ways this rewinds (the rollback and the snapshot restore below) remove the newest blocksToRollback
+                // blocks. Checked while the interlock is held: block validation drops blocks then, so the tip cannot move.
+                var crossing = ElectionCrossingRefusal(Globals.LastBlock.Height, blocksToRollback);
+                if (crossing != null)
+                {
+                    LogCertifiedTipRefusal(caller, crossing);
+                    return false;
+                }
+
                 // ═══════════════════════════════════════════════════════════════
                 // ESCALATION CHECK: If we've failed recovery too many times,
                 // rollback+download isn't fixing it. Escalate to a snapshot state
@@ -741,6 +750,15 @@ namespace VerifiedXCore.Utilities
                 return null;
             return $"tip {tip.Height} {tip.Hash[..Math.Min(16, tip.Hash.Length)]} carries a valid committee certificate; a self-heal does not roll it back (fork choice weighs a certified competitor)";
         }
+
+        /// <summary>
+        /// Why a self-heal that rewinds the newest <paramref name="blocks"/> blocks (a rollback, or a snapshot restore below
+        /// them) must not, or null: it would cross a ratified election record this chain is under. Fork choice refuses that
+        /// reorg unless the other branch carries a record that outranks it (ForkDetectionService.CrossingRefusalAt). A
+        /// self-heal has no replacement in hand, so nothing outranks the record, and the node stays where it is.
+        /// </summary>
+        internal static string? ElectionCrossingRefusal(long tipHeight, long blocks) =>
+            blocks < 1 ? null : ForkDetectionService.CrossingRefusalAt(tipHeight - blocks + 1, tipHeight, null);
 
         private static long _lastCertifiedTipRefusalLog;
 

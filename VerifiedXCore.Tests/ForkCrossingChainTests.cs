@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -156,6 +158,60 @@ namespace VerifiedXCore.Tests
 
             Assert.False(MembershipChain.ActiveAt(Tip + 1));
             Assert.NotNull(ForkDetectionService.CrossingRefusalAt(Tip, Tip, NextBlock(null, null)));
+        }
+
+        // ── Self-heal ──────────────────────────────────────────────────────────────────────────
+
+        private static void SetRecoveryFailures(int failures) =>
+            typeof(ForkRecoveryUtility).GetField("_consecutiveRecoveryFailures", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, failures);
+
+        /// <summary>
+        /// A self-heal rewinds blindly, with no replacement in hand: the shared recovery (a rollback, or a snapshot restore
+        /// once rollbacks have failed) and the caster's own. None of them removes the block an election this chain carries
+        /// takes effect at, the reorg fork choice refuses. One that stays above the election still rolls back. No tip here
+        /// carries a certificate the certified-tip refusal would keep, so the election is all that stops a rewind.
+        /// </summary>
+        [Fact(Timeout = 60_000)]
+        public async Task ASelfHeal_DoesNotRewindPastAnElectionTheChainCarries_AndStillRollsBackAboveIt()
+        {
+            await StartTheChain();
+            TheChainCarriesTheElection();
+            var electionAt = Tip;
+            var electionBlock = Globals.LastBlock.Hash;
+            var above = NextBlock(null, null);   // uncertified, as a self-heal's tip is
+            BlockchainData.GetBlocks().InsertSafe(above);
+            Globals.LastBlock = above;
+            Assert.Null(ForkRecoveryUtility.CertifiedTipRefusal(Globals.LastBlock));
+            Assert.NotNull(ForkRecoveryUtility.ElectionCrossingRefusal(Tip, 2));
+            Assert.Null(ForkRecoveryUtility.ElectionCrossingRefusal(Tip, 1));
+
+            try
+            {
+                Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "BlockValidatorService.HEIGHT-GAP", 2));   // rollback
+                SetRecoveryFailures(ForkRecoveryUtility.ESCALATION_THRESHOLD);
+                Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile", 2));                     // snapshot restore
+                Assert.Equal(above.Hash, Globals.LastBlock.Hash);
+                Assert.Equal(electionBlock, BlockchainData.GetBlockByHeight(electionAt)?.Hash);
+                Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+            }
+            finally { ForkRecoveryUtility.ResetEscalation(); }
+
+            await ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile");   // one block, above the election
+            Assert.Equal(electionAt, Tip);
+            Assert.Equal(electionBlock, Globals.LastBlock.Hash);
+            Assert.Null(BlockchainData.GetBlockByHeight(electionAt + 1));
+
+            // The caster's self-heal at the election's block: remove the certificate so the certified-tip refusal is out of the way.
+            var stored = BlockchainData.GetBlockByHeight(electionAt)!;
+            stored.ConsensusCertificate = null;
+            BlockchainData.GetBlocks().UpdateSafe(stored);
+            Globals.LastBlock = stored;
+            Assert.Null(ForkRecoveryUtility.CertifiedTipRefusal(Globals.LastBlock));
+            var selfHeal = typeof(VerifiedXCore.Nodes.BlockcasterNode).GetMethod("ForkRecoveryAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            await (Task)selfHeal.Invoke(null, new object[] { Tip })!;
+            Assert.Equal(electionBlock, Globals.LastBlock.Hash);
+            Assert.Equal(electionBlock, BlockchainData.GetBlockByHeight(electionAt)?.Hash);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
         }
     }
 }

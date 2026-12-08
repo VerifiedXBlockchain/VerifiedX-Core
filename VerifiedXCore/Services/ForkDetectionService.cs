@@ -240,9 +240,10 @@ namespace VerifiedXCore.Services
         /// blocks carry (MembershipChain), and below the chain's anchor the ones this node holds that the anchor chains back
         /// to. Before the start, this node's records decide, as every other committee read there. The newest record this node
         /// held used to decide from the start too: one no block carried, one that expired or one of an older history, so two
-        /// honest nodes with the same blocks made opposite choices.
+        /// honest nodes with the same blocks made opposite choices. A null <paramref name="remote"/> is a rewind with no
+        /// replacement in hand (a self-heal): nothing outranks the record, so any record crossed refuses it.
         /// </summary>
-        internal static string? CrossingRefusalAt(long divergenceHeight, long tipHeight, Block remote)
+        internal static string? CrossingRefusalAt(long divergenceHeight, long tipHeight, Block? remote)
         {
             var chain = MembershipChain.ChainAt(tipHeight + 1);
             if (chain == null || chain.Count == 0)

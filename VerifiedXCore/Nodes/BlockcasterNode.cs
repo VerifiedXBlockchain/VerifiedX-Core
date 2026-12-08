@@ -4976,6 +4976,14 @@ namespace VerifiedXCore.Nodes
                 }
                 holdsRecovery = true;
 
+                // The rollback below removes the tip: not when that crosses a ratified election record.
+                var crossing = ForkRecoveryUtility.ElectionCrossingRefusal(Globals.LastBlock.Height, 1);
+                if (crossing != null)
+                {
+                    ForkRecoveryUtility.LogCertifiedTipRefusal("CasterSelfHeal", crossing);
+                    return;
+                }
+
                 CasterLogUtility.Log(
                     $"FORK-RECOVERY: Initiating self-heal at height {stuckHeight}. " +
                     $"Stuck for {_forkStuckRounds} rounds. Hash sync failed {_hashSyncFailCount} times.",
