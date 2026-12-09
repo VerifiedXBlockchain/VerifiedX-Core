@@ -494,7 +494,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Round 1: each validator's own commitment, and its proof of knowledge (a bad one fails every honest
                 // participant's Round 2, which would otherwise look like everyone failing).
                 progressCallback?.Invoke(1, 30);
-                var commitments = await CollectDKGRound1Commitments(sessionId, validators);
+                var reader = ReadSigner(leaderAddress, preSignedAuth);
+                var commitments = await CollectDKGRound1Commitments(sessionId, validators, reader);
                 foreach (var v in validators.Where(v => !commitments.ContainsKey(v.ValidatorAddress)))
                     attempt.Failed[v.ValidatorAddress] = "did not provide a Round 1 commitment";
                 if (attempt.Failed.Count == 0)
@@ -529,7 +530,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Results: every participant must have finished with the same key and attested it.
                 progressCallback?.Invoke(3, 85);
                 attempt.Result = await AggregateDKGResult(sessionId, contractUid, validators, threshold, leaderAddress, attempt.Failed, rekeyOf,
-                    requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments);
+                    requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments, reader: reader);
                 if (attempt.Result == null)
                     await AbortDkgAttempt(sessionId, leaderAddress, validators, preSignedAuth);
                 if (attempt.Result == null)
@@ -691,7 +692,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         private static async Task<Dictionary<string, string>> CollectDKGRound1Commitments(
             string sessionId,
-            List<VBTCValidator> validators)
+            List<VBTCValidator> validators,
+            (string Caller, Func<string, string?> Sign)? reader = null)
         {
             var commitments = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             try
@@ -707,7 +709,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/round1/{sessionId}";
-                        var response = await _httpClient.GetAsync(url);
+                        using var request = SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader);
+                        var response = await _httpClient.SendAsync(request);
                         if (!response.IsSuccessStatusCode)
                             return;
 
@@ -1013,7 +1016,8 @@ namespace VerifiedXCore.Bitcoin.Services
             Dictionary<string, string> failed,
             string? rekeyOf = null,
             bool requirePossession = false,
-            IReadOnlyDictionary<string, string>? round1Commitments = null)
+            IReadOnlyDictionary<string, string>? round1Commitments = null,
+            (string Caller, Func<string, string?> Sign)? reader = null)
         {
             LogUtility.Log($"[FROST MPC] Collecting DKG results from {validators.Count} validators...", "FrostMPCService.AggregateDKGResult");
 
@@ -1024,7 +1028,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 try
                 {
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/result/{sessionId}";
-                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Get, url));
+                    var asReader = reader ?? ReadSigner(leaderAddress, null);
+                    var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgResult, sessionId, asReader));
                     if (!response.IsSuccessStatusCode)
                         return;
                     var json = JObject.Parse(await response.Content.ReadAsStringAsync());
@@ -1315,7 +1320,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 // Phase 2: Signing Round 1 - Nonce commitments
-                var (round1Nonces, withoutNonce, unreadable) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel);
+                var (round1Nonces, withoutNonce, unreadable) = await CollectSigningRound1Nonces(sessionId, asked, Math.Min(enough, asked.Count), cancel, ReadSigner(leaderAddress, preSignedAuth));
                 slow.AddRange(withoutNonce);
                 // A holder that answered with something that is not a commitment is named, and left out of what is signed
                 // next as a slow one is: unnamed, it was asked again every attempt and every attempt failed with nobody named.
@@ -1460,6 +1465,21 @@ namespace VerifiedXCore.Bitcoin.Services
         /// (validators check it against the session they created at sign/start).
         /// </summary>
         /// <summary>The leader's signature over a message when its key is on this node (a validator leading); null otherwise.</summary>
+        /// <summary>
+        /// How this node signs its reads of a session's round data (TM-K2): as the coordinator a web wallet's owner delegated
+        /// to, else as the leader whose key is here. With neither key it signs nothing, and a node past the signed-start
+        /// height answers no read.
+        /// </summary>
+        internal static (string Caller, Func<string, string?> Sign) ReadSigner(string leaderAddress, PreSignedLeaderAuth? auth) =>
+            auth?.Coordinator is { } coordinator ? (coordinator.Address, coordinator.Sign) : (leaderAddress, m => LocalLeaderSignature(leaderAddress, m));
+
+        private static HttpRequestMessage SignedRead(string url, string op, string sessionId, (string Caller, Func<string, string?> Sign)? reader)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            if (reader is { } r) VerifiedXCore.Bitcoin.FROST.FrostReadAuth.Sign(request, op, sessionId, r.Caller, r.Sign);
+            return request;
+        }
+
         private static string? LocalLeaderSignature(string leaderAddress, string message)
         {
             try
@@ -1665,7 +1685,8 @@ namespace VerifiedXCore.Bitcoin.Services
             string sessionId,
             List<VBTCValidator> validators,
             int enough,
-            CancellationToken cancel)
+            CancellationToken cancel,
+            (string Caller, Func<string, string?> Sign)? reader = null)
         {
             try
             {
@@ -1681,7 +1702,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/sign/round1/{sessionId}";
-                        var response = await _httpClient.GetAsync(url, ct);
+                        using var request = SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.SignRound1, sessionId, reader);
+                        var response = await _httpClient.SendAsync(request, ct);
                         
                         if (response.IsSuccessStatusCode)
                         {
