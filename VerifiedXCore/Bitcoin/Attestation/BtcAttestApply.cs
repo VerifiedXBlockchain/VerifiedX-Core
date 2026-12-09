@@ -94,11 +94,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             // The registry reads committed blocks only; the balance is the state after the previous block (this runs
             // before the block's own transactions). Both are the same on every node, live or replaying.
-            var addresses = VerifiedXCore.Services.ValidatorBond.SignerEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db)
-                .Select(v => v.ValidatorAddress)
-                .Where(a => !string.IsNullOrEmpty(a))
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
+            // From SeatRolesHeight the signers are the seats in force at this block (ValidatorSeats): bonded, aged 30 days,
+            // public, and not decided by whose heartbeats were mined. S3C validators are never seats.
+            var addresses = vfxHeight >= Globals.SeatRolesHeight
+                ? (VerifiedXCore.Services.ValidatorSeats.SetInForceAt(vfxHeight, db)?.Members ?? new List<string>()).ToList()
+                : VerifiedXCore.Services.ValidatorBond.SignerEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db)
+                    .Select(v => v.ValidatorAddress)
+                    .Where(a => !string.IsNullOrEmpty(a))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
             // From SignerEndorsementHeight members that did not take part sit out (BtcSignerAttendance): judged before the
             // seats are drawn, so a validator that signs keeps its chance of a seat.
             List<string>? benched = null;

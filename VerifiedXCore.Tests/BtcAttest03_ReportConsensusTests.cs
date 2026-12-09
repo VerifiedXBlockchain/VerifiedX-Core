@@ -96,6 +96,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From SeatRolesHeight an epoch's report signers are the seats in force at its first block (ValidatorSeats): a seat
+        /// whose heartbeats no block carries is a signer, an active validator that is not a seat is not, and an S3C
+        /// validator never is. Below the height the set is taken as before.
+        /// </summary>
+        [Fact]
+        public async Task FromSeatRolesHeight_TheReportSignersAreTheSeats()
+        {
+            var prior = (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks);
+            try
+            {
+                var next = H1 + BtcAttestRules.EpochBlocks;
+                Globals.SeatPopulationHeight = H1;                                             // the seats start with the recording
+                Globals.SeatChangePointBlocks = 100;
+                Globals.SeatRolesHeight = next;
+                await Start();
+                Assert.Equal(4, BtcAttestStore.SignerSet(0)!.Addresses.Count);                 // below the height: as before
+
+                var silentSeat = "xSilentSeatWithNoHeartbeat00000001";
+                var seats = new[] { Signers[0].Address, Signers[1].Address, silentSeat }.OrderBy(a => a, StringComparer.Ordinal).ToList();
+                VerifiedXCore.Data.DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Services.SeatSetRow>(VerifiedXCore.Services.ValidatorSeats.SetsCollection)
+                    .Upsert(new VerifiedXCore.Services.SeatSetRow { ChangePointHeight = VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(next - 1), Members = seats, Reference = 3 });
+                await Apply(next);
+
+                Assert.Equal(seats, BtcAttestStore.SignerSet(1)!.Addresses);
+                Assert.DoesNotContain(Signers[2].Address, BtcAttestStore.SignerSet(1)!.Addresses);   // active and funded, but no seat
+                Assert.Equal(3, BtcAttestRules.RequiredSignatures(3));                          // two thirds in integers, at least three
+            }
+            finally
+            {
+                (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = prior;
+            }
+        }
+
+        /// <summary>
         /// #646: every eligible validator was a report signer, with no limit. Above about 1,200 a full report part and the
         /// two thirds of signatures it needs no longer fit one transaction, and reporting stopped for good. From
         /// SignerSetCapHeight the set holds at most MaxSignerSet; when more are eligible the seats are drawn by the VRF mix

@@ -71,8 +71,18 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static HashSet<string> ActiveVoters(string scUID, long atHeight)
         {
+            var vault = VBTCChainView.GetVault(scUID);
+            var snapshot = vault?.Feature.ValidatorAddressesSnapshot;
+            // From SeatRolesHeight a public vault's voters are counted from the seats in force at the block: its holders that
+            // are seats, or (no snapshot) every seat. An S3C vault's holders are its owner's validators, never seats, and
+            // keep the active-set rule.
+            if (atHeight + 1 >= Globals.SeatRolesHeight && vault?.Feature.IsS3C != true)
+            {
+                var seats = new HashSet<string>(VerifiedXCore.Services.ValidatorSeats.SetInForceAt(atHeight + 1)?.Members ?? new List<string>(), StringComparer.Ordinal);
+                if (snapshot != null && snapshot.Count > 0) seats.IntersectWith(snapshot);
+                return seats;
+            }
             var active = VBTCValidatorRegistry.GetActiveValidatorsAt(atHeight);
-            var snapshot = VBTCChainView.GetVault(scUID)?.Feature.ValidatorAddressesSnapshot;
             if (snapshot != null && snapshot.Count > 0)
             {
                 var members = new HashSet<string>(snapshot, StringComparer.Ordinal);
