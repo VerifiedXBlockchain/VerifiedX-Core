@@ -18,6 +18,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public HashSet<string> LockIds { get; } = new(StringComparer.Ordinal);
             /// <summary>Exits the block has completed ("complete:" + burn) or failed ("fail:" + burn), from Globals.BridgeFailKeepsLocksHeight.</summary>
             public HashSet<string> ClosedExits { get; } = new(StringComparer.Ordinal);
+            /// <summary>Sats the block's earlier bridge locks add to the pool, counted against the lock ceiling (BridgeLockCeiling).</summary>
+            public long LockedSats { get; set; }
         }
 
         /// <summary>The reason a second failure of one exit in a block is refused (a producer's fault, not this node's state).</summary>
@@ -32,7 +34,8 @@ namespace VerifiedXCore.Bitcoin.Services
             || type == TransactionType.VBTC_V2_BRIDGE_UNLOCK
             || type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL
             || type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
-            || type == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND; // claims its burn: an exit and a refund of one burn do not share a block
+            || type == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND // claims its burn: an exit and a refund of one burn do not share a block
+            || type == TransactionType.VBTC_V2_BRIDGE_LOCK;       // the block's locks together stay under the lock ceiling
 
         /// <summary>
         /// Registers the burn hash and lock IDs a bridge transaction claims. Returns false (with a
@@ -49,6 +52,19 @@ namespace VerifiedXCore.Bitcoin.Services
             catch { return (true, ""); }
 
             var at = height ?? ((Globals.LastBlock?.Height ?? -1) + 1);
+
+            // Bridge locks claim nothing but room under the ceiling: the block's locks together stay under it
+            // (BridgeLockCeiling, from Globals.SeatRolesHeight). Below that height a lock passes as before.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK)
+            {
+                if (!BridgeLockCeiling.Active(at)) return (true, "");
+                long sats;
+                try { sats = jobj["AmountSats"]?.ToObject<long?>() ?? 0; }
+                catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException or ArgumentException or Newtonsoft.Json.JsonException) { return (true, ""); }
+                if (BridgeLockCeiling.Refusal(sats, at, state.LockedSats) is { } over) return (false, over);
+                state.LockedSats += Math.Max(0L, sats);
+                return (true, "");
+            }
 
             // A completion and a failure of one exit do not share a block, from Globals.BridgeFailKeepsLocksHeight: both are
             // judged on the exit as the block before left it, and from that height a failure gives its locks back for use,

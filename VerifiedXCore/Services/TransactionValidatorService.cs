@@ -4175,6 +4175,11 @@ namespace VerifiedXCore.Services
                     if (VBTCBridgeLockState.GetByLockId(lockId) != null)
                         return (txResult, "Bridge LockId already exists on-chain.");
 
+                    // From SeatRolesHeight (in admission, the block it would enter) a lock that would take the Bitcoin locked
+                    // for vBTC.b past one bitcoin a seat is refused. A block's locks are counted together by BridgeIntraBlockGuard.
+                    if (Bitcoin.Services.BridgeLockCeiling.Refusal(amountSats.Value, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight) is { } overCeiling)
+                        return (txResult, overCeiling);
+
                     var spendCheck = await ValidateVbtcTransparentSpendForBridgeLock(lockScState, txRequest.FromAddress, amount.Value, blockVerify, blockDownloads, blockHeight ?? Globals.LastBlock?.Height ?? 0);
                     if (!spendCheck.Ok)
                         return (txResult, spendCheck.Message);
