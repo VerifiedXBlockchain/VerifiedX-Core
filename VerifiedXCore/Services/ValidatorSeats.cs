@@ -132,11 +132,12 @@ namespace VerifiedXCore.Services
         public static bool Active(long height) => height >= Globals.SeatPopulationHeight;
 
         /// <summary>
-        /// The most seats P holds: the largest P whose public ceremony (90% of it, FrostDkgAttestation.PairParticipants) fits
-        /// the participants a key may have (FrostDkgAttestation.MaxParticipants, 512). Above it no public vault key could be
-        /// made or re-keyed. A full P takes a join only as a seat leaves; the queue keeps its order. Lowered in tests.
+        /// The most seats P holds: the most holders a key may have (FrostDkgAttestation.MaxParticipants, 512). A ceremony
+        /// takes every reachable seat, not only the 90% it needs, so with all of P online every seat is in it; above this no
+        /// public vault key could be made or re-keyed. A full P takes a join only as a seat leaves; the queue keeps its order.
+        /// Lowered in tests.
         /// </summary>
-        public static int MaxSeats { get; internal set; } = 568;
+        public static int MaxSeats { get; internal set; } = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
 
         /// <summary>Whether <paramref name="height"/> is a change point.</summary>
         public static bool IsChangePoint(long height) =>

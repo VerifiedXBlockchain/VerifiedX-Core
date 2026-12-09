@@ -413,7 +413,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             var need = isS3C ? Math.Max(MinParticipants, s3cPoolSize) : RequiredParticipants(basis, share);
             // A key may have at most MaxParticipants holders. A ceremony that would need more is refused before it runs,
             // never run with fewer: a leader free to pick which of more than that take part could pick a set a third of the
-            // validators sign alone. From SeatRolesHeight the seats' ceiling keeps every public ceremony within it.
+            // validators sign alone. From SeatRolesHeight the seats' ceiling (MaxParticipants seats) keeps every public
+            // ceremony within it, all of P reachable included.
             if (need > MaxParticipants)
                 return $"A key ceremony here would need {need} of the {basis} eligible validators, and a key may have at most {MaxParticipants} holders: no vBTC V2 contract can be created or re-keyed at this size.";
             return reachable >= need ? null
