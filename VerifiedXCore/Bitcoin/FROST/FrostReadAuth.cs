@@ -22,18 +22,27 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         public static string Message(string op, string sessionId, string caller, long timestamp) => $"FROST-READ|{op}|{sessionId}|{caller}|{timestamp}";
 
-        /// <summary>Why a read is not signed by one of <paramref name="allowed"/>, or null when it is.</summary>
+        /// <summary>
+        /// The refusal of a read signed by one of the allowed callers whose time is more than <see cref="MaxSkewSeconds"/> from
+        /// this node's clock: an honest node with a wrong clock, refused but never banned for it.
+        /// </summary>
+        public const string TimeTooFar = "the read's time is too far from this node's";
+
+        /// <summary>
+        /// Why a read is not signed by one of <paramref name="allowed"/>, or null when it is. Who signed is judged first: only
+        /// a read an allowed caller did sign can be refused for its time alone (<see cref="TimeTooFar"/>).
+        /// </summary>
         public static string? Refusal(IHeaderDictionary headers, string op, string sessionId, IEnumerable<string?> allowed, long now)
         {
             var caller = headers[CallerHeader].ToString();
             var signature = headers[SignatureHeader].ToString();
             if (string.IsNullOrEmpty(caller) || string.IsNullOrEmpty(signature) || !long.TryParse(headers[TimestampHeader].ToString(), out var timestamp))
                 return "the read is not signed by the session's leader or a participant";
-            // Compared against bounds: a difference taken from any number a caller sends can overflow.
-            if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return "the read's time is too far from this node's";
             if (!allowed.Any(a => string.Equals(a, caller, StringComparison.Ordinal))) return "the caller is not the session's leader or a participant";
-            return VerifiedXCore.Services.SignatureService.VerifySignature(caller, Message(op, sessionId, caller, timestamp), signature)
-                ? null : "the read's signature does not verify";
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(caller, Message(op, sessionId, caller, timestamp), signature))
+                return "the read's signature does not verify";
+            // Compared against bounds: a difference taken from any number a caller sends can overflow.
+            return timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds ? TimeTooFar : null;
         }
 
         /// <summary>Signs a read as <paramref name="caller"/>; adds nothing when <paramref name="sign"/> gives no signature.</summary>

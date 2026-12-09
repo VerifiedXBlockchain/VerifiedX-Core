@@ -133,6 +133,44 @@ namespace VerifiedXCore.Tests
             finally { Globals.BannedIPs = prior; }
         }
 
+        /// <summary>
+        /// An allowed caller's signed read with a clock more than MaxSkewSeconds off is refused but its sender is not banned:
+        /// a wrong clock is not a forged read. A read from someone not allowed, or with a signature that does not verify, is
+        /// banned whatever time it names, so a bad time cannot be used to escape the ban. Through ReadRefusedAsync, the
+        /// function every round-data route calls.
+        /// </summary>
+        [Fact]
+        public async Task ASignedReadWithASkewedClock_IsRefusedNotBanned_AndAForgedOneIsBannedWhateverItsTime()
+        {
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            var prior = Globals.BannedIPs;
+            Globals.BannedIPs = new System.Collections.Concurrent.ConcurrentDictionary<string, Peers>();
+            try
+            {
+                const string session = "skew-session";
+                async Task<bool> Refused(string ip, V by, V signer, long time)
+                {
+                    var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+                    context.Connection.RemoteIpAddress = IPAddress.Parse(ip);
+                    context.Response.Body = new System.IO.MemoryStream();
+                    context.Request.Headers[FrostReadAuth.CallerHeader] = by.Address;
+                    context.Request.Headers[FrostReadAuth.TimestampHeader] = time.ToString();
+                    context.Request.Headers[FrostReadAuth.SignatureHeader] = SignedBy(signer, FrostReadAuth.Message(FrostReadAuth.DkgRound1, session, by.Address, time));
+                    return await FrostStartup.ReadRefusedAsync(context, FrostReadAuth.DkgRound1, session, new[] { Leader.Address });
+                }
+                var now = VerifiedXCore.Utilities.TimeUtil.GetTime();
+                Assert.True(await Refused("203.0.113.41", Leader, Leader, now - FrostReadAuth.MaxSkewSeconds - 60));   // a wrong clock
+                Assert.False(Globals.BannedIPs.ContainsKey("203.0.113.41"));
+                Assert.False(await Refused("203.0.113.41", Leader, Leader, now));                                    // and, set right, read
+
+                Assert.True(await Refused("203.0.113.42", Unfunded, Unfunded, now - FrostReadAuth.MaxSkewSeconds - 60)); // not allowed
+                Assert.True(Globals.BannedIPs.ContainsKey("203.0.113.42"));
+                Assert.True(await Refused("203.0.113.43", Leader, Unfunded, now - FrostReadAuth.MaxSkewSeconds - 60));   // forged
+                Assert.True(Globals.BannedIPs.ContainsKey("203.0.113.43"));
+            }
+            finally { Globals.BannedIPs = prior; }
+        }
+
         /// <summary>The coordinator signs its reads as the coordinator a web wallet's owner delegated to, else as the leader.</summary>
         [Fact]
         public void TheCoordinator_SignsItsReadsAsTheDelegatedKey_OrAsTheLeader()

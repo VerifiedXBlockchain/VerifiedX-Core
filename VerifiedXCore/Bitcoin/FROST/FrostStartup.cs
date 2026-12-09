@@ -3774,8 +3774,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (FrostReadAuth.Refusal(context.Request.Headers, op, sessionId, allowed, TimeUtil.GetTime()) is not { } refusal) return false;
             var ip = VerifiedXCore.Utilities.RemoteIp.Text(context.Connection.RemoteIpAddress);
             // A browser made to fetch the route by a page it visited (an image, a link) did not choose to: it is refused, not
-            // banned. A node's own calls carry none of a browser's fetch headers.
-            if (!string.IsNullOrEmpty(ip) && !FromABrowser(context.Request.Headers))
+            // banned. A node's own calls carry none of a browser's fetch headers. Nor is an allowed caller's signed read banned
+            // for its time alone: that is a wrong clock (a web wallet's node reading for its ceremony), not a forged read.
+            if (!string.IsNullOrEmpty(ip) && !FromABrowser(context.Request.Headers) && refusal != FrostReadAuth.TimeTooFar)
                 BanService.PermaBanPeer(ip, $"FROST {op} read of held session {sessionId}: {refusal}", "FrostStartup.ReadRefusedAsync");
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"This session's round data is read only by its leader or a participant, signed: {refusal}." }));
