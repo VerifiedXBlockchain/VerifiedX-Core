@@ -1196,6 +1196,8 @@ namespace VerifiedXCore
         public static long SeatSuspendBlocks = 21_600L;
         /// <summary>A suspended seat silent this many blocks after its suspension is treated as an exit (about 30 days).</summary>
         public static long SeatSuspendedExitBlocks = 204_000L;
+        /// <summary>The window the leave pace is counted over: at most a hundredth of the seats leave by request in it (about a day).</summary>
+        public static long SeatLeaveWindowBlocks = 7_200L;
 
         /// <summary>
         /// From this height the signing roles read the seats: Bitcoin report signers, cancellation voters, emergency

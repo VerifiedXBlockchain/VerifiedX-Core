@@ -46,6 +46,14 @@ namespace VerifiedXCore.Services
         public long SuspendedAtHeight { get; set; }
         /// <summary>Queued on its return from a suspension: it still counts towards the reference until it is a seat again.</summary>
         public bool Returning { get; set; }
+        /// <summary>The block that mined its request to leave P (an exit, or a declaration of S3C); 0 when none is open.</summary>
+        public long LeaveRequestedAtHeight { get; set; }
+        /// <summary>The open request is a declaration of S3C: at its exit point the address goes on as an S3C validator.</summary>
+        public bool LeaveToS3C { get; set; }
+        /// <summary>The change point at which it last left P by request (0 if never).</summary>
+        public long ExitPointHeight { get; set; }
+        /// <summary>The block it last declared itself public after being S3C: its age for a seat starts again there.</summary>
+        public long PublicSinceHeight { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -87,8 +95,12 @@ namespace VerifiedXCore.Services
     /// (<see cref="SeatSetRow.Reference"/>). While P is below 90% of it, key ceremonies stop
     /// (<see cref="CeremoniesStoppedAt"/>): an outage, or a committee that leaves heartbeats out, stalls ceremonies rather
     /// than leaving them to whoever stayed online.</item>
-    /// <item><b>Leaving</b> is not paced here: a seat whose bond exits, or that declares S3C, is out of P at the next change
-    /// point. A seat or a place in the queue belongs to the bond it was taken with: if that bond exits and a new one is
+    /// <item><b>Leaving is paced</b> (from the same height): a seat's exit, or its declaration of S3C, is a request to leave
+    /// that cannot be withdrawn or repeated. Requests are served in order at <see cref="LeavesAt"/> a change point; until
+    /// its exit point the seat is a full seat. At the exit point the bond's exit is recorded, so its stake unlocks
+    /// ValidatorBond.ExitWaitBlocks after it. A suspended seat's request is served at the next change point, unpaced. An S3C
+    /// validator that declares itself public joins through the queue, its age started again.</item>
+    /// <item>A seat or a place in the queue belongs to the bond it was taken with: if that bond exits and a new one is
     /// funded between two change points, the new one starts again from the queue once it is aged.</item>
     /// </list>
     ///
@@ -135,6 +147,38 @@ namespace VerifiedXCore.Services
         /// small for a tenth to be a whole seat).
         /// </summary>
         public static int JoinsAt(int n) => Math.Max(1, n / (10 * ChangePointsPerJoinWindow));
+
+        /// <summary>
+        /// How many requests to leave are served at one change point when P has <paramref name="n"/> seats: a hundredth of N in
+        /// any <see cref="Globals.SeatLeaveWindowBlocks"/> blocks, rounded down, and at least one a change point.
+        /// </summary>
+        public static int LeavesAt(int n) => Math.Max(1, n / (100 * ChangePointsPer(Globals.SeatLeaveWindowBlocks)));
+
+        private static int ChangePointsPer(long window) =>
+            Globals.SeatChangePointBlocks <= 0 ? 1 : (int)Math.Max(1, (window + Globals.SeatChangePointBlocks - 1) / Globals.SeatChangePointBlocks);
+
+        /// <summary>
+        /// Whether an exit mined at <paramref name="height"/> from <paramref name="address"/> is a seat's request to leave, served
+        /// at the pace, and not an exit at once: the address is a seat (or a suspended seat) with no request open.
+        /// </summary>
+        public static bool TakesExitAsRequest(string? address, long height, LiteDatabase? db = null) =>
+            Active(height) && Row(address, db) is { } row && (row.State == SeatState.Seat || row.State == SeatState.Suspended) && row.LeaveRequestedAtHeight == 0;
+
+        /// <summary>Why an exit mined at <paramref name="height"/> is refused by the seats, or null: a request to leave is made once.</summary>
+        public static string? ExitRefusal(string? address, long height, LiteDatabase? db = null) =>
+            Active(height) && Row(address, db) is { LeaveRequestedAtHeight: > 0 } row
+                ? $"This validator asked to leave at block {row.LeaveRequestedAtHeight}: the request cannot be repeated or withdrawn, and is served in order at the next change points."
+                : null;
+
+        /// <summary>Records a seat's request to leave P, mined at <paramref name="height"/> (an exit, or a declaration of S3C).</summary>
+        public static void RequestLeave(string address, long height, bool toS3C, LiteDatabase? db = null)
+        {
+            var row = Row(address, db);
+            if (row == null || row.LeaveRequestedAtHeight != 0) return;
+            row.LeaveRequestedAtHeight = height;
+            row.LeaveToS3C = toS3C;
+            Save(row, db);
+        }
 
         /// <summary>The most change points any <see cref="Globals.SeatJoinWindowBlocks"/> consecutive blocks can hold.</summary>
         public static int ChangePointsPerJoinWindow =>
@@ -257,7 +301,7 @@ namespace VerifiedXCore.Services
                             row.SuspendedAtHeight = height;
                             Save(row, db);
                         }
-                        else if (row.State == SeatState.Suspended && row.LastSignOfLifeHeight >= row.SuspendedAtHeight)
+                        else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0 && row.LastSignOfLifeHeight >= row.SuspendedAtHeight)
                         {
                             // A sign of life since the suspension: back as a join, in its place in the queue. One mined in the
                             // suspending block itself counts: the suspension is judged at that block's start, before its
@@ -279,12 +323,27 @@ namespace VerifiedXCore.Services
                         {
                             row.State = SeatState.Queued;
                             row.QueuedAtHeight = height;
-                            row.AgedAtHeight = AgedAt(bond!);
+                            row.AgedAtHeight = AgedAt(bond!, row);
                             row.BondFundedSinceHeight = bond!.FundedSinceHeight;
                             Save(row, db);
                         }
                         break;
                 }
+            }
+
+            // Requests to leave: a suspended seat's at once, the seats' in the order they were made, at the pace.
+            foreach (var row in rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Suspended).ToList())
+                Leave(row, height, db);
+            foreach (var row in rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Seat)
+                         .OrderBy(r => r.LeaveRequestedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
+                         .Take(LeavesAt(n)).ToList())
+                Leave(row, height, db);
+            // A request left over from a seat that is no longer one (its bond exited some other way) has nothing to serve.
+            foreach (var row in rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State != SeatState.Seat && r.State != SeatState.Suspended).ToList())
+            {
+                row.LeaveRequestedAtHeight = 0;
+                row.LeaveToS3C = false;
+                Save(row, db);
             }
 
             foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
@@ -302,6 +361,22 @@ namespace VerifiedXCore.Services
             Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.StampHeight });
         }
 
+        /// <summary>
+        /// A request to leave served at <paramref name="height"/>, its exit point: the address is out of P, and an exit unlocks
+        /// the bond ExitWaitBlocks after this block. A declaration of S3C keeps the bond: the address goes on as an S3C validator.
+        /// </summary>
+        private static void Leave(ValidatorSeatRow row, long height, LiteDatabase? db)
+        {
+            row.State = SeatState.Out;
+            row.Returning = false;
+            row.ExitPointHeight = height;
+            if (row.LeaveToS3C) row.IsS3C = true;
+            else ValidatorBond.RecordExitPoint(row.Address, height, db);
+            row.LeaveRequestedAtHeight = 0;
+            row.LeaveToS3C = false;
+            Save(row, db);
+        }
+
         /// <summary>A mined registration or heartbeat is a sign of life, and says whether its sender is S3C.</summary>
         public static void OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null)
         {
@@ -310,8 +385,15 @@ namespace VerifiedXCore.Services
             var row = Row(tx.FromAddress, db) ?? new ValidatorSeatRow { Address = tx.FromAddress };
             row.LastSignOfLifeHeight = Math.Max(row.LastSignOfLifeHeight, height);
             var isS3C = DeclaredS3C(tx.Data, height);
-            if (isS3C.HasValue) row.IsS3C = isS3C.Value; // present only, as the registry reads it
             Save(row, db);
+            if (isS3C == true && !row.IsS3C && (row.State == SeatState.Seat || row.State == SeatState.Suspended))
+                RequestLeave(row.Address, height, toS3C: true, db);   // a seat that declares S3C asks to leave P, at the pace
+            else if (isS3C.HasValue && isS3C.Value != row.IsS3C)
+            {
+                row.IsS3C = isS3C.Value;                               // present only, as the registry reads it
+                if (!row.IsS3C) row.PublicSinceHeight = height;        // public again: its age for a seat starts again
+                Save(row, db);
+            }
         }
 
         /// <summary>
@@ -342,7 +424,11 @@ namespace VerifiedXCore.Services
 
         /// <summary>A bond that may take a seat at <paramref name="height"/>: as <see cref="Holds"/>, and aged.</summary>
         private static bool Qualifies(ValidatorBondRow? bond, ValidatorSeatRow row, long height) =>
-            Holds(bond, row) && height >= AgedAt(bond!);
+            Holds(bond, row) && height >= AgedAt(bond!, row);
+
+        /// <summary>The block from which a bond's stake is aged for a seat, counting from a return to public if that is later.</summary>
+        private static long AgedAt(ValidatorBondRow bond, ValidatorSeatRow row) =>
+            Math.Max(AgedAt(bond), row.PublicSinceHeight > 0 ? row.PublicSinceHeight + Globals.SeatAgeBlocks : 0);
 
         // ── Node start ──────────────────────────────────────────────────────────────────────────────────────
 

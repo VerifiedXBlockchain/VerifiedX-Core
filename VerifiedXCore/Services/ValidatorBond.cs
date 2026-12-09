@@ -229,6 +229,9 @@ namespace VerifiedXCore.Services
                 {
                     var row = Row(tx.FromAddress, db);
                     if (row != null && row.ExitHeight == 0) return;          // bonded already: nothing changes
+                    // From the seats' height an exit cannot be withdrawn: a registration or heartbeat in the wait (which
+                    // admission and blocks refuse) changes nothing.
+                    if (row != null && Holds(row, height) && ValidatorSeats.Active(height)) return;
                     if (row != null && Holds(row, height))
                     {
                         // ... but its age starts again (from the path-audit rules): a validator could leave in the middle of
@@ -257,11 +260,42 @@ namespace VerifiedXCore.Services
                 {
                     var row = Row(tx.FromAddress, db);
                     if (row == null || row.ExitHeight != 0) return;
+                    // A seat's exit is a request to leave P, served at the pace: the exit is recorded at its exit point.
+                    if (ValidatorSeats.TakesExitAsRequest(tx.FromAddress, height, db))
+                    {
+                        ValidatorSeats.RequestLeave(tx.FromAddress, height, toS3C: false, db);
+                        return;
+                    }
                     row.ExitHeight = height;
                     Save(row, db);
                     return;
                 }
             }
+        }
+
+        /// <summary>
+        /// A seat's request to leave served at its exit point <paramref name="height"/> (ValidatorSeats): the exit is recorded
+        /// there, and the stake unlocks <see cref="ExitWaitBlocks"/> blocks after it.
+        /// </summary>
+        public static void RecordExitPoint(string address, long height, LiteDatabase? db = null)
+        {
+            var row = Row(address, db);
+            if (row == null || row.ExitHeight != 0) return;
+            row.ExitHeight = height;
+            Save(row, db);
+        }
+
+        /// <summary>
+        /// Why a registration or heartbeat mined at <paramref name="height"/> is refused by the bond, or null: from the seats'
+        /// height an exit cannot be withdrawn, so an address in its exit wait registers again only once its stake is free.
+        /// </summary>
+        public static string? InExitWaitRefusal(string? address, long height)
+        {
+            if (!ValidatorSeats.Active(height)) return null;
+            var row = Row(address);
+            return row != null && row.ExitHeight != 0 && Holds(row, height)
+                ? $"This validator exited at block {row.ExitHeight}: an exit cannot be withdrawn, and it can register again from block {UnlockHeight(row)}, when its stake unlocks."
+                : null;
         }
 
         /// <summary>
