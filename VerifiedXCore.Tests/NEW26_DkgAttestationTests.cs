@@ -29,7 +29,7 @@ namespace VerifiedXCore.Tests
     /// participation), the threshold must be a majority of the participants, and the owner must be the transaction sender.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class NEW26_DkgAttestationTests : IDisposable
+    public partial class NEW26_DkgAttestationTests : IDisposable
     {
         private const long Activation = 50;
         private readonly string _tempRoot;

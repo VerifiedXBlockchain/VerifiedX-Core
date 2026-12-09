@@ -957,7 +957,8 @@ namespace VerifiedXCore.Services
                 // An S3C vault's few attesting validators prove they hold its key: otherwise they could name any Taproot
                 // address as theirs (fourth review, round 11).
                 requireKeyPossession: height >= Globals.PathAuditRulesHeight && feature?.IsS3C == true,
-                pair: VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairActive(height)); // from its height a public key signs at exactly 55%
+                pair: VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairActive(height), // from its height a public key signs at exactly 55%
+                judgedAt: height); // from SeatRolesHeight a public ceremony's participants are the seats
             if (ceremonyError != null) return ceremonyError;
             // A public vault's key never needs (nearly) all of its holders: at all of them any one could freeze its
             // Bitcoin for good, and the new key that would replace it must be swept by that same key. The creator chose
