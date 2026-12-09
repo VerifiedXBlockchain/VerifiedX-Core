@@ -27,23 +27,40 @@ namespace VerifiedXCore.Bitcoin.FROST
 
     /// <summary>
     /// The coordinator keys made at PrepareMPCCeremonyRaw, waiting for ExecuteMPCCeremonyRaw: an hour at most, and at most
-    /// <see cref="MaxPending"/> at once (the oldest go first), so preparations nobody runs cannot pile up.
+    /// <see cref="MaxPending"/> at once, so preparations nobody runs cannot pile up. A waiting key is never dropped for
+    /// another: Prepare does not prove its owner, so a burst of them could otherwise break the Execute of users who had
+    /// already signed their delegation. When the store is full a new Prepare is refused until keys run out their hour.
     /// </summary>
     public static class FrostCoordinatorKeys
     {
-        public const int MaxPending = 256;
+        /// <summary>A key is a few hundred bytes: far above what users prepare in an hour. Lowered in tests.</summary>
+        public static int MaxPending { get; internal set; } = 4_096;
         private static readonly ConcurrentDictionary<string, (FrostCoordinatorKey Key, DateTime At)> _pending = new(StringComparer.Ordinal);
         private static readonly TimeSpan Kept = TimeSpan.FromHours(1);
         private static readonly object Mut = new();
 
-        /// <summary>A new key for the ceremony <paramref name="ceremonyId"/> (its first attempt's vault UID).</summary>
-        public static FrostCoordinatorKey NewFor(string ceremonyId)
+        /// <summary>Whether a new key can be made now (keys past their hour are dropped first).</summary>
+        public static bool HasRoom()
         {
             lock (Mut)
             {
-                foreach (var old in _pending.Where(kv => DateTime.UtcNow - kv.Value.At > Kept).Select(kv => kv.Key).ToList()) _pending.TryRemove(old, out _);
-                while (_pending.Count >= MaxPending && _pending.OrderBy(kv => kv.Value.At).Select(kv => kv.Key).FirstOrDefault() is { } oldest)
-                    _pending.TryRemove(oldest, out _);
+                DropExpired();
+                return _pending.Count < MaxPending;
+            }
+        }
+
+        private static void DropExpired()
+        {
+            foreach (var old in _pending.Where(kv => DateTime.UtcNow - kv.Value.At > Kept).Select(kv => kv.Key).ToList()) _pending.TryRemove(old, out _);
+        }
+
+        /// <summary>A new key for the ceremony <paramref name="ceremonyId"/> (its first attempt's vault UID); null when the store is full.</summary>
+        public static FrostCoordinatorKey? NewFor(string ceremonyId)
+        {
+            lock (Mut)
+            {
+                DropExpired();
+                if (_pending.Count >= MaxPending) return null;
                 var key = new FrostCoordinatorKey();
                 _pending[ceremonyId] = (key, DateTime.UtcNow);
                 return key;
