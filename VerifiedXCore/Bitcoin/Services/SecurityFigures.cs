@@ -11,7 +11,7 @@ namespace VerifiedXCore.Bitcoin.Services
     /// coins the chain has attested), never from this node's wallet, so every node shows the same figures at the same
     /// height. Read-only: nothing here changes what a block means.
     /// </summary>
-    public static class SecurityFigures
+    public static partial class SecurityFigures
     {
         public sealed class VaultAddress
         {
@@ -62,6 +62,8 @@ namespace VerifiedXCore.Bitcoin.Services
         public sealed class Figures
         {
             public long AsOfHeight { get; set; }
+            /// <summary>The operators the seats declared (null before the seats are kept): see <see cref="OperatorFigures"/>.</summary>
+            public OperatorFigures? Operators { get; set; }
             /// <summary>Validator bonds that hold their stake for the next block.</summary>
             public int Bonds { get; set; }
             public decimal BondedVfx { get; set; }
@@ -86,19 +88,36 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static async Task<Figures?> ComputeAsync(TimeSpan wait)
         {
-            if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
-            if (!await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(wait)) return null;
-            try
+            for (var attempt = 0; attempt < 3; attempt++)
             {
                 if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
-                var figures = Compute();
-                return VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress || figures.AsOfHeight != (Globals.LastBlock?.Height ?? 0) ? null : figures;
+                // The operators are read from committed blocks before the state is held: the first read of the window can
+                // take many blocks from the store, and block validation does not wait on it. The tip they were read at is
+                // checked under the lock; a block applied meanwhile has them read again (the window is kept, so quickly).
+                var before = Globals.LastBlock;
+                var (height, hash) = (before?.Height ?? 0, before?.Hash ?? "");
+                var operators = Operators(height);
+                AfterOperatorsReadForTests?.Invoke();
+                if (!await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(wait)) return null;
+                try
+                {
+                    if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
+                    var tip = Globals.LastBlock;
+                    if ((tip?.Height ?? 0) != height || (tip?.Hash ?? "") != hash) continue;
+                    var figures = Compute();
+                    figures.Operators = operators;
+                    return VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress || figures.AsOfHeight != (Globals.LastBlock?.Height ?? 0) ? null : figures;
+                }
+                finally
+                {
+                    VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.Release();
+                }
             }
-            finally
-            {
-                VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.Release();
-            }
+            return null;   // blocks kept arriving: the caller is told to ask again
         }
+
+        /// <summary>Test hook: runs between the operators' read and taking the lock, where a block may be applied.</summary>
+        internal static Action? AfterOperatorsReadForTests;
 
         /// <summary>The figures as chain state holds them at the node's tip; the caller keeps the state still (<see cref="ComputeAsync"/>).</summary>
         internal static Figures Compute()
