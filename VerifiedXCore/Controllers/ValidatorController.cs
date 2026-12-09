@@ -1422,7 +1422,8 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// A seat's signature over a Base burn (TM-X2), given only when this node is a seat of the P in force at the epoch
         /// named and its own read of Base (two agreeing providers at a finalized block) shows the burn exactly so. The body is
-        /// { Claim, Epoch }; the answer { Signer, Signature }, or the refusal.
+        /// { Claim, Epoch, Asker, Time, Signature }: the asker, a seat or a caster of the committee, signs the request with its
+        /// validator key (BurnAttestations.AskMessage). The answer is { Signer, Signature }, or the refusal.
         /// </summary>
         [HttpPost]
         [Route("SignBurnAttestation")]
@@ -1434,7 +1435,10 @@ namespace VerifiedXCore.Controllers
                 var epoch = body?["Epoch"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (long)body["Epoch"]! : -1;
                 if (claim == null || epoch < 0)
                     return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "The body needs Claim and Epoch." }));
-                var (signature, refusal) = await VerifiedXCore.Bitcoin.Services.BurnAttestations.SignAsync(claim, epoch);
+                var asker = body?["Asker"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["Asker"] : null;
+                var time = body?["Time"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (long)body["Time"]! : 0;
+                var askSignature = body?["Signature"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["Signature"] : null;
+                var (signature, refusal) = await VerifiedXCore.Bitcoin.Services.BurnAttestations.SignAskedAsync(claim, epoch, asker, time, askSignature);
                 return Ok(signature != null
                     ? JsonConvert.SerializeObject(new { Success = true, signature.Signer, signature.Signature })
                     : JsonConvert.SerializeObject(new { Success = false, Message = refusal }));

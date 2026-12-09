@@ -2,12 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Controllers;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 using VfxBlock = VerifiedXCore.Models.Block;
 using VfxTx = VerifiedXCore.Models.Transaction;
@@ -145,33 +148,124 @@ namespace VerifiedXCore.Tests
             try
             {
                 var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
-                var (signature, refusal) = await BurnAttestations.SignAsync(claim, 1);
+                var (signature, refusal) = await BurnAttestations.SignAsync(claim, 1, me.Address);
                 Assert.True(signature != null, refusal);
                 Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(me.Address, BurnAttestations.Message(claim, 1), signature!.Signature));
 
-                Assert.Contains("another destination", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = "bc1qelsewhere", Burner = SeatBurner }, 1)).Refusal);
-                Assert.Contains("sats burned", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest, Burner = SeatBurner }, 1)).Refusal);
-                Assert.Contains("change point", (await BurnAttestations.SignAsync(claim, 2)).Refusal);
-                Assert.Contains("names the burner", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest }, 1)).Refusal);
-                Assert.Contains("another burner", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = "0x" + new string('c', 40) }, 1)).Refusal);
-                Assert.Contains("one spelling", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = "not-a-burn", BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, 1)).Refusal);
+                Assert.Contains("another destination", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = "bc1qelsewhere", Burner = SeatBurner }, 1, me.Address)).Refusal);
+                Assert.Contains("sats burned", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest, Burner = SeatBurner }, 1, me.Address)).Refusal);
+                Assert.Contains("change point", (await BurnAttestations.SignAsync(claim, 2, me.Address)).Refusal);
+                Assert.Contains("names the burner", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest }, 1, me.Address)).Refusal);
+                Assert.Contains("another burner", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = "0x" + new string('c', 40) }, 1, me.Address)).Refusal);
+                Assert.Contains("one spelling", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = "not-a-burn", BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, 1, me.Address)).Refusal);
 
                 // A burn Base does not show yet is not asked for again at each request.
                 var reads = 0;
                 var unknown = NewBurn();
                 BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => { reads++; return (false, null, BaseBridgeService.NotYetOnBase + ": no receipt"); };
                 var unknownClaim = new BurnAttestations.Claim { BurnHash = unknown, BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest, Burner = SeatBurner };
-                await BurnAttestations.SignAsync(unknownClaim, 1);
-                await BurnAttestations.SignAsync(unknownClaim, 1);
+                await BurnAttestations.SignAsync(unknownClaim, 1, me.Address);
+                await BurnAttestations.SignAsync(unknownClaim, 1, me.Address);
                 Assert.Equal(1, reads);
 
                 Globals.ValidatorAddress = Unfunded.Address;
-                Assert.Contains("not a seat", (await BurnAttestations.SignAsync(claim, 1)).Refusal);
+                Assert.Contains("not a seat", (await BurnAttestations.SignAsync(claim, 1, me.Address)).Refusal);
             }
             finally
             {
                 Globals.ValidatorAddress = priorAddress;
                 BaseBridgeService.BurnEventsForTests = priorSeam;
+            }
+        }
+
+        /// <summary>
+        /// The route answers only a request its asker signed, at a time near this node's clock, from a seat or a caster of the
+        /// committee; a refusal bans nobody. Each asker has its own share of the seat's Base reads, so one asker's requests
+        /// cannot use up the reads another's burns need.
+        /// </summary>
+        [Fact]
+        public async Task TheRoute_AnswersOnlyASignedRequestFromASeatOrCaster_AndEachAskerHasItsOwnShareOfReads()
+        {
+            await Start();
+            using var seats = new SeatsInForce(Signers, rolesHeight: Tip);
+            var me = Signers[0];
+            AccountData.GetAccounts().InsertSafe(new Account { Address = me.Address, PublicKey = me.Pub, PrivateKey = me.Key.secret.ToString("x"), IsValidating = true });
+            var (priorAddress, priorSeam, priorBans) = (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests, Globals.BannedIPs);
+            Globals.ValidatorAddress = me.Address;
+            Globals.BannedIPs = new System.Collections.Concurrent.ConcurrentDictionary<string, Peers>();
+            var burn = NewBurn();
+            var reads = 0;
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) =>
+            {
+                System.Threading.Interlocked.Increment(ref reads);
+                return hash == burn ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, "")
+                    : (false, null, BaseBridgeService.NotYetOnBase + ": no receipt");
+            };
+            BurnAttestations.ResetReadsForTests();
+            BurnAttestations.Claim ClaimOf(string b) => new() { BurnHash = b, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+            async Task<JObject> Ask(object body)
+            {
+                var result = await new ValidatorController().SignBurnAttestation(JObject.FromObject(body));
+                var text = (string?)((result.Result as Microsoft.AspNetCore.Mvc.ObjectResult)?.Value) ?? result.Value ?? "";
+                return JObject.Parse(text);
+            }
+            object Signed(V asker, BurnAttestations.Claim c, long time, V? signer = null, string? forSeat = null) => new
+            {
+                Claim = c, Epoch = 1L, Asker = asker.Address, Time = time,
+                Signature = VerifiedXCore.Services.SignatureService.CreateSignature(BurnAttestations.AskMessage(c, 1, time, asker.Address, forSeat ?? me.Address), (signer ?? asker).Key, (signer ?? asker).Pub),
+            };
+            try
+            {
+                var now = TimeUtil.GetTime();
+                var claim = ClaimOf(burn);
+                Assert.Contains("names its asker", (string?)(await Ask(new { Claim = claim, Epoch = 1L }))["Message"]);
+                Assert.Contains("only a seat or a caster", (string?)(await Ask(Signed(Unfunded, claim, now)))["Message"]);
+                Assert.Contains("not signed by its asker", (string?)(await Ask(Signed(Signers[1], claim, now, signer: Signers[2])))["Message"]);
+                Assert.Contains("from this node's clock", (string?)(await Ask(Signed(Signers[1], claim, now - BurnAttestations.AskWindowSeconds - 5)))["Message"]);
+                Assert.Equal(0, reads);                                          // none of those cost a read
+                Assert.Empty(Globals.BannedIPs);
+
+                Assert.Contains("for this seat", (string?)(await Ask(Signed(Signers[1], claim, now, forSeat: Signers[2].Address)))["Message"]);   // sent on by another seat
+
+                var request = Signed(Signers[1], claim, now);
+                var answer = await Ask(request);
+                Assert.True((bool?)answer["Success"], (string?)answer["Message"]);
+                Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(me.Address, BurnAttestations.Message(claim, 1), (string)answer["Signature"]!));
+                Assert.Contains("answered already", (string?)(await Ask(request))["Message"]);   // a copy sent again
+
+                // Copies of one request for a burn nobody made, sent together: one read, the asker's share otherwise untouched.
+                BurnAttestations.ResetReadsForTests();
+                reads = 0;
+                var copied = Signed(Signers[1], ClaimOf(NewBurn()), now);
+                var answers = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => Ask(copied)));
+                Assert.Equal(1, reads);
+                Assert.Equal(9, answers.Count(a => ((string?)a["Message"] ?? "").Contains("answered already")));
+
+                // An asker's requests are bounded whatever they ask for: past its rate it is refused at once, with no read,
+                // and what is kept for it stays bounded; another asker is still answered.
+                BurnAttestations.ResetReadsForTests();
+                reads = 0;
+                for (var i = 0; i < BurnAttestations.RequestsPerAskerPerMinute; i++) await Ask(Signed(Signers[1], ClaimOf(NewBurn()), now));
+                Assert.Contains("its requests of this seat", (string?)(await Ask(Signed(Signers[1], ClaimOf(NewBurn()), now)))["Message"]);
+                Assert.Equal(BurnAttestations.ReadsPerAskerPerMinute, reads);
+                Assert.True((bool?)(await Ask(Signed(Signers[2], claim, now)))["Success"]);
+
+                // One asker's requests for burns nobody made: its share of reads, then nothing more for it this minute.
+                BurnAttestations.ResetReadsForTests();                           // a new minute
+                reads = 0;
+                for (var i = 0; i < BurnAttestations.ReadsPerAskerPerMinute; i++) await Ask(Signed(Signers[1], ClaimOf(NewBurn()), now));
+                Assert.Equal(BurnAttestations.ReadsPerAskerPerMinute, reads);
+                Assert.Contains("this asker's requests", (string?)(await Ask(Signed(Signers[1], ClaimOf(NewBurn()), now)))["Message"]);
+                Assert.Equal(BurnAttestations.ReadsPerAskerPerMinute, reads);
+                // Another asker's burn is still read.
+                var another = NewBurn();
+                await Ask(Signed(Signers[2], ClaimOf(another), now));
+                Assert.Equal(BurnAttestations.ReadsPerAskerPerMinute + 1, reads);
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests, Globals.BannedIPs) = (priorAddress, priorSeam, priorBans);
+                BurnAttestations.ResetReadsForTests();
             }
         }
 
