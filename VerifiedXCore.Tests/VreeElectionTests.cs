@@ -817,10 +817,31 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void test_equivocation_a_validator_signs_one_record_per_rung()
         {
-            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-a"));
-            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-a"));
-            Assert.False(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-b"));
-            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 1, "record-b"));
+            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-a", 1));
+            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-a", 1));
+            Assert.False(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-b", 1));
+            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 1, "record-b", 1));
+        }
+
+        /// <summary>
+        /// An election record is as slashable as a block attestation: once the operator clears the attestation guard, the
+        /// node signs no rung either for the signing record's window (TM-S2), through the route electors answer on.
+        /// </summary>
+        [Fact]
+        public void AfterTheGuardIsCleared_NoRungIsSigned_ForTheWindow()
+        {
+            _who.Value = _electors[0];
+            VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true);
+            SigningRecord.ResetForTests();
+            try
+            {
+                var marks = DbContext.DB_Config!.GetCollection("rsrv_vree_signed").Count();
+                AttestationGuard.ClearForOperatorReset();
+                Assert.Contains("signing record", VreeService.AnswerSignature(H, 0).Refusal);
+                Assert.Equal(marks, DbContext.DB_Config!.GetCollection("rsrv_vree_signed").Count());   // nothing marked as signed
+            }
+            finally { SigningRecord.ResetForTests(); }
+            Assert.NotEmpty(VreeService.AnswerSignature(H, 0).Signature);
         }
 
         // ── The record a block carries ───────────────────────────────────────────────────────────

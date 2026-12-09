@@ -319,8 +319,14 @@ namespace VerifiedXCore.Services
             if (_mySignatures.TryGetValue($"{self}|{record.RecordHash}", out var known))
                 return new VreeSignatureAnswer { SignerAddress = self, Signature = known, RecordHash = record.RecordHash };
 
-            if (!CasterMembershipStore.TryMarkElectionSigned(view.Epoch.EpochHash, rung, record.RecordHash))
-                return new VreeSignatureAnswer { SignerAddress = self, Refusal = "rule 7: another record was signed for this rung" };
+            if (!CasterMembershipStore.TryMarkElectionSigned(view.Epoch.EpochHash, rung, record.RecordHash, view.TipHeight))
+                return new VreeSignatureAnswer
+                {
+                    SignerAddress = self,
+                    Refusal = SigningRecord.Refusal(view.TipHeight + 1) is { } held
+                        ? $"the signing record holds this node back: {held}"
+                        : "rule 7: another record was signed for this rung",
+                };
             var signature = SignatureService.CreateSignature(CasterMembershipStore.CanonicalPayload(record), key, publicKey);
             if (signature == "ERROR")
                 return new VreeSignatureAnswer { SignerAddress = self, Refusal = "signing failed" };

@@ -1204,6 +1204,11 @@ namespace VerifiedXCore
         public static long RekeyBudgetBlocks = 14_400L;
         /// <summary>Keys still off the 90/55 pair this many blocks after SeatRolesHeight are due regardless (about 30 days).</summary>
         public static long PairMoveLastBlocks = 204_000L;
+        /// <summary>
+        /// Heights the record of what this node signed covers (Services.SigningRecord), and how long it signs nothing
+        /// slashable after the record is cleared or found missing: about two days. Node-local.
+        /// </summary>
+        public static long SigningRecordBlocks = 14_400L;
 
         /// <summary>
         /// From this height the signing roles read the seats: Bitcoin report signers, cancellation voters, emergency

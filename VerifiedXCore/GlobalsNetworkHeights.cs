@@ -290,6 +290,8 @@ namespace VerifiedXCore
         public const long CustomTestNetSeatWatchBlocks = 1_200L;
         public const long CustomTestNetRekeyBudgetBlocks = 2_400L;
         public const long CustomTestNetPairMoveLastBlocks = 14_400L;
+        /// <summary>The signing record's window on the same short clock: one change point.</summary>
+        public const long CustomTestNetSigningRecordBlocks = 600L;
 
         /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
@@ -414,6 +416,7 @@ namespace VerifiedXCore
             Globals.SeatWatchBlocks = CustomTestNetSeatWatchBlocks;
             Globals.RekeyBudgetBlocks = CustomTestNetRekeyBudgetBlocks;
             Globals.PairMoveLastBlocks = CustomTestNetPairMoveLastBlocks;
+            Globals.SigningRecordBlocks = CustomTestNetSigningRecordBlocks;
         }
     }
 }
