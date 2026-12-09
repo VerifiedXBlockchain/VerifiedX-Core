@@ -156,6 +156,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void CheckHealth(long vfxHeight, LiteDatabase? db = null, long blockTimestamp = 0)
         {
+            var rooms = SeatRooms.For(vfxHeight, db);
+            var stagger = rooms?.StaggerPick(db);
             var active = new HashSet<string>(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1)
                 .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
             // Each validator is looked at once per count, however many keys it holds a share of: the same validators
@@ -177,7 +179,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var healthy = holders.Count(Counts);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
                     || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight))
-                    || AbovePair(key, holders.Count, threshold, vfxHeight);
+                    // From the seats' roles height keys off the pair move to it one at a time (below), not all at once.
+                    || (rooms == null && AbovePair(key, holders.Count, threshold, vfxHeight))
+                    || (rooms != null && rooms.Due(key, holders, threshold, stagger));
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
                 // The time of the block it falls due in, kept from the height (the block being applied: its time is known
@@ -218,6 +222,100 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 BtcAttestStore.SaveScript(key, db);
                 if (stranded)
                     SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its retired key (generation {key.Generation}) still count; {threshold} sign. Coins under it no longer back the vault's vBTC.", "BtcVaultKeys.CheckHealth()");
+            }
+        }
+
+        /// <summary>
+        /// When a public vault's key is due from Globals.SeatRolesHeight (trust model of 3 December 2026, section 5.3): judged
+        /// against the seats, by how much more it can lose.
+        /// <list type="bullet">
+        /// <item><b>Gone:</b> holders that are not seats in force (past their exit point, suspended or ejected), and seats among
+        /// them with no sign of life for <see cref="Globals.SeatWatchBlocks"/>.</item>
+        /// <item><b>Theft room:</b> the threshold, less one, less gone, less the dishonest bound b of P (the largest whole number
+        /// below N/3) or the holders not gone if fewer. <b>Signing room:</b> the holders not gone, less N/3 rounded down, less the
+        /// threshold.</item>
+        /// <item><b>Spare:</b> the leaves the pace allows in the re-key budget (<see cref="Globals.RekeyBudgetBlocks"/>), plus a third
+        /// of the joins it allows, rounded up. A key is due when either room is at or under it.</item>
+        /// <item>Below <see cref="RoomsFloorSeats"/> seats no working room is claimed and the healthy-holder rule alone decides.</item>
+        /// <item><b>Existing keys move to the pair one at a time,</b> least room first: while no key off the pair is due, the one
+        /// with the least room falls due; any still off the pair <see cref="Globals.PairMoveLastBlocks"/> after the roles height
+        /// is due regardless. Due is a warning, not a lock: a due key still signs.</item>
+        /// </list>
+        /// </summary>
+        internal sealed class SeatRooms
+        {
+            /// <summary>The smallest P at which 90/55 keeps working room: below it no working room is claimed.</summary>
+            public const int RoomsFloorSeats = 52;
+
+            private readonly long _height;
+            private readonly HashSet<string> _seats;
+            private readonly HashSet<string> _silent;
+            public int N => _seats.Count;
+            public int B => N <= 0 ? 0 : (N - 1) / 3;
+            public int F => N / 3;
+            public int Spare { get; }
+
+            private SeatRooms(long height, HashSet<string> seats, HashSet<string> silent)
+            {
+                _height = height;
+                _seats = seats;
+                _silent = silent;
+                var points = Globals.SeatChangePointBlocks <= 0 ? 1 : (int)Math.Max(1, (Globals.RekeyBudgetBlocks + Globals.SeatChangePointBlocks - 1) / Globals.SeatChangePointBlocks);
+                var leaves = VerifiedXCore.Services.ValidatorSeats.LeavesAt(N) * points;
+                var joins = VerifiedXCore.Services.ValidatorSeats.JoinsAt(N) * points;
+                Spare = leaves + (joins + 2) / 3;
+            }
+
+            /// <summary>The rooms' view at <paramref name="height"/>, or null below the roles height or below the floor.</summary>
+            public static SeatRooms? For(long height, LiteDatabase? db)
+            {
+                if (height < Globals.SeatRolesHeight) return null;
+                var set = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(height, db);
+                if (set == null || set.Members.Count < RoomsFloorSeats) return null;
+                var seats = new HashSet<string>(set.Members, StringComparer.Ordinal);
+                var silent = new HashSet<string>((db ?? BtcAttestStore.Db).GetCollection<VerifiedXCore.Services.ValidatorSeatRow>(VerifiedXCore.Services.ValidatorSeats.Collection).FindAll()
+                    .Where(r => seats.Contains(r.Address) && height - r.LastSignOfLifeHeight > Globals.SeatWatchBlocks)
+                    .Select(r => r.Address), StringComparer.Ordinal);
+                return new SeatRooms(height, seats, silent);
+            }
+
+            public int Gone(IEnumerable<string> holders) => holders.Count(h => !_seats.Contains(h) || _silent.Contains(h));
+
+            public int TheftRoom(List<string> holders, int threshold)
+            {
+                var gone = Gone(holders);
+                return threshold - 1 - gone - Math.Min(B, holders.Count - gone);
+            }
+
+            public int SigningRoom(List<string> holders, int threshold) => holders.Count - Gone(holders) - F - threshold;
+
+            public int Room(List<string> holders, int threshold) => Math.Min(TheftRoom(holders, threshold), SigningRoom(holders, threshold));
+
+            private static bool IsPublic(VaultDepositScriptRow key) => VBTCChainView.GetVault(key.SmartContractUID)?.Feature?.IsS3C != true;
+
+            private static bool OffThePair(List<string> holders, int threshold) => threshold != FrostDkgAttestation.PairThreshold(holders.Count);
+
+            /// <summary>
+            /// The one key off the pair to fall due now: none while another such key is due and not yet replaced; otherwise the
+            /// public current key off the pair with the least room (then by script).
+            /// </summary>
+            public string? StaggerPick(LiteDatabase? db)
+            {
+                var offPair = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.RetiredAtVfxHeight == 0)
+                    .Where(IsPublic).Select(k => (Key: k, Holders: Holders(k), Threshold: MinSigners(k)))
+                    .Where(x => x.Holders.Count > 0 && x.Threshold > 0 && OffThePair(x.Holders, x.Threshold)).ToList();
+                if (offPair.Any(x => x.Key.RekeyDueSinceVfxHeight > 0)) return null;
+                return offPair.OrderBy(x => Room(x.Holders, x.Threshold)).ThenBy(x => x.Key.ScriptHex, StringComparer.Ordinal).FirstOrDefault().Key?.ScriptHex;
+            }
+
+            /// <summary>Whether a current key is due under the rooms rule or the move to the pair.</summary>
+            public bool Due(VaultDepositScriptRow key, List<string> holders, int threshold, string? staggerPick)
+            {
+                if (!IsPublic(key)) return false;
+                if (Room(holders, threshold) <= Spare) return true;
+                if (!OffThePair(holders, threshold)) return false;
+                return string.Equals(key.ScriptHex, staggerPick, StringComparison.Ordinal)
+                    || _height >= Globals.SeatRolesHeight + Globals.PairMoveLastBlocks;
             }
         }
 
