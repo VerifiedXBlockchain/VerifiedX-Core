@@ -114,6 +114,11 @@ async function validSigners(contract, request, signatures) {
             good.push(sig);
         }
     }
+    // V6 counts a signature only when its signer is above the last one counted: send them in ascending signer order.
+    if (request.messageVersion >= 6) {
+        const signerOf = new Map(good.map((sig) => [sig, ethers.verifyTypedData(request.typedData.domain, PROPOSE_UPGRADE_TYPES, request.typedData.value, sig)]));
+        good.sort((a, b) => (BigInt(signerOf.get(a)) < BigInt(signerOf.get(b)) ? -1 : 1));
+    }
     return { validators: [...found], casters: [...casters], signatures: good };
 }
 

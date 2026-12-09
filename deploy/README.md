@@ -4,13 +4,16 @@
 
 | Path | What it is |
 |---|---|
-| `contracts/vBTCb.sol` | The current contract (V5). Deployed behind a UUPS proxy. |
+| `contracts/vBTCb.sol` | The current contract (V6). Deployed behind a UUPS proxy. |
+| `contracts/legacy/vBTCbV5.sol` | The V5 source live behind the devnet proxy, kept unchanged (contract renamed) so the tests can upgrade a real V5 proxy to V6. Never deploy it. |
 | `contracts/legacy/vBTCbV3.sol` | The V3 source that is live behind the Base mainnet proxy, kept unchanged (contract renamed) so the tests can upgrade a real V3 proxy. Never deploy it. |
 | `contracts/legacy/vBTCbV4.sol` | The V4 source live behind the Base Sepolia proxy (`VBTCbV4.flattened.sol`), kept unchanged (contract renamed) so the tests can upgrade a real V4 proxy. Never deploy it. |
-| `test/vBTCb.test.js` | Hardhat tests: every signed message type, the timelock, the validator set limits, and the V3 → V5 and V4 → V5 upgrades. |
+| `test/vBTCb.test.js` | Hardhat tests for V6: the mint's VFX block, signature order, list changes behind the delay, the removal path, vetoes, the V5 → V6 upgrade and the storage layout. |
+| `test/vBTCbV5.test.js` | The V5 tests, run against `legacy/vBTCbV5.sol`. |
 | `scripts/deploy.js` | Deploys a **new** proxy (fresh network, e.g. Base Sepolia). |
 | `scripts/prepare-upgrade.js`, `submit-upgrade.js`, `execute-upgrade.js` | Upgrade an **existing** proxy (Base mainnet). |
 | `scripts/mint.js` | Manual `mintWithProof` with signatures you already have. |
+| `VBTCbV6.flattened.sol` | `contracts/vBTCb.sol` (V6) with its imports inlined, for verifying the V6 implementation on BaseScan. |
 | `.openzeppelin/<network>.json` | Records each deployed implementation's storage layout. Upgrades are checked against it. Keep it committed. |
 | `VBTCbV5.flattened.sol` | `contracts/vBTCb.sol` with its imports inlined (`npx hardhat flatten contracts/vBTCb.sol`), for verifying the V5 implementation on BaseScan: solc 0.8.28, optimizer on with 200 runs, EVM cancun. `VBTCbV2`, `VBTCbV3`, `VBTCbV4` and `vBTCb.flattened.sol` (V3) are the earlier versions. |
 
@@ -23,6 +26,45 @@
 | Base Sepolia (84532) | `0x3669EE313f9Aa14b9eBb787DfdB0E97Ca67A0510` | V4, the testnet contract. Implementation `0xa06e3B68B495e474B41595435675f94CF8e7C711`. Started with the three testnet seeds as both its validators and its casters. |
 | Base Sepolia (84532) | `0x1154DDB476A38c01A389E1324121E15Df6703D19` | V3, carries supply from the pre-reset testnet chain. Replaced by the V4 proxy above; no longer used. |
 | Base Sepolia (84532) | `0x969972475c375BE4c9Fe8fc47A9F7145ec63A97C` | Older, unused. |
+
+## How V6 is governed
+
+V6 follows the trust model of 3 December 2026: the contract's validator list is the VFX validator seats, and nothing
+else approves anything. No owner, admin or pause key. Every message is EIP-712 typed data under the domain
+`("vBTCb", "6", chainId, proxy)`, so no V5 signature is valid on V6.
+
+| Action | Message type | Signatures needed | Waits the delay |
+|---|---|---|---|
+| Mint against a VFX lock | `Mint(to, amount, lockId, nonce, vfxHeight, vfxBlockHash)` | 2/3 of the validators | No |
+| Refund a burn VFX cannot pay | `Refund(to, amount, burnId)` | 2/3 | No |
+| Change the list (add and remove in one) | `ProposeValidatorChange(add[], remove[], vfxBlockHeight, adminNonce)`, then `executeValidatorChange()` by anyone | 2/3, and each new validator signs the same message itself | Yes |
+| Clear validators that went dark | `ProposeRemoval(validators[], vfxBlockHeight, adminNonce)`, then `executeRemoval()` | a majority | Yes |
+| Upgrade the code | `ProposeUpgrade(implementation, adminNonce)`, then `executeUpgrade()` | 2/3 | Yes |
+| Change the delay (48 hours to 30 days) | `ProposeUpgradeDelay(delay, adminNonce)`, then `executeUpgradeDelay()` | 2/3 | Yes |
+| Cancel what is pending | `CancelPending(adminNonce)` or `CancelPendingKinds(kinds, adminNonce)`; bits: upgrade 1, delay 2, removal 4, list change 8 | the blocking minority: `validatorCount - requiredMintSignatures + 1` | No |
+
+- **Signature order.** Signatures are counted in ascending order of their signers' addresses: one is counted only
+  when its signer is a validator above the last one counted. Send them sorted. Malformed and unknown ones are skipped.
+  Address lists in a change or a removal are ascending too.
+- **The list** holds 3 to 1,000 validators. One list change is pending at a time; a pending one lapses 14 days after it
+  became executable. At execution, a validator removed or seated meanwhile is left as it is.
+- **The casters** of V4 and V5 approve nothing. Their storage is kept and their functions are gone.
+- **A mint names a VFX block.** `MintVfxBlock(lockId, vfxHeight, vfxBlockHash)` follows `MintExecuted`.
+
+### Upgrading to V6
+
+The proxy, balances, used lock ids, validators and admin nonce all stay. Upgrade with the proxy's own rules:
+`prepare-upgrade.js`, sign, `submit-upgrade.js`, wait the delay, `execute-upgrade.js`.
+
+- **Devnet (V5)**: `proposeUpgrade` with both groups under domain "4", wait 48 hours, `executeUpgrade`. A removal pending
+  at the upgrade is carried out for its validators only.
+- **Testnet (V4)**: the same; V6 keeps every V4 slot.
+- **Base mainnet (V3)**: `upgradeWithValidatorApproval` straight to V6. There is no caster bootstrap on V6.
+- **Core**: from `Globals.BaseBridgeV6Height` nodes sign the V6 messages (`CONTRACT_ABI_V6` in
+  `VerifiedXCore/Bitcoin/Services/BaseBridgeService.cs`; a test keeps it equal to this build's ABI). Set that height on
+  a network to a block mined after the upgrade executes there. Mints asked for between the two are refused by the
+  contract and retried; none is lost.
+- Commit the updated `.openzeppelin/<network>.json` after each upgrade.
 
 ## How V5 is governed
 
@@ -164,7 +206,7 @@ can no longer drop below 3.
   Don't propose a removal while it waits: a node's automatic veto uses `cancelPending`, which also drops the upgrade.
   A removal still pending at the upgrade is not executed on V5; propose it again afterwards.
 - **Base mainnet (V3)**: straight to V5 with `upgradeWithValidatorApproval`, then the caster bootstrap above.
-- Core's `CONTRACT_ABI` (`VerifiedXCore/Bitcoin/Services/BaseBridgeService.cs`) is this build's ABI; a test checks it.
+- Core's `CONTRACT_ABI` (`VerifiedXCore/Bitcoin/Services/BaseBridgeService.cs`) is V5's ABI; a test checks it.
 
 ## Testing the bridge (from a regular node)
 
