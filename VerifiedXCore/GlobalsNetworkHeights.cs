@@ -283,6 +283,9 @@ namespace VerifiedXCore
         public const long CustomTestNetSeatAgeBlocks = 14_400L;
         public const long CustomTestNetSeatChangePointBlocks = 600L;
         public const long CustomTestNetSeatJoinWindowBlocks = 14_400L;
+        /// <summary>On the same short clock: suspended after half a day of silence, an exit two days after that.</summary>
+        public const long CustomTestNetSeatSuspendBlocks = 3_600L;
+        public const long CustomTestNetSeatSuspendedExitBlocks = 14_400L;
 
         /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
@@ -402,6 +405,8 @@ namespace VerifiedXCore
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
             Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;
             Globals.SeatJoinWindowBlocks = CustomTestNetSeatJoinWindowBlocks;
+            Globals.SeatSuspendBlocks = CustomTestNetSeatSuspendBlocks;
+            Globals.SeatSuspendedExitBlocks = CustomTestNetSeatSuspendedExitBlocks;
         }
     }
 }

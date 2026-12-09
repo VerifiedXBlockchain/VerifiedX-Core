@@ -15,6 +15,11 @@ namespace VerifiedXCore.Services
         Queued = 1,
         /// <summary>A seat: one of P.</summary>
         Seat = 2,
+        /// <summary>
+        /// A seat with no sign of life for Globals.SeatSuspendBlocks: out of P, nothing burned. A sign of life brings it back
+        /// through the queue; silence for Globals.SeatSuspendedExitBlocks more makes it an exit.
+        /// </summary>
+        Suspended = 3,
     }
 
     /// <summary>An address as the seats hold it. The id is the address.</summary>
@@ -37,6 +42,10 @@ namespace VerifiedXCore.Services
         public long LastSignOfLifeHeight { get; set; }
         /// <summary>Whether its last registration or heartbeat that said so declared it an S3C validator.</summary>
         public bool IsS3C { get; set; }
+        /// <summary>The change point at which it was last suspended (0 if never).</summary>
+        public long SuspendedAtHeight { get; set; }
+        /// <summary>Queued on its return from a suspension: it still counts towards the reference until it is a seat again.</summary>
+        public bool Returning { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -46,6 +55,12 @@ namespace VerifiedXCore.Services
         [BsonId] public long ChangePointHeight { get; set; }
         /// <summary>The seats, ordered by address (ordinal).</summary>
         public List<string> Members { get; set; } = new();
+        /// <summary>
+        /// The reference count the ceremony stop compares P with: the seats, the suspended seats and those queued on their
+        /// return. It falls only when one of them leaves for good (an exit by request, an S3C declaration, or silence past
+        /// Globals.SeatSuspendedExitBlocks), never by a suspension.
+        /// </summary>
+        public int Reference { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -65,6 +80,13 @@ namespace VerifiedXCore.Services
     /// blocks, and at least one.</item>
     /// <item><b>A heartbeat does not decide who is in P.</b> A seat stays a seat whether or not its last heartbeat was mined.
     /// What a heartbeat gives is a sign of life, which the queue asks for.</item>
+    /// <item><b>Suspension.</b> A seat with no sign of life for <see cref="Globals.SeatSuspendBlocks"/> is suspended at the next
+    /// change point: out of P, nothing burned. A sign of life brings it back as a join, through the queue. A suspended seat
+    /// silent for <see cref="Globals.SeatSuspendedExitBlocks"/> more is treated as an exit.</item>
+    /// <item><b>The ceremony stop.</b> Each set keeps a reference count that a suspension does not lower
+    /// (<see cref="SeatSetRow.Reference"/>). While P is below 90% of it, key ceremonies stop
+    /// (<see cref="CeremoniesStoppedAt"/>): an outage, or a committee that leaves heartbeats out, stalls ceremonies rather
+    /// than leaving them to whoever stayed online.</item>
     /// <item><b>Leaving</b> is not paced here: a seat whose bond exits, or that declares S3C, is out of P at the next change
     /// point. A seat or a place in the queue belongs to the bond it was taken with: if that bond exits and a new one is
     /// funded between two change points, the new one starts again from the queue once it is aged.</item>
@@ -142,6 +164,16 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static SeatSetRow? SetInForceAt(long height, LiteDatabase? db = null) => SetAt(ChangePointAtOrBelow(height - 1), db);
 
+        /// <summary>
+        /// Whether key ceremonies are stopped for a block at <paramref name="height"/>: P in force is below 90% of its
+        /// reference count. False before the first set.
+        /// </summary>
+        public static bool CeremoniesStoppedAt(long height, LiteDatabase? db = null)
+        {
+            var set = SetInForceAt(height, db);
+            return set != null && (long)set.Members.Count * 10 < (long)set.Reference * 9;
+        }
+
         /// <summary>Whether <paramref name="address"/> is a seat for a block at <paramref name="height"/>.</summary>
         public static bool IsSeatAt(string? address, long height, LiteDatabase? db = null) =>
             !string.IsNullOrEmpty(address) && (SetInForceAt(height, db)?.Members.BinarySearch(address, StringComparer.Ordinal) ?? -1) >= 0;
@@ -211,8 +243,31 @@ namespace VerifiedXCore.Services
                 {
                     case SeatState.Seat:
                     case SeatState.Queued:
+                    case SeatState.Suspended:
                         if (!Holds(bond, row) || bond!.FundedSinceHeight != row.BondFundedSinceHeight)
                         {
+                            // It left for good (its bond exited, or it declared S3C): out, and off the reference.
+                            row.State = SeatState.Out;
+                            row.Returning = false;
+                            Save(row, db);
+                        }
+                        else if (row.State == SeatState.Seat && !HasSignOfLife(row.LastSignOfLifeHeight, height, Globals.SeatSuspendBlocks))
+                        {
+                            row.State = SeatState.Suspended;
+                            row.SuspendedAtHeight = height;
+                            Save(row, db);
+                        }
+                        else if (row.State == SeatState.Suspended && row.LastSignOfLifeHeight > row.SuspendedAtHeight)
+                        {
+                            // A sign of life since the suspension: back as a join, in its place in the queue.
+                            row.State = SeatState.Queued;
+                            row.QueuedAtHeight = height;
+                            row.Returning = true;
+                            Save(row, db);
+                        }
+                        else if (row.State == SeatState.Suspended && height - row.SuspendedAtHeight >= Globals.SeatSuspendedExitBlocks)
+                        {
+                            // Silent this long after its suspension: treated as an exit, and only now off the reference.
                             row.State = SeatState.Out;
                             Save(row, db);
                         }
@@ -236,11 +291,13 @@ namespace VerifiedXCore.Services
             {
                 row.State = SeatState.Seat;
                 row.EnteredAtHeight = height;
+                row.Returning = false;
                 Save(row, db);
             }
 
             var members = rows.Where(r => r.State == SeatState.Seat).Select(r => r.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
-            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, LastModifiedHeight = StateWriteContext.StampHeight });
+            var reference = rows.Count(r => r.State == SeatState.Seat || r.State == SeatState.Suspended || (r.State == SeatState.Queued && r.Returning));
+            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.StampHeight });
         }
 
         /// <summary>A mined registration or heartbeat is a sign of life, and says whether its sender is S3C.</summary>
@@ -270,7 +327,9 @@ namespace VerifiedXCore.Services
         // ── Rules ───────────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>A registration or heartbeat at <paramref name="lastHeight"/> is a sign of life for the change point at <paramref name="height"/>: it is in the SeatSignOfLifeBlocks blocks before it.</summary>
-        private static bool HasSignOfLife(long lastHeight, long height) => lastHeight > 0 && height - lastHeight <= Globals.SeatSignOfLifeBlocks;
+        private static bool HasSignOfLife(long lastHeight, long height) => HasSignOfLife(lastHeight, height, Globals.SeatSignOfLifeBlocks);
+
+        private static bool HasSignOfLife(long lastHeight, long height, long window) => lastHeight > 0 && height - lastHeight <= window;
 
         /// <summary>The block from which a bond's stake is aged for a seat.</summary>
         private static long AgedAt(ValidatorBondRow bond) => bond.FundedSinceHeight + Globals.SeatAgeBlocks;

@@ -1192,6 +1192,10 @@ namespace VerifiedXCore
         public static long SeatJoinWindowBlocks = 204_000L;
         /// <summary>A registration or heartbeat in this many blocks is a sign of life: the first seats and the join queue ask for one.</summary>
         public static long SeatSignOfLifeBlocks = 21_600L;
+        /// <summary>A seat with no sign of life for this many blocks is suspended at the next change point (three days).</summary>
+        public static long SeatSuspendBlocks = 21_600L;
+        /// <summary>A suspended seat silent this many blocks after its suspension is treated as an exit (about 30 days).</summary>
+        public static long SeatSuspendedExitBlocks = 204_000L;
 
         /// <summary>
         /// From this height the signing roles read the seats: Bitcoin report signers, cancellation voters, emergency
