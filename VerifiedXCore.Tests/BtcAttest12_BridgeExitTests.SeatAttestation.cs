@@ -241,6 +241,15 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(1, reads);
                 Assert.Equal(9, answers.Count(a => ((string?)a["Message"] ?? "").Contains("answered already")));
 
+                // An asker's requests are bounded whatever they ask for: past its rate it is refused at once, with no read,
+                // and what is kept for it stays bounded; another asker is still answered.
+                BurnAttestations.ResetReadsForTests();
+                reads = 0;
+                for (var i = 0; i < BurnAttestations.RequestsPerAskerPerMinute; i++) await Ask(Signed(Signers[1], ClaimOf(NewBurn()), now));
+                Assert.Contains("its requests of this seat", (string?)(await Ask(Signed(Signers[1], ClaimOf(NewBurn()), now)))["Message"]);
+                Assert.Equal(BurnAttestations.ReadsPerAskerPerMinute, reads);
+                Assert.True((bool?)(await Ask(Signed(Signers[2], claim, now)))["Success"]);
+
                 // One asker's requests for burns nobody made: its share of reads, then nothing more for it this minute.
                 BurnAttestations.ResetReadsForTests();                           // a new minute
                 reads = 0;

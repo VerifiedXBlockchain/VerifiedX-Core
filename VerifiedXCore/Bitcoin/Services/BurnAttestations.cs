@@ -265,8 +265,21 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static string AskMessage(Claim c, long epoch, long time, string asker, string seat) => $"BURN-ATTEST-ASK|{Message(c, epoch)}|{time}|{asker}|{seat}";
 
-        /// <summary>Requests answered within the time window, by their signature: each is answered once.</summary>
-        private static readonly Dictionary<string, long> _answeredAsks = new(StringComparer.Ordinal);
+        /// <summary>Requests one asker may make of this seat per minute, whatever they ask for (four times its share of reads).</summary>
+        public const int RequestsPerAskerPerMinute = ReadsPerAskerPerMinute * 4;
+
+        /// <summary>
+        /// By asker (seats and casters only: a record is made once a request's signature checks): the requests it made in the
+        /// last minute, and the ones answered while their time is good, so each is answered once. Bounded per asker by the
+        /// request rate, and pruned from the oldest end only.
+        /// </summary>
+        private sealed class AskerRecord
+        {
+            public readonly Queue<long> Requests = new();
+            public readonly Queue<(long At, string Signature)> Answered = new();
+            public readonly HashSet<string> Seen = new(StringComparer.Ordinal);
+        }
+        private static readonly Dictionary<string, AskerRecord> _askers = new(StringComparer.Ordinal);
 
         /// <summary>
         /// A request from another node (valapi SignBurnAttestation): answered only when <paramref name="asker"/> signed it with
@@ -283,13 +296,19 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!seat && !BridgeCasterConsensus.GetCommitteeForHeight(next).Contains(asker)) return (null, "only a seat or a caster of the committee asks a seat to attest a burn");
             var me = Globals.ValidatorAddress ?? "";
             if (!VerifiedXCore.Services.SignatureService.VerifySignature(asker, AskMessage(c, epoch, time, asker, me), signature)) return (null, "the request is not signed by its asker for this seat");
-            // Once: a copy sent again, at once or later, is refused before it can cost a read (only askers make these, so the
-            // record stays small; it is kept for as long as a request's time is good).
-            lock (_answeredAsks)
+            // At most so many requests an asker a minute, and each answered once: a copy sent again, at once or later, is
+            // refused before it can cost a read. Kept for as long as a request's time is good.
+            lock (_askers)
             {
                 var now = TimeUtil.GetTime();
-                foreach (var old in _answeredAsks.Where(kv => now - kv.Value > 2 * AskWindowSeconds).Select(kv => kv.Key).ToList()) _answeredAsks.Remove(old);
-                if (!_answeredAsks.TryAdd(signature, now)) return (null, "this request was answered already");
+                if (!_askers.TryGetValue(asker, out var record)) _askers[asker] = record = new AskerRecord();
+                while (record.Requests.Count > 0 && now - record.Requests.Peek() >= 60) record.Requests.Dequeue();
+                while (record.Answered.Count > 0 && now - record.Answered.Peek().At > 2 * AskWindowSeconds) record.Seen.Remove(record.Answered.Dequeue().Signature);
+                if (record.Seen.Contains(signature)) return (null, "this request was answered already");
+                if (record.Requests.Count >= RequestsPerAskerPerMinute) return (null, "this asker has made its requests of this seat for this minute");
+                record.Requests.Enqueue(now);
+                record.Answered.Enqueue((now, signature));
+                record.Seen.Add(signature);
             }
             return await SignAsync(c, epoch, asker);
         }
@@ -330,7 +349,7 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── The committee collects ─────────────────────────────────────────────────────────────────
 
         /// <summary>Test hook: no Base read kept, none counted.</summary>
-        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_answeredAsks) _answeredAsks.Clear(); }
+        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
 
         /// <summary>Asks one seat for its signature (valapi/Validator/SignBurnAttestation). Replaced in tests.</summary>
         internal static Func<string, Claim, long, Task<SeatSignature?>> AskSeat = AskSeatAsync;
