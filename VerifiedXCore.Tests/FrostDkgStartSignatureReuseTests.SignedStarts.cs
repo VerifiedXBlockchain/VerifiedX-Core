@@ -139,6 +139,36 @@ namespace VerifiedXCore.Tests
                 return JObject.Parse(await new VBTCController().ExecuteMPCCeremonyRaw(payload));
             }
 
+            async Task<JObject> ExecuteWithRetry(string ceremonyId, string delegation, string? retryUid, string? retryDelegation)
+            {
+                var sessionId = Guid.NewGuid().ToString();
+                var retryId = Guid.NewGuid().ToString();
+                var t = TimeUtil.GetTime();
+                var payload = new ExecuteMPCCeremonyRawPayload
+                {
+                    OwnerAddress = owner.Address, CeremonyId = ceremonyId, SessionId = sessionId,
+                    StartTimestamp = t, StartSignature = SignedBy(owner, $"{sessionId}.{owner.Address}.{t}"),
+                    ShareDistributionTimestamp = t + 1, ShareDistributionSignature = SignedBy(owner, $"{sessionId}.{owner.Address}.{t + 1}"),
+                    DelegationSignature = delegation,
+                    RetrySessions = new() { new RawCeremonySession
+                    {
+                        SessionId = retryId, StartTimestamp = t + 2, StartSignature = SignedBy(owner, $"{retryId}.{owner.Address}.{t + 2}"),
+                        ShareDistributionTimestamp = t + 3, ShareDistributionSignature = SignedBy(owner, $"{retryId}.{owner.Address}.{t + 3}"),
+                        ContractUid = retryUid, DelegationSignature = retryDelegation,
+                    } },
+                };
+                return JObject.Parse(await new VBTCController().ExecuteMPCCeremonyRaw(payload));
+            }
+            // A rerun runs under its own UID: the owner delegates that one too, or the request is refused (and the key kept).
+            var retried = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+            var retriedKey = FrostCoordinatorKeys.NewFor(retried);
+            var retriedDelegation = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, retried, retriedKey.Address));
+            var rerunUid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+            Assert.Contains("retry session", (await ExecuteWithRetry(retried, retriedDelegation, rerunUid, retriedDelegation))["Message"]!.Value<string>());
+            var withRerun = await ExecuteWithRetry(retried, retriedDelegation, rerunUid,
+                SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, rerunUid, retriedKey.Address)));
+            Assert.True(withRerun["Success"]!.Value<bool>(), withRerun.ToString());
+
             var noKey = await Execute(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid(), "anything");
             Assert.Contains("No coordinator key", noKey["Message"]!.Value<string>());
 
@@ -148,10 +178,15 @@ namespace VerifiedXCore.Tests
             var wrong = await Execute(uid, SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, uid, "xSomeOtherKey")));
             Assert.Contains("Invalid delegation signature", wrong["Message"]!.Value<string>());
 
-            var uid2 = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
-            var key2 = FrostCoordinatorKeys.NewFor(uid2);
-            var ok = await Execute(uid2, SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, uid2, key2.Address)));
+            // A refused request leaves the key waiting: the right delegation is then taken, once.
+            var right = SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, uid, coordinator.Address));
+            var ok = await Execute(uid, right);
             Assert.True(ok["Success"]!.Value<bool>(), ok.ToString());
+            Assert.Contains("No coordinator key", (await Execute(uid, right))["Message"]!.Value<string>());
+
+            // Pending keys are bounded: preparations nobody runs cannot pile up.
+            for (var i = 0; i < FrostCoordinatorKeys.MaxPending + 10; i++) FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
+            Assert.True(FrostCoordinatorKeys.PendingCount <= FrostCoordinatorKeys.MaxPending);
         }
     }
 }

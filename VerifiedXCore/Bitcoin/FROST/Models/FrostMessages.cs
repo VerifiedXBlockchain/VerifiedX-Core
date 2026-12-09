@@ -463,6 +463,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public string? DelegationSignature { get; set; }
 
+        /// <summary>TM-K1: the vault UID this attempt runs under (a rerun's, as Prepare gave it); null: the coordinator's choice.</summary>
+        public string? ContractUid { get; set; }
+
         /// <summary>The single-use coordinator key the owner delegated to; never sent anywhere.</summary>
         [Newtonsoft.Json.JsonIgnore]
         public VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey? Coordinator { get; set; }

@@ -4007,29 +4007,30 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Sessions for reruns: a ceremony drops participants that fail it and runs again, and each run needs its
                 // own session signed by the owner. Signing these is optional; without them the ceremony runs once.
+                // From the signed-start height (TM-K1) every start is signed in full: the owner signs once more for each attempt,
+                // delegating its starts and round messages to a single-use key this node makes for the ceremony. Each rerun
+                // runs under its own vault UID, given here so the owner's delegation for it can name it.
+                var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
+                var coordinatorAddress = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId).Address : null;
+                string? DelegationFor(string uid) => coordinatorAddress == null ? null
+                    : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, coordinatorAddress);
+                var delegationMessage = DelegationFor(ceremonyId);
                 var retrySessions = Enumerable.Range(1, Services.FrostMPCService.MaxDkgAttempts - 1).Select(i =>
                 {
                     var retrySessionId = Guid.NewGuid().ToString();
                     var retryStart = startTimestamp + 2 * i;
+                    var retryUid = signedStarts ? FrostDkgAttestation.NewContractUid() : null;
                     return new
                     {
                         SessionId = retrySessionId,
                         StartMessage = $"{retrySessionId}.{payload.OwnerAddress}.{retryStart}",
                         StartTimestamp = retryStart,
                         ShareDistributionMessage = $"{retrySessionId}.{payload.OwnerAddress}.{retryStart + 1}",
-                        ShareDistributionTimestamp = retryStart + 1
+                        ShareDistributionTimestamp = retryStart + 1,
+                        ContractUid = retryUid,
+                        DelegationMessage = retryUid == null ? null : DelegationFor(retryUid),
                     };
                 }).ToList();
-
-                // From the signed-start height (TM-K1) every start is signed in full: the owner signs once more, delegating
-                // the starts and round messages of this vault's ceremony to a single-use key this node makes for it.
-                string? delegationMessage = null;
-                string? coordinatorAddress = null;
-                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight))
-                {
-                    coordinatorAddress = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId).Address;
-                    delegationMessage = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, ceremonyId, coordinatorAddress);
-                }
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -4110,13 +4111,20 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     if (string.IsNullOrEmpty(payload.DelegationSignature))
                         return JsonConvert.SerializeObject(new { Success = false, Message = "DelegationSignature is required: sign the DelegationMessage PrepareMPCCeremonyRaw returned." });
-                    var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Take(payload.CeremonyId);
+                    var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId);
                     if (coordinator == null)
                         return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareMPCCeremonyRaw again (a key is kept for an hour)." });
                     if (!SignatureService.VerifySignature(payload.OwnerAddress,
                             VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, payload.CeremonyId, coordinator.Address),
                             payload.DelegationSignature))
                         return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
+                    // Each rerun under the UID Prepare gave it, with the owner's delegation naming that UID.
+                    foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.MaxDkgAttempts - 1))
+                        if (string.IsNullOrEmpty(retry.ContractUid) || string.IsNullOrEmpty(retry.DelegationSignature)
+                            || !SignatureService.VerifySignature(payload.OwnerAddress,
+                                VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, retry.ContractUid, coordinator.Address),
+                                retry.DelegationSignature))
+                            return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid delegation for retry session {retry.SessionId}" });
                     delegation = (coordinator, payload.DelegationSignature);
                 }
 
@@ -4144,6 +4152,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 if (!_ceremonies.TryAdd(payload.CeremonyId, ceremony))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Failed to create ceremony" });
+                // The coordinator key is taken only now the ceremony is admitted: a request refused before this leaves it waiting.
+                if (delegation is { } claimed && !VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Claim(payload.CeremonyId, claimed.Key))
+                {
+                    _ceremonies.TryRemove(payload.CeremonyId, out _);
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "This ceremony's coordinator key was taken by another request." });
+                }
 
                 // Build pre-signed auth object
                 var preSignedAuth = new VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth
@@ -4156,7 +4170,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     DelegationSignature = delegation?.Signature,
                     Coordinator = delegation?.Key,
                 };
-                foreach (var retryAuth in retryAuths) { retryAuth.DelegationSignature = delegation?.Signature; retryAuth.Coordinator = delegation?.Key; }
+                foreach (var (retryAuth, retry) in retryAuths.Zip(payload.RetrySessions ?? new List<RawCeremonySession>()))
+                {
+                    retryAuth.Coordinator = delegation?.Key;
+                    retryAuth.DelegationSignature = delegation == null ? null : retry.DelegationSignature;
+                    retryAuth.ContractUid = delegation == null ? null : retry.ContractUid;
+                }
 
                 // Start background DKG with pre-signed auth
                 _ = Task.Run(async () =>
@@ -6359,6 +6378,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         public string StartSignature { get; set; } = "";
         public long ShareDistributionTimestamp { get; set; }
         public string ShareDistributionSignature { get; set; } = "";
+        /// <summary>From the signed-start height (TM-K1): the vault UID PrepareMPCCeremonyRaw gave this rerun, and the owner's signature over its DelegationMessage.</summary>
+        public string? ContractUid { get; set; }
+        public string? DelegationSignature { get; set; }
     }
 
     public class ExecuteMPCCeremonyRawPayload

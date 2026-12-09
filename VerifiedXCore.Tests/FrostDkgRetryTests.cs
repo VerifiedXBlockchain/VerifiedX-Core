@@ -445,6 +445,35 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(run.Result!.ParticipantAddresses, saboteurs.Contains);
         }
 
+        /// <summary>A web wallet's rerun runs under the UID the owner's delegation for it names (TM-K1), not a new one.</summary>
+        [Fact]
+        public async Task AWebWalletsRerun_RunsUnderTheUidItsOwnerDelegated()
+        {
+            var validators = Validators(162);
+            var saboteurs = validators.Take(3).Select(v => v.ValidatorAddress).ToHashSet();
+            var seen = new List<string>();
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                seen.Add(uid);
+                var attempt = new FrostMPCService.DkgAttempt();
+                foreach (var p in participants.Where(p => saboteurs.Contains(p.ValidatorAddress)))
+                    attempt.Failed[p.ValidatorAddress] = "did not finish the key ceremony";
+                if (attempt.Failed.Count == 0) attempt.Result = ResultFor(uid, participants);
+                else attempt.Error = "3 validators did not finish";
+                return Task.FromResult(attempt);
+            };
+            var ceremonyId = FrostDkgAttestation.NewContractUid();
+            var delegated = FrostDkgAttestation.NewContractUid();
+            var auths = new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth>
+            {
+                new() { SessionId = Guid.NewGuid().ToString(), StartSignature = "s1" },
+                new() { SessionId = Guid.NewGuid().ToString(), StartSignature = "s2", ContractUid = delegated },
+            };
+            var run = await FrostMPCService.CoordinateDKGCeremony(ceremonyId, "ROwner", validators, 51, preSignedAuths: auths);
+            Assert.Equal(new[] { ceremonyId, delegated }, seen);
+            Assert.Equal(delegated, run.ContractUID);
+        }
+
         /// <summary>
         /// A validator that answers a start with "no room" (HTTP 429) did nothing wrong: its room can be filled by anybody
         /// for a while. It sits out this ceremony and is not remembered as failing, so the next ceremony asks it again
