@@ -421,10 +421,10 @@ namespace VerifiedXCore.Services
                 (down ?? Enumerable.Empty<string>()).Where(ranked.Contains).Take(ranked.Count).ToHashSet(StringComparer.Ordinal);
 
             var views = new ConcurrentBag<HashSet<string>> { Of(FactsFor(view, self).Down) };
-            var others = view.Epoch.Electors.Where(e => e.Key != self && !string.IsNullOrEmpty(e.Value.IPAddress)).ToList();
+            var others = view.Epoch.Electors.Where(e => e.Key != self && ContactIp(e.Value) != null).ToList();
             await Task.WhenAll(others.Select(async elector =>
             {
-                var body = await HttpGet(elector.Value.IPAddress.Replace("::ffff:", ""), $"GetElectionSignature/{view.TipHeight}/{rung}");
+                var body = await HttpGet(ContactIp(elector.Value)!, $"GetElectionSignature/{view.TipHeight}/{rung}");
                 if (string.IsNullOrEmpty(body)) return;
                 VreeSignatureAnswer? answer;
                 try { answer = BoundedJson.Parse(body, BoundedJson.ValidatorApi).ToObject<VreeSignatureAnswer>(); } catch { return; }
@@ -470,12 +470,12 @@ namespace VerifiedXCore.Services
                 signatures[mine.SignerAddress] = mine.Signature;
 
             var payload = CasterMembershipStore.CanonicalPayload(record);
-            var missing = view.Epoch.Electors.Where(e => e.Key != self && !signatures.ContainsKey(e.Key) && !string.IsNullOrEmpty(e.Value.IPAddress)).ToList();
+            var missing = view.Epoch.Electors.Where(e => e.Key != self && !signatures.ContainsKey(e.Key) && ContactIp(e.Value) != null).ToList();
             var path = $"GetElectionSignature/{view.TipHeight}/{rung}"
                 + (record.Replaced.Count > 0 ? $"?replaced={Uri.EscapeDataString(string.Join(",", record.Replaced))}" : "");
             await Task.WhenAll(missing.Select(async elector =>
             {
-                var body = await HttpGet(elector.Value.IPAddress.Replace("::ffff:", ""), path);
+                var body = await HttpGet(ContactIp(elector.Value)!, path);
                 if (string.IsNullOrEmpty(body)) return;
                 VreeSignatureAnswer? answer;
                 try { answer = JsonConvert.DeserializeObject<VreeSignatureAnswer>(body); } catch { return; }
@@ -512,7 +512,7 @@ namespace VerifiedXCore.Services
 
             // The old committee is what the validators pull records from, and it is dead: this goes to all of them.
             var json = JsonConvert.SerializeObject(record);
-            var targets = view.Epoch.Electors.Values.Select(v => v.IPAddress)
+            var targets = view.Epoch.Electors.Values.Select(ContactIp)
                 .Concat(record.Casters.Select(c => c.PeerIP))
                 .Where(ip => !string.IsNullOrEmpty(ip)).Select(ip => ip!.Replace("::ffff:", ""))
                 .Where(ip => ip != Globals.ReportedIP).Distinct().ToList();
@@ -694,18 +694,38 @@ namespace VerifiedXCore.Services
         private sealed record ReachCache(string Key, long At, Dictionary<string, string> Ips);
         private static volatile ReachCache? _reachCache;
 
+        /// <summary>
+        /// The reach cache's key. The seats' change point is part of it, taken the way SetInForceAt takes it (the change
+        /// point at or below the height before the tip), so the key moves on the block the seats change and not one early.
+        /// </summary>
+        internal static string ReachKey(long tipHeight, HashSet<string> committee) =>
+            $"{VrfSeed.AnchorHeight(tipHeight)}|{ValidatorSeats.ChangePointAtOrBelow(tipHeight - 1)}|{CasterMembershipStore.ComputeCasterSetHash(committee)}";
+
         /// <summary>The reach set of this caster, address to IP: the eligible set minus its own committee.</summary>
         private static Dictionary<string, string> ReachSet(long tipHeight, string tipHash, HashSet<string> committee)
         {
-            var key = $"{VrfSeed.AnchorHeight(tipHeight)}|{CasterMembershipStore.ComputeCasterSetHash(committee)}";
+            var key = ReachKey(tipHeight, committee);
             var now = TimeUtil.GetTime();
             var cached = _reachCache;
             if (cached != null && cached.Key == key && now - cached.At < ReachSetCacheSeconds) return cached.Ips;
             var epoch = VreeElection.ReachSetFor(tipHeight, tipHash, committee);
-            var ips = epoch?.Electors.ToDictionary(e => e.Key, e => (e.Value.IPAddress ?? "").Replace("::ffff:", ""), StringComparer.Ordinal)
+            var ips = epoch?.Electors.ToDictionary(e => e.Key, e => ContactIp(e.Value) ?? "", StringComparer.Ordinal)
                       ?? new Dictionary<string, string>(StringComparer.Ordinal);
             _reachCache = new ReachCache(key, now, ips);
             return ips;
+        }
+
+        /// <summary>
+        /// Where this node contacts an elector: its address in the chain's registry, or, for a seat the registry has none for
+        /// (its heartbeats left out of recent blocks), the address this node's validator directory holds. Only whom this node
+        /// asks depends on it; the epoch, its ranking and every record stay chain-derived. Null when neither has one.
+        /// </summary>
+        internal static string? ContactIp(VerifiedXCore.Bitcoin.Models.VBTCValidator elector)
+        {
+            var ip = elector?.IPAddress;
+            if (string.IsNullOrEmpty(ip) && elector != null && Globals.NetworkValidators.TryGetValue(elector.ValidatorAddress ?? "", out var known))
+                ip = known?.IPAddress;
+            return string.IsNullOrEmpty(ip) ? null : ip.Replace("::ffff:", "");
         }
 
         /// <summary>The tip to probe with: the newest of the last few blocks that has a certificate here a probe can carry.</summary>

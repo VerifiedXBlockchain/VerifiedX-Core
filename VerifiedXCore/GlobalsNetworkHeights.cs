@@ -286,6 +286,10 @@ namespace VerifiedXCore
         /// <summary>On the same short clock: suspended after half a day of silence, an exit two days after that.</summary>
         public const long CustomTestNetSeatSuspendBlocks = 3_600L;
         public const long CustomTestNetSeatSuspendedExitBlocks = 14_400L;
+        /// <summary>On the same short clock: a holder silent for 1,200 blocks counts as gone, a re-key is given 2,400, the move to the pair ends after 14,400.</summary>
+        public const long CustomTestNetSeatWatchBlocks = 1_200L;
+        public const long CustomTestNetRekeyBudgetBlocks = 2_400L;
+        public const long CustomTestNetPairMoveLastBlocks = 14_400L;
         /// <summary>The signing record's window on the same short clock: one change point.</summary>
         public const long CustomTestNetSigningRecordBlocks = 600L;
 
@@ -409,6 +413,9 @@ namespace VerifiedXCore
             Globals.SeatJoinWindowBlocks = CustomTestNetSeatJoinWindowBlocks;
             Globals.SeatSuspendBlocks = CustomTestNetSeatSuspendBlocks;
             Globals.SeatSuspendedExitBlocks = CustomTestNetSeatSuspendedExitBlocks;
+            Globals.SeatWatchBlocks = CustomTestNetSeatWatchBlocks;
+            Globals.RekeyBudgetBlocks = CustomTestNetRekeyBudgetBlocks;
+            Globals.PairMoveLastBlocks = CustomTestNetPairMoveLastBlocks;
             Globals.SigningRecordBlocks = CustomTestNetSigningRecordBlocks;
         }
     }
