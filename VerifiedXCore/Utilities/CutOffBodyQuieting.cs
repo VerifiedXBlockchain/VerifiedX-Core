@@ -26,14 +26,36 @@ namespace VerifiedXCore
         private static long _windowStart = Environment.TickCount64;
         private static readonly ConcurrentDictionary<string, int> _byAddress = new();
 
-        public static IApplicationBuilder UseQuietCutOffBodies(this IApplicationBuilder app) => app.Use(async (context, next) =>
+        /// <summary>
+        /// The address a request is judged by: null for one from this machine, or before startup has loaded the ban list.
+        /// </summary>
+        private static string? JudgedAddress(HttpContext context)
         {
             var remote = context.Connection.RemoteIpAddress;
-            // No address to judge from this machine, or before startup has loaded the ban list.
-            var address = remote == null || Globals.BannedIPs == null || IPAddress.IsLoopback(remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote)
+            return remote == null || Globals.BannedIPs == null || IPAddress.IsLoopback(remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote)
                 ? null
                 : remote.ToString().Replace("::ffff:", "");
-            if (address != null && Globals.BannedIPs!.ContainsKey(address))
+        }
+
+        /// <summary>Whether the request comes from a banned address; such a request is dropped before its body is read.</summary>
+        internal static bool FromABannedAddress(HttpContext context) =>
+            JudgedAddress(context) is { } address && Globals.BannedIPs!.ContainsKey(address);
+
+        /// <summary>
+        /// Drops a banned address's request before anything reads it. Every server pipeline has it: the four that use
+        /// <see cref="UseQuietCutOffBodies"/> have it there, and the FROST server, which handles bodies its own way, uses
+        /// this alone.
+        /// </summary>
+        public static IApplicationBuilder UseBanList(this IApplicationBuilder app) => app.Use(async (context, next) =>
+        {
+            if (FromABannedAddress(context)) { context.Abort(); return; }
+            await next();
+        });
+
+        public static IApplicationBuilder UseQuietCutOffBodies(this IApplicationBuilder app) => app.Use(async (context, next) =>
+        {
+            var address = JudgedAddress(context);
+            if (FromABannedAddress(context))
             {
                 context.Abort();
                 return;
