@@ -688,11 +688,17 @@ namespace VerifiedXCore.Services
         private sealed record ReachCache(string Key, long At, Dictionary<string, string> Ips);
         private static volatile ReachCache? _reachCache;
 
+        /// <summary>
+        /// The reach cache's key. The seats' change point is part of it, taken the way SetInForceAt takes it (the change
+        /// point at or below the height before the tip), so the key moves on the block the seats change and not one early.
+        /// </summary>
+        internal static string ReachKey(long tipHeight, HashSet<string> committee) =>
+            $"{VrfSeed.AnchorHeight(tipHeight)}|{ValidatorSeats.ChangePointAtOrBelow(tipHeight - 1)}|{CasterMembershipStore.ComputeCasterSetHash(committee)}";
+
         /// <summary>The reach set of this caster, address to IP: the eligible set minus its own committee.</summary>
         private static Dictionary<string, string> ReachSet(long tipHeight, string tipHash, HashSet<string> committee)
         {
-            // The seats' change point is part of the key: a new set of seats is a new reach set.
-            var key = $"{VrfSeed.AnchorHeight(tipHeight)}|{ValidatorSeats.ChangePointAtOrBelow(tipHeight)}|{CasterMembershipStore.ComputeCasterSetHash(committee)}";
+            var key = ReachKey(tipHeight, committee);
             var now = TimeUtil.GetTime();
             var cached = _reachCache;
             if (cached != null && cached.Key == key && now - cached.At < ReachSetCacheSeconds) return cached.Ips;

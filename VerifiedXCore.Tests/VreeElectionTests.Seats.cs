@@ -118,6 +118,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(_electors.Take(3).Select(m => m.Address).OrderBy(a => a, StringComparer.Ordinal), reach.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal));
         }
 
+        /// <summary>
+        /// The reach cache's key moves to a new set of seats on the block that set comes into force (the one after its change
+        /// point), not on the change point, where the old seats still hold; otherwise a probe at the change point would keep
+        /// the old seats cached after the new ones apply.
+        /// </summary>
+        [Fact]
+        public void TheReachCacheKey_MovesOnTheBlockTheNewSeatsComeIntoForce()
+        {
+            using var gates = new SeatGates(roles: 1);
+            var committee = new HashSet<string>(_committee.Select(m => m.Address), StringComparer.Ordinal);
+            var cp = ValidatorSeats.ChangePointAtOrBelow(H);
+            static string SeatsPart(string key) => key.Split('|')[1];
+            Assert.Equal(SeatsPart(VreeService.ReachKey(cp - 1, committee)), SeatsPart(VreeService.ReachKey(cp, committee)));
+            Assert.NotEqual(SeatsPart(VreeService.ReachKey(cp, committee)), SeatsPart(VreeService.ReachKey(cp + 1, committee)));
+            Assert.Equal(ValidatorSeats.ChangePointAtOrBelow(cp).ToString(), SeatsPart(VreeService.ReachKey(cp + 1, committee)));
+        }
+
         [Fact]
         public void BelowSeatRolesHeight_TheElectorsAreTakenAsBefore()
         {
