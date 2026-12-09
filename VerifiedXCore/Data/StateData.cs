@@ -881,6 +881,10 @@ namespace VerifiedXCore.Data
                             VerifiedXCore.Bitcoin.Attestation.BtcSignerAttendance.OnHeartbeat(tx, block.Height);
                         }
 
+                        // Evidence of a validator's conflicting signatures: recorded, nothing else (TM-S3).
+                        if (tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE)
+                            VerifiedXCore.Services.SlashingEvidence.OnTransactionApplied(tx, block.Height);
+
                         if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
                         {
                             // Multi-contract withdrawal dispatch keys on Function alone — NOT
