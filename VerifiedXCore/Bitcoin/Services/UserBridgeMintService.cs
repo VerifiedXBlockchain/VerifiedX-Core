@@ -448,11 +448,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (onValidators.Contains(baseAddress) || onCasters.Contains(baseAddress))
                     found[baseAddress] = new ContractSigner(baseAddress, ip, vfxAddress, onValidators.Contains(baseAddress), onCasters.Contains(baseAddress));
             }
-            // V6's validators are the seats (TM-B2): a seat signs in whatever block of its sign-of-life window it was last seen.
-            var known = view.MessageVersion == VbtcbTypedData.MessageVersionV6
-                ? VBTCValidatorRegistry.GetValidatorsSeenWithin(Globals.LastBlock?.Height ?? 0, (int)Math.Min(int.MaxValue, Globals.SeatSignOfLifeBlocks))
-                : VBTCValidatorRegistry.GetActiveValidators();
-            foreach (var v in known) Add(v.FrostPublicKey, v.IPAddress, v.ValidatorAddress);
+            // V6's validators are the seats and the seats in their hold (TM-B2): each is found where the Base list itself is
+            // made from, its latest registration or heartbeat, whatever came after. The registry's active list drops a
+            // validator at its exit transaction, while the seat stays on the Base list, and counts to its threshold, until
+            // its hold ends.
+            if (view.MessageVersion == VbtcbTypedData.MessageVersionV6)
+                foreach (var (address, contact) in BaseSignerSetPolicy.SeatContactsV6(Globals.LastBlock?.Height ?? 0)) Add(contact.PublicKey, contact.IPAddress, address);
+            else
+                foreach (var v in VBTCValidatorRegistry.GetActiveValidators()) Add(v.FrostPublicKey, v.IPAddress, v.ValidatorAddress);
             var head = VerifiedXCore.Services.CasterMembershipStore.GetCurrent();
             foreach (var c in head?.Casters ?? new List<VerifiedXCore.Models.CasterInfo>()) Add(c.PublicKey, c.PeerIP, c.Address);
             // A caster that left the committee stays on the contract for two more days (BaseSignerSetPolicy.ComputeCasters)
