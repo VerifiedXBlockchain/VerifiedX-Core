@@ -178,8 +178,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (holders.Count == 0 || threshold <= 0) continue;
                 var healthy = holders.Count(Counts);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
-                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight))
-                    // From the seats' roles height keys off the pair move to it one at a time (below), not all at once.
+                    // From the seats' roles height keys off the pair move to it one at a time (below), not all at once: a key
+                    // below the floor is off the pair too, and the rooms rule makes any key due at once that lacks the room.
+                    || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight)
+                        && (rooms == null || !SeatRooms.OffThePair(holders, threshold)))
                     || (rooms == null && AbovePair(key, holders.Count, threshold, vfxHeight))
                     || (rooms != null && rooms.Due(key, holders, threshold, stagger));
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
@@ -237,8 +239,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <item><b>Spare:</b> the leaves the pace allows in the re-key budget (<see cref="Globals.RekeyBudgetBlocks"/>), plus a third
         /// of the joins it allows, rounded up. A key is due when either room is at or under it.</item>
         /// <item>Below <see cref="RoomsFloorSeats"/> seats no working room is claimed and the healthy-holder rule alone decides.</item>
-        /// <item><b>Existing keys move to the pair one at a time,</b> least room first: while no key off the pair is due, the one
-        /// with the least room falls due; any still off the pair <see cref="Globals.PairMoveLastBlocks"/> after the roles height
+        /// <item><b>Existing keys move to the pair one at a time,</b> least room first, keys below the floor among them: while no
+        /// key off the pair is due, the one with the least room falls due, and stays due until replaced; any still off the pair <see cref="Globals.PairMoveLastBlocks"/> after the roles height
         /// is due regardless. Due is a warning, not a lock: a due key still signs.</item>
         /// </list>
         /// </summary>
@@ -293,7 +295,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             private static bool IsPublic(VaultDepositScriptRow key) => VBTCChainView.GetVault(key.SmartContractUID)?.Feature?.IsS3C != true;
 
-            private static bool OffThePair(List<string> holders, int threshold) => threshold != FrostDkgAttestation.PairThreshold(holders.Count);
+            internal static bool OffThePair(List<string> holders, int threshold) => threshold != FrostDkgAttestation.PairThreshold(holders.Count);
 
             /// <summary>
             /// The one key off the pair to fall due now: none while another such key is due and not yet replaced; otherwise the
@@ -314,7 +316,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!IsPublic(key)) return false;
                 if (Room(holders, threshold) <= Spare) return true;
                 if (!OffThePair(holders, threshold)) return false;
-                return string.Equals(key.ScriptHex, staggerPick, StringComparison.Ordinal)
+                // Once picked, due until replaced: the pick moves on only when no key off the pair is due, and a key that
+                // stopped being due would refuse the replacement it was already making.
+                return key.RekeyDueSinceVfxHeight > 0
+                    || string.Equals(key.ScriptHex, staggerPick, StringComparison.Ordinal)
                     || _height >= Globals.SeatRolesHeight + Globals.PairMoveLastBlocks;
             }
         }

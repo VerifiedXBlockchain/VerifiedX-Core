@@ -132,13 +132,49 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, DueSince("ee"));                           // waits while another key off the pair is due
 
             BtcVaultKeys.CheckHealth(At + 100);
+            Assert.Equal(At, DueSince("dd"));                          // still due at the next check: picked, due until replaced
+            Assert.Equal(0, DueSince("ee"));
+            BtcVaultKeys.CheckHealth(At + 200);
+            Assert.Equal(At, DueSince("dd"));
             Assert.Equal(0, DueSince("ee"));
 
             var d = BtcAttestStore.ScriptRow("dd")!;                    // d's re-key done: its key is retired
-            d.RetiredAtVfxHeight = At + 150;
+            d.RetiredAtVfxHeight = At + 250;
             BtcAttestStore.SaveScript(d);
-            BtcVaultKeys.CheckHealth(At + 200);
-            Assert.Equal(At + 200, DueSince("ee"));
+            BtcVaultKeys.CheckHealth(At + 300);
+            Assert.Equal(At + 300, DueSince("ee"));
+        }
+
+        /// <summary>
+        /// With the key floor and the pair in force, keys below the floor (51% keys, under the pair's 55%) still move one at a
+        /// time: the floor no longer makes them all due at once once the rooms judge the keys.
+        /// </summary>
+        [Fact]
+        public void WithTheFloorAndThePairInForce_KeysBelowTheFloor_StillMoveOneAtATime()
+        {
+            var prior = (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight);
+            Globals.BridgeVaultKeyFloorHeight = 1;
+            Globals.VaultKeyPairHeight = 1;
+            try
+            {
+                Key("d:1", "dd", _seats.Take(55).ToList(), 29);       // below the floor (31): room 6, over the spare
+                Key("e:1", "ee", _seats.Take(58).ToList(), 30);       // below the floor (32): room 8
+                Assert.True(BtcVaultKeys.BelowFloor(BtcAttestStore.ScriptRow("dd")!, 55, 29, At));
+                BtcVaultKeys.CheckHealth(At);
+                Assert.Equal(At, DueSince("dd"));
+                Assert.Equal(0, DueSince("ee"));
+                BtcVaultKeys.CheckHealth(At + 100);
+                Assert.Equal(At, DueSince("dd"));
+                Assert.Equal(0, DueSince("ee"));
+
+                // Below the roles height the floor rule decides as before: every key below it is due.
+                Globals.SeatRolesHeight = At + 1_000;
+                Key("f:1", "f1", _seats.Take(58).ToList(), 30);
+                BtcVaultKeys.CheckHealth(At + 200);
+                Assert.True(DueSince("ee") > 0);
+                Assert.True(DueSince("f1") > 0);
+            }
+            finally { (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight) = prior; }
         }
 
         [Fact]
