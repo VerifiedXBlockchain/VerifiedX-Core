@@ -84,6 +84,47 @@ namespace VerifiedXCore.Bitcoin.Services
             return seed == null ? null : Compute(epochHeight, seed, registered, kept, contractValidators);
         }
 
+        // ── V6: the list is the seats (TM-B2) ───────────────────────────────────────────────────────────────
+
+        /// <summary>V6 holds at most this many validators.</summary>
+        public const int MaxValidatorsV6 = 1_000;
+
+        /// <summary>A V6 list change: the Base addresses to add and to remove, each in ascending order as the contract takes them.</summary>
+        public sealed record ChangeV6(long ChangePoint, IReadOnlyList<string> Add, IReadOnlyList<string> Remove)
+        {
+            public bool Empty => Add.Count == 0 && Remove.Count == 0;
+        }
+
+        /// <summary>
+        /// From Globals.BaseBridgeV6Height the Base list is P as of the change point <paramref name="changePoint"/>, and the seats
+        /// that left P whose bond still holds the stake (their exit wait, at <paramref name="nextHeight"/>), each by the Base
+        /// address its own key gives. No cap but the contract's 1,000. Null before the seats are kept.
+        /// </summary>
+        public static List<string>? TargetV6(long changePoint, long nextHeight)
+        {
+            var set = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(changePoint + 1);
+            if (set == null) return null;
+            var members = new HashSet<string>(set.Members, StringComparer.Ordinal);
+            var departed = VerifiedXCore.Services.ValidatorSeats.AllRows()
+                .Where(r => r.ExitPointHeight > 0 && !members.Contains(r.Address)
+                            && VerifiedXCore.Services.ValidatorBond.Holds(VerifiedXCore.Services.ValidatorBond.Row(r.Address), nextHeight))
+                .Select(r => r.Address);
+            // A seat's key from its latest registration or heartbeat in its sign-of-life window (a seat has one there).
+            var keys = VBTCValidatorRegistry.GetValidatorsSeenWithin(nextHeight - 1, (int)Math.Min(int.MaxValue, Globals.SeatSignOfLifeBlocks))
+                .Where(v => !string.IsNullOrEmpty(v.ValidatorAddress)).GroupBy(v => v.ValidatorAddress).ToDictionary(g => g.Key, g => g.Last().FrostPublicKey, StringComparer.Ordinal);
+            return members.Concat(departed)
+                .Select(a => keys.TryGetValue(a, out var pub) ? BaseAddressOf(pub).ToLowerInvariant() : "")
+                .Where(IsAddress).Distinct().OrderBy(a => a, StringComparer.Ordinal).Take(MaxValidatorsV6).ToList();
+        }
+
+        /// <summary>The change that brings <paramref name="contract"/>'s list to <paramref name="target"/>: additions and removals, each ascending.</summary>
+        public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract)
+        {
+            var want = new HashSet<string>(target.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
+            var have = new HashSet<string>(contract.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
+            return new ChangeV6(changePoint, want.Except(have).OrderBy(a => a, StringComparer.Ordinal).ToList(), have.Except(want).OrderBy(a => a, StringComparer.Ordinal).ToList());
+        }
+
         // ── The casters ─────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>vBTCb.sol MIN_CASTERS and MAX_CASTERS.</summary>

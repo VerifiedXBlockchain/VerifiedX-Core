@@ -31,8 +31,11 @@ namespace VerifiedXCore.Bitcoin.Models
         public long ChainId { get; set; }
         public string ContractAddress { get; set; } = string.Empty;
         public string SmartContractUID { get; set; } = string.Empty;
-        /// <summary>The contract's MESSAGE_VERSION(): 4 for an EIP-712 mint; 0 (not sent) or 3 for the deployed V3's packed hash.</summary>
+        /// <summary>The contract's MESSAGE_VERSION(): 4 for an EIP-712 mint; 0 (not sent) or 3 for the deployed V3's packed hash; 6 for V6.</summary>
         public int MessageVersion { get; set; }
+        /// <summary>V6: the VFX block the lock was mined in (height and hash), which the mint names and every signer checks.</summary>
+        public long VfxHeight { get; set; }
+        public string VfxBlockHash { get; set; } = string.Empty;
     }
 
     /// <summary>A request to sign the vBTCb contract's Refund(to, amount, burnId) for a refund VFX recorded (VBTCBridgeRefundState).</summary>

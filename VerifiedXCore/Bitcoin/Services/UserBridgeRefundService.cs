@@ -45,11 +45,12 @@ namespace VerifiedXCore.Bitcoin.Services
             if (refund == null || refund.RefundId != refundId) return (null, "No refund is recorded under this id.");
             var view = await BaseBridgeService.ReadSignerViewAsync();
             if (view == null) return (null, "Could not read the Base contract's validators.");
-            if (view.MessageVersion != VbtcbTypedData.MessageVersion) return (null, $"The Base contract reads message version {view.MessageVersion}; refunds need {VbtcbTypedData.MessageVersion}.");
+            var expected = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1);
+            if (view.MessageVersion != expected) return (null, $"The Base contract reads message version {view.MessageVersion}; refunds need {expected}.");
 
             var chainId = BaseBridgeService.BaseChainId;
             var contract = BaseBridgeService.ContractAddress;
-            var digest = VbtcbTypedData.RefundDigest(refund.BaseBurner, refund.AmountSats, refund.RefundId, chainId, contract);
+            var digest = VbtcbTypedData.RefundDigest(refund.BaseBurner, refund.AmountSats, refund.RefundId, chainId, contract, view.MessageVersion);
             var body = JsonConvert.SerializeObject(new RefundAttestationRequest
             {
                 RefundId = refund.RefundId,
@@ -69,7 +70,8 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             if (!UserBridgeMintService.Enough(view, view.RequiredMintSignatures, signatures.Keys))
                 return (null, $"{view.Validators.Count(signatures.ContainsKey)}/{view.RequiredMintSignatures} validator and {view.CasterList.Count(signatures.ContainsKey)}/{view.RequiredCasterSignatures} caster signatures.");
-            return (new RefundSignatures(refund, signatures.Values.ToList(), chainId, contract), null);
+            // V6 counts signatures in ascending signer order only (TM-B2); V5 in any order.
+            return (new RefundSignatures(refund, view.MessageVersion == VbtcbTypedData.MessageVersionV6 ? BaseMintV6.InSignerOrder(signatures) : signatures.Values.ToList(), chainId, contract), null);
         }
 
         /// <summary>The local account whose Base address (derived from its own key) is <paramref name="baseAddress"/>, or null.</summary>
