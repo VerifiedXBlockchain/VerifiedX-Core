@@ -91,7 +91,7 @@ namespace VerifiedXCore.Services
         public static void CountAttestationsAsAt(Block block, IEnumerable<CasterAttestation>? list, int need, IDictionary<string, CasterAttestation> counted)
         {
             var attestors = AttestorSetFor(block);
-            var message = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            var message = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
             if (block.Height >= Globals.CertificateCheckBoundHeight)
             {
                 CountAttestations(list, attestors, message, need, counted);
@@ -167,7 +167,7 @@ namespace VerifiedXCore.Services
             {
                 var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
                 CountAttestations(cert.Attestations, casterSet,
-                    ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash), need, counted);
+                    ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash), need, counted);
                 return counted.Count >= need;
             }
 
@@ -178,7 +178,7 @@ namespace VerifiedXCore.Services
                 if (!casterSet.Contains(a.CasterAddress))
                     continue;
 
-                var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+                var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
                 if (!SignatureService.VerifySignature(a.CasterAddress, msg, a.Signature))
                     continue;
 

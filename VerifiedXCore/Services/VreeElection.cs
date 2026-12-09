@@ -90,9 +90,13 @@ namespace VerifiedXCore.Services
 
         private static string NetworkId => Globals.IsTestNet ? "testnet" : "mainnet";
 
-        /// <summary>The election's fields, appended to the signed payload of a record that has them.</summary>
+        /// <summary>
+        /// The election's fields, appended to the signed payload of a record that has them. A record in force from
+        /// Globals.SlashableMessageV2Height names its chain (ConsensusMessageFormatter.ChainId: the network and its genesis);
+        /// earlier records keep the network word they were signed with.
+        /// </summary>
         public static string PayloadSuffix(CasterMembershipRecord r) =>
-            $"|VREE-V1|{NetworkId}|{ConsensusMessageFormatter.NormalizeHash(r.EpochHash)}|{r.Rung}|{r.SchemeVersion}|{r.LapseHeight}|{r.HoldSeconds}"
+            $"|{(ConsensusMessageFormatter.NamesTheChainAt(r.EffectiveFromHeight) ? "VREE-V2|" + ConsensusMessageFormatter.ChainId : "VREE-V1|" + NetworkId)}|{ConsensusMessageFormatter.NormalizeHash(r.EpochHash)}|{r.Rung}|{r.SchemeVersion}|{r.LapseHeight}|{r.HoldSeconds}"
             + (r.SchemeVersion >= SchemeVersionV2 ? $"|{string.Join(",", r.Replaced ?? new List<string>())}" : "");
 
         // ── Thresholds ──────────────────────────────────────────────────────────────────────────

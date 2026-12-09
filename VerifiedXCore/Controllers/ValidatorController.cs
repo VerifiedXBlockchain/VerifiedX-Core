@@ -621,7 +621,7 @@ namespace VerifiedXCore.Controllers
                 if (!IsCasterParticipantAddress(body.CasterAddress))
                     return Unauthorized();
 
-                var msg = ConsensusMessageFormatter.FormatAttestationV1(body.BlockHeight, body.BlockHash, body.WinnerAddress, body.PrevHash);
+                var msg = ConsensusMessageFormatter.FormatAttestation(body.BlockHeight, body.BlockHash, body.WinnerAddress, body.PrevHash);
                 if (!SignatureService.VerifySignature(body.CasterAddress, msg, body.Signature))
                     return Unauthorized();
 

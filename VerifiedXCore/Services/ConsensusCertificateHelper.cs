@@ -61,7 +61,7 @@ namespace VerifiedXCore.Services
                 return false;
 
             var attestorSet = ConsensusCertificateVerifier.AttestorSetForHeight(height);
-            var msg = ConsensusMessageFormatter.FormatAttestationV1(height, blockHash, winner, prevHash);
+            var msg = ConsensusMessageFormatter.FormatAttestation(height, blockHash, winner, prevHash);
             var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
 
             void MergeVerified(IEnumerable<CasterAttestation>? list) =>
@@ -123,7 +123,7 @@ namespace VerifiedXCore.Services
                 var have = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
                 var carried = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
                 ConsensusCertificateVerifier.CountAttestations(block.ConsensusCertificate.Attestations, ConsensusCertificateVerifier.AttestorSetFor(block),
-                    ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash), have, carried);
+                    ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash), have, carried);
                 if (carried.Count >= have)
                     return true;
             }
@@ -170,7 +170,7 @@ namespace VerifiedXCore.Services
                 return false;
             }
 
-            var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
             var sig = SignatureService.CreateSignature(msg, acc.GetPrivKey, acc.PublicKey);
             if (sig == "ERROR")
                 return false;
@@ -273,7 +273,7 @@ namespace VerifiedXCore.Services
 
                 var need = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
                 var attestorSet = ConsensusCertificateVerifier.AttestorSetFor(block);
-                var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+                var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
                 var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
 
                 // The carried certificate is complete only for the attestations in it that count, not for its length.

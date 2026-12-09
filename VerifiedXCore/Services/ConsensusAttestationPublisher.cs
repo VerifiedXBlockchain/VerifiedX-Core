@@ -41,7 +41,7 @@ namespace VerifiedXCore.Services
                 if (!AttestationGuard.TryClaim(block))
                     return;
 
-                var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+                var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
                 var sig = SignatureService.CreateSignature(msg, acc.GetPrivKey, acc.PublicKey);
                 if (sig == "ERROR")
                     return;
