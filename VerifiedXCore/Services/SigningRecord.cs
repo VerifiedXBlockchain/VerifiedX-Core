@@ -32,11 +32,18 @@ namespace VerifiedXCore.Services
             public long SilencedThrough { get; set; }
             public string Reason { get; set; } = "";
             public long SetAtUnix { get; set; }
+            /// <summary>
+            /// The node started with no record and has not yet counted its silence (it counts it once synced). Kept here, not
+            /// only in memory: the start creates the config database, so a node stopped before counting would otherwise start
+            /// next time as one whose record was always there.
+            /// </summary>
+            public bool PendingNoRecord { get; set; }
         }
 
         private static readonly object Mut = new();
         private static FileStream? _writerLock;
         private static bool _anotherWriter;
+        /// <summary>The pending wait, when it could not be written at start: held for this process at least.</summary>
         private static bool _noRecordAtStart;
         /// <summary>Tests on AttestationGuard's memory store keep the silence in memory too (no database open).</summary>
         private static bool _memory;
@@ -50,7 +57,7 @@ namespace VerifiedXCore.Services
         {
             lock (Mut)
             {
-                _noRecordAtStart = !recordExisted;
+                _noRecordAtStart = false;
                 try
                 {
                     _writerLock?.Dispose();
@@ -63,8 +70,12 @@ namespace VerifiedXCore.Services
                     _anotherWriter = true;
                     ErrorLogUtility.LogError($"SIGNING-RECORD: another process holds {LockFileName} ({ex.Message}); this node signs nothing slashable.", "SigningRecord.OnStart");
                 }
-                if (_noRecordAtStart)
+                if (!recordExisted)
+                {
                     CasterLogUtility.Log($"SIGNING-RECORD: no signing record at start; once synced, nothing slashable is signed for {Globals.SigningRecordBlocks} blocks.", "CERT");
+                    // Kept in the record, so a stop before it is counted does not lose it; in memory only if that fails.
+                    _noRecordAtStart = !(TryRead(out var row) && SaveUnsafe(row?.SilencedThrough ?? 0, row?.Reason ?? "", pendingNoRecord: true) != null);
+                }
             }
         }
 
@@ -78,18 +89,18 @@ namespace VerifiedXCore.Services
                 if (!TryRead(out var row))
                     return "the signing record cannot be read";
 
-                if (_noRecordAtStart)
+                if (_noRecordAtStart || row?.PendingNoRecord == true)
                 {
                     // Measured from the synced tip: a tip taken while catching up would end the silence too early.
                     if (!Globals.IsChainSynced)
                         return "no signing record at start; waiting to sync before the silence is counted";
                     var tip = Math.Max(height - 1, Globals.LastBlock?.Height ?? 0);
                     var through = tip > Globals.SigningRecordBlocks ? tip + Globals.SigningRecordBlocks : 0;
-                    if (through > (row?.SilencedThrough ?? 0))
-                    {
-                        row = SaveUnsafe(through, "no signing record at start");
-                        if (row == null) return "the signing record cannot be written";
-                    }
+                    // One write sets the silence and ends the pending wait, so neither is ever without the other.
+                    row = through > (row?.SilencedThrough ?? 0)
+                        ? SaveUnsafe(through, "no signing record at start", pendingNoRecord: false)
+                        : SaveUnsafe(row?.SilencedThrough ?? 0, row?.Reason ?? "", pendingNoRecord: false);
+                    if (row == null) return "the signing record cannot be written";
                     _noRecordAtStart = false;
                 }
 
@@ -109,7 +120,7 @@ namespace VerifiedXCore.Services
             {
                 if (!TryRead(out var row)) return -1;
                 if (row != null && row.SilencedThrough >= through) return row.SilencedThrough;
-                return SaveUnsafe(through, reason)?.SilencedThrough ?? -1;
+                return SaveUnsafe(through, reason, row?.PendingNoRecord == true)?.SilencedThrough ?? -1;
             }
         }
 
@@ -137,9 +148,9 @@ namespace VerifiedXCore.Services
             catch { return false; }
         }
 
-        private static SilenceRow? SaveUnsafe(long through, string reason)
+        private static SilenceRow? SaveUnsafe(long through, string reason, bool pendingNoRecord)
         {
-            var row = new SilenceRow { Id = 1, SilencedThrough = through, Reason = reason, SetAtUnix = TimeUtil.GetTime() };
+            var row = new SilenceRow { Id = 1, SilencedThrough = through, Reason = reason, SetAtUnix = TimeUtil.GetTime(), PendingNoRecord = pendingNoRecord };
             if (_memory) _memoryRow = row;
             else
             {
@@ -151,7 +162,8 @@ namespace VerifiedXCore.Services
                 }
                 catch { return null; }
             }
-            CasterLogUtility.Log($"SIGNING-RECORD: nothing slashable is signed through height {through} ({reason}).", "CERT");
+            if (through > 0)
+                CasterLogUtility.Log($"SIGNING-RECORD: nothing slashable is signed through height {through} ({reason}).", "CERT");
             return row;
         }
 
@@ -174,7 +186,7 @@ namespace VerifiedXCore.Services
         /// <summary>Test hook: keep the silence in memory (true) or in the config database, as production does (false).</summary>
         internal static void UseMemoryForTests(bool memory)
         {
-            lock (Mut) { _memory = memory; _memoryRow = null; }
+            lock (Mut) { _memory = memory; _memoryRow = null; if (memory) { _noRecordAtStart = false; _anotherWriter = false; } }
         }
     }
 }

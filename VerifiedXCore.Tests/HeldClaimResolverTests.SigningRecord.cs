@@ -48,8 +48,8 @@ namespace VerifiedXCore.Tests
         {
             DbContext.CloseDB();
             if (withoutConfig) File.Delete(GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_CONFIG);
+            AttestationGuard.UseDatabaseStoreForTests();   // the record in the config database, as production keeps it
             StartupService.StartupDatabase();
-            AttestationGuard.UseDatabaseStoreForTests();
         }
 
         [Fact]
@@ -84,6 +84,8 @@ namespace VerifiedXCore.Tests
             using var state = new SigningRecordState();
             Globals.SigningRecordBlocks = 600;   // the chain (tip 51,143) is older than the window
             Restart(withoutConfig: true);
+            // Stopped before it counted the silence: the start made the config database, and the wait must outlive that.
+            Restart();
 
             Globals.IsChainSynced = false;
             Assert.False(AttestationGuard.TryClaim(H, "x"));                   // not even counted until synced
