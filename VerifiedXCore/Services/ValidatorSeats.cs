@@ -257,9 +257,11 @@ namespace VerifiedXCore.Services
                             row.SuspendedAtHeight = height;
                             Save(row, db);
                         }
-                        else if (row.State == SeatState.Suspended && row.LastSignOfLifeHeight > row.SuspendedAtHeight)
+                        else if (row.State == SeatState.Suspended && row.LastSignOfLifeHeight >= row.SuspendedAtHeight)
                         {
-                            // A sign of life since the suspension: back as a join, in its place in the queue.
+                            // A sign of life since the suspension: back as a join, in its place in the queue. One mined in the
+                            // suspending block itself counts: the suspension is judged at that block's start, before its
+                            // transactions.
                             row.State = SeatState.Queued;
                             row.QueuedAtHeight = height;
                             row.Returning = true;

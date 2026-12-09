@@ -406,6 +406,23 @@ namespace VerifiedXCore.Tests
             Assert.False(ValidatorSeats.CeremoniesStoppedAt(1_001));
         }
 
+        /// <summary>
+        /// A heartbeat mined in the block that suspends the seat is a sign of life after the suspension: the suspension is
+        /// judged at the block's start, before its transactions, so the seat comes back at the next change point.
+        /// </summary>
+        [Fact]
+        public async Task AHeartbeatInTheSuspendingBlock_BringsTheSeatBack()
+        {
+            await EightSeats();
+            var silent = _old[7];
+            await Apply(850, Heartbeats(_old.Take(7)));
+            await Apply(900, Heartbeats(new[] { silent }));
+            Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(silent.Address)!.State);
+            Assert.Equal(900, ValidatorSeats.Row(silent.Address)!.LastSignOfLifeHeight);
+            await Apply(1_000);
+            Assert.Contains(silent.Address, Members(1_000));
+        }
+
         [Fact]
         public async Task ASuspendedSeat_SilentPastTheExitTime_IsAnExit_AndOnlyThenLowersTheReference()
         {
@@ -413,10 +430,10 @@ namespace VerifiedXCore.Tests
             var silent = _old[7];
             await Apply(850, Heartbeats(_old.Take(7)));
             await Apply(900);
-            await Apply(1_050, Heartbeats(_old.Take(7)));
             await Apply(1_000);
             Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(silent.Address)!.State);
             Assert.Equal(8, ValidatorSeats.SetAt(1_000)!.Reference);
+            await Apply(1_050, Heartbeats(_old.Take(7)));
             await Apply(1_100);
             Assert.Equal(SeatState.Out, ValidatorSeats.Row(silent.Address)!.State);
             Assert.Equal(7, ValidatorSeats.SetAt(1_100)!.Reference);
