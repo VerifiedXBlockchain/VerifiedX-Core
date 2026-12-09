@@ -1164,6 +1164,58 @@ namespace VerifiedXCore
         /// 2026), and a later height would count everyone who registered after that as aged.
         /// </summary>
         public static long ValidatorBondGrandfatherHeight = 7_496_000L;
+
+        /// <summary>
+        /// From this height the seats are kept (Services.ValidatorSeats): the validator addresses whose bond has been funded
+        /// for the seat age, that are public, and that have not left. The set of seats is taken at fixed change points and
+        /// stored; nothing reads it for a decision until <see cref="SeatRolesHeight"/>. Unset on every network until a
+        /// release sets it.
+        /// </summary>
+        public static long SeatPopulationHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long SeatPopulationTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height the signing roles read the seats: Bitcoin report signers, cancellation voters, emergency
+        /// electors, caster candidates, key ceremonies, bridge exit attestation and the vBTC.b lock ceiling. Never before
+        /// <see cref="SeatPopulationHeight"/>, so the seats are stored before anything depends on them.
+        /// </summary>
+        public static long SeatRolesHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long SeatRolesTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a key ceremony's start is accepted only when it is signed over its whole content, and its round
+        /// messages only with the leader's signature over theirs. Set on a network once every client that starts a
+        /// ceremony there signs the whole start.
+        /// </summary>
+        public static long CeremonyStartSignedHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long CeremonyStartSignedTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a block's certificate and an election record are signed over messages that name the chain and
+        /// its network. Below it the earlier formats verify as before.
+        /// </summary>
+        public static long SlashableMessageV2Height = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long SlashableMessageV2TestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height two conflicting signatures by one validator can be recorded in a block. Recording only: no
+        /// stake is taken and no validator is removed. Never before <see cref="SlashableMessageV2Height"/>.
+        /// </summary>
+        public static long EvidenceRecordHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long EvidenceRecordTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height the Base contract's validator list is the seats and a mint is signed in the V6 form. Set on a
+        /// network once the V6 contract is deployed there. Never before <see cref="SeatRolesHeight"/>.
+        /// </summary>
+        public static long BaseBridgeV6Height = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long BaseBridgeV6TestnetHeight = long.MaxValue;
         /// <summary>
         /// This node has sent its validator's exit and must not announce itself again: the heartbeat loop re-announces a
         /// validator the registry shows as inactive, which would undo the exit and, under the bond, resume the lock.
