@@ -419,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -455,6 +455,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             payments.EnsureIndex(x => x.LastModifiedHeight);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
             VerifiedXCore.Services.ValidatorSeats.EnsureIndexes(db); // and the seats, which are read from them
+            VerifiedXCore.Services.SlashingEvidence.EnsureIndexes(db); // and the evidence recorded against validators
         }
 
         // ── Meta ────────────────────────────────────────────────────────────────────────────────────────────
@@ -745,7 +746,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 || d.GetCollection<AttestationSignerSetRow>(SignerSets).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || d.GetCollection<AttestedHeaderRow>(Headers).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || VerifiedXCore.Services.ValidatorBond.ChangedAbove(vfxHeight, d)
-                || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d);
+                || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d)
+                || VerifiedXCore.Services.SlashingEvidence.ChangedAbove(vfxHeight, d);
         }
 
         /// <summary>Empties every table of this layer (state wipe before a replay; chain-reference migration).</summary>

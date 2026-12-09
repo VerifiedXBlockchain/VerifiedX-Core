@@ -173,6 +173,7 @@ namespace VerifiedXCore.Models
         VBTC_V2_VAULT_REKEY = 46, // Sender-less: a vault's key is replaced by one the validators of the day made (plan 8.8)
         VBTC_V2_PAYMENT_BOOKED = 48, // Sender-less: a vault's Bitcoin payment for a request a rewind removed is booked against its requester (Globals.OrphanedPaymentBookingHeight)
         VBTC_V2_BRIDGE_BURN_REFUND = 47, // A caster records a Base burn VFX cannot pay, for the vBTCb contract's refundBurn (Globals.BridgeBurnRefundHeight)
+        VALIDATOR_EVIDENCE = 49, // Any account records two conflicting signatures by one validator key (Services.SlashingEvidence, Globals.EvidenceRecordHeight)
     }
 
     public enum ReserveTransactionType

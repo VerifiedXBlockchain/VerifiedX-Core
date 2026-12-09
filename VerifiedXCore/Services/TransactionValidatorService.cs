@@ -420,6 +420,12 @@ namespace VerifiedXCore.Services
                 && !VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
                 return (false, "A withdrawal's fee is raised only from the Bitcoin attestation's recording height.");
 
+            // Evidence of a validator's conflicting signatures: from its height, checked from the evidence and the bond row
+            // alone (SlashingEvidence). The usual checks below (hash, signature, nonce, fee) still apply.
+            if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE
+                && SlashingEvidence.Check(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)).Refusal is { } evidenceRefusal)
+                return (false, evidenceRefusal);
+
             // A bridge exit is checked against the bridge's locks and exits below only once its sender signed it: the same
             // hash and signature checks every transaction passes further down, so only the order of refusals changes.
             if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC)
