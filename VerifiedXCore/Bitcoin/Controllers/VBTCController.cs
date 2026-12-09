@@ -4937,6 +4937,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     // A vault the chain watches can have several withdrawals open at once; each is listed with its
                     // Bitcoin transaction under Bitcoin.OpenWithdrawals.
                     Attested = VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID),
+                    CustodyModel = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.CustodyModelOf(scUID),
                     Bitcoin = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Vault(scUID)
                 });
             }
@@ -5326,9 +5327,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         Vault = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID)
                     }));
                 var withdrawal = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Withdrawal(scUID, withdrawalRequestHash);
+                var custody = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.CustodyModelOf(scUID);
                 return Task.FromResult(JsonConvert.SerializeObject(withdrawal == null
-                    ? new { Success = false, Attested = true, Message = "No such withdrawal request is recorded on this vault. If it was just sent, it has not been mined yet.", Withdrawal = (object?)null }
-                    : new { Success = true, Attested = true, Message = "Withdrawal retrieved", Withdrawal = (object?)withdrawal }));
+                    ? new { Success = false, Attested = true, CustodyModel = custody, Message = "No such withdrawal request is recorded on this vault. If it was just sent, it has not been mined yet.", Withdrawal = (object?)null }
+                    : new { Success = true, Attested = true, CustodyModel = custody, Message = "Withdrawal retrieved", Withdrawal = (object?)withdrawal }));
             }
             catch (Exception ex)
             {

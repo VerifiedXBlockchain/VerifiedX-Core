@@ -64,8 +64,13 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BtcVaultView.SelfCustodial, BtcVaultView.KindOf("s3c:2").CustodyModel);
             foreach (var (uid, model) in new[] { ("public:2", BtcVaultView.ValidatorSecured), ("s3c:2", BtcVaultView.SelfCustodial) })
             {
-                var reply = Newtonsoft.Json.Linq.JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetVaultBitcoin(uid));
+                var api = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+                var reply = Newtonsoft.Json.Linq.JObject.Parse(await api.GetVaultBitcoin(uid));
                 Assert.Equal(model, reply["Vault"]!["CustodyModel"]!.ToString());
+                var status = Newtonsoft.Json.Linq.JObject.Parse(await api.GetWithdrawalStatus(uid));
+                Assert.Equal(model, status["CustodyModel"]!.ToString());
+                var pin = Newtonsoft.Json.Linq.JObject.Parse(await api.GetWithdrawalPin(uid, "no-such-request"));
+                Assert.Equal(model, pin["Vault"]!["CustodyModel"]!.ToString());
             }
         }
     }
