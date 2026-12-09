@@ -350,18 +350,40 @@ namespace VerifiedXCore.Services
                 Save(row, db);
             }
 
+            // The queue's head enters, at the pace. An address enters only with a sign of life recent enough that it is not
+            // suspended at the next change point for want of one: a stale entry is passed over and the next one taken. A
+            // returning seat passed over is suspended again from here (it stays in the reference, and its silence counts to
+            // an exit from here); any other stays queued, out of the reference, until a sign of life.
+            var admitWindow = Math.Max(1, Globals.SeatSuspendBlocks - Globals.SeatChangePointBlocks);
+            var joins = JoinsAt(n);
             foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
-                         .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
-                         .Take(JoinsAt(n)).ToList())
+                         .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
             {
+                if (joins == 0) break;
+                if (!HasSignOfLife(row.LastSignOfLifeHeight, height, admitWindow))
+                {
+                    if (row.Returning)
+                    {
+                        row.State = SeatState.Suspended;
+                        row.SuspendedAtHeight = height;
+                        row.Returning = false;
+                        Save(row, db);
+                    }
+                    continue;
+                }
                 row.State = SeatState.Seat;
                 row.EnteredAtHeight = height;
                 row.Returning = false;
                 Save(row, db);
+                joins--;
             }
 
             var members = rows.Where(r => r.State == SeatState.Seat).Select(r => r.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
-            var reference = rows.Count(r => r.State == SeatState.Seat || r.State == SeatState.Suspended || (r.State == SeatState.Queued && r.Returning));
+            // The reference falls only at the pace: by at most LeavesAt(n) a change point from the last set's, whatever took the
+            // seats out (a request served, a suspended seat's exit served at once, a long silence, a bond gone). Exits are still
+            // served at once; only the count the ceremony stop compares against keeps them until their turn. Joins raise it at once.
+            var counted = rows.Count(r => r.State == SeatState.Seat || r.State == SeatState.Suspended || (r.State == SeatState.Queued && r.Returning));
+            var reference = Math.Max(counted, (SetInForceAt(height, db)?.Reference ?? 0) - LeavesAt(n));
             Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.StampHeight });
         }
 
