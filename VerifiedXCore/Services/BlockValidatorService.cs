@@ -590,6 +590,10 @@ namespace VerifiedXCore.Services
         {
             try
             {
+                // The first block applied once synced: what the node holds before it is taken as seen, so the notices tell
+                // only what this block and later ones change.
+                var notices = Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning;
+                if (notices) SeatNotices.PrimeIfNeeded(block.Height - 1);
                 var applied = await StateData.UpdateTreis(block);
                 // Once the block's state is in (the bonds and seats it moved): bonds funded, seats aged, queued or entered,
                 // and the join alarm, on a synced node. Display only; it never throws.

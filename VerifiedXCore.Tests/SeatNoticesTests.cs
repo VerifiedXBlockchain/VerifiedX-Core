@@ -212,11 +212,14 @@ namespace VerifiedXCore.Tests
             var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
             foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
             P(seats);
+            SeatNotices.PrimeIfNeeded(2_050);                                               // as block application does, before the block
+            // The block funds a newcomer, and a heartbeat touches a seat the node held before.
             DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
                 .Upsert(new ValidatorBondRow { Address = "xNewcomer", BondedAtHeight = 1, FundedSinceHeight = 2_051, LastModifiedHeight = 2_051 });
-            var lines = SeatNotices.AfterCommit(2_051);                                     // the node's first look
+            Seat(new ValidatorSeatRow { Address = "xSeat0", State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000, LastSignOfLifeHeight = 2_051, LastModifiedHeight = 2_051 });
+            var lines = SeatNotices.AfterCommit(2_051);
             Assert.Contains(lines, l => l.Contains("Bond funded: xNewcomer"));
-            Assert.DoesNotContain(lines, l => l.Contains("xSeat"));                          // held before: not told
+            Assert.DoesNotContain(lines, l => l.Contains("xSeat"));                          // held before: not told again
             Assert.Contains(lines, l => l.Contains("ALARM") && l.Contains("tenth"));        // raised by this block
         }
 

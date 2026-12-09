@@ -179,31 +179,24 @@ namespace VerifiedXCore.Services
             {
                 lock (Mut)
                 {
-                    // On the first look only what this block wrote is told: the rest is what the node held already.
-                    var bondRows = ValidatorBond.AllRows(db).ToDictionary(b => b.Address, StringComparer.Ordinal);
-                    foreach (var seat in ValidatorSeats.AllRows(db))
-                    {
-                        var bond = bondRows.TryGetValue(seat.Address, out var b) ? b : null;
-                        var now = new Seen(bond?.FundedSinceHeight ?? 0, seat.AgedAtHeight, seat.QueuedAtHeight, seat.EnteredAtHeight);
-                        bondRows.Remove(seat.Address);
-                        Compare(seat.Address, now, lines, tell: _primed || seat.LastModifiedHeight == height || bond?.LastModifiedHeight == height);
-                    }
-                    foreach (var (address, bond) in bondRows)
-                        Compare(address, new Seen(bond.FundedSinceHeight, 0, 0, 0), lines, tell: _primed || bond.LastModifiedHeight == height);
+                    // Not primed before this block (a direct call): what the node holds now is taken as seen.
+                    var tell = _primed;
+                    foreach (var (address, now) in Snapshot(db))
+                        Compare(address, now, lines, tell);
 
                     var alarm = AlarmAt(height, db);
-                    if (alarm.Level != _lastLevel)
+                    if (tell && alarm.Level != _lastLevel)
                         lines.Add(alarm.Level == "none"
                             ? $"[SEATS] The stake waiting to join is back under a tenth of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N})."
                             : $"[SEATS] ALARM: the stake waiting to join is {alarm.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N}): at least a {alarm.Level}.");
-                    _lastLevel = alarm.Level;                                // on the first look: told when it is raised
+                    _lastLevel = alarm.Level;
                     // An operator no longer waiting is back at none, so its next rise is told again; only a rise is told.
                     foreach (var gone in _lastOperatorLevel.Keys.Where(k => !alarm.Operators.Any(o => string.Equals(o.Operator, k, StringComparison.OrdinalIgnoreCase))).ToList())
                         _lastOperatorLevel[gone] = "none";
                     foreach (var op in alarm.Operators)
                     {
                         var was = _lastOperatorLevel.TryGetValue(op.Operator, out var l) ? l : "none";
-                        if (Rank(op.Level) > Rank(was))
+                        if (tell && Rank(op.Level) > Rank(was))
                             lines.Add($"[SEATS] ALARM: operator {op.Operator} has {op.Waiting} waiting to join, {op.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")}: at least a {op.Level} (it holds {op.Seats} seats).");
                         _lastOperatorLevel[op.Operator] = op.Level;
                     }
@@ -218,6 +211,45 @@ namespace VerifiedXCore.Services
                 VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices at block {height}: {ex.Message}", "SeatNotices.AfterCommit()");
             }
             return lines;
+        }
+
+        /// <summary>What the bond and seat rows say now, by address.</summary>
+        private static IEnumerable<(string Address, Seen Now)> Snapshot(LiteDatabase? db)
+        {
+            var bondRows = ValidatorBond.AllRows(db).ToDictionary(b => b.Address, b => b.FundedSinceHeight, StringComparer.Ordinal);
+            foreach (var seat in ValidatorSeats.AllRows(db))
+            {
+                var funded = bondRows.TryGetValue(seat.Address, out var f) ? f : 0;
+                bondRows.Remove(seat.Address);
+                yield return (seat.Address, new Seen(funded, seat.AgedAtHeight, seat.QueuedAtHeight, seat.EnteredAtHeight));
+            }
+            foreach (var (address, funded) in bondRows)
+                yield return (address, new Seen(funded, 0, 0, 0));
+        }
+
+        /// <summary>
+        /// Before the first block a synced node applies (BlockValidatorService.ApplyStateAsync): what it holds then, and the
+        /// alarm's levels then, are taken as seen, so that block's notices are told and nothing older is.
+        /// </summary>
+        public static void PrimeIfNeeded(long tip, LiteDatabase? db = null)
+        {
+            if (_primed) return;
+            try
+            {
+                lock (Mut)
+                {
+                    if (_primed) return;
+                    foreach (var (address, now) in Snapshot(db).ToList()) _seen[address] = now;
+                    var alarm = AlarmAt(tip, db);
+                    _lastLevel = alarm.Level;
+                    foreach (var op in alarm.Operators) _lastOperatorLevel[op.Operator] = op.Level;
+                    _primed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices before block {tip + 1}: {ex.Message}", "SeatNotices.PrimeIfNeeded()");
+            }
         }
 
         private static void Compare(string address, Seen now, List<string> lines, bool tell)
