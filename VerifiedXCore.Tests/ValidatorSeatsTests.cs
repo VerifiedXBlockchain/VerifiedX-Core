@@ -543,6 +543,135 @@ namespace VerifiedXCore.Tests
             await Apply(950, _old.Skip(5).Take(3).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT)).ToArray());
             await Apply(1_000, Heartbeats(_old.Take(5)));
             Assert.All(_old.Skip(5).Take(3), v => Assert.Equal(1_000, ValidatorBond.Row(v.Address)!.ExitHeight));
+
+            // Served at once, but the reference falls only at the pace (one a change point at this size): an exit after a
+            // silence does not take the seats round the ceremony stop.
+            Assert.Equal(7, ValidatorSeats.SetAt(1_000)!.Reference);
+            Assert.True(ValidatorSeats.CeremoniesStoppedAt(1_001));
+            await Apply(1_050, Heartbeats(_old.Take(5)));
+            await Apply(1_100);
+            Assert.Equal(6, ValidatorSeats.SetAt(1_100)!.Reference);
+            Assert.True(ValidatorSeats.CeremoniesStoppedAt(1_101));
+            await Apply(1_200);
+            Assert.Equal(5, ValidatorSeats.SetAt(1_200)!.Reference);
+            Assert.False(ValidatorSeats.CeremoniesStoppedAt(1_201));
+        }
+
+        /// <summary>
+        /// Once the pace's joins are taken, a stale returning seat further back in the queue is still suspended again at that
+        /// change point, not left queued until it reaches the head.
+        /// </summary>
+        [Fact]
+        public async Task AStaleReturningSeatBehindTheJoins_IsSuspendedAgainAtOnce()
+        {
+            await EightSeats();
+            await Apply(850, Heartbeats(_old.Take(4)));
+            await Apply(900);                                         // _old[4.._7] suspended
+            await Apply(950, Heartbeats(_old.Take(8)));
+            await Apply(1_000);                                       // all four back in the queue; one enters
+            await Apply(1_050, Heartbeats(_old.Take(4)));
+            await Apply(1_100);                                       // a second enters
+            var waiting = _old.Skip(4).Take(4).Select(v => ValidatorSeats.Row(v.Address)!).Where(r => r.State == SeatState.Queued)
+                .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList();
+            Assert.Equal(2, waiting.Count);
+            var (head, behind) = (_old.Single(v => v.Address == waiting[0].Address), waiting[1].Address);
+            await Apply(1_150, Heartbeats(_old.Take(4).Append(head)));
+            await Apply(1_200);                                       // the head enters; the one behind is 250 blocks stale
+            Assert.Equal(SeatState.Seat, ValidatorSeats.Row(head.Address)!.State);
+            Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(behind)!.State);
+            Assert.Equal(1_200, ValidatorSeats.Row(behind)!.SuspendedAtHeight);
+        }
+
+        /// <summary>
+        /// A seat that joins while exits still wait their turn in the reference raises it: the join is counted at once and
+        /// only the pace's one exit leaves, so the ceremony stop holds as it would without the join.
+        /// </summary>
+        [Fact]
+        public async Task AJoin_WhileExitsWaitTheirTurn_DoesNotLowerTheReference()
+        {
+            Globals.SeatLeaveWindowBlocks = 100;
+            await EightSeats();
+            await Apply(850, Heartbeats(_old.Take(5)));
+            await Apply(900);                                         // _old[5.._7] suspended
+            await Apply(950, _old.Skip(5).Take(3).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT))
+                .Concat(Heartbeats(_old.Take(5))).Concat(_late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))).ToArray());
+            await Apply(1_000);                                       // the exits served; the late validator queues and enters
+            Assert.Contains(_late[0].Address, Members(1_000));
+            Assert.Equal(6, Members(1_000).Count);
+            Assert.Equal(8, ValidatorSeats.SetAt(1_000)!.Reference);   // 8 less one exit, plus the join
+            Assert.True(ValidatorSeats.CeremoniesStoppedAt(1_001));
+        }
+
+        /// <summary>
+        /// Seats that leave all at once by any path (here a long silence, the bond kept) leave the reference one a change point
+        /// at this size, not together.
+        /// </summary>
+        [Fact]
+        public async Task SeatsSilentPastTheExitTimeTogether_LeaveTheReferenceAtThePace()
+        {
+            await EightSeats();
+            await Apply(850, Heartbeats(_old.Take(5)));
+            await Apply(900);                                         // _old[5.._7] suspended
+            await Apply(1_000, Heartbeats(_old.Take(5)));
+            await Apply(1_050, Heartbeats(_old.Take(5)));
+            await Apply(1_100);                                       // silent 200 past their suspension: out
+            Assert.All(_old.Skip(5).Take(3), v => Assert.Equal(SeatState.Out, ValidatorSeats.Row(v.Address)!.State));
+            Assert.Equal(7, ValidatorSeats.SetAt(1_100)!.Reference);
+            await Apply(1_200, Heartbeats(_old.Take(5)));
+            Assert.Equal(6, ValidatorSeats.SetAt(1_200)!.Reference);
+        }
+
+        /// <summary>
+        /// A queued validator enters only with a sign of life recent enough that the next change point would not suspend it:
+        /// a stale one is passed over (and the next in the queue taken), and enters once it shows life again.
+        /// </summary>
+        [Fact]
+        public async Task AStaleQueuedValidator_IsPassedOver_AndEntersOnASignOfLife()
+        {
+            await EightSeats();
+            Globals.SeatSuspendBlocks = 250;                          // admitted with a sign of life at most 150 blocks old
+            await Apply(640, _late.Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).Concat(Heartbeats(_old.Take(8))).ToArray());
+            await Apply(700);
+            var ordered = _late.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            Assert.Contains(ordered[0], Members(700));
+            await Apply(800);                                         // its sign of life is 160 blocks old
+            Assert.DoesNotContain(ordered[1], Members(800));
+            Assert.Equal(SeatState.Queued, ValidatorSeats.Row(ordered[1])!.State);
+            Assert.Equal(9, ValidatorSeats.SetAt(800)!.Reference);    // a queued join is not in the reference
+            await Apply(850, Heartbeats(_old.Take(8)).Concat(_late.Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))).ToArray());
+            await Apply(900);
+            Assert.Contains(ordered[1], Members(900));
+        }
+
+        /// <summary>
+        /// A returning seat that goes silent again while it waits in the queue is not admitted: it is suspended again from
+        /// that change point, stays there (it does not go back to the queue on its old sign of life), and its silence counts
+        /// to an exit from there.
+        /// </summary>
+        [Fact]
+        public async Task AStaleReturningSeat_IsSuspendedAgain_NotAdmitted()
+        {
+            await EightSeats();
+            await Apply(850, Heartbeats(_old.Take(5)));
+            await Apply(900);                                         // _old[5.._7] suspended
+            await Apply(950, Heartbeats(_old.Take(8)));
+            await Apply(1_000);                                       // all three return to the queue; one enters
+            await Apply(1_050, Heartbeats(_old.Take(5)));
+            await Apply(1_100);                                       // the second enters (its sign of life is 150 old)
+            var returning = _old.Skip(5).Take(3).Select(v => ValidatorSeats.Row(v.Address)!)
+                .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList();
+            Assert.Equal(SeatState.Seat, returning[0].State);
+            Assert.Equal(SeatState.Seat, returning[1].State);
+            Assert.Equal(SeatState.Queued, returning[2].State);
+            await Apply(1_150, Heartbeats(_old.Take(5)));
+            await Apply(1_200);                                       // the third's sign of life is 250 old: not admitted
+            var third = ValidatorSeats.Row(returning[2].Address)!;
+            Assert.Equal(SeatState.Suspended, third.State);
+            Assert.Equal(1_200, third.SuspendedAtHeight);
+            Assert.Equal(8, ValidatorSeats.SetAt(1_200)!.Reference);  // still counted: a suspension does not lower it
+            await Apply(1_250, Heartbeats(_old.Take(5)));
+            await Apply(1_300);
+            Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(returning[2].Address)!.State);
         }
 
         [Fact]
