@@ -260,6 +260,9 @@ namespace VerifiedXCore.Services
                 {
                     var row = Row(tx.FromAddress, db);
                     if (row == null || row.ExitHeight != 0) return;
+                    // A request already open (a second exit in the block that opened it) changes nothing: the first is
+                    // served at the pace, and this one must not record an exit of its own.
+                    if (ValidatorSeats.Active(height) && ValidatorSeats.Row(tx.FromAddress, db)?.LeaveRequestedAtHeight > 0) return;
                     // A seat's exit is a request to leave P, served at the pace: the exit is recorded at its exit point.
                     if (ValidatorSeats.TakesExitAsRequest(tx.FromAddress, height, db))
                     {

@@ -577,6 +577,56 @@ namespace VerifiedXCore.Tests
             Assert.Equal(650, ValidatorBond.Row(_late[0].Address)!.ExitHeight);
         }
 
+        /// <summary>Two exits from one seat in one block: the first opens the request, the second changes nothing.</summary>
+        [Fact]
+        public async Task TwoExitsInOneBlock_OpenOneRequest_AndRecordNoExitOfTheirOwn()
+        {
+            Globals.SeatLeaveWindowBlocks = 100;
+            await EightSeats();
+            var v = _old[0];
+            await Apply(650, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT), LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            Assert.Equal(0, ValidatorBond.Row(v.Address)!.ExitHeight);
+            Assert.Equal(650, ValidatorSeats.Row(v.Address)!.LeaveRequestedAtHeight);
+            await Apply(700, Heartbeats(_old.Take(8)));
+            Assert.Equal(700, ValidatorBond.Row(v.Address)!.ExitHeight);
+        }
+
+        /// <summary>A suspended seat's exit request is served even at the change point where its long silence would end it.</summary>
+        [Fact]
+        public async Task ASuspendedSeatsRequest_IsServedEvenWhenItsSilenceRunsOutAtTheSameChangePoint()
+        {
+            await EightSeats();                                      // suspend after 300, an exit 200 after that
+            var silent = _old[7];
+            await Apply(850, Heartbeats(_old.Take(7)));
+            await Apply(900);                                         // suspended at 900; its silence runs out at 1,100
+            await Apply(1_050, Heartbeats(_old.Take(7)).Append(LifecycleTx(silent, TransactionType.VBTC_V2_VALIDATOR_EXIT)).ToArray());
+            await Apply(1_000 + 100);
+            Assert.Equal(1_100, ValidatorBond.Row(silent.Address)!.ExitHeight);   // the mined exit starts its wait
+            Assert.Equal(1_100, ValidatorSeats.Row(silent.Address)!.ExitPointHeight);
+        }
+
+        /// <summary>A queued validator that declares S3C and public again between change points queues anew, aged from its return.</summary>
+        [Fact]
+        public async Task AQueuedValidatorThatTurnsS3CAndBack_QueuesAgain_AgedFromItsReturn()
+        {
+            await BondEveryone();
+            long h = 560;
+            foreach (var v in _old.Take(8)) Mine(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, h++);
+            await Apply(Seats);
+            await Apply(650, _late.Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+            await Apply(700);                                         // both late validators queued; one enters
+            var waiting = _late.Single(v => ValidatorSeats.Row(v.Address)!.State == SeatState.Queued);
+            await Apply(720, LifecycleTx(waiting, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, isS3C: true));
+            await Apply(740, LifecycleTx(waiting, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, isS3C: false));
+            Assert.Equal(SeatState.Out, ValidatorSeats.Row(waiting.Address)!.State);
+            await Apply(800);
+            Assert.DoesNotContain(waiting.Address, Members(800));    // public again at 740: aged for a seat from 1,040
+            await Apply(1_000, LifecycleTx(waiting, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+            Assert.DoesNotContain(waiting.Address, Members(1_000));
+            await Apply(1_100);
+            Assert.Contains(waiting.Address, Members(1_100));
+        }
+
         [Fact]
         public void OnTheRealClock_AtMostAHundredthOfTheSeats_LeaveByRequestADay()
         {

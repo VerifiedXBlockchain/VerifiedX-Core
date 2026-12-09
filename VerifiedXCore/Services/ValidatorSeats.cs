@@ -311,7 +311,7 @@ namespace VerifiedXCore.Services
                             row.Returning = true;
                             Save(row, db);
                         }
-                        else if (row.State == SeatState.Suspended && height - row.SuspendedAtHeight >= Globals.SeatSuspendedExitBlocks)
+                        else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0 && height - row.SuspendedAtHeight >= Globals.SeatSuspendedExitBlocks)
                         {
                             // Silent this long after its suspension: treated as an exit, and only now off the reference.
                             row.State = SeatState.Out;
@@ -392,6 +392,12 @@ namespace VerifiedXCore.Services
             {
                 row.IsS3C = isS3C.Value;                               // present only, as the registry reads it
                 if (!row.IsS3C) row.PublicSinceHeight = height;        // public again: its age for a seat starts again
+                if (row.State == SeatState.Queued)
+                {
+                    // Its place in the queue was for the status it had: it queues again, aged anew, if it qualifies.
+                    row.State = SeatState.Out;
+                    row.Returning = false;
+                }
                 Save(row, db);
             }
         }
