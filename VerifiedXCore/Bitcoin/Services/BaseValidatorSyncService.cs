@@ -238,8 +238,19 @@ namespace VerifiedXCore.Bitcoin.Services
             var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1);
             if (target == null) return (null, "No seats are kept");
             var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators);
-            if (!add.SequenceEqual(change.Add, StringComparer.Ordinal) || !remove.SequenceEqual(change.Remove, StringComparer.Ordinal))
+            if (!remove.SequenceEqual(change.Remove, StringComparer.Ordinal) || !InPlanOrder(add, change.Add))
                 return (null, "Not the change this node computes for the seats' change point");
+            // An addition that does not sign its own seat must not hold the change back. A member collecting signatures may
+            // leave it out: then this node first asks each one left out itself, and refuses if any signs (as for V5 ADD). A
+            // change of the removals alone it signs without that: removals never wait on additions, and the additions are
+            // proposed again once it is carried out.
+            if (add.Length < change.Add.Count)
+            {
+                if (!RequestedByMember(req, view)) return (null, PartOfTheAdditionsReason);
+                if (add.Length > 0 && await LeftOutRefusalAsync("CHANGE", change.Add, add, remove, changePoint, view,
+                        VbtcbTypedData.ProposeValidatorChangeDigest(change.Add, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress)) is { } leftOutSigns)
+                    return (null, leftOutSigns);
+            }
             var myBase = (ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress) ?? "").ToLowerInvariant();
             if (!view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase) && !add.Contains(myBase))
                 return (null, "Only a validator on the contract, or one being added, signs a change");
@@ -552,7 +563,13 @@ namespace VerifiedXCore.Bitcoin.Services
             PruneLeftOutAnswers(epoch, now);
             if (leftOut.FirstOrDefault(c => _leftOutAnswers.TryGetValue(Key(c), out var known) && known.Signs) is { } signedBefore)
                 return $"{LeftOutSignsReason}: {signedBefore}";
-            var ipOf = AddressesOf(view, epoch, Globals.LastBlock?.Height ?? -1);
+            var tip = Globals.LastBlock?.Height ?? -1;
+            var ipOf = AddressesOf(view, epoch, tip);
+            // A seat joining the V6 list is asked where its latest registration or heartbeat says.
+            if (VbtcbTypedData.ExpectedVersion(tip + 1) == VbtcbTypedData.MessageVersionV6)
+                foreach (var (_, c) in BaseSignerSetPolicy.SeatContactsV6(tip))
+                    if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey).ToLowerInvariant() is { Length: > 0 } b && !string.IsNullOrEmpty(c.IPAddress))
+                        ipOf.TryAdd(b, c.IPAddress);
             var ask = leftOut.Where(c => !(_leftOutAnswers.TryGetValue(Key(c), out var known) && now - known.At < TimeSpan.FromMinutes(1)) && ipOf.ContainsKey(c)).ToList();
             var fullList = full.ToArray();
             // Every candidate asked is waited for, to the deadline: a check cut short because another signed first would
@@ -732,33 +749,52 @@ namespace VerifiedXCore.Bitcoin.Services
             var add = change.Add.ToArray();
             var remove = change.Remove.ToArray();
             var nonce = view.AdminNonce.ToString();
-            var digest = VbtcbTypedData.ProposeValidatorChangeDigest(add, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
             var ipOf = AddressesOf(view, changePoint, tip);
             // An added seat is asked where its latest registration or heartbeat says, over the window its key was found in.
             foreach (var (_, c) in BaseSignerSetPolicy.SeatContactsV6(tip))
                 if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey).ToLowerInvariant() is { Length: > 0 } b && !string.IsNullOrEmpty(c.IPAddress))
                     ipOf.TryAdd(b, c.IPAddress);
 
-            // Each added validator signs the same change itself; one that does not answer waits for the next change point.
+            // Each added validator signs the same change itself. One that does not answer is left out and the others are asked
+            // again over the shorter list (what they signed was the longer one's digest); it waits for a later change point.
             var own = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (a, sig) in await AskEachAsync(add.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "CHANGE", add, changePoint, nonce, digest, m, remove, ct)))
-                own[a] = sig;
-            if (add.Any(a => !own.ContainsKey(a)))
+            var allSigned = add.Length == 0;
+            for (var round = 0; round < 3 && add.Length > 0 && !allSigned; round++)
             {
-                LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {own.Count} of {add.Length} new validators signed their own seat.", "BaseValidatorSyncService");
+                own.Clear();
+                var list = add;
+                var roundDigest = VbtcbTypedData.ProposeValidatorChangeDigest(list, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
+                foreach (var (a, sig) in await AskEachAsync(list.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "CHANGE", list, changePoint, nonce, roundDigest, m, remove, ct)))
+                    own[a] = sig;
+                allSigned = own.Count == list.Length;
+                if (!allSigned) add = list.Where(own.ContainsKey).ToArray();
+            }
+            if (!allSigned) add = Array.Empty<string>();
+            if (add.Length < change.Add.Count)
+                LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {add.Length} of {change.Add.Count} new validators signed their own seat; the others wait.", "BaseValidatorSyncService");
+
+            // The change as it stands, then (when the signers refuse to leave additions out) the removals alone: a removal
+            // never waits on an addition.
+            var tries = new List<string[]> { add };
+            if (add.Length > 0 && add.Length < change.Add.Count && remove.Length > 0) tries.Add(Array.Empty<string>());
+            foreach (var adding in tries)
+            {
+                if (adding.Length + remove.Length == 0) continue;
+                if (view.Validators.Count - remove.Length + adding.Length < BaseSignerSetPolicy.MinValidators) continue;
+                var digest = VbtcbTypedData.ProposeValidatorChangeDigest(adding, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
+                var memberSigs = await CollectAsync("CHANGE", adding, changePoint, nonce, members, ipOf, myBase, view, digest, remove);
+                if (!UserBridgeMintService.Enough(view, view.RequiredMintSignatures, memberSigs.Keys))
+                {
+                    LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint} ({adding.Length} added, {remove.Length} removed): {view.Validators.Count(memberSigs.ContainsKey)}/{view.RequiredMintSignatures} validator signatures.", "BaseValidatorSyncService");
+                    continue;
+                }
+                await SubmitAsync("proposeValidatorChange", new object[]
+                {
+                    adding.ToList(), remove.ToList(), new System.Numerics.BigInteger(changePoint),
+                    BaseMintV6.InSignerOrder(memberSigs).Select(HexBytes).ToList(), adding.Select(a => HexBytes(own[a])).ToList(),
+                }, BaseBridgeService.CONTRACT_ABI_V6);
                 return;
             }
-            var memberSigs = await CollectAsync("CHANGE", add, changePoint, nonce, members, ipOf, myBase, view, digest, remove);
-            if (!UserBridgeMintService.Enough(view, view.RequiredMintSignatures, memberSigs.Keys))
-            {
-                LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {view.Validators.Count(memberSigs.ContainsKey)}/{view.RequiredMintSignatures} validator signatures.", "BaseValidatorSyncService");
-                return;
-            }
-            await SubmitAsync("proposeValidatorChange", new object[]
-            {
-                add.ToList(), remove.ToList(), new System.Numerics.BigInteger(changePoint),
-                BaseMintV6.InSignerOrder(memberSigs).Select(HexBytes).ToList(), add.Select(a => HexBytes(own[a])).ToList(),
-            }, BaseBridgeService.CONTRACT_ABI_V6);
         }
 
         /// <summary>
