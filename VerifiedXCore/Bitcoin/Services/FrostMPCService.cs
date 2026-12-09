@@ -336,7 +336,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 run.Attempts = attempt;
                 var auth = preSignedAuths is { Count: > 0 } ? preSignedAuths[attempt - 1] : null;
-                var contractUid = attempt == 1 ? ceremonyId : (newContractUid?.Invoke() ?? FrostDkgAttestation.NewContractUid());
+                // A rerun runs under a fresh UID: the one a web wallet's owner delegated for it (TM-K1), else a new one.
+                var contractUid = attempt == 1 ? ceremonyId : (auth?.ContractUid ?? newContractUid?.Invoke() ?? FrostDkgAttestation.NewContractUid());
                 var sessionId = !string.IsNullOrEmpty(auth?.SessionId) ? auth!.SessionId : FrostDkgLeaderAuth.NewSessionId(leaderAddress);
                 LogUtility.Log($"[FROST MPC] DKG attempt {attempt}/{attempts}. Ceremony: {ceremonyId}, Contract: {contractUid}, Session: {sessionId}, " +
                     $"Validators: {participants.Count}, Threshold: {threshold}%, PreSigned: {auth != null}", "FrostMPCService.CoordinateDKGCeremony");
@@ -622,10 +623,24 @@ namespace VerifiedXCore.Bitcoin.Services
                 RequiredThreshold = threshold,
                 RekeyOf = rekeyOf,
             };
-            // A leader whose key is here signs the whole start; its Round 2 set and share batch are then signed too, and
-            // validators take that session's content from it only (a web wallet's pre-signed start cannot).
+            // From Globals.CeremonyStartSignedHeight the start names its network, and a web wallet's start names the
+            // coordinator key its owner delegated to (TM-K1); both are in the hash the start is signed over.
+            if (FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1))
+            {
+                startRequest.Network = VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName;
+                if (preSignedAuth?.Coordinator != null)
+                {
+                    startRequest.CoordinatorAddress = preSignedAuth.Coordinator.Address;
+                    startRequest.DelegationSignature = preSignedAuth.DelegationSignature;
+                }
+            }
+            // A leader whose key is here signs the whole start, and a web wallet's delegated coordinator does in its owner's
+            // place; its Round 2 set and share batch are then signed too, and validators take that session's content from
+            // it only. (Below the height a web wallet's pre-signed start is signed by nothing more.)
             if (preSignedAuth == null)
                 startRequest.BodySignature = VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(startRequest)));
+            else if (startRequest.CoordinatorAddress != null)
+                startRequest.BodySignature = preSignedAuth.Coordinator!.Sign(FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(startRequest)));
             if (attempt != null) attempt.StartBodyHash = FrostDkgLeaderAuth.StartBodyHash(startRequest);
 
             var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
@@ -747,9 +762,11 @@ namespace VerifiedXCore.Bitcoin.Services
             // Step 1: Send all Round 1 commitments to each validator in parallel and collect their generated Round 2 shares.
             // Uses _ceremonyHttpClient (90s timeout) because FROST crypto with many participants is computationally heavy.
             var commitmentPayload = JsonConvert.SerializeObject(commitments);
-            var leaderSigns = preSignedAuth == null;
-            var round2Signature = leaderSigns
-                ? VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDkgLeaderAuth.ContentMessage("ROUND2", sessionId, commitmentPayload)) : null;
+            // The leader's key here, or the coordinator a web wallet's owner delegated to (TM-K1), signs each round message.
+            string? SignContent(string message) => preSignedAuth == null
+                ? VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, message)
+                : FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1) ? preSignedAuth.Coordinator?.Sign(message) : null;
+            var round2Signature = SignContent(FrostDkgLeaderAuth.ContentMessage("ROUND2", sessionId, commitmentPayload));
             var allGeneratedShares = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var generationFailures = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
 
@@ -851,8 +868,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         Recipient = validator.ValidatorAddress,
                         AllGeneratedShares = sharesByRecipient[validator.ValidatorAddress]
                     });
-                    var sharesSignature = leaderSigns
-                        ? VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDkgLeaderAuth.ContentMessage("SHARES", sessionId, redistributePayload)) : null;
+                    var sharesSignature = SignContent(FrostDkgLeaderAuth.ContentMessage("SHARES", sessionId, redistributePayload));
                     var response = await SendRetryingBusy(_ceremonyHttpClient, () =>
                     {
                         var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(redistributePayload, Encoding.UTF8, "application/json") };
