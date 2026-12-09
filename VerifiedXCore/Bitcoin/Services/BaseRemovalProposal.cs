@@ -72,6 +72,23 @@ namespace VerifiedXCore.Bitcoin.Services
             public BigInteger AdminNonce { get; set; }
         }
 
+        /// <summary>vBTCb.sol V6 RemovalProposed: V6 has no casters, so its event names validators only.</summary>
+        [Event("RemovalProposed")]
+        public class RemovalProposedV6EventDTO : IEventDTO
+        {
+            [Parameter("address[]", "validators", 1, false)]
+            public List<string> Validators { get; set; } = new();
+
+            [Parameter("uint256", "vfxBlockHeight", 2, false)]
+            public BigInteger VfxBlockHeight { get; set; }
+
+            [Parameter("uint256", "eta", 3, false)]
+            public BigInteger Eta { get; set; }
+
+            [Parameter("uint256", "adminNonce", 4, false)]
+            public BigInteger AdminNonce { get; set; }
+        }
+
         private const string UPGRADE_DELAY_ABI = @"[
             {""inputs"":[],""name"":""upgradeDelay"",""outputs"":[{""internalType"":""uint256"",""name"":"""",""type"":""uint256""}],""stateMutability"":""view"",""type"":""function""}
         ]";
@@ -220,17 +237,25 @@ namespace VerifiedXCore.Bitcoin.Services
             async Task<BigInteger> TimeOf(BigInteger number) =>
                 (await web3.Eth.Blocks.GetBlockWithTransactionsHashesByNumber.SendRequestAsync(new BlockParameter(new HexBigInteger(number)))
                     ?? throw new InvalidOperationException($"the provider gave no block {number}")).Timestamp.Value;
+            // The V6 contract's event has no casters, so it is another event to the log filter (another topic).
+            var v6 = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == VbtcbTypedData.MessageVersionV6;
             var proposed = web3.Eth.GetEvent<RemovalProposedEventDTO>(contract);
+            var proposedV6 = web3.Eth.GetEvent<RemovalProposedV6EventDTO>(contract);
             // The last event in these blocks, by block and place in it, that carries what the contract shows of the pending removal.
             async Task<Sighting?> EventIn(BigInteger from, BigInteger to)
             {
-                var logs = await proposed.GetAllChangesAsync(proposed.CreateFilterInput(new BlockParameter(new HexBigInteger(from)), new BlockParameter(new HexBigInteger(to))));
+                var (f, t) = (new BlockParameter(new HexBigInteger(from)), new BlockParameter(new HexBigInteger(to)));
+                var logs = v6
+                    ? (await proposedV6.GetAllChangesAsync(proposedV6.CreateFilterInput(f, t))).Select(l =>
+                        (l.Log, l.Event.Eta, l.Event.VfxBlockHeight, l.Event.Validators, Casters: new List<string>(), l.Event.AdminNonce))
+                    : (await proposed.GetAllChangesAsync(proposed.CreateFilterInput(f, t))).Select(l =>
+                        (l.Log, l.Event.Eta, l.Event.VfxBlockHeight, l.Event.Validators, l.Event.Casters, l.Event.AdminNonce));
                 var last = logs
-                    .Where(l => l.Event.Eta == eta && pending.VfxBlockHeight == l.Event.VfxBlockHeight
-                        && Lower(l.Event.Validators).SequenceEqual(validators) && Lower(l.Event.Casters).SequenceEqual(casters))
+                    .Where(l => l.Eta == eta && pending.VfxBlockHeight == l.VfxBlockHeight
+                        && Lower(l.Validators).SequenceEqual(validators) && Lower(l.Casters).SequenceEqual(casters))
                     .OrderByDescending(l => l.Log.BlockNumber.Value).ThenByDescending(l => l.Log.LogIndex.Value)
                     .FirstOrDefault();
-                return last == null ? null : new Sighting(last.Log.BlockNumber.Value, last.Log.LogIndex.Value, last.Event.AdminNonce);
+                return last.Log == null ? null : new Sighting(last.Log.BlockNumber.Value, last.Log.LogIndex.Value, last.AdminNonce);
             }
             var pages = PagesPerAttempt;
 

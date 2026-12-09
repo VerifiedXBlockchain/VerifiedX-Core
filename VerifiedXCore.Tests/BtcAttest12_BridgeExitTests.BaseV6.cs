@@ -219,6 +219,20 @@ namespace VerifiedXCore.Tests
                 var veto = Assert.Single(sent);
                 Assert.Equal("cancelPendingKinds", veto.Function);
                 Assert.Equal(new System.Numerics.BigInteger(VbtcbTypedData.PendingRemoval), veto.Args[0]);
+
+                // The same removal, signed by this node's operator as a V6 proposal naming that seat as not signing on Base:
+                // the node does not veto what its operator approved.
+                var removed = new[] { Base(Signers[1]), outsider };
+                var signed = VbtcbTypedData.ProposeRemovalDigestV6(removed, 1_234, 2, BaseBridgeService.BaseChainId, contract);
+                VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.Save(contract, signed, 2, new[] { Base(Signers[1]) },
+                    new BaseBridgeService.PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0));
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(removed, Array.Empty<string>(), 1_001, 1_234) { Nonce = 3 });
+                BaseValidatorSyncService.PendingCache = null;
+                sent.Clear();
+                Assert.Contains("No pending removal names a seat", (await BaseValidatorSyncService.AuthorizeAsync(Cancel())).Reason);
+                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                Assert.Empty(sent);
             }
             finally
             {
