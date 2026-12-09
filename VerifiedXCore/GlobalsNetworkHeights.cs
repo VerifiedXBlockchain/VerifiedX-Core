@@ -124,6 +124,12 @@ namespace VerifiedXCore
             Globals.BtcNameSignerOwnsAddressHeight = Globals.IsTestNet ? Globals.LedgerRulesBatchTestnetHeight : Globals.BtcNameSignerOwnsAddressHeight;
             Globals.ValidatorBondHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight - 1 : Globals.ValidatorBondHeight;
             Globals.ValidatorBondGrandfatherHeight = Globals.IsTestNet ? Globals.BitcoinAttestationObserveTestnetHeight : Globals.ValidatorBondGrandfatherHeight;
+            Globals.SeatPopulationHeight = Globals.IsTestNet ? Globals.SeatPopulationTestnetHeight : Globals.SeatPopulationHeight;
+            Globals.SeatRolesHeight = Globals.IsTestNet ? Globals.SeatRolesTestnetHeight : Globals.SeatRolesHeight;
+            Globals.CeremonyStartSignedHeight = Globals.IsTestNet ? Globals.CeremonyStartSignedTestnetHeight : Globals.CeremonyStartSignedHeight;
+            Globals.SlashableMessageV2Height = Globals.IsTestNet ? Globals.SlashableMessageV2TestnetHeight : Globals.SlashableMessageV2Height;
+            Globals.EvidenceRecordHeight = Globals.IsTestNet ? Globals.EvidenceRecordTestnetHeight : Globals.EvidenceRecordHeight;
+            Globals.BaseBridgeV6Height = Globals.IsTestNet ? Globals.BaseBridgeV6TestnetHeight : Globals.BaseBridgeV6Height;
             Globals.SaleStartBidRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.SaleStartBidRulesHeight;
             Globals.SalePaymentSharesHeight = Globals.IsTestNet ? Globals.SalePaymentSharesTestnetHeight : Globals.SalePaymentSharesHeight;
             Globals.BridgeVoteOncePerCasterHeight = Globals.IsTestNet ? Globals.BridgeVoteOncePerCasterTestnetHeight : Globals.BridgeVoteOncePerCasterHeight;
@@ -156,6 +162,11 @@ namespace VerifiedXCore
             // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
             // never before the first, on any network.
             Globals.VaultShortfallSharedFromStartHeight = Math.Max(Globals.VaultShortfallSharedFromStartHeight, Globals.ExitPartRefundHeight);
+            // The roles read the seats only once the seats are kept, evidence names messages only in the form that names
+            // the chain, and the Base list is the seats only once the roles read them: on any network.
+            Globals.SeatRolesHeight = Math.Max(Globals.SeatRolesHeight, Globals.SeatPopulationHeight);
+            Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height);
+            Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
         }
 
         /// <summary>
@@ -250,6 +261,18 @@ namespace VerifiedXCore
         /// if the devnet is near it before the rollout.
         /// </summary>
         public const long CustomTestNetExitPartUnpaidRefundHeight = 72_000;
+
+        /// <summary>
+        /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
+        /// it). Unset: each is given a block above Marigold's tip on the day its rule is released there, as the groups
+        /// above were.
+        /// </summary>
+        public const long CustomTestNetSeatPopulationHeight = long.MaxValue;
+        public const long CustomTestNetSeatRolesHeight = long.MaxValue;
+        public const long CustomTestNetCeremonyStartSignedHeight = long.MaxValue;
+        public const long CustomTestNetSlashableMessageV2Height = long.MaxValue;
+        public const long CustomTestNetEvidenceRecordHeight = long.MaxValue;
+        public const long CustomTestNetBaseBridgeV6Height = long.MaxValue;
 
         /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
@@ -360,6 +383,12 @@ namespace VerifiedXCore
             Globals.BaseCasterCatchUpHeight = CustomTestNetBaseCasterCatchUpHeight;
             Globals.MembershipChainHeight = CustomTestNetMembershipChainHeight;
             Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;
+            Globals.SeatPopulationHeight = CustomTestNetSeatPopulationHeight;
+            Globals.SeatRolesHeight = CustomTestNetSeatRolesHeight;
+            Globals.CeremonyStartSignedHeight = CustomTestNetCeremonyStartSignedHeight;
+            Globals.SlashableMessageV2Height = CustomTestNetSlashableMessageV2Height;
+            Globals.EvidenceRecordHeight = CustomTestNetEvidenceRecordHeight;
+            Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
         }
     }
 }
