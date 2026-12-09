@@ -590,7 +590,12 @@ namespace VerifiedXCore.Services
         {
             try
             {
-                return await StateData.UpdateTreis(block);
+                var applied = await StateData.UpdateTreis(block);
+                // Once the block's state is in (the bonds and seats it moved): bonds funded, seats aged, queued or entered,
+                // and the join alarm, on a synced node. Display only; it never throws.
+                if (applied && Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning)
+                    SeatNotices.AfterCommit(block.Height);
+                return applied;
             }
             catch (Exception ex)
             {

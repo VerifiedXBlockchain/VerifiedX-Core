@@ -51,6 +51,8 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The level the waiting stake reaches against N: a half, a third, a tenth, or none.</summary>
+        private static int Rank(string level) => level switch { "half" => 3, "third" => 2, "tenth" => 1, _ => 0 };
+
         public static string LevelOf(int waiting, int n) =>
             n <= 0 || waiting <= 0 ? "none" : waiting * 2 >= n ? "half" : waiting * 3 >= n ? "third" : waiting * 10 >= n ? "tenth" : "none";
 
@@ -70,9 +72,12 @@ namespace VerifiedXCore.Services
                 if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address));
                 if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address));
             }
-            return events.Where(e => e.Height > sinceHeight && e.Height <= tip).Distinct()
-                .OrderBy(e => e.Height).ThenBy(e => e.Kind, StringComparer.Ordinal).ThenBy(e => e.Address, StringComparer.Ordinal)
-                .Take(Math.Max(0, max)).ToList();
+            var ordered = events.Where(e => e.Height > sinceHeight && e.Height <= tip).Distinct()
+                .OrderBy(e => e.Height).ThenBy(e => e.Kind, StringComparer.Ordinal).ThenBy(e => e.Address, StringComparer.Ordinal).ToList();
+            if (ordered.Count <= Math.Max(0, max)) return ordered;
+            // Whole heights only: the cursor is a height, so a height cut in two could never be read to its end.
+            var lastHeight = ordered[Math.Max(0, max - 1)].Height;
+            return ordered.TakeWhile(e => e.Height <= lastHeight).ToList();
         }
 
         /// <summary>The alarm at the tip: the stake waiting to join against P in force for the next block, or the eligible set before P.</summary>
@@ -82,7 +87,11 @@ namespace VerifiedXCore.Services
             var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight > 0 && ValidatorBond.Holds(b, next)).Select(b => b.Address).ToList();
             var set = ValidatorSeats.SetInForceAt(next, db);
             var members = new HashSet<string>(set?.Members ?? new List<string>(), StringComparer.Ordinal);
-            var s3c = new HashSet<string>(ValidatorSeats.AllRows(db).Where(r => r.IsS3C).Select(r => r.Address), StringComparer.Ordinal);
+            // S3C validators are not waiting to join. The seat rows say who is S3C once the seats are kept; before then their
+            // latest registration or heartbeat does (chain data, read the way the operator declarations are).
+            var s3c = set != null
+                ? new HashSet<string>(ValidatorSeats.AllRows(db).Where(r => r.IsS3C).Select(r => r.Address), StringComparer.Ordinal)
+                : DeclaredS3C(tip, funded);
             var waiting = funded.Where(a => !members.Contains(a) && !s3c.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var n = set != null ? set.Members.Count : funded.Count(a => !s3c.Contains(a));
             var operators = OperatorAlarms(tip, waiting, members, n);
@@ -97,6 +106,28 @@ namespace VerifiedXCore.Services
                 WaitingAddresses = waiting,
                 Operators = operators,
             };
+        }
+
+        /// <summary>
+        /// The addresses among <paramref name="candidates"/> whose latest registration or heartbeat in the sign-of-life window
+        /// declared them S3C (a transaction without the flag leaves the last one standing).
+        /// </summary>
+        private static HashSet<string> DeclaredS3C(long tip, IEnumerable<string> candidates)
+        {
+            var wanted = new HashSet<string>(candidates, StringComparer.Ordinal);
+            var latest = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var (height, tx) in VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)Math.Min(int.MaxValue, Globals.SeatSignOfLifeBlocks)))
+            {
+                if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER) continue;
+                if (string.IsNullOrEmpty(tx.FromAddress) || !wanted.Contains(tx.FromAddress)) continue;
+                try
+                {
+                    var flag = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height)["IsS3C"];
+                    if (flag?.Type == Newtonsoft.Json.Linq.JTokenType.Boolean) latest[tx.FromAddress] = (bool)flag;
+                }
+                catch { }
+            }
+            return new HashSet<string>(latest.Where(kv => kv.Value).Select(kv => kv.Key), StringComparer.Ordinal);
         }
 
         /// <summary>
@@ -158,16 +189,20 @@ namespace VerifiedXCore.Services
                             ? $"[SEATS] The stake waiting to join is back under a tenth of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N})."
                             : $"[SEATS] ALARM: the stake waiting to join is {alarm.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N}): at least a {alarm.Level}.");
                     _lastLevel = alarm.Level;
+                    // An operator no longer waiting is back at none, so its next rise is told again; only a rise is told.
+                    foreach (var gone in _lastOperatorLevel.Keys.Where(k => !alarm.Operators.Any(o => string.Equals(o.Operator, k, StringComparison.OrdinalIgnoreCase))).ToList())
+                        _lastOperatorLevel[gone] = "none";
                     foreach (var op in alarm.Operators)
                     {
                         var was = _lastOperatorLevel.TryGetValue(op.Operator, out var l) ? l : "none";
-                        if (_primed && op.Level != was && op.Level != "none")
+                        if (_primed && Rank(op.Level) > Rank(was))
                             lines.Add($"[SEATS] ALARM: operator {op.Operator} has {op.Waiting} waiting to join, {op.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")}: at least a {op.Level} (it holds {op.Seats} seats).");
                         _lastOperatorLevel[op.Operator] = op.Level;
                     }
                     if (!_primed) lines.Clear();   // the first look takes in what the node already held
                     _primed = true;
                 }
+                LastLinesForTests = lines;
                 foreach (var line in lines)
                     ConsoleWriterService.Output(line);
             }
@@ -187,6 +222,9 @@ namespace VerifiedXCore.Services
             if (now.Entered > 0 && now.Entered != was.Entered) lines.Add($"[SEATS] Seat entered P: {address} (change point {now.Entered}).");
             _seen[address] = now;
         }
+
+        /// <summary>The lines the last commit printed (for tests that drive block application).</summary>
+        internal static List<string> LastLinesForTests = new();
 
         /// <summary>Test hook: the console forgets what it printed.</summary>
         internal static void ResetForTests()

@@ -851,8 +851,6 @@ namespace VerifiedXCore.Data
                 _ = ValidatorService.UpdateActiveValidators(block);
 
                 Services.MembershipChain.AfterCommit(block); // this node's records and caster pool follow the chain
-                if (notifyCLI && Globals.IsChainSynced)
-                    Services.SeatNotices.AfterCommit(block.Height); // bonds funded, seats aged, queued or entered, and the join alarm
 
                 if (notifyCLI)
                 {

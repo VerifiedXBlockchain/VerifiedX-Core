@@ -130,6 +130,79 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void BeforeP_AnS3CValidatorsStake_IsNotWaiting()
+        {
+            foreach (var a in new[] { "xA", "xB", "xC", "xD" }) Bond(a, 100);
+            BlockchainData.GetBlocks().InsertSafe(new Block
+            {
+                Height = 2_020, Hash = "s3c2020", Transactions = new List<Transaction>
+                {
+                    new Transaction
+                    {
+                        TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, FromAddress = "xD", ToAddress = "xD", Hash = "s3c",
+                        Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { ValidatorAddress = "xD", IPAddress = "10.0.0.1", IsS3C = true }),
+                    },
+                },
+            });
+            var alarm = Route(0)["Alarm"]!;
+            Assert.False(alarm["PInForce"]!.Value<bool>());
+            Assert.Equal(3, alarm["N"]!.Value<int>());
+            Assert.Equal(3, alarm["Waiting"]!.Value<int>());
+            Assert.DoesNotContain("xD", alarm["WaitingAddresses"]!.Select(t => t.Value<string>()));
+        }
+
+        [Fact]
+        public void AHeightIsNeverCutInTwo_SoTheCursorReachesEveryEvent()
+        {
+            foreach (var a in new[] { "xA", "xB", "xC" }) Bond(a, 1_500);
+            Bond("xD", 1_600);
+            var first = SeatNotices.Events(0, 2_050, max: 2);
+            Assert.Equal(3, first.Count);                                                    // all three at 1,500, not two of them
+            var next = SeatNotices.Events(first[^1].Height, 2_050, max: 2);
+            Assert.Equal("xD", Assert.Single(next).Address);
+        }
+
+        /// <summary>Notices are told once the block's state is in: block application drives them.</summary>
+        [Fact]
+        public async System.Threading.Tasks.Task TheNotices_FollowTheBlocksState_ThroughBlockApplication()
+        {
+            var priorSynced = Globals.IsChainSynced;
+            Globals.IsChainSynced = true;
+            try
+            {
+                var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+                foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
+                P(seats);
+                SeatNotices.AfterCommit(2_050);                                              // primed
+                Bond("xNewcomer", 2_051);
+                var block = new Block { Height = 2_051, Hash = "b2051", PrevHash = "b2050", StateRoot = "r", Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), Transactions = new List<Transaction>() };
+                Assert.True(await BlockValidatorService.ApplyStateAsync(block));
+                Assert.Contains(SeatNotices.LastLinesForTests, l => l.Contains("Bond funded: xNewcomer"));
+            }
+            finally { Globals.IsChainSynced = priorSynced; }
+        }
+
+        [Fact]
+        public void AnOperatorsAlarm_IsToldWhenItRises_NotWhenItFalls_AndAgainAfterItCleared()
+        {
+            var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+            foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
+            P(seats);
+            SeatNotices.AfterCommit(2_050);
+            Declares(2_010, "xW1", "Acme");
+            Declares(2_011, "xW2", "Acme");
+            Declares(2_012, "xW3", "Acme");
+            foreach (var w in new[] { "xW1", "xW2", "xW3" }) Bond(w, 2_051);
+            Assert.Contains(SeatNotices.AfterCommit(2_051), l => l.Contains("operator Acme") && l.Contains("third"));
+            DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Delete("xW3");   // down to a tenth
+            Assert.DoesNotContain(SeatNotices.AfterCommit(2_052), l => l.Contains("operator Acme"));
+            foreach (var w in new[] { "xW1", "xW2" }) DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Delete(w);
+            SeatNotices.AfterCommit(2_053);                                                  // none waiting: cleared
+            Bond("xW1", 2_054);
+            Assert.Contains(SeatNotices.AfterCommit(2_054), l => l.Contains("operator Acme") && l.Contains("tenth"));
+        }
+
+        [Fact]
         public void BeforeP_TheAlarmIsCountedAgainstTheEligibleSet()
         {
             foreach (var a in new[] { "xA", "xB", "xC", "xD" }) Bond(a, 100);
