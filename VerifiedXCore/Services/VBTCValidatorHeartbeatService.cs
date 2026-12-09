@@ -268,6 +268,7 @@ namespace VerifiedXCore.Services
                         ReactivationBlockHeight = Globals.LastBlock.Height,
                         PreviousIPAddress = previousIP,
                         IsS3C = Globals.IsS3CValidator,   // S3C §3.3/§3.4 — present on every heartbeat
+                        Operator = Bitcoin.Services.SecurityFigures.DeclaredOperator(),   // TM-V2: "" when none
                         Signature = signature
                     }, Globals.LastBlock.Height + 1)
                 };

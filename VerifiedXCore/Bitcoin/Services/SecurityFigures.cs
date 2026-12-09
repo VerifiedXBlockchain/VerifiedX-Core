@@ -11,7 +11,7 @@ namespace VerifiedXCore.Bitcoin.Services
     /// coins the chain has attested), never from this node's wallet, so every node shows the same figures at the same
     /// height. Read-only: nothing here changes what a block means.
     /// </summary>
-    public static class SecurityFigures
+    public static partial class SecurityFigures
     {
         public sealed class VaultAddress
         {
@@ -28,6 +28,8 @@ namespace VerifiedXCore.Bitcoin.Services
         public sealed class Figures
         {
             public long AsOfHeight { get; set; }
+            /// <summary>The operators the seats declared (null before the seats are kept): see <see cref="OperatorFigures"/>.</summary>
+            public OperatorFigures? Operators { get; set; }
             /// <summary>Validator bonds that hold their stake for the next block.</summary>
             public int Bonds { get; set; }
             public decimal BondedVfx { get; set; }
@@ -48,11 +50,15 @@ namespace VerifiedXCore.Bitcoin.Services
         public static async Task<Figures?> ComputeAsync(TimeSpan wait)
         {
             if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
+            // Read from committed blocks, each checked against the next one's link, before the state is held: the first read
+            // of the window can take many blocks from the store, and block validation does not wait on it.
+            var operators = Operators(Globals.LastBlock?.Height ?? 0);
             if (!await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(wait)) return null;
             try
             {
                 if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
                 var figures = Compute();
+                figures.Operators = operators;
                 return VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress || figures.AsOfHeight != (Globals.LastBlock?.Height ?? 0) ? null : figures;
             }
             finally

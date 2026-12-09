@@ -1594,6 +1594,8 @@ namespace VerifiedXCore
         public static List<Bitcoin.Models.S3CEntry>? S3CPool = null;   // minting-node side (parsed from S3C= config)
         public static bool UseS3C => S3CPool != null && S3CPool.Count >= 3;
         public static bool IsS3CValidator = false;                     // validator side (S3CValidator=true)
+        /// <summary>The operator this validator declares in its heartbeats and registration (ValidatorOperator=), shown in the security figures.</summary>
+        public static string ValidatorOperator = "";
         public static bool S3CConfigInvalid = false;                   // S3C= present but failed validation → refuse mints (§2.1)
         public static int APIPort = 7292;
         public static int ValAPIPort = 7294;
