@@ -339,12 +339,17 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (ReadPendingRemovalForTests != null) return await ReadPendingRemovalForTests();
             if (!IsBridgeConfigured) return null;
+            // V6 (Globals.BaseBridgeV6Height) has no casters: its pending removal names validators only, with its nonce.
+            var v6 = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == VbtcbTypedData.MessageVersionV6;
             var pending = await BaseRpc.AuthorizingAgreedAsync(async (web3, at) =>
             {
                 var c = web3.Eth.GetContract(PENDING_REMOVAL_ABI, ContractAddress);
                 var eta = await c.GetFunction("pendingRemovalEta").CallAsync<BigInteger>(at);
                 if (eta == 0) return new PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0);
                 var validators = await c.GetFunction("getPendingRemovals").CallAsync<List<string>>(at);
+                if (v6)
+                    return new PendingRemoval(validators, Array.Empty<string>(), eta, await c.GetFunction("pendingRemovalHeight").CallAsync<BigInteger>(at))
+                        { Nonce = await c.GetFunction("pendingRemovalNonce").CallAsync<BigInteger>(at) };
                 var casters = await c.GetFunction("getPendingCasterRemovals").CallAsync<List<string>>(at);
                 // The VFX block height it was proposed with: part of what tells this proposal from another (BaseRemovalOverride).
                 var height = await c.GetFunction("pendingRemovalHeight").CallAsync<BigInteger>(at);
