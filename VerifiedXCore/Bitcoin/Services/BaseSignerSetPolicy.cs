@@ -149,11 +149,13 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The change that brings <paramref name="contract"/>'s list towards <paramref name="target"/>: additions and removals,
-        /// each ascending. At most <see cref="MaxChangeV6"/> addresses, removals first, then additions, each in address order;
+        /// each ascending. At most <see cref="MaxChangeV6"/> addresses, removals first (in address order), then additions;
         /// the rest wait for a later change. Never one that leaves the contract below its minimum: removals give way to
-        /// additions until it does not.
+        /// additions until it does not. When more additions are due than there is room for, the ones that fill it are drawn
+        /// by <paramref name="drawSeed"/> (<see cref="DrawSeedV6"/>), so seats that never sign cannot keep the same places
+        /// from one proposal to the next.
         /// </summary>
-        public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract)
+        public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract, string drawSeed)
         {
             var want = new HashSet<string>(target.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
             var have = new HashSet<string>(contract.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
@@ -162,8 +164,18 @@ namespace VerifiedXCore.Bitcoin.Services
             var r = Math.Min(removes.Count, MaxChangeV6);
             int AddsBeside(int removed) => Math.Min(adds.Count, MaxChangeV6 - removed);
             while (r > 0 && have.Count - r + AddsBeside(r) < MinValidators) r--;
-            return new ChangeV6(changePoint, adds.Take(AddsBeside(r)).ToList(), removes.Take(r).ToList());
+            var room = AddsBeside(r);
+            var drawn = adds.Count <= room ? adds
+                : adds.OrderBy(a => RankOf(drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).Take(room).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            return new ChangeV6(changePoint, drawn, removes.Take(r).ToList());
         }
+
+        /// <summary>
+        /// What a V6 change's additions are drawn by: the chain's seed at the change point (its VRF mix, which no producer
+        /// chooses) and the contract's admin nonce, so every proposal draws again. Null while the change point has no seed.
+        /// </summary>
+        public static string? DrawSeedV6(long changePoint, System.Numerics.BigInteger adminNonce) =>
+            VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(changePoint) is { Length: > 0 } seed ? $"{seed}|{adminNonce}" : null;
 
         // ── The casters ─────────────────────────────────────────────────────────────────────────────────────
 

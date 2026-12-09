@@ -237,7 +237,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (req.AdminNonce != view.AdminNonce.ToString()) return (null, "Admin nonce is not the contract's");
             var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1);
             if (target == null) return (null, "No seats are kept");
-            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators);
+            if (BaseSignerSetPolicy.DrawSeedV6(changePoint, view.AdminNonce) is not { } drawSeed) return (null, "The change point has no seed yet");
+            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed);
             if (!remove.SequenceEqual(change.Remove, StringComparer.Ordinal) || !InPlanOrder(add, change.Add))
                 return (null, "Not the change this node computes for the seats' change point");
             // An addition that does not sign its own seat must not hold the change back. A member collecting signatures may
@@ -250,6 +251,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (add.Length > 0 && await LeftOutRefusalAsync("CHANGE", change.Add, add, remove, changePoint, view,
                         VbtcbTypedData.ProposeValidatorChangeDigest(change.Add, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress)) is { } leftOutSigns)
                     return (null, leftOutSigns);
+                // A shorter change still leaves the contract its minimum, or the contract refuses it.
+                if (view.Validators.Count - remove.Length + add.Length < BaseSignerSetPolicy.MinValidators)
+                    return (null, $"The change would leave fewer than {BaseSignerSetPolicy.MinValidators} validators on the contract");
             }
             var myBase = (ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress) ?? "").ToLowerInvariant();
             if (!view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase) && !add.Contains(myBase))
@@ -744,7 +748,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1);
             if (target == null) return;
-            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators);
+            if (BaseSignerSetPolicy.DrawSeedV6(changePoint, view.AdminNonce) is not { } drawSeed) return;
+            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed);
             if (change.Empty) return;
             var add = change.Add.ToArray();
             var remove = change.Remove.ToArray();

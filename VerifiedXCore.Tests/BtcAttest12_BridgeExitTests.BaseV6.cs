@@ -124,6 +124,8 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);         // P at change point 1: three seats
             using var v6 = new V6From(1);
+            if (BlockchainData.GetBlockByHeight(1) == null)                                // the change point's block gives the seed
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 1, Hash = "change-point-1", Transactions = new List<VerifiedXCore.Models.Transaction>() });
             var me = Signers[0];
             var contract = ContractFor(nameof(FromTheV6Height_TheBaseListIsTheSeats_AndAValidatorSignsOnlyThatChange));
             using var asValidator = new AsValidator(me, contract);
@@ -134,7 +136,7 @@ namespace VerifiedXCore.Tests
 
             var target = BaseSignerSetPolicy.TargetV6(1, Tip + 1)!;
             Assert.Equal(Signers.Take(3).Select(Base).OrderBy(a => a, StringComparer.Ordinal), target);
-            var change = BaseSignerSetPolicy.ChangeTo(1, target, new[] { Base(me), Base(Signers[3]), outsider });
+            var change = BaseSignerSetPolicy.ChangeTo(1, target, new[] { Base(me), Base(Signers[3]), outsider }, BaseSignerSetPolicy.DrawSeedV6(1, 5)!);
             Assert.Equal(new[] { Base(Signers[1]), Base(Signers[2]) }.OrderBy(a => a, StringComparer.Ordinal), change.Add);
             Assert.Equal(new[] { Base(Signers[3]), outsider }.OrderBy(a => a, StringComparer.Ordinal), change.Remove);
 
@@ -150,6 +152,9 @@ namespace VerifiedXCore.Tests
             Assert.Contains("Not the change", (await BaseValidatorSyncService.AuthorizeAsync(Req("CHANGE", change.Add.Reverse(), change.Remove))).Reason);
             Assert.Contains("Not the change", (await BaseValidatorSyncService.AuthorizeAsync(Req("CHANGE", change.Add, change.Remove.Take(1)))).Reason);
             Assert.Contains("CHANGE only", (await BaseValidatorSyncService.AuthorizeAsync(Req("ADD", change.Add, Array.Empty<string>()))).Reason);
+            // The removals alone, asked by a member, would leave one validator: refused, the contract would refuse it too.
+            Assert.Contains("fewer than 3 validators", (await BaseValidatorSyncService.AuthorizeAsync(
+                BaseValidatorSyncService.SignedRequest("CHANGE", Array.Empty<string>(), change.Remove.ToArray(), 1, "5"))).Reason);
 
             // A seat that sent an exit is still in P until its exit point: it stays on the Base list (the registry's active
             // list drops it at once, the seat's own key does not go away).
@@ -273,21 +278,31 @@ namespace VerifiedXCore.Tests
             string A(int i) => "0x" + i.ToString("x").PadLeft(40, '0');
             var contract = Enumerable.Range(1, 150).Select(A).ToList();
             var target = Enumerable.Range(1_000, 120).Select(A).ToList();
-            var change = BaseSignerSetPolicy.ChangeTo(1, target, contract);
+            var change = BaseSignerSetPolicy.ChangeTo(1, target, contract, "seed");
             Assert.Equal(BaseSignerSetPolicy.MaxChangeV6, change.Add.Count + change.Remove.Count);
             Assert.Equal(contract.Take(100), change.Remove);                     // removals first, in address order
             Assert.Empty(change.Add);
 
             // All 100 replaced: removing them all first would leave none, so removals give way to additions.
             var small = Enumerable.Range(1, 100).Select(A).ToList();
-            var whole = BaseSignerSetPolicy.ChangeTo(1, target, small);
+            var whole = BaseSignerSetPolicy.ChangeTo(1, target, small, "seed");
             Assert.Equal(BaseSignerSetPolicy.MaxChangeV6, whole.Add.Count + whole.Remove.Count);
             Assert.True(small.Count - whole.Remove.Count + whole.Add.Count >= BaseSignerSetPolicy.MinValidators);
 
             // A small change is whole.
-            var few = BaseSignerSetPolicy.ChangeTo(1, new[] { A(1), A(2), A(5) }, new[] { A(1), A(2), A(3), A(4) });
+            var few = BaseSignerSetPolicy.ChangeTo(1, new[] { A(1), A(2), A(5) }, new[] { A(1), A(2), A(3), A(4) }, "seed");
             Assert.Equal(new[] { A(5) }, few.Add);
             Assert.Equal(new[] { A(3), A(4) }, few.Remove);
+
+            // More additions than room: the ones that fill it are drawn by the seed, so another proposal (another nonce)
+            // draws others, and seats that never sign do not keep the places. Each draw is in address order.
+            var many = Enumerable.Range(2_000, 300).Select(A).ToList();
+            var drawA = BaseSignerSetPolicy.ChangeTo(1, many, small.Take(3), "seed|5");
+            var drawB = BaseSignerSetPolicy.ChangeTo(1, many, small.Take(3), "seed|6");
+            Assert.Equal(BaseSignerSetPolicy.MaxChangeV6 - 3, drawA.Add.Count);
+            Assert.Equal(drawA.Add.OrderBy(a => a, StringComparer.Ordinal), drawA.Add);
+            Assert.NotEqual(drawA.Add, drawB.Add);
+            Assert.Equal(drawA.Add, BaseSignerSetPolicy.ChangeTo(1, many, small.Take(3), "seed|5").Add);
         }
 
         /// <summary>
