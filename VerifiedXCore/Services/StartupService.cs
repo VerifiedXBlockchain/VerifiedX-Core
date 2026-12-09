@@ -127,6 +127,8 @@ namespace VerifiedXCore.Services
         {
             ConsoleWriterService.Output("Initializing VerifiedX Database...");
             DbContext.Initialize();
+            // One writer for what this node signs, and a node whose record is missing signs nothing slashable for a while.
+            SigningRecord.OnStart(DbContext.ConfigExistedAtOpen, GetPathUtility.GetDatabasePath());
             // A stop left by a restore that failed after wiping the state holds from the first moment the node can take
             // a block, not only once the startup restore attempt runs.
             SnapshotRestoreUtility.RecallStateDestroyed();

@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
     /// made after it. A claim not proven so is never given up.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class HeldClaimResolverTests : IDisposable
+    public partial class HeldClaimResolverTests : IDisposable
     {
         private const long Tip = 51_143;
         private const long H = Tip + 1;

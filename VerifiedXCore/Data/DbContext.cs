@@ -222,9 +222,13 @@ namespace VerifiedXCore.Data
         public const string RSRV_SNAPSHOT_MANIFEST = "snapshot_manifest";
         public const string RSRV_STATE_TOMBSTONES = "state_tombstones";
 
+        /// <summary>Whether the config database (which holds the signing record) was on disk when <see cref="Initialize"/> opened it.</summary>
+        internal static bool ConfigExistedAtOpen { get; private set; }
+
         internal static void Initialize()
         {
             string path = GetPathUtility.GetDatabasePath();
+            ConfigExistedAtOpen = File.Exists(path + RSRV_DB_CONFIG);
 
             var mapper = CreateDbMapper();
 

@@ -1198,6 +1198,11 @@ namespace VerifiedXCore
         public static long SeatSuspendedExitBlocks = 204_000L;
         /// <summary>The window the leave pace is counted over: at most a hundredth of the seats leave by request in it (about a day).</summary>
         public static long SeatLeaveWindowBlocks = 7_200L;
+        /// <summary>
+        /// Heights the record of what this node signed covers (Services.SigningRecord), and how long it signs nothing
+        /// slashable after the record is cleared or found missing: about two days. Node-local.
+        /// </summary>
+        public static long SigningRecordBlocks = 14_400L;
 
         /// <summary>
         /// From this height the signing roles read the seats: Bitcoin report signers, cancellation voters, emergency

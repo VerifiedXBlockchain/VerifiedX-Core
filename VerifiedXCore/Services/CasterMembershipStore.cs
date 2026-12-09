@@ -165,8 +165,11 @@ namespace VerifiedXCore.Services
             public string RecordHash { get; set; } = "";
         }
 
-        /// <summary>A validator signs one record per rung of an election: false when another record was signed for it, or the store cannot say.</summary>
-        public static bool TryMarkElectionSigned(string epochHash, int rung, string recordHash)
+        /// <summary>
+        /// A validator signs one record per rung of an election: false when another record was signed for it, the store
+        /// cannot say, or the node's signing record holds it back at <paramref name="tipHeight"/> (<see cref="SigningRecord"/>).
+        /// </summary>
+        public static bool TryMarkElectionSigned(string epochHash, int rung, string recordHash, long tipHeight)
         {
             lock (Mut)
             {
@@ -175,6 +178,11 @@ namespace VerifiedXCore.Services
                 var id = $"{epochHash}|{rung}";
                 var existing = col.FindById(id);
                 if (existing != null) return string.Equals(existing.RecordHash, recordHash, StringComparison.OrdinalIgnoreCase);
+                if (SigningRecord.Refusal(tipHeight + 1) is { } refusal)
+                {
+                    CasterLogUtility.Log($"VREE: not signing rung {rung}: {refusal}.", "VREE");
+                    return false;
+                }
                 col.Insert(id, new ElectionSignMark { Id = id, RecordHash = recordHash });
                 return true;
             }

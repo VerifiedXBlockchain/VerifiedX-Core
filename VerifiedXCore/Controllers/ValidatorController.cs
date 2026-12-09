@@ -1379,16 +1379,17 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
-        /// LOCALHOST ONLY: forgets which block this caster signed at each height (AttestationGuard). The claims are stored
-        /// on disk so a restart keeps them; this is the deliberate way to release a height that can never be certified
-        /// with the block this node signed.
+        /// LOCALHOST ONLY. Once forgot which block this caster signed at each height; forgetting let it sign a second block
+        /// at a height it signed. Now the claims are kept and the node signs nothing slashable for the signing record's
+        /// window (Globals.SigningRecordBlocks) from its tip. A claim proven never to be certified is given up on its own.
         /// </summary>
         [HttpPost]
         [OperatorRoute]
         [Route("ClearAttestationGuard")]
         public ActionResult<string> ClearAttestationGuard()
         {
-            return Ok(JsonConvert.SerializeObject(new { Success = true, ClaimsRemoved = AttestationGuard.ClearForOperatorReset() }));
+            var (kept, through) = AttestationGuard.ClearForOperatorReset();
+            return Ok(JsonConvert.SerializeObject(new { Success = through >= 0, ClaimsRemoved = 0, ClaimsKept = kept, SilencedThroughHeight = through }));
         }
 
         /// <summary>

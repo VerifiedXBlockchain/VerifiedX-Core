@@ -22,7 +22,8 @@ namespace VerifiedXCore.Services
     /// </summary>
     public static class AttestationGuard
     {
-        private const long RetainHeights = 200;
+        /// <summary>Heights of claims kept below the newest: the signing record's window (<see cref="SigningRecord"/>).</summary>
+        private static long RetainHeights => Math.Max(200, Globals.SigningRecordBlocks);
         /// <summary>How many heights below the newest claim a signed block's body is kept: only one not yet committed is ever asked for.</summary>
         private const long RetainBlockHeights = 2;
         private const string COLLECTION_NAME = "rsrv_attestation_signed";
@@ -160,9 +161,15 @@ namespace VerifiedXCore.Services
         {
             var signed = Loaded();
             if (signed == null) return false;
-            if (signed.TryGetValue(height, out var claimed))
+            if (signed.TryGetValue(height, out var claimed) && string.Equals(claimed.Hash, hash, StringComparison.Ordinal))
+                return true;   // the same block again: nothing new is signed
+            if (SigningRecord.Refusal(height) is { } refusal)
             {
-                if (string.Equals(claimed.Hash, hash, StringComparison.Ordinal)) return true;
+                CasterLogUtility.Log($"ATTEST-GUARD: h={height} not signing {hash[..Math.Min(16, hash.Length)]}: {refusal}.", "CERT");
+                return false;
+            }
+            if (claimed != null)
+            {
                 // Another block: only once the claimed one was proven never to be certified, and only one made after it.
                 var claimedTime = ClaimedTimeUnsafe(height, claimed);
                 if (!claimed.Released || claimedTime <= 0 || timestamp <= claimedTime) return false;
@@ -304,20 +311,20 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Operator reset (localhost endpoint): forgets every stored claim. Before the claims were stored, restarting a
-        /// caster did this by accident; now it takes a deliberate action. Only for a height that can never be certified
-        /// with the block this node signed.
+        /// Operator reset (localhost endpoint). The claims are kept: forgetting them would let this node sign a second
+        /// block at a height it signed. Instead the node signs nothing slashable for the signing record's window from its
+        /// tip (<see cref="SigningRecord.Silence"/>); a claim proven never to be certified is still given up by
+        /// <see cref="Release"/>. Returns the claims kept and the height silenced through (-1 when it could not be set).
         /// </summary>
-        public static int ClearForOperatorReset()
+        public static (int ClaimsKept, long SilencedThrough) ClearForOperatorReset()
         {
             lock (Mut)
             {
                 var count = Loaded()?.Count ?? 0;
-                _store.Clear();
-                _signed = null;
-                _claimedThisProcess.Clear();
-                CasterLogUtility.Log($"ATTEST-GUARD: OPERATOR RESET — cleared {count} signed-height claim(s).", "CERT");
-                return count;
+                var tip = Math.Max(Globals.LastBlock?.Height ?? 0, count > 0 ? Loaded()!.Keys.Max() : 0);
+                var through = SigningRecord.Silence(tip + Globals.SigningRecordBlocks, "the operator cleared the attestation guard");
+                CasterLogUtility.Log($"ATTEST-GUARD: OPERATOR RESET — kept {count} signed-height claim(s); nothing slashable is signed through {through}.", "CERT");
+                return (count, through);
             }
         }
 
@@ -328,6 +335,7 @@ namespace VerifiedXCore.Services
             {
                 var store = new MemoryStore();
                 _store = store;
+                SigningRecord.UseMemoryForTests(true);
                 _signed = null;
                 _claimedThisProcess.Clear();
                 return store;
@@ -338,6 +346,7 @@ namespace VerifiedXCore.Services
         internal static void UseDatabaseStoreForTests()
         {
             lock (Mut) { _store = new LiteDbStore(); _signed = null; _claimedThisProcess.Clear(); }
+            SigningRecord.UseMemoryForTests(false);
         }
 
         /// <summary>Test hook: what a restart does — the cache is gone, the store is not.</summary>
