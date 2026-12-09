@@ -125,7 +125,7 @@ namespace VerifiedXCore.Controllers
             // The rest of a withdrawal's life on a vault the chain watches, for a wallet that signs elsewhere: following
             // it, raising its fee, giving it up. (They were missing: a locked node let such a wallet request and cancel
             // a withdrawal and then refused everything it needed once the withdrawal was pinned.)
-            "VBTC.GetWithdrawalPin", "VBTC.GetVaultBitcoin", "VBTC.GetBitcoinAttestationStatus", "VBTC.GetBridgeExit",
+            "VBTC.GetWithdrawalPin", "VBTC.GetVaultBitcoin", "VBTC.GetBitcoinAttestationStatus", "VBTC.GetSecurityFigures", "VBTC.GetBridgeExit",
             "VBTC.GetRawBumpWithdrawalFeeTxData", "VBTC.SendRawBumpWithdrawalFeeTx",
             "VBTC.GetRawReleaseWithdrawalTxData", "VBTC.SendRawReleaseWithdrawalTx",
             "VBTC.GetValidatorBond",

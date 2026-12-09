@@ -5320,6 +5320,28 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
+        /// What secures vBTC, as chain state holds it: the bonded validator stake, the Bitcoin locked for vBTC.b, and every
+        /// public vault address (retired ones included) with the Bitcoin at it, its threshold and its holders. The same on
+        /// every node at the same height; read-only.
+        /// </summary>
+        [HttpGet("GetSecurityFigures")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> GetSecurityFigures()
+        {
+            try
+            {
+                var figures = await Services.SecurityFigures.ComputeAsync(TimeSpan.FromSeconds(10));
+                return figures == null
+                    ? JsonConvert.SerializeObject(new { Success = false, Message = "The node is applying a block or recovering from a fork; ask again shortly." })
+                    : JsonConvert.SerializeObject(new { Success = true, Message = "Security figures retrieved", Figures = figures });
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" });
+            }
+        }
+
+        /// <summary>
         /// The bridge exit the chain holds for a Base burn: waiting, pinned, complete or failed, and for an exit on
         /// vaults the chain watches each vault's part with its Bitcoin transaction.
         /// </summary>
