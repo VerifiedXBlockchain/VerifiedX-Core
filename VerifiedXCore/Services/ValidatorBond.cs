@@ -338,8 +338,20 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static List<VBTCValidator> CeremonyEligible(IEnumerable<VBTCValidator> active, long height)
         {
-            var funded = VBTCValidatorRegistry.FundedOnly(active);
+            var funded = SeatsOnly(VBTCValidatorRegistry.FundedOnly(active), height);
             return Active(height) ? funded.Where(v => IsAged(v.ValidatorAddress, height)).ToList() : funded;
+        }
+
+        /// <summary>
+        /// From Globals.SeatRolesHeight a public validator counts for a key ceremony only as a seat in force at
+        /// <paramref name="height"/> (ValidatorSeats); S3C validators, which hold their owners' vaults, are left as they are.
+        /// The list leaders and wallets pick a ceremony's participants from, and the one participants check.
+        /// </summary>
+        private static List<VBTCValidator> SeatsOnly(List<VBTCValidator> validators, long height)
+        {
+            if (height < Globals.SeatRolesHeight) return validators;
+            var seats = new HashSet<string>(ValidatorSeats.SetInForceAt(height)?.Members ?? new List<string>(), StringComparer.Ordinal);
+            return validators.Where(v => v.IsS3C || seats.Contains(v.ValidatorAddress ?? "")).ToList();
         }
 
         /// <summary>
@@ -351,7 +363,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static List<VBTCValidator> CeremonyEligibleBefore(IEnumerable<VBTCValidator> active, long height, LiteDatabase? db = null)
         {
-            var funded = VBTCValidatorRegistry.FundedOnly(active);
+            var funded = SeatsOnly(VBTCValidatorRegistry.FundedOnly(active), height);
             return Active(height) ? funded.Where(v => AgedNotExitedBefore(Row(v.ValidatorAddress, db), height)).ToList() : funded;
         }
 

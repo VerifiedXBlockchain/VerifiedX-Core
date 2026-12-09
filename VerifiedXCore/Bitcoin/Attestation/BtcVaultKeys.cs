@@ -412,7 +412,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
                     : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
                 rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight),
-                pair: FrostDkgAttestation.PairActive(vfxHeight));
+                pair: FrostDkgAttestation.PairActive(vfxHeight), judgedAt: vfxHeight);
             if (ceremonyError != null) return ceremonyError;
 
             string scriptHex;

@@ -227,7 +227,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (vault == null) return false;
                 var proofHeight = vault.Feature.ProofBlockHeight;
                 if (proofHeight <= 0 || proofHeight > (Globals.LastBlock?.Height ?? 0)) return false;
-                return FrostDkgAttestation.Validate(vault.Feature, scUid, vault.State.MinterAddress, () => VBTCValidatorRegistry.GetActiveValidatorsAt(proofHeight)) == null;
+                return FrostDkgAttestation.Validate(vault.Feature, scUid, vault.State.MinterAddress, () => VBTCValidatorRegistry.GetActiveValidatorsAt(proofHeight), judgedAt: proofHeight + 1) == null;
             }
             catch { return false; } // not shown to be attested: the bind falls back to the first created
         }

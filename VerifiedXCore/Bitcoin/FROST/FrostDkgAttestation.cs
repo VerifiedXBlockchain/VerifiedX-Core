@@ -382,6 +382,10 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         // ── Wallet side (NEW-26 follow-up): never run or finish a ceremony whose contract consensus would refuse ──
 
+        /// <summary>Why a public key ceremony is refused while the seats have fallen below 90% of their reference.</summary>
+        public const string CeremoniesStoppedReason =
+            "Key ceremonies are stopped: the validator seats have fallen below 90% of their reference count (an outage, or heartbeats left out of blocks). They start again when enough seats are back.";
+
         /// <summary>Whether a contract created now (at the next block) must carry validator attestations.</summary>
         public static bool RequiredForNextBlock => (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.VbtcV2DkgAttestationHeight;
 
@@ -400,7 +404,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static string? PreCeremonyShortfall(int reachable, bool isS3C, int s3cPoolSize, double share = PublicParticipationShare)
         {
             if (!RequiredForNextBlock) return null;
-            var basis = isS3C ? s3cPoolSize : EligibleAtTip().Count(v => v.IsActive && !v.IsS3C);
+            var next = (Globals.LastBlock?.Height ?? -1) + 1;
+            var bySeats = !isS3C && next >= Globals.SeatRolesHeight;
+            if (bySeats && VerifiedXCore.Services.ValidatorSeats.CeremoniesStoppedAt(next)) return CeremoniesStoppedReason;
+            var basis = isS3C ? s3cPoolSize
+                : bySeats ? VerifiedXCore.Services.ValidatorSeats.SetInForceAt(next)?.Members.Count ?? 0
+                : EligibleAtTip().Count(v => v.IsActive && !v.IsS3C);
             var need = isS3C ? Math.Max(MinParticipants, s3cPoolSize) : RequiredParticipants(basis, share);
             return reachable >= need ? null
                 : $"Only {reachable} validator(s) are reachable; a vBTC V2 contract needs a key ceremony with at least {need} of the {basis} eligible validators, so its creation would be refused. Try again when more validators are online.";
@@ -421,7 +430,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             return Validate(feature, contractUid, owner, EligibleAtTip, rekeyOf,
                 requireKeyPackageHash: rekeyOf != null || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
                 requireKeyPossession: isS3C && rekeyOf == null && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
-                pair: PairActive((Globals.LastBlock?.Height ?? -1) + 1));
+                pair: PairActive((Globals.LastBlock?.Height ?? -1) + 1), judgedAt: (Globals.LastBlock?.Height ?? -1) + 1);
         }
 
         /// <summary>
@@ -437,8 +446,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// The proof must carry the hash of the public key package every participant attested (<see cref="KeyPackageHash"/>):
         /// always for a re-key, from Globals.PathAuditRulesHeight for a creation.
         /// </param>
+        /// <param name="judgedAt">The block the ceremony is judged for. From Globals.SeatRolesHeight a public ceremony's
+        /// participants are the seats in force there, its participation is counted against their number, and none is taken
+        /// while key ceremonies are stopped (ValidatorSeats.CeremoniesStoppedAt).</param>
         public static string? Validate(TokenizationV2Feature? feature, string contractUid, string owner, Func<List<VBTCValidator>> activeAtPreviousBlock, string? rekeyOf = null, bool requireKeyPackageHash = false,
-            bool requireKeyPossession = false, double? rekeyParticipationShare = null, bool pair = false)
+            bool requireKeyPossession = false, double? rekeyParticipationShare = null, bool pair = false, long? judgedAt = null)
         {
             if (feature == null) return "vBTC V2 contract has no TokenizationV2 data.";
             var groupKey = feature.FrostGroupPublicKey ?? "";
@@ -483,9 +495,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             else if (rekeyOf != null && proof.Threshold != RekeyThreshold(n))
                 return $"A vault's new key signs with {RekeyThreshold(n)} of its {n} holders ({RekeyThresholdPercent}%, never all); this one names {proof.Threshold}.";
 
-            // Every participant: an active validator of the contract's class that holds the validator balance.
-            var eligible = new HashSet<string>(activeAtPreviousBlock().Where(v => v != null && v.IsActive && v.IsS3C == feature.IsS3C && !string.IsNullOrEmpty(v.ValidatorAddress))
-                .Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+            // Every participant: an active validator of the contract's class that holds the validator balance. From the seats'
+            // roles height a public ceremony's participants are the seats instead: bonded, aged 30 days, public, and not
+            // decided by whose heartbeats were mined.
+            var bySeats = !feature.IsS3C && judgedAt.HasValue && judgedAt.Value >= Globals.SeatRolesHeight;
+            if (bySeats && VerifiedXCore.Services.ValidatorSeats.CeremoniesStoppedAt(judgedAt!.Value))
+                return CeremoniesStoppedReason;
+            var eligible = bySeats
+                ? new HashSet<string>(VerifiedXCore.Services.ValidatorSeats.SetInForceAt(judgedAt!.Value)?.Members ?? new List<string>(), StringComparer.Ordinal)
+                : new HashSet<string>(activeAtPreviousBlock().Where(v => v != null && v.IsActive && v.IsS3C == feature.IsS3C && !string.IsNullOrEmpty(v.ValidatorAddress))
+                    .Select(v => v.ValidatorAddress), StringComparer.Ordinal);
             var notEligible = canonical.FirstOrDefault(p => !eligible.Contains(p));
             if (notEligible != null)
                 return $"vBTC V2 contract key ceremony participant {notEligible} is not an eligible validator.";
