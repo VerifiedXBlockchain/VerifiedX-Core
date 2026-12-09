@@ -61,8 +61,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(tip, Tip);
             Assert.Contains(CertStep, StepsSince(since));
 
-            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(new[] { Producer, Casters[4] }, null)), false));
-            Assert.Equal(tip, Tip);                                     // signed, but by no one on the chain's committee
+            // Signed by as many keys as the committee's quorum (three of four), none of them on the chain's committee.
+            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(new[] { Producer, Casters[4], NewKey() }, null)), false));
+            Assert.Equal(tip, Tip);
 
             Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(Committee.Take(3), null)), false));
             Assert.Equal(tip + 1, Tip);
@@ -91,8 +92,8 @@ namespace VerifiedXCore.Tests
             var uncertified = NextBlock(null, null);
 
             // The preflight a producer runs on its own block and a peer runs on a queued one: it never adds the block.
-            await BlockValidatorService.ValidateBlock(Relayed(uncertified), false, false, validateOnly: true);
-            Assert.Equal(tip, Tip);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(uncertified), false, false, validateOnly: true)); // judged good ...
+            Assert.Equal(tip, Tip);                                                                                       // ... and not taken
             Assert.Null(BlockchainData.GetBlockByHeight(tip + 1));
 
             // Taking it is the full path, which refuses it without its certificate.
