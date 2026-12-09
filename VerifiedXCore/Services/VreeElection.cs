@@ -414,13 +414,12 @@ namespace VerifiedXCore.Services
                 foreach (var seat in ValidatorSeats.SetInForceAt(bondHeight)?.Members ?? new List<string>())
                 {
                     if (excluded.Contains(seat)) continue;
-                    // A seat whose heartbeats no recent block carries is still reached at the address this node's validator
-                    // directory holds for it, to ask for its signature and, if it stands, to be ranked.
+                    // The epoch is consensus (its ranking and the record built from it are the same on every node), so a
+                    // seat's address comes from the chain's registry only. A seat with none is never ranked; the service still
+                    // asks it for its signature at the address this node's directory holds (VreeService.ContactIp).
                     electors[seat] = latest.TryGetValue(seat, out var current) && !string.IsNullOrEmpty(current.IPAddress) ? current
                         : atAnchor.TryGetValue(seat, out var then) && !string.IsNullOrEmpty(then.IPAddress) ? then
-                        : Globals.NetworkValidators.TryGetValue(seat, out var known) && !string.IsNullOrEmpty(known?.IPAddress)
-                            ? new VBTCValidator { ValidatorAddress = seat, IPAddress = known.IPAddress, FrostPublicKey = known.PublicKey ?? "" }
-                            : new VBTCValidator { ValidatorAddress = seat, IPAddress = "" };
+                        : new VBTCValidator { ValidatorAddress = seat, IPAddress = "" };
                 }
             }
             else

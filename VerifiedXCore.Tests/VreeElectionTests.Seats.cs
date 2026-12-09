@@ -57,7 +57,10 @@ namespace VerifiedXCore.Tests
             Assert.Contains(silentSeat, VreeElection.ElectorSupersetAt(VrfSeed.AnchorHeight(H))!);
         }
 
-        /// <summary>A seat the registry has no address for is reached at the one this node's validator directory holds.</summary>
+        /// <summary>
+        /// A seat the registry has no address for stays without one in the epoch (which every node must compute alike) and is
+        /// not ranked; this node still asks it for its signature at the address its validator directory holds.
+        /// </summary>
         [Fact]
         public void ASeatOutsideTheRegistry_IsReachedThroughTheValidatorDirectory()
         {
@@ -69,8 +72,12 @@ namespace VerifiedXCore.Tests
                 SeatsInForceAt(H, _electors.Take(4).Select(m => m.Address).Append(silentSeat));
                 VreeElection.ClearCachesForTests();
                 var epoch = VreeElection.EpochForStall(H, "h")!;
-                Assert.Equal("10.9.9.9", epoch.Electors[silentSeat].IPAddress);
-                Assert.Contains(silentSeat, epoch.Ranked);
+                // The epoch is chain-derived on every node: no address for the seat, and it is not ranked ...
+                Assert.Equal("", epoch.Electors[silentSeat].IPAddress);
+                Assert.DoesNotContain(silentSeat, epoch.Ranked);
+                // ... but this node still asks it for its signature, at the address its own directory holds.
+                Assert.Equal("10.9.9.9", VreeService.ContactIp(epoch.Electors[silentSeat]));
+                Assert.Null(VreeService.ContactIp(new VerifiedXCore.Bitcoin.Models.VBTCValidator { ValidatorAddress = "xKnownNowhere", IPAddress = "" }));
             }
             finally
             {
