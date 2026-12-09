@@ -158,7 +158,7 @@ namespace VerifiedXCore.Tests
                 seats.Upsert(new ValidatorSeatRow { Address = "xL", State = SeatState.Seat, AgedAtHeight = 500, LeaveRequestedAtHeight = 1_950 });
                 seats.Upsert(new ValidatorSeatRow { Address = "xQ2", State = SeatState.Queued, AgedAtHeight = 1_900 });
                 seats.Upsert(new ValidatorSeatRow { Address = "xQ1", State = SeatState.Queued, AgedAtHeight = 1_800 });
-                seats.Upsert(new ValidatorSeatRow { Address = "xS", State = SeatState.Suspended, AgedAtHeight = 500 });
+                seats.Upsert(new ValidatorSeatRow { Address = "xS", State = SeatState.Suspended, AgedAtHeight = 500, LeaveRequestedAtHeight = 1_990 });
                 Key("v1", "bb", 1, retired: false, holders: 3, threshold: 2);   // holders xHolder000..002: none are seats
                 VBTCBridgeLockState.GetCollection().Insert(new VBTCBridgeLockState { LockId = "big", AmountSats = 500_000_000 });
 
@@ -171,7 +171,12 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(15_000M, p["BondedVfxOutsideP"]!.Value<decimal>()); // xQ1, xQ2, xS
                 Assert.Equal(new[] { "xQ1", "xQ2" }, p["JoinQueue"]!.Select(e => e["Address"]!.Value<string>()));
                 Assert.Equal(1, p["JoinQueue"]![0]!["Place"]!.Value<int>());
-                Assert.Equal("xL", p["LeaveQueue"]![0]!["Address"]!.Value<string>());
+                // The suspended seat asked later but leaves first, at the next change point and outside the pace: no number.
+                Assert.Equal(new[] { "xS", "xL" }, p["LeaveQueue"]!.Select(e => e["Address"]!.Value<string>()));
+                Assert.True(p["LeaveQueue"]![0]!["LeavesAtNextChangePoint"]!.Value<bool>());
+                Assert.Equal(JTokenType.Null, p["LeaveQueue"]![0]!["Place"]!.Type);
+                Assert.Equal(1, p["LeaveQueue"]![1]!["Place"]!.Value<int>());
+                Assert.Equal(500, p["Seats"]![0]!["AgedAtHeight"]!.Value<long>());
                 Assert.Equal("xS", p["Suspended"]![0]!["Address"]!.Value<string>());
                 Assert.Equal(2_001 - 200, p["Seats"]![0]!["AgeBlocks"]!.Value<long>());
                 Assert.Equal(0, f["PublicVaultAddresses"]![0]!["HoldersInP"]!.Value<int>());

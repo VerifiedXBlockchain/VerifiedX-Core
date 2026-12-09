@@ -34,8 +34,10 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Blocks its bond has been funded for (null when it holds no funded bond).</summary>
             public long? AgeBlocks { get; set; }
             public long AgedAtHeight { get; set; }
-            /// <summary>Its place in the queue it is in, from 1 (null for a seat).</summary>
+            /// <summary>Its place in the queue it is in, from 1 (null for a seat, and for a suspended seat's leave, which is not paced).</summary>
             public int? Place { get; set; }
+            /// <summary>A suspended seat's request to leave: served at the next change point, ahead of the paced requests and outside their limit.</summary>
+            public bool? LeavesAtNextChangePoint { get; set; }
             /// <summary>For a request to leave: the block that mined it, and whether it is a declaration of S3C.</summary>
             public long? LeaveRequestedAtHeight { get; set; }
             public bool? LeaveToS3C { get; set; }
@@ -159,6 +161,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var bondOf = heldBonds.ToDictionary(b => b.Address, StringComparer.Ordinal);
             long? Age(string address) => bondOf.TryGetValue(address, out var b) && b.FundedSinceHeight != 0 ? next - b.FundedSinceHeight : null;
             var rows = ValidatorSeats.AllRows(db).ToList();
+            var rowOf = rows.GroupBy(r => r.Address, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             var members = new HashSet<string>(set.Members, StringComparer.Ordinal);
             return new SeatFigures
             {
@@ -169,16 +172,24 @@ namespace VerifiedXCore.Bitcoin.Services
                 BondedVfxOutsideP = heldBonds.Count(b => !members.Contains(b.Address)) * ValidatorService.ValidatorRequiredAmount(),
                 Seats = set.Members.Select(a => new SeatEntry
                 {
-                    Address = a, AgeBlocks = Age(a), AgedAtHeight = rows.FirstOrDefault(r => r.Address == a)?.AgedAtHeight ?? 0,
+                    Address = a, AgeBlocks = Age(a), AgedAtHeight = rowOf.TryGetValue(a, out var row) ? row.AgedAtHeight : 0,
                 }).ToList(),
                 JoinQueue = rows.Where(r => r.State == SeatState.Queued).OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
                     .Select((r, i) => new SeatEntry { Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight, Place = i + 1 }).ToList(),
-                LeaveQueue = rows.Where(r => r.LeaveRequestedAtHeight > 0).OrderBy(r => r.LeaveRequestedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
-                    .Select((r, i) => new SeatEntry
+                // In the order ValidatorSeats.Step serves them: a suspended seat's request at the next change point, unpaced;
+                // then the seats' requests by the block that mined them, at the leave pace.
+                LeaveQueue = rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Suspended).OrderBy(r => r.LeaveRequestedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
+                    .Select(r => new SeatEntry
                     {
-                        Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight, Place = i + 1,
+                        Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight, LeavesAtNextChangePoint = true,
                         LeaveRequestedAtHeight = r.LeaveRequestedAtHeight, LeaveToS3C = r.LeaveToS3C,
-                    }).ToList(),
+                    })
+                    .Concat(rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Seat).OrderBy(r => r.LeaveRequestedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
+                        .Select((r, i) => new SeatEntry
+                        {
+                            Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight, Place = i + 1,
+                            LeaveRequestedAtHeight = r.LeaveRequestedAtHeight, LeaveToS3C = r.LeaveToS3C,
+                        })).ToList(),
                 Suspended = rows.Where(r => r.State == SeatState.Suspended).OrderBy(r => r.Address, StringComparer.Ordinal)
                     .Select(r => new SeatEntry { Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight }).ToList(),
             };
