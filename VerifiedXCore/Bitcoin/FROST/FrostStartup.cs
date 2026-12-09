@@ -39,6 +39,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         public void Configure(IApplicationBuilder app)
         {
+            app.UseBanList();      // a banned address reaches no FROST route (the other servers drop it in UseQuietCutOffBodies)
             app.Use(FrostConnectionLimits.TrackRequest);
             app.Use(FrostRequestBodyLimits.Bound);
             // What a body holds is judged before any route parses it (each route reads it itself).
