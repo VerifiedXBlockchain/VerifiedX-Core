@@ -18,6 +18,42 @@ namespace VerifiedXCore.Bitcoin.Services
             public HashSet<string> LockIds { get; } = new(StringComparer.Ordinal);
             /// <summary>Exits the block has completed ("complete:" + burn) or failed ("fail:" + burn), from Globals.BridgeFailKeepsLocksHeight.</summary>
             public HashSet<string> ClosedExits { get; } = new(StringComparer.Ordinal);
+            /// <summary>Sats the block's earlier bridge locks add to the pool, counted against the lock ceiling (BridgeLockCeiling).</summary>
+            public long LockedSats { get; set; }
+            /// <summary>The Bitcoin locked for vBTC.b in committed state, read once for the block (BridgeLockCeiling.LockedSats).</summary>
+            public long? CommittedLockedSats { get; set; }
+            /// <summary>What each registered transaction claimed, by its hash, so a producer can give a replaced one's claims back.</summary>
+            public Dictionary<string, Claims> ByTx { get; } = new(StringComparer.Ordinal);
+        }
+
+        /// <summary>The entries one transaction added to a <see cref="State"/>.</summary>
+        public sealed class Claims
+        {
+            public List<string> Burns { get; } = new();
+            public List<string> LockIds { get; } = new();
+            public List<string> ClosedExits { get; } = new();
+            public long LockedSats { get; set; }
+        }
+
+        private static Claims ClaimsOf(State state, Transaction tx)
+        {
+            var key = tx.Hash ?? "";
+            if (!state.ByTx.TryGetValue(key, out var c)) state.ByTx[key] = c = new Claims();
+            return c;
+        }
+
+        /// <summary>
+        /// Gives back everything <paramref name="tx"/> claimed in <paramref name="state"/>: a producer that replaces a selected
+        /// transaction (a higher fee for the same nonce) drops it from the block, and what it claimed (its burn, its locks, its
+        /// room under the lock ceiling) must not keep its replacement, or another transaction, out.
+        /// </summary>
+        public static void Release(Transaction tx, State state)
+        {
+            if (tx == null || state == null || !state.ByTx.Remove(tx.Hash ?? "", out var c)) return;
+            foreach (var b in c.Burns) state.BurnHashes.Remove(b);
+            foreach (var id in c.LockIds) state.LockIds.Remove(id);
+            foreach (var e in c.ClosedExits) state.ClosedExits.Remove(e);
+            state.LockedSats -= c.LockedSats;
         }
 
         /// <summary>The reason a second failure of one exit in a block is refused (a producer's fault, not this node's state).</summary>
@@ -32,7 +68,8 @@ namespace VerifiedXCore.Bitcoin.Services
             || type == TransactionType.VBTC_V2_BRIDGE_UNLOCK
             || type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL
             || type == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
-            || type == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND; // claims its burn: an exit and a refund of one burn do not share a block
+            || type == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND // claims its burn: an exit and a refund of one burn do not share a block
+            || type == TransactionType.VBTC_V2_BRIDGE_LOCK;       // the block's locks together stay under the lock ceiling
 
         /// <summary>
         /// Registers the burn hash and lock IDs a bridge transaction claims. Returns false (with a
@@ -50,6 +87,21 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var at = height ?? ((Globals.LastBlock?.Height ?? -1) + 1);
 
+            // Bridge locks claim nothing but room under the ceiling: the block's locks together stay under it
+            // (BridgeLockCeiling, from Globals.SeatRolesHeight). Below that height a lock passes as before.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK)
+            {
+                if (!BridgeLockCeiling.Active(at)) return (true, "");
+                long sats;
+                try { sats = jobj["AmountSats"]?.ToObject<long?>() ?? 0; }
+                catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException or ArgumentException or Newtonsoft.Json.JsonException) { return (true, ""); }
+                state.CommittedLockedSats ??= BridgeLockCeiling.LockedSats();
+                if (BridgeLockCeiling.Refusal(sats, at, state.LockedSats, state.CommittedLockedSats) is { } over) return (false, over);
+                state.LockedSats += Math.Max(0L, sats);
+                ClaimsOf(state, tx).LockedSats += Math.Max(0L, sats);
+                return (true, "");
+            }
+
             // A completion and a failure of one exit do not share a block, from Globals.BridgeFailKeepsLocksHeight: both are
             // judged on the exit as the block before left it, and from that height a failure gives its locks back for use,
             // so an exit completed (paid on Bitcoin) and failed in one block left its paid locks to be drawn again. The
@@ -61,6 +113,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (completed.Length == 0) return (true, "");
                 if (state.ClosedExits.Contains("fail:" + completed) || !state.ClosedExits.Add("complete:" + completed))
                     return (false, $"{ExitAlreadyClosedPrefix}: burn {completed} is closed by an earlier transaction of the block.");
+                ClaimsOf(state, tx).ClosedExits.Add("complete:" + completed);
                 return (true, "");
             }
 
@@ -76,7 +129,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, $"{ExitAlreadyClosedPrefix}: burn {failed} is closed by an earlier transaction of the block.");
                 if (!state.BurnHashes.Add("fail:" + failed))
                     return (false, $"{ExitAlreadyFailedPrefix}: burn {failed} is failed by an earlier transaction of the block.");
-                if (at >= Globals.BridgeFailKeepsLocksHeight) state.ClosedExits.Add("fail:" + failed);
+                var failClaims = ClaimsOf(state, tx);
+                failClaims.Burns.Add("fail:" + failed);
+                if (at >= Globals.BridgeFailKeepsLocksHeight && state.ClosedExits.Add("fail:" + failed)) failClaims.ClosedExits.Add("fail:" + failed);
                 return (true, "");
             }
 
@@ -96,8 +151,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (state.LockIds.Contains(id))
                     return (false, $"Bridge lock {id} is already drawn on by an earlier bridge transaction within this block.");
 
-            if (burn.Length > 0) state.BurnHashes.Add(burn);
-            foreach (var id in lockIds) state.LockIds.Add(id);
+            var claims = ClaimsOf(state, tx);
+            if (burn.Length > 0 && state.BurnHashes.Add(burn)) claims.Burns.Add(burn);
+            foreach (var id in lockIds) if (state.LockIds.Add(id)) claims.LockIds.Add(id);
             return (true, "");
         }
 
