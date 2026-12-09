@@ -23,6 +23,38 @@ namespace VerifiedXCore.Bitcoin.Services
             public int Threshold { get; set; }
             /// <summary>Bitcoin the chain holds as unspent or pinned at this address, in sats.</summary>
             public long BitcoinSats { get; set; }
+            /// <summary>How many of the key's holders are seats in force (null before the seats are kept).</summary>
+            public int? HoldersInP { get; set; }
+        }
+
+        /// <summary>One seat, or one address waiting to join or leave.</summary>
+        public sealed class SeatEntry
+        {
+            public string Address { get; set; } = "";
+            /// <summary>Blocks its bond has been funded for (null when it holds no funded bond).</summary>
+            public long? AgeBlocks { get; set; }
+            public long AgedAtHeight { get; set; }
+            /// <summary>Its place in the queue it is in, from 1 (null for a seat).</summary>
+            public int? Place { get; set; }
+            /// <summary>For a request to leave: the block that mined it, and whether it is a declaration of S3C.</summary>
+            public long? LeaveRequestedAtHeight { get; set; }
+            public bool? LeaveToS3C { get; set; }
+        }
+
+        /// <summary>The seats (ValidatorSeats), from SeatPopulationHeight: who is in P, who waits, and the ceremony stop.</summary>
+        public sealed class SeatFigures
+        {
+            /// <summary>The change point whose set is in force for the next block.</summary>
+            public long ChangePointHeight { get; set; }
+            public int N { get; set; }
+            public int Reference { get; set; }
+            public bool CeremoniesStopped { get; set; }
+            /// <summary>Bonded VFX that is not a seat's: S3C validators, suspended seats, aged bonds still queued, young bonds.</summary>
+            public decimal BondedVfxOutsideP { get; set; }
+            public List<SeatEntry> Seats { get; set; } = new();
+            public List<SeatEntry> JoinQueue { get; set; } = new();
+            public List<SeatEntry> LeaveQueue { get; set; } = new();
+            public List<SeatEntry> Suspended { get; set; } = new();
         }
 
         public sealed class Figures
@@ -38,6 +70,11 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Of that, the Bitcoin at retired addresses (keys replaced and not yet swept).</summary>
             public long RetiredAddressSats { get; set; }
             public List<VaultAddress> PublicVaultAddresses { get; set; } = new();
+            /// <summary>The seats, from SeatPopulationHeight (null before).</summary>
+            public SeatFigures? Seats { get; set; }
+            /// <summary>The ceiling on the Bitcoin locked for vBTC.b, from SeatRolesHeight (null before), and how far the pool is above it.</summary>
+            public long? BridgeCeilingSats { get; set; }
+            public long? BridgeExcessSats { get; set; }
         }
 
         /// <summary>
@@ -68,7 +105,10 @@ namespace VerifiedXCore.Bitcoin.Services
             var next = tip + 1;
             var db = BtcAttestStore.Db;
 
-            var bonds = ValidatorBond.AllRows(db).Count(r => ValidatorBond.Active(next) && ValidatorBond.Holds(r, next));
+            var bondRows = ValidatorBond.AllRows(db).Where(r => ValidatorBond.Active(next) && ValidatorBond.Holds(r, next)).ToList();
+            var bonds = bondRows.Count;
+            var seatSet = ValidatorSeats.Active(next) ? ValidatorSeats.SetInForceAt(next, db) : null;
+            var inP = seatSet == null ? null : new HashSet<string>(seatSet.Members, StringComparer.Ordinal);
             var locked = VBTCBridgeLockState.GetCollection().Find(x => !x.IsUnlocked).Sum(x => Math.Max(0L, x.AmountSats - x.UnlockedAmountSats));
 
             // A coin with no script recorded is at its vault's first script, as BtcAttestStore.ScriptRowOfCoin reads it.
@@ -94,9 +134,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     Holders = BtcVaultKeys.Holders(key).Count,
                     Threshold = BtcVaultKeys.MinSigners(key),
                     BitcoinSats = held.TryGetValue(key.ScriptHex, out var sats) ? sats : 0,
+                    HoldersInP = inP == null ? null : BtcVaultKeys.Holders(key).Count(inP.Contains),
                 });
             }
 
+            long? ceiling = BridgeLockCeiling.Active(next) ? BridgeLockCeiling.CeilingSats(next) : null;
             return new Figures
             {
                 AsOfHeight = tip,
@@ -106,6 +148,39 @@ namespace VerifiedXCore.Bitcoin.Services
                 PublicVaultSats = addresses.Sum(a => a.BitcoinSats),
                 RetiredAddressSats = addresses.Where(a => a.Retired).Sum(a => a.BitcoinSats),
                 PublicVaultAddresses = addresses,
+                Seats = seatSet == null ? null : Seats(seatSet, bondRows, next, db),
+                BridgeCeilingSats = ceiling,
+                BridgeExcessSats = ceiling == null ? null : Math.Max(0L, locked - ceiling.Value),
+            };
+        }
+
+        private static SeatFigures Seats(SeatSetRow set, List<ValidatorBondRow> heldBonds, long next, LiteDB.LiteDatabase db)
+        {
+            var bondOf = heldBonds.ToDictionary(b => b.Address, StringComparer.Ordinal);
+            long? Age(string address) => bondOf.TryGetValue(address, out var b) && b.FundedSinceHeight != 0 ? next - b.FundedSinceHeight : null;
+            var rows = ValidatorSeats.AllRows(db).ToList();
+            var members = new HashSet<string>(set.Members, StringComparer.Ordinal);
+            return new SeatFigures
+            {
+                ChangePointHeight = set.ChangePointHeight,
+                N = set.Members.Count,
+                Reference = set.Reference,
+                CeremoniesStopped = ValidatorSeats.CeremoniesStoppedAt(next, db),
+                BondedVfxOutsideP = heldBonds.Count(b => !members.Contains(b.Address)) * ValidatorService.ValidatorRequiredAmount(),
+                Seats = set.Members.Select(a => new SeatEntry
+                {
+                    Address = a, AgeBlocks = Age(a), AgedAtHeight = rows.FirstOrDefault(r => r.Address == a)?.AgedAtHeight ?? 0,
+                }).ToList(),
+                JoinQueue = rows.Where(r => r.State == SeatState.Queued).OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
+                    .Select((r, i) => new SeatEntry { Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight, Place = i + 1 }).ToList(),
+                LeaveQueue = rows.Where(r => r.LeaveRequestedAtHeight > 0).OrderBy(r => r.LeaveRequestedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
+                    .Select((r, i) => new SeatEntry
+                    {
+                        Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight, Place = i + 1,
+                        LeaveRequestedAtHeight = r.LeaveRequestedAtHeight, LeaveToS3C = r.LeaveToS3C,
+                    }).ToList(),
+                Suspended = rows.Where(r => r.State == SeatState.Suspended).OrderBy(r => r.Address, StringComparer.Ordinal)
+                    .Select(r => new SeatEntry { Address = r.Address, AgeBlocks = Age(r.Address), AgedAtHeight = r.AgedAtHeight }).ToList(),
             };
         }
     }

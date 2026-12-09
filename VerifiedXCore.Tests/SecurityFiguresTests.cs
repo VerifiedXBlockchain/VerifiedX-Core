@@ -136,6 +136,54 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(await VerifiedXCore.Bitcoin.Services.SecurityFigures.ComputeAsync(TimeSpan.FromMilliseconds(50)));
         }
 
+        /// <summary>
+        /// From SeatPopulationHeight the route also shows the seats: N, the reference and the ceremony stop, each seat's age,
+        /// the join and leave queues in their order, suspended seats, the bonded stake outside P, how many of each key's holders
+        /// are seats, and from SeatRolesHeight the vBTC.b ceiling and any excess over it.
+        /// </summary>
+        [Fact]
+        public async Task FromTheSeatHeights_TheRouteShowsTheSeatsTheirQueuesAndTheCeiling()
+        {
+            var prior = (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks);
+            try
+            {
+                Globals.SeatPopulationHeight = 100;
+                Globals.SeatRolesHeight = 100;
+                Globals.SeatChangePointBlocks = 100;
+                foreach (var a in new[] { "xA", "xB", "xC", "xQ1", "xQ2", "xL", "xS" }) Bond(a);
+                BtcAttestStore.Db.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection)
+                    .Upsert(new SeatSetRow { ChangePointHeight = 2_000, Members = new List<string> { "xA", "xB", "xC", "xL" }, Reference = 5 });
+                var seats = BtcAttestStore.Db.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection);
+                foreach (var a in new[] { "xA", "xB", "xC" }) seats.Upsert(new ValidatorSeatRow { Address = a, State = SeatState.Seat, AgedAtHeight = 500 });
+                seats.Upsert(new ValidatorSeatRow { Address = "xL", State = SeatState.Seat, AgedAtHeight = 500, LeaveRequestedAtHeight = 1_950 });
+                seats.Upsert(new ValidatorSeatRow { Address = "xQ2", State = SeatState.Queued, AgedAtHeight = 1_900 });
+                seats.Upsert(new ValidatorSeatRow { Address = "xQ1", State = SeatState.Queued, AgedAtHeight = 1_800 });
+                seats.Upsert(new ValidatorSeatRow { Address = "xS", State = SeatState.Suspended, AgedAtHeight = 500 });
+                Key("v1", "bb", 1, retired: false, holders: 3, threshold: 2);   // holders xHolder000..002: none are seats
+                VBTCBridgeLockState.GetCollection().Insert(new VBTCBridgeLockState { LockId = "big", AmountSats = 500_000_000 });
+
+                var f = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
+                var p = f["Seats"]!;
+                Assert.Equal(2_000, p["ChangePointHeight"]!.Value<long>());
+                Assert.Equal(4, p["N"]!.Value<int>());
+                Assert.Equal(5, p["Reference"]!.Value<int>());
+                Assert.True(p["CeremoniesStopped"]!.Value<bool>());         // 4 x 10 = 40 is below 9 x 5 = 45
+                Assert.Equal(15_000M, p["BondedVfxOutsideP"]!.Value<decimal>()); // xQ1, xQ2, xS
+                Assert.Equal(new[] { "xQ1", "xQ2" }, p["JoinQueue"]!.Select(e => e["Address"]!.Value<string>()));
+                Assert.Equal(1, p["JoinQueue"]![0]!["Place"]!.Value<int>());
+                Assert.Equal("xL", p["LeaveQueue"]![0]!["Address"]!.Value<string>());
+                Assert.Equal("xS", p["Suspended"]![0]!["Address"]!.Value<string>());
+                Assert.Equal(2_001 - 200, p["Seats"]![0]!["AgeBlocks"]!.Value<long>());
+                Assert.Equal(0, f["PublicVaultAddresses"]![0]!["HoldersInP"]!.Value<int>());
+                Assert.Equal(400_000_000, f["BridgeCeilingSats"]!.Value<long>());
+                Assert.Equal(100_000_000, f["BridgeExcessSats"]!.Value<long>());
+            }
+            finally
+            {
+                (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = prior;
+            }
+        }
+
         [Fact]
         public async Task WithNothingOnChain_TheRouteAnswersWithZeros()
         {
@@ -143,6 +191,7 @@ namespace VerifiedXCore.Tests
             Assert.True(json["Success"]!.Value<bool>(), json.ToString());
             Assert.Equal(0, json["Figures"]!["Bonds"]!.Value<int>());
             Assert.Empty(json["Figures"]!["PublicVaultAddresses"]!);
+            Assert.Equal(JTokenType.Null, json["Figures"]!["Seats"]!.Type);  // before the seats are kept
         }
     }
 }

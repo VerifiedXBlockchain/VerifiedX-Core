@@ -191,6 +191,10 @@ namespace VerifiedXCore.Services
             return row != null && string.Equals(row.Address, address, StringComparison.Ordinal) ? row : null;
         }
 
+        /// <summary>Every seat row (the seeding marker left out), for read-only figures.</summary>
+        public static IEnumerable<ValidatorSeatRow> AllRows(LiteDatabase? db = null) =>
+            (db == null && Db == null) ? Enumerable.Empty<ValidatorSeatRow>() : Rows(db).FindAll().Where(r => r.Address != SeededMarker);
+
         private static void Save(ValidatorSeatRow row, LiteDatabase? db)
         {
             row.LastModifiedHeight = StateWriteContext.StampHeight;
