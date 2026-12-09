@@ -354,12 +354,14 @@ namespace VerifiedXCore.Services
             // suspended at the next change point for want of one: a stale entry is passed over and the next one taken. A
             // returning seat passed over is suspended again from here (it stays in the reference, and its silence counts to
             // an exit from here); any other stays queued, out of the reference, until a sign of life.
+            // Every queued row is looked at, also once the pace is used up: a stale returning seat further back is suspended
+            // again now, not left queued (and in the reference) until it reaches the head.
             var admitWindow = Math.Max(1, Globals.SeatSuspendBlocks - Globals.SeatChangePointBlocks);
             var joins = JoinsAt(n);
+            var newSeats = 0;
             foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
                          .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
             {
-                if (joins == 0) break;
                 if (!HasSignOfLife(row.LastSignOfLifeHeight, height, admitWindow))
                 {
                     if (row.Returning)
@@ -371,6 +373,8 @@ namespace VerifiedXCore.Services
                     }
                     continue;
                 }
+                if (joins == 0) continue;
+                if (!row.Returning) newSeats++;                               // a returning seat is counted already
                 row.State = SeatState.Seat;
                 row.EnteredAtHeight = height;
                 row.Returning = false;
@@ -381,9 +385,10 @@ namespace VerifiedXCore.Services
             var members = rows.Where(r => r.State == SeatState.Seat).Select(r => r.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
             // The reference falls only at the pace: by at most LeavesAt(n) a change point from the last set's, whatever took the
             // seats out (a request served, a suspended seat's exit served at once, a long silence, a bond gone). Exits are still
-            // served at once; only the count the ceremony stop compares against keeps them until their turn. Joins raise it at once.
+            // served at once; only the count the ceremony stop compares against keeps them until their turn. A new seat raises it
+            // at once, the carried count too, so a join does not hide an exit still waiting its turn.
             var counted = rows.Count(r => r.State == SeatState.Seat || r.State == SeatState.Suspended || (r.State == SeatState.Queued && r.Returning));
-            var reference = Math.Max(counted, (SetInForceAt(height, db)?.Reference ?? 0) - LeavesAt(n));
+            var reference = Math.Max(counted, (SetInForceAt(height, db)?.Reference ?? 0) - LeavesAt(n) + newSeats);
             Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.StampHeight });
         }
 

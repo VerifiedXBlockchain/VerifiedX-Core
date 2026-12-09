@@ -558,6 +558,51 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Once the pace's joins are taken, a stale returning seat further back in the queue is still suspended again at that
+        /// change point, not left queued until it reaches the head.
+        /// </summary>
+        [Fact]
+        public async Task AStaleReturningSeatBehindTheJoins_IsSuspendedAgainAtOnce()
+        {
+            await EightSeats();
+            await Apply(850, Heartbeats(_old.Take(4)));
+            await Apply(900);                                         // _old[4.._7] suspended
+            await Apply(950, Heartbeats(_old.Take(8)));
+            await Apply(1_000);                                       // all four back in the queue; one enters
+            await Apply(1_050, Heartbeats(_old.Take(4)));
+            await Apply(1_100);                                       // a second enters
+            var waiting = _old.Skip(4).Take(4).Select(v => ValidatorSeats.Row(v.Address)!).Where(r => r.State == SeatState.Queued)
+                .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList();
+            Assert.Equal(2, waiting.Count);
+            var (head, behind) = (_old.Single(v => v.Address == waiting[0].Address), waiting[1].Address);
+            await Apply(1_150, Heartbeats(_old.Take(4).Append(head)));
+            await Apply(1_200);                                       // the head enters; the one behind is 250 blocks stale
+            Assert.Equal(SeatState.Seat, ValidatorSeats.Row(head.Address)!.State);
+            Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(behind)!.State);
+            Assert.Equal(1_200, ValidatorSeats.Row(behind)!.SuspendedAtHeight);
+        }
+
+        /// <summary>
+        /// A seat that joins while exits still wait their turn in the reference raises it: the join is counted at once and
+        /// only the pace's one exit leaves, so the ceremony stop holds as it would without the join.
+        /// </summary>
+        [Fact]
+        public async Task AJoin_WhileExitsWaitTheirTurn_DoesNotLowerTheReference()
+        {
+            Globals.SeatLeaveWindowBlocks = 100;
+            await EightSeats();
+            await Apply(850, Heartbeats(_old.Take(5)));
+            await Apply(900);                                         // _old[5.._7] suspended
+            await Apply(950, _old.Skip(5).Take(3).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT))
+                .Concat(Heartbeats(_old.Take(5))).Concat(_late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))).ToArray());
+            await Apply(1_000);                                       // the exits served; the late validator queues and enters
+            Assert.Contains(_late[0].Address, Members(1_000));
+            Assert.Equal(6, Members(1_000).Count);
+            Assert.Equal(8, ValidatorSeats.SetAt(1_000)!.Reference);   // 8 less one exit, plus the join
+            Assert.True(ValidatorSeats.CeremoniesStoppedAt(1_001));
+        }
+
+        /// <summary>
         /// Seats that leave all at once by any path (here a long silence, the bond kept) leave the reference one a change point
         /// at this size, not together.
         /// </summary>
