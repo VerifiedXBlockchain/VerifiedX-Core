@@ -738,13 +738,14 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // The leader's signature over the whole start (fourth review, round 4): required for a re-key, whose
                             // leader is a validator with its key on its node; a web wallet's pre-signed start has none.
+                            // From Globals.CeremonyStartSignedHeight every start (TM-K1): its network named, signed in full by its
+                            // leader or by the coordinator its owner delegated to.
                             var startBodyHash = FrostDkgLeaderAuth.StartBodyHash(request);
-                            var leaderSignedStart = !string.IsNullOrEmpty(request.BodySignature)
-                                && SignatureService.VerifySignature(request.LeaderAddress, FrostDkgLeaderAuth.StartMessage(startBodyHash), request.BodySignature);
-                            if (!leaderSignedStart && (!string.IsNullOrEmpty(request.BodySignature) || !string.IsNullOrEmpty(request.RekeyOf)))
+                            var (startSignatureRefusal, contentSigner, leaderSignedStart) = FrostDkgLeaderAuth.StartSignature(request, startBodyHash, (Globals.LastBlock?.Height ?? 0) + 1);
+                            if (startSignatureRefusal != null)
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "A re-key's start is signed in full by its leader (and a signature given must be valid)." }));
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = startSignatureRefusal }));
                                 return;
                             }
                             // A session id and a re-key's UID are the leader's own: another validator's signed start under them,
@@ -784,7 +785,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 // A copy without the leader's full signature may have opened it: the signed one makes it the
                                 // leader's (its Round 2 set and shares then come from the leader only).
-                                if (leaderSignedStart) alreadyOpen.LeaderSigned = true;
+                                if (leaderSignedStart) { alreadyOpen.LeaderSigned = true; alreadyOpen.ContentSigner = contentSigner; }
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
                                 {
@@ -966,6 +967,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 SourceIp = dkgSource,
                                 RekeyOf = string.IsNullOrEmpty(request.RekeyOf) ? null : request.RekeyOf,
                                 LeaderSigned = leaderSignedStart,
+                                ContentSigner = contentSigner,
                                 StartRemoteIp = FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress),
                                 StartBodyHash = startBodyHash,
                                 MyParticipantIndex = myParticipantId,
@@ -1365,7 +1367,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         using (var reader = new StreamReader(context.Request.Body))
                         {
                             var body = await reader.ReadToEndAsync();
-                            if (session.LeaderSigned && !SignatureService.VerifySignature(session.LeaderAddress,
+                            if (session.LeaderSigned && !SignatureService.VerifySignature(session.ContentSigner ?? session.LeaderAddress,
                                     FrostDkgLeaderAuth.ContentMessage("ROUND2", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString()))
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -1771,7 +1773,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         using (var bodyReader = new StreamReader(context.Request.Body)) body = await bodyReader.ReadToEndAsync();
                         // The leader's signature is checked before the lock, and the lock is waited for a bounded time:
                         // unsigned bodies queued behind it were hashed one by one while the leader's batch waited (round 13).
-                        if (session.LeaderSigned && !SignatureService.VerifySignature(session.LeaderAddress,
+                        if (session.LeaderSigned && !SignatureService.VerifySignature(session.ContentSigner ?? session.LeaderAddress,
                                 FrostDkgLeaderAuth.ContentMessage("SHARES", sessionId, body), context.Request.Headers[FrostDkgLeaderAuth.ContentSignatureHeader].ToString()))
                         {
                             context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -3727,8 +3729,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// bodies were authenticated by nothing but the start's own signature, which every participant holds: one could fix
         /// another's Round 2 set, or send it a garbage batch that made it report and refuse the leader's real one.
         /// </summary>
+        /// From Globals.CeremonyStartSignedHeight every start is signed in full (TM-K1): no session takes its content by endpoint.
         internal static bool FromStartEndpoint(DKGSession session, HttpContext context) =>
-            session.LeaderSigned || FrostSigningAuthorization.SameLeaderEndpoint(session.StartRemoteIp, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress));
+            session.LeaderSigned
+            || (!FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1)
+                && FrostSigningAuthorization.SameLeaderEndpoint(session.StartRemoteIp, FrostSigningAuthorization.NormalizeRemoteIp(context.Connection.RemoteIpAddress)));
 
         /// <summary>
         /// Why this validator gives no share from <paramref name="share"/> for a payment on <paramref name="scUID"/>, or

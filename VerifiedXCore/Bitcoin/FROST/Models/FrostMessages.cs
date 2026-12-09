@@ -31,6 +31,21 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
         public string? BodySignature { get; set; }
+        /// <summary>
+        /// From Globals.CeremonyStartSignedHeight: the network the start is for (ConsensusMessageFormatter.NetworkName). The
+        /// start's hash covers it, so a start signed for one network is never taken on another. Null on earlier starts.
+        /// </summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
+        public string? Network { get; set; }
+        /// <summary>
+        /// A web wallet's ceremony (TM-K1): the single-use key the coordinating node made for it, which signs the whole start
+        /// and its Round 2 set and share batches in the owner's place. The owner names it in <see cref="DelegationSignature"/>.
+        /// </summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.NameBytes)]
+        public string? CoordinatorAddress { get; set; }
+        /// <summary>The owner's (<see cref="LeaderAddress"/>) signature over <see cref="FrostDkgLeaderAuth.DelegationMessage"/>.</summary>
+        [JsonBound(Bytes = FrostRequestBodyLimits.SignatureBytes)]
+        public string? DelegationSignature { get; set; }
     }
 
     /// <summary>
@@ -48,10 +63,46 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static string Sha256Hex(string text) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
 
-        /// <summary>The hash of everything a start says.</summary>
+        /// <summary>The hash of everything a start says: its network and coordinator too, when it names them.</summary>
         public static string StartBodyHash(FrostDKGStartRequest r) =>
             Sha256Hex($"{r.SessionId}|{r.SmartContractUID}|{r.LeaderAddress}|{r.Timestamp}|{r.RequiredThreshold}|{r.RekeyOf}|"
-                + string.Join(",", (r.ParticipantAddresses ?? new List<string>()).Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal)));
+                + string.Join(",", (r.ParticipantAddresses ?? new List<string>()).Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal))
+                + (r.Network == null && r.CoordinatorAddress == null ? "" : $"|{r.Network}|{r.CoordinatorAddress}"));
+
+        /// <summary>From this height every key ceremony's start is signed in full, names its network, and its round messages are signed (TM-K1).</summary>
+        public static bool StartSignedActive(long height) => height >= Globals.CeremonyStartSignedHeight;
+
+        /// <summary>
+        /// What a vault's owner signs to let the coordinating node run its ceremony: the network, the vault and the single-use
+        /// coordinator key that signs the starts and round messages in its place. Bound to the vault, so it opens no other.
+        /// </summary>
+        public static string DelegationMessage(string? network, string? smartContractUid, string? coordinatorAddress) =>
+            $"DKG-DELEGATE|{network}|{smartContractUid}|{coordinatorAddress}";
+
+        /// <summary>
+        /// Why a start is refused at <paramref name="height"/> for its signature (TM-K1), or null, with the address its content
+        /// is signed by. From the height: it names this network, a coordinator only with the owner's delegation, and is signed
+        /// in full by its leader or that coordinator. Below it: as before, a start signed in full by its leader, or (a creation
+        /// only) none at all.
+        /// </summary>
+        public static (string? Refusal, string ContentSigner, bool Signed) StartSignature(FrostDKGStartRequest r, string startBodyHash, long height)
+        {
+            var gate = StartSignedActive(height);
+            var delegated = !string.IsNullOrEmpty(r.CoordinatorAddress);
+            if (gate && !string.Equals(r.Network, VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, StringComparison.Ordinal))
+                return ($"A key ceremony's start names its network ({VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName}).", r.LeaderAddress, false);
+            if (delegated && (!gate || string.IsNullOrEmpty(r.DelegationSignature)
+                || !VerifiedXCore.Services.SignatureService.VerifySignature(r.LeaderAddress, DelegationMessage(r.Network, r.SmartContractUID, r.CoordinatorAddress), r.DelegationSignature)))
+                return ("A coordinator signs a ceremony's start only with the owner's delegation naming it, for this vault and network.", r.LeaderAddress, false);
+            var signer = delegated ? r.CoordinatorAddress! : r.LeaderAddress;
+            var signed = !string.IsNullOrEmpty(r.BodySignature)
+                && VerifiedXCore.Services.SignatureService.VerifySignature(signer, StartMessage(startBodyHash), r.BodySignature);
+            if (gate && !signed)
+                return ("A key ceremony's start is signed in full by its leader or the coordinator its owner named.", signer, false);
+            if (!signed && (!string.IsNullOrEmpty(r.BodySignature) || !string.IsNullOrEmpty(r.RekeyOf)))
+                return ("A re-key's start is signed in full by its leader (and a signature given must be valid).", signer, false);
+            return (null, signer, signed);
+        }
 
         public static string StartMessage(string startBodyHash) => $"DKG-START|{startBodyHash}";
 
@@ -405,6 +456,16 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// Only needed for DKG ceremonies. Message format: "{sessionId}.{leaderAddress}.{timestamp}"
         /// </summary>
         public string? ShareDistributionSignature { get; set; }
+
+        /// <summary>
+        /// TM-K1, from Globals.CeremonyStartSignedHeight: the owner's signature over FrostDkgLeaderAuth.DelegationMessage naming
+        /// <see cref="Coordinator"/>, which then signs the starts and round messages in the owner's place.
+        /// </summary>
+        public string? DelegationSignature { get; set; }
+
+        /// <summary>The single-use coordinator key the owner delegated to; never sent anywhere.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey? Coordinator { get; set; }
 
         /// <summary>
         /// Timestamp used when generating the share distribution signature.

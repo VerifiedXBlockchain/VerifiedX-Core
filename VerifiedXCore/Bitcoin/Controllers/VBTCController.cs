@@ -4021,11 +4021,24 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     };
                 }).ToList();
 
+                // From the signed-start height (TM-K1) every start is signed in full: the owner signs once more, delegating
+                // the starts and round messages of this vault's ceremony to a single-use key this node makes for it.
+                string? delegationMessage = null;
+                string? coordinatorAddress = null;
+                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight))
+                {
+                    coordinatorAddress = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId).Address;
+                    delegationMessage = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, ceremonyId, coordinatorAddress);
+                }
+
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
                     Message = "Sign both LeaderAuthMessages with your private key (ECDSA secp256k1) and submit via ExecuteMPCCeremonyRaw. " +
-                        "Also sign the messages in RetrySessions and submit them, so the ceremony can rerun without validators that fail it.",
+                        "Also sign the messages in RetrySessions and submit them, so the ceremony can rerun without validators that fail it." +
+                        (delegationMessage == null ? "" : " Sign DelegationMessage too and submit it as DelegationSignature: it lets this node's single-use coordinator key sign this vault's ceremony starts and round messages."),
+                    DelegationMessage = delegationMessage,
+                    CoordinatorAddress = coordinatorAddress,
                     CeremonyId = ceremonyId,
                     SessionId = sessionId,
                     OwnerAddress = payload.OwnerAddress,
@@ -4091,6 +4104,22 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 }
 
+                // From the signed-start height (TM-K1): the owner's delegation to the coordinator key made at Prepare.
+                (VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey Key, string Signature)? delegation = null;
+                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight))
+                {
+                    if (string.IsNullOrEmpty(payload.DelegationSignature))
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "DelegationSignature is required: sign the DelegationMessage PrepareMPCCeremonyRaw returned." });
+                    var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Take(payload.CeremonyId);
+                    if (coordinator == null)
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareMPCCeremonyRaw again (a key is kept for an hour)." });
+                    if (!SignatureService.VerifySignature(payload.OwnerAddress,
+                            VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, payload.CeremonyId, coordinator.Address),
+                            payload.DelegationSignature))
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
+                    delegation = (coordinator, payload.DelegationSignature);
+                }
+
                 // Anti-spam checks
                 var existingActive = _ceremonies.Values.FirstOrDefault(c =>
                     c.OwnerAddress == payload.OwnerAddress && !IsCeremonyTerminal(c.Status));
@@ -4123,8 +4152,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     StartSignature = payload.StartSignature,
                     StartTimestamp = payload.StartTimestamp,
                     ShareDistributionSignature = payload.ShareDistributionSignature,
-                    ShareDistributionTimestamp = payload.ShareDistributionTimestamp
+                    ShareDistributionTimestamp = payload.ShareDistributionTimestamp,
+                    DelegationSignature = delegation?.Signature,
+                    Coordinator = delegation?.Key,
                 };
+                foreach (var retryAuth in retryAuths) { retryAuth.DelegationSignature = delegation?.Signature; retryAuth.Coordinator = delegation?.Key; }
 
                 // Start background DKG with pre-signed auth
                 _ = Task.Run(async () =>
@@ -6338,6 +6370,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
         public string StartSignature { get; set; } = "";
         public long ShareDistributionTimestamp { get; set; }
         public string ShareDistributionSignature { get; set; } = "";
+        /// <summary>From the signed-start height (TM-K1): the owner's signature over the DelegationMessage PrepareMPCCeremonyRaw returned.</summary>
+        public string? DelegationSignature { get; set; }
         /// <summary>Optional signed sessions from the RetrySessions of PrepareMPCCeremonyRaw: one ceremony rerun each.</summary>
         public List<RawCeremonySession>? RetrySessions { get; set; }
     }
