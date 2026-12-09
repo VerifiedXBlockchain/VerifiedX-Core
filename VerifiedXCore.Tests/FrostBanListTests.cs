@@ -40,7 +40,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task TheFrostServer_DropsABannedAddressBeforeAnyRoute_AndAnswersOthers()
         {
-            var prior = Globals.BannedIPs;
+            var (prior, priorFfi) = (Globals.BannedIPs, Globals.FrostFFIAvailable);
             Globals.FrostFFIAvailable = true;
             Globals.BannedIPs = new ConcurrentDictionary<string, Peers>();
             Globals.BannedIPs["203.0.113.9"] = new Peers { PeerIP = "203.0.113.9" };
@@ -50,7 +50,7 @@ namespace VerifiedXCore.Tests
                 Assert.Null(await Post(server, "203.0.113.9"));                              // banned: no route answers
                 Assert.NotNull(await Post(server, "203.0.113.10"));                          // another address is answered
             }
-            finally { Globals.BannedIPs = prior; }
+            finally { (Globals.BannedIPs, Globals.FrostFFIAvailable) = (prior, priorFfi); }
         }
     }
 }
