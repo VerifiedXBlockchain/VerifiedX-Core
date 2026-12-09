@@ -38,10 +38,21 @@ namespace VerifiedXCore.Bitcoin.Services
             public long Height { get; set; }
         }
 
+        /// <summary>What the shares are counted over: the seats in force, or before there are seats, the public validators.</summary>
+        public const string BasisSeats = "seats", BasisPublicValidators = "public validators";
+
+        /// <summary>What an operator name is, said with every figure: nobody checks it.</summary>
+        public const string NamesAreSelfDeclared =
+            "Each name is declared by the validator itself in its own signed heartbeat or registration. Nobody verifies it: a name says who a validator claims runs it, not who does.";
+
         public sealed class OperatorFigures
         {
             public long AsOfHeight { get; set; }
-            /// <summary>The seats counted: the set in force for the next block.</summary>
+            /// <summary><see cref="BasisSeats"/>, or <see cref="BasisPublicValidators"/> before the seats are kept.</summary>
+            public string Basis { get; set; } = BasisSeats;
+            /// <summary><see cref="NamesAreSelfDeclared"/>.</summary>
+            public string Names { get; set; } = NamesAreSelfDeclared;
+            /// <summary>The seats counted: the set in force for the next block. 0 when the basis is the public validators.</summary>
             public long ChangePointHeight { get; set; }
             public int N { get; set; }
             /// <summary>By seats, most first (then by name).</summary>
@@ -52,12 +63,16 @@ namespace VerifiedXCore.Bitcoin.Services
             public List<OperatorDeclaration> Declarations { get; set; } = new();
         }
 
-        /// <summary>The operator name as declared, trimmed, or null when it is not 1 to 64 letters, digits, spaces or . - _ &amp; ' ( ) ,.</summary>
+        /// <summary>
+        /// The operator name as declared, trimmed, or null when it is not 1 to 64 ASCII letters, digits, spaces or
+        /// . - _ &amp; ' ( ) ,. ASCII only: a letter from another script that looks like a Latin one (a Cyrillic "а") would let
+        /// one operator's seats pass for another's.
+        /// </summary>
         public static string? OperatorName(string? raw)
         {
             var name = raw?.Trim();
             if (string.IsNullOrEmpty(name) || name.Length > OperatorNameMaxLength) return null;
-            return name.All(c => char.IsLetterOrDigit(c) || c == ' ' || ".-_&'(),".IndexOf(c) >= 0) ? name : null;
+            return name.All(c => c < 128 && (char.IsLetterOrDigit(c) || c == ' ' || ".-_&'(),".IndexOf(c) >= 0)) ? name : null;
         }
 
         /// <summary>What this validator puts in its heartbeats and registration: its configured operator, or "" (none).</summary>
@@ -89,12 +104,28 @@ namespace VerifiedXCore.Bitcoin.Services
             return latest.Values.Where(d => d != null).Select(d => d!).OrderBy(d => d.Address, StringComparer.Ordinal).ToList();
         }
 
+        /// <summary>
+        /// Each operator's share of the seats in force for the block after <paramref name="tip"/>; before the seats are kept,
+        /// of the public validators (the doc lists the shares from step 0), with <see cref="OperatorFigures.Basis"/> saying which.
+        /// </summary>
+        /// <summary>The public validators with a registration or heartbeat in the sign-of-life window up to <paramref name="tip"/>, the window the declarations are read in.</summary>
+        private static List<string> PublicValidatorsSeen(long tip)
+        {
+            try
+            {
+                return VBTCValidatorRegistry.GetValidatorsSeenWithin(tip, (int)Math.Min(int.MaxValue, Globals.SeatSignOfLifeBlocks))
+                    .Where(v => !v.IsS3C && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress)
+                    .Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            }
+            catch (Exception) { return new List<string>(); }   // a display: nothing to show rather than a failed route
+        }
+
         internal static OperatorFigures? Operators(long tip)
         {
             var set = ValidatorSeats.SetInForceAt(tip + 1);
-            if (set == null) return null;
-            var declarations = Declarations(tip, new HashSet<string>(set.Members, StringComparer.Ordinal));
-            var n = set.Members.Count;
+            var counted = set?.Members ?? PublicValidatorsSeen(tip);
+            var declarations = Declarations(tip, new HashSet<string>(counted, StringComparer.Ordinal));
+            var n = counted.Count;
             decimal Share(int count) => n == 0 ? 0 : Math.Round(count * 100M / n, 2);
             var declared = declarations
                 .GroupBy(d => d.Operator, StringComparer.OrdinalIgnoreCase)
@@ -111,7 +142,8 @@ namespace VerifiedXCore.Bitcoin.Services
             return new OperatorFigures
             {
                 AsOfHeight = tip,
-                ChangePointHeight = set.ChangePointHeight,
+                Basis = set == null ? BasisPublicValidators : BasisSeats,
+                ChangePointHeight = set?.ChangePointHeight ?? 0,
                 N = n,
                 Declared = declared,
                 UndeclaredSeats = undeclared,

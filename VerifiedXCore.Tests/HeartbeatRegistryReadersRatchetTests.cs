@@ -34,6 +34,7 @@ namespace VerifiedXCore.Tests
             "Bitcoin/Services/BaseSignerSetPolicy.cs",          // the Base list until the Base contract's list is the seats
             "Bitcoin/Services/BaseValidatorSyncService.cs",
             "Bitcoin/Services/FrostKeyBackupService.cs",
+            "Bitcoin/Services/SecurityFigures.Operators.cs",    // operator shares before the seats are kept (a display)
             "Bitcoin/Services/UserBridgeMintService.cs",
             "Bitcoin/Services/VBTCCancellationVoting.cs",       // S3C vaults' voters, and every vault below SeatRolesHeight
             "Bitcoin/Services/VBTCService.cs",

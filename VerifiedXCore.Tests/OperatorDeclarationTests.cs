@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A heartbeat as VBTCValidatorHeartbeatService builds it, carrying <paramref name="operatorField"/> (omitted when null, as an older build sends it).</summary>
-        private static Transaction Heartbeat(V v, string? operatorField)
+        private static Transaction Heartbeat(V v, string? operatorField, TransactionType type = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
         {
             var data = JObject.FromObject(new
             {
@@ -46,7 +46,7 @@ namespace VerifiedXCore.Tests
             var tx = new Transaction
             {
                 Timestamp = TimeUtil.GetTime(), FromAddress = v.Address, ToAddress = v.Address, Amount = 0.0M, Fee = 0.0M,
-                Nonce = StateData.GetSpecificAccountStateTrei(v.Address)!.Nonce, TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT,
+                Nonce = StateData.GetSpecificAccountStateTrei(v.Address)!.Nonce, TransactionType = type,
                 Data = data.ToString(Formatting.None),
             };
             tx.Build();
@@ -68,6 +68,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal("", SecurityFigures.DeclaredOperator());
             Globals.ValidatorOperator = "";
             Assert.Equal("", SecurityFigures.DeclaredOperator());
+            Globals.ValidatorOperator = "\u0410cme";                           // a Cyrillic A: it would pass for "Acme"
+            Assert.Equal("", SecurityFigures.DeclaredOperator());
+            Assert.Null(SecurityFigures.OperatorName("Acm\u00e9"));
         }
 
         [Fact]
@@ -99,6 +102,8 @@ namespace VerifiedXCore.Tests
             });
 
             var f = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!["Operators"]!;
+            Assert.Equal(SecurityFigures.BasisSeats, f["Basis"]!.Value<string>());
+            Assert.Equal(SecurityFigures.NamesAreSelfDeclared, f["Names"]!.Value<string>());      // said with every figure
             Assert.Equal(4, f["N"]!.Value<int>());
             var declared = f["Declared"]!.ToList();
             Assert.Equal(2, declared.Count);
@@ -154,13 +159,25 @@ namespace VerifiedXCore.Tests
             finally { SecurityFigures.AfterOperatorsReadForTests = null; }
         }
 
+        /// <summary>
+        /// Before the seats are kept the shares are counted over the public validators (the doc lists them from step 0), and
+        /// the figures say so.
+        /// </summary>
         [Fact]
-        public async Task BeforeTheSeatsAreKept_ThereAreNoOperatorFigures()
+        public async Task BeforeTheSeatsAreKept_TheSharesAreOfThePublicValidators()
         {
             await Start();
             Globals.SeatPopulationHeight = long.MaxValue;
-            var f = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
-            Assert.Equal(JTokenType.Null, f["Operators"]!.Type);
+            var hash = $"op-public-{Guid.NewGuid():N}";                           // its own: the registry keeps block summaries by hash
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = H1 + 1, Hash = hash, PrevHash = $"op{H1}", Transactions = new List<Transaction> { Heartbeat(Signers[0], "Acme", TransactionType.VBTC_V2_VALIDATOR_REGISTER), Heartbeat(Signers[1], "Acme", TransactionType.VBTC_V2_VALIDATOR_REGISTER) } });
+            Globals.LastBlock = new Block { Height = H1 + 1, Hash = hash };
+            VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.InvalidateCache();
+            var f = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!["Operators"]!;
+            Assert.Equal(SecurityFigures.BasisPublicValidators, f["Basis"]!.Value<string>());
+            var n = f["N"]!.Value<int>();
+            Assert.True(n >= 2, $"N = {n}");                                                  // the public validators seen, these two among them
+            var acme = f["Declared"]!.Single(d => d["Operator"]!.Value<string>() == "Acme");
+            Assert.Equal(2, acme["Seats"]!.Value<int>());
         }
     }
 }
