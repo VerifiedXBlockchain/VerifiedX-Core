@@ -217,6 +217,60 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10, Members(800).Count);
         }
 
+        /// <summary>The ceiling is the largest P whose public ceremony (90% of it) fits the 512 holders a key may have.</summary>
+        [Fact]
+        public void TheSeatCeiling_IsTheLargestPWhoseCeremonyFits()
+        {
+            Assert.True(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairParticipants(ValidatorSeats.MaxSeats) <= VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants);
+            Assert.True(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.PairParticipants(ValidatorSeats.MaxSeats + 1) > VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants);
+        }
+
+        /// <summary>A full P takes nobody from the queue; a seat that leaves makes room, and the queue's head takes it.</summary>
+        [Fact]
+        public async Task AFullP_TakesAJoinOnlyAsASeatLeaves()
+        {
+            var prior = ValidatorSeats.MaxSeats;
+            Globals.SeatLeaveWindowBlocks = 100;
+            try
+            {
+                ValidatorSeats.MaxSeats = 8;
+                await EightSeats();
+                await Apply(650, _late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).Concat(Heartbeats(_old.Take(8))).ToArray());
+                await Apply(700);
+                Assert.Equal(SeatState.Queued, ValidatorSeats.Row(_late[0].Address)!.State);   // full: it waits
+                Assert.Equal(8, Members(700).Count);
+
+                await Apply(750, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))
+                    .Append(LifecycleTx(_old[0], TransactionType.VBTC_V2_VALIDATOR_EXIT)).ToArray());
+                await Apply(800);                                                              // the exit is served; the head enters
+                Assert.DoesNotContain(_old[0].Address, Members(800));
+                Assert.Contains(_late[0].Address, Members(800));
+                Assert.Equal(8, Members(800).Count);
+            }
+            finally { ValidatorSeats.MaxSeats = prior; }
+        }
+
+        /// <summary>The first P is seeded with at most the ceiling, the longest aged first; the rest queue.</summary>
+        [Fact]
+        public async Task TheFirstP_IsSeededWithAtMostTheCeiling()
+        {
+            var prior = ValidatorSeats.MaxSeats;
+            try
+            {
+                ValidatorSeats.MaxSeats = 5;
+                await BondEveryone();
+                long h = 560;
+                foreach (var v in _old.Take(8)) Mine(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, h++);
+                await Apply(Seats);
+                Assert.Equal(5, Members(Seats).Count);
+                await Apply(650, Heartbeats(_old.Take(8)));
+                await Apply(700);
+                Assert.Equal(5, Members(700).Count);                                           // still full: nobody enters
+                Assert.Equal(3, _old.Take(8).Count(v => ValidatorSeats.Row(v.Address)!.State == SeatState.Queued));
+            }
+            finally { ValidatorSeats.MaxSeats = prior; }
+        }
+
         [Fact]
         public async Task AnAgedBond_WithNoSignOfLifeInTheWindow_DoesNotQueue()
         {

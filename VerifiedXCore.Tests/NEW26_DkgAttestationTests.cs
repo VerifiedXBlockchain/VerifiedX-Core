@@ -590,6 +590,10 @@ namespace VerifiedXCore.Tests
             Assert.Contains("at least 9 of the 10", FrostDkgAttestation.PreCeremonyShortfall(8, false, 0));
             Assert.Null(FrostDkgAttestation.PreCeremonyShortfall(9, false, 0));
             Assert.Contains("at least 3 of the 3", FrostDkgAttestation.PreCeremonyShortfall(2, true, 3));   // S3C: the whole pool
+            // A ceremony that would need more holders than a key may have is refused before it runs, even with all reachable.
+            var most = FrostDkgAttestation.MaxParticipants;
+            Assert.Null(FrostDkgAttestation.PreCeremonyShortfall(most, true, most));
+            Assert.Contains($"at most {most} holders", FrostDkgAttestation.PreCeremonyShortfall(most + 1, true, most + 1));
             Globals.LastBlock = new Block { Height = Activation - 10 };                                          // before activation
             Assert.Null(FrostDkgAttestation.PreCeremonyShortfall(0, false, 0));
         }
