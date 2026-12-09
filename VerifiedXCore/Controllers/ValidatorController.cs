@@ -1407,6 +1407,32 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// A seat's signature over a Base burn (TM-X2), given only when this node is a seat of the P in force at the epoch
+        /// named and its own read of Base (two agreeing providers at a finalized block) shows the burn exactly so. The body is
+        /// { Claim, Epoch }; the answer { Signer, Signature }, or the refusal.
+        /// </summary>
+        [HttpPost]
+        [Route("SignBurnAttestation")]
+        public async Task<ActionResult<string>> SignBurnAttestation([FromBody] Newtonsoft.Json.Linq.JObject? body)
+        {
+            try
+            {
+                var claim = body?["Claim"] is Newtonsoft.Json.Linq.JObject c ? c.ToObject<VerifiedXCore.Bitcoin.Services.BurnAttestations.Claim>() : null;
+                var epoch = body?["Epoch"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (long)body["Epoch"]! : -1;
+                if (claim == null || epoch < 0)
+                    return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "The body needs Claim and Epoch." }));
+                var (signature, refusal) = await VerifiedXCore.Bitcoin.Services.BurnAttestations.SignAsync(claim, epoch);
+                return Ok(signature != null
+                    ? JsonConvert.SerializeObject(new { Success = true, signature.Signer, signature.Signature })
+                    : JsonConvert.SerializeObject(new { Success = false, Message = refusal }));
+            }
+            catch (Exception ex)
+            {
+                return Ok(JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }));
+            }
+        }
+
+        /// <summary>
         /// Operator maintenance, LOCALHOST ONLY: wipes the caster membership record chain and
         /// returns the node to the legacy era (cert enforcement disarmed). For disaster recovery
         /// when the stored chain has diverged from the live network — e.g. seeds holding a

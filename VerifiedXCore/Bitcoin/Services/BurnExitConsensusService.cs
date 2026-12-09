@@ -1070,11 +1070,33 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Execute the exit transaction: VFX unlock or BTC exit + FROST.
         /// </summary>
+        /// <summary>What the seats are asked to attest for <paramref name="r"/>'s burn: a refund, a pool unlock or an exit to Bitcoin.</summary>
+        internal static BurnAttestations.Claim ClaimOf(ProcessedBurnRecord r, bool refund) => new()
+        {
+            BurnHash = r.BaseBurnTxHash,
+            BurnType = refund ? BurnAttestations.Refund : r.ExitType == BurnExitType.VfxPoolUnlock ? BurnAttestations.PoolExit : BurnAttestations.BtcExit,
+            AmountSats = (long)(r.Amount * 100_000_000M),
+            Destination = refund ? "" : r.ExitType == BurnExitType.VfxPoolUnlock ? r.VfxDestinationAddress : r.BtcDestination,
+            Burner = r.BurnerAddress ?? "",
+            MinPayoutSats = !refund && r.ExitType == BurnExitType.BtcExit ? r.MinPayoutSats : 0,
+        };
+
         private static async Task ExecuteExitTransaction(ProcessedBurnRecord record)
         {
             try
             {
                 LogUtility.Log($"[BurnExitConsensus] Executing exit type={record.ExitType} for burn={record.BaseBurnTxHash}, amount={record.Amount}", "BurnExitConsensusService");
+
+                // From the seats' roles height two thirds of P attest the burn before it pays out (TM-X2): the handler asks
+                // them, and sends the exit once their attestation is mined.
+                var next = VBTCService.NextBlockHeight;
+                if (BurnAttestations.Active(next)
+                    && await BurnAttestations.EnsureAttestedAsync(ClaimOf(record, RefundReasonFor(record, next) != null)) is { } waits)
+                {
+                    var wait = NoteShortRound(record, TimeUtil.GetTime());
+                    LogUtility.Log($"[BurnExitConsensus] Exit for burn {record.BaseBurnTxHash} waits: {waits}; planned again in {wait} s.", "BurnExitConsensusService");
+                    return;
+                }
 
                 if (RefundReasonFor(record, VBTCService.NextBlockHeight) is { } refundReason)
                     await ExecuteBurnRefund(record, refundReason);
