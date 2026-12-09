@@ -268,6 +268,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Spare = leaves + (joins + 2) / 3;
             }
 
+            /// <summary>The rooms' arithmetic for a P of <paramref name="seats"/>, none silent, read from nothing stored: for the boundary tests across N.</summary>
+            internal static SeatRooms OfSeats(IEnumerable<string> seats) =>
+                new(0, new HashSet<string>(seats, StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
+
             /// <summary>The rooms' view at <paramref name="height"/>, or null below the roles height or below the floor.</summary>
             public static SeatRooms? For(long height, LiteDatabase? db)
             {
