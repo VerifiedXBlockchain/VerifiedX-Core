@@ -3470,6 +3470,9 @@ namespace VerifiedXCore.Services
                         if (RegisteredBaseAddressRefusal(jobj, blockHeight, txRequest.Signature) is { } baseRefusal)
                             return (txResult, baseRefusal);
 
+                        if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerInWait)
+                            return (txResult, registerInWait);
+
                         if (txRequest.Fee != 0M)
                             return (txResult, "Validator registration must be a free transaction (Fee = 0).");
                         
@@ -3542,6 +3545,7 @@ namespace VerifiedXCore.Services
                             var bond = ValidatorBond.Row(validatorAddress);
                             if (bond == null) return (txResult, "This address has no validator bond. Nothing to exit.");
                             if (bond.ExitHeight != 0) return (txResult, $"This validator exited at block {bond.ExitHeight}; its stake unlocks at block {ValidatorBond.UnlockHeight(bond)}.");
+                            if (ValidatorSeats.ExitRefusal(validatorAddress, exitHeight) is { } leaveRefusal) return (txResult, leaveRefusal);
                         }
                         else
                         {
@@ -3606,6 +3610,9 @@ namespace VerifiedXCore.Services
 
                         if (RegisteredBaseAddressRefusal(jobj, blockHeight, txRequest.Signature) is { } baseRefusal)
                             return (txResult, baseRefusal);
+
+                        if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatInWait)
+                            return (txResult, heartbeatInWait);
 
                         if (txRequest.Fee != 0M)
                             return (txResult, "Validator heartbeat must be a free transaction (Fee = 0).");

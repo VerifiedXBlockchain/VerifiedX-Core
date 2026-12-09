@@ -49,6 +49,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorLife = Globals.SeatSignOfLifeBlocks;
         private readonly long _priorSuspend = Globals.SeatSuspendBlocks;
         private readonly long _priorSuspendedExit = Globals.SeatSuspendedExitBlocks;
+        private readonly long _priorLeaveWindow = Globals.SeatLeaveWindowBlocks;
 
         private sealed record V(PrivateKey Key, string Pub, string Address);
         private readonly List<V> _old = Enumerable.Range(0, 10).Select(_ => NewKey()).ToList(); // validators from before the bonds
@@ -93,6 +94,7 @@ namespace VerifiedXCore.Tests
             Globals.SeatSignOfLifeBlocks = _priorLife;
             Globals.SeatSuspendBlocks = _priorSuspend;
             Globals.SeatSuspendedExitBlocks = _priorSuspendedExit;
+            Globals.SeatLeaveWindowBlocks = _priorLeaveWindow;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -232,7 +234,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ASeatWhoseBondExits_OrThatDeclaresS3C_IsOutOfPAtTheNextChangePoint()
+        public async Task ASeatThatExitsOrDeclaresS3C_LeavesFromAChangePoint_OneAChangePointAtThisSize()
         {
             await BondEveryone();
             long h = 560;
@@ -245,11 +247,15 @@ namespace VerifiedXCore.Tests
             // Still seats for the rest of the change point's term ...
             Assert.True(ValidatorSeats.IsSeatAt(_old[0].Address, 700));
             await Apply(700);
-            // ... and out from the next.
-            Assert.DoesNotContain(_old[0].Address, Members(700));
-            Assert.DoesNotContain(_old[1].Address, Members(700));
-            Assert.False(ValidatorSeats.IsSeatAt(_old[0].Address, 701));
+            // ... then out at the leave pace, one a change point at this size, in request order (same block: by address).
+            var first = new[] { _old[0].Address, _old[1].Address }.OrderBy(a => a, StringComparer.Ordinal).First();
+            var second = first == _old[0].Address ? _old[1].Address : _old[0].Address;
+            Assert.DoesNotContain(first, Members(700));
+            Assert.Contains(second, Members(700));
+            await Apply(800);
+            Assert.DoesNotContain(second, Members(800));
             Assert.Equal(SeatState.Out, ValidatorSeats.Row(_old[1].Address)!.State);
+            Assert.True(ValidatorSeats.Row(_old[1].Address)!.IsS3C);
         }
 
         [Fact]
@@ -286,9 +292,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A seat belongs to the bond it was taken with. A seat that exits and sends a heartbeat inside its exit wait has its
-        /// bond resumed with the age started again (from the path-audit rules); seen funded again before the next change
-        /// point, it is a new bond, not aged for a seat: it is out, and queues again once the new bond is aged.
+        /// A seat belongs to the bond it was taken with. From the seats' height a seat's exit is a paced request and a
+        /// heartbeat in the wait is refused, but a bond can still be replaced between two change points (on the real clock a
+        /// full exit, its 1,200-block wait and a new registration fit inside one 7,200-block term). Here the new span is
+        /// written directly: seen at the next change point with another funded start, the address is out, and queues again
+        /// once the new bond is aged.
         /// </summary>
         [Fact]
         public async Task ASeatWhoseBondRestartsBetweenChangePoints_IsOut_AndQueuesAgainWhenTheNewBondIsAged()
@@ -303,9 +311,12 @@ namespace VerifiedXCore.Tests
                 await Apply(Seats);
                 Assert.Contains(_old[0].Address, Members(Seats));
 
-                await Apply(650, LifecycleTx(_old[0], TransactionType.VBTC_V2_VALIDATOR_EXIT));
-                await Apply(660, LifecycleTx(_old[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
-                await Apply(700);   // the bond is seen funded again here (a new span), before the seats' step
+                // A new bond span for _old[0], as a full exit, wait and new registration would leave it, seen funded at 700.
+                var bonds = Data.DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                var bond = ValidatorBond.Row(_old[0].Address)!;
+                bond.FundedSinceHeight = 0;
+                bonds.Update(bond);
+                await Apply(700);   // the bond is seen funded here (a new span), before the seats' step
                 Assert.Equal(700, ValidatorBond.Row(_old[0].Address)!.FundedSinceHeight);
                 Assert.DoesNotContain(_old[0].Address, Members(700));
                 Assert.Equal(SeatState.Out, ValidatorSeats.Row(_old[0].Address)!.State);
@@ -466,6 +477,162 @@ namespace VerifiedXCore.Tests
             Assert.Equal(5, Members(900).Count);
             Assert.Equal(8, ValidatorSeats.SetAt(900)!.Reference);
             Assert.True(ValidatorSeats.CeremoniesStoppedAt(901));
+        }
+
+        // ── Leaving ──────────────────────────────────────────────────────────────────────────────────────
+
+        private static Task<(bool, string)> Verify(Transaction tx, long height) =>
+            TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, height);
+
+        [Fact]
+        public async Task ASeatsExit_IsARequestServedAtThePace_AndItsStakeUnlocksFromItsExitPoint()
+        {
+            Globals.SeatLeaveWindowBlocks = 100;                     // one change point: N / 100 a change point, at least one
+            await EightSeats();
+            var (first, second) = (_old[0], _old[1]);
+            await Apply(640, LifecycleTx(second, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            await Apply(650, LifecycleTx(first, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            Assert.Equal(0, ValidatorBond.Row(second.Address)!.ExitHeight);   // still a full seat, still bonded
+            Assert.True(ValidatorSeats.IsSeatAt(second.Address, 700));
+
+            await Apply(700, Heartbeats(_old.Take(8)));
+            Assert.DoesNotContain(second.Address, Members(700));              // asked first: served first
+            Assert.Contains(first.Address, Members(700));                     // one a change point at this size
+            Assert.Equal(700, ValidatorBond.Row(second.Address)!.ExitHeight);
+            Assert.Equal(700 + ValidatorBond.ExitWaitBlocks, ValidatorBond.UnlockHeight(ValidatorBond.Row(second.Address)!));
+            Assert.Equal(700, ValidatorSeats.Row(second.Address)!.ExitPointHeight);
+            Assert.Equal(7, ValidatorSeats.SetAt(700)!.Reference);            // an exit by request lowers the reference
+
+            await Apply(800);
+            Assert.DoesNotContain(first.Address, Members(800));
+            Assert.Equal(800, ValidatorBond.Row(first.Address)!.ExitHeight);
+        }
+
+        [Fact]
+        public async Task AnExitRequest_CannotBeRepeatedOrWithdrawn()
+        {
+            await EightSeats();
+            var v = _old[0];
+            await Apply(650, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            var (again, why) = await Verify(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT), 651);
+            Assert.False(again);
+            Assert.Contains("cannot be repeated or withdrawn", why);
+
+            // A heartbeat before the exit point is a seat's ordinary sign of life: it changes nothing.
+            await Apply(660, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+            Assert.Equal(650, ValidatorSeats.Row(v.Address)!.LeaveRequestedAtHeight);
+
+            await Apply(700);
+            Assert.Equal(700, ValidatorBond.Row(v.Address)!.ExitHeight);
+            // In the wait a heartbeat or a registration is refused, and applied it would not undo the exit.
+            var (hb, hbWhy) = await Verify(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT), 750);
+            Assert.False(hb);
+            Assert.Contains("cannot be withdrawn", hbWhy);
+            Assert.False((await Verify(LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER), 750)).Item1);
+            await Apply(750, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+            Assert.Equal(700, ValidatorBond.Row(v.Address)!.ExitHeight);
+        }
+
+        [Fact]
+        public async Task ASuspendedSeatsExit_IsServedAtTheNextChangePoint_Unpaced()
+        {
+            Globals.SeatLeaveWindowBlocks = 100;
+            await EightSeats();
+            await Apply(850, Heartbeats(_old.Take(5)));
+            await Apply(900);                                         // _old[5.._7] suspended
+            await Apply(950, _old.Skip(5).Take(3).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT)).ToArray());
+            await Apply(1_000, Heartbeats(_old.Take(5)));
+            Assert.All(_old.Skip(5).Take(3), v => Assert.Equal(1_000, ValidatorBond.Row(v.Address)!.ExitHeight));
+        }
+
+        [Fact]
+        public async Task ASeatThatDeclaresS3C_LeavesAtThePace_KeepsItsBond_AndComesBackPublicOnlyOnceAgedAgain()
+        {
+            await EightSeats();
+            var v = _old[0];
+            await Apply(650, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, isS3C: true));
+            Assert.False(ValidatorSeats.Row(v.Address)!.IsS3C);       // a full public seat until its exit point
+            Assert.True(ValidatorSeats.IsSeatAt(v.Address, 700));
+            await Apply(700, Heartbeats(_old.Take(8).Skip(1)));
+            Assert.DoesNotContain(v.Address, Members(700));
+            Assert.True(ValidatorSeats.Row(v.Address)!.IsS3C);
+            Assert.Equal(0, ValidatorBond.Row(v.Address)!.ExitHeight); // the bond stays: it goes on as an S3C validator
+
+            // Public again at 750: its age starts again, so it is aged for a seat from 1,050 (age 300), not before.
+            await Apply(750, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, isS3C: false));
+            await Apply(800, Heartbeats(_old.Take(8)));
+            Assert.Equal(SeatState.Out, ValidatorSeats.Row(v.Address)!.State);
+            await Apply(1_000, Heartbeats(_old.Take(8)));
+            Assert.Equal(SeatState.Out, ValidatorSeats.Row(v.Address)!.State);
+            await Apply(1_100, Heartbeats(_old.Take(8)));
+            Assert.Contains(v.Address, Members(1_100));
+        }
+
+        [Fact]
+        public async Task AnExitFromAnAddressThatIsNotASeat_TakesEffectAtOnce()
+        {
+            await BondEveryone();
+            await Apply(Seats);
+            await Apply(650, LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            Assert.Equal(650, ValidatorBond.Row(_late[0].Address)!.ExitHeight);
+        }
+
+        /// <summary>Two exits from one seat in one block: the first opens the request, the second changes nothing.</summary>
+        [Fact]
+        public async Task TwoExitsInOneBlock_OpenOneRequest_AndRecordNoExitOfTheirOwn()
+        {
+            Globals.SeatLeaveWindowBlocks = 100;
+            await EightSeats();
+            var v = _old[0];
+            await Apply(650, LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT), LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            Assert.Equal(0, ValidatorBond.Row(v.Address)!.ExitHeight);
+            Assert.Equal(650, ValidatorSeats.Row(v.Address)!.LeaveRequestedAtHeight);
+            await Apply(700, Heartbeats(_old.Take(8)));
+            Assert.Equal(700, ValidatorBond.Row(v.Address)!.ExitHeight);
+        }
+
+        /// <summary>A suspended seat's exit request is served even at the change point where its long silence would end it.</summary>
+        [Fact]
+        public async Task ASuspendedSeatsRequest_IsServedEvenWhenItsSilenceRunsOutAtTheSameChangePoint()
+        {
+            await EightSeats();                                      // suspend after 300, an exit 200 after that
+            var silent = _old[7];
+            await Apply(850, Heartbeats(_old.Take(7)));
+            await Apply(900);                                         // suspended at 900; its silence runs out at 1,100
+            await Apply(1_050, Heartbeats(_old.Take(7)).Append(LifecycleTx(silent, TransactionType.VBTC_V2_VALIDATOR_EXIT)).ToArray());
+            await Apply(1_000 + 100);
+            Assert.Equal(1_100, ValidatorBond.Row(silent.Address)!.ExitHeight);   // the mined exit starts its wait
+            Assert.Equal(1_100, ValidatorSeats.Row(silent.Address)!.ExitPointHeight);
+        }
+
+        /// <summary>A queued validator that declares S3C and public again between change points queues anew, aged from its return.</summary>
+        [Fact]
+        public async Task AQueuedValidatorThatTurnsS3CAndBack_QueuesAgain_AgedFromItsReturn()
+        {
+            await BondEveryone();
+            long h = 560;
+            foreach (var v in _old.Take(8)) Mine(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, h++);
+            await Apply(Seats);
+            await Apply(650, _late.Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray());
+            await Apply(700);                                         // both late validators queued; one enters
+            var waiting = _late.Single(v => ValidatorSeats.Row(v.Address)!.State == SeatState.Queued);
+            await Apply(720, LifecycleTx(waiting, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, isS3C: true));
+            await Apply(740, LifecycleTx(waiting, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, isS3C: false));
+            Assert.Equal(SeatState.Out, ValidatorSeats.Row(waiting.Address)!.State);
+            await Apply(800);
+            Assert.DoesNotContain(waiting.Address, Members(800));    // public again at 740: aged for a seat from 1,040
+            await Apply(1_000, LifecycleTx(waiting, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+            Assert.DoesNotContain(waiting.Address, Members(1_000));
+            await Apply(1_100);
+            Assert.Contains(waiting.Address, Members(1_100));
+        }
+
+        [Fact]
+        public void OnTheRealClock_AtMostAHundredthOfTheSeats_LeaveByRequestADay()
+        {
+            Globals.SeatChangePointBlocks = 7_200;
+            Globals.SeatLeaveWindowBlocks = 7_200;
+            for (var n = 3; n <= 600; n++) Assert.Equal(Math.Max(1, n / 100), ValidatorSeats.LeavesAt(n));
         }
 
         // ── The join pace, in integers, on the real clock ───────────────────────────────────────────────
