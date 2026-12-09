@@ -3763,12 +3763,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// must be signed by one of <paramref name="allowed"/> (FrostReadAuth); a caller with no such signature is banned for
         /// good, which leaves validator and caster addresses alone. Below the height every read is answered, as before.
         /// </summary>
+        /// <summary>Whether a request carries a browser's fetch metadata (Sec-Fetch-*, Origin or Referer).</summary>
+        internal static bool FromABrowser(IHeaderDictionary headers) =>
+            headers.ContainsKey("Sec-Fetch-Site") || headers.ContainsKey("Sec-Fetch-Mode") || headers.ContainsKey("Sec-Fetch-Dest")
+            || headers.ContainsKey("Origin") || headers.ContainsKey("Referer");
+
         internal static async Task<bool> ReadRefusedAsync(HttpContext context, string op, string sessionId, IEnumerable<string?> allowed)
         {
             if (!FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1)) return false;
             if (FrostReadAuth.Refusal(context.Request.Headers, op, sessionId, allowed, TimeUtil.GetTime()) is not { } refusal) return false;
             var ip = VerifiedXCore.Utilities.RemoteIp.Text(context.Connection.RemoteIpAddress);
-            if (!string.IsNullOrEmpty(ip))
+            // A browser made to fetch the route by a page it visited (an image, a link) did not choose to: it is refused, not
+            // banned. A node's own calls carry none of a browser's fetch headers.
+            if (!string.IsNullOrEmpty(ip) && !FromABrowser(context.Request.Headers))
                 BanService.PermaBanPeer(ip, $"FROST {op} read of held session {sessionId}: {refusal}", "FrostStartup.ReadRefusedAsync");
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"This session's round data is read only by its leader or a participant, signed: {refusal}." }));

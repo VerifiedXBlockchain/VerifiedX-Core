@@ -108,6 +108,16 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>A browser made to fetch a read by a page it visited is refused but not banned; a node's call carries no such headers.</summary>
+        [Fact]
+        public void ABrowsersFetch_IsNotTakenForANodesCall()
+        {
+            var browser = new Microsoft.AspNetCore.Http.HeaderDictionary { ["Sec-Fetch-Site"] = "cross-site", ["Sec-Fetch-Mode"] = "no-cors" };
+            Assert.True(VerifiedXCore.Bitcoin.FROST.FrostStartup.FromABrowser(browser));
+            Assert.True(VerifiedXCore.Bitcoin.FROST.FrostStartup.FromABrowser(new Microsoft.AspNetCore.Http.HeaderDictionary { ["Referer"] = "http://evil.example/" }));
+            Assert.False(VerifiedXCore.Bitcoin.FROST.FrostStartup.FromABrowser(new Microsoft.AspNetCore.Http.HeaderDictionary()));
+        }
+
         /// <summary>A refused reader is banned for good, unless its address is a validator's or a caster's.</summary>
         [Fact]
         public void ACallerWithNoSignature_IsBannedForGood()
