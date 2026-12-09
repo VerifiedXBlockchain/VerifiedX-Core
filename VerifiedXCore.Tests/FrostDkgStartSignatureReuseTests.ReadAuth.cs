@@ -80,24 +80,31 @@ namespace VerifiedXCore.Tests
         {
             var client = await Participant();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
-            SigningSession Session(string id, string? startMessage) => new()
+            SigningSession Session(string id, string? startMessage, string leaderIp = "") => new()
             {
                 SessionId = id, LeaderAddress = Leader.Address, SignerAddresses = Signers.Select(v => v.Address).ToList(), RequiredThreshold = 51, StartMessage = startMessage,
+                LeaderRemoteIp = leaderIp,
             };
             var watched = "watched-" + Guid.NewGuid().ToString("N");
             var legacy = "legacy-" + Guid.NewGuid().ToString("N");
             FrostSessionStorage.SigningSessions[watched] = Session(watched, "SIGN-START|x");
-            FrostSessionStorage.SigningSessions[legacy] = Session(legacy, null);
+            FrostSessionStorage.SigningSessions[legacy] = Session(legacy, null, leaderIp: "198.51.100.9");   // started from another endpoint
+            var fromHere = "legacy-here-" + Guid.NewGuid().ToString("N");
+            FrostSessionStorage.SigningSessions[fromHere] = Session(fromHere, null);                       // started from this caller's endpoint
             try
             {
                 Assert.Equal(HttpStatusCode.Forbidden, await Read(client, $"/frost/sign/round1/{watched}", FrostReadAuth.SignRound1, watched, null));
                 Assert.Equal(HttpStatusCode.OK, await Read(client, $"/frost/sign/round1/{watched}", FrostReadAuth.SignRound1, watched, Holder));
-                Assert.Equal(HttpStatusCode.OK, await Read(client, $"/frost/sign/round1/{legacy}", FrostReadAuth.SignRound1, legacy, null));
+                // A legacy session: its coordinator's endpoint reads unsigned; anyone else signs, as for every session.
+                Assert.Equal(HttpStatusCode.Forbidden, await Read(client, $"/frost/sign/round1/{legacy}", FrostReadAuth.SignRound1, legacy, null));
+                Assert.Equal(HttpStatusCode.OK, await Read(client, $"/frost/sign/round1/{legacy}", FrostReadAuth.SignRound1, legacy, Holder));
+                Assert.Equal(HttpStatusCode.OK, await Read(client, $"/frost/sign/round1/{fromHere}", FrostReadAuth.SignRound1, fromHere, null));
             }
             finally
             {
                 FrostSessionStorage.SigningSessions.TryRemove(watched, out _);
                 FrostSessionStorage.SigningSessions.TryRemove(legacy, out _);
+                FrostSessionStorage.SigningSessions.TryRemove(fromHere, out _);
             }
         }
 
