@@ -67,16 +67,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The seats in force for the block after <paramref name="tip"/> and the operators they declared in the sign-of-life
         /// window (a seat with no transaction in it is suspended at the next change point). Null before the seats are kept.
         /// </summary>
-        internal static OperatorFigures? Operators(long tip)
+        /// <summary>
+        /// The operator each of <paramref name="addresses"/> declares in its latest register or heartbeat of the sign-of-life
+        /// window up to <paramref name="tip"/> (see the class summary), by address; addresses with none are left out.
+        /// </summary>
+        internal static List<OperatorDeclaration> Declarations(long tip, HashSet<string> addresses)
         {
-            var set = ValidatorSeats.SetInForceAt(tip + 1);
-            if (set == null) return null;
-            var seats = new HashSet<string>(set.Members, StringComparer.Ordinal);
             var latest = new Dictionary<string, OperatorDeclaration?>(StringComparer.Ordinal);
             foreach (var (height, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)Math.Min(int.MaxValue, Globals.SeatSignOfLifeBlocks)))
             {
                 if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT && tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER) continue;
-                if (string.IsNullOrEmpty(tx.FromAddress) || !seats.Contains(tx.FromAddress)) continue;
+                if (string.IsNullOrEmpty(tx.FromAddress) || !addresses.Contains(tx.FromAddress)) continue;
                 JToken? field;
                 try { field = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height)[OperatorField]; }
                 catch { continue; }
@@ -85,8 +86,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 latest[tx.FromAddress] = name == null ? null
                     : new OperatorDeclaration { Address = tx.FromAddress, Operator = name, TransactionHash = tx.Hash ?? "", Height = height };
             }
+            return latest.Values.Where(d => d != null).Select(d => d!).OrderBy(d => d.Address, StringComparer.Ordinal).ToList();
+        }
 
-            var declarations = latest.Values.Where(d => d != null).Select(d => d!).OrderBy(d => d.Address, StringComparer.Ordinal).ToList();
+        internal static OperatorFigures? Operators(long tip)
+        {
+            var set = ValidatorSeats.SetInForceAt(tip + 1);
+            if (set == null) return null;
+            var declarations = Declarations(tip, new HashSet<string>(set.Members, StringComparer.Ordinal));
             var n = set.Members.Count;
             decimal Share(int count) => n == 0 ? 0 : Math.Round(count * 100M / n, 2);
             var declared = declarations

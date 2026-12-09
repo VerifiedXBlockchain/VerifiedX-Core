@@ -36,6 +36,18 @@ namespace VerifiedXCore.Services
             /// <summary>"none", "tenth", "third" or "half": the largest share of N the waiting stake reaches.</summary>
             public string Level { get; set; } = "none";
             public List<string> WaitingAddresses { get; set; } = new();
+            /// <summary>The same alarm for each operator the waiting addresses declared (TM-V2): its waiting stake against N.</summary>
+            public List<OperatorAlarm> Operators { get; set; } = new();
+        }
+
+        public sealed class OperatorAlarm
+        {
+            public string Operator { get; set; } = "";
+            public int Waiting { get; set; }
+            /// <summary>Its seats in P now: with the waiting stake, what it would hold once all of it joined.</summary>
+            public int Seats { get; set; }
+            public decimal WaitingPercentOfN { get; set; }
+            public string Level { get; set; } = "none";
         }
 
         /// <summary>The level the waiting stake reaches against N: a half, a third, a tenth, or none.</summary>
@@ -73,6 +85,7 @@ namespace VerifiedXCore.Services
             var s3c = new HashSet<string>(ValidatorSeats.AllRows(db).Where(r => r.IsS3C).Select(r => r.Address), StringComparer.Ordinal);
             var waiting = funded.Where(a => !members.Contains(a) && !s3c.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var n = set != null ? set.Members.Count : funded.Count(a => !s3c.Contains(a));
+            var operators = OperatorAlarms(tip, waiting, members, n);
             return new AlarmFigures
             {
                 AsOfHeight = tip,
@@ -82,7 +95,30 @@ namespace VerifiedXCore.Services
                 WaitingPercentOfN = n == 0 ? 0 : Math.Round(waiting.Count * 100M / n, 2),
                 Level = LevelOf(waiting.Count, n),
                 WaitingAddresses = waiting,
+                Operators = operators,
             };
+        }
+
+        /// <summary>
+        /// Per declared operator (TM-V2's declarations, read over the sign-of-life window): its waiting stake against N, and
+        /// its seats. Only operators with stake waiting are listed, most waiting first.
+        /// </summary>
+        private static List<OperatorAlarm> OperatorAlarms(long tip, List<string> waiting, HashSet<string> members, int n)
+        {
+            if (waiting.Count == 0) return new List<OperatorAlarm>();
+            var declared = VerifiedXCore.Bitcoin.Services.SecurityFigures.Declarations(tip, new HashSet<string>(waiting.Concat(members), StringComparer.Ordinal));
+            var waitingSet = new HashSet<string>(waiting, StringComparer.Ordinal);
+            return declared.GroupBy(d => d.Operator, StringComparer.OrdinalIgnoreCase)
+                .Select(g => (Name: g.Select(d => d.Operator).OrderBy(x => x, StringComparer.Ordinal).First(),
+                              Waiting: g.Count(d => waitingSet.Contains(d.Address)), Seats: g.Count(d => members.Contains(d.Address))))
+                .Where(o => o.Waiting > 0)
+                .Select(o => new OperatorAlarm
+                {
+                    Operator = o.Name, Waiting = o.Waiting, Seats = o.Seats,
+                    WaitingPercentOfN = n == 0 ? 0 : Math.Round(o.Waiting * 100M / n, 2),
+                    Level = LevelOf(o.Waiting, n),
+                })
+                .OrderByDescending(o => o.Waiting).ThenBy(o => o.Operator, StringComparer.Ordinal).ToList();
         }
 
         // ── The console ────────────────────────────────────────────────────────────────────────
@@ -91,6 +127,7 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, Seen> _seen = new(StringComparer.Ordinal);
         private static volatile bool _primed;
         private static string _lastLevel = "none";
+        private static readonly Dictionary<string, string> _lastOperatorLevel = new(StringComparer.OrdinalIgnoreCase);
         private static readonly object Mut = new();
 
         /// <summary>
@@ -121,6 +158,13 @@ namespace VerifiedXCore.Services
                             ? $"[SEATS] The stake waiting to join is back under a tenth of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N})."
                             : $"[SEATS] ALARM: the stake waiting to join is {alarm.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N}): at least a {alarm.Level}.");
                     _lastLevel = alarm.Level;
+                    foreach (var op in alarm.Operators)
+                    {
+                        var was = _lastOperatorLevel.TryGetValue(op.Operator, out var l) ? l : "none";
+                        if (_primed && op.Level != was && op.Level != "none")
+                            lines.Add($"[SEATS] ALARM: operator {op.Operator} has {op.Waiting} waiting to join, {op.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")}: at least a {op.Level} (it holds {op.Seats} seats).");
+                        _lastOperatorLevel[op.Operator] = op.Level;
+                    }
                     if (!_primed) lines.Clear();   // the first look takes in what the node already held
                     _primed = true;
                 }
@@ -147,7 +191,7 @@ namespace VerifiedXCore.Services
         /// <summary>Test hook: the console forgets what it printed.</summary>
         internal static void ResetForTests()
         {
-            lock (Mut) { _seen.Clear(); _primed = false; _lastLevel = "none"; }
+            lock (Mut) { _seen.Clear(); _primed = false; _lastLevel = "none"; _lastOperatorLevel.Clear(); }
         }
     }
 }

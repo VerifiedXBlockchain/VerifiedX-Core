@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using Xunit;
@@ -86,6 +87,46 @@ namespace VerifiedXCore.Tests
             Assert.Equal("third", SeatNotices.LevelOf(3, 9));
             Assert.Equal("half", SeatNotices.LevelOf(5, 9));
             Assert.Equal("none", SeatNotices.LevelOf(0, 9));
+        }
+
+        /// <summary>A heartbeat from <paramref name="address"/> declaring <paramref name="operatorName"/>, mined at <paramref name="height"/>.</summary>
+        private static void Declares(long height, string address, string operatorName) =>
+            BlockchainData.GetBlocks().InsertSafe(new Block
+            {
+                Height = height, Hash = $"hb{height}", PrevHash = $"hb{height - 1}",
+                Transactions = new List<Transaction>
+                {
+                    new Transaction
+                    {
+                        TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, FromAddress = address, ToAddress = address, Hash = "t" + height,
+                        Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { ValidatorAddress = address, IPAddress = "10.0.0.1", Operator = operatorName }),
+                    },
+                },
+            });
+
+        [Fact]
+        public void EachDeclaredOperator_HasItsOwnAlarm_OnItsWaitingStake()
+        {
+            var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+            foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
+            P(seats);
+            foreach (var w in new[] { "xW1", "xW2", "xW3", "xW4" }) Bond(w, 1_500);
+            Declares(2_010, "xW1", "Acme");
+            Declares(2_011, "xW2", "acme");
+            Declares(2_012, "xW3", "Acme");
+            Declares(2_013, "xSeat0", "Acme");                                              // a seat it already holds
+            Declares(2_014, "xW4", "Solo");
+
+            var alarm = Route(0)["Alarm"]!;
+            Assert.Equal(4, alarm["Waiting"]!.Value<int>());
+            Assert.Equal("third", alarm["Level"]!.Value<string>());                          // 4 of 9
+            var acme = alarm["Operators"]![0]!;
+            Assert.Equal("Acme", acme["Operator"]!.Value<string>());
+            Assert.Equal(3, acme["Waiting"]!.Value<int>());
+            Assert.Equal(1, acme["Seats"]!.Value<int>());
+            Assert.Equal("third", acme["Level"]!.Value<string>());                           // 3 of 9
+            Assert.Equal("Solo", alarm["Operators"]![1]!["Operator"]!.Value<string>());
+            Assert.Equal("tenth", alarm["Operators"]![1]!["Level"]!.Value<string>());        // 1 of 9
         }
 
         [Fact]
