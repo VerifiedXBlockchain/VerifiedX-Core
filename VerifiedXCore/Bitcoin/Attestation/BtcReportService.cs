@@ -718,6 +718,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return kept;
         }
 
+        /// <summary>
+        /// Where this node can reach the members of a report's signer set: each member's address from the validators active at
+        /// the tip, and, for a member that is not among them, from this node's validator directory (Globals.NetworkValidators).
+        /// From the seats' roles height the set is the seats, whose heartbeats need not have been mined: a seat left out of the
+        /// active list still signs, and must still be reachable to trade signatures with. Who is asked is this node's choice;
+        /// what counts is decided by the signatures themselves.
+        /// </summary>
+        internal static List<VerifiedXCore.Bitcoin.Models.VBTCValidator> SignatureExchangePeers(HashSet<string> members, long tip)
+        {
+            var peers = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
+                .Where(v => members.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress))
+                .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First())
+                .ToDictionary(v => v.ValidatorAddress, StringComparer.Ordinal);
+            foreach (var member in members)
+                if (!peers.ContainsKey(member) && Globals.NetworkValidators.TryGetValue(member, out var known) && !string.IsNullOrEmpty(known?.IPAddress))
+                    peers[member] = new VerifiedXCore.Bitcoin.Models.VBTCValidator { ValidatorAddress = member, IPAddress = known.IPAddress };
+            return peers.Values.ToList();
+        }
+
         private static async Task GossipOverHttpAsync(BtcReport report, string reportHash, BtcReportSignature? mine, CancellationToken ct)
         {
             if (mine == null) return; // a node that is not a signer has nothing to offer
@@ -726,8 +745,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (set == null) return;
             var have = new HashSet<string>(BtcReportSignatures.For(reportHash, report.SignerEpoch).Select(s => s.ValidatorAddress), StringComparer.Ordinal);
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
-            var targets = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
-                .Where(v => members.Contains(v.ValidatorAddress) && !have.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress))
+            var targets = SignatureExchangePeers(members, tip)
+                .Where(v => !have.Contains(v.ValidatorAddress))
                 .Where(v => !LastAsked.TryGetValue($"{reportHash}|{v.ValidatorAddress}", out var at) || DateTime.UtcNow - at > TimeSpan.FromSeconds(3 * LoopSeconds))
                 // A member whose answers are no longer read this epoch is not asked: its answer would cost a download and a
                 // wait for nothing. Its own signature still reaches this node when it posts it.

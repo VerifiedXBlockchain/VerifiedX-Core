@@ -130,6 +130,32 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A signer-set member whose heartbeats no block carries (a seat left out of the active list) is still reached to trade
+        /// report signatures, at the address this node's validator directory holds for it; a member known nowhere is not.
+        /// </summary>
+        [Fact]
+        public async Task ASignerOutsideTheActiveList_IsStillReachedForSignatures_ThroughTheValidatorDirectory()
+        {
+            await Start();
+            const string silentSeat = "xSilentSeatLeftOutOfTheActiveList1";
+            const string unknown = "xSeatThisNodeKnowsNoAddressFor0001";
+            Globals.NetworkValidators[silentSeat] = new VerifiedXCore.Models.NetworkValidator { Address = silentSeat, IPAddress = "10.20.30.40" };
+            try
+            {
+                var members = new HashSet<string>(new[] { Signers[0].Address, silentSeat, unknown }, StringComparer.Ordinal);
+                var peers = BtcReportService.SignatureExchangePeers(members, Globals.LastBlock.Height);
+                Assert.Contains(peers, p => p.ValidatorAddress == Signers[0].Address);
+                Assert.Contains(peers, p => p.ValidatorAddress == silentSeat && p.IPAddress == "10.20.30.40");
+                Assert.DoesNotContain(peers, p => p.ValidatorAddress == unknown);
+                Assert.DoesNotContain(peers, p => p.ValidatorAddress == Signers[1].Address);   // not a member
+            }
+            finally
+            {
+                Globals.NetworkValidators.TryRemove(silentSeat, out _);
+            }
+        }
+
+        /// <summary>
         /// #646: every eligible validator was a report signer, with no limit. Above about 1,200 a full report part and the
         /// two thirds of signatures it needs no longer fit one transaction, and reporting stopped for good. From
         /// SignerSetCapHeight the set holds at most MaxSignerSet; when more are eligible the seats are drawn by the VRF mix
