@@ -1,0 +1,337 @@
+using System.Collections.Concurrent;
+using LiteDB;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Bitcoin.Services
+{
+    /// <summary>A Base burn the seats attested, as chain state holds it. The id is the burn's hash and its kind.</summary>
+    public sealed class BurnAttestationRow
+    {
+        [BsonId] public string Id { get; set; } = "";
+        public string BurnHash { get; set; } = "";
+        public string BurnType { get; set; } = "";
+        public long AmountSats { get; set; }
+        public string Destination { get; set; } = "";
+        public string Burner { get; set; } = "";
+        public long MinPayoutSats { get; set; }
+        /// <summary>The change point of the seats that signed.</summary>
+        public long Epoch { get; set; }
+        public List<string> Signers { get; set; } = new();
+        public string TransactionHash { get; set; } = "";
+        public long RecordedAtHeight { get; set; }
+        public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>
+    /// Exits attested by the seats (trust model of 3 December 2026, TM-X2). From <see cref="Globals.SeatRolesHeight"/> a
+    /// Base burn pays out on VFX (a pool unlock, an exit to Bitcoin, or a refund of a burn that cannot be paid) only once
+    /// at least ceil(2N/3) seats of P have each signed, from their own read of Base, what the burn was. The committee
+    /// collects those signatures, but its majority alone no longer decides.
+    /// <list type="bullet">
+    /// <item>Each seat signs <see cref="Message"/>: the burn, its kind, amount, destination, burner and least payout, the
+    /// change point of the seats (the epoch) and this chain's id. It signs only what its own
+    /// <see cref="BaseBridgeService.ReadBurnAsync"/> shows: two agreeing providers at a finalized block.</item>
+    /// <item>The signatures ride in a sender-less <see cref="TransactionType.VBTC_V2_BURN_ATTESTATION"/>, under the
+    /// attestation transactions' own size limit and this class's rule, and applying it records the burn as attested.</item>
+    /// <item>An exit is valid only when an attestation that matches it was recorded in an earlier block.</item>
+    /// </list>
+    /// Every rule reads the seat sets and this table, so a replay from below the height judges as the live node did.
+    /// </summary>
+    public static class BurnAttestations
+    {
+        public const string Collection = "burn_attestations";
+        public const string PoolExit = "POOL_EXIT";
+        public const string BtcExit = "BTC_EXIT";
+        public const string Refund = "BTC_REFUND";
+
+        /// <summary>What a seat signs about a burn: the burn itself, as Base shows it.</summary>
+        public sealed class Claim
+        {
+            public string BurnHash { get; set; } = "";
+            public string BurnType { get; set; } = "";
+            public long AmountSats { get; set; }
+            /// <summary>The VFX address of a pool unlock, the Bitcoin address of an exit; empty for a refund.</summary>
+            public string Destination { get; set; } = "";
+            /// <summary>The Base address that burned; empty when the exit does not name it.</summary>
+            public string Burner { get; set; } = "";
+            public long MinPayoutSats { get; set; }
+        }
+
+        public sealed class SeatSignature
+        {
+            public string Signer { get; set; } = "";
+            public string Signature { get; set; } = "";
+        }
+
+        public static bool Active(long height) => height >= Globals.SeatRolesHeight;
+
+        /// <summary>Signatures an attestation needs from P of <paramref name="n"/> seats: two thirds, rounded up.</summary>
+        public static int Need(int n) => (2 * n + 2) / 3;
+
+        private static string Hash(string? h) => ConsensusMessageFormatter.NormalizeHash((h ?? "").Trim());
+
+        /// <summary>The text a seat signs for <paramref name="c"/> as P at change point <paramref name="epoch"/>.</summary>
+        public static string Message(Claim c, long epoch) =>
+            $"VFX_BURN_ATTEST_V1|{ConsensusMessageFormatter.ChainId}|{epoch}|{Hash(c.BurnHash)}|{c.BurnType}|{c.AmountSats}|{c.Destination}|{(c.Burner ?? "").ToLowerInvariant()}|{c.MinPayoutSats}";
+
+        private static LiteDatabase Db => DbContext.DB_BtcAttest;
+        private static ILiteCollection<BurnAttestationRow> Rows(LiteDatabase? db) => (db ?? Db).GetCollection<BurnAttestationRow>(Collection);
+        public static void EnsureIndexes(LiteDatabase db) => db.GetCollection<BurnAttestationRow>(Collection).EnsureIndex(x => x.LastModifiedHeight);
+        public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) => Rows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
+
+        private static string IdOf(string burnHash, string burnType) => $"{Hash(burnHash)}|{burnType}";
+
+        /// <summary>The recorded attestation of a burn of a kind, or null.</summary>
+        public static BurnAttestationRow? Row(string burnHash, string burnType, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrWhiteSpace(burnHash) || (db == null && Db == null)) return null;
+            var row = Rows(db).FindById(IdOf(burnHash, burnType));
+            return row != null && row.Id == IdOf(burnHash, burnType) ? row : null;
+        }
+
+        // ── The transaction ────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The transaction's data: the claim, the epoch, the signatures, each field by its exact name.</summary>
+        public sealed record Parsed(Claim Claim, long Epoch, List<SeatSignature> Signatures);
+
+        public static Parsed? Parse(string? data, long height)
+        {
+            JObject o;
+            try { o = ConsensusData.ParseObjectNoDates(data, height); }
+            catch { return null; }
+            string? S(JObject x, string name) => x.TryGetValue(name, StringComparison.Ordinal, out var t) && t.Type == JTokenType.String ? t.Value<string>() : null;
+            long? L(JObject x, string name) => x.TryGetValue(name, StringComparison.Ordinal, out var t) && t.Type == JTokenType.Integer ? t.Value<long>() : null;
+            var claim = new Claim
+            {
+                BurnHash = S(o, "BurnHash") ?? "", BurnType = S(o, "BurnType") ?? "", AmountSats = L(o, "AmountSats") ?? 0,
+                Destination = S(o, "Destination") ?? "", Burner = S(o, "Burner") ?? "", MinPayoutSats = L(o, "MinPayoutSats") ?? 0,
+            };
+            if (!o.TryGetValue("Signatures", StringComparison.Ordinal, out var sigTok) || sigTok is not JArray sigs) return null;
+            var list = new List<SeatSignature>();
+            foreach (var s in sigs)
+            {
+                if (s is not JObject so) return null;
+                list.Add(new SeatSignature { Signer = S(so, "Signer") ?? "", Signature = S(so, "Signature") ?? "" });
+            }
+            var epoch = L(o, "Epoch");
+            return epoch == null ? null : new Parsed(claim, epoch.Value, list);
+        }
+
+        /// <summary>The canonical data of an attestation: the fields in one order, the signatures by signer.</summary>
+        public static string ToData(Claim c, long epoch, IEnumerable<SeatSignature> signatures) =>
+            JsonConvert.SerializeObject(new
+            {
+                BurnHash = Hash(c.BurnHash), c.BurnType, c.AmountSats, c.Destination, Burner = (c.Burner ?? "").ToLowerInvariant(), c.MinPayoutSats,
+                Epoch = epoch,
+                Signatures = signatures.OrderBy(s => s.Signer, StringComparer.Ordinal).Select(s => new { s.Signer, s.Signature }).ToList(),
+            });
+
+        /// <summary>
+        /// Why an attestation transaction mined at <paramref name="height"/> is refused, or null: from the roles height, a burn
+        /// not yet attested, of a known kind, named at the epoch of P in force for the block, signed by at least ceil(2N/3)
+        /// distinct seats of that P, every signature valid. The same answer on every node at a height.
+        /// </summary>
+        public static string? Refusal(Parsed? a, long height, LiteDatabase? db = null)
+        {
+            if (!Active(height)) return "Burn attestations are taken only from the seats' roles height.";
+            if (a == null) return "The burn attestation does not parse.";
+            var c = a.Claim;
+            if (string.IsNullOrWhiteSpace(c.BurnHash)) return "The burn attestation names no burn.";
+            if (c.BurnType != PoolExit && c.BurnType != BtcExit && c.BurnType != Refund) return $"A burn attestation's kind is {PoolExit}, {BtcExit} or {Refund}.";
+            if (c.AmountSats <= 0) return "A burn attestation names an amount.";
+            if ((c.BurnType != Refund) == string.IsNullOrWhiteSpace(c.Destination)) return "A burn attestation names a destination for an exit, and none for a refund.";
+            // Every field is the one Base shows (a seat signs nothing else), so a burn has one attestation per kind and nobody
+            // can record another first: the burner always, a least payout only on an exit to Bitcoin.
+            if (!BridgeBurnRefundRules.IsBurnerAddress(c.Burner)) return "A burn attestation names the burner as a Base address (\"0x\" and 40 lower-case hex digits).";
+            if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return "Only an exit to Bitcoin names a least payout.";
+            if (Row(c.BurnHash, c.BurnType, db) != null) return "This burn is already attested.";
+            var set = ValidatorSeats.SetInForceAt(height, db);
+            if (set == null || set.Members.Count == 0) return "No seats are in force to attest a burn.";
+            if (a.Epoch != set.ChangePointHeight) return $"The attestation is by the seats of change point {a.Epoch}; the seats in force are those of {set.ChangePointHeight}.";
+            if (a.Signatures.Count > set.Members.Count) return "The attestation carries more signatures than there are seats.";
+            var members = new HashSet<string>(set.Members, StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var message = Message(c, a.Epoch);
+            foreach (var s in a.Signatures)
+            {
+                if (!members.Contains(s.Signer)) return $"{s.Signer} is not a seat of change point {a.Epoch}.";
+                if (!seen.Add(s.Signer)) return $"{s.Signer} signs the attestation twice.";
+                if (!VerifiedXCore.Services.SignatureService.VerifySignature(s.Signer, message, s.Signature)) return $"{s.Signer}'s signature is not over this burn.";
+            }
+            var need = Need(set.Members.Count);
+            return seen.Count < need ? $"The burn is attested by {seen.Count} seats; it needs {need} of {set.Members.Count}." : null;
+        }
+
+        /// <summary>Block application: the attestation is recorded, once per burn and kind.</summary>
+        public static void Apply(Transaction tx, long height, LiteDatabase? db = null)
+        {
+            if (tx.TransactionType != TransactionType.VBTC_V2_BURN_ATTESTATION || !Active(height)) return;
+            var a = Parse(tx.Data, height);
+            if (a == null || Row(a.Claim.BurnHash, a.Claim.BurnType, db) != null) return;
+            Rows(db).Upsert(new BurnAttestationRow
+            {
+                Id = IdOf(a.Claim.BurnHash, a.Claim.BurnType),
+                BurnHash = Hash(a.Claim.BurnHash), BurnType = a.Claim.BurnType, AmountSats = a.Claim.AmountSats,
+                Destination = a.Claim.Destination, Burner = (a.Claim.Burner ?? "").ToLowerInvariant(), MinPayoutSats = a.Claim.MinPayoutSats,
+                Epoch = a.Epoch, Signers = a.Signatures.Select(s => s.Signer).OrderBy(s => s, StringComparer.Ordinal).ToList(),
+                TransactionHash = tx.Hash ?? "", RecordedAtHeight = height, LastModifiedHeight = StateWriteContext.StampHeight,
+            });
+        }
+
+        /// <summary>
+        /// Why an exit mined at <paramref name="height"/> is refused for want of the seats' attestation, or null: from the roles
+        /// height an attestation of its burn and kind must be recorded (in an earlier block, as state holds only those), with
+        /// the amount, and each of the destination, least payout and burner the exit names.
+        /// </summary>
+        public static string? ExitRefusal(string burnType, string? burnHash, long amountSats, string? destination, long? minPayoutSats, string? burner, long height, LiteDatabase? db = null)
+        {
+            if (!Active(height)) return null;
+            var row = Row(burnHash ?? "", burnType, db);
+            if (row == null) return $"From the seats' roles height an exit needs two thirds of the seats to attest its burn first; burn {burnHash} ({burnType}) is not attested.";
+            if (row.AmountSats != amountSats) return $"The seats attested {row.AmountSats} sats for burn {burnHash}, not {amountSats}.";
+            if (destination != null && !string.Equals(row.Destination, destination.Trim(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} to {row.Destination}, not {destination}.";
+            if (minPayoutSats != null && row.MinPayoutSats != minPayoutSats.Value) return $"The seats attested a least payout of {row.MinPayoutSats} sats for burn {burnHash}, not {minPayoutSats}.";
+            if (burner != null && !string.Equals(row.Burner, burner.Trim().ToLowerInvariant(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} by {row.Burner}, not {burner}.";
+            return null;
+        }
+
+        // ── A seat signs ───────────────────────────────────────────────────────────────────────────
+
+        private sealed record ReadVerdict(DateTime At, BaseBridgeService.BurnRead Read);
+        private static readonly ConcurrentDictionary<string, ReadVerdict> _reads = new(StringComparer.Ordinal);
+        private static readonly SemaphoreSlim _reading = new(4, 4);
+        private static readonly TimeSpan ReadKept = TimeSpan.FromMinutes(5);
+        /// <summary>A "not yet" answer is kept this long: a burn Base does not show yet is not asked for again at each request.</summary>
+        private static readonly TimeSpan NotYetKept = TimeSpan.FromSeconds(30);
+        /// <summary>Base reads a seat makes for attestations, at most, per minute, whoever asks.</summary>
+        public const int ReadsPerMinute = 120;
+        private static readonly ConcurrentQueue<DateTime> _recentReads = new();
+
+        /// <summary>This seat's Base read of a burn, kept for a few minutes: anyone can ask a seat to sign, and each read costs two providers.</summary>
+        private static async Task<BaseBridgeService.BurnRead> ReadAsync(string burnHash, bool vfxExit)
+        {
+            var key = $"{Hash(burnHash)}|{vfxExit}";
+            if (_reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < (known.Read.NotYet ? NotYetKept : ReadKept)) return known.Read;
+            while (_recentReads.TryPeek(out var oldest) && DateTime.UtcNow - oldest > TimeSpan.FromMinutes(1)) _recentReads.TryDequeue(out _);
+            if (_recentReads.Count >= ReadsPerMinute)
+                return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made its Base reads for this minute");
+            _recentReads.Enqueue(DateTime.UtcNow);
+            if (!await _reading.WaitAsync(TimeSpan.FromSeconds(10))) return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
+            try
+            {
+                var read = await BaseBridgeService.ReadBurnAsync(burnHash, vfxExit);
+                _reads[key] = new ReadVerdict(DateTime.UtcNow, read);
+                foreach (var old in _reads.Where(kv => DateTime.UtcNow - kv.Value.At > ReadKept).Select(kv => kv.Key).ToList()) _reads.TryRemove(old, out _);
+                return read;
+            }
+            finally { _reading.Release(); }
+        }
+
+        /// <summary>
+        /// This node's signature over <paramref name="c"/> as a seat of change point <paramref name="epoch"/>, or why not: it
+        /// must be a seat of the P in force for the next block at that change point, and its own read of Base must show the
+        /// burn with exactly these fields.
+        /// </summary>
+        public static async Task<(SeatSignature? Signature, string? Refusal)> SignAsync(Claim c, long epoch)
+        {
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (!Active(next)) return (null, "burn attestations start at the seats' roles height");
+            var set = ValidatorSeats.SetInForceAt(next);
+            if (set == null || set.ChangePointHeight != epoch) return (null, $"the seats in force are those of change point {set?.ChangePointHeight}, not {epoch}");
+            var me = Globals.ValidatorAddress;
+            if (string.IsNullOrEmpty(me) || !set.Members.Contains(me)) return (null, "this node is not a seat");
+            var account = AccountData.GetLocalValidator();
+            var key = account?.GetPrivKey;
+            if (account == null || key == null) return (null, "this node has no validator key");
+            if (c.BurnType != PoolExit && c.BurnType != BtcExit && c.BurnType != Refund) return (null, "unknown kind of burn");
+            if (BaseBridgeService.CanonicalBurnId(c.BurnHash) is not { } canonical || canonical != c.BurnHash) return (null, "a burn is named by its id in its one spelling");
+            if (!BridgeBurnRefundRules.IsBurnerAddress((c.Burner ?? "").ToLowerInvariant())) return (null, "a burn attestation names the burner");
+            if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return (null, "only an exit to Bitcoin names a least payout");
+
+            var read = await ReadAsync(c.BurnHash, vfxExit: c.BurnType == PoolExit);
+            if (!read.Ok || read.Info == null) return (null, $"this seat's read of Base does not show the burn: {read.Reason}");
+            var info = read.Info;
+            if (info.AmountSats != c.AmountSats) return (null, $"Base shows {info.AmountSats} sats burned, not {c.AmountSats}");
+            if (c.BurnType != Refund && !string.Equals(info.Destination?.Trim(), c.Destination, StringComparison.Ordinal)) return (null, "Base shows another destination");
+            if (c.BurnType == BtcExit && info.MinPayoutSats != c.MinPayoutSats) return (null, "Base shows another least payout");
+            if (!string.Equals(info.Burner, c.Burner, StringComparison.OrdinalIgnoreCase)) return (null, "Base shows another burner");
+
+            var signature = VerifiedXCore.Services.SignatureService.CreateSignature(Message(c, epoch), key, account.PublicKey);
+            return signature == "ERROR" ? (null, "signing failed") : (new SeatSignature { Signer = me, Signature = signature }, null);
+        }
+
+        // ── The committee collects ─────────────────────────────────────────────────────────────────
+
+        /// <summary>Test hook: no Base read kept, none counted.</summary>
+        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } }
+
+        /// <summary>Asks one seat for its signature (valapi/Validator/SignBurnAttestation). Replaced in tests.</summary>
+        internal static Func<string, Claim, long, Task<SeatSignature?>> AskSeat = AskSeatAsync;
+
+        private static async Task<SeatSignature?> AskSeatAsync(string seat, Claim c, long epoch)
+        {
+            if (seat == Globals.ValidatorAddress) return (await SignAsync(c, epoch)).Signature;
+            if (!Globals.NetworkValidators.TryGetValue(seat, out var known) || string.IsNullOrEmpty(known?.IPAddress)) return null;
+            var body = JsonConvert.SerializeObject(new { Claim = c, Epoch = epoch });
+            var text = await NodeHttp.PostForShortReplyAsync($"http://{known.IPAddress.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignBurnAttestation", body);
+            if (string.IsNullOrEmpty(text)) return null;
+            try
+            {
+                var reply = BoundedJson.Parse(text, BoundedJson.ValidatorApi);
+                if (reply.Type == JTokenType.String) reply = BoundedJson.Parse(reply.Value<string>() ?? "", BoundedJson.ValidatorApi);
+                var signer = reply["Signer"]?.Type == JTokenType.String ? reply["Signer"]!.Value<string>() : null;
+                var signature = reply["Signature"]?.Type == JTokenType.String ? reply["Signature"]!.Value<string>() : null;
+                return signer == seat && !string.IsNullOrEmpty(signature) ? new SeatSignature { Signer = seat, Signature = signature! } : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// The seats' signatures over <paramref name="c"/>, asked of every seat of P in force for the next block, each checked
+        /// here; the attestation's data once two thirds have signed, or null.
+        /// </summary>
+        public static async Task<string?> CollectAsync(Claim c)
+        {
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            var set = ValidatorSeats.SetInForceAt(next);
+            if (!Active(next) || set == null || set.Members.Count == 0) return null;
+            var epoch = set.ChangePointHeight;
+            var message = Message(c, epoch);
+            var signed = new ConcurrentDictionary<string, SeatSignature>(StringComparer.Ordinal);
+            using var asking = new SemaphoreSlim(32, 32);
+            await Task.WhenAll(set.Members.Select(async seat =>
+            {
+                await asking.WaitAsync();
+                try
+                {
+                    var s = await AskSeat(seat, c, epoch);
+                    if (s != null && s.Signer == seat && VerifiedXCore.Services.SignatureService.VerifySignature(seat, message, s.Signature)) signed[seat] = s;
+                }
+                catch { }
+                finally { asking.Release(); }
+            }));
+            return signed.Count >= Need(set.Members.Count) ? ToData(c, epoch, signed.Values) : null;
+        }
+
+        /// <summary>
+        /// Before an exit from the roles height: whether its burn is attested; if not, the seats are asked and an attestation
+        /// is sent when two thirds sign. Null when the exit may be sent now; otherwise what it waits for.
+        /// </summary>
+        public static async Task<string?> EnsureAttestedAsync(Claim c)
+        {
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (!Active(next) || Row(c.BurnHash, c.BurnType) != null) return null;
+            if (BtcAttestTxValidator.BurnAttestationInMempool(c.BurnHash, c.BurnType)) return "the seats' attestation of the burn waits to be mined";
+            var data = await CollectAsync(c);
+            if (data == null) return "too few seats have attested the burn yet";
+            var (ok, why) = await BtcReportService.SubmitAsync(BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, data));
+            return ok ? "the seats' attestation of the burn was sent; the exit follows once it is mined" : $"the seats' attestation was not taken: {why}";
+        }
+    }
+}

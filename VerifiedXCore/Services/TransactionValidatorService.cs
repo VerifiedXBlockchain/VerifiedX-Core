@@ -4209,6 +4209,10 @@ namespace VerifiedXCore.Services
             {
                 if (string.IsNullOrWhiteSpace(txRequest.Data))
                     return (txResult, "Transaction data cannot be null for vBTC V2 bridge unlock.");
+                // The single-lock unlock is built by nothing, and its burn names no destination the seats could attest: from
+                // the seats' roles height an exit to VFX is a pool unlock (TM-X2).
+                if (VerifiedXCore.Bitcoin.Services.BurnAttestations.Active(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
+                    return (txResult, "From the seats' roles height a burn is redeemed on VFX by a pool unlock, which the seats attest.");
 
                 try
                 {
@@ -4360,6 +4364,12 @@ namespace VerifiedXCore.Services
                     var poolGateHeight = blockHeight ?? (Globals.LastBlock.Height + 1);
                     var poolStrict = poolGateHeight >= Globals.BridgeBurnBindingHeight;
                     var poolBurnHash = exitBurnTxHash!.Trim();
+
+                    // From the seats' roles height the burn must be attested by two thirds of P first (TM-X2), whatever
+                    // the committee voted.
+                    if (VerifiedXCore.Bitcoin.Services.BurnAttestations.ExitRefusal(VerifiedXCore.Bitcoin.Services.BurnAttestations.PoolExit,
+                            poolBurnHash, totalAmountSats.Value, vfxDestAddr, null, null, poolGateHeight) is { } poolNotAttested)
+                        return (txResult, poolNotAttested);
 
                     if (poolStrict)
                     {
@@ -4521,6 +4531,14 @@ namespace VerifiedXCore.Services
                     // nobody. A caster reads it from the burn on Base before it votes, so an exit can always name it.
                     if (exitGateHeight >= Globals.ExitBurnerRequiredHeight && string.IsNullOrEmpty(exitBurner))
                         return (txResult, "A bridge exit names the Base address that burned (BaseBurner).");
+
+                    // From the seats' roles height the burn must be attested by two thirds of P first (TM-X2): its amount and
+                    // destination, and the least payout and burner where the exit names them.
+                    if (VerifiedXCore.Bitcoin.Services.BurnAttestations.ExitRefusal(VerifiedXCore.Bitcoin.Services.BurnAttestations.BtcExit,
+                            exitBurnHash, jobj["TotalAmountSats"]?.ToObject<long?>() ?? amountSats.Value, btcDestination,
+                            exitGateHeight >= Globals.ExitMinPayoutHeight && jobj["MinPayoutSats"] != null ? exitMinPayout : null,
+                            string.IsNullOrEmpty(exitBurner) ? null : exitBurner, exitGateHeight) is { } exitNotAttested)
+                        return (txResult, exitNotAttested);
 
                     if (exitStrict)
                     {

@@ -143,6 +143,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return (false, "A booking of this payment is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
+                case TransactionType.VBTC_V2_BURN_ATTESTATION:
+                {
+                    var attested = VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height);
+                    if (VerifiedXCore.Bitcoin.Services.BurnAttestations.Refusal(attested, height) is { } refusal)
+                        return (false, $"Burn attestation refused: {refusal}");
+                    if (admission && BurnAttestationInMempool(attested!.Claim.BurnHash, attested.Claim.BurnType, tx.Hash))
+                        return (false, "An attestation of this burn is already in the mempool.");
+                    return (true, "Transaction has been verified.");
+                }
                 default:
                     return (false, "This Bitcoin attestation transaction type is not enabled yet.");
             }
@@ -156,6 +165,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static string? FirstCopyRefusal(Transaction tx)
         {
+            // One attestation of a burn waits in the mempool: two copies arriving together both passed the check before it.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
+                return VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } burn
+                    && BurnAttestationInMempool(burn.Claim.BurnHash, burn.Claim.BurnType, tx.Hash)
+                    ? "An attestation of this burn is already in the mempool." : null;
             if (ReportHashOf(tx) is not { } reportHash)
                 return null;
             if (CopyInMempool(tx, reportHash, (Globals.LastBlock?.Height ?? 0) + 1))
@@ -278,6 +292,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return false;
         }
 
+        /// <summary>Whether an attestation of this burn and kind is already waiting in this node's mempool: one is mined per burn.</summary>
+        public static bool BurnAttestationInMempool(string burnHash, string burnType, string? exceptHash = null)
+        {
+            try
+            {
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                var hash = ConsensusMessageFormatter.NormalizeHash((burnHash ?? "").Trim());
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION).ToList())
+                    if (held.Hash != exceptHash && VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(held.Data, next) is { } other
+                        && ConsensusMessageFormatter.NormalizeHash(other.Claim.BurnHash.Trim()) == hash && other.Claim.BurnType == burnType)
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
         /// <summary>Whether a booking of this payment is already waiting in this node's mempool: one payment books one request.</summary>
         public static bool BookingInMempool(string paymentId, string? exceptHash = null)
         {
@@ -380,11 +410,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly HashSet<string> BookedPayments = new(StringComparer.Ordinal);
             /// <summary>Each vault part of a withdrawal request the block mines or books ("request hash|vault").</summary>
             public readonly HashSet<string> RequestParts = new(StringComparer.Ordinal);
+            /// <summary>The burns a burn attestation of this block attests ("hash|kind").</summary>
+            public readonly HashSet<string> AttestedBurns = new(StringComparer.Ordinal);
         }
 
         public const string OneReportReason = "A block carries at most one Bitcoin report or rewind.";
         public const string OneBumpReason = "A block carries at most one fee bump for a withdrawal.";
         public const string OneRekeyReason = "A block carries at most one re-key for a vault.";
+        public const string OneBurnAttestationReason = "A block carries at most one attestation of a burn.";
         public const string OneBookingReason = "A block books a payment at most once.";
         public const string RequestOnceReason = "A block mines or books a withdrawal request's part on a vault at most once.";
 
@@ -394,6 +427,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state)
         {
+            // Each attestation is judged against a state with no row for its burn; a second would record nothing.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
+            {
+                var attested = VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1);
+                var key = attested == null ? tx.Hash : $"{ConsensusMessageFormatter.NormalizeHash(attested.Claim.BurnHash.Trim())}|{attested.Claim.BurnType}";
+                return state.AttestedBurns.Add(key ?? "") ? (true, "") : (false, OneBurnAttestationReason);
+            }
             if (tx.TransactionType == TransactionType.VBTC_V2_COIN_PIN)
             {
                 var bumped = BtcWithdrawals.FeeBumpRef(tx);

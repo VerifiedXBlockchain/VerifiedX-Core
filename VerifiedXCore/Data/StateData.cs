@@ -1017,6 +1017,8 @@ namespace VerifiedXCore.Data
                         VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.ApplyRekey(tx, block.Height);
                     if (tx.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED)
                         VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Apply(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
+                        VerifiedXCore.Bitcoin.Services.BurnAttestations.Apply(tx, block.Height);
 
                     txTreiUpdateSuccessCount += 1;
                 }

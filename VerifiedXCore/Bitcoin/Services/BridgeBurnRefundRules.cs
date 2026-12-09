@@ -117,6 +117,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 voteMessage: v => BridgeCasterConsensus.BuildRefundVoteMessage(v.BaseBurnTxHash, refund.AmountSats, refund.Burner, v.Timestamp));
             if (!votesOk) return $"Caster consensus votes rejected for the bridge burn refund: {votesReason}";
 
+            // From the seats' roles height two thirds of P attest the burn and its burner first (TM-X2).
+            if (BurnAttestations.ExitRefusal(BurnAttestations.Refund, refund.BurnId, refund.AmountSats, null, null, refund.Burner, height) is { } notAttested)
+                return notAttested;
+
             // Admission only: a block is judged on the committee's votes, never on a live answer from Base.
             if (BridgeBurnEvidencePolicy.ShouldQueryBase(blockHeight, BaseBridgeService.IsBridgeConfigured))
             {
