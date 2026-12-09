@@ -158,7 +158,10 @@ namespace VerifiedXCore.Services
             try { record = r.ToObject<CasterMembershipRecord>(); }
             catch { return null; }
             var sig = o["Signature"]!.Value<string>();
-            return record == null || !VreeElection.IsVreeRecord(record) || string.IsNullOrEmpty(sig) ? null : (record, sig!);
+            // Election records only, each of an epoch: a maintenance hold has neither epoch nor rung (all at rung 0), so two
+            // holds an honest validator signed would pass for one rung signed twice.
+            return record == null || !VreeElection.IsElectionRecord(record) || string.IsNullOrWhiteSpace(record.EpochHash) || string.IsNullOrEmpty(sig)
+                ? null : (record, sig!);
         }
 
         /// <summary>
@@ -168,19 +171,17 @@ namespace VerifiedXCore.Services
         public static void OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null)
         {
             if (tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE || !Active(height)) return;
-            JObject data;
-            try { data = ConsensusData.ParseObjectNoDates(tx.Data, height); }
+            // What is recorded is what the check read: the same signer, kind and message height, never a second reading of
+            // the data (a record's fields are matched without regard to case there, and would be here only by luck).
+            Finding? finding;
+            try { finding = Check(tx, height, db).Finding; }
             catch { return; }
-            var signer = data["Signer"]?.Type == JTokenType.String ? data["Signer"]!.Value<string>() : null;
-            if (string.IsNullOrEmpty(signer) || Row(signer, db) != null) return;
-            long messageHeight = data["Kind"]?.Value<string>() == AttestationKind
-                ? data["Height"]?.Value<long>() ?? 0
-                : Math.Min(data["A"]?["Record"]?["EffectiveFromHeight"]?.Value<long>() ?? 0, data["B"]?["Record"]?["EffectiveFromHeight"]?.Value<long>() ?? 0);
+            if (finding == null) return;   // a second evidence against the same address in this block
             Rows(db).Upsert(new ValidatorEvidenceRow
             {
-                Address = signer!,
-                Kind = data["Kind"]?.Value<string>() ?? "",
-                MessageHeight = messageHeight,
+                Address = finding.Signer,
+                Kind = finding.Kind,
+                MessageHeight = finding.MessageHeight,
                 TransactionHash = tx.Hash ?? "",
                 SubmittedBy = tx.FromAddress ?? "",
                 RecordedAtHeight = height,

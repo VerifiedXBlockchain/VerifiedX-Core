@@ -155,8 +155,28 @@ namespace VerifiedXCore.Tests
             notElection.ChangeType = "Rotation";
             Assert.Contains("two election records", (await Verify(Sent(Signers[0], TwoRecords(culprit, a, notElection)), H1 + 1)).Why);
 
-            await Apply(H1 + 1, Sent(Signers[0], TwoRecords(culprit, a, b)));
-            Assert.Equal(SlashingEvidence.ElectionKind, SlashingEvidence.Row(culprit.Address)!.Kind);
+            // Two maintenance holds an honest validator signed (no epoch, every one at rung 0) are not one rung signed twice.
+            var holdA = Record("", 0, "xC1", "xC2", "xC3");
+            holdA.ChangeType = VreeElection.MaintenanceHoldChangeType;
+            var holdB = Record("", 0, "xC1", "xC2", "xC3");
+            holdB.ChangeType = VreeElection.MaintenanceHoldChangeType;
+            holdB.RecordSeq = 8;
+            Assert.Contains("two election records", (await Verify(Sent(Signers[0], TwoRecords(culprit, holdA, holdB)), H1 + 1)).Why);
+
+            // A record's fields spelled in another case are read as the check reads them: the height recorded is the record's.
+            var evidence = TwoRecords(culprit, a, b);
+            foreach (var side in new[] { "A", "B" })
+            {
+                var r = (JObject)evidence[side]!["Record"]!;
+                r["effectiveFromHeight"] = r["EffectiveFromHeight"];
+                r.Remove("EffectiveFromHeight");
+            }
+            var (casedOk, casedWhy) = await Verify(Sent(Signers[0], evidence), H1 + 1);
+            Assert.True(casedOk, casedWhy);
+            await Apply(H1 + 1, Sent(Signers[0], evidence));
+            var row = SlashingEvidence.Row(culprit.Address)!;
+            Assert.Equal(SlashingEvidence.ElectionKind, row.Kind);
+            Assert.Equal(H1, row.MessageHeight);
         }
 
         /// <summary>The raw route (a pre-signed transaction) and the local route (this node's wallet signs) hold the same rules.</summary>
