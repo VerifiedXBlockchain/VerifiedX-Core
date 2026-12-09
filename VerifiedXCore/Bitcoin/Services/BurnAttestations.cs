@@ -259,8 +259,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>How far an ask's time may be from this node's clock, either way, in seconds.</summary>
         public const long AskWindowSeconds = 300;
 
-        /// <summary>What an asker signs: the claim as the seats sign it, the time of the ask and the asker.</summary>
-        public static string AskMessage(Claim c, long epoch, long time, string asker) => $"BURN-ATTEST-ASK|{Message(c, epoch)}|{time}|{asker}";
+        /// <summary>
+        /// What an asker signs: the claim as the seats sign it, the time of the ask, the asker and the seat asked. Naming the
+        /// seat makes a request good at that seat only: one seat cannot send what it was asked on to others.
+        /// </summary>
+        public static string AskMessage(Claim c, long epoch, long time, string asker, string seat) => $"BURN-ATTEST-ASK|{Message(c, epoch)}|{time}|{asker}|{seat}";
+
+        /// <summary>Requests answered within the time window, by their signature: each is answered once.</summary>
+        private static readonly Dictionary<string, long> _answeredAsks = new(StringComparer.Ordinal);
 
         /// <summary>
         /// A request from another node (valapi SignBurnAttestation): answered only when <paramref name="asker"/> signed it with
@@ -275,7 +281,16 @@ namespace VerifiedXCore.Bitcoin.Services
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             var seat = ValidatorSeats.SetInForceAt(next)?.Members.Contains(asker) == true;
             if (!seat && !BridgeCasterConsensus.GetCommitteeForHeight(next).Contains(asker)) return (null, "only a seat or a caster of the committee asks a seat to attest a burn");
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(asker, AskMessage(c, epoch, time, asker), signature)) return (null, "the request is not signed by its asker");
+            var me = Globals.ValidatorAddress ?? "";
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(asker, AskMessage(c, epoch, time, asker, me), signature)) return (null, "the request is not signed by its asker for this seat");
+            // Once: a copy sent again, at once or later, is refused before it can cost a read (only askers make these, so the
+            // record stays small; it is kept for as long as a request's time is good).
+            lock (_answeredAsks)
+            {
+                var now = TimeUtil.GetTime();
+                foreach (var old in _answeredAsks.Where(kv => now - kv.Value > 2 * AskWindowSeconds).Select(kv => kv.Key).ToList()) _answeredAsks.Remove(old);
+                if (!_answeredAsks.TryAdd(signature, now)) return (null, "this request was answered already");
+            }
             return await SignAsync(c, epoch, asker);
         }
 
@@ -315,7 +330,7 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── The committee collects ─────────────────────────────────────────────────────────────────
 
         /// <summary>Test hook: no Base read kept, none counted.</summary>
-        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); }
+        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_answeredAsks) _answeredAsks.Clear(); }
 
         /// <summary>Asks one seat for its signature (valapi/Validator/SignBurnAttestation). Replaced in tests.</summary>
         internal static Func<string, Claim, long, Task<SeatSignature?>> AskSeat = AskSeatAsync;
@@ -326,7 +341,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (seat == me) return (await SignAsync(c, epoch, me)).Signature;
             if (!Globals.NetworkValidators.TryGetValue(seat, out var known) || string.IsNullOrEmpty(known?.IPAddress)) return null;
             var time = TimeUtil.GetTime();
-            var askSignature = VerifiedXCore.Services.SignatureService.ValidatorSignature(AskMessage(c, epoch, time, me));
+            var askSignature = VerifiedXCore.Services.SignatureService.ValidatorSignature(AskMessage(c, epoch, time, me, seat));
             if (string.IsNullOrEmpty(askSignature)) return null;
             var body = JsonConvert.SerializeObject(new { Claim = c, Epoch = epoch, Asker = me, Time = time, Signature = askSignature });
             var text = await NodeHttp.PostForShortReplyAsync($"http://{known.IPAddress.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignBurnAttestation", body);

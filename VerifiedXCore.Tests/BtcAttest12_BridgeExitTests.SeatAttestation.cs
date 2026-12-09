@@ -209,10 +209,10 @@ namespace VerifiedXCore.Tests
                 var text = (string?)((result.Result as Microsoft.AspNetCore.Mvc.ObjectResult)?.Value) ?? result.Value ?? "";
                 return JObject.Parse(text);
             }
-            object Signed(V asker, BurnAttestations.Claim c, long time, V? signer = null) => new
+            object Signed(V asker, BurnAttestations.Claim c, long time, V? signer = null, string? forSeat = null) => new
             {
                 Claim = c, Epoch = 1L, Asker = asker.Address, Time = time,
-                Signature = VerifiedXCore.Services.SignatureService.CreateSignature(BurnAttestations.AskMessage(c, 1, time, asker.Address), (signer ?? asker).Key, (signer ?? asker).Pub),
+                Signature = VerifiedXCore.Services.SignatureService.CreateSignature(BurnAttestations.AskMessage(c, 1, time, asker.Address, forSeat ?? me.Address), (signer ?? asker).Key, (signer ?? asker).Pub),
             };
             try
             {
@@ -225,9 +225,21 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(0, reads);                                          // none of those cost a read
                 Assert.Empty(Globals.BannedIPs);
 
-                var answer = await Ask(Signed(Signers[1], claim, now));
+                Assert.Contains("for this seat", (string?)(await Ask(Signed(Signers[1], claim, now, forSeat: Signers[2].Address)))["Message"]);   // sent on by another seat
+
+                var request = Signed(Signers[1], claim, now);
+                var answer = await Ask(request);
                 Assert.True((bool?)answer["Success"], (string?)answer["Message"]);
                 Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(me.Address, BurnAttestations.Message(claim, 1), (string)answer["Signature"]!));
+                Assert.Contains("answered already", (string?)(await Ask(request))["Message"]);   // a copy sent again
+
+                // Copies of one request for a burn nobody made, sent together: one read, the asker's share otherwise untouched.
+                BurnAttestations.ResetReadsForTests();
+                reads = 0;
+                var copied = Signed(Signers[1], ClaimOf(NewBurn()), now);
+                var answers = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => Ask(copied)));
+                Assert.Equal(1, reads);
+                Assert.Equal(9, answers.Count(a => ((string?)a["Message"] ?? "").Contains("answered already")));
 
                 // One asker's requests for burns nobody made: its share of reads, then nothing more for it this minute.
                 BurnAttestations.ResetReadsForTests();                           // a new minute
