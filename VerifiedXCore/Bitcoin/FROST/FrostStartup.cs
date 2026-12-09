@@ -2962,7 +2962,9 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                         // TM-K2: a held session's round data only for its leader or a participant, signed; from the signed-start
                         // height a caller with neither is banned for good.
-                        if (await ReadRefusedAsync(context, FrostReadAuth.SignRound1, sessionId, SigningReaders(session))) return;
+                        // A signing session whose start was signed in full (every vault the chain watches): a legacy vault's
+                        // web-wallet withdrawal holds no key on its coordinator to sign reads with, and stays as before.
+                        if (session.StartMessage != null && await ReadRefusedAsync(context, FrostReadAuth.SignRound1, sessionId, SigningReaders(session))) return;
 
                         var nonces = session.Round1Nonces.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
                         var requiredCount = (int)Math.Ceiling(session.SignerAddresses.Count * (session.RequiredThreshold / 100.0));

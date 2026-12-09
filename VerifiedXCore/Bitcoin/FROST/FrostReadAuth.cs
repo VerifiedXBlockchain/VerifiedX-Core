@@ -29,7 +29,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             var signature = headers[SignatureHeader].ToString();
             if (string.IsNullOrEmpty(caller) || string.IsNullOrEmpty(signature) || !long.TryParse(headers[TimestampHeader].ToString(), out var timestamp))
                 return "the read is not signed by the session's leader or a participant";
-            if (Math.Abs(now - timestamp) > MaxSkewSeconds) return "the read's time is too far from this node's";
+            // Compared against bounds: a difference taken from any number a caller sends can overflow.
+            if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return "the read's time is too far from this node's";
             if (!allowed.Any(a => string.Equals(a, caller, StringComparison.Ordinal))) return "the caller is not the session's leader or a participant";
             return VerifiedXCore.Services.SignatureService.VerifySignature(caller, Message(op, sessionId, caller, timestamp), signature)
                 ? null : "the read's signature does not verify";

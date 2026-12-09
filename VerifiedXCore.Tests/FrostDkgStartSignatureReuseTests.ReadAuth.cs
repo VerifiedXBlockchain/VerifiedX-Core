@@ -47,6 +47,15 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(HttpStatusCode.OK, await Read(client, path, op, id, Leader));
                 Assert.Equal(HttpStatusCode.OK, await Read(client, path, op, id, Holder));                 // a participant
             }
+            // A time that would overflow the check is refused as any other bad read, not thrown on.
+            using (var overflow = new HttpRequestMessage(HttpMethod.Get, $"/frost/dkg/round1/{id}"))
+            {
+                overflow.Headers.TryAddWithoutValidation(FrostReadAuth.CallerHeader, Leader.Address);
+                overflow.Headers.TryAddWithoutValidation(FrostReadAuth.TimestampHeader, long.MinValue.ToString());
+                overflow.Headers.TryAddWithoutValidation(FrostReadAuth.SignatureHeader, "x");
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(overflow)).StatusCode);
+            }
+
             // A session this node does not hold: refused, as before, and nobody is banned for asking.
             Assert.Equal(HttpStatusCode.NotFound, await Read(client, "/frost/dkg/round1/no-such-session", FrostReadAuth.DkgRound1, "no-such-session", null));
         }
@@ -60,6 +69,36 @@ namespace VerifiedXCore.Tests
             var (status, body) = await Post(client, start);
             Assert.True(status == HttpStatusCode.OK, body);
             Assert.Equal(HttpStatusCode.OK, await Read(client, $"/frost/dkg/round1/{start.SessionId}", FrostReadAuth.DkgRound1, start.SessionId, null));
+        }
+
+        /// <summary>
+        /// A signing session's nonces: a session whose start was signed in full (a vault the chain watches) is read only signed;
+        /// a legacy vault's web-wallet withdrawal, whose coordinator holds no key to sign reads with, is read as before.
+        /// </summary>
+        [Fact]
+        public async Task ASigningSessionsNonces_AreReadSigned_WhenItsStartWasSignedInFull()
+        {
+            var client = await Participant();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            SigningSession Session(string id, string? startMessage) => new()
+            {
+                SessionId = id, LeaderAddress = Leader.Address, SignerAddresses = Signers.Select(v => v.Address).ToList(), RequiredThreshold = 51, StartMessage = startMessage,
+            };
+            var watched = "watched-" + Guid.NewGuid().ToString("N");
+            var legacy = "legacy-" + Guid.NewGuid().ToString("N");
+            FrostSessionStorage.SigningSessions[watched] = Session(watched, "SIGN-START|x");
+            FrostSessionStorage.SigningSessions[legacy] = Session(legacy, null);
+            try
+            {
+                Assert.Equal(HttpStatusCode.Forbidden, await Read(client, $"/frost/sign/round1/{watched}", FrostReadAuth.SignRound1, watched, null));
+                Assert.Equal(HttpStatusCode.OK, await Read(client, $"/frost/sign/round1/{watched}", FrostReadAuth.SignRound1, watched, Holder));
+                Assert.Equal(HttpStatusCode.OK, await Read(client, $"/frost/sign/round1/{legacy}", FrostReadAuth.SignRound1, legacy, null));
+            }
+            finally
+            {
+                FrostSessionStorage.SigningSessions.TryRemove(watched, out _);
+                FrostSessionStorage.SigningSessions.TryRemove(legacy, out _);
+            }
         }
 
         /// <summary>A refused reader is banned for good, unless its address is a validator's or a caster's.</summary>
