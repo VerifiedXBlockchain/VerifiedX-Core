@@ -103,6 +103,39 @@ namespace VerifiedXCore.Tests
             Assert.True(addresses.Single(a => a["Generation"]!.Value<int>() == 0)["Retired"]!.Value<bool>());
         }
 
+        /// <summary>A coin with no script recorded is at its vault's first script (BtcAttestStore.ScriptRowOfCoin), and counts there.</summary>
+        [Fact]
+        public async Task ACoinWithNoScriptRecorded_CountsAtItsVaultsFirstAddress()
+        {
+            Key("v1", "aa", 0, retired: true, holders: 90, threshold: 50);
+            Key("v1", "bb", 1, retired: false, holders: 146, threshold: 81);
+            BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Insert(new VaultCoinRow
+            {
+                Outpoint = "old:0", SmartContractUID = "v1", ValueSats = 12_345, Status = VaultCoinStatus.Unspent, ScriptHex = null, CreatedInHeight = 1,
+            });
+            var expected = BtcAttestStore.ScriptRowOfCoin(new VaultCoinRow { SmartContractUID = "v1" })!.ScriptHex;
+            var f = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
+            Assert.Equal(12_345, f["PublicVaultSats"]!.Value<long>());
+            var at = f["PublicVaultAddresses"]!.ToObject<List<JObject>>()!.Single(a => a["BitcoinSats"]!.Value<long>() > 0);
+            Assert.Equal("bc1q" + expected, at["DepositAddress"]!.Value<string>());
+        }
+
+        /// <summary>While a block is validated and applied the figures are not read: they would mix two states.</summary>
+        [Fact]
+        public async Task WhileABlockIsApplied_TheFiguresWait_AndAnswerBusyPastTheirWait()
+        {
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            try
+            {
+                Assert.Null(await VerifiedXCore.Bitcoin.Services.SecurityFigures.ComputeAsync(TimeSpan.FromMilliseconds(50)));
+            }
+            finally
+            {
+                BlockValidatorService.ValidateBlockSemaphore.Release();
+            }
+            Assert.NotNull(await VerifiedXCore.Bitcoin.Services.SecurityFigures.ComputeAsync(TimeSpan.FromMilliseconds(50)));
+        }
+
         [Fact]
         public async Task WithNothingOnChain_TheRouteAnswersWithZeros()
         {

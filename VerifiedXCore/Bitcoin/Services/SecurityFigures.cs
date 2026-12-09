@@ -40,8 +40,29 @@ namespace VerifiedXCore.Bitcoin.Services
             public List<VaultAddress> PublicVaultAddresses { get; set; } = new();
         }
 
-        /// <summary>The figures as chain state holds them at the node's tip.</summary>
-        public static Figures Compute()
+        /// <summary>
+        /// The figures as chain state holds them at the node's tip, all read from one applied state: block validation and
+        /// application hold BlockValidatorService.ValidateBlockSemaphore, which this takes for the read, and nothing is read
+        /// while a fork recovery rewinds state. Null when the node is busy with either for longer than <paramref name="wait"/>.
+        /// </summary>
+        public static async Task<Figures?> ComputeAsync(TimeSpan wait)
+        {
+            if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
+            if (!await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(wait)) return null;
+            try
+            {
+                if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
+                var figures = Compute();
+                return VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress || figures.AsOfHeight != (Globals.LastBlock?.Height ?? 0) ? null : figures;
+            }
+            finally
+            {
+                VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.Release();
+            }
+        }
+
+        /// <summary>The figures as chain state holds them at the node's tip; the caller keeps the state still (<see cref="ComputeAsync"/>).</summary>
+        internal static Figures Compute()
         {
             var tip = Globals.LastBlock?.Height ?? 0;
             var next = tip + 1;
@@ -50,11 +71,13 @@ namespace VerifiedXCore.Bitcoin.Services
             var bonds = ValidatorBond.AllRows(db).Count(r => ValidatorBond.Active(next) && ValidatorBond.Holds(r, next));
             var locked = VBTCBridgeLockState.GetCollection().Find(x => !x.IsUnlocked).Sum(x => Math.Max(0L, x.AmountSats - x.UnlockedAmountSats));
 
+            // A coin with no script recorded is at its vault's first script, as BtcAttestStore.ScriptRowOfCoin reads it.
             var held = db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins)
                 .Find(c => c.Status == VaultCoinStatus.Unspent || c.Status == VaultCoinStatus.Pinned)
-                .Where(c => !string.IsNullOrEmpty(c.ScriptHex))
-                .GroupBy(c => c.ScriptHex!, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.Sum(c => c.ValueSats), StringComparer.OrdinalIgnoreCase);
+                .Select(c => (Script: BtcAttestStore.ScriptRowOfCoin(c, db)?.ScriptHex, c.ValueSats))
+                .Where(x => !string.IsNullOrEmpty(x.Script))
+                .GroupBy(x => x.Script!, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Sum(x => x.ValueSats), StringComparer.OrdinalIgnoreCase);
 
             var addresses = new List<VaultAddress>();
             foreach (var key in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll()

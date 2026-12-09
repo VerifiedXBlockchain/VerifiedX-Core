@@ -5326,15 +5326,18 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// </summary>
         [HttpGet("GetSecurityFigures")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
-        public Task<string> GetSecurityFigures()
+        public async Task<string> GetSecurityFigures()
         {
             try
             {
-                return Task.FromResult(JsonConvert.SerializeObject(new { Success = true, Message = "Security figures retrieved", Figures = Services.SecurityFigures.Compute() }));
+                var figures = await Services.SecurityFigures.ComputeAsync(TimeSpan.FromSeconds(10));
+                return figures == null
+                    ? JsonConvert.SerializeObject(new { Success = false, Message = "The node is applying a block or recovering from a fork; ask again shortly." })
+                    : JsonConvert.SerializeObject(new { Success = true, Message = "Security figures retrieved", Figures = figures });
             }
             catch (Exception ex)
             {
-                return Task.FromResult(JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }));
+                return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" });
             }
         }
 
