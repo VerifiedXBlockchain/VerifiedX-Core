@@ -104,9 +104,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .Distinct(StringComparer.Ordinal)
                     .ToList();
             // From SignerEndorsementHeight members that did not take part sit out (BtcSignerAttendance): judged before the
-            // seats are drawn, so a validator that signs keeps its chance of a seat.
+            // seats are drawn, so a validator that signs keeps its chance of a seat. Not from SeatRolesHeight: a report then
+            // needs two thirds of P itself (a silent seat is suspended by the seats' own rule), and a bench of up to a third
+            // would let 4/9 of P pass one. Above BtcAttestRules.MaxSignerSet seats the set is a VRF draw from P, as below.
             List<string>? benched = null;
-            if (vfxHeight >= Globals.SignerEndorsementHeight)
+            if (vfxHeight >= Globals.SignerEndorsementHeight && vfxHeight < Globals.SeatRolesHeight)
             {
                 benched = BtcSignerAttendance.Bench(BtcAttestRules.EpochOf(vfxHeight), addresses, db);
                 addresses = addresses.Except(benched, StringComparer.Ordinal).ToList();

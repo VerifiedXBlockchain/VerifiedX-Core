@@ -104,6 +104,39 @@ namespace VerifiedXCore.Tests
             };
         }
 
+        /// <summary>
+        /// From SeatRolesHeight nobody sits out: the report signers are all of P, so a report needs two thirds of P itself. A
+        /// bench of up to a third, taken before the two thirds, would let 4/9 of P pass one.
+        /// </summary>
+        [Fact]
+        public async Task FromSeatRolesHeight_NoSeatSitsOut_AndAReportNeedsTwoThirdsOfP()
+        {
+            var prior = (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks);
+            try
+            {
+                Globals.SeatPopulationHeight = H1;
+                Globals.SeatChangePointBlocks = 100_000;                                       // one set for every height here
+                Globals.SeatRolesHeight = EpochStart(2);
+                await Start();
+                VerifiedXCore.Data.DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Services.SeatSetRow>(VerifiedXCore.Services.ValidatorSeats.SetsCollection)
+                    .Upsert(new VerifiedXCore.Services.SeatSetRow { ChangePointHeight = H1, Members = Signers.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 4 });
+                var vault = await CreateVault(H1 + 1);
+                var silent = Signers[3];
+                await MinedReport(vault.Script, Signers.Take(3));                              // the fourth never signs
+
+                await AdvanceTo(EpochStart(2));
+                var row2 = BtcAttestStore.SignerSet(2)!;
+                Assert.Contains(silent.Address, row2.Addresses);                               // not benched: still a signer
+                Assert.Null(row2.Benched);
+                Assert.Equal(4, row2.Addresses.Count);
+                Assert.Equal(3, BtcAttestRules.RequiredSignatures(row2.Addresses.Count));     // two thirds of P
+            }
+            finally
+            {
+                (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = prior;
+            }
+        }
+
         [Fact]
         public async Task AMemberThatNeverSigns_SitsOut_AndTakesPartAgainByEndorsingAMinedReport()
         {
