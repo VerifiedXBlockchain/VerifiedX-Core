@@ -1357,6 +1357,19 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// Who is on the way into P (TM-V3): the events above <paramref name="sinceHeight"/> (a bond funded, a seat aged,
+        /// queued, or entered P), and the alarm: the stake waiting to join against N, at a tenth, a third and a half. Chain
+        /// state only; enforces nothing.
+        /// </summary>
+        [HttpGet]
+        [Route("GetSeatNotices")]
+        public ActionResult<string> GetSeatNotices([FromQuery] long sinceHeight = 0)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            return Ok(JsonConvert.SerializeObject(new { Success = true, AsOfHeight = tip, Events = SeatNotices.Events(sinceHeight, tip), Alarm = SeatNotices.AlarmAt(tip) }));
+        }
+
+        /// <summary>
         /// Evidence recorded against validators (TM-S3): for each, the kind (two attestations at one height, or two
         /// election records for one rung), the older message's height, the transaction and the evidence itself, which
         /// anyone can check again. Chain state only. With <paramref name="address"/>, that validator's alone.

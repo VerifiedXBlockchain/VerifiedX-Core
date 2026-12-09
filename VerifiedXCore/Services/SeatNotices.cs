@@ -1,0 +1,275 @@
+using System.Collections.Concurrent;
+using LiteDB;
+using VerifiedXCore.Data;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>
+    /// Who is on the way into P, made visible (trust model of 3 December 2026, TM-V3). A party that buys into the validator
+    /// set shows on chain for 30 days before its stake can be a seat; this is the feed and the alarm that tell people.
+    /// <list type="bullet">
+    /// <item><b>Events,</b> read from the bond and seat rows: a bond funded, a seat aged, a seat queued, a seat entered P.</item>
+    /// <item><b>The alarm:</b> the stake waiting to join (bonds holding a funded stake, not seats, not S3C) against N, at a
+    /// tenth, a third and a half. Before P exists, N is today's eligible set: the bonds holding a funded stake.</item>
+    /// <item>The node's console prints each new event and each change of the alarm's level as blocks are committed.</item>
+    /// </list>
+    /// Read-only and node-local: nothing here enforces anything or changes what a block means.
+    /// </summary>
+    public static class SeatNotices
+    {
+        public const string BondFunded = "BondFunded";
+        public const string SeatAged = "SeatAged";
+        public const string SeatQueued = "SeatQueued";
+        public const string EnteredP = "EnteredP";
+
+        /// <summary>
+        /// One step, at the <paramref name="Height"/> the chain recorded it (the cursor pages by it), and <paramref name="At"/>,
+        /// the height it is of: an age is recorded when the address queues, after the block it was reached at.
+        /// </summary>
+        public sealed record SeatEvent(long Height, string Kind, string Address, long At);
+
+        public sealed class AlarmFigures
+        {
+            public long AsOfHeight { get; set; }
+            /// <summary>False before the seats are kept: N is then the eligible set (bonds holding a funded stake).</summary>
+            public bool PInForce { get; set; }
+            public int N { get; set; }
+            /// <summary>Bonds holding a funded stake that are not seats and not S3C: the stake waiting to join.</summary>
+            public int Waiting { get; set; }
+            public decimal WaitingPercentOfN { get; set; }
+            /// <summary>"none", "tenth", "third" or "half": the largest share of N the waiting stake reaches.</summary>
+            public string Level { get; set; } = "none";
+            public List<string> WaitingAddresses { get; set; } = new();
+            /// <summary>The same alarm for each operator the waiting addresses declared (TM-V2): its waiting stake against N.</summary>
+            public List<OperatorAlarm> Operators { get; set; } = new();
+        }
+
+        public sealed class OperatorAlarm
+        {
+            public string Operator { get; set; } = "";
+            public int Waiting { get; set; }
+            /// <summary>Its seats in P now: with the waiting stake, what it would hold once all of it joined.</summary>
+            public int Seats { get; set; }
+            public decimal WaitingPercentOfN { get; set; }
+            public string Level { get; set; } = "none";
+        }
+
+        /// <summary>The level the waiting stake reaches against N: a half, a third, a tenth, or none.</summary>
+        private static int Rank(string level) => level switch { "half" => 3, "third" => 2, "tenth" => 1, _ => 0 };
+
+        public static string LevelOf(int waiting, int n) =>
+            n <= 0 || waiting <= 0 ? "none" : waiting * 2 >= n ? "half" : waiting * 3 >= n ? "third" : waiting * 10 >= n ? "tenth" : "none";
+
+        /// <summary>The events above <paramref name="sinceHeight"/> and at or below the tip, oldest first, at most <paramref name="max"/>.</summary>
+        public static List<SeatEvent> Events(long sinceHeight, long tip, int max = 500, LiteDatabase? db = null)
+        {
+            var events = new List<SeatEvent>();
+            foreach (var bond in ValidatorBond.AllRows(db))
+            {
+                if (bond.FundedSinceHeight > 0) events.Add(new SeatEvent(bond.FundedSinceHeight, BondFunded, bond.Address, bond.FundedSinceHeight));
+                foreach (var span in bond.ClosedSpans ?? new List<BondSpan>())
+                    if (span.FundedSinceHeight > 0) events.Add(new SeatEvent(span.FundedSinceHeight, BondFunded, bond.Address, span.FundedSinceHeight));
+            }
+            foreach (var seat in ValidatorSeats.AllRows(db))
+            {
+                // The age is recorded when the address queues: paged by that height, so a reader that passed the age's own
+                // height still gets it.
+                if (seat.AgedAtHeight > 0) events.Add(new SeatEvent(Math.Max(seat.AgedAtHeight, seat.QueuedAtHeight), SeatAged, seat.Address, seat.AgedAtHeight));
+                if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address, seat.QueuedAtHeight));
+                if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address, seat.EnteredAtHeight));
+            }
+            var ordered = events.Where(e => e.Height > sinceHeight && e.Height <= tip).Distinct()
+                .OrderBy(e => e.Height).ThenBy(e => e.Kind, StringComparer.Ordinal).ThenBy(e => e.Address, StringComparer.Ordinal).ToList();
+            if (ordered.Count <= Math.Max(0, max)) return ordered;
+            // Whole heights only: the cursor is a height, so a height cut in two could never be read to its end.
+            var lastHeight = ordered[Math.Max(0, max - 1)].Height;
+            return ordered.TakeWhile(e => e.Height <= lastHeight).ToList();
+        }
+
+        /// <summary>The alarm at the tip: the stake waiting to join against P in force for the next block, or the eligible set before P.</summary>
+        public static AlarmFigures AlarmAt(long tip, LiteDatabase? db = null)
+        {
+            var next = tip + 1;
+            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight > 0 && ValidatorBond.Holds(b, next)).Select(b => b.Address).ToList();
+            var set = ValidatorSeats.SetInForceAt(next, db);
+            var members = new HashSet<string>(set?.Members ?? new List<string>(), StringComparer.Ordinal);
+            // S3C validators are not waiting to join. The seat rows say who is S3C once the seats are kept; before then their
+            // latest registration or heartbeat does (chain data, read the way the operator declarations are).
+            var s3c = set != null
+                ? new HashSet<string>(ValidatorSeats.AllRows(db).Where(r => r.IsS3C).Select(r => r.Address), StringComparer.Ordinal)
+                : DeclaredS3C(tip, funded);
+            var waiting = funded.Where(a => !members.Contains(a) && !s3c.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var n = set != null ? set.Members.Count : funded.Count(a => !s3c.Contains(a));
+            var operators = OperatorAlarms(tip, waiting, members, n);
+            return new AlarmFigures
+            {
+                AsOfHeight = tip,
+                PInForce = set != null,
+                N = n,
+                Waiting = waiting.Count,
+                WaitingPercentOfN = n == 0 ? 0 : Math.Round(waiting.Count * 100M / n, 2),
+                Level = LevelOf(waiting.Count, n),
+                WaitingAddresses = waiting,
+                Operators = operators,
+            };
+        }
+
+        /// <summary>
+        /// The addresses among <paramref name="candidates"/> whose latest registration or heartbeat in the sign-of-life window
+        /// declared them S3C (a transaction without the flag leaves the last one standing).
+        /// </summary>
+        private static HashSet<string> DeclaredS3C(long tip, IEnumerable<string> candidates)
+        {
+            var wanted = new HashSet<string>(candidates, StringComparer.Ordinal);
+            var latest = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var (height, tx) in VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)Math.Min(int.MaxValue, Globals.SeatSignOfLifeBlocks)))
+            {
+                if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER) continue;
+                if (string.IsNullOrEmpty(tx.FromAddress) || !wanted.Contains(tx.FromAddress)) continue;
+                try
+                {
+                    var flag = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height)["IsS3C"];
+                    if (flag?.Type == Newtonsoft.Json.Linq.JTokenType.Boolean) latest[tx.FromAddress] = (bool)flag;
+                }
+                catch { }
+            }
+            return new HashSet<string>(latest.Where(kv => kv.Value).Select(kv => kv.Key), StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// Per declared operator (TM-V2's declarations, read over the sign-of-life window): its waiting stake against N, and
+        /// its seats. Only operators with stake waiting are listed, most waiting first.
+        /// </summary>
+        private static List<OperatorAlarm> OperatorAlarms(long tip, List<string> waiting, HashSet<string> members, int n)
+        {
+            if (waiting.Count == 0) return new List<OperatorAlarm>();
+            var declared = VerifiedXCore.Bitcoin.Services.SecurityFigures.Declarations(tip, new HashSet<string>(waiting.Concat(members), StringComparer.Ordinal));
+            var waitingSet = new HashSet<string>(waiting, StringComparer.Ordinal);
+            return declared.GroupBy(d => d.Operator, StringComparer.OrdinalIgnoreCase)
+                .Select(g => (Name: g.Select(d => d.Operator).OrderBy(x => x, StringComparer.Ordinal).First(),
+                              Waiting: g.Count(d => waitingSet.Contains(d.Address)), Seats: g.Count(d => members.Contains(d.Address))))
+                .Where(o => o.Waiting > 0)
+                .Select(o => new OperatorAlarm
+                {
+                    Operator = o.Name, Waiting = o.Waiting, Seats = o.Seats,
+                    WaitingPercentOfN = n == 0 ? 0 : Math.Round(o.Waiting * 100M / n, 2),
+                    Level = LevelOf(o.Waiting, n),
+                })
+                .OrderByDescending(o => o.Waiting).ThenBy(o => o.Operator, StringComparer.Ordinal).ToList();
+        }
+
+        // ── The console ────────────────────────────────────────────────────────────────────────
+
+        private sealed record Seen(long Funded, long Aged, long Queued, long Entered);
+        private static readonly ConcurrentDictionary<string, Seen> _seen = new(StringComparer.Ordinal);
+        private static volatile bool _primed;
+        private static string _lastLevel = "none";
+        private static readonly Dictionary<string, string> _lastOperatorLevel = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly object Mut = new();
+
+        /// <summary>
+        /// After a block is committed (BlockchainData): the lines for what changed since the last committed block, and the
+        /// alarm when its level changes. What the node already held when it started is taken as seen, not printed. Never
+        /// throws: a display must not stop a block.
+        /// </summary>
+        public static List<string> AfterCommit(long height, LiteDatabase? db = null)
+        {
+            var lines = new List<string>();
+            try
+            {
+                lock (Mut)
+                {
+                    // Not primed before this block (a direct call): what the node holds now is taken as seen.
+                    var tell = _primed;
+                    foreach (var (address, now) in Snapshot(db))
+                        Compare(address, now, lines, tell);
+
+                    var alarm = AlarmAt(height, db);
+                    if (tell && alarm.Level != _lastLevel)
+                        lines.Add(alarm.Level == "none"
+                            ? $"[SEATS] The stake waiting to join is back under a tenth of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N})."
+                            : $"[SEATS] ALARM: the stake waiting to join is {alarm.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N}): at least a {alarm.Level}.");
+                    _lastLevel = alarm.Level;
+                    // An operator no longer waiting is back at none, so its next rise is told again; only a rise is told.
+                    foreach (var gone in _lastOperatorLevel.Keys.Where(k => !alarm.Operators.Any(o => string.Equals(o.Operator, k, StringComparison.OrdinalIgnoreCase))).ToList())
+                        _lastOperatorLevel[gone] = "none";
+                    foreach (var op in alarm.Operators)
+                    {
+                        var was = _lastOperatorLevel.TryGetValue(op.Operator, out var l) ? l : "none";
+                        if (tell && Rank(op.Level) > Rank(was))
+                            lines.Add($"[SEATS] ALARM: operator {op.Operator} has {op.Waiting} waiting to join, {op.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")}: at least a {op.Level} (it holds {op.Seats} seats).");
+                        _lastOperatorLevel[op.Operator] = op.Level;
+                    }
+                    _primed = true;
+                }
+                LastLinesForTests = lines;
+                foreach (var line in lines)
+                    ConsoleWriterService.Output(line);
+            }
+            catch (Exception ex)
+            {
+                VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices at block {height}: {ex.Message}", "SeatNotices.AfterCommit()");
+            }
+            return lines;
+        }
+
+        /// <summary>What the bond and seat rows say now, by address.</summary>
+        private static IEnumerable<(string Address, Seen Now)> Snapshot(LiteDatabase? db)
+        {
+            var bondRows = ValidatorBond.AllRows(db).ToDictionary(b => b.Address, b => b.FundedSinceHeight, StringComparer.Ordinal);
+            foreach (var seat in ValidatorSeats.AllRows(db))
+            {
+                var funded = bondRows.TryGetValue(seat.Address, out var f) ? f : 0;
+                bondRows.Remove(seat.Address);
+                yield return (seat.Address, new Seen(funded, seat.AgedAtHeight, seat.QueuedAtHeight, seat.EnteredAtHeight));
+            }
+            foreach (var (address, funded) in bondRows)
+                yield return (address, new Seen(funded, 0, 0, 0));
+        }
+
+        /// <summary>
+        /// Before the first block a synced node applies (BlockValidatorService.ApplyStateAsync): what it holds then, and the
+        /// alarm's levels then, are taken as seen, so that block's notices are told and nothing older is.
+        /// </summary>
+        public static void PrimeIfNeeded(long tip, LiteDatabase? db = null)
+        {
+            if (_primed) return;
+            try
+            {
+                lock (Mut)
+                {
+                    if (_primed) return;
+                    foreach (var (address, now) in Snapshot(db).ToList()) _seen[address] = now;
+                    var alarm = AlarmAt(tip, db);
+                    _lastLevel = alarm.Level;
+                    foreach (var op in alarm.Operators) _lastOperatorLevel[op.Operator] = op.Level;
+                    _primed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices before block {tip + 1}: {ex.Message}", "SeatNotices.PrimeIfNeeded()");
+            }
+        }
+
+        private static void Compare(string address, Seen now, List<string> lines, bool tell)
+        {
+            var was = _seen.TryGetValue(address, out var w) ? w : new Seen(0, 0, 0, 0);
+            if (!tell) { _seen[address] = now; return; }
+            if (now.Funded > 0 && now.Funded != was.Funded) lines.Add($"[SEATS] Bond funded: {address} (block {now.Funded}).");
+            if (now.Aged > 0 && now.Aged != was.Aged) lines.Add($"[SEATS] Seat aged: {address} (block {now.Aged}).");
+            if (now.Queued > 0 && now.Queued != was.Queued) lines.Add($"[SEATS] Seat queued: {address} (change point {now.Queued}).");
+            if (now.Entered > 0 && now.Entered != was.Entered) lines.Add($"[SEATS] Seat entered P: {address} (change point {now.Entered}).");
+            _seen[address] = now;
+        }
+
+        /// <summary>The lines the last commit printed (for tests that drive block application).</summary>
+        internal static List<string> LastLinesForTests = new();
+
+        /// <summary>Test hook: the console forgets what it printed.</summary>
+        internal static void ResetForTests()
+        {
+            lock (Mut) { _seen.Clear(); _primed = false; _lastLevel = "none"; _lastOperatorLevel.Clear(); }
+        }
+    }
+}
