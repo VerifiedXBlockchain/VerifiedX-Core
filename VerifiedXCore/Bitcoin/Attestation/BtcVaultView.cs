@@ -71,6 +71,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             };
         }
 
+        /// <summary>The custody model of a public vault: a threshold of the validator seats signs for it.</summary>
+        public const string ValidatorSecured = "validator-secured";
+        /// <summary>The custody model of an S3C vault: only validators its owner runs sign for it.</summary>
+        public const string SelfCustodial = "self-custodial";
+
+        /// <summary>
+        /// How a vault's Bitcoin is held, as the trust model of 3 December 2026 words it: a public vault is validator-secured
+        /// (its coins are safe while no signing threshold of its key holders colludes), and only an S3C vault, signed for by
+        /// validators its owner runs, is self-custodial.
+        /// </summary>
+        public static string CustodyModelOf(string? scUID) =>
+            VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(scUID)?.Feature?.IsS3C == true ? SelfCustodial : ValidatorSecured;
+
         /// <summary>A watched vault's Bitcoin: its script, its coins, its totals and its open withdrawals. Null when the vault is not watched.</summary>
         public static object? Vault(string? scUID)
         {
@@ -87,6 +100,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 SmartContractUID = scUID,
                 Attested = true,
+                CustodyModel = CustodyModelOf(scUID),
                 script.DepositAddress,
                 DepositScriptHex = script.ScriptHex,
                 script.CreatedAtVfxHeight,

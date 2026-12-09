@@ -1,0 +1,54 @@
+using System;
+using System.IO;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A public vault is described as validator-secured and only an S3C vault as self-custodial (trust model of 3 December
+    /// 2026, section 1). Read from the vault in chain state, as the vault view the API serves reads it.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class CustodyModelTests : IDisposable
+    {
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+
+        public CustodyModelTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"custody_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+        }
+
+        public void Dispose()
+        {
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static void Vault(string uid, bool isS3C) =>
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, MinterAddress = "xMinter", OwnerAddress = "xMinter",
+                ContractData = VbtcTestContracts.VaultContractData(uid, "xMinter", "bc1qexample", isS3C: isS3C),
+            });
+
+        [Fact]
+        public void APublicVault_IsValidatorSecured_AndAnS3CVault_IsSelfCustodial()
+        {
+            Vault("public:1", isS3C: false);
+            Vault("s3c:1", isS3C: true);
+            Assert.Equal(BtcVaultView.ValidatorSecured, BtcVaultView.CustodyModelOf("public:1"));
+            Assert.Equal(BtcVaultView.SelfCustodial, BtcVaultView.CustodyModelOf("s3c:1"));
+            Assert.Equal("validator-secured", BtcVaultView.ValidatorSecured);
+            Assert.Equal("self-custodial", BtcVaultView.SelfCustodial);
+        }
+    }
+}
