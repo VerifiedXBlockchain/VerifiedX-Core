@@ -75,7 +75,10 @@ namespace VerifiedXCore.Tests
             var r = Route(1_000);
             var events = r["Events"]!.Select(e => (e["Height"]!.Value<long>(), e["Kind"]!.Value<string>(), e["Address"]!.Value<string>())).ToList();
             Assert.Contains((1_500L, SeatNotices.BondFunded, "xNewcomer"), events);
-            Assert.Contains((1_900L, SeatNotices.SeatAged, "xQueued"), events);
+            Assert.Contains((2_000L, SeatNotices.SeatAged, "xQueued"), events);              // paged by when it was recorded (on queuing)
+            Assert.Equal(1_900, r["Events"]!.First(e => e["Kind"]!.Value<string>() == SeatNotices.SeatAged && e["Address"]!.Value<string>() == "xQueued")["At"]!.Value<long>());
+            // A reader that had already paged past the age's own height still gets it.
+            Assert.Contains(Route(1_950)["Events"]!, e => e["Kind"]!.Value<string>() == SeatNotices.SeatAged && e["Address"]!.Value<string>() == "xQueued");
             Assert.Contains((2_000L, SeatNotices.SeatQueued, "xQueued"), events);
             Assert.DoesNotContain(events, e => e.Item1 <= 1_000);                           // only above the height asked for
 
@@ -200,6 +203,21 @@ namespace VerifiedXCore.Tests
             SeatNotices.AfterCommit(2_053);                                                  // none waiting: cleared
             Bond("xW1", 2_054);
             Assert.Contains(SeatNotices.AfterCommit(2_054), l => l.Contains("operator Acme") && l.Contains("tenth"));
+        }
+
+        /// <summary>The first block a node applies once synced is told like any other: only what the node held before is not.</summary>
+        [Fact]
+        public void TheFirstLiveBlock_IsToldLikeAnyOther()
+        {
+            var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+            foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
+            P(seats);
+            DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
+                .Upsert(new ValidatorBondRow { Address = "xNewcomer", BondedAtHeight = 1, FundedSinceHeight = 2_051, LastModifiedHeight = 2_051 });
+            var lines = SeatNotices.AfterCommit(2_051);                                     // the node's first look
+            Assert.Contains(lines, l => l.Contains("Bond funded: xNewcomer"));
+            Assert.DoesNotContain(lines, l => l.Contains("xSeat"));                          // held before: not told
+            Assert.Contains(lines, l => l.Contains("ALARM") && l.Contains("tenth"));        // raised by this block
         }
 
         [Fact]

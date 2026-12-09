@@ -22,7 +22,11 @@ namespace VerifiedXCore.Services
         public const string SeatQueued = "SeatQueued";
         public const string EnteredP = "EnteredP";
 
-        public sealed record SeatEvent(long Height, string Kind, string Address);
+        /// <summary>
+        /// One step, at the <paramref name="Height"/> the chain recorded it (the cursor pages by it), and <paramref name="At"/>,
+        /// the height it is of: an age is recorded when the address queues, after the block it was reached at.
+        /// </summary>
+        public sealed record SeatEvent(long Height, string Kind, string Address, long At);
 
         public sealed class AlarmFigures
         {
@@ -62,15 +66,17 @@ namespace VerifiedXCore.Services
             var events = new List<SeatEvent>();
             foreach (var bond in ValidatorBond.AllRows(db))
             {
-                if (bond.FundedSinceHeight > 0) events.Add(new SeatEvent(bond.FundedSinceHeight, BondFunded, bond.Address));
+                if (bond.FundedSinceHeight > 0) events.Add(new SeatEvent(bond.FundedSinceHeight, BondFunded, bond.Address, bond.FundedSinceHeight));
                 foreach (var span in bond.ClosedSpans ?? new List<BondSpan>())
-                    if (span.FundedSinceHeight > 0) events.Add(new SeatEvent(span.FundedSinceHeight, BondFunded, bond.Address));
+                    if (span.FundedSinceHeight > 0) events.Add(new SeatEvent(span.FundedSinceHeight, BondFunded, bond.Address, span.FundedSinceHeight));
             }
             foreach (var seat in ValidatorSeats.AllRows(db))
             {
-                if (seat.AgedAtHeight > 0) events.Add(new SeatEvent(seat.AgedAtHeight, SeatAged, seat.Address));
-                if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address));
-                if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address));
+                // The age is recorded when the address queues: paged by that height, so a reader that passed the age's own
+                // height still gets it.
+                if (seat.AgedAtHeight > 0) events.Add(new SeatEvent(Math.Max(seat.AgedAtHeight, seat.QueuedAtHeight), SeatAged, seat.Address, seat.AgedAtHeight));
+                if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address, seat.QueuedAtHeight));
+                if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address, seat.EnteredAtHeight));
             }
             var ordered = events.Where(e => e.Height > sinceHeight && e.Height <= tip).Distinct()
                 .OrderBy(e => e.Height).ThenBy(e => e.Kind, StringComparer.Ordinal).ThenBy(e => e.Address, StringComparer.Ordinal).ToList();
@@ -173,33 +179,34 @@ namespace VerifiedXCore.Services
             {
                 lock (Mut)
                 {
-                    var bonds = ValidatorBond.AllRows(db).ToDictionary(b => b.Address, b => b.FundedSinceHeight, StringComparer.Ordinal);
+                    // On the first look only what this block wrote is told: the rest is what the node held already.
+                    var bondRows = ValidatorBond.AllRows(db).ToDictionary(b => b.Address, StringComparer.Ordinal);
                     foreach (var seat in ValidatorSeats.AllRows(db))
                     {
-                        var now = new Seen(bonds.TryGetValue(seat.Address, out var f) ? f : 0, seat.AgedAtHeight, seat.QueuedAtHeight, seat.EnteredAtHeight);
-                        bonds.Remove(seat.Address);
-                        Compare(seat.Address, now, lines);
+                        var bond = bondRows.TryGetValue(seat.Address, out var b) ? b : null;
+                        var now = new Seen(bond?.FundedSinceHeight ?? 0, seat.AgedAtHeight, seat.QueuedAtHeight, seat.EnteredAtHeight);
+                        bondRows.Remove(seat.Address);
+                        Compare(seat.Address, now, lines, tell: _primed || seat.LastModifiedHeight == height || bond?.LastModifiedHeight == height);
                     }
-                    foreach (var (address, funded) in bonds)
-                        Compare(address, new Seen(funded, 0, 0, 0), lines);
+                    foreach (var (address, bond) in bondRows)
+                        Compare(address, new Seen(bond.FundedSinceHeight, 0, 0, 0), lines, tell: _primed || bond.LastModifiedHeight == height);
 
                     var alarm = AlarmAt(height, db);
-                    if (_primed && alarm.Level != _lastLevel)
+                    if (alarm.Level != _lastLevel)
                         lines.Add(alarm.Level == "none"
                             ? $"[SEATS] The stake waiting to join is back under a tenth of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N})."
                             : $"[SEATS] ALARM: the stake waiting to join is {alarm.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N}): at least a {alarm.Level}.");
-                    _lastLevel = alarm.Level;
+                    _lastLevel = alarm.Level;                                // on the first look: told when it is raised
                     // An operator no longer waiting is back at none, so its next rise is told again; only a rise is told.
                     foreach (var gone in _lastOperatorLevel.Keys.Where(k => !alarm.Operators.Any(o => string.Equals(o.Operator, k, StringComparison.OrdinalIgnoreCase))).ToList())
                         _lastOperatorLevel[gone] = "none";
                     foreach (var op in alarm.Operators)
                     {
                         var was = _lastOperatorLevel.TryGetValue(op.Operator, out var l) ? l : "none";
-                        if (_primed && Rank(op.Level) > Rank(was))
+                        if (Rank(op.Level) > Rank(was))
                             lines.Add($"[SEATS] ALARM: operator {op.Operator} has {op.Waiting} waiting to join, {op.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")}: at least a {op.Level} (it holds {op.Seats} seats).");
                         _lastOperatorLevel[op.Operator] = op.Level;
                     }
-                    if (!_primed) lines.Clear();   // the first look takes in what the node already held
                     _primed = true;
                 }
                 LastLinesForTests = lines;
@@ -213,9 +220,10 @@ namespace VerifiedXCore.Services
             return lines;
         }
 
-        private static void Compare(string address, Seen now, List<string> lines)
+        private static void Compare(string address, Seen now, List<string> lines, bool tell)
         {
             var was = _seen.TryGetValue(address, out var w) ? w : new Seen(0, 0, 0, 0);
+            if (!tell) { _seen[address] = now; return; }
             if (now.Funded > 0 && now.Funded != was.Funded) lines.Add($"[SEATS] Bond funded: {address} (block {now.Funded}).");
             if (now.Aged > 0 && now.Aged != was.Aged) lines.Add($"[SEATS] Seat aged: {address} (block {now.Aged}).");
             if (now.Queued > 0 && now.Queued != was.Queued) lines.Add($"[SEATS] Seat queued: {address} (change point {now.Queued}).");
