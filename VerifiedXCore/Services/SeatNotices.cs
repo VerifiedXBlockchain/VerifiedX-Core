@@ -1,0 +1,153 @@
+using System.Collections.Concurrent;
+using LiteDB;
+using VerifiedXCore.Data;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>
+    /// Who is on the way into P, made visible (trust model of 3 December 2026, TM-V3). A party that buys into the validator
+    /// set shows on chain for 30 days before its stake can be a seat; this is the feed and the alarm that tell people.
+    /// <list type="bullet">
+    /// <item><b>Events,</b> read from the bond and seat rows: a bond funded, a seat aged, a seat queued, a seat entered P.</item>
+    /// <item><b>The alarm:</b> the stake waiting to join (bonds holding a funded stake, not seats, not S3C) against N, at a
+    /// tenth, a third and a half. Before P exists, N is today's eligible set: the bonds holding a funded stake.</item>
+    /// <item>The node's console prints each new event and each change of the alarm's level as blocks are committed.</item>
+    /// </list>
+    /// Read-only and node-local: nothing here enforces anything or changes what a block means.
+    /// </summary>
+    public static class SeatNotices
+    {
+        public const string BondFunded = "BondFunded";
+        public const string SeatAged = "SeatAged";
+        public const string SeatQueued = "SeatQueued";
+        public const string EnteredP = "EnteredP";
+
+        public sealed record SeatEvent(long Height, string Kind, string Address);
+
+        public sealed class AlarmFigures
+        {
+            public long AsOfHeight { get; set; }
+            /// <summary>False before the seats are kept: N is then the eligible set (bonds holding a funded stake).</summary>
+            public bool PInForce { get; set; }
+            public int N { get; set; }
+            /// <summary>Bonds holding a funded stake that are not seats and not S3C: the stake waiting to join.</summary>
+            public int Waiting { get; set; }
+            public decimal WaitingPercentOfN { get; set; }
+            /// <summary>"none", "tenth", "third" or "half": the largest share of N the waiting stake reaches.</summary>
+            public string Level { get; set; } = "none";
+            public List<string> WaitingAddresses { get; set; } = new();
+        }
+
+        /// <summary>The level the waiting stake reaches against N: a half, a third, a tenth, or none.</summary>
+        public static string LevelOf(int waiting, int n) =>
+            n <= 0 || waiting <= 0 ? "none" : waiting * 2 >= n ? "half" : waiting * 3 >= n ? "third" : waiting * 10 >= n ? "tenth" : "none";
+
+        /// <summary>The events above <paramref name="sinceHeight"/> and at or below the tip, oldest first, at most <paramref name="max"/>.</summary>
+        public static List<SeatEvent> Events(long sinceHeight, long tip, int max = 500, LiteDatabase? db = null)
+        {
+            var events = new List<SeatEvent>();
+            foreach (var bond in ValidatorBond.AllRows(db))
+            {
+                if (bond.FundedSinceHeight > 0) events.Add(new SeatEvent(bond.FundedSinceHeight, BondFunded, bond.Address));
+                foreach (var span in bond.ClosedSpans ?? new List<BondSpan>())
+                    if (span.FundedSinceHeight > 0) events.Add(new SeatEvent(span.FundedSinceHeight, BondFunded, bond.Address));
+            }
+            foreach (var seat in ValidatorSeats.AllRows(db))
+            {
+                if (seat.AgedAtHeight > 0) events.Add(new SeatEvent(seat.AgedAtHeight, SeatAged, seat.Address));
+                if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address));
+                if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address));
+            }
+            return events.Where(e => e.Height > sinceHeight && e.Height <= tip).Distinct()
+                .OrderBy(e => e.Height).ThenBy(e => e.Kind, StringComparer.Ordinal).ThenBy(e => e.Address, StringComparer.Ordinal)
+                .Take(Math.Max(0, max)).ToList();
+        }
+
+        /// <summary>The alarm at the tip: the stake waiting to join against P in force for the next block, or the eligible set before P.</summary>
+        public static AlarmFigures AlarmAt(long tip, LiteDatabase? db = null)
+        {
+            var next = tip + 1;
+            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight > 0 && ValidatorBond.Holds(b, next)).Select(b => b.Address).ToList();
+            var set = ValidatorSeats.SetInForceAt(next, db);
+            var members = new HashSet<string>(set?.Members ?? new List<string>(), StringComparer.Ordinal);
+            var s3c = new HashSet<string>(ValidatorSeats.AllRows(db).Where(r => r.IsS3C).Select(r => r.Address), StringComparer.Ordinal);
+            var waiting = funded.Where(a => !members.Contains(a) && !s3c.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var n = set != null ? set.Members.Count : funded.Count(a => !s3c.Contains(a));
+            return new AlarmFigures
+            {
+                AsOfHeight = tip,
+                PInForce = set != null,
+                N = n,
+                Waiting = waiting.Count,
+                WaitingPercentOfN = n == 0 ? 0 : Math.Round(waiting.Count * 100M / n, 2),
+                Level = LevelOf(waiting.Count, n),
+                WaitingAddresses = waiting,
+            };
+        }
+
+        // ── The console ────────────────────────────────────────────────────────────────────────
+
+        private sealed record Seen(long Funded, long Aged, long Queued, long Entered);
+        private static readonly ConcurrentDictionary<string, Seen> _seen = new(StringComparer.Ordinal);
+        private static volatile bool _primed;
+        private static string _lastLevel = "none";
+        private static readonly object Mut = new();
+
+        /// <summary>
+        /// After a block is committed (BlockchainData): the lines for what changed since the last committed block, and the
+        /// alarm when its level changes. What the node already held when it started is taken as seen, not printed. Never
+        /// throws: a display must not stop a block.
+        /// </summary>
+        public static List<string> AfterCommit(long height, LiteDatabase? db = null)
+        {
+            var lines = new List<string>();
+            try
+            {
+                lock (Mut)
+                {
+                    var bonds = ValidatorBond.AllRows(db).ToDictionary(b => b.Address, b => b.FundedSinceHeight, StringComparer.Ordinal);
+                    foreach (var seat in ValidatorSeats.AllRows(db))
+                    {
+                        var now = new Seen(bonds.TryGetValue(seat.Address, out var f) ? f : 0, seat.AgedAtHeight, seat.QueuedAtHeight, seat.EnteredAtHeight);
+                        bonds.Remove(seat.Address);
+                        Compare(seat.Address, now, lines);
+                    }
+                    foreach (var (address, funded) in bonds)
+                        Compare(address, new Seen(funded, 0, 0, 0), lines);
+
+                    var alarm = AlarmAt(height, db);
+                    if (_primed && alarm.Level != _lastLevel)
+                        lines.Add(alarm.Level == "none"
+                            ? $"[SEATS] The stake waiting to join is back under a tenth of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N})."
+                            : $"[SEATS] ALARM: the stake waiting to join is {alarm.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")} ({alarm.Waiting} of {alarm.N}): at least a {alarm.Level}.");
+                    _lastLevel = alarm.Level;
+                    if (!_primed) lines.Clear();   // the first look takes in what the node already held
+                    _primed = true;
+                }
+                foreach (var line in lines)
+                    ConsoleWriterService.Output(line);
+            }
+            catch (Exception ex)
+            {
+                VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices at block {height}: {ex.Message}", "SeatNotices.AfterCommit()");
+            }
+            return lines;
+        }
+
+        private static void Compare(string address, Seen now, List<string> lines)
+        {
+            var was = _seen.TryGetValue(address, out var w) ? w : new Seen(0, 0, 0, 0);
+            if (now.Funded > 0 && now.Funded != was.Funded) lines.Add($"[SEATS] Bond funded: {address} (block {now.Funded}).");
+            if (now.Aged > 0 && now.Aged != was.Aged) lines.Add($"[SEATS] Seat aged: {address} (block {now.Aged}).");
+            if (now.Queued > 0 && now.Queued != was.Queued) lines.Add($"[SEATS] Seat queued: {address} (change point {now.Queued}).");
+            if (now.Entered > 0 && now.Entered != was.Entered) lines.Add($"[SEATS] Seat entered P: {address} (change point {now.Entered}).");
+            _seen[address] = now;
+        }
+
+        /// <summary>Test hook: the console forgets what it printed.</summary>
+        internal static void ResetForTests()
+        {
+            lock (Mut) { _seen.Clear(); _primed = false; _lastLevel = "none"; }
+        }
+    }
+}
