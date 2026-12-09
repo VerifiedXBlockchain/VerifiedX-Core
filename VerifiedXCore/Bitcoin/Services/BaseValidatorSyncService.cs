@@ -628,6 +628,18 @@ namespace VerifiedXCore.Bitcoin.Services
             });
         }
 
+        internal enum V6Step { Propose, Wait, Execute }
+
+        /// <summary>
+        /// What a V6 pending change (its eta; 0: none) calls for at <paramref name="now"/>: wait for its delay, run it, or (none,
+        /// or one past the contract's grace period, which can no longer run) propose the next.
+        /// </summary>
+        internal static V6Step PendingStep(System.Numerics.BigInteger eta, long now) =>
+            eta == 0 || now > eta + ProposalGraceSeconds ? V6Step.Propose : eta <= now ? V6Step.Execute : V6Step.Wait;
+
+        /// <summary>V6's PROPOSAL_GRACE_PERIOD: a proposal not run this long after its eta has lapsed.</summary>
+        public const long ProposalGraceSeconds = 14L * 24 * 3600;
+
         /// <summary>Stands in for the contract's pendingChangeEta in tests.</summary>
         internal static Func<Task<System.Numerics.BigInteger?>>? PendingChangeEtaForTests;
 
@@ -665,12 +677,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var eta = await PendingChangeEtaAsync();
             if (eta == null) return;
-            if (eta != 0)
-            {
-                // A change waits: it runs once the delay is over (a send the contract would refuse stops at the estimate).
-                if (eta <= TimeUtil.GetTime()) await SubmitAsync("executeValidatorChange", Array.Empty<object>(), BaseBridgeService.CONTRACT_ABI_V6);
-                return;
-            }
+            var step = PendingStep(eta.Value, TimeUtil.GetTime());
+            if (step == V6Step.Execute) await SubmitAsync("executeValidatorChange", Array.Empty<object>(), BaseBridgeService.CONTRACT_ABI_V6);
+            if (step != V6Step.Propose) return;
 
             var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1);
             if (target == null) return;
@@ -681,6 +690,10 @@ namespace VerifiedXCore.Bitcoin.Services
             var nonce = view.AdminNonce.ToString();
             var digest = VbtcbTypedData.ProposeValidatorChangeDigest(add, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
             var ipOf = AddressesOf(view, changePoint, tip);
+            // An added seat is asked where its latest registration or heartbeat says, over the window its key was found in.
+            foreach (var (_, c) in BaseSignerSetPolicy.SeatContactsV6(tip))
+                if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey).ToLowerInvariant() is { Length: > 0 } b && !string.IsNullOrEmpty(c.IPAddress))
+                    ipOf.TryAdd(b, c.IPAddress);
 
             // Each added validator signs the same change itself; one that does not answer waits for the next change point.
             var own = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

@@ -109,12 +109,36 @@ namespace VerifiedXCore.Bitcoin.Services
                 .Where(r => r.ExitPointHeight > 0 && !members.Contains(r.Address)
                             && VerifiedXCore.Services.ValidatorBond.Holds(VerifiedXCore.Services.ValidatorBond.Row(r.Address), nextHeight))
                 .Select(r => r.Address);
-            // A seat's key from its latest registration or heartbeat in its sign-of-life window (a seat has one there).
-            var keys = VBTCValidatorRegistry.GetValidatorsSeenWithin(nextHeight - 1, (int)Math.Min(int.MaxValue, Globals.SeatSignOfLifeBlocks))
-                .Where(v => !string.IsNullOrEmpty(v.ValidatorAddress)).GroupBy(v => v.ValidatorAddress).ToDictionary(g => g.Key, g => g.Last().FrostPublicKey, StringComparer.Ordinal);
+            var contacts = SeatContactsV6(nextHeight - 1);
             return members.Concat(departed)
-                .Select(a => keys.TryGetValue(a, out var pub) ? BaseAddressOf(pub).ToLowerInvariant() : "")
+                .Select(a => contacts.TryGetValue(a, out var c) ? BaseAddressOf(c.PublicKey).ToLowerInvariant() : "")
                 .Where(IsAddress).Distinct().OrderBy(a => a, StringComparer.Ordinal).Take(MaxValidatorsV6).ToList();
+        }
+
+        /// <summary>
+        /// Each address's key and address as its latest registration or heartbeat gives them, whatever came after (an exit
+        /// sent asks to leave P, it does not take the key away): over a seat's sign-of-life window, a change point and the
+        /// exit wait, which covers every seat in P and every seat inside its hold. Chain data only.
+        /// </summary>
+        public static Dictionary<string, (string PublicKey, string IPAddress)> SeatContactsV6(long tip)
+        {
+            var window = Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + VerifiedXCore.Services.ValidatorBond.ExitWaitBlocks;
+            var latest = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
+            foreach (var (height, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)Math.Min(int.MaxValue, window)))
+            {
+                if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER
+                    && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) continue;
+                if (string.IsNullOrEmpty(tx.FromAddress)) continue;
+                try
+                {
+                    var data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    var pub = data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null;
+                    var ip = data["IPAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["IPAddress"] : null;
+                    if (!string.IsNullOrEmpty(pub)) latest[tx.FromAddress] = (pub!, ip ?? "");
+                }
+                catch { }
+            }
+            return latest;
         }
 
         /// <summary>The change that brings <paramref name="contract"/>'s list to <paramref name="target"/>: additions and removals, each ascending.</summary>

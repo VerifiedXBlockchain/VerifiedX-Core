@@ -122,7 +122,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         return Fail($"{live} is still a registered vBTC validator (seen on VFX in the last {BaseSignerSetPolicy.RemovalLiveBlocks} blocks)");
                     if (stillLive.LiveCaster(casterTargets) is { } sitting) return Fail($"{sitting} is still in the caster committee");
                     if (req.VfxBlockHeight is not long height || height < 0) return Fail("VfxBlockHeight required");
-                    // V6 has no casters: its removal names validators only.
+                    // V6 has no casters: its removal names validators only, in ascending order (it refuses any other).
+                    if (view.MessageVersion == VbtcbTypedData.MessageVersionV6
+                        && !targets.Select(t => t.ToLowerInvariant()).SequenceEqual(targets.Select(t => t.ToLowerInvariant()).OrderBy(t => t, StringComparer.Ordinal).Distinct()))
+                        return Fail("A V6 removal names its validators in ascending address order, each once");
                     digest = view.MessageVersion == VbtcbTypedData.MessageVersionV6
                         ? VbtcbTypedData.ProposeRemovalDigestV6(targets, height, view.AdminNonce, chainId, contract)
                         : VbtcbTypedData.ProposeRemovalDigest(targets, casterTargets, height, view.AdminNonce, chainId, contract);

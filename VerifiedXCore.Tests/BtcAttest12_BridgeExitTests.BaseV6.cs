@@ -146,6 +146,40 @@ namespace VerifiedXCore.Tests
 
             Assert.Contains("Not the change", (await BaseValidatorSyncService.AuthorizeAsync(Req("CHANGE", change.Add.Take(1), change.Remove))).Reason);
             Assert.Contains("CHANGE only", (await BaseValidatorSyncService.AuthorizeAsync(Req("ADD", change.Add, Array.Empty<string>()))).Reason);
+
+            // A seat that sent an exit is still in P until its exit point: it stays on the Base list (the registry's active
+            // list drops it at once, the seat's own key does not go away).
+            BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+            {
+                Height = Tip, Hash = "exit-" + Tip, Transactions = new List<VerifiedXCore.Models.Transaction>
+                {
+                    new() { TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT, FromAddress = Signers[1].Address, ToAddress = Signers[1].Address, Hash = "x1",
+                            Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { ValidatorAddress = Signers[1].Address }) },
+                },
+            });
+            VBTCValidatorRegistry.InvalidateCache();
+            Assert.Contains(Base(Signers[1]), BaseSignerSetPolicy.TargetV6(1, Tip + 1)!);
+            Assert.Equal("10.0.0.1", BaseSignerSetPolicy.SeatContactsV6(Tip)[Signers[2].Address].IPAddress);   // where an added seat is asked
+
+            // A V6 removal is signed only in the order the contract takes it.
+            var unsorted = await BaseAdminSigningService.SignAsync(new BaseAdminSigningService.Request
+            {
+                Action = BaseAdminSigningService.ProposeRemoval, Validators = new[] { Base(Signers[3]), outsider }.OrderByDescending(x => x, StringComparer.Ordinal).ToArray(), VfxBlockHeight = 1, NotSigningOnBase = new[] { Base(Signers[3]) },
+            });
+            Assert.False(unsorted.Success);
+            Assert.Contains("ascending", unsorted.Error);
+        }
+
+        /// <summary>A V6 change waits for its delay, then runs; one past the contract's grace period has lapsed, and a new one is proposed.</summary>
+        [Fact]
+        public void APendingV6Change_IsRunAfterItsDelay_AndReplacedOnceItLapses()
+        {
+            const long eta = 1_000_000;
+            Assert.Equal(BaseValidatorSyncService.V6Step.Propose, BaseValidatorSyncService.PendingStep(0, eta));
+            Assert.Equal(BaseValidatorSyncService.V6Step.Wait, BaseValidatorSyncService.PendingStep(eta, eta - 1));
+            Assert.Equal(BaseValidatorSyncService.V6Step.Execute, BaseValidatorSyncService.PendingStep(eta, eta));
+            Assert.Equal(BaseValidatorSyncService.V6Step.Execute, BaseValidatorSyncService.PendingStep(eta, eta + BaseValidatorSyncService.ProposalGraceSeconds));
+            Assert.Equal(BaseValidatorSyncService.V6Step.Propose, BaseValidatorSyncService.PendingStep(eta, eta + BaseValidatorSyncService.ProposalGraceSeconds + 1));
         }
     }
 }
