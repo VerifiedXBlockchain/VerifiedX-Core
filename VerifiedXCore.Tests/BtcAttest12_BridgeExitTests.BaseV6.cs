@@ -171,6 +171,32 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A V6 change names at most MaxChangeV6 addresses, removals first, and never leaves the contract below its minimum.
+        /// </summary>
+        [Fact]
+        public void AV6Change_IsCapped_RemovalsFirst_AndNeverBelowTheMinimum()
+        {
+            string A(int i) => "0x" + i.ToString("x").PadLeft(40, '0');
+            var contract = Enumerable.Range(1, 150).Select(A).ToList();
+            var target = Enumerable.Range(1_000, 120).Select(A).ToList();
+            var change = BaseSignerSetPolicy.ChangeTo(1, target, contract);
+            Assert.Equal(BaseSignerSetPolicy.MaxChangeV6, change.Add.Count + change.Remove.Count);
+            Assert.Equal(contract.Take(100), change.Remove);                     // removals first, in address order
+            Assert.Empty(change.Add);
+
+            // All 100 replaced: removing them all first would leave none, so removals give way to additions.
+            var small = Enumerable.Range(1, 100).Select(A).ToList();
+            var whole = BaseSignerSetPolicy.ChangeTo(1, target, small);
+            Assert.Equal(BaseSignerSetPolicy.MaxChangeV6, whole.Add.Count + whole.Remove.Count);
+            Assert.True(small.Count - whole.Remove.Count + whole.Add.Count >= BaseSignerSetPolicy.MinValidators);
+
+            // A small change is whole.
+            var few = BaseSignerSetPolicy.ChangeTo(1, new[] { A(1), A(2), A(5) }, new[] { A(1), A(2), A(3), A(4) });
+            Assert.Equal(new[] { A(5) }, few.Add);
+            Assert.Equal(new[] { A(3), A(4) }, few.Remove);
+        }
+
+        /// <summary>
         /// From the V6 height a pending removal that names a seat the list keeps is vetoed: a validator signs the veto for that
         /// removal alone under the V6 domain, and the veto is sent with its signatures in signer order. A removal that names
         /// only addresses the seats rule drops is left to run.

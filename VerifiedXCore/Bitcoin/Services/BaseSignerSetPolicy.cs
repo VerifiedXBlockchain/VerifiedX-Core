@@ -141,12 +141,28 @@ namespace VerifiedXCore.Bitcoin.Services
             return latest;
         }
 
-        /// <summary>The change that brings <paramref name="contract"/>'s list to <paramref name="target"/>: additions and removals, each ascending.</summary>
+        /// <summary>
+        /// The most addresses one V6 change names, additions and removals together: a change is carried out in one Base
+        /// transaction, and one far larger would not fit a block's gas. A starting value, well inside it.
+        /// </summary>
+        public const int MaxChangeV6 = 100;
+
+        /// <summary>
+        /// The change that brings <paramref name="contract"/>'s list towards <paramref name="target"/>: additions and removals,
+        /// each ascending. At most <see cref="MaxChangeV6"/> addresses, removals first, then additions, each in address order;
+        /// the rest wait for a later change. Never one that leaves the contract below its minimum: removals give way to
+        /// additions until it does not.
+        /// </summary>
         public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract)
         {
             var want = new HashSet<string>(target.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
             var have = new HashSet<string>(contract.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
-            return new ChangeV6(changePoint, want.Except(have).OrderBy(a => a, StringComparer.Ordinal).ToList(), have.Except(want).OrderBy(a => a, StringComparer.Ordinal).ToList());
+            var adds = want.Except(have).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var removes = have.Except(want).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var r = Math.Min(removes.Count, MaxChangeV6);
+            int AddsBeside(int removed) => Math.Min(adds.Count, MaxChangeV6 - removed);
+            while (r > 0 && have.Count - r + AddsBeside(r) < MinValidators) r--;
+            return new ChangeV6(changePoint, adds.Take(AddsBeside(r)).ToList(), removes.Take(r).ToList());
         }
 
         // ── The casters ─────────────────────────────────────────────────────────────────────────────────────
