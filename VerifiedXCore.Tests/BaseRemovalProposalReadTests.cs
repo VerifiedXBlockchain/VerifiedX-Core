@@ -23,6 +23,7 @@ namespace VerifiedXCore.Tests
     {
         public const long Genesis = 1_700_000_000, BlockSeconds = 2;
         private static readonly string EventTopic = "0x" + Sha3Keccack.Current.CalculateHash("RemovalProposed(address[],address[],uint256,uint256,uint256)");
+        private static readonly string EventTopicV6 = "0x" + Sha3Keccack.Current.CalculateHash("RemovalProposed(address[],uint256,uint256,uint256)");
 
         private readonly string _contract;
         private readonly FakeRemovalChain? _like;
@@ -94,12 +95,18 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A proposal's event, as the contract emits it, in <paramref name="block"/> at <paramref name="logIndex"/>.</summary>
-        public void Proposed(long block, BigInteger eta, int underNonce, IEnumerable<string> validators, long vfxBlockHeight, int logIndex = 0, IEnumerable<string>? casters = null)
+        public void Proposed(long block, BigInteger eta, int underNonce, IEnumerable<string> validators, long vfxBlockHeight, int logIndex = 0, IEnumerable<string>? casters = null, bool v6 = false)
         {
             validators = validators.ToList();
             casters = casters?.ToList();
-            Twin?.Proposed(block, eta, underNonce, validators, vfxBlockHeight, logIndex, casters);
-            var data = new ABIEncode().GetABIEncoded(
+            Twin?.Proposed(block, eta, underNonce, validators, vfxBlockHeight, logIndex, casters, v6);
+            var data = v6
+                ? new ABIEncode().GetABIEncoded(            // the V6 contract's event: no casters
+                    new ABIValue("address[]", validators.ToList()),
+                    new ABIValue("uint256", new BigInteger(vfxBlockHeight)),
+                    new ABIValue("uint256", eta),
+                    new ABIValue("uint256", new BigInteger(underNonce)))
+                : new ABIEncode().GetABIEncoded(
                 new ABIValue("address[]", validators.ToList()),
                 new ABIValue("address[]", (casters ?? Array.Empty<string>()).ToList()),
                 new ABIValue("uint256", new BigInteger(vfxBlockHeight)),
@@ -108,7 +115,7 @@ namespace VerifiedXCore.Tests
             lock (Rpc.Logs)
                 Rpc.Logs.Add(new JObject
                 {
-                    ["address"] = _contract, ["topics"] = new JArray(EventTopic), ["data"] = "0x" + Convert.ToHexString(data).ToLowerInvariant(),
+                    ["address"] = _contract, ["topics"] = new JArray(v6 ? EventTopicV6 : EventTopic), ["data"] = "0x" + Convert.ToHexString(data).ToLowerInvariant(),
                     ["blockNumber"] = FakeBaseRpc.Hex(block), ["blockHash"] = FakeBaseRpc.BlockHash("block" + block),
                     ["transactionHash"] = "0x" + logIndex.ToString("x").PadLeft(64, '7'), ["transactionIndex"] = FakeBaseRpc.Hex(logIndex), ["logIndex"] = FakeBaseRpc.Hex(logIndex), ["removed"] = false,
                 });
@@ -207,6 +214,31 @@ namespace VerifiedXCore.Tests
             provider.Rpc.ForgetCalls();
             await BaseRemovalProposal.SearchAsync(pending);
             Assert.Equal(0, provider.Rpc.TotalCalls);
+        }
+
+        /// <summary>
+        /// From the V6 height the contract's RemovalProposed names validators only: another event to the log filter. The
+        /// search reads that one, and gives the nonce from it; an event in the V5 shape is not the V6 contract's.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_TheV6Event_IsRead_AndOneInTheV5ShapeIsNot()
+        {
+            var prior = Globals.BaseBridgeV6Height;
+            Globals.BaseBridgeV6Height = 0;
+            try
+            {
+                var provider = NewProvider(head: ProposedIn + 90_000);
+                var pending = Pending(Hours48);
+                provider.Proposed(ProposedIn, pending.Eta, underNonce: 4, Named, Height, logIndex: 1);
+                await BaseRemovalProposal.SearchAsync(pending);
+                Assert.Null(BaseRemovalProposal.ProposedUnder(pending));
+
+                BaseRemovalProposal.ForgetForTests();
+                provider.Proposed(ProposedIn, pending.Eta, underNonce: 7, Named, Height, logIndex: 0, v6: true);
+                await BaseRemovalProposal.SearchAsync(pending);
+                Assert.Equal(new BigInteger(7), BaseRemovalProposal.ProposedUnder(pending));
+            }
+            finally { Globals.BaseBridgeV6Height = prior; }
         }
 
         /// <summary>

@@ -170,6 +170,79 @@ namespace VerifiedXCore.Tests
             Assert.Contains("ascending", unsorted.Error);
         }
 
+        /// <summary>
+        /// From the V6 height a pending removal that names a seat the list keeps is vetoed: a validator signs the veto for that
+        /// removal alone under the V6 domain, and the veto is sent with its signatures in signer order. A removal that names
+        /// only addresses the seats rule drops is left to run.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_ARemovalOfASeat_IsVetoed_AndOneOfOthersIsLeft()
+        {
+            await Start();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
+            using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
+            using var v6 = new V6From(1);
+            var me = Signers[0];
+            var contract = ContractFor(nameof(FromTheV6Height_ARemovalOfASeat_IsVetoed_AndOneOfOthersIsLeft));
+            using var asValidator = new AsValidator(me, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var outsider = "0x" + new string('d', 40);
+            var priorV4 = Globals.BaseBridgeV4Height;
+            var priorPending = BaseBridgeService.ReadPendingRemovalForTests;
+            var priorSubmit = BaseValidatorSyncService.SubmitForTests;
+            Globals.BaseBridgeV4Height = 0;
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(me) }, VbtcbTypedData.MessageVersionV6, 1, 5));   // one validator: its own veto is enough
+            var sent = new List<(string Function, object[] Args)>();
+            BaseValidatorSyncService.SubmitForTests = (f, args) => { sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            try
+            {
+                BaseValidatorSyncService.ValidatorUpdateSignRequest Cancel() =>
+                    new() { Action = "CANCEL", VfxBlockHeight = BaseSignerSetPolicy.EpochAt(Tip), AdminNonce = "5" };
+
+                // A removal of addresses the seats rule drops: not vetoed.
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(new[] { outsider }, Array.Empty<string>(), 999) { Nonce = 3 });
+                BaseValidatorSyncService.PendingCache = null;
+                Assert.Contains("No pending removal names a seat", (await BaseValidatorSyncService.AuthorizeAsync(Cancel())).Reason);
+                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                Assert.Empty(sent);
+
+                // A removal of a seat: vetoed, for the removal alone, under the V6 domain.
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(new[] { Base(Signers[1]), outsider }, Array.Empty<string>(), 1_000) { Nonce = 3 });
+                BaseValidatorSyncService.PendingCache = null;
+                var (ok, why) = await BaseValidatorSyncService.AuthorizeAsync(Cancel());
+                Assert.True(ok != null, why);
+                Assert.Equal(VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, 5, BaseBridgeService.BaseChainId, contract, VbtcbTypedData.MessageVersionV6), ok!.Digest);
+                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                var veto = Assert.Single(sent);
+                Assert.Equal("cancelPendingKinds", veto.Function);
+                Assert.Equal(new System.Numerics.BigInteger(VbtcbTypedData.PendingRemoval), veto.Args[0]);
+
+                // The same removal, signed by this node's operator as a V6 proposal naming that seat as not signing on Base:
+                // the node does not veto what its operator approved.
+                var removed = new[] { Base(Signers[1]), outsider };
+                var signed = VbtcbTypedData.ProposeRemovalDigestV6(removed, 1_234, 2, BaseBridgeService.BaseChainId, contract);
+                VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.Save(contract, signed, 2, new[] { Base(Signers[1]) },
+                    new BaseBridgeService.PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0));
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(removed, Array.Empty<string>(), 1_001, 1_234) { Nonce = 3 });
+                BaseValidatorSyncService.PendingCache = null;
+                sent.Clear();
+                Assert.Contains("No pending removal names a seat", (await BaseValidatorSyncService.AuthorizeAsync(Cancel())).Reason);
+                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                Assert.Empty(sent);
+            }
+            finally
+            {
+                Globals.BaseBridgeV4Height = priorV4;
+                BaseBridgeService.ReadPendingRemovalForTests = priorPending;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.PendingCache = null;
+            }
+        }
+
         /// <summary>A V6 change waits for its delay, then runs; one past the contract's grace period has lapsed, and a new one is proposed.</summary>
         [Fact]
         public void APendingV6Change_IsRunAfterItsDelay_AndReplacedOnceItLapses()

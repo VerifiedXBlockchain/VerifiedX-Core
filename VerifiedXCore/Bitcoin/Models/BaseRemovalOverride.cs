@@ -122,14 +122,20 @@ namespace VerifiedXCore.Bitcoin.Models
                 BigInteger.TryParse(row.AdminNonce, out var signedAt) && adminNonce > signedAt && row.BoundTo != identity);
         }
 
-        /// <summary>Whether the pending removal's validators, casters and VFX block height give the digest signed, at the nonce it was signed at.</summary>
+        /// <summary>
+        /// Whether the pending removal's validators, casters and VFX block height give the digest signed, at the nonce it was
+        /// signed at: as a V5 proposal, or as a V6 one (validators only). Each digest is bound to its domain version, so a
+        /// match on either is the very proposal the operator signed.
+        /// </summary>
         private static bool IsTheProposalSigned(BaseRemovalOverride row, string contract, long chainId, BaseBridgeService.PendingRemoval pending, BigInteger signedAt)
         {
             if (pending.VfxBlockHeight is not { } height || height < 0 || height > long.MaxValue) return false;
             try
             {
                 var digest = VbtcbTypedData.ProposeRemovalDigest(pending.Validators, pending.Casters, (long)height, signedAt, chainId, contract);
-                return string.Equals(Convert.ToHexString(digest), row.Id, StringComparison.OrdinalIgnoreCase);
+                if (string.Equals(Convert.ToHexString(digest), row.Id, StringComparison.OrdinalIgnoreCase)) return true;
+                return pending.Casters.Count == 0 && string.Equals(Convert.ToHexString(
+                    VbtcbTypedData.ProposeRemovalDigestV6(pending.Validators, (long)height, signedAt, chainId, contract)), row.Id, StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
         }

@@ -114,7 +114,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (action is not ("ADD" or "REMOVE" or "CASTERS" or "CANCEL" or "CHANGE")) return (null, "Unsupported action");
             // V6 (Globals.BaseBridgeV6Height, TM-B2): one change of the list to the seats, judged at the seats' change point.
             if (VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == VbtcbTypedData.MessageVersionV6)
-                return action == "CHANGE" ? await AuthorizeChangeV6Async(req) : (null, "From the V6 height the Base list changes by CHANGE only.");
+                return action == "CHANGE" ? await AuthorizeChangeV6Async(req)
+                    : action == "CANCEL" ? await AuthorizeCancelV6Async(req)
+                    : (null, "From the V6 height the Base list changes by CHANGE only.");
             if (action == "CHANGE") return (null, "CHANGE is the V6 contract's message.");
             var casters = action == "CASTERS";
             var cancel = action == "CANCEL";
@@ -245,6 +247,29 @@ namespace VerifiedXCore.Bitcoin.Services
                 "CHANGE", null, changePoint, view.AdminNonce.ToString(), add, remove), "");
         }
 
+        /// <summary>
+        /// A V6 veto this node signs: a validator on the contract, the contract's admin nonce, and a pending removal that names
+        /// someone the seats rule keeps on the list (<see cref="LiveTargetOf"/>). The veto cancels the removal alone.
+        /// </summary>
+        private static async Task<(Authorized? Ok, string Reason)> AuthorizeCancelV6Async(ValidatorUpdateSignRequest req)
+        {
+            var tip = Globals.LastBlock?.Height ?? -1;
+            var epoch = BaseSignerSetPolicy.EpochAt(tip);
+            if (req.VfxBlockHeight != epoch) return (null, "VfxBlockHeight is not the current epoch boundary");
+            if (tip - epoch < BaseSignerSetPolicy.SettleBlocks) return (null, "The epoch boundary is not settled yet");
+            if (BaseBridgeAttestationService.NotReadyToAttest() is { } notReady) return (null, notReady);
+            var view = await SignerViewForSigningAsync();
+            if (view == null) return (null, "Could not read the Base contract");
+            if (view.MessageVersion != VbtcbTypedData.MessageVersionV6) return (null, "This node vetoes for the V6 contract from the V6 height");
+            if (req.AdminNonce != view.AdminNonce.ToString()) return (null, "Admin nonce is not the contract's");
+            var myBase = ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress) ?? "";
+            if (!view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase)) return (null, "Only a validator on the contract signs a cancellation");
+            var pending = await PendingForSigningAsync();
+            if (pending == null) return (null, "Could not read the Base contract");
+            if (LiveTargetOf(pending, tip, view.AdminNonce) == null) return (null, "No pending removal names a seat the list keeps");
+            return (new Authorized(VetoDigest(pending, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress), "CANCEL", null, epoch, view.AdminNonce.ToString()), "");
+        }
+
         /// <summary>The once-an-epoch log of validator removals this node signed.</summary>
         private static string RemovalLogKey => BaseBridgeService.ContractAddress + "#remove";
 
@@ -305,6 +330,15 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static string? LiveTargetOf(BaseBridgeService.PendingRemoval pending, long tip, System.Numerics.BigInteger adminNonce)
         {
             if (pending.Eta == 0 || pending.Nonce == 0) return null;
+            // V6 (TM-B2): the Base list is the seats and seats in their hold. A removal naming one of them is hostile, unless
+            // this node's operator named it as not signing when signing this very proposal.
+            if (VbtcbTypedData.ExpectedVersion(tip + 1) == VbtcbTypedData.MessageVersionV6)
+            {
+                var kept = new HashSet<string>(BaseSignerSetPolicy.TargetV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip), tip + 1) ?? new List<string>(), StringComparer.Ordinal);
+                var overridden = VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.For(BaseBridgeService.ContractAddress, BaseBridgeService.BaseChainId,
+                    pending, adminNonce, BaseRemovalProposal.ProposedUnder(pending));
+                return pending.Validators.FirstOrDefault(v => kept.Contains((v ?? "").Trim().ToLowerInvariant()) && !overridden.Contains((v ?? "").Trim().ToLowerInvariant()));
+            }
             var live = BaseSignerSetPolicy.LiveForRemovalAt(tip);
             if (live.LiveCaster(pending.Casters) is { } caster) return caster;
             if (pending.CasterAdds.Count > 0)
@@ -332,7 +366,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>What a member signs to veto this pending removal: the same on the member asked and the member asking.</summary>
         internal static byte[] VetoDigest(BaseBridgeService.PendingRemoval pending, System.Numerics.BigInteger adminNonce, long chainId, string contractAddress) =>
             VetoNamesItsKinds(pending)
-                ? VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, adminNonce, chainId, contractAddress)
+                ? VbtcbTypedData.CancelPendingKindsDigest(VbtcbTypedData.PendingRemoval, adminNonce, chainId, contractAddress, VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1))
                 : VbtcbTypedData.CancelPendingDigest(adminNonce, chainId, contractAddress);
 
         /// <summary>This node's signature on the request, or null and why not (see <see cref="AuthorizeAsync"/>).</summary>
@@ -412,7 +446,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (BaseBridgeAttestationService.NotReadyToAttest() != null) return;
 
             var view = await BaseBridgeService.ReadSignerViewAsync();
-            if (view == null || view.MessageVersion != VbtcbTypedData.MessageVersion) return;
+            // V4/V5 before Globals.BaseBridgeV6Height, V6 from it (TM-B2; V6 has no casters, so only validators veto).
+            var v6 = VbtcbTypedData.ExpectedVersion(tip + 1) == VbtcbTypedData.MessageVersionV6;
+            if (view == null || view.MessageVersion != VbtcbTypedData.ExpectedVersion(tip + 1)) return;
             var myBase = ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress);
             var members = view.Validators.Concat(view.CasterList).Select(m => m.ToLowerInvariant()).Distinct().ToList();
             if (string.IsNullOrEmpty(myBase) || !members.Contains(myBase.ToLowerInvariant())) return;
@@ -434,6 +470,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 .Where(x => x.Base.Length > 0 && !string.IsNullOrEmpty(x.IPAddress))
                 .GroupBy(x => x.Base).ToDictionary(g => g.Key, g => g.First().IPAddress);
             foreach (var s in UserBridgeMintService.ContractSigners(view)) ipOf.TryAdd(s.BaseAddress.ToLowerInvariant(), s.IPAddress);
+            if (v6)
+                foreach (var (_, c) in BaseSignerSetPolicy.SeatContactsV6(tip))   // the seats, over their sign-of-life window
+                    if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey).ToLowerInvariant() is { Length: > 0 } b && !string.IsNullOrEmpty(c.IPAddress))
+                        ipOf.TryAdd(b, c.IPAddress);
 
             var validatorVeto = view.Validators.Count - view.RequiredMintSignatures + 1;
             var casterVeto = view.CasterList.Count == 0 ? int.MaxValue : view.CasterList.Count - view.RequiredCasterSignatures + 1;
@@ -452,7 +492,11 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             LogUtility.Log($"[BaseValidatorSync] Cancelling the pending removal that names {live}, still live.", "BaseValidatorSyncService");
             // On a V5 contract only the removal is cancelled: an upgrade or upgrade delay pending beside it is left pending.
-            if (VetoNamesItsKinds(pending))
+            if (v6)
+                // V6 counts signatures in ascending signer order only, and cancels the removal alone.
+                await SubmitAsync("cancelPendingKinds", new object[] { new System.Numerics.BigInteger(VbtcbTypedData.PendingRemoval), BaseMintV6.InSignerOrder(sigs).Select(HexBytes).ToList() },
+                    BaseBridgeService.CONTRACT_ABI_V6);
+            else if (VetoNamesItsKinds(pending))
                 await SubmitAsync("cancelPendingKinds", new object[] { new System.Numerics.BigInteger(VbtcbTypedData.PendingRemoval), sigs.Values.Select(HexBytes).ToList() });
             else
                 await SubmitAsync("cancelPending", new object[] { sigs.Values.Select(HexBytes).ToList() });
