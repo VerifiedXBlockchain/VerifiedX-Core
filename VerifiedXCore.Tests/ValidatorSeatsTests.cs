@@ -47,6 +47,8 @@ namespace VerifiedXCore.Tests
         private readonly long _priorPoint = Globals.SeatChangePointBlocks;
         private readonly long _priorWindow = Globals.SeatJoinWindowBlocks;
         private readonly long _priorLife = Globals.SeatSignOfLifeBlocks;
+        private readonly long _priorSuspend = Globals.SeatSuspendBlocks;
+        private readonly long _priorSuspendedExit = Globals.SeatSuspendedExitBlocks;
 
         private sealed record V(PrivateKey Key, string Pub, string Address);
         private readonly List<V> _old = Enumerable.Range(0, 10).Select(_ => NewKey()).ToList(); // validators from before the bonds
@@ -89,6 +91,8 @@ namespace VerifiedXCore.Tests
             Globals.SeatChangePointBlocks = _priorPoint;
             Globals.SeatJoinWindowBlocks = _priorWindow;
             Globals.SeatSignOfLifeBlocks = _priorLife;
+            Globals.SeatSuspendBlocks = _priorSuspend;
+            Globals.SeatSuspendedExitBlocks = _priorSuspendedExit;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -344,12 +348,124 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ASignOfLife_IsOneInTheWindowBeforeTheChangePoint_NotOneBlockOlder()
         {
-            await BondEveryone();
+            // BondEveryone without its own block 400: that block carries _old[1]'s heartbeat (one block per height).
+            await Apply(BondRule);
+            await Apply(BondRule + 1);
+            await Apply(300, _late.Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER)).ToArray());
             Mine(_old[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, Seats - 200 - 1);
-            Mine(_old[1], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, Seats - 200);
+            await Apply(Seats - 200, LifecycleTx(_old[1], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
             await Apply(Seats);
             Assert.DoesNotContain(_old[0].Address, Members(Seats));
             Assert.Contains(_old[1].Address, Members(Seats));
+        }
+
+        // ── Suspension and the ceremony stop ─────────────────────────────────────────────────────────────
+
+        /// <summary>Eight seats from the start (heartbeats at 560-567), suspended after 300 blocks of silence, an exit 200 after that.</summary>
+        private async Task EightSeats()
+        {
+            Globals.SeatSuspendBlocks = 300;
+            Globals.SeatSuspendedExitBlocks = 200;
+            await BondEveryone();
+            long h = 560;
+            foreach (var v in _old.Take(8)) Mine(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, h++);
+            await Apply(Seats);
+            Assert.Equal(8, Members(Seats).Count);
+            Assert.Equal(8, ValidatorSeats.SetAt(Seats)!.Reference);
+        }
+
+        private static Transaction[] Heartbeats(IEnumerable<V> who) => who.Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).ToArray();
+
+        [Fact]
+        public async Task ASilentSeat_IsSuspended_NothingIsBurned_AndTheReferenceKeepsItSoCeremoniesStop()
+        {
+            await EightSeats();
+            var silent = _old[7];
+            await Apply(850, Heartbeats(_old.Take(7)));
+            await Apply(900);
+            Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(silent.Address)!.State);
+            Assert.DoesNotContain(silent.Address, Members(900));
+            Assert.Equal(7, Members(900).Count);
+            Assert.Equal(8, ValidatorSeats.SetAt(900)!.Reference);          // a suspension does not lower it
+            Assert.Equal(0, ValidatorBond.Row(silent.Address)!.ExitHeight); // nothing burned, nothing exited
+            Assert.False(ValidatorSeats.CeremoniesStoppedAt(900));          // judged on the set before
+            Assert.True(ValidatorSeats.CeremoniesStoppedAt(901));           // 7 is below 90% of 8
+        }
+
+        [Fact]
+        public async Task ASuspendedSeat_ComesBackThroughTheQueue_OnASignOfLife()
+        {
+            await EightSeats();
+            var silent = _old[7];
+            await Apply(850, Heartbeats(_old.Take(7)));
+            await Apply(900);
+            await Apply(950, Heartbeats(new[] { silent }));
+            await Apply(1_000);
+            Assert.Contains(silent.Address, Members(1_000));
+            Assert.Equal(8, ValidatorSeats.SetAt(1_000)!.Reference);
+            Assert.False(ValidatorSeats.CeremoniesStoppedAt(1_001));
+        }
+
+        /// <summary>
+        /// A heartbeat mined in the block that suspends the seat is a sign of life after the suspension: the suspension is
+        /// judged at the block's start, before its transactions, so the seat comes back at the next change point.
+        /// </summary>
+        [Fact]
+        public async Task AHeartbeatInTheSuspendingBlock_BringsTheSeatBack()
+        {
+            await EightSeats();
+            var silent = _old[7];
+            await Apply(850, Heartbeats(_old.Take(7)));
+            await Apply(900, Heartbeats(new[] { silent }));
+            Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(silent.Address)!.State);
+            Assert.Equal(900, ValidatorSeats.Row(silent.Address)!.LastSignOfLifeHeight);
+            await Apply(1_000);
+            Assert.Contains(silent.Address, Members(1_000));
+        }
+
+        [Fact]
+        public async Task ASuspendedSeat_SilentPastTheExitTime_IsAnExit_AndOnlyThenLowersTheReference()
+        {
+            await EightSeats();
+            var silent = _old[7];
+            await Apply(850, Heartbeats(_old.Take(7)));
+            await Apply(900);
+            await Apply(1_000);
+            Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(silent.Address)!.State);
+            Assert.Equal(8, ValidatorSeats.SetAt(1_000)!.Reference);
+            await Apply(1_050, Heartbeats(_old.Take(7)));
+            await Apply(1_100);
+            Assert.Equal(SeatState.Out, ValidatorSeats.Row(silent.Address)!.State);
+            Assert.Equal(7, ValidatorSeats.SetAt(1_100)!.Reference);
+            Assert.False(ValidatorSeats.CeremoniesStoppedAt(1_101));
+        }
+
+        [Fact]
+        public async Task ASuspendedSeatWhoseBondExits_LeavesTheReference()
+        {
+            await EightSeats();
+            var silent = _old[7];
+            await Apply(850, Heartbeats(_old.Take(7)));
+            await Apply(900);
+            await Apply(950, LifecycleTx(silent, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            await Apply(1_000);
+            Assert.Equal(SeatState.Out, ValidatorSeats.Row(silent.Address)!.State);
+            Assert.Equal(7, ValidatorSeats.SetAt(1_000)!.Reference);
+        }
+
+        /// <summary>
+        /// A committee that leaves heartbeats out of blocks can suspend seats, but cannot shrink the reference by doing so:
+        /// with more than a tenth of the seats suspended, ceremonies stop instead of going on among those left.
+        /// </summary>
+        [Fact]
+        public async Task SeatsSuspendedTogether_StopCeremonies_RatherThanThinThem()
+        {
+            await EightSeats();
+            await Apply(850, Heartbeats(_old.Take(5)));
+            await Apply(900);
+            Assert.Equal(5, Members(900).Count);
+            Assert.Equal(8, ValidatorSeats.SetAt(900)!.Reference);
+            Assert.True(ValidatorSeats.CeremoniesStoppedAt(901));
         }
 
         // ── The join pace, in integers, on the real clock ───────────────────────────────────────────────
