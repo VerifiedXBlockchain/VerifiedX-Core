@@ -50,5 +50,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal("validator-secured", BtcVaultView.ValidatorSecured);
             Assert.Equal("self-custodial", BtcVaultView.SelfCustodial);
         }
+
+        /// <summary>
+        /// The label is part of the vault kind every vault route returns, so a route shows it for any vault, watched or not:
+        /// here GetVaultBitcoin for two vaults the chain does not watch, which before carried no label at all.
+        /// </summary>
+        [Fact]
+        public async System.Threading.Tasks.Task EveryVaultRoute_SaysHowTheVaultsBitcoinIsHeld()
+        {
+            Vault("public:2", isS3C: false);
+            Vault("s3c:2", isS3C: true);
+            Assert.Equal(BtcVaultView.ValidatorSecured, BtcVaultView.KindOf("public:2").CustodyModel);
+            Assert.Equal(BtcVaultView.SelfCustodial, BtcVaultView.KindOf("s3c:2").CustodyModel);
+            foreach (var (uid, model) in new[] { ("public:2", BtcVaultView.ValidatorSecured), ("s3c:2", BtcVaultView.SelfCustodial) })
+            {
+                var reply = Newtonsoft.Json.Linq.JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetVaultBitcoin(uid));
+                Assert.Equal(model, reply["Vault"]!["CustodyModel"]!.ToString());
+            }
+        }
     }
 }

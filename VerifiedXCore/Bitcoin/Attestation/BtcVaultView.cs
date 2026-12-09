@@ -50,6 +50,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long? FreezeHeight { get; init; }
             public bool Frozen { get; init; }
             public string? Note { get; init; }
+            /// <summary>
+            /// <see cref="ValidatorSecured"/> or <see cref="SelfCustodial"/> (<see cref="CustodyModelOf"/>). Here, in the kind
+            /// every vault route returns, so no route shows a vault without saying how its Bitcoin is held.
+            /// </summary>
+            public string CustodyModel { get; init; } = ValidatorSecured;
         }
 
         public static VaultKind KindOf(string? scUID)
@@ -64,6 +69,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Legacy = legacy,
                 FreezeHeight = legacy && set ? Globals.BitcoinAttestationHeight : null,
                 Frozen = frozen,
+                CustodyModel = CustodyModelOf(scUID),
                 Note = !legacy ? null
                     : frozen ? $"This vault was created before Bitcoin attestation and has been frozen since block {Globals.BitcoinAttestationHeight}."
                     : set ? $"This vault was created before Bitcoin attestation. It is frozen from block {Globals.BitcoinAttestationHeight}: move everything to a new vault before then. Anything left stays there."
