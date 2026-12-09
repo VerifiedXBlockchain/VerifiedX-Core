@@ -165,6 +165,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static string? FirstCopyRefusal(Transaction tx)
         {
+            // One attestation of a burn waits in the mempool: two copies arriving together both passed the check before it.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
+                return VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } burn
+                    && BurnAttestationInMempool(burn.Claim.BurnHash, burn.Claim.BurnType, tx.Hash)
+                    ? "An attestation of this burn is already in the mempool." : null;
             if (ReportHashOf(tx) is not { } reportHash)
                 return null;
             if (CopyInMempool(tx, reportHash, (Globals.LastBlock?.Height ?? 0) + 1))

@@ -146,7 +146,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (c.BurnType != PoolExit && c.BurnType != BtcExit && c.BurnType != Refund) return $"A burn attestation's kind is {PoolExit}, {BtcExit} or {Refund}.";
             if (c.AmountSats <= 0) return "A burn attestation names an amount.";
             if ((c.BurnType != Refund) == string.IsNullOrWhiteSpace(c.Destination)) return "A burn attestation names a destination for an exit, and none for a refund.";
-            if (c.BurnType == Refund && string.IsNullOrWhiteSpace(c.Burner)) return "A refund's attestation names the burner.";
+            // Every field is the one Base shows (a seat signs nothing else), so a burn has one attestation per kind and nobody
+            // can record another first: the burner always, a least payout only on an exit to Bitcoin.
+            if (!BridgeBurnRefundRules.IsBurnerAddress(c.Burner)) return "A burn attestation names the burner as a Base address (\"0x\" and 40 lower-case hex digits).";
+            if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return "Only an exit to Bitcoin names a least payout.";
             if (Row(c.BurnHash, c.BurnType, db) != null) return "This burn is already attested.";
             var set = ValidatorSeats.SetInForceAt(height, db);
             if (set == null || set.Members.Count == 0) return "No seats are in force to attest a burn.";
@@ -204,12 +207,21 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly ConcurrentDictionary<string, ReadVerdict> _reads = new(StringComparer.Ordinal);
         private static readonly SemaphoreSlim _reading = new(4, 4);
         private static readonly TimeSpan ReadKept = TimeSpan.FromMinutes(5);
+        /// <summary>A "not yet" answer is kept this long: a burn Base does not show yet is not asked for again at each request.</summary>
+        private static readonly TimeSpan NotYetKept = TimeSpan.FromSeconds(30);
+        /// <summary>Base reads a seat makes for attestations, at most, per minute, whoever asks.</summary>
+        public const int ReadsPerMinute = 120;
+        private static readonly ConcurrentQueue<DateTime> _recentReads = new();
 
         /// <summary>This seat's Base read of a burn, kept for a few minutes: anyone can ask a seat to sign, and each read costs two providers.</summary>
         private static async Task<BaseBridgeService.BurnRead> ReadAsync(string burnHash, bool vfxExit)
         {
             var key = $"{Hash(burnHash)}|{vfxExit}";
-            if (_reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < ReadKept && !known.Read.NotYet) return known.Read;
+            if (_reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < (known.Read.NotYet ? NotYetKept : ReadKept)) return known.Read;
+            while (_recentReads.TryPeek(out var oldest) && DateTime.UtcNow - oldest > TimeSpan.FromMinutes(1)) _recentReads.TryDequeue(out _);
+            if (_recentReads.Count >= ReadsPerMinute)
+                return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made its Base reads for this minute");
+            _recentReads.Enqueue(DateTime.UtcNow);
             if (!await _reading.WaitAsync(TimeSpan.FromSeconds(10))) return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
             try
             {
@@ -238,6 +250,9 @@ namespace VerifiedXCore.Bitcoin.Services
             var key = account?.GetPrivKey;
             if (account == null || key == null) return (null, "this node has no validator key");
             if (c.BurnType != PoolExit && c.BurnType != BtcExit && c.BurnType != Refund) return (null, "unknown kind of burn");
+            if (BaseBridgeService.CanonicalBurnId(c.BurnHash) is not { } canonical || canonical != c.BurnHash) return (null, "a burn is named by its id in its one spelling");
+            if (!BridgeBurnRefundRules.IsBurnerAddress((c.Burner ?? "").ToLowerInvariant())) return (null, "a burn attestation names the burner");
+            if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return (null, "only an exit to Bitcoin names a least payout");
 
             var read = await ReadAsync(c.BurnHash, vfxExit: c.BurnType == PoolExit);
             if (!read.Ok || read.Info == null) return (null, $"this seat's read of Base does not show the burn: {read.Reason}");
@@ -245,13 +260,16 @@ namespace VerifiedXCore.Bitcoin.Services
             if (info.AmountSats != c.AmountSats) return (null, $"Base shows {info.AmountSats} sats burned, not {c.AmountSats}");
             if (c.BurnType != Refund && !string.Equals(info.Destination?.Trim(), c.Destination, StringComparison.Ordinal)) return (null, "Base shows another destination");
             if (c.BurnType == BtcExit && info.MinPayoutSats != c.MinPayoutSats) return (null, "Base shows another least payout");
-            if (!string.IsNullOrEmpty(c.Burner) && !string.Equals(info.Burner, c.Burner, StringComparison.OrdinalIgnoreCase)) return (null, "Base shows another burner");
+            if (!string.Equals(info.Burner, c.Burner, StringComparison.OrdinalIgnoreCase)) return (null, "Base shows another burner");
 
             var signature = VerifiedXCore.Services.SignatureService.CreateSignature(Message(c, epoch), key, account.PublicKey);
             return signature == "ERROR" ? (null, "signing failed") : (new SeatSignature { Signer = me, Signature = signature }, null);
         }
 
         // ── The committee collects ─────────────────────────────────────────────────────────────────
+
+        /// <summary>Test hook: no Base read kept, none counted.</summary>
+        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } }
 
         /// <summary>Asks one seat for its signature (valapi/Validator/SignBurnAttestation). Replaced in tests.</summary>
         internal static Func<string, Claim, long, Task<SeatSignature?>> AskSeat = AskSeatAsync;

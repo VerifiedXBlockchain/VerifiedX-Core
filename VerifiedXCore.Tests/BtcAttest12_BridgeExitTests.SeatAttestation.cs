@@ -37,6 +37,7 @@ namespace VerifiedXCore.Tests
                 if (BlockchainData.GetBlockByHeight(0) == null)
                     BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 0, Hash = "genesis-of-the-exit-tests", Transactions = new List<VfxTx>() });
                 ConsensusMessageFormatter.ForgetGenesisForTests();
+                BurnAttestations.ResetReadsForTests();
             }
             public void Dispose()
             {
@@ -47,6 +48,7 @@ namespace VerifiedXCore.Tests
         }
 
         private static readonly Func<string, BurnAttestations.Claim, long, Task<BurnAttestations.SeatSignature?>> BurnAttestationsAskSeatAsReleased = BurnAttestations.AskSeat;
+        private static readonly string SeatBurner = "0x" + new string('b', 40);
 
         private static BurnAttestations.SeatSignature SeatSigns(V seat, BurnAttestations.Claim c, long epoch) => new()
         {
@@ -70,18 +72,18 @@ namespace VerifiedXCore.Tests
             var exit = Exit(burn, BtcDest, (lockId, vault.Uid, 0.004M));
             await RefusedInBlock(exit, "is not attested");
 
-            var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest };
+            var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
             await RefusedInBlock(Attested(claim, Signers.Take(2)), "it needs 3 of 4");
             await RefusedInBlock(Attested(claim, Signers.Take(2).Append(Unfunded)), "is not a seat");
             await RefusedInBlock(Attested(claim, Signers.Take(3), epoch: 2), "change point");
-            var otherAmount = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_001, Destination = BtcDest };
+            var otherAmount = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_001, Destination = BtcDest, Burner = SeatBurner };
             var forged = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION,
                 BurnAttestations.ToData(claim, 1, Signers.Take(2).Select(s => SeatSigns(s, claim, 1)).Append(SeatSigns(Signers[2], otherAmount, 1))));
             await RefusedInBlock(forged, "not over this burn");
 
             // Attested for another amount: recorded, but it does not match the exit.
             var other = NewBurn();
-            await Mine(Attested(new BurnAttestations.Claim { BurnHash = other, BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest }, Signers.Take(3)));
+            await Mine(Attested(new BurnAttestations.Claim { BurnHash = other, BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest, Burner = SeatBurner }, Signers.Take(3)));
             await RefusedInBlock(Exit(other, BtcDest, (lockId, vault.Uid, 0.004M)), "not 400000");
 
             // A refund and a pool unlock are held to the same record: the burner a refund pays, the address a pool unlock credits.
@@ -91,6 +93,18 @@ namespace VerifiedXCore.Tests
             Assert.Null(BurnAttestations.ExitRefusal(BurnAttestations.Refund, refundBurn, 5_000, null, null, burner, Tip + 1));
             Assert.Contains("not 0x", BurnAttestations.ExitRefusal(BurnAttestations.Refund, refundBurn, 5_000, null, null, "0x" + new string('c', 40), Tip + 1));
             Assert.Contains("is not attested", BurnAttestations.ExitRefusal(BurnAttestations.PoolExit, refundBurn, 5_000, Minter.Address, null, null, Tip + 1));
+
+            // Nothing but what Base shows can be recorded first: no attestation without the burner, no least payout but on an
+            // exit to Bitcoin. Otherwise a wrong record would hold the burn's one row against the right one.
+            var noBurner = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest };
+            await RefusedInBlock(Attested(noBurner, Signers.Take(3)), "names the burner");
+            var poolWithMinimum = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.PoolExit, AmountSats = 400_000, Destination = Minter.Address, Burner = SeatBurner, MinPayoutSats = 1 };
+            await RefusedInBlock(Attested(poolWithMinimum, Signers.Take(3)), "least payout");
+
+            // One attestation of a burn waits in the mempool, however it is wrapped.
+            Assert.True(await TransactionData.AddToPool(Attested(claim, Signers.Take(3))));
+            Assert.False(await TransactionData.AddToPool(Attested(claim, Signers.Skip(1))));
+            TransactionData.GetPool().DeleteAll();
 
             await Mine(Attested(claim, Signers.Take(3)));
             Assert.Equal(3, BurnAttestations.Row(burn, BurnAttestations.BtcExit)!.Signers.Count);
@@ -108,7 +122,7 @@ namespace VerifiedXCore.Tests
             var lockId = await Lock(vault.Uid, 0.004M);
             var burn = NewBurn();
             using var seats = new SeatsInForce(Signers, rolesHeight: Tip + 1_000);
-            var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest };
+            var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
             await RefusedInBlock(Attested(claim, Signers.Take(3)), "roles height");
             await Mine(Exit(burn, BtcDest, (lockId, vault.Uid, 0.004M)));
         }
@@ -126,18 +140,31 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = me.Address;
             var burn = NewBurn();
             BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => hash == burn && !vfxExit
-                ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = "0x" + new string('b', 40) }, "")
+                ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, "")
                 : (false, null, "no such burn");
             try
             {
-                var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest };
+                var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
                 var (signature, refusal) = await BurnAttestations.SignAsync(claim, 1);
                 Assert.True(signature != null, refusal);
                 Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(me.Address, BurnAttestations.Message(claim, 1), signature!.Signature));
 
-                Assert.Contains("another destination", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = "bc1qelsewhere" }, 1)).Refusal);
-                Assert.Contains("sats burned", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest }, 1)).Refusal);
+                Assert.Contains("another destination", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = "bc1qelsewhere", Burner = SeatBurner }, 1)).Refusal);
+                Assert.Contains("sats burned", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest, Burner = SeatBurner }, 1)).Refusal);
                 Assert.Contains("change point", (await BurnAttestations.SignAsync(claim, 2)).Refusal);
+                Assert.Contains("names the burner", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest }, 1)).Refusal);
+                Assert.Contains("another burner", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = "0x" + new string('c', 40) }, 1)).Refusal);
+                Assert.Contains("one spelling", (await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = "not-a-burn", BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, 1)).Refusal);
+
+                // A burn Base does not show yet is not asked for again at each request.
+                var reads = 0;
+                var unknown = NewBurn();
+                BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => { reads++; return (false, null, BaseBridgeService.NotYetOnBase + ": no receipt"); };
+                var unknownClaim = new BurnAttestations.Claim { BurnHash = unknown, BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest, Burner = SeatBurner };
+                await BurnAttestations.SignAsync(unknownClaim, 1);
+                await BurnAttestations.SignAsync(unknownClaim, 1);
+                Assert.Equal(1, reads);
+
                 Globals.ValidatorAddress = Unfunded.Address;
                 Assert.Contains("not a seat", (await BurnAttestations.SignAsync(claim, 1)).Refusal);
             }
@@ -155,7 +182,7 @@ namespace VerifiedXCore.Tests
             await Start();
             using var seats = new SeatsInForce(Signers, rolesHeight: Tip);
             var burn = NewBurn();
-            var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.PoolExit, AmountSats = 300_000, Destination = Minter.Address };
+            var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.PoolExit, AmountSats = 300_000, Destination = Minter.Address, Burner = SeatBurner };
             BurnAttestations.AskSeat = (seat, c, epoch) =>
             {
                 var v = Signers.FirstOrDefault(s => s.Address == seat);
