@@ -217,6 +217,77 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10, Members(800).Count);
         }
 
+        /// <summary>
+        /// The ceiling is the most holders a key may have: a ceremony takes every reachable seat, so with all of P online
+        /// every seat is in it, and it must still fit.
+        /// </summary>
+        [Fact]
+        public void TheSeatCeiling_LetsAllOfPTakePartInOneCeremony()
+        {
+            Assert.Equal(VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants, ValidatorSeats.MaxSeats);
+        }
+
+        /// <summary>A full P takes nobody from the queue; a seat that leaves makes room, and the queue's head takes it.</summary>
+        [Fact]
+        public async Task AFullP_TakesAJoinOnlyAsASeatLeaves()
+        {
+            var prior = ValidatorSeats.MaxSeats;
+            Globals.SeatLeaveWindowBlocks = 100;
+            try
+            {
+                ValidatorSeats.MaxSeats = 8;
+                await EightSeats();
+                await Apply(650, _late.Take(1).Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)).Concat(Heartbeats(_old.Take(8))).ToArray());
+                await Apply(700);
+                Assert.Equal(SeatState.Queued, ValidatorSeats.Row(_late[0].Address)!.State);   // full: it waits
+                Assert.Equal(8, Members(700).Count);
+
+                await Apply(750, Heartbeats(_old.Take(8)).Append(LifecycleTx(_late[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))
+                    .Append(LifecycleTx(_old[0], TransactionType.VBTC_V2_VALIDATOR_EXIT)).ToArray());
+                await Apply(800);                                                              // the exit is served; the head enters
+                Assert.DoesNotContain(_old[0].Address, Members(800));
+                Assert.Contains(_late[0].Address, Members(800));
+                Assert.Equal(8, Members(800).Count);
+            }
+            finally { ValidatorSeats.MaxSeats = prior; }
+        }
+
+        /// <summary>
+        /// The first P is seeded with at most the ceiling: the longest aged first, then by address. The eight validators from
+        /// before the bonds count as aged at the first look; two that registered after the grandfather height wait the full
+        /// time, so they come last, and between them the lower address wins. The rest queue, and a full P takes none.
+        /// </summary>
+        [Fact]
+        public async Task TheFirstP_IsSeededWithAtMostTheCeiling_LongestAgedFirst()
+        {
+            var prior = ValidatorSeats.MaxSeats;
+            try
+            {
+                // Both below every old address: a seed by address alone would take them before an older validator.
+                var lowestOld = _old.Take(8).Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).First();
+                var newer = new List<V>();
+                while (newer.Count < 2) { var k = NewKey(); if (string.CompareOrdinal(k.Address, lowestOld) < 0) newer.Add(k); }
+                newer = newer.OrderBy(v => v.Address, StringComparer.Ordinal).ToList();
+                foreach (var v in newer) { Fund(v, Stake + 10M); Mine(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER, Grandfather + 10 + newer.IndexOf(v)); }
+                ValidatorSeats.MaxSeats = 9;
+                await BondEveryone();
+                Assert.True(ValidatorBond.Row(newer[0].Address)!.FundedSinceHeight > ValidatorBond.Row(_old[0].Address)!.FundedSinceHeight);
+                long h = 560;
+                foreach (var v in _old.Take(8).Concat(newer)) Mine(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, h++);
+                await Apply(Seats);
+
+                var expected = _old.Take(8).Select(v => v.Address).Append(newer[0].Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                Assert.Equal(expected, Members(Seats));                                        // the eight oldest, then the lower address
+                Assert.NotEqual(SeatState.Seat, ValidatorSeats.Row(newer[1].Address)!.State);
+
+                await Apply(650, Heartbeats(_old.Take(8).Concat(newer)));
+                await Apply(700);
+                Assert.Equal(expected, Members(700));                                          // full: nobody enters
+                Assert.Equal(SeatState.Queued, ValidatorSeats.Row(newer[1].Address)!.State);
+            }
+            finally { ValidatorSeats.MaxSeats = prior; }
+        }
+
         [Fact]
         public async Task AnAgedBond_WithNoSignOfLifeInTheWindow_DoesNotQueue()
         {

@@ -131,6 +131,14 @@ namespace VerifiedXCore.Services
 
         public static bool Active(long height) => height >= Globals.SeatPopulationHeight;
 
+        /// <summary>
+        /// The most seats P holds: the most holders a key may have (FrostDkgAttestation.MaxParticipants, 512). A ceremony
+        /// takes every reachable seat, not only the 90% it needs, so with all of P online every seat is in it; above this no
+        /// public vault key could be made or re-keyed. A full P takes a join only as a seat leaves; the queue keeps its order.
+        /// Lowered in tests.
+        /// </summary>
+        public static int MaxSeats { get; internal set; } = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
+
         /// <summary>Whether <paramref name="height"/> is a change point.</summary>
         public static bool IsChangePoint(long height) =>
             Active(height) && Globals.SeatChangePointBlocks > 0 && (height - Globals.SeatPopulationHeight) % Globals.SeatChangePointBlocks == 0;
@@ -259,12 +267,19 @@ namespace VerifiedXCore.Services
                 .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.OrderByDescending(v => v.LastHeartbeatBlock).First(), StringComparer.Ordinal);
             var seated = 0;
+            var qualified = new List<(ValidatorSeatRow Row, ValidatorBondRow Bond)>();
             foreach (var address in seen.Keys.OrderBy(a => a, StringComparer.Ordinal))
             {
                 var v = seen[address];
                 var bond = ValidatorBond.Row(address, db);
                 var row = new ValidatorSeatRow { Address = address, LastSignOfLifeHeight = v.LastHeartbeatBlock, IsS3C = v.IsS3C };
-                if (Qualifies(bond, row, height) && bond!.FundedSinceHeight <= Globals.SeatAnchorHeight)
+                if (Qualifies(bond, row, height) && bond!.FundedSinceHeight <= Globals.SeatAnchorHeight) qualified.Add((row, bond));
+                else Save(row, db);
+            }
+            // At most MaxSeats, the longest aged first (then by address); the rest queue at the next change point.
+            foreach (var (row, bond) in qualified.OrderBy(q => AgedAt(q.Bond)).ThenBy(q => q.Row.Address, StringComparer.Ordinal))
+            {
+                if (seated < MaxSeats)
                 {
                     row.State = SeatState.Seat;
                     row.EnteredAtHeight = height;
@@ -357,7 +372,8 @@ namespace VerifiedXCore.Services
             // Every queued row is looked at, also once the pace is used up: a stale returning seat further back is suspended
             // again now, not left queued (and in the reference) until it reaches the head.
             var admitWindow = Math.Max(1, Globals.SeatSuspendBlocks - Globals.SeatChangePointBlocks);
-            var joins = JoinsAt(n);
+            // ...and never past MaxSeats: a full P takes a join only as a seat leaves.
+            var joins = Math.Min(JoinsAt(n), Math.Max(0, MaxSeats - rows.Count(r => r.State == SeatState.Seat)));
             var newSeats = 0;
             foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
                          .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
