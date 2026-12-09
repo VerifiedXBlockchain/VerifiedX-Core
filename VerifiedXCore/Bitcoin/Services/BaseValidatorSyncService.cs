@@ -111,7 +111,11 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(Globals.ValidatorAddress)) return (null, "Not a validator");
             if (!BaseBridgeService.IsBridgeConfigured) return (null, "Base bridge not configured");
             var action = (req.Action ?? "").Trim().ToUpperInvariant();
-            if (action is not ("ADD" or "REMOVE" or "CASTERS" or "CANCEL")) return (null, "Unsupported action");
+            if (action is not ("ADD" or "REMOVE" or "CASTERS" or "CANCEL" or "CHANGE")) return (null, "Unsupported action");
+            // V6 (Globals.BaseBridgeV6Height, TM-B2): one change of the list to the seats, judged at the seats' change point.
+            if (VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == VbtcbTypedData.MessageVersionV6)
+                return action == "CHANGE" ? await AuthorizeChangeV6Async(req) : (null, "From the V6 height the Base list changes by CHANGE only.");
+            if (action == "CHANGE") return (null, "CHANGE is the V6 contract's message.");
             var casters = action == "CASTERS";
             var cancel = action == "CANCEL";
 
@@ -208,6 +212,37 @@ namespace VerifiedXCore.Bitcoin.Services
                 : VbtcbTypedData.RemoveValidatorsDigest(targets, epoch, view.AdminNonce, chainId, BaseBridgeService.ContractAddress);
             return (new Authorized(digest, action, add && asMember ? BaseBridgeService.ContractAddress : add ? null : RemovalLogKey, epoch, view.AdminNonce.ToString(),
                 add ? plan.Adds : null, add ? null : plan.Removes), "");
+        }
+
+        /// <summary>
+        /// A V6 change this node signs: exactly the one it computes for the seats' change point (TM-B2), the contract's admin
+        /// nonce, and signed by a validator on the contract or by one being added (for its own seat).
+        /// </summary>
+        private static async Task<(Authorized? Ok, string Reason)> AuthorizeChangeV6Async(ValidatorUpdateSignRequest req)
+        {
+            var tip = Globals.LastBlock?.Height ?? -1;
+            var changePoint = VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip);
+            if (changePoint < 0 || req.VfxBlockHeight != changePoint) return (null, "VfxBlockHeight is not the seats' current change point");
+            if (tip - changePoint < BaseSignerSetPolicy.SettleBlocks) return (null, "The change point is not settled yet");
+            if (BaseBridgeAttestationService.NotReadyToAttest() is { } notReady) return (null, notReady);
+            var add = (req.TargetAddresses ?? Array.Empty<string>()).Select(t => (t ?? "").Trim().ToLowerInvariant()).ToArray();
+            var remove = (req.RemoveAddresses ?? Array.Empty<string>()).Select(t => (t ?? "").Trim().ToLowerInvariant()).ToArray();
+            if (add.Length + remove.Length == 0 || add.Concat(remove).Any(t => !BaseSignerSetPolicy.IsAddress(t))) return (null, "Invalid target address");
+
+            var view = await SignerViewForSigningAsync();
+            if (view == null) return (null, "Could not read the Base contract");
+            if (view.MessageVersion != VbtcbTypedData.MessageVersionV6) return (null, "CHANGE is the V6 contract's message");
+            if (req.AdminNonce != view.AdminNonce.ToString()) return (null, "Admin nonce is not the contract's");
+            var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1);
+            if (target == null) return (null, "No seats are kept");
+            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators);
+            if (!add.SequenceEqual(change.Add, StringComparer.Ordinal) || !remove.SequenceEqual(change.Remove, StringComparer.Ordinal))
+                return (null, "Not the change this node computes for the seats' change point");
+            var myBase = (ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress) ?? "").ToLowerInvariant();
+            if (!view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase) && !add.Contains(myBase))
+                return (null, "Only a validator on the contract, or one being added, signs a change");
+            return (new Authorized(VbtcbTypedData.ProposeValidatorChangeDigest(add, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress),
+                "CHANGE", null, changePoint, view.AdminNonce.ToString(), add, remove), "");
         }
 
         /// <summary>The once-an-epoch log of validator removals this node signed.</summary>
@@ -513,6 +548,11 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (string.IsNullOrEmpty(Globals.ValidatorAddress) || !BaseBridgeService.IsBridgeConfigured) return;
             var tip = Globals.LastBlock?.Height ?? -1;
+            if (VbtcbTypedData.ExpectedVersion(tip + 1) == VbtcbTypedData.MessageVersionV6)
+            {
+                await SyncV6Async(tip);
+                return;
+            }
             var epoch = BaseSignerSetPolicy.EpochAt(tip);
             if (epoch < 0 || epoch < Globals.BaseBridgeV4Height || tip - epoch < BaseSignerSetPolicy.SettleBlocks) return;
             if (BaseBridgeAttestationService.NotReadyToAttest() != null) return;
@@ -586,6 +626,95 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 adds.ToList(), new System.Numerics.BigInteger(epoch), memberSigs.Values.Select(HexBytes).ToList(), adds.Select(a => HexBytes(own[a])).ToList(),
             });
+        }
+
+        internal enum V6Step { Propose, Wait, Execute }
+
+        /// <summary>
+        /// What a V6 pending change (its eta; 0: none) calls for at <paramref name="now"/>: wait for its delay, run it, or (none,
+        /// or one past the contract's grace period, which can no longer run) propose the next.
+        /// </summary>
+        internal static V6Step PendingStep(System.Numerics.BigInteger eta, long now) =>
+            eta == 0 || now > eta + ProposalGraceSeconds ? V6Step.Propose : eta <= now ? V6Step.Execute : V6Step.Wait;
+
+        /// <summary>V6's PROPOSAL_GRACE_PERIOD: a proposal not run this long after its eta has lapsed.</summary>
+        public const long ProposalGraceSeconds = 14L * 24 * 3600;
+
+        /// <summary>Stands in for the contract's pendingChangeEta in tests.</summary>
+        internal static Func<Task<System.Numerics.BigInteger?>>? PendingChangeEtaForTests;
+
+        /// <summary>V6's pendingChangeEta as the providers agree on it at their finalized blocks (0: none pending); null while they do not.</summary>
+        private static async Task<System.Numerics.BigInteger?> PendingChangeEtaAsync()
+        {
+            if (PendingChangeEtaForTests != null) return await PendingChangeEtaForTests();
+            var agreed = await BaseRpc.AgreedAmongAsync(BaseRpc.DistinctProviders(),
+                url => BaseRpc.AuthorizingAtAsync(url, async (web3, at) =>
+                    await web3.Eth.GetContract(BaseBridgeService.CONTRACT_ABI_V6, BaseBridgeService.ContractAddress).GetFunction("pendingChangeEta").CallAsync<System.Numerics.BigInteger>(at)),
+                v => v.ToString());
+            return agreed.Answered ? agreed.Value : (System.Numerics.BigInteger?)null;
+        }
+
+        /// <summary>
+        /// V6 (TM-B2): when it is this validator's turn at the seats' change point, a change that is due is run
+        /// (executeValidatorChange, which anyone may send once the delay is over); with none pending, the change to the seats
+        /// is proposed with 2/3 of the validators' signatures and each added validator's own, all in ascending signer order.
+        /// The validators alone sign: there are no casters.
+        /// </summary>
+        private static async Task SyncV6Async(long tip)
+        {
+            var changePoint = VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip);
+            if (changePoint < 0 || tip - changePoint < BaseSignerSetPolicy.SettleBlocks) return;
+            if (BaseBridgeAttestationService.NotReadyToAttest() != null) return;
+            var view = await BaseBridgeService.ReadSignerViewAsync();
+            if (view == null || view.MessageVersion != VbtcbTypedData.MessageVersionV6) return;
+            var myBase = (ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress) ?? "").ToLowerInvariant();
+            var members = view.Validators.Select(m => m.ToLowerInvariant()).Distinct().ToList();
+            if (myBase.Length == 0 || !members.Contains(myBase)) return;
+            var seed = VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(changePoint);
+            if (string.IsNullOrEmpty(seed)) return;
+            var turn = members.OrderBy(m => BaseSignerSetPolicy.RankOf(seed, m), StringComparer.Ordinal).ToList().IndexOf(myBase);
+            if (tip < changePoint + BaseSignerSetPolicy.SettleBlocks + (long)turn * SubmitTurnBlocks) return;
+
+            var eta = await PendingChangeEtaAsync();
+            if (eta == null) return;
+            var step = PendingStep(eta.Value, TimeUtil.GetTime());
+            if (step == V6Step.Execute) await SubmitAsync("executeValidatorChange", Array.Empty<object>(), BaseBridgeService.CONTRACT_ABI_V6);
+            if (step != V6Step.Propose) return;
+
+            var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1);
+            if (target == null) return;
+            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators);
+            if (change.Empty) return;
+            var add = change.Add.ToArray();
+            var remove = change.Remove.ToArray();
+            var nonce = view.AdminNonce.ToString();
+            var digest = VbtcbTypedData.ProposeValidatorChangeDigest(add, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
+            var ipOf = AddressesOf(view, changePoint, tip);
+            // An added seat is asked where its latest registration or heartbeat says, over the window its key was found in.
+            foreach (var (_, c) in BaseSignerSetPolicy.SeatContactsV6(tip))
+                if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey).ToLowerInvariant() is { Length: > 0 } b && !string.IsNullOrEmpty(c.IPAddress))
+                    ipOf.TryAdd(b, c.IPAddress);
+
+            // Each added validator signs the same change itself; one that does not answer waits for the next change point.
+            var own = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (a, sig) in await AskEachAsync(add.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "CHANGE", add, changePoint, nonce, digest, m, remove, ct)))
+                own[a] = sig;
+            if (add.Any(a => !own.ContainsKey(a)))
+            {
+                LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {own.Count} of {add.Length} new validators signed their own seat.", "BaseValidatorSyncService");
+                return;
+            }
+            var memberSigs = await CollectAsync("CHANGE", add, changePoint, nonce, members, ipOf, myBase, view, digest, remove);
+            if (!UserBridgeMintService.Enough(view, view.RequiredMintSignatures, memberSigs.Keys))
+            {
+                LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {view.Validators.Count(memberSigs.ContainsKey)}/{view.RequiredMintSignatures} validator signatures.", "BaseValidatorSyncService");
+                return;
+            }
+            await SubmitAsync("proposeValidatorChange", new object[]
+            {
+                add.ToList(), remove.ToList(), new System.Numerics.BigInteger(changePoint),
+                BaseMintV6.InSignerOrder(memberSigs).Select(HexBytes).ToList(), add.Select(a => HexBytes(own[a])).ToList(),
+            }, BaseBridgeService.CONTRACT_ABI_V6);
         }
 
         /// <summary>
@@ -695,7 +824,7 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>Sends the change from this validator's Base address (it pays the gas); a send the contract would refuse stops at the estimate.</summary>
-        private static async Task SubmitAsync(string function, object[] args)
+        private static async Task SubmitAsync(string function, object[] args, string? abi = null)
         {
             string? txHash;
             if (SubmitForTests != null) txHash = await SubmitForTests(function, args);
@@ -713,7 +842,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return;
                 }
                 var web3 = await BaseRpc.SenderAsync(ethAccount);
-                var fn = web3.Eth.GetContract(ValidatorSetAbi, BaseBridgeService.ContractAddress).GetFunction(function);
+                var fn = web3.Eth.GetContract(abi ?? ValidatorSetAbi, BaseBridgeService.ContractAddress).GetFunction(function);
                 var gas = await fn.EstimateGasAsync(ethAccount.Address, null, null, args);
                 txHash = await fn.SendTransactionAsync(ethAccount.Address, new Nethereum.Hex.HexTypes.HexBigInteger(gas.Value * 12 / 10), null, null, args);
                 // Wait for it, so the next step reads the contract after it rather than sending it again.

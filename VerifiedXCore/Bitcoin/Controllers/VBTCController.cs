@@ -5938,7 +5938,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 ContractAddress = VbtcBaseBridge.ContractAddress,
                 ChainId = VbtcBaseBridge.BaseChainId,
                 Network = VbtcBaseBridge.BaseNetworkDisplayName,
-                Abi = Services.BaseBridgeService.CONTRACT_ABI
+                // From Globals.BaseBridgeV6Height the contract is V6 (TM-B2): its ABI, and its message version.
+                Abi = Services.VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == Services.VbtcbTypedData.MessageVersionV6
+                    ? Services.BaseBridgeService.CONTRACT_ABI_V6 : Services.BaseBridgeService.CONTRACT_ABI,
+                MessageVersion = Services.VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1),
             });
         }
 

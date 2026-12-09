@@ -310,16 +310,21 @@ namespace VerifiedXCore.Bitcoin.Services
                 LogUtility.Log("[UserBridgeMint] Could not read the Base contract's validators. Minting cannot proceed.", "UserBridgeMintService");
                 return signatures;
             }
-            if (view.MessageVersion is not (3 or VbtcbTypedData.MessageVersion))
+            var expectedVersion = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1);
+            if (expectedVersion == VbtcbTypedData.MessageVersionV6 ? view.MessageVersion != expectedVersion : view.MessageVersion is not (3 or VbtcbTypedData.MessageVersion))
             {
                 ErrorLogUtility.LogError($"[UserBridgeMint] The Base contract reads message version {view.MessageVersion}, which this node cannot collect for.", "UserBridgeMintService");
                 return signatures;
             }
             requiredSigs = Math.Max(requiredSigs, view.RequiredMintSignatures);
-            var typed = view.MessageVersion == VbtcbTypedData.MessageVersion;
-            var hash = typed
-                ? VbtcbTypedData.MintDigest(record.EvmDestination, record.AmountSats, record.LockId, nonce, chainId, contractAddress)
-                : BaseBridgeAttestationService.ConstructMintMessageHash(record.EvmDestination, record.AmountSats, record.LockId, nonce, chainId, contractAddress);
+            var typed = view.MessageVersion is VbtcbTypedData.MessageVersion or VbtcbTypedData.MessageVersionV6;
+            var lockBlock = view.MessageVersion == VbtcbTypedData.MessageVersionV6 ? BaseMintV6.LockBlock(record.LockId) : null;
+            var hash = BaseMintV6.Digest(view.MessageVersion, record.EvmDestination, record.AmountSats, record.LockId, nonce, chainId, contractAddress, lockBlock);
+            if (hash == null)
+            {
+                LogUtility.Log($"[UserBridgeMint] Lock {record.LockId}'s VFX block is not known here; a V6 mint names it.", "UserBridgeMintService");
+                return signatures;
+            }
 
             var validators = ContractSigners(view);
             if (!Enough(view, requiredSigs, validators.Select(v => v.BaseAddress)))
@@ -337,7 +342,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 ChainId = chainId,
                 ContractAddress = contractAddress,
                 SmartContractUID = record.SmartContractUID,
-                MessageVersion = view.MessageVersion
+                MessageVersion = view.MessageVersion,
+                VfxHeight = lockBlock?.Height ?? 0,
+                VfxBlockHash = lockBlock?.Hash ?? "",
             });
 
             // Retry up to 3 rounds with delay between rounds
@@ -441,7 +448,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (onValidators.Contains(baseAddress) || onCasters.Contains(baseAddress))
                     found[baseAddress] = new ContractSigner(baseAddress, ip, vfxAddress, onValidators.Contains(baseAddress), onCasters.Contains(baseAddress));
             }
-            foreach (var v in VBTCValidatorRegistry.GetActiveValidators()) Add(v.FrostPublicKey, v.IPAddress, v.ValidatorAddress);
+            // V6's validators are the seats (TM-B2): a seat signs in whatever block of its sign-of-life window it was last seen.
+            var known = view.MessageVersion == VbtcbTypedData.MessageVersionV6
+                ? VBTCValidatorRegistry.GetValidatorsSeenWithin(Globals.LastBlock?.Height ?? 0, (int)Math.Min(int.MaxValue, Globals.SeatSignOfLifeBlocks))
+                : VBTCValidatorRegistry.GetActiveValidators();
+            foreach (var v in known) Add(v.FrostPublicKey, v.IPAddress, v.ValidatorAddress);
             var head = VerifiedXCore.Services.CasterMembershipStore.GetCurrent();
             foreach (var c in head?.Casters ?? new List<VerifiedXCore.Models.CasterInfo>()) Add(c.PublicKey, c.PeerIP, c.Address);
             // A caster that left the committee stays on the contract for two more days (BaseSignerSetPolicy.ComputeCasters)
@@ -582,7 +593,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     var ethAccount = new Account(ethKey, chainId);
                     var web3 = await BaseRpc.SenderAsync(ethAccount);
 
-                    var contract = web3.Eth.GetContract(MINT_WITH_PROOF_ABI, contractAddress);
+                    // V6 (Globals.BaseBridgeV6Height): the lock's VFX block is named, and the signatures go in ascending signer order.
+                    var mintVersion = BaseMintV6.VersionNow;
+                    var mintArgs = BaseMintV6.Args(mintVersion, record) ?? throw new InvalidOperationException($"lock {record.LockId}'s VFX block is not known here; a V6 mint names it");
+                    var contract = web3.Eth.GetContract(BaseMintV6.Abi(mintVersion, MINT_WITH_PROOF_ABI), contractAddress);
                     var mintFunction = contract.GetFunction("mintWithProof");
 
                     // Prepare signature bytes array
@@ -594,12 +608,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         "UserBridgeMintService");
 
                     // Estimate gas. Nothing is sent by this: any failure of it leaves nothing on Base.
-                    var gasEstimate = await mintFunction.EstimateGasAsync(
-                        record.EvmDestination,
-                        new BigInteger(record.AmountSats),
-                        record.LockId,
-                        new BigInteger(record.MintNonce),
-                        sigBytes);
+                    var gasEstimate = await mintFunction.EstimateGasAsync(mintArgs);
 
                     // Add 20% buffer
                     var gasLimit = new BigInteger((double)gasEstimate.Value * 1.2);
@@ -611,11 +620,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             new HexBigInteger(gasLimit),
                             null, // gas price (let provider decide)
                             null, // value
-                            record.EvmDestination,
-                            new BigInteger(record.AmountSats),
-                            record.LockId,
-                            new BigInteger(record.MintNonce),
-                            sigBytes);
+                        mintArgs);
                     }
                     catch (Exception ex) when (!BaseAnsweredNo(ex))
                     {

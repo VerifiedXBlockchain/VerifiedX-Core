@@ -34,7 +34,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var view = await BaseBridgeService.ReadSignerViewAsync();
             if (view == null)
                 return "Could not read the Base contract's signers, so it is not known whether Base can mint this lock. Nothing was locked; try again.";
-            if (view.MessageVersion is not (3 or VbtcbTypedData.MessageVersion))
+            var expected = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1);
+            if (expected == VbtcbTypedData.MessageVersionV6 ? view.MessageVersion != expected : view.MessageVersion is not (3 or VbtcbTypedData.MessageVersion))
                 return $"The Base contract reads message version {view.MessageVersion}, which this node cannot collect a mint for. Nothing was locked.";
 
             var signers = UserBridgeMintService.ContractSigners(view);

@@ -227,7 +227,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 var account = new Account(ethKey, chainId);
                 var web3 = await BaseRpc.SenderAsync(account);
 
-                var contract = web3.Eth.GetContract(MINT_WITH_PROOF_ABI, contractAddress);
+                // V6 (Globals.BaseBridgeV6Height): the lock's VFX block is named, and the signatures go in ascending signer order.
+                var mintVersion = BaseMintV6.VersionNow;
+                var mintArgs = BaseMintV6.Args(mintVersion, record) ?? throw new InvalidOperationException($"lock {record.LockId}'s VFX block is not known here; a V6 mint names it");
+                var contract = web3.Eth.GetContract(BaseMintV6.Abi(mintVersion, MINT_WITH_PROOF_ABI), contractAddress);
                 var mintFunction = contract.GetFunction("mintWithProof");
 
                 // Prepare signature bytes array
@@ -239,12 +242,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     "BaseBridgeMintSubmissionService.SubmitMintWithProof");
 
                 // Estimate gas first
-                var gasEstimate = await mintFunction.EstimateGasAsync(
-                    record.EvmDestination,
-                    new BigInteger(record.AmountSats),
-                    record.LockId,
-                    new BigInteger(record.MintNonce),
-                    sigBytes);
+                var gasEstimate = await mintFunction.EstimateGasAsync(mintArgs);
 
                 // Add 20% buffer to gas estimate
                 var gasLimit = new BigInteger((double)gasEstimate.Value * 1.2);
@@ -254,11 +252,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     new HexBigInteger(gasLimit),
                     null, // gas price (let provider decide)
                     null, // value
-                    record.EvmDestination,
-                    new BigInteger(record.AmountSats),
-                    record.LockId,
-                    new BigInteger(record.MintNonce),
-                    sigBytes);
+                    mintArgs);
 
                 LogUtility.Log($"[MintSubmission] mintWithProof TX submitted for lock {record.LockId}: {txHash}",
                     "BaseBridgeMintSubmissionService.SubmitMintWithProof");
