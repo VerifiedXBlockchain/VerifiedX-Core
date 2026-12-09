@@ -266,6 +266,32 @@ describe("vBTCb V6", function () {
             expect(await token.requiredMintSignatures()).to.equal(3n);
         });
 
+        it("replaces a validator one for one at three validators, in one change", async function () {
+            const { token, vals } = await loadFixture(deployFixture);
+            const [fresh] = wallets(1);
+            await changeNow(token, vals, [fresh], [vals[0].address]);
+            expect(await token.validatorCount()).to.equal(3n);
+            expect(await token.isValidator(vals[0].address)).to.equal(false);
+            expect(await token.isValidator(fresh.address)).to.equal(true);
+            // Two out and one in would leave two: refused.
+            await expect(proposeChange(token, [vals[1], vals[2], fresh], wallets(1), [vals[1].address, vals[2].address])).to.be.revertedWithCustomError(token, "ValidatorsBelowMinimum");
+        });
+
+        it("a pending change lapses 14 days after it became executable, and may then be replaced", async function () {
+            const { token, vals } = await loadFixture(deployFixture);
+            const first = wallets(1);
+            await proposeChange(token, vals, first);
+            await expect(proposeChange(token, vals, wallets(1))).to.be.revertedWithCustomError(token, "ChangeAlreadyPending");
+            await time.increase(48 * HOUR + 14 * DAY + 1);
+            await expect(token.executeValidatorChange()).to.be.revertedWithCustomError(token, "ProposalLapsed");
+            const second = wallets(1);
+            await proposeChange(token, vals, second);
+            await time.increase(48 * HOUR);
+            await token.executeValidatorChange();
+            expect(await token.isValidator(second[0].address)).to.equal(true);
+            expect(await token.isValidator(first[0].address)).to.equal(false);
+        });
+
         it("refuses a change that would take the list past MAX_VALIDATORS before checking a signature", async function () {
             const { token } = await loadFixture(deployFixture);
             const many = ascending(Array.from({ length: 998 }, () => ethers.Wallet.createRandom().address));

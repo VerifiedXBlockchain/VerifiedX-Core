@@ -5235,10 +5235,6 @@ library ECDSA {
 
 // Original license: SPDX_License_Identifier: MIT
 pragma solidity ^0.8.26;
-
-
-
-
 /**
  * @title vBTCb - Verified Bitcoin on Base (Production)
  * @notice ERC-20 for vBTC bridged from VFX. No owner, admin or pause key: every privileged action needs 2/3 of the listed
@@ -5527,7 +5523,8 @@ contract vBTCb is ERC20Upgradeable, UUPSUpgradeable {
         require(add.length + remove.length > 0, EmptyBatch());
         require(newValidatorSignatures.length == add.length, OneSignaturePerNewValidator());
         require(pendingChangeEta == 0 || _lapsed(pendingChangeEta), ChangeAlreadyPending());
-        require(remove.length <= validatorCount && validatorCount - remove.length >= MIN_VALIDATORS, ValidatorsBelowMinimum());
+        // The list after the change, additions counted: a replacement at three validators is one change.
+        require(remove.length <= validatorCount && validatorCount - remove.length + add.length >= MIN_VALIDATORS, ValidatorsBelowMinimum());
         require(validatorCount - remove.length + add.length <= MAX_VALIDATORS, TooManyValidators());
 
         bytes32 digest = _hashTypedData(keccak256(abi.encode(
@@ -5576,7 +5573,7 @@ contract vBTCb is ERC20Upgradeable, UUPSUpgradeable {
         for (uint256 i = 0; i < adds.length; i++) if (!isValidator[adds[i]]) adds[k++] = adds[i];
         assembly ("memory-safe") { mstore(adds, k) }
 
-        require(validatorCount - removes.length >= MIN_VALIDATORS, ValidatorsBelowMinimum());
+        require(validatorCount - removes.length + adds.length >= MIN_VALIDATORS, ValidatorsBelowMinimum());
         require(validatorCount - removes.length + adds.length <= MAX_VALIDATORS, TooManyValidators());
         if (removes.length > 0) _removeValidators(removes, height);
         if (adds.length > 0) {
