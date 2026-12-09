@@ -331,6 +331,21 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(VBTCValidatorRegistry.GetActiveValidators(), v => v.ValidatorAddress == Signers[1].Address);   // the registry drops it
             var signer = Assert.Single(UserBridgeMintService.ContractSigners(view), s => s.BaseAddress.Equals(Base(Signers[1]), StringComparison.OrdinalIgnoreCase));
             Assert.Equal(Signers[1].Address, signer.VfxAddress);                                                            // still asked
+
+            // A heartbeat that moves a validator to a new IP without restating its key: asked at the new IP, by its known key.
+            var moveAt = Tip + 1;
+            BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+            {
+                Height = moveAt, Hash = "ip-move-" + moveAt, Transactions = new List<VerifiedXCore.Models.Transaction>
+                {
+                    new() { TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, FromAddress = Signers[2].Address, ToAddress = Signers[2].Address, Hash = "hb-ip",
+                            Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { ValidatorAddress = Signers[2].Address, IPAddress = "52.9.9.9" }) },
+                },
+            });
+            Globals.LastBlock = new VfxBlock { Height = moveAt, Hash = "ip-move-" + moveAt };
+            VBTCValidatorRegistry.InvalidateCache();
+            var moved = Assert.Single(UserBridgeMintService.ContractSigners(view), s => s.BaseAddress.Equals(Base(Signers[2]), StringComparison.OrdinalIgnoreCase));
+            Assert.Equal("52.9.9.9", moved.IPAddress);
         }
 
         /// <summary>

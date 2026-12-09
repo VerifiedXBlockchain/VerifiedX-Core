@@ -134,7 +134,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     var data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
                     var pub = data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null;
                     var ip = data["IPAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["IPAddress"] : null;
-                    if (!string.IsNullOrEmpty(pub)) latest[tx.FromAddress] = (pub!, ip ?? "");
+                    // A transaction may carry the key, the IP or both: what it carries replaces what was known, the rest stays
+                    // (a heartbeat that moves a validator to a new IP without restating its key, as the registry reads it).
+                    var known = latest.TryGetValue(tx.FromAddress, out var k) ? k : ("", "");
+                    var key = !string.IsNullOrEmpty(pub) ? pub! : known.Item1;
+                    if (key.Length > 0) latest[tx.FromAddress] = (key, !string.IsNullOrEmpty(ip) ? ip! : known.Item2);
                 }
                 catch { }
             }
