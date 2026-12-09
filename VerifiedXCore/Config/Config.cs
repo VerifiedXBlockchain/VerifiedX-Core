@@ -82,6 +82,7 @@ namespace VerifiedXCore.Config
         // S3C (Self-Custodial Smart Contracts)
         public string? S3C { get; set; }            // minting node: comma-separated IP:ValidatorAddress pairs
         public bool S3CValidator { get; set; }      // validator node: this validator is private/S3C-only
+        public string ValidatorOperator { get; set; } = "";   // validator node: the operator it declares in its heartbeats
 
         public static Config ReadConfigFile()
         {
@@ -216,6 +217,7 @@ namespace VerifiedXCore.Config
                 // S3C — value may contain ':' and ',', preserved as the whole right-hand side.
                 config.S3C = dict.ContainsKey("S3C") ? dict["S3C"] : null;
                 config.S3CValidator = dict.ContainsKey("S3CValidator") ? Convert.ToBoolean(dict["S3CValidator"]) : false;
+                config.ValidatorOperator = dict.ContainsKey("ValidatorOperator") ? dict["ValidatorOperator"] : "";
 
                 config.MotherAddress = dict.ContainsKey("MotherAddress") ? dict["MotherAddress"] : null;
                 config.MotherPassword = dict.ContainsKey("MotherPassword") ? dict["MotherPassword"] : null;
@@ -302,6 +304,9 @@ namespace VerifiedXCore.Config
 			Globals.BlockSeedCalls = config.BlockSeedCalls;
 			Globals.CasterLogEnabled = config.CasterLog;
             Globals.IsS3CValidator = config.S3CValidator;
+            Globals.ValidatorOperator = config.ValidatorOperator ?? "";
+            if (Globals.ValidatorOperator.Length > 0 && Bitcoin.Services.SecurityFigures.OperatorName(Globals.ValidatorOperator) == null)
+                Console.WriteLine($"[Operator] ValidatorOperator= is not a valid name (1 to {Bitcoin.Services.SecurityFigures.OperatorNameMaxLength} letters, digits, spaces or . - _ & ' ( ) ,): nothing is declared.");
             if (!string.IsNullOrEmpty(config.S3C))
             {
                 if (Bitcoin.Services.S3CService.ParseAndValidate(config.S3C))

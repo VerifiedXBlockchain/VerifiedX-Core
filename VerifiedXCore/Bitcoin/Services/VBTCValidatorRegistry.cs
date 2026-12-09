@@ -237,6 +237,23 @@ namespace VerifiedXCore.Bitcoin.Services
             return window;
         }
 
+        /// <summary>
+        /// The validator transactions (register, heartbeat, exit) in the <paramref name="window"/> blocks up to
+        /// <paramref name="height"/>, oldest first, from committed blocks and the same kept summaries the scans read. For
+        /// displays: nothing here is consensus.
+        /// </summary>
+        internal static List<(long Height, Transaction Tx)> ValidatorTxsWithin(long height, int window)
+        {
+            var result = new List<(long, Transaction)>();
+            if (height < 0) return result;
+            var scanFrom = Math.Max(0, height - window);
+            var summaries = WindowOf(scanFrom, height);
+            for (long h = scanFrom; h <= height; h++)
+                foreach (var tx in summaries[(int)(h - scanFrom)]?.Transactions ?? new List<Transaction>())
+                    result.Add((h, tx));
+            return result;
+        }
+
         private static List<VBTCValidator> ScanBlocks(long currentHeight, bool consensus = false, int windowBlocks = SCAN_WINDOW)
         {
             var scanFrom = Math.Max(0, currentHeight - windowBlocks);
