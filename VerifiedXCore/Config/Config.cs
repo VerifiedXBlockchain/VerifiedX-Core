@@ -306,7 +306,7 @@ namespace VerifiedXCore.Config
             Globals.IsS3CValidator = config.S3CValidator;
             Globals.ValidatorOperator = config.ValidatorOperator ?? "";
             if (Globals.ValidatorOperator.Length > 0 && Bitcoin.Services.SecurityFigures.OperatorName(Globals.ValidatorOperator) == null)
-                Console.WriteLine($"[Operator] ValidatorOperator= is not a valid name (1 to {Bitcoin.Services.SecurityFigures.OperatorNameMaxLength} letters, digits, spaces or . - _ & ' ( ) ,): nothing is declared.");
+                Console.WriteLine($"[Operator] ValidatorOperator= is not a valid name (1 to {Bitcoin.Services.SecurityFigures.OperatorNameMaxLength} ASCII letters, digits, spaces or . - _ & ' ( ) ,): nothing is declared.");
             if (!string.IsNullOrEmpty(config.S3C))
             {
                 if (Bitcoin.Services.S3CService.ParseAndValidate(config.S3C))
