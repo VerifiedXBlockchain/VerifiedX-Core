@@ -3964,6 +3964,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// and returns the exact messages the web wallet must sign for leader authentication.
         /// Call this first, sign the messages client-side, then call ExecuteMPCCeremonyRaw.
         /// </summary>
+        internal const string CoordinatorKeysFull = "This node has as many vault preparations waiting as it keeps; try again later (each waits an hour at most).";
+
         [HttpPost("PrepareMPCCeremonyRaw")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
         public async Task<string> PrepareMPCCeremonyRaw([FromBody] PrepareMPCCeremonyRawPayload payload)
@@ -3978,6 +3980,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     c.OwnerAddress == payload.OwnerAddress && !IsCeremonyTerminal(c.Status));
                 if (existingActive != null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Active ceremony already in progress.", ExistingCeremonyId = existingActive.CeremonyId });
+
+                // A full store of waiting coordinator keys refuses a new preparation before any validator is probed: no
+                // waiting key is dropped to make room (a user who signed for it could no longer execute).
+                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
+                    && !VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.HasRoom())
+                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
 
                 // Probe validators
                 var allValidators = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1);   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
@@ -4011,7 +4019,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 // delegating its starts and round messages to a single-use key this node makes for the ceremony. Each rerun
                 // runs under its own vault UID, given here so the owner's delegation for it can name it.
                 var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
-                var coordinatorAddress = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId).Address : null;
+                var coordinatorAddress = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId)?.Address : null;
+                if (signedStarts && coordinatorAddress == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
                 string? DelegationFor(string uid) => coordinatorAddress == null ? null
                     : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, coordinatorAddress);
                 var delegationMessage = DelegationFor(ceremonyId);

@@ -184,9 +184,25 @@ namespace VerifiedXCore.Tests
             Assert.True(ok["Success"]!.Value<bool>(), ok.ToString());
             Assert.Contains("No coordinator key", (await Execute(uid, right))["Message"]!.Value<string>());
 
-            // Pending keys are bounded: preparations nobody runs cannot pile up.
-            for (var i = 0; i < FrostCoordinatorKeys.MaxPending + 10; i++) FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
-            Assert.True(FrostCoordinatorKeys.PendingCount <= FrostCoordinatorKeys.MaxPending);
+            // Pending keys are bounded, and a full store refuses new ones rather than dropping a waiting one: a burst of
+            // preparations cannot break the Execute of a user who has signed. Prepare is refused before it probes anyone.
+            var priorMax = FrostCoordinatorKeys.MaxPending;
+            try
+            {
+                var waiting = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid();
+                var waitingKey = FrostCoordinatorKeys.NewFor(waiting)!;
+                FrostCoordinatorKeys.MaxPending = FrostCoordinatorKeys.PendingCount + 3;
+                for (var i = 0; i < 10; i++) FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString());
+                Assert.Equal(FrostCoordinatorKeys.MaxPending, FrostCoordinatorKeys.PendingCount);
+                Assert.Null(FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString()));
+                Assert.Same(waitingKey, FrostCoordinatorKeys.Peek(waiting));                       // the waiting key is still there
+                var prepared = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().PrepareMPCCeremonyRaw(
+                    new PrepareMPCCeremonyRawPayload { OwnerAddress = Leader.Address }));
+                Assert.Equal(VerifiedXCore.Bitcoin.Controllers.VBTCController.CoordinatorKeysFull, prepared["Message"]!.Value<string>());
+                var executed = await Execute(waiting, SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, waiting, waitingKey.Address)));
+                Assert.True(executed["Success"]!.Value<bool>(), executed.ToString());     // its user still executes
+            }
+            finally { FrostCoordinatorKeys.MaxPending = priorMax; }
         }
     }
 }
