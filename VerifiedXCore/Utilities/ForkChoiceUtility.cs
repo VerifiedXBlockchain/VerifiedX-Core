@@ -87,7 +87,7 @@ namespace VerifiedXCore.Utilities
             if (block?.ConsensusCertificate?.Attestations == null)
                 return 0;
             var attestorSet = ConsensusCertificateVerifier.AttestorSetFor(block);
-            var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
             // From the height, as block validation counts it: one check per committee member at most.
             if (block.Height >= Globals.CertificateCheckBoundHeight)
             {

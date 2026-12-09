@@ -18,6 +18,54 @@ namespace VerifiedXCore.Services
             return $"VFX_ATTEST_V1|{blockHeight}|{NormalizeHash(blockHash)}|{winnerAddress}|{NormalizeHash(prevHash)}";
         }
 
+        /// <summary>
+        /// A caster's attestation of the block at <paramref name="blockHeight"/>, in the form that height is signed and
+        /// verified in: from Globals.SlashableMessageV2Height it names the chain (<see cref="FormatAttestationV2"/>), below it
+        /// it is the V1 form. Every signer and every verifier reads the form from here, so they agree at every height.
+        /// </summary>
+        public static string FormatAttestation(long blockHeight, string blockHash, string winnerAddress, string prevHash) =>
+            NamesTheChainAt(blockHeight)
+                ? FormatAttestationV2(blockHeight, blockHash, winnerAddress, prevHash)
+                : FormatAttestationV1(blockHeight, blockHash, winnerAddress, prevHash);
+
+        /// <summary>The attestation that names its chain (<see cref="ChainId"/>): a signature over it is valid on no other chain.</summary>
+        public static string FormatAttestationV2(long blockHeight, string blockHash, string winnerAddress, string prevHash) =>
+            $"VFX_ATTEST_V2|{ChainId}|{blockHeight}|{NormalizeHash(blockHash)}|{winnerAddress}|{NormalizeHash(prevHash)}";
+
+        /// <summary>Whether a message for <paramref name="height"/> is signed in the form that names its chain.</summary>
+        public static bool NamesTheChainAt(long height) => height >= Globals.SlashableMessageV2Height;
+
+        /// <summary>
+        /// The network this binary was started for: "mainnet", "testnet", or "testnet-" and the custom testnet's name. Two
+        /// chains that share a genesis (a drill started from a copy of mainnet) are told apart only by this, and only when
+        /// the drill runs under its own name.
+        /// </summary>
+        public static string NetworkName =>
+            Globals.IsCustomTestNet ? "testnet-" + (Globals.CustomTestNetName ?? "").ToLowerInvariant()
+            : Globals.IsTestNet ? "testnet" : "mainnet";
+
+        /// <summary>The chain a signed message names: the network and the hash of its genesis block.</summary>
+        public static string ChainId => $"{NetworkName}:{NormalizeHash(GenesisHash())}";
+
+        private static volatile string? _genesisHash;
+
+        /// <summary>
+        /// The hash of this chain's block 0, from the node's own blocks. A node without it cannot name its chain, and signs
+        /// and verifies nothing in the form that does: it is a fault of the node, not of what it was asked to judge.
+        /// </summary>
+        public static string GenesisHash()
+        {
+            var cached = _genesisHash;
+            if (cached != null) return cached;
+            var hash = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(0)?.Hash;
+            if (string.IsNullOrEmpty(hash))
+                throw new VerifiedXCore.Data.NodeStateFaultException("this node holds no genesis block, so it cannot name its chain in a signed message");
+            return _genesisHash = hash;
+        }
+
+        /// <summary>Tests that open another chain's database forget the genesis read from the previous one.</summary>
+        internal static void ForgetGenesisForTests() => _genesisHash = null;
+
         /// <summary>§12.2</summary>
         public static string FormatRequestBlockV1(long blockHeight, string casterAddress, string winnerAddress, long timestampUnix)
         {

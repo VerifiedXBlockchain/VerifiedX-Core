@@ -163,7 +163,7 @@ namespace VerifiedXCore.Services
             return answer;
         }
 
-        private static string Message(Block block) => ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+        private static string Message(Block block) => ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
 
         /// <summary>
         /// A block in hand for the height that is the claimed hash, is its own hash with its time bound by it
