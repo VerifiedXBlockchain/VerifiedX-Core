@@ -1176,6 +1176,24 @@ namespace VerifiedXCore
         public const long SeatPopulationTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// The first seats are the bonds funded at or before this block (Services.ValidatorSeats). On mainnet the first block
+        /// of 3 December 2026 (US Eastern), already mined when the rule was published, so nobody could bond for it once it was
+        /// known. 0 (nobody seated at the start; every seat enters through the queue) until a network's release sets it.
+        /// </summary>
+        public static long SeatAnchorHeight = 7_841_361L;
+        /// <summary>The same block on testnet (GlobalsNetworkHeights): set on the release day, from a block already mined.</summary>
+        public const long SeatAnchorTestnetHeight = 0L;
+
+        /// <summary>Blocks a bond's stake must have been funded before it can be a seat: 30 days at the measured 12.7 seconds a block.</summary>
+        public static long SeatAgeBlocks = 204_000L;
+        /// <summary>Blocks between the seats' change points (Services.ValidatorSeats): about a day.</summary>
+        public static long SeatChangePointBlocks = 7_200L;
+        /// <summary>The window the join pace is counted over: at most a tenth of the seats join in it.</summary>
+        public static long SeatJoinWindowBlocks = 204_000L;
+        /// <summary>A registration or heartbeat in this many blocks is a sign of life: the first seats and the join queue ask for one.</summary>
+        public static long SeatSignOfLifeBlocks = 21_600L;
+
+        /// <summary>
         /// From this height the signing roles read the seats: Bitcoin report signers, cancellation voters, emergency
         /// electors, caster candidates, key ceremonies, bridge exit attestation and the vBTC.b lock ceiling. Never before
         /// <see cref="SeatPopulationHeight"/>, so the seats are stored before anything depends on them.

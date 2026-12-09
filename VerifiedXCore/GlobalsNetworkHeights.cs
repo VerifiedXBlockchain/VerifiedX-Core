@@ -125,6 +125,7 @@ namespace VerifiedXCore
             Globals.ValidatorBondHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight - 1 : Globals.ValidatorBondHeight;
             Globals.ValidatorBondGrandfatherHeight = Globals.IsTestNet ? Globals.BitcoinAttestationObserveTestnetHeight : Globals.ValidatorBondGrandfatherHeight;
             Globals.SeatPopulationHeight = Globals.IsTestNet ? Globals.SeatPopulationTestnetHeight : Globals.SeatPopulationHeight;
+            Globals.SeatAnchorHeight = Globals.IsTestNet ? Globals.SeatAnchorTestnetHeight : Globals.SeatAnchorHeight;
             Globals.SeatRolesHeight = Globals.IsTestNet ? Globals.SeatRolesTestnetHeight : Globals.SeatRolesHeight;
             Globals.CeremonyStartSignedHeight = Globals.IsTestNet ? Globals.CeremonyStartSignedTestnetHeight : Globals.CeremonyStartSignedHeight;
             Globals.SlashableMessageV2Height = Globals.IsTestNet ? Globals.SlashableMessageV2TestnetHeight : Globals.SlashableMessageV2Height;
@@ -275,6 +276,15 @@ namespace VerifiedXCore
         public const long CustomTestNetBaseBridgeV6Height = long.MaxValue;
 
         /// <summary>
+        /// Marigold runs the seats on a short clock, so a seat's age, the join pace and the change points can be soaked in
+        /// days, not months: two days of age, a change point every 600 blocks, the join pace counted over two days. The
+        /// live testnet and mainnet keep the real values.
+        /// </summary>
+        public const long CustomTestNetSeatAgeBlocks = 14_400L;
+        public const long CustomTestNetSeatChangePointBlocks = 600L;
+        public const long CustomTestNetSeatJoinWindowBlocks = 14_400L;
+
+        /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
         /// Program.cs and the Warden first apply the heights, so it applies them again once it has.
         /// </summary>
@@ -389,6 +399,9 @@ namespace VerifiedXCore
             Globals.SlashableMessageV2Height = CustomTestNetSlashableMessageV2Height;
             Globals.EvidenceRecordHeight = CustomTestNetEvidenceRecordHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
+            Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
+            Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;
+            Globals.SeatJoinWindowBlocks = CustomTestNetSeatJoinWindowBlocks;
         }
     }
 }

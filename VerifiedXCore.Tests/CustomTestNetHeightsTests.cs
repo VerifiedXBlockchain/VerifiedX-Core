@@ -30,6 +30,7 @@ namespace VerifiedXCore.Tests
             nameof(Globals.ValidatorLastBlockHeight),             // runtime state
             nameof(Globals.ValidatorListSyncedHeight),
             nameof(Globals.ConsensusStartHeight),
+            nameof(Globals.SeatAnchorHeight),                     // a block the first seats are read from, not a rule
         };
 
         private readonly Dictionary<FieldInfo, object?> _priorFields;
