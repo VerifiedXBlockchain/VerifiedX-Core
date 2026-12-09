@@ -38,19 +38,26 @@ operating mistakes, covered below.
 5. **Test on testnet.** Do not call ceremony or key-share routes (the FROST `/frost/...` routes) on mainnet to
    test them. Calls that a node did not expect will be refused. Once the key-share offences exist, a validator
    that sends a ceremony message it has no right to send will lose its whole bond on the first offence.
-6. **Keep the clear commands for real emergencies.** `ClearAttestationGuard`, `ClearMembershipRecord` and a
-   full local wipe exist for recovery. After the signing-record change, a cleared record makes the node sign
-   nothing slashable for a window instead of forgetting what it signed. Expect the node to sit out its voting
-   duties for that window.
+6. **Do not use the clear commands on a running validator.** `ClearAttestationGuard` and a full local wipe make the
+   node **forget what it has signed**: today it can then sign a different block at a height it already signed. Use
+   them only with the validator stopped and kept out of signing for at least a day. A planned change will make a
+   cleared record start a waiting window in which the node signs nothing slashable; until that ships, the waiting is
+   yours to keep. `ClearMembershipRecord` clears membership records only, not what the node signed.
 7. **Keep your validator key off machines you do not control.** A stolen key can sign anything, and a theft of the
    key looks the same as the validator's own act.
 
 ## Leaving
 
-- An exit is a request to leave the set of seats. It is served in order at a paced rate (about a hundredth of the
-  seats a day), and it cannot be withdrawn: a heartbeat or registration during the exit wait is refused.
-- Your stake unlocks 1,200 blocks after your exit point, the change point at which your request is served.
-- Declaring S3C is a request to leave the public set in the same way. Your bond stays.
+**Today, on every network:** an exit unlocks your stake 1,200 blocks after the exit transaction is mined. A
+heartbeat or registration during that wait cancels the exit and keeps the stake bonded, so stop your node's
+heartbeats once you exit.
+
+**Once a network switches on the validator seats** (`SeatPopulationHeight`, announced with the release that sets it):
+- an exit from a seat is a request to leave the set of seats, served in order at a paced rate (about a hundredth of
+  the seats a day);
+- it cannot be withdrawn: a second exit, and a heartbeat or registration during the exit wait, are refused;
+- your stake unlocks 1,200 blocks after your exit point, the change point at which your request is served;
+- declaring S3C is a request to leave the public set in the same way, and your bond stays.
 
 ## Custody labels
 
