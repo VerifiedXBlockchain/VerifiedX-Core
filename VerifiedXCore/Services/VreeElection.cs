@@ -368,7 +368,9 @@ namespace VerifiedXCore.Services
             // From the seats' roles height an elector is a seat in force at the bond height, which lies between the anchor and
             // this node's tip: every seat of every set taken over that span may sign.
             var tip = Globals.LastBlock?.Height ?? -1;
-            for (var cp = ValidatorSeats.ChangePointAtOrBelow(anchor); cp >= 0 && cp <= tip && Globals.SeatChangePointBlocks > 0; cp += Globals.SeatChangePointBlocks)
+            // From the set in force at the anchor, or from the first set when the anchor predates the seats.
+            var first = anchor >= Globals.SeatPopulationHeight ? ValidatorSeats.ChangePointAtOrBelow(anchor) : Globals.SeatPopulationHeight;
+            for (var cp = first; cp >= 0 && cp <= tip && Globals.SeatChangePointBlocks > 0; cp += Globals.SeatChangePointBlocks)
                 if (cp + Globals.SeatChangePointBlocks >= Globals.SeatRolesHeight) // the set taken at cp is in force up to cp + the interval
                     superset.UnionWith(ValidatorSeats.SetAt(cp)?.Members ?? new List<string>());
             return superset;
@@ -412,9 +414,13 @@ namespace VerifiedXCore.Services
                 foreach (var seat in ValidatorSeats.SetInForceAt(bondHeight)?.Members ?? new List<string>())
                 {
                     if (excluded.Contains(seat)) continue;
+                    // A seat whose heartbeats no recent block carries is still reached at the address this node's validator
+                    // directory holds for it, to ask for its signature and, if it stands, to be ranked.
                     electors[seat] = latest.TryGetValue(seat, out var current) && !string.IsNullOrEmpty(current.IPAddress) ? current
-                        : atAnchor.TryGetValue(seat, out var then) ? then
-                        : new VBTCValidator { ValidatorAddress = seat, IPAddress = "" };
+                        : atAnchor.TryGetValue(seat, out var then) && !string.IsNullOrEmpty(then.IPAddress) ? then
+                        : Globals.NetworkValidators.TryGetValue(seat, out var known) && !string.IsNullOrEmpty(known?.IPAddress)
+                            ? new VBTCValidator { ValidatorAddress = seat, IPAddress = known.IPAddress, FrostPublicKey = known.PublicKey ?? "" }
+                            : new VBTCValidator { ValidatorAddress = seat, IPAddress = "" };
                 }
             }
             else
@@ -488,7 +494,10 @@ namespace VerifiedXCore.Services
             if (!VrfSeed.Active(tipHeight))
                 return null;
             var anchor = VrfSeed.AnchorHeight(tipHeight);
-            return BuildEpoch("Reach", "", VrfSeed.SeedMaterialAt(anchor), anchor, tipHeight - tipHeight % 100, committee);
+            // From the seats' roles height the electors are the seats in force at the tip: the same set an election at this
+            // tip would use, not one rounded back to before a change point (the rounding only kept bond ages steady).
+            var bondHeight = tipHeight >= Globals.SeatRolesHeight ? tipHeight : tipHeight - tipHeight % 100;
+            return BuildEpoch("Reach", "", VrfSeed.SeedMaterialAt(anchor), anchor, bondHeight, committee);
         }
 
         // ── What is open at this node's tip ─────────────────────────────────────────────────────

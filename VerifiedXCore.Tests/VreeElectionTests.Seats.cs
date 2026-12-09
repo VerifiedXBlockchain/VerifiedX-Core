@@ -57,6 +57,60 @@ namespace VerifiedXCore.Tests
             Assert.Contains(silentSeat, VreeElection.ElectorSupersetAt(VrfSeed.AnchorHeight(H))!);
         }
 
+        /// <summary>A seat the registry has no address for is reached at the one this node's validator directory holds.</summary>
+        [Fact]
+        public void ASeatOutsideTheRegistry_IsReachedThroughTheValidatorDirectory()
+        {
+            using var gates = new SeatGates(roles: H);
+            const string silentSeat = "xSilentSeatKnownToTheDirectory001";
+            Globals.NetworkValidators[silentSeat] = new NetworkValidator { Address = silentSeat, IPAddress = "10.9.9.9", PublicKey = "04ab" };
+            try
+            {
+                SeatsInForceAt(H, _electors.Take(4).Select(m => m.Address).Append(silentSeat));
+                VreeElection.ClearCachesForTests();
+                var epoch = VreeElection.EpochForStall(H, "h")!;
+                Assert.Equal("10.9.9.9", epoch.Electors[silentSeat].IPAddress);
+                Assert.Contains(silentSeat, epoch.Ranked);
+            }
+            finally
+            {
+                Globals.NetworkValidators.TryRemove(silentSeat, out _);
+            }
+        }
+
+        /// <summary>When the election's anchor predates the seats, the superset still holds the first set and those after it.</summary>
+        [Fact]
+        public void WhenTheAnchorPredatesTheSeats_TheSupersetStillHoldsEverySeat()
+        {
+            using var gates = new SeatGates(roles: H);
+            var anchor = VrfSeed.AnchorHeight(H);
+            Globals.SeatPopulationHeight = anchor + 1;                     // the seats started after the anchor
+            const string seat = "xSeatInForceAtTheRolesHeight00001";
+            // The set in force at the roles height: taken at a change point after the anchor, as every set is here.
+            var cp = ValidatorSeats.ChangePointAtOrBelow(H - 1);
+            Assert.True(cp > anchor);
+            DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection)
+                .Upsert(new SeatSetRow { ChangePointHeight = cp, Members = new List<string> { seat } });
+            Assert.Contains(seat, VreeElection.ElectorSupersetAt(anchor)!);
+        }
+
+        /// <summary>
+        /// Casters judge whether they can reach the electorate against the seats in force at their tip, as an election at that
+        /// tip would: not against a set rounded back to before the last change point.
+        /// </summary>
+        [Fact]
+        public void TheReachSet_IsTheSeatsInForceAtTheTip_NotBeforeTheLastChangePoint()
+        {
+            using var gates = new SeatGates(roles: 1);
+            var cp = ValidatorSeats.ChangePointAtOrBelow(H);               // a change point at or below H (every 100 blocks)
+            var store = DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection);
+            store.Upsert(new SeatSetRow { ChangePointHeight = cp - 100, Members = _electors.Select(m => m.Address).OrderBy(a => a, StringComparer.Ordinal).ToList() });
+            store.Upsert(new SeatSetRow { ChangePointHeight = cp, Members = _electors.Take(3).Select(m => m.Address).OrderBy(a => a, StringComparer.Ordinal).ToList() });
+            VreeElection.ClearCachesForTests();
+            var reach = VreeElection.ReachSetFor(cp + 50, "tip", new HashSet<string>(_committee.Select(m => m.Address), StringComparer.Ordinal))!;
+            Assert.Equal(_electors.Take(3).Select(m => m.Address).OrderBy(a => a, StringComparer.Ordinal), reach.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal));
+        }
+
         [Fact]
         public void BelowSeatRolesHeight_TheElectorsAreTakenAsBefore()
         {

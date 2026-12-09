@@ -691,7 +691,8 @@ namespace VerifiedXCore.Services
         /// <summary>The reach set of this caster, address to IP: the eligible set minus its own committee.</summary>
         private static Dictionary<string, string> ReachSet(long tipHeight, string tipHash, HashSet<string> committee)
         {
-            var key = $"{VrfSeed.AnchorHeight(tipHeight)}|{CasterMembershipStore.ComputeCasterSetHash(committee)}";
+            // The seats' change point is part of the key: a new set of seats is a new reach set.
+            var key = $"{VrfSeed.AnchorHeight(tipHeight)}|{ValidatorSeats.ChangePointAtOrBelow(tipHeight)}|{CasterMembershipStore.ComputeCasterSetHash(committee)}";
             var now = TimeUtil.GetTime();
             var cached = _reachCache;
             if (cached != null && cached.Key == key && now - cached.At < ReachSetCacheSeconds) return cached.Ips;
