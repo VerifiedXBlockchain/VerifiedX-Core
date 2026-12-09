@@ -281,6 +281,77 @@ namespace VerifiedXCore.Tests
             Assert.Contains(ValidatorSeats.SetsCollection, BtcAttestStore.AllCollections);
         }
 
+        /// <summary>
+        /// A seat belongs to the bond it was taken with. A seat that exits and sends a heartbeat inside its exit wait has its
+        /// bond resumed with the age started again (from the path-audit rules); seen funded again before the next change
+        /// point, it is a new bond, not aged for a seat: it is out, and queues again once the new bond is aged.
+        /// </summary>
+        [Fact]
+        public async Task ASeatWhoseBondRestartsBetweenChangePoints_IsOut_AndQueuesAgainWhenTheNewBondIsAged()
+        {
+            var priorPathAudit = Globals.PathAuditRulesHeight;
+            Globals.PathAuditRulesHeight = 1;
+            try
+            {
+                await BondEveryone();
+                long h = 560;
+                foreach (var v in _old.Take(8)) Mine(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, h++);
+                await Apply(Seats);
+                Assert.Contains(_old[0].Address, Members(Seats));
+
+                await Apply(650, LifecycleTx(_old[0], TransactionType.VBTC_V2_VALIDATOR_EXIT));
+                await Apply(660, LifecycleTx(_old[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+                await Apply(700);   // the bond is seen funded again here (a new span), before the seats' step
+                Assert.Equal(700, ValidatorBond.Row(_old[0].Address)!.FundedSinceHeight);
+                Assert.DoesNotContain(_old[0].Address, Members(700));
+                Assert.Equal(SeatState.Out, ValidatorSeats.Row(_old[0].Address)!.State);
+
+                // Aged at 1,000 for a seat: queued then, with a fresh sign of life, and entering at the pace.
+                await Apply(950, LifecycleTx(_old[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT));
+                await Apply(1_000);
+                Assert.Contains(_old[0].Address, Members(1_000));
+                Assert.Equal(1_000, ValidatorSeats.Row(_old[0].Address)!.AgedAtHeight);
+            }
+            finally
+            {
+                Globals.PathAuditRulesHeight = priorPathAudit;
+            }
+        }
+
+        /// <summary>
+        /// The first set is the anchor's seats alone. Aged bonds funded after the anchor queue at the start and enter from the
+        /// next change point, at the pace; none sits in the first set.
+        /// </summary>
+        [Fact]
+        public async Task TheFirstSet_TakesNobodyFromTheQueue()
+        {
+            Globals.SeatAnchorHeight = -1_000_000; // before every bond: nobody is seated at the start
+            await BondEveryone();
+            long h = 560;
+            foreach (var v in _old.Take(3)) Mine(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, h++);
+            await Apply(Seats);
+            Assert.Empty(Members(Seats));
+            Assert.All(_old.Take(3), v => Assert.Equal(SeatState.Queued, ValidatorSeats.Row(v.Address)!.State));
+
+            await Apply(700);
+            Assert.Single(Members(700));      // one a change point at this size
+        }
+
+        /// <summary>
+        /// A sign of life is a registration or heartbeat in the SeatSignOfLifeBlocks blocks before the change point: one a
+        /// block older does not count, for the first seats as for the queue.
+        /// </summary>
+        [Fact]
+        public async Task ASignOfLife_IsOneInTheWindowBeforeTheChangePoint_NotOneBlockOlder()
+        {
+            await BondEveryone();
+            Mine(_old[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, Seats - 200 - 1);
+            Mine(_old[1], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, Seats - 200);
+            await Apply(Seats);
+            Assert.DoesNotContain(_old[0].Address, Members(Seats));
+            Assert.Contains(_old[1].Address, Members(Seats));
+        }
+
         // ── The join pace, in integers, on the real clock ───────────────────────────────────────────────
 
         [Fact]

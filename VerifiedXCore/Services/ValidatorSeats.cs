@@ -24,6 +24,11 @@ namespace VerifiedXCore.Services
         public SeatState State { get; set; }
         /// <summary>The block from which its current bond's stake was aged for a seat: the order of the join queue.</summary>
         public long AgedAtHeight { get; set; }
+        /// <summary>
+        /// The funded start of the bond it queued or sat with (ValidatorBondRow.FundedSinceHeight). A seat or a place in the
+        /// queue belongs to that bond: an exit and a new funding start a new bond, which queues again once it is aged.
+        /// </summary>
+        public long BondFundedSinceHeight { get; set; }
         /// <summary>The change point at which it joined the queue (0 if never).</summary>
         public long QueuedAtHeight { get; set; }
         /// <summary>The change point at which it last became a seat (0 if never).</summary>
@@ -61,7 +66,8 @@ namespace VerifiedXCore.Services
     /// <item><b>A heartbeat does not decide who is in P.</b> A seat stays a seat whether or not its last heartbeat was mined.
     /// What a heartbeat gives is a sign of life, which the queue asks for.</item>
     /// <item><b>Leaving</b> is not paced here: a seat whose bond exits, or that declares S3C, is out of P at the next change
-    /// point.</item>
+    /// point. A seat or a place in the queue belongs to the bond it was taken with: if that bond exits and a new one is
+    /// funded between two change points, the new one starts again from the queue once it is aged.</item>
     /// </list>
     ///
     /// Nothing reads P for a decision before <see cref="Globals.SeatRolesHeight"/>. The rows live with the other
@@ -156,15 +162,20 @@ namespace VerifiedXCore.Services
                 if (height != Globals.SeatPopulationHeight)
                     throw new NodeStateFaultException($"the seats start at block {Globals.SeatPopulationHeight} and this node's state has none at block {height}: it was built without them and must be rebuilt from the chain");
                 Seed(height, db);
+                // The first set is the seeded seats alone: nobody enters from the queue at the start, or a bond funded after
+                // the anchor would sit in the first set.
+                Step(height, db, admit: false);
+                return;
             }
-            Step(height, db);
+            Step(height, db, admit: true);
         }
 
         /// <summary>The first P (see the class summary), and a row for every validator seen recently.</summary>
         private static void Seed(long height, LiteDatabase? db)
         {
+            // The registry's window counts both ends; a sign of life is one in the SeatSignOfLifeBlocks blocks before this one.
             var seen = VBTCValidatorRegistry.GetValidatorsSeenWithin(height - 1, (int)Globals.SeatSignOfLifeBlocks)
-                .Where(v => !string.IsNullOrEmpty(v.ValidatorAddress))
+                .Where(v => !string.IsNullOrEmpty(v.ValidatorAddress) && HasSignOfLife(v.LastHeartbeatBlock, height))
                 .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.OrderByDescending(v => v.LastHeartbeatBlock).First(), StringComparer.Ordinal);
             var seated = 0;
@@ -178,6 +189,7 @@ namespace VerifiedXCore.Services
                     row.State = SeatState.Seat;
                     row.EnteredAtHeight = height;
                     row.AgedAtHeight = AgedAt(bond);
+                    row.BondFundedSinceHeight = bond.FundedSinceHeight;
                     seated++;
                 }
                 Save(row, db);
@@ -187,7 +199,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>One change point: seats that left are out, qualified addresses queue, the queue's head enters, P is stored.</summary>
-        private static void Step(long height, LiteDatabase? db)
+        private static void Step(long height, LiteDatabase? db, bool admit)
         {
             var rows = Rows(db).FindAll().Where(r => r.Address != SeededMarker).OrderBy(r => r.Address, StringComparer.Ordinal).ToList();
             var n = rows.Count(r => r.State == SeatState.Seat);
@@ -199,25 +211,26 @@ namespace VerifiedXCore.Services
                 {
                     case SeatState.Seat:
                     case SeatState.Queued:
-                        if (!Holds(bond, row))
+                        if (!Holds(bond, row) || bond!.FundedSinceHeight != row.BondFundedSinceHeight)
                         {
                             row.State = SeatState.Out;
                             Save(row, db);
                         }
                         break;
                     case SeatState.Out:
-                        if (Qualifies(bond, row, height) && height - row.LastSignOfLifeHeight <= Globals.SeatSignOfLifeBlocks)
+                        if (Qualifies(bond, row, height) && HasSignOfLife(row.LastSignOfLifeHeight, height))
                         {
                             row.State = SeatState.Queued;
                             row.QueuedAtHeight = height;
                             row.AgedAtHeight = AgedAt(bond!);
+                            row.BondFundedSinceHeight = bond!.FundedSinceHeight;
                             Save(row, db);
                         }
                         break;
                 }
             }
 
-            foreach (var row in rows.Where(r => r.State == SeatState.Queued)
+            foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
                          .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
                          .Take(JoinsAt(n)).ToList())
             {
@@ -255,6 +268,9 @@ namespace VerifiedXCore.Services
         }
 
         // ── Rules ───────────────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>A registration or heartbeat at <paramref name="lastHeight"/> is a sign of life for the change point at <paramref name="height"/>: it is in the SeatSignOfLifeBlocks blocks before it.</summary>
+        private static bool HasSignOfLife(long lastHeight, long height) => lastHeight > 0 && height - lastHeight <= Globals.SeatSignOfLifeBlocks;
 
         /// <summary>The block from which a bond's stake is aged for a seat.</summary>
         private static long AgedAt(ValidatorBondRow bond) => bond.FundedSinceHeight + Globals.SeatAgeBlocks;
