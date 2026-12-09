@@ -1258,6 +1258,8 @@ namespace VerifiedXCore.Data
                                                 if (tx.Fee > existingTx.Fee)
                                                 {
                                                     approvedMemPoolList.Remove(existingTx);
+                                                    // What it claimed for this block (a burn, locks, room under the lock ceiling) goes with it.
+                                                    VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(existingTx, poolBridgeState);
                                                     await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash);
                                                     ReleasePrivateMempoolNullifiersForTx(existingTx.Hash); // its nullifier claims go with it (round 20)
 
@@ -1316,6 +1318,12 @@ namespace VerifiedXCore.Data
                                     {
                                         // Not invalid, just unconfirmable right now: retried next block, and the
                                         // 60-minute timestamp rule removes it if Electrum never answers.
+                                        LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
+                                    }
+                                    else if (!txVerify.Item1 && VerifiedXCore.Bitcoin.Services.BridgeLockCeiling.IsCeilingRefusal(txVerify.Item2))
+                                    {
+                                        // A bridge lock over the ceiling is not invalid: it fits once locks are drawn or the seats
+                                        // grow. It stays in the pool; the 60-minute timestamp rule removes it if it never fits.
                                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
                                     }
                                     else if (!txVerify.Item1 && VerifiedXCore.Bitcoin.Services.BaseBridgeService.IsNotYet(txVerify.Item2))

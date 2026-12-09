@@ -69,6 +69,7 @@ namespace VerifiedXCore.Bitcoin.Models
             c.EnsureIndex(x => x.OwnerAddress, false);
             c.EnsureIndex(x => x.ExitBurnTxHash, false); // the locks an exit drew: whether a burn was used reads only these
             c.EnsureIndex(OpenLockIndexName, OpenLockIndexExpression, false); // a vault's open locks: unlocked ones are never read
+            c.EnsureIndex(x => x.IsUnlocked, false); // the Bitcoin still locked for vBTC.b (BridgeLockCeiling) reads only these
             return c;
         }
 

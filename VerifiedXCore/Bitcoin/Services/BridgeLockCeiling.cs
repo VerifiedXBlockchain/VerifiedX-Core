@@ -27,23 +27,30 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The ceiling for a block at <paramref name="height"/>, in sats; 0 when no set of seats is in force.</summary>
         public static long CeilingSats(long height) => (ValidatorSeats.SetInForceAt(height)?.Members.Count ?? 0) * SatsPerSeat;
 
-        /// <summary>The Bitcoin locked for vBTC.b in committed state, in sats.</summary>
+        /// <summary>The Bitcoin locked for vBTC.b in committed state, in sats. Reads the locks not yet unlocked, by their index.</summary>
         public static long LockedSats() =>
-            VBTCBridgeLockState.GetCollection().Find(x => !x.IsUnlocked).Sum(x => Math.Max(0L, x.AmountSats - x.UnlockedAmountSats));
+            VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.EQ(nameof(VBTCBridgeLockState.IsUnlocked), false))
+                .Sum(x => Math.Max(0L, x.AmountSats - x.UnlockedAmountSats));
 
         /// <summary>
         /// Why a lock of <paramref name="amountSats"/> in a block at <paramref name="height"/> is refused by the ceiling, after
         /// <paramref name="earlierInBlockSats"/> sats of the block's earlier locks; null when it fits or the rule is not active.
         /// </summary>
-        public static string? Refusal(long amountSats, long height, long earlierInBlockSats = 0)
+        public static string? Refusal(long amountSats, long height, long earlierInBlockSats = 0, long? committedLockedSats = null)
         {
             if (!Active(height) || amountSats <= 0) return null;
             var ceiling = CeilingSats(height);
-            var locked = LockedSats() + earlierInBlockSats;
+            var locked = (committedLockedSats ?? LockedSats()) + earlierInBlockSats;
             if (locked + amountSats <= ceiling) return null;
             return $"{CeilingPrefix}: {locked} sats are locked for vBTC.b and the ceiling is {ceiling} (one bitcoin for each of the {ceiling / SatsPerSeat} validator seats); this lock of {amountSats} sats would pass it.";
         }
 
         public const string CeilingPrefix = "The vBTC.b lock ceiling is reached";
+
+        /// <summary>
+        /// Whether a refusal is the ceiling's. Such a lock is not invalid: it fits again once locks are drawn or P grows, so a
+        /// producer leaves it in the pool for a later block (the pool's timestamp rule removes it if it never fits).
+        /// </summary>
+        public static bool IsCeilingRefusal(string? reason) => reason != null && reason.StartsWith(CeilingPrefix, StringComparison.Ordinal);
     }
 }

@@ -104,6 +104,7 @@ namespace VerifiedXCore.Tests
             };
             tx.Build();
             tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, _key, _pub);
+            tx.TransactionRating = TransactionRating.A; // as the pool rates it on admission: the producer reads rated entries
             return tx;
         }
 
@@ -169,6 +170,92 @@ namespace VerifiedXCore.Tests
             Assert.False(ok);
             Assert.Contains(BridgeLockCeiling.CeilingPrefix, why);
             Assert.Equal(150_000_000, BridgeLockCeiling.LockedSats());
+        }
+
+        /// <summary>
+        /// The producer proposes the locks that fit and leaves the rest in the pool: a lock over the ceiling is not invalid,
+        /// it fits once locks are drawn or the seats grow. Driven through ProcessTxPool.
+        /// </summary>
+        [Fact]
+        public async Task TheProducer_ProposesTheLocksThatFit_AndKeepsTheRestInThePool()
+        {
+            var other = new PrivateKey("secp256k1");
+            var otherPub = "04" + Convert.ToHexString(other.publicKey().toString()).ToLowerInvariant();
+            var otherAddress = AccountData.GetHumanAddress(otherPub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = otherAddress, Balance = 100M, Nonce = 0 });
+            var contract = SmartContractStateTrei.GetSmartContractState(Contract)!;
+            contract.SCStateTreiTokenizationTXes!.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = otherAddress, Amount = 5.0M });
+            SmartContractStateTrei.UpdateSmartContract(contract);
+
+            var first = Lock(30_000_000);                                 // 1.5 + 0.3 fits
+            var second = LockFrom(other, otherPub, otherAddress, 30_000_000); // 1.5 + 0.3 + 0.3 does not
+            TransactionData.GetPool().InsertSafe(first);
+            TransactionData.GetPool().InsertSafe(second);
+
+            var proposed = await TransactionData.ProcessTxPool();
+
+            Assert.Single(proposed.Where(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK)); // never both: together they pass the ceiling
+            var pooled = TransactionData.GetPool().FindAll().Select(x => x.Hash).ToHashSet();
+            Assert.Contains(first.Hash, pooled);
+            Assert.Contains(second.Hash, pooled);                          // left for a later block, not deleted
+        }
+
+        [Fact]
+        public async Task ALockOverTheCeilingOnItsOwn_StaysInThePool()
+        {
+            var big = Lock(60_000_000);
+            TransactionData.GetPool().InsertSafe(big);
+            var proposed = await TransactionData.ProcessTxPool();
+            Assert.DoesNotContain(proposed, x => x.Hash == big.Hash);
+            Assert.NotNull(TransactionData.GetPool().FindOne(x => x.Hash == big.Hash));
+        }
+
+        /// <summary>A producer that replaces a selected transaction gives back what it claimed: its room under the ceiling.</summary>
+        [Fact]
+        public void AReleasedLock_GivesBackItsRoom()
+        {
+            var state = new BridgeIntraBlockGuard.State();
+            var replaced = Lock(30_000_000);
+            Assert.True(BridgeIntraBlockGuard.TryRegister(replaced, state, Height + 1).Ok);
+            Assert.False(BridgeIntraBlockGuard.TryRegister(Lock(30_000_000), state, Height + 1).Ok);
+            BridgeIntraBlockGuard.Release(replaced, state);
+            Assert.Equal(0, state.LockedSats);
+            Assert.True(BridgeIntraBlockGuard.TryRegister(Lock(30_000_000), state, Height + 1).Ok);
+        }
+
+        /// <summary>The same for every claim a bridge transaction makes: a replaced pool unlock gives back its burn.</summary>
+        [Fact]
+        public void AReleasedBridgeTransaction_GivesBackItsBurn()
+        {
+            var state = new BridgeIntraBlockGuard.State();
+            Transaction Unlock(string hash) => new()
+            {
+                Hash = hash, TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
+                Data = JsonConvert.SerializeObject(new { ExitBurnTxHash = "0x" + new string('c', 64) }),
+            };
+            var replaced = Unlock("replaced");
+            Assert.True(BridgeIntraBlockGuard.TryRegister(replaced, state, Height + 1).Ok);
+            Assert.False(BridgeIntraBlockGuard.TryRegister(Unlock("replacement"), state, Height + 1).Ok);
+            BridgeIntraBlockGuard.Release(replaced, state);
+            Assert.True(BridgeIntraBlockGuard.TryRegister(Unlock("replacement"), state, Height + 1).Ok);
+        }
+
+        private static Transaction LockFrom(PrivateKey key, string pub, string address, long sats)
+        {
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = address, ToAddress = address, Amount = 0.0M, Fee = 0.00001M, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_BRIDGE_LOCK,
+                Data = JsonConvert.SerializeObject(new
+                {
+                    Function = "VBTCBridgeLock()", ContractUID = Contract, LockId = Guid.NewGuid().ToString("N"),
+                    Amount = sats / (decimal)Btc, AmountSats = sats, EvmDestination = "0x" + new string('1', 40),
+                }),
+            };
+            tx.Build();
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, key, pub);
+            tx.TransactionRating = TransactionRating.A;
+            return tx;
         }
 
         [Fact]
