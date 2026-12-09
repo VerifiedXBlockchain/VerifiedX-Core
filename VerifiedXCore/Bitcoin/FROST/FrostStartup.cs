@@ -1288,6 +1288,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             return;
                         }
 
+                        // TM-K2: a held session's round data only for its leader or a participant, signed; from the signed-start
+                        // height a caller with neither is banned for good.
+                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgRound1, sessionId, DkgReaders(session))) return;
+
                         // Return all commitments collected so far
                         var commitments = session.Round1Commitments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
                         var requiredCount = (int)Math.Ceiling(session.ParticipantAddresses.Count * (session.RequiredThreshold / 100.0));
@@ -2068,6 +2072,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             return;
                         }
 
+                        // TM-K2: a held session's round data only for its leader or a participant, signed; from the signed-start
+                        // height a caller with neither is banned for good.
+                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgRound3, sessionId, DkgReaders(session))) return;
+
                         // Return all verifications collected so far
                         var verifications = session.Round3Verifications.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
                         var verifiedCount = verifications.Count(v => v.Value);
@@ -2237,6 +2245,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }));
                             return;
                         }
+
+                        // TM-K2: a held session's result only for its leader or a participant, signed; from the signed-start
+                        // height a caller with neither is banned for good.
+                        if (await ReadRefusedAsync(context, FrostReadAuth.DkgResult, sessionId, DkgReaders(session))) return;
 
                         // One network's requests for a session's result, a few at a time: each takes the session's gate in turn.
                         // The endpoint that started the session (its coordinator) has places of its own: others in its
@@ -2947,6 +2959,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Signing session not found" }));
                             return;
                         }
+
+                        // TM-K2: a held session's round data only for its leader or a participant, signed; from the signed-start
+                        // height a caller with neither is banned for good.
+                        if (await ReadRefusedAsync(context, FrostReadAuth.SignRound1, sessionId, SigningReaders(session))) return;
 
                         var nonces = session.Round1Nonces.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
                         var requiredCount = (int)Math.Ceiling(session.SignerAddresses.Count * (session.RequiredThreshold / 100.0));
@@ -3729,6 +3745,31 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// bodies were authenticated by nothing but the start's own signature, which every participant holds: one could fix
         /// another's Round 2 set, or send it a garbage batch that made it report and refuse the leader's real one.
         /// </summary>
+        /// <summary>Who may read a key ceremony's round data: its leader, the coordinator its owner delegated to, and its participants.</summary>
+        internal static IEnumerable<string?> DkgReaders(DKGSession session) =>
+            new[] { session.LeaderAddress, session.ContentSigner }.Concat(session.ParticipantAddresses ?? new List<string>());
+
+        /// <summary>Who may read a signing session's round data: its leader and its signers.</summary>
+        internal static IEnumerable<string?> SigningReaders(SigningSession session) =>
+            new[] { session.LeaderAddress }.Concat(session.SignerAddresses ?? new List<string>());
+
+        /// <summary>
+        /// TM-K2: whether a read of a held session's round data is refused (and answered 403). From the signed-start height it
+        /// must be signed by one of <paramref name="allowed"/> (FrostReadAuth); a caller with no such signature is banned for
+        /// good, which leaves validator and caster addresses alone. Below the height every read is answered, as before.
+        /// </summary>
+        internal static async Task<bool> ReadRefusedAsync(HttpContext context, string op, string sessionId, IEnumerable<string?> allowed)
+        {
+            if (!FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1)) return false;
+            if (FrostReadAuth.Refusal(context.Request.Headers, op, sessionId, allowed, TimeUtil.GetTime()) is not { } refusal) return false;
+            var ip = VerifiedXCore.Utilities.RemoteIp.Text(context.Connection.RemoteIpAddress);
+            if (!string.IsNullOrEmpty(ip))
+                BanService.PermaBanPeer(ip, $"FROST {op} read of held session {sessionId}: {refusal}", "FrostStartup.ReadRefusedAsync");
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = $"This session's round data is read only by its leader or a participant, signed: {refusal}." }));
+            return true;
+        }
+
         /// From Globals.CeremonyStartSignedHeight every start is signed in full (TM-K1): no session takes its content by endpoint.
         internal static bool FromStartEndpoint(DKGSession session, HttpContext context) =>
             session.LeaderSigned

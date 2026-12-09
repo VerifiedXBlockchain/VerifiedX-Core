@@ -134,6 +134,22 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Banned for good (TM-K2): as <see cref="BanPeer"/>, which leaves caster and validator addresses alone, and never
+        /// unbanned by the timed unban.
+        /// </summary>
+        public static void PermaBanPeer(string ipAddress, string message, string location)
+        {
+            BanPeer(ipAddress, message, location);
+            if (!Globals.BannedIPs.ContainsKey(ipAddress)) return;                      // exempt: nothing was banned
+            var peer = Peers.GetPeer(ipAddress);
+            if (peer == null || peer.IsValidator || peer.IsPermaBanned) return;
+            peer.IsPermaBanned = true;
+            Peers.GetAll()?.UpdateSafe(peer);
+            Globals.BannedIPs[ipAddress] = peer;
+            BanLogUtility.Log($"IP Address banned for good: {ipAddress}. Reason: {message}", location);
+        }
+
         public static void BanPeer(string ipAddress, string message, string location)
         {
             if (Globals.AdjudicateAccount == null)
