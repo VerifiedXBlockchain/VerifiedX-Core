@@ -1198,6 +1198,12 @@ namespace VerifiedXCore
         public static long SeatSuspendedExitBlocks = 204_000L;
         /// <summary>The window the leave pace is counted over: at most a hundredth of the seats leave by request in it (about a day).</summary>
         public static long SeatLeaveWindowBlocks = 7_200L;
+        /// <summary>A seat holding a key share with no sign of life for this many blocks counts as gone from that key (BtcVaultKeys.SeatRooms).</summary>
+        public static long SeatWatchBlocks = 7_200L;
+        /// <summary>The time a key's re-key and sweep are given once it is due: the spare a key keeps is sized from it.</summary>
+        public static long RekeyBudgetBlocks = 14_400L;
+        /// <summary>Keys still off the 90/55 pair this many blocks after SeatRolesHeight are due regardless (about 30 days).</summary>
+        public static long PairMoveLastBlocks = 204_000L;
 
         /// <summary>
         /// From this height the signing roles read the seats: Bitcoin report signers, cancellation voters, emergency

@@ -1,0 +1,210 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// From SeatRolesHeight a public vault's key is due when its theft room or signing room, judged against the seats, is at
+    /// or under the spare (trust model of 3 December 2026, section 5.3): holders that are not seats, and seats silent past
+    /// the watch, count as gone. Keys off the 90/55 pair move to it one at a time, least room first. Driven through
+    /// BtcVaultKeys.CheckHealth, the step block application runs every HealthCheckBlocks.
+    ///
+    /// Sixty seats: b = 19, f = 20. A change point every 100 blocks and a re-key budget of 200 give a spare of 3 (two leaves
+    /// and a third of two joins, rounded up).
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class KeyRoomsTests : IDisposable
+    {
+        private const long At = 1_000;
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly (long, long, long, long, long, long) _prior = (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks,
+            Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks, Globals.PairMoveLastBlocks);
+        private readonly List<string> _seats = Enumerable.Range(0, 60).Select(i => $"xSeat{i:D3}").ToList();
+
+        public KeyRoomsTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"keyrooms_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+            Globals.SeatPopulationHeight = 0;
+            Globals.SeatChangePointBlocks = 100;
+            Globals.SeatRolesHeight = 100;
+            Globals.SeatWatchBlocks = 500;
+            Globals.RekeyBudgetBlocks = 200;
+            Globals.PairMoveLastBlocks = 100_000;
+
+            // Every seat is active in the registry (the healthy-holder rule then finds nothing), and has a recent sign of life.
+            BlockchainData.GetBlocks().InsertSafe(new Block
+            {
+                Height = 950, Hash = "h950",
+                Transactions = _seats.Select((a, i) => new Transaction
+                {
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = a, ToAddress = a, Hash = "r" + i,
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = a, IPAddress = "10.0.0.1", FrostPublicKey = "", IsS3C = false }),
+                }).ToList(),
+            });
+            // A set at every change point the tests read from, as the chain stores one at each.
+            for (var cp = 900; cp <= 1_500; cp += 100)
+                DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection)
+                    .Upsert(new SeatSetRow { ChangePointHeight = cp, Members = _seats.OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 60 });
+            foreach (var a in _seats)
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                    .Upsert(new ValidatorSeatRow { Address = a, State = SeatState.Seat, LastSignOfLifeHeight = 950 });
+        }
+
+        public void Dispose()
+        {
+            (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks, Globals.SeatWatchBlocks, Globals.RekeyBudgetBlocks, Globals.PairMoveLastBlocks) = _prior;
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static void Key(string uid, string script, List<string> holders, int threshold, bool isS3C = false)
+        {
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, MinterAddress = "xMinter", OwnerAddress = "xMinter",
+                ContractData = VbtcTestContracts.VaultContractData(uid, "xMinter", "bc1q" + script, isS3C: isS3C, snapshot: holders),
+            });
+            BtcAttestStore.SaveScript(new VaultDepositScriptRow
+            {
+                ScriptHex = script, SmartContractUID = uid, DepositAddress = "bc1q" + script, Generation = 0, KeyUID = uid,
+                Holders = holders, MinSigners = threshold, CreatedAtVfxHeight = 500,
+            });
+        }
+
+        private static long DueSince(string script) => BtcAttestStore.ScriptRow(script)!.RekeyDueSinceVfxHeight;
+
+        [Fact]
+        public void TheSpareAndBounds_AreWhatThePlanComputes()
+        {
+            var rooms = BtcVaultKeys.SeatRooms.For(At, null)!;
+            Assert.Equal(60, rooms.N);
+            Assert.Equal(19, rooms.B);
+            Assert.Equal(20, rooms.F);
+            Assert.Equal(3, rooms.Spare);
+        }
+
+        [Fact]
+        public void AKeyWithRoomAboveTheSpare_IsNotDue_AndOneHolderGone_MakesItDue()
+        {
+            var holders = _seats.Take(55).ToList();
+            var t = FrostDkgAttestation.PairThreshold(55);            // 31: theft room 11, signing room 4
+            Assert.Equal(31, t);
+            Key("ok:1", "aa", holders, t);
+            Key("gone:1", "bb", _seats.Take(54).Append("xNotASeat").ToList(), t); // one holder outside P: signing room 3
+            BtcVaultKeys.CheckHealth(At);
+            Assert.Equal(0, DueSince("aa"));
+            Assert.Equal(At, DueSince("bb"));
+        }
+
+        [Fact]
+        public void ASeatSilentPastTheWatch_CountsAsGone()
+        {
+            var holders = _seats.Take(55).ToList();
+            DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                .Upsert(new ValidatorSeatRow { Address = holders[0], State = SeatState.Seat, LastSignOfLifeHeight = 100 }); // 900 blocks silent
+            Key("silent:1", "cc", holders, FrostDkgAttestation.PairThreshold(55));
+            BtcVaultKeys.CheckHealth(At);
+            Assert.Equal(At, DueSince("cc"));
+        }
+
+        [Fact]
+        public void KeysOffThePair_MoveToIt_OneAtATime_LeastRoomFirst()
+        {
+            Key("d:1", "dd", _seats.Take(55).ToList(), 29);           // 51% of 55: room 6
+            Key("e:1", "ee", _seats.Take(58).ToList(), 30);           // 51% of 58: room 8
+            BtcVaultKeys.CheckHealth(At);
+            Assert.Equal(At, DueSince("dd"));
+            Assert.Equal(0, DueSince("ee"));                           // waits while another key off the pair is due
+
+            BtcVaultKeys.CheckHealth(At + 100);
+            Assert.Equal(At, DueSince("dd"));                          // still due at the next check: picked, due until replaced
+            Assert.Equal(0, DueSince("ee"));
+            BtcVaultKeys.CheckHealth(At + 200);
+            Assert.Equal(At, DueSince("dd"));
+            Assert.Equal(0, DueSince("ee"));
+
+            var d = BtcAttestStore.ScriptRow("dd")!;                    // d's re-key done: its key is retired
+            d.RetiredAtVfxHeight = At + 250;
+            BtcAttestStore.SaveScript(d);
+            BtcVaultKeys.CheckHealth(At + 300);
+            Assert.Equal(At + 300, DueSince("ee"));
+        }
+
+        /// <summary>
+        /// With the key floor and the pair in force, keys below the floor (51% keys, under the pair's 55%) still move one at a
+        /// time: the floor no longer makes them all due at once once the rooms judge the keys.
+        /// </summary>
+        [Fact]
+        public void WithTheFloorAndThePairInForce_KeysBelowTheFloor_StillMoveOneAtATime()
+        {
+            var prior = (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight);
+            Globals.BridgeVaultKeyFloorHeight = 1;
+            Globals.VaultKeyPairHeight = 1;
+            try
+            {
+                Key("d:1", "dd", _seats.Take(55).ToList(), 29);       // below the floor (31): room 6, over the spare
+                Key("e:1", "ee", _seats.Take(58).ToList(), 30);       // below the floor (32): room 8
+                Assert.True(BtcVaultKeys.BelowFloor(BtcAttestStore.ScriptRow("dd")!, 55, 29, At));
+                BtcVaultKeys.CheckHealth(At);
+                Assert.Equal(At, DueSince("dd"));
+                Assert.Equal(0, DueSince("ee"));
+                BtcVaultKeys.CheckHealth(At + 100);
+                Assert.Equal(At, DueSince("dd"));
+                Assert.Equal(0, DueSince("ee"));
+
+                // Below the roles height the floor rule decides as before: every key below it is due.
+                Globals.SeatRolesHeight = At + 1_000;
+                Key("f:1", "f1", _seats.Take(58).ToList(), 30);
+                BtcVaultKeys.CheckHealth(At + 200);
+                Assert.True(DueSince("ee") > 0);
+                Assert.True(DueSince("f1") > 0);
+            }
+            finally { (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight) = prior; }
+        }
+
+        [Fact]
+        public void KeysStillOffThePairAtTheLastDate_AreAllDue()
+        {
+            Globals.PairMoveLastBlocks = 500;
+            Key("d:1", "dd", _seats.Take(55).ToList(), 29);
+            Key("e:1", "ee", _seats.Take(58).ToList(), 30);
+            BtcVaultKeys.CheckHealth(Globals.SeatRolesHeight + 500);
+            Assert.True(DueSince("dd") > 0);
+            Assert.True(DueSince("ee") > 0);
+        }
+
+        [Fact]
+        public void AnS3CVaultsKey_IsNotJudgedByTheRooms()
+        {
+            Key("s3c:1", "ff", _seats.Take(54).Append("xOwnersValidator").ToList(), 29, isS3C: true);
+            BtcVaultKeys.CheckHealth(At);
+            Assert.Equal(0, DueSince("ff"));
+        }
+
+        [Fact]
+        public void BelowFiftyTwoSeats_NoRoomIsClaimed_AndTheHealthyHolderRuleAloneDecides()
+        {
+            DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection)
+                .Upsert(new SeatSetRow { ChangePointHeight = 900, Members = _seats.Take(51).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 51 });
+            Assert.Null(BtcVaultKeys.SeatRooms.For(At, null));
+            Key("small:1", "gg", _seats.Take(50).ToList(), FrostDkgAttestation.PairThreshold(50));
+            BtcVaultKeys.CheckHealth(At);
+            Assert.Equal(0, DueSince("gg"));
+        }
+    }
+}
