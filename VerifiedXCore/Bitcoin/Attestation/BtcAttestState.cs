@@ -419,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -454,6 +454,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             payments.EnsureIndex(x => x.BitcoinHeight);
             payments.EnsureIndex(x => x.LastModifiedHeight);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
+            VerifiedXCore.Services.ValidatorSeats.EnsureIndexes(db); // and the seats, which are read from them
         }
 
         // ── Meta ────────────────────────────────────────────────────────────────────────────────────────────
@@ -743,7 +744,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 || d.GetCollection<VaultDepositScriptRow>(Scripts).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || d.GetCollection<AttestationSignerSetRow>(SignerSets).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || d.GetCollection<AttestedHeaderRow>(Headers).Exists(x => x.LastModifiedHeight > vfxHeight)
-                || VerifiedXCore.Services.ValidatorBond.ChangedAbove(vfxHeight, d);
+                || VerifiedXCore.Services.ValidatorBond.ChangedAbove(vfxHeight, d)
+                || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d);
         }
 
         /// <summary>Empties every table of this layer (state wipe before a replay; chain-reference migration).</summary>
@@ -788,6 +790,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (marker.BondedAtHeight != Globals.ValidatorBondHeight)
                     return $"this node's validator bonds were started at block {marker.BondedAtHeight}; this release starts them at {Globals.ValidatorBondHeight}";
             }
+            var seats = VerifiedXCore.Services.ValidatorSeats.BuiltUnderOtherSettings(tipHeight, d);
+            if (seats != null) return seats;
             if (tipHeight >= Globals.BitcoinAttestationRecordHeight)
             {
                 var meta = GetMeta(d);

@@ -394,6 +394,17 @@ namespace VerifiedXCore.Data
                 NoteApplyStepFailed(block.Height, ex); // marks BlockStartFailedAtHeight for those same faults (a rebuild keeps its stop)
                 ErrorLogUtility.LogError($"Block {block.Height}: the validator bond block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
             }
+            try
+            {
+                // After the bonds' step: a change point reads the bonds as this block starts.
+                VerifiedXCore.Services.ValidatorSeats.OnBlockStart(block.Height); // the seats: judged and stored at each change point
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the validator seats block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
             var txList = block.Transactions.ToList();
             var txCount = txList.Count();
             int txTreiUpdateSuccessCount = 0;
@@ -865,6 +876,7 @@ namespace VerifiedXCore.Data
                             || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT)
                         {
                             VerifiedXCore.Services.ValidatorBond.OnTransactionApplied(tx, block.Height);
+                            VerifiedXCore.Services.ValidatorSeats.OnTransactionApplied(tx, block.Height); // a sign of life, and the S3C flag
                             // A report signer's heartbeat endorses the report it signed last (BtcSignerAttendance).
                             VerifiedXCore.Bitcoin.Attestation.BtcSignerAttendance.OnHeartbeat(tx, block.Height);
                         }

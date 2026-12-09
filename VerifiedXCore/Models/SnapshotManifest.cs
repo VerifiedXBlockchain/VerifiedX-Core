@@ -42,8 +42,9 @@ namespace VerifiedXCore.Models
         /// 4: slots hold the contracts' ledger entries (Globals.VaultLedgerHeight), so a slot taken without them is retaken.
         /// 5: the reserve transaction rows are copied by stamp. Rows written by an older build carry none, so a slot that
         /// was last updated by one could miss their changes on its next cycle: every slot is retaken whole once.
+        /// 6: slots hold the validator seats and the sets taken at their change points, so a slot taken without them is retaken.
         /// </remarks>
-        public const int CurrentSchemaVersion = 5;
+        public const int CurrentSchemaVersion = 6;
         public const int SlotCount = 3;
 
         /// <summary>Wave 5 deep anchors: dedicated slots refreshed on coarse cadences (~H-100 and

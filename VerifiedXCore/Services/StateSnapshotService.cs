@@ -93,6 +93,9 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "btcpay", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Payments, DiffTracked = true },
             // Validator bonds: small, rows never deleted.
             new SnapColl { Tag = "valbond", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = ValidatorBond.Collection, DiffTracked = true },
+            // The seats and the sets taken at their change points: small, rows never deleted.
+            new SnapColl { Tag = "valseat", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = ValidatorSeats.Collection, DiffTracked = true },
+            new SnapColl { Tag = "valseatset", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = ValidatorSeats.SetsCollection, DiffTracked = true },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so
             // full-copy is required for correctness anyway; promote to diff-tracking if the pool
             // ever grows into the tens of MB.

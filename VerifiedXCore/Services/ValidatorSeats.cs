@@ -1,0 +1,291 @@
+using LiteDB;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>Where an address stands with the seats.</summary>
+    public enum SeatState
+    {
+        /// <summary>Not a seat and not waiting: never qualified, or left.</summary>
+        Out = 0,
+        /// <summary>Qualified and waiting in the join queue.</summary>
+        Queued = 1,
+        /// <summary>A seat: one of P.</summary>
+        Seat = 2,
+    }
+
+    /// <summary>An address as the seats hold it. The id is the address.</summary>
+    public sealed class ValidatorSeatRow
+    {
+        [BsonId] public string Address { get; set; } = "";
+        public SeatState State { get; set; }
+        /// <summary>The block from which its current bond's stake was aged for a seat: the order of the join queue.</summary>
+        public long AgedAtHeight { get; set; }
+        /// <summary>The change point at which it joined the queue (0 if never).</summary>
+        public long QueuedAtHeight { get; set; }
+        /// <summary>The change point at which it last became a seat (0 if never).</summary>
+        public long EnteredAtHeight { get; set; }
+        /// <summary>The last block that mined a registration or heartbeat from it.</summary>
+        public long LastSignOfLifeHeight { get; set; }
+        /// <summary>Whether its last registration or heartbeat that said so declared it an S3C validator.</summary>
+        public bool IsS3C { get; set; }
+        public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>P as taken at one change point. The id is the change point's height.</summary>
+    public sealed class SeatSetRow
+    {
+        [BsonId] public long ChangePointHeight { get; set; }
+        /// <summary>The seats, ordered by address (ordinal).</summary>
+        public List<string> Members { get; set; } = new();
+        public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>
+    /// The seats (trust model of 3 December 2026, section 4.1). A seat is an address whose validator bond has been funded
+    /// for <see cref="Globals.SeatAgeBlocks"/>, that is public (not S3C), and that has not left. P is the set of seats.
+    ///
+    /// <list type="bullet">
+    /// <item><b>Change points.</b> P changes only at fixed blocks: <see cref="Globals.SeatPopulationHeight"/> and every
+    /// <see cref="Globals.SeatChangePointBlocks"/> blocks after it. At each the set is stored, and it is the set in force
+    /// for the blocks after it up to the next (<see cref="SetInForceAt"/>).</item>
+    /// <item><b>The first P</b> is the bonds funded since <see cref="Globals.SeatAnchorHeight"/> or earlier, unexited, aged at
+    /// the start, public, with a registration or heartbeat in the <see cref="Globals.SeatSignOfLifeBlocks"/> blocks before
+    /// it. The anchor is a block already mined when the rule was published, so nobody can bond for it once it is known.</item>
+    /// <item><b>Every later seat enters through the join queue,</b> in the order its stake became aged, then by address. At
+    /// most <see cref="JoinsAt"/> enter at one change point: about 10% of N in <see cref="Globals.SeatJoinWindowBlocks"/>
+    /// blocks, and at least one.</item>
+    /// <item><b>A heartbeat does not decide who is in P.</b> A seat stays a seat whether or not its last heartbeat was mined.
+    /// What a heartbeat gives is a sign of life, which the queue asks for.</item>
+    /// <item><b>Leaving</b> is not paced here: a seat whose bond exits, or that declares S3C, is out of P at the next change
+    /// point.</item>
+    /// </list>
+    ///
+    /// Nothing reads P for a decision before <see cref="Globals.SeatRolesHeight"/>. The rows live with the other
+    /// height-stamped chain tables, so a snapshot, a rollback and a replay treat them like the bonds.
+    /// </summary>
+    public static class ValidatorSeats
+    {
+        public const string Collection = "validator_seats";
+        public const string SetsCollection = "validator_seat_sets";
+        private const string SeededMarker = "#seeded";
+
+        private static LiteDatabase Db => DbContext.DB_BtcAttest;
+        private static ILiteCollection<ValidatorSeatRow> Rows(LiteDatabase? db) => (db ?? Db).GetCollection<ValidatorSeatRow>(Collection);
+        private static ILiteCollection<SeatSetRow> Sets(LiteDatabase? db) => (db ?? Db).GetCollection<SeatSetRow>(SetsCollection);
+
+        public static void EnsureIndexes(LiteDatabase db)
+        {
+            var rows = db.GetCollection<ValidatorSeatRow>(Collection);
+            rows.EnsureIndex(x => x.State);
+            rows.EnsureIndex(x => x.LastModifiedHeight);
+            db.GetCollection<SeatSetRow>(SetsCollection).EnsureIndex(x => x.LastModifiedHeight);
+        }
+
+        /// <summary>Whether a row of these tables was written by a block above <paramref name="vfxHeight"/> (the rollback guard).</summary>
+        public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) =>
+            Rows(db).Exists(x => x.LastModifiedHeight > vfxHeight) || Sets(db).Exists(x => x.LastModifiedHeight > vfxHeight);
+
+        public static bool Active(long height) => height >= Globals.SeatPopulationHeight;
+
+        /// <summary>Whether <paramref name="height"/> is a change point.</summary>
+        public static bool IsChangePoint(long height) =>
+            Active(height) && Globals.SeatChangePointBlocks > 0 && (height - Globals.SeatPopulationHeight) % Globals.SeatChangePointBlocks == 0;
+
+        /// <summary>The last change point at or below <paramref name="height"/>; -1 below the first.</summary>
+        public static long ChangePointAtOrBelow(long height) =>
+            !Active(height) || Globals.SeatChangePointBlocks <= 0 ? -1
+            : Globals.SeatPopulationHeight + (height - Globals.SeatPopulationHeight) / Globals.SeatChangePointBlocks * Globals.SeatChangePointBlocks;
+
+        /// <summary>
+        /// How many seats may enter at one change point when P has <paramref name="n"/> seats: N divided by ten times the
+        /// most change points a join window can hold, rounded down, and at least one. So the joins inside any
+        /// <see cref="Globals.SeatJoinWindowBlocks"/> blocks are at most a tenth of N (or one a change point, for a set too
+        /// small for a tenth to be a whole seat).
+        /// </summary>
+        public static int JoinsAt(int n) => Math.Max(1, n / (10 * ChangePointsPerJoinWindow));
+
+        /// <summary>The most change points any <see cref="Globals.SeatJoinWindowBlocks"/> consecutive blocks can hold.</summary>
+        public static int ChangePointsPerJoinWindow =>
+            Globals.SeatChangePointBlocks <= 0 ? 1 : (int)Math.Max(1, (Globals.SeatJoinWindowBlocks + Globals.SeatChangePointBlocks - 1) / Globals.SeatChangePointBlocks);
+
+        public static ValidatorSeatRow? Row(string? address, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(address) || address == SeededMarker || (db == null && Db == null)) return null;
+            var row = Rows(db).FindById(address);
+            return row != null && string.Equals(row.Address, address, StringComparison.Ordinal) ? row : null;
+        }
+
+        private static void Save(ValidatorSeatRow row, LiteDatabase? db)
+        {
+            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            Rows(db).Upsert(row);
+        }
+
+        /// <summary>The set stored at the change point <paramref name="changePoint"/>, or null.</summary>
+        public static SeatSetRow? SetAt(long changePoint, LiteDatabase? db = null) =>
+            changePoint < 0 || (db == null && Db == null) ? null : Sets(db).FindById(changePoint);
+
+        /// <summary>
+        /// P in force for a block at <paramref name="height"/>: the set stored at the last change point below it. A block
+        /// is judged before it is applied, so the set taken at its own block start (if it is a change point) governs the
+        /// blocks after it, never itself. Null before the first set.
+        /// </summary>
+        public static SeatSetRow? SetInForceAt(long height, LiteDatabase? db = null) => SetAt(ChangePointAtOrBelow(height - 1), db);
+
+        /// <summary>Whether <paramref name="address"/> is a seat for a block at <paramref name="height"/>.</summary>
+        public static bool IsSeatAt(string? address, long height, LiteDatabase? db = null) =>
+            !string.IsNullOrEmpty(address) && (SetInForceAt(height, db)?.Members.BinarySearch(address, StringComparer.Ordinal) ?? -1) >= 0;
+
+        // ── Block application ───────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Before a block's transactions, after the bonds' own block step. At a change point the seats are judged and P is
+        /// stored; at the first change point the first P is seeded.
+        /// </summary>
+        public static void OnBlockStart(long height, LiteDatabase? db = null)
+        {
+            if (!IsChangePoint(height)) return;
+            // No catch: these rows are consensus state (as the bonds are). A failure fails the block's application.
+            var marker = Rows(db).FindById(SeededMarker);
+            if (marker == null)
+            {
+                if (height != Globals.SeatPopulationHeight)
+                    throw new NodeStateFaultException($"the seats start at block {Globals.SeatPopulationHeight} and this node's state has none at block {height}: it was built without them and must be rebuilt from the chain");
+                Seed(height, db);
+            }
+            Step(height, db);
+        }
+
+        /// <summary>The first P (see the class summary), and a row for every validator seen recently.</summary>
+        private static void Seed(long height, LiteDatabase? db)
+        {
+            var seen = VBTCValidatorRegistry.GetValidatorsSeenWithin(height - 1, (int)Globals.SeatSignOfLifeBlocks)
+                .Where(v => !string.IsNullOrEmpty(v.ValidatorAddress))
+                .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(v => v.LastHeartbeatBlock).First(), StringComparer.Ordinal);
+            var seated = 0;
+            foreach (var address in seen.Keys.OrderBy(a => a, StringComparer.Ordinal))
+            {
+                var v = seen[address];
+                var bond = ValidatorBond.Row(address, db);
+                var row = new ValidatorSeatRow { Address = address, LastSignOfLifeHeight = v.LastHeartbeatBlock, IsS3C = v.IsS3C };
+                if (Qualifies(bond, row, height) && bond!.FundedSinceHeight <= Globals.SeatAnchorHeight)
+                {
+                    row.State = SeatState.Seat;
+                    row.EnteredAtHeight = height;
+                    row.AgedAtHeight = AgedAt(bond);
+                    seated++;
+                }
+                Save(row, db);
+            }
+            Save(new ValidatorSeatRow { Address = SeededMarker, EnteredAtHeight = height }, db);
+            LogUtility.Log($"Seats start at block {height}: {seated} seat(s) from the bonds funded by block {Globals.SeatAnchorHeight}, out of {seen.Count} validator(s) seen in the {Globals.SeatSignOfLifeBlocks} blocks before it.", "ValidatorSeats.Seed()");
+        }
+
+        /// <summary>One change point: seats that left are out, qualified addresses queue, the queue's head enters, P is stored.</summary>
+        private static void Step(long height, LiteDatabase? db)
+        {
+            var rows = Rows(db).FindAll().Where(r => r.Address != SeededMarker).OrderBy(r => r.Address, StringComparer.Ordinal).ToList();
+            var n = rows.Count(r => r.State == SeatState.Seat);
+
+            foreach (var row in rows)
+            {
+                var bond = ValidatorBond.Row(row.Address, db);
+                switch (row.State)
+                {
+                    case SeatState.Seat:
+                    case SeatState.Queued:
+                        if (!Holds(bond, row))
+                        {
+                            row.State = SeatState.Out;
+                            Save(row, db);
+                        }
+                        break;
+                    case SeatState.Out:
+                        if (Qualifies(bond, row, height) && height - row.LastSignOfLifeHeight <= Globals.SeatSignOfLifeBlocks)
+                        {
+                            row.State = SeatState.Queued;
+                            row.QueuedAtHeight = height;
+                            row.AgedAtHeight = AgedAt(bond!);
+                            Save(row, db);
+                        }
+                        break;
+                }
+            }
+
+            foreach (var row in rows.Where(r => r.State == SeatState.Queued)
+                         .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
+                         .Take(JoinsAt(n)).ToList())
+            {
+                row.State = SeatState.Seat;
+                row.EnteredAtHeight = height;
+                Save(row, db);
+            }
+
+            var members = rows.Where(r => r.State == SeatState.Seat).Select(r => r.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, LastModifiedHeight = StateWriteContext.StampHeight });
+        }
+
+        /// <summary>A mined registration or heartbeat is a sign of life, and says whether its sender is S3C.</summary>
+        public static void OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null)
+        {
+            if (tx == null || !Active(height) || string.IsNullOrEmpty(tx.FromAddress)) return;
+            if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER && tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return;
+            var row = Row(tx.FromAddress, db) ?? new ValidatorSeatRow { Address = tx.FromAddress };
+            row.LastSignOfLifeHeight = Math.Max(row.LastSignOfLifeHeight, height);
+            var isS3C = DeclaredS3C(tx.Data, height);
+            if (isS3C.HasValue) row.IsS3C = isS3C.Value; // present only, as the registry reads it
+            Save(row, db);
+        }
+
+        /// <summary>
+        /// The IsS3C field of a registration or heartbeat mined at <paramref name="height"/>, read as consensus reads a
+        /// transaction's Data; null when it is absent or not a boolean. The registry reads such data as saying nothing, and
+        /// so does this.
+        /// </summary>
+        private static bool? DeclaredS3C(string? data, long height)
+        {
+            if (string.IsNullOrEmpty(data)) return null;
+            try { return ConsensusData.ParseObjectNoDates(data, height)["IsS3C"]?.ToObject<bool?>(); }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidCastException or FormatException or ArgumentException) { return null; }
+        }
+
+        // ── Rules ───────────────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The block from which a bond's stake is aged for a seat.</summary>
+        private static long AgedAt(ValidatorBondRow bond) => bond.FundedSinceHeight + Globals.SeatAgeBlocks;
+
+        /// <summary>A bond that still holds a seat or a place in the queue: funded, unexited, public.</summary>
+        private static bool Holds(ValidatorBondRow? bond, ValidatorSeatRow row) =>
+            bond != null && !bond.Released && bond.ExitHeight == 0 && bond.FundedSinceHeight != 0 && !row.IsS3C;
+
+        /// <summary>A bond that may take a seat at <paramref name="height"/>: as <see cref="Holds"/>, and aged.</summary>
+        private static bool Qualifies(ValidatorBondRow? bond, ValidatorSeatRow row, long height) =>
+            Holds(bond, row) && height >= AgedAt(bond!);
+
+        // ── Node start ──────────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// At node start: why these tables cannot be the ones the present settings build, or null. Past the start they must
+        /// have been seeded at it; below it they must be empty (a release with an earlier start left them).
+        /// </summary>
+        public static string? BuiltUnderOtherSettings(long tipHeight, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            if (d == null) return null;
+            var marker = Rows(d).FindById(SeededMarker);
+            if (tipHeight >= Globals.SeatPopulationHeight)
+            {
+                if (marker == null) return $"the seats start at block {Globals.SeatPopulationHeight} and this node's state (tip {tipHeight}) has none";
+                if (marker.EnteredAtHeight != Globals.SeatPopulationHeight) return $"this node's seats were started at block {marker.EnteredAtHeight}; this release starts them at {Globals.SeatPopulationHeight}";
+            }
+            else if (marker != null || Sets(d).Count() > 0)
+                return $"this node holds seats from block {marker?.EnteredAtHeight}, but this release starts them at {Globals.SeatPopulationHeight}";
+            return null;
+        }
+    }
+}
