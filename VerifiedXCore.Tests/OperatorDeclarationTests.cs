@@ -119,6 +119,41 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(f["Declarations"]!, d => d["Address"]!.Value<string>() == Unfunded.Address);
         }
 
+        /// <summary>
+        /// The operators are read before the state lock; a block applied in between has them read again at the new tip, so
+        /// the figures never pair one block's operators with another's state.
+        /// </summary>
+        [Fact]
+        public async Task ABlockAppliedDuringTheOperatorsRead_HasThemReadAgainAtTheNewTip()
+        {
+            await Start();
+            Globals.SeatPopulationHeight = H1 + 1;
+            Globals.SeatChangePointBlocks = 100;
+            DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(new SeatSetRow
+            {
+                ChangePointHeight = ValidatorSeats.ChangePointAtOrBelow(H1 + 3),
+                Members = Signers.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 4,
+            });
+            Mined(H1 + 1, Heartbeat(Signers[0], "Acme"));
+            Globals.LastBlock = new Block { Height = H1 + 2, Hash = $"op{H1 + 2}" };
+            var reads = 0;
+            SecurityFigures.AfterOperatorsReadForTests = () =>
+            {
+                if (reads++ > 0) return;
+                Mined(H1 + 3, Heartbeat(Signers[1], "Acme"));                   // a block lands while the first read waits
+                Globals.LastBlock = new Block { Height = H1 + 3, Hash = $"op{H1 + 3}" };
+            };
+            try
+            {
+                var f = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
+                Assert.Equal(2, reads);
+                Assert.Equal(H1 + 3, f["AsOfHeight"]!.Value<long>());
+                Assert.Equal(H1 + 3, f["Operators"]!["AsOfHeight"]!.Value<long>());
+                Assert.Equal(2, f["Operators"]!["Declared"]![0]!["Seats"]!.Value<int>());   // the new block's declaration is in
+            }
+            finally { SecurityFigures.AfterOperatorsReadForTests = null; }
+        }
+
         [Fact]
         public async Task BeforeTheSeatsAreKept_ThereAreNoOperatorFigures()
         {
