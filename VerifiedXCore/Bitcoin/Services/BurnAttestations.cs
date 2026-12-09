@@ -211,17 +211,40 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly TimeSpan NotYetKept = TimeSpan.FromSeconds(30);
         /// <summary>Base reads a seat makes for attestations, at most, per minute, whoever asks.</summary>
         public const int ReadsPerMinute = 120;
+        /// <summary>
+        /// The reads one asker's requests may cause per minute: an eighth of the whole, so no one asker, and no seven
+        /// together, can use up the reads every other asker's burns need.
+        /// </summary>
+        public const int ReadsPerAskerPerMinute = ReadsPerMinute / 8;
         private static readonly ConcurrentQueue<DateTime> _recentReads = new();
+        /// <summary>By asker: when its requests caused a read in the last minute. Askers are seats and casters only, so it stays small.</summary>
+        private static readonly Dictionary<string, Queue<DateTime>> _readsByAsker = new(StringComparer.Ordinal);
 
-        /// <summary>This seat's Base read of a burn, kept for a few minutes: anyone can ask a seat to sign, and each read costs two providers.</summary>
-        private static async Task<BaseBridgeService.BurnRead> ReadAsync(string burnHash, bool vfxExit)
+        /// <summary>
+        /// This seat's Base read of a burn, kept for a few minutes: each read costs two providers. A read not kept counts to
+        /// the whole budget and to <paramref name="asker"/>'s own share of it.
+        /// </summary>
+        private static async Task<BaseBridgeService.BurnRead> ReadAsync(string burnHash, bool vfxExit, string asker)
         {
             var key = $"{Hash(burnHash)}|{vfxExit}";
             if (_reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < (known.Read.NotYet ? NotYetKept : ReadKept)) return known.Read;
-            while (_recentReads.TryPeek(out var oldest) && DateTime.UtcNow - oldest > TimeSpan.FromMinutes(1)) _recentReads.TryDequeue(out _);
-            if (_recentReads.Count >= ReadsPerMinute)
-                return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made its Base reads for this minute");
-            _recentReads.Enqueue(DateTime.UtcNow);
+            lock (_readsByAsker)
+            {
+                var now = DateTime.UtcNow;
+                while (_recentReads.TryPeek(out var oldest) && now - oldest > TimeSpan.FromMinutes(1)) _recentReads.TryDequeue(out _);
+                foreach (var (who, times) in _readsByAsker.ToList())
+                {
+                    while (times.Count > 0 && now - times.Peek() > TimeSpan.FromMinutes(1)) times.Dequeue();
+                    if (times.Count == 0) _readsByAsker.Remove(who);
+                }
+                if (_recentReads.Count >= ReadsPerMinute)
+                    return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made its Base reads for this minute");
+                if (_readsByAsker.TryGetValue(asker, out var mine) && mine.Count >= ReadsPerAskerPerMinute)
+                    return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made the Base reads for this asker's requests this minute");
+                _recentReads.Enqueue(now);
+                if (mine == null) _readsByAsker[asker] = mine = new Queue<DateTime>();
+                mine.Enqueue(now);
+            }
             if (!await _reading.WaitAsync(TimeSpan.FromSeconds(10))) return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
             try
             {
@@ -233,12 +256,35 @@ namespace VerifiedXCore.Bitcoin.Services
             finally { _reading.Release(); }
         }
 
+        /// <summary>How far an ask's time may be from this node's clock, either way, in seconds.</summary>
+        public const long AskWindowSeconds = 300;
+
+        /// <summary>What an asker signs: the claim as the seats sign it, the time of the ask and the asker.</summary>
+        public static string AskMessage(Claim c, long epoch, long time, string asker) => $"BURN-ATTEST-ASK|{Message(c, epoch)}|{time}|{asker}";
+
+        /// <summary>
+        /// A request from another node (valapi SignBurnAttestation): answered only when <paramref name="asker"/> signed it with
+        /// its validator key, at a time within <see cref="AskWindowSeconds"/> of this node's clock, and is a seat of the P in
+        /// force for the next block or a caster of the committee for it (the exit's handler is one). Each asker has its own
+        /// share of this seat's Base reads. A refusal is only a refusal: nothing is banned.
+        /// </summary>
+        public static async Task<(SeatSignature? Signature, string? Refusal)> SignAskedAsync(Claim c, long epoch, string? asker, long time, string? signature)
+        {
+            if (string.IsNullOrEmpty(asker) || string.IsNullOrEmpty(signature)) return (null, "a request names its asker and carries the asker's signature");
+            if (Math.Abs(TimeUtil.GetTime() - time) > AskWindowSeconds) return (null, $"the request's time is more than {AskWindowSeconds} s from this node's clock");
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            var seat = ValidatorSeats.SetInForceAt(next)?.Members.Contains(asker) == true;
+            if (!seat && !BridgeCasterConsensus.GetCommitteeForHeight(next).Contains(asker)) return (null, "only a seat or a caster of the committee asks a seat to attest a burn");
+            if (!VerifiedXCore.Services.SignatureService.VerifySignature(asker, AskMessage(c, epoch, time, asker), signature)) return (null, "the request is not signed by its asker");
+            return await SignAsync(c, epoch, asker);
+        }
+
         /// <summary>
         /// This node's signature over <paramref name="c"/> as a seat of change point <paramref name="epoch"/>, or why not: it
         /// must be a seat of the P in force for the next block at that change point, and its own read of Base must show the
-        /// burn with exactly these fields.
+        /// burn with exactly these fields. <paramref name="asker"/> is whose share of the Base reads a read counts to.
         /// </summary>
-        public static async Task<(SeatSignature? Signature, string? Refusal)> SignAsync(Claim c, long epoch)
+        public static async Task<(SeatSignature? Signature, string? Refusal)> SignAsync(Claim c, long epoch, string asker)
         {
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             if (!Active(next)) return (null, "burn attestations start at the seats' roles height");
@@ -254,7 +300,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!BridgeBurnRefundRules.IsBurnerAddress((c.Burner ?? "").ToLowerInvariant())) return (null, "a burn attestation names the burner");
             if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return (null, "only an exit to Bitcoin names a least payout");
 
-            var read = await ReadAsync(c.BurnHash, vfxExit: c.BurnType == PoolExit);
+            var read = await ReadAsync(c.BurnHash, vfxExit: c.BurnType == PoolExit, asker);
             if (!read.Ok || read.Info == null) return (null, $"this seat's read of Base does not show the burn: {read.Reason}");
             var info = read.Info;
             if (info.AmountSats != c.AmountSats) return (null, $"Base shows {info.AmountSats} sats burned, not {c.AmountSats}");
@@ -269,16 +315,20 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── The committee collects ─────────────────────────────────────────────────────────────────
 
         /// <summary>Test hook: no Base read kept, none counted.</summary>
-        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } }
+        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); }
 
         /// <summary>Asks one seat for its signature (valapi/Validator/SignBurnAttestation). Replaced in tests.</summary>
         internal static Func<string, Claim, long, Task<SeatSignature?>> AskSeat = AskSeatAsync;
 
         private static async Task<SeatSignature?> AskSeatAsync(string seat, Claim c, long epoch)
         {
-            if (seat == Globals.ValidatorAddress) return (await SignAsync(c, epoch)).Signature;
+            var me = Globals.ValidatorAddress ?? "";
+            if (seat == me) return (await SignAsync(c, epoch, me)).Signature;
             if (!Globals.NetworkValidators.TryGetValue(seat, out var known) || string.IsNullOrEmpty(known?.IPAddress)) return null;
-            var body = JsonConvert.SerializeObject(new { Claim = c, Epoch = epoch });
+            var time = TimeUtil.GetTime();
+            var askSignature = VerifiedXCore.Services.SignatureService.ValidatorSignature(AskMessage(c, epoch, time, me));
+            if (string.IsNullOrEmpty(askSignature)) return null;
+            var body = JsonConvert.SerializeObject(new { Claim = c, Epoch = epoch, Asker = me, Time = time, Signature = askSignature });
             var text = await NodeHttp.PostForShortReplyAsync($"http://{known.IPAddress.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignBurnAttestation", body);
             if (string.IsNullOrEmpty(text)) return null;
             try
