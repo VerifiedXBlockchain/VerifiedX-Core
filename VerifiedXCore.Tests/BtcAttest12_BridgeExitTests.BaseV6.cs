@@ -124,6 +124,8 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
             using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);         // P at change point 1: three seats
             using var v6 = new V6From(1);
+            if (BlockchainData.GetBlockByHeight(1) == null)                                // the change point's block gives the seed
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 1, Hash = "change-point-1", Transactions = new List<VerifiedXCore.Models.Transaction>() });
             var me = Signers[0];
             var contract = ContractFor(nameof(FromTheV6Height_TheBaseListIsTheSeats_AndAValidatorSignsOnlyThatChange));
             using var asValidator = new AsValidator(me, contract);
@@ -134,7 +136,7 @@ namespace VerifiedXCore.Tests
 
             var target = BaseSignerSetPolicy.TargetV6(1, Tip + 1)!;
             Assert.Equal(Signers.Take(3).Select(Base).OrderBy(a => a, StringComparer.Ordinal), target);
-            var change = BaseSignerSetPolicy.ChangeTo(1, target, new[] { Base(me), Base(Signers[3]), outsider });
+            var change = BaseSignerSetPolicy.ChangeTo(1, target, new[] { Base(me), Base(Signers[3]), outsider }, BaseSignerSetPolicy.DrawSeedV6(1, 5)!);
             Assert.Equal(new[] { Base(Signers[1]), Base(Signers[2]) }.OrderBy(a => a, StringComparer.Ordinal), change.Add);
             Assert.Equal(new[] { Base(Signers[3]), outsider }.OrderBy(a => a, StringComparer.Ordinal), change.Remove);
 
@@ -144,8 +146,15 @@ namespace VerifiedXCore.Tests
             Assert.True(ok != null, why);
             Assert.Equal(VbtcbTypedData.ProposeValidatorChangeDigest(change.Add, change.Remove, 1, 5, BaseBridgeService.BaseChainId, contract), ok!.Digest);
 
-            Assert.Contains("Not the change", (await BaseValidatorSyncService.AuthorizeAsync(Req("CHANGE", change.Add.Take(1), change.Remove))).Reason);
+            // A part of the additions only at a member's request (the V6 sync's own end-to-end test covers that); anything not
+            // in the plan's order, or other removals, never.
+            Assert.Equal(BaseValidatorSyncService.PartOfTheAdditionsReason, (await BaseValidatorSyncService.AuthorizeAsync(Req("CHANGE", change.Add.Take(1), change.Remove))).Reason);
+            Assert.Contains("Not the change", (await BaseValidatorSyncService.AuthorizeAsync(Req("CHANGE", change.Add.Reverse(), change.Remove))).Reason);
+            Assert.Contains("Not the change", (await BaseValidatorSyncService.AuthorizeAsync(Req("CHANGE", change.Add, change.Remove.Take(1)))).Reason);
             Assert.Contains("CHANGE only", (await BaseValidatorSyncService.AuthorizeAsync(Req("ADD", change.Add, Array.Empty<string>()))).Reason);
+            // The removals alone, asked by a member, would leave one validator: refused, the contract would refuse it too.
+            Assert.Contains("fewer than 3 validators", (await BaseValidatorSyncService.AuthorizeAsync(
+                BaseValidatorSyncService.SignedRequest("CHANGE", Array.Empty<string>(), change.Remove.ToArray(), 1, "5"))).Reason);
 
             // A seat that sent an exit is still in P until its exit point: it stays on the Base list (the registry's active
             // list drops it at once, the seat's own key does not go away).
@@ -168,6 +177,132 @@ namespace VerifiedXCore.Tests
             });
             Assert.False(unsorted.Success);
             Assert.Contains("ascending", unsorted.Error);
+        }
+
+        /// <summary>
+        /// From the V6 height the validator in turn proposes the change to the seats with 2/3 of the validators' signatures and
+        /// each added seat's own. An added seat that does not answer is left out (each signer first asks it itself), so it
+        /// cannot hold the change back; with no added seat answering, the removals go alone. Run end to end: every node
+        /// answers through its validator API.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_AnAddedSeatThatDoesNotSign_DoesNotHoldTheChangeBack()
+        {
+            await Start();
+            if (BlockchainData.GetBlockByHeight(1) == null)
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 1, Hash = "change-point-1", Transactions = new List<VerifiedXCore.Models.Transaction>() });
+            var keys = Enumerable.Range(0, 5).Select(_ => NewKey()).ToList();
+            var at = new Dictionary<string, string>();
+            for (var i = 0; i < keys.Count; i++)
+            {
+                var v = keys[i];
+                at[$"10.0.6.{i + 1}"] = v.Address;
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+                {
+                    Height = 30 + i, Hash = $"reg{30 + i}-{Guid.NewGuid():N}",
+                    Transactions = new List<VerifiedXCore.Models.Transaction> { new()
+                    {
+                        TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = "rg" + i,
+                        Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = $"10.0.6.{i + 1}", FrostPublicKey = v.Pub, IsS3C = false }),
+                    } },
+                });
+            }
+            VBTCValidatorRegistry.InvalidateCache();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 4 * BaseValidatorSyncService.SubmitTurnBlocks; i++) await Apply(Tip + 1);
+            using var seats = new SeatsInForce(keys, rolesHeight: 1);                    // P: all five
+            using var v6 = new V6From(1);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var outsider = "0x" + new string('d', 40);
+            var onContract = new[] { Base(keys[0]), Base(keys[1]), Base(keys[2]), outsider };
+            var seed = VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(1)!;
+            var first = keys.Take(3).OrderBy(k => BaseSignerSetPolicy.RankOf(seed, Base(k)), StringComparer.Ordinal).First();
+            var contract = ContractFor(nameof(FromTheV6Height_AnAddedSeatThatDoesNotSign_DoesNotHoldTheChangeBack));
+            using var asValidator = new AsValidator(first, contract);
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(onContract, VbtcbTypedData.MessageVersionV6, 3, 5));
+            var network = new BaseSignerSetTests.ValidatorNetwork(at);
+            var sent = new List<(string Function, object[] Args)>();
+            var (priorFactory, priorSubmit, priorEta) = (Globals.HttpClientFactory, BaseValidatorSyncService.SubmitForTests, BaseValidatorSyncService.PendingChangeEtaForTests);
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, args) => { lock (sent) sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            BaseValidatorSyncService.PendingChangeEtaForTests = () => Task.FromResult<System.Numerics.BigInteger?>(0);
+            var (s3, s4) = (Base(keys[3]), Base(keys[4]));
+            string IpOf(V v) => at.Single(x => x.Value == v.Address).Key;
+            async Task<(List<string> Add, List<string> Remove, List<byte[]> Own)> Proposed()
+            {
+                sent.Clear();
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                await BaseValidatorSyncService.SyncOnceAsync();
+                System.Threading.SpinWait.SpinUntil(() => BaseSignerSetTests.ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("proposeValidatorChange", fn);
+                return ((List<string>)args[0], (List<string>)args[1], (List<byte[]>)args[4]);
+            }
+            try
+            {
+                // Everyone answers: the whole change.
+                var all = await Proposed();
+                Assert.Equal(new[] { s3, s4 }.OrderBy(a => a, StringComparer.Ordinal), all.Add);
+                Assert.Equal(new[] { outsider }, all.Remove);
+
+                // One added seat is down: the change goes without it.
+                network.Down.Add(IpOf(keys[4]));
+                var without = await Proposed();
+                Assert.Equal(new[] { s3 }, without.Add);
+                Assert.Equal(new[] { outsider }, without.Remove);
+                var digest = VbtcbTypedData.ProposeValidatorChangeDigest(new[] { s3 }, new[] { outsider }, 1, 5, BaseBridgeService.BaseChainId, contract);
+                Assert.Equal(s3, ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(Assert.Single(without.Own)), personalMessage: false)!.ToLowerInvariant());
+
+                // Neither added seat answers: the removal goes alone.
+                network.Down.Add(IpOf(keys[3]));
+                var removalOnly = await Proposed();
+                Assert.Empty(removalOnly.Add);
+                Assert.Equal(new[] { outsider }, removalOnly.Remove);
+            }
+            finally
+            {
+                Globals.HttpClientFactory = priorFactory;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.PendingChangeEtaForTests = priorEta;
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+            }
+        }
+
+        /// <summary>
+        /// A V6 change names at most MaxChangeV6 addresses, removals first, and never leaves the contract below its minimum.
+        /// </summary>
+        [Fact]
+        public void AV6Change_IsCapped_RemovalsFirst_AndNeverBelowTheMinimum()
+        {
+            string A(int i) => "0x" + i.ToString("x").PadLeft(40, '0');
+            var contract = Enumerable.Range(1, 150).Select(A).ToList();
+            var target = Enumerable.Range(1_000, 120).Select(A).ToList();
+            var change = BaseSignerSetPolicy.ChangeTo(1, target, contract, "seed");
+            Assert.Equal(BaseSignerSetPolicy.MaxChangeV6, change.Add.Count + change.Remove.Count);
+            Assert.Equal(contract.Take(100), change.Remove);                     // removals first, in address order
+            Assert.Empty(change.Add);
+
+            // All 100 replaced: removing them all first would leave none, so removals give way to additions.
+            var small = Enumerable.Range(1, 100).Select(A).ToList();
+            var whole = BaseSignerSetPolicy.ChangeTo(1, target, small, "seed");
+            Assert.Equal(BaseSignerSetPolicy.MaxChangeV6, whole.Add.Count + whole.Remove.Count);
+            Assert.True(small.Count - whole.Remove.Count + whole.Add.Count >= BaseSignerSetPolicy.MinValidators);
+
+            // A small change is whole.
+            var few = BaseSignerSetPolicy.ChangeTo(1, new[] { A(1), A(2), A(5) }, new[] { A(1), A(2), A(3), A(4) }, "seed");
+            Assert.Equal(new[] { A(5) }, few.Add);
+            Assert.Equal(new[] { A(3), A(4) }, few.Remove);
+
+            // More additions than room: the ones that fill it are drawn by the seed, so another proposal (another nonce)
+            // draws others, and seats that never sign do not keep the places. Each draw is in address order.
+            var many = Enumerable.Range(2_000, 300).Select(A).ToList();
+            var drawA = BaseSignerSetPolicy.ChangeTo(1, many, small.Take(3), "seed|5");
+            var drawB = BaseSignerSetPolicy.ChangeTo(1, many, small.Take(3), "seed|6");
+            Assert.Equal(BaseSignerSetPolicy.MaxChangeV6 - 3, drawA.Add.Count);
+            Assert.Equal(drawA.Add.OrderBy(a => a, StringComparer.Ordinal), drawA.Add);
+            Assert.NotEqual(drawA.Add, drawB.Add);
+            Assert.Equal(drawA.Add, BaseSignerSetPolicy.ChangeTo(1, many, small.Take(3), "seed|5").Add);
         }
 
         /// <summary>

@@ -382,7 +382,7 @@ namespace VerifiedXCore.Tests
             // The newcomers answer at their registered addresses; the one the part leaves out is down to start with.
             var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
                 .Concat(new[] { seed4, seed5 }.Select((v, i) => (v, ip: $"10.0.1.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
-            var network = new ValidatorNetwork(at);
+            var network = Net(at);
             var leftOutIp = at.Single(kv => kv.Value.Base == adds[0]).Key;
             network.Down.Add(leftOutIp);
             var priorFactory = Globals.HttpClientFactory;
@@ -486,11 +486,16 @@ namespace VerifiedXCore.Tests
 
         // ── Who sends it ────────────────────────────────────────────────────────────────────────────────────
 
-        /// <summary>Routes each request to the validator API as the node at that IP answers it; unreachable IPs fail.</summary>
-        private sealed class ValidatorNetwork : System.Net.Http.IHttpClientFactory
+        private static ValidatorNetwork Net(Dictionary<string, V> at) => new(ip => at.TryGetValue(ip, out var v) ? v.Address : null);   // read live: a test may seat a node later
+
+        /// <summary>
+        /// Routes each request to the validator API as the node at that IP answers it (by its VFX address, whose key this
+        /// process holds); unreachable IPs fail. Used by the V6 tests too.
+        /// </summary>
+        internal sealed class ValidatorNetwork : System.Net.Http.IHttpClientFactory
         {
             private readonly TestServer _server = new(new WebHostBuilder().UseStartup<StartupP2PCaster>()) { PreserveExecutionContext = true }; // a node that asks another while answering is known to be answering
-            private readonly Dictionary<string, V> _at;
+            private readonly Func<string, string?> _addressAt;
             public readonly HashSet<string> Down = new();
             /// <summary>By IP: nodes that take a request and never answer it.</summary>
             public readonly HashSet<string> Silent = new();
@@ -507,7 +512,8 @@ namespace VerifiedXCore.Tests
             public static int Answering => System.Threading.Volatile.Read(ref _answeringCount);
             /// <summary>By IP: the form (VbtcbSignatureForms) the node there hands its signatures back in.</summary>
             public readonly Dictionary<string, string> Reencode = new();
-            public ValidatorNetwork(Dictionary<string, V> at) => _at = at;
+            public ValidatorNetwork(Dictionary<string, string> at) : this(ip => at.TryGetValue(ip, out var a) ? a : null) { }
+            public ValidatorNetwork(Func<string, string?> addressAt) => _addressAt = addressAt;
             public System.Net.Http.HttpClient CreateClient(string name) => new(new Router(this));
             private sealed class Router : System.Net.Http.HttpMessageHandler
             {
@@ -516,7 +522,7 @@ namespace VerifiedXCore.Tests
                 protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken ct)
                 {
                     var ip = request.RequestUri!.Host;
-                    if (_net.Down.Contains(ip) || !_net._at.TryGetValue(ip, out var v)) throw new System.Net.Http.HttpRequestException("unreachable");
+                    if (_net.Down.Contains(ip) || _net._addressAt(ip) is not { } address) throw new System.Net.Http.HttpRequestException("unreachable");
                     if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
                     var body = await request.Content!.ReadAsStringAsync(ct);
                     var turn = _answering.Value ? _net._oneAskedWhileAnswering : _net._oneAnswering;
@@ -524,7 +530,7 @@ namespace VerifiedXCore.Tests
                     _answering.Value = true;
                     System.Threading.Interlocked.Increment(ref _answeringCount);
                     var caller = Globals.ValidatorAddress;
-                    Globals.ValidatorAddress = v.Address;                         // the node at that IP answers
+                    Globals.ValidatorAddress = address;                           // the node at that IP answers
                     try
                     {
                         var ctx = await _net._server.SendAsync(c =>
@@ -557,7 +563,7 @@ namespace VerifiedXCore.Tests
         public async Task TheValidatorInTurn_SendsTheRemovalThenTheAddition_WithEachValidatorsOwnSignature()
         {
             var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, i)).ToDictionary(x => $"10.0.0.{x.i + 1}", x => x.v);
-            var network = new ValidatorNetwork(at);
+            var network = Net(at);
             var sent = new List<(string Function, object[] Args)>();
             var priorFactory = Globals.HttpClientFactory;
             Globals.HttpClientFactory = network;
@@ -636,7 +642,7 @@ namespace VerifiedXCore.Tests
 
             var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
                 .Concat(casters.Select((c, i) => (v: c, ip: $"10.0.5.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
-            var network = new ValidatorNetwork(at);
+            var network = Net(at);
             var sent = new List<(string Function, object[] Args)>();
             var priorFactory = Globals.HttpClientFactory;
             Globals.HttpClientFactory = network;
@@ -716,7 +722,7 @@ namespace VerifiedXCore.Tests
             });
             var at = validators.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).Concat(c.Select((k, i) => (v: k, ip: $"10.0.4.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
             var priorFactory = Globals.HttpClientFactory;
-            Globals.HttpClientFactory = new ValidatorNetwork(at);
+            Globals.HttpClientFactory = Net(at);
             var sent = new List<(string Function, object[] Args)>();
             BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
             Globals.LastBlock = new Block { Height = boundary + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
@@ -769,7 +775,7 @@ namespace VerifiedXCore.Tests
 
             var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
                 .Concat(casters.Select((c, i) => (v: c, ip: $"10.0.5.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
-            var network = new ValidatorNetwork(at);
+            var network = Net(at);
             network.Silent.Add("10.0.5.1");                                        // the first caster in the contract's order
             var sent = new List<(string Function, object[] Args)>();
             var priorFactory = Globals.HttpClientFactory;
@@ -995,7 +1001,7 @@ namespace VerifiedXCore.Tests
             var at = validators.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).Concat(c.Select((k, i) => (v: k, ip: $"10.0.5.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
             var priorFactory = Globals.HttpClientFactory;
             var priorGate = Globals.BaseCasterCatchUpHeight;
-            Globals.HttpClientFactory = new ValidatorNetwork(at);
+            Globals.HttpClientFactory = Net(at);
             var sent = new List<(string Function, object[] Args)>();
             BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
             Globals.LastBlock = new Block { Height = boundary + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
@@ -1136,7 +1142,7 @@ namespace VerifiedXCore.Tests
             var at = validators.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).Concat(c.Select((k, i) => (v: k, ip: $"10.0.7.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
             var priorFactory = Globals.HttpClientFactory;
             var priorGate = Globals.BaseCasterCatchUpHeight;
-            Globals.HttpClientFactory = new ValidatorNetwork(at);
+            Globals.HttpClientFactory = Net(at);
             var sent = new List<(string Function, object[] Args)>();
             BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
             Globals.LastBlock = new Block { Height = boundary + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
@@ -1179,7 +1185,7 @@ namespace VerifiedXCore.Tests
             var validators = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded, s1, s2 };   // 8: two may leave an epoch
             var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).ToDictionary(x => x.ip, x => x.v);
             var priorFactory = Globals.HttpClientFactory;
-            Globals.HttpClientFactory = new ValidatorNetwork(at);
+            Globals.HttpClientFactory = Net(at);
             var sent = new List<(string Function, object[] Args)>();
             BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
             Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
@@ -1244,7 +1250,7 @@ namespace VerifiedXCore.Tests
 
             var at = validators.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).Concat(c.Take(4).Select((k, i) => (v: k, ip: $"10.0.4.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
             var priorFactory = Globals.HttpClientFactory;
-            Globals.HttpClientFactory = new ValidatorNetwork(at);                      // c[4] cannot be reached
+            Globals.HttpClientFactory = Net(at);                      // c[4] cannot be reached
             var sent = new List<(string Function, object[] Args)>();
             BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
             Globals.LastBlock = new Block { Height = boundary + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
@@ -1312,7 +1318,7 @@ namespace VerifiedXCore.Tests
 
             var seated = new[] { _me, _seed2, _seed3, seed4, seed5 };
             var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded, seed4, seed5 }.Select((v, i) => (v, i)).ToDictionary(x => $"10.0.0.{x.i + 1}", x => x.v);
-            var network = new ValidatorNetwork(at);
+            var network = Net(at);
             var sent = new List<(string Function, object[] Args)>();
             var priorFactory = Globals.HttpClientFactory;
             Globals.HttpClientFactory = network;
@@ -1390,7 +1396,7 @@ namespace VerifiedXCore.Tests
             });
 
             var at = validators.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).Concat(c.Select((k, i) => (v: k, ip: $"10.0.4.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
-            var network = new ValidatorNetwork(at);
+            var network = Net(at);
             network.Reencode["10.0.4.5"] = form;                                  // c[4] answers, in a form the contract does not count
             var priorFactory = Globals.HttpClientFactory;
             Globals.HttpClientFactory = network;
@@ -1446,7 +1452,7 @@ namespace VerifiedXCore.Tests
             var validators = new[] { _me, _seed2, _seed3 };
             var at = validators.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).Concat(casters.Select((k, i) => (v: k, ip: $"10.0.5.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
             var priorFactory = Globals.HttpClientFactory;
-            var network = new ValidatorNetwork(at);
+            var network = Net(at);
             Globals.HttpClientFactory = network;
             var sent = new List<(string Function, object[] Args)>();
             BaseValidatorSyncService.SubmitForTests = (f, a) => { sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
@@ -1634,7 +1640,7 @@ namespace VerifiedXCore.Tests
             // vetoed for (and not signed for above); one last seen before the removal rule's window, or without the
             // balance, is left to be removed.
             var priorFactory = Globals.HttpClientFactory;
-            Globals.HttpClientFactory = new ValidatorNetwork(members.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).ToDictionary(x => x.ip, x => x.v));
+            Globals.HttpClientFactory = Net(members.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).ToDictionary(x => x.ip, x => x.v));
             var sent = new List<string>();
             BaseValidatorSyncService.SubmitForTests = (f, _) => { sent.Add(f); return Task.FromResult<string?>("0xtx"); };
             var t0 = DateTime.UtcNow;
@@ -1691,7 +1697,7 @@ namespace VerifiedXCore.Tests
                 Members = new[] { t._me, t._seed2, t._seed3 };
                 OnContract = Members.Append(t._new1).ToArray();
                 Targets = new[] { t._new1.Base };
-                Globals.HttpClientFactory = new ValidatorNetwork(OnContract.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).ToDictionary(x => x.ip, x => x.v));
+                Globals.HttpClientFactory = Net(OnContract.Select((v, i) => (v, ip: $"10.0.0.{i + 1}")).ToDictionary(x => x.ip, x => x.v));
                 BaseValidatorSyncService.SubmitForTests = (f, _) => { _sent.Add(f); return Task.FromResult<string?>("0xtx"); };
                 BaseRemovalProposal.ForgetForTests();
                 BaseRemovalProposal.AttemptForTests = pending =>
