@@ -1357,6 +1357,56 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// Evidence recorded against validators (TM-S3): for each, the kind (two attestations at one height, or two
+        /// election records for one rung), the older message's height, the transaction and the evidence itself, which
+        /// anyone can check again. Chain state only. With <paramref name="address"/>, that validator's alone.
+        /// </summary>
+        [HttpGet]
+        [Route("GetEvidence")]
+        public ActionResult<string> GetEvidence([FromQuery] string? address = null)
+        {
+            var rows = string.IsNullOrEmpty(address)
+                ? SlashingEvidence.AllRows()
+                : (SlashingEvidence.Row(address) is { } row ? new List<ValidatorEvidenceRow> { row } : new List<ValidatorEvidenceRow>());
+            return Ok(JsonConvert.SerializeObject(new { Success = true, Evidence = rows }));
+        }
+
+        /// <summary>
+        /// LOCALHOST ONLY: sends evidence that one validator key signed two conflicting messages (TM-S3), from an account
+        /// of this node's wallet, with the normal fee. The body is { FromAddress, Evidence }: the Kind, the Signer and the
+        /// two messages, as <see cref="SlashingEvidence"/> reads them. The same rules hold for a pre-signed transaction
+        /// sent to TXV1/SendRawTransaction.
+        /// </summary>
+        [HttpPost]
+        [OperatorRoute]
+        [Route("SubmitEvidence")]
+        public async Task<ActionResult<string>> SubmitEvidence([FromBody] Newtonsoft.Json.Linq.JObject? body)
+        {
+            try
+            {
+                var from = body?["FromAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["FromAddress"] : null;
+                if (string.IsNullOrEmpty(from) || body?["Evidence"] is not Newtonsoft.Json.Linq.JObject evidence)
+                    return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "The body needs FromAddress and Evidence." }));
+                var account = AccountData.GetSingleAccount(from);
+                var key = account?.GetPrivKey;
+                if (account == null || key == null)
+                    return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = $"No key for {from} in this node's wallet." }));
+                var tx = SlashingEvidence.BuildTransaction(from, evidence);
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, key, account.PublicKey);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                if (!ok)
+                    return Ok(JsonConvert.SerializeObject(new { Success = false, Message = why }));
+                if (await TransactionData.SubmitOwnTransaction(tx, from, tx.Fee + tx.Amount) is { } notSent)
+                    return Ok(JsonConvert.SerializeObject(new { Success = false, Message = notSent }));
+                return Ok(JsonConvert.SerializeObject(new { Success = true, Hash = tx.Hash }));
+            }
+            catch (Exception ex)
+            {
+                return Ok(JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }));
+            }
+        }
+
+        /// <summary>
         /// Operator maintenance, LOCALHOST ONLY: wipes the caster membership record chain and
         /// returns the node to the legacy era (cert enforcement disarmed). For disaster recovery
         /// when the stored chain has diverged from the live network — e.g. seeds holding a
