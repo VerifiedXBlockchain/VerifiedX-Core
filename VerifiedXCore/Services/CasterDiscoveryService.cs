@@ -316,13 +316,16 @@ namespace VerifiedXCore.Services
                 foreach (var member in seatHead?.Casters ?? new List<CasterInfo>())
                     currentCasterAddresses.Add(member.Address);
 
+                // From the seats' roles height a caster candidate is a seat in force at the next block (ValidatorSeats).
+                var seatHeight = (Globals.LastBlock?.Height ?? 0) + 1;
                 var candidates = validators
                     .Where(v => !string.IsNullOrEmpty(v.Address)
                              && !string.IsNullOrEmpty(v.IPAddress)
                              && !string.IsNullOrEmpty(v.PublicKey)
                              && !currentCasterAddresses.Contains(v.Address)
                              && v.CheckFailCount < 10
-                             && v.IsFullyTrusted)
+                             && v.IsFullyTrusted
+                             && (seatHeight < Globals.SeatRolesHeight || ValidatorSeats.IsSeatAt(v.Address, seatHeight)))
                     .ToList();
 
                 // Emit per-validator filter diagnostics so it's obvious why a validator isn't in the candidate pool.
@@ -1761,6 +1764,9 @@ namespace VerifiedXCore.Services
         {
             if (added == null || string.IsNullOrEmpty(added.Address))
                 return "no added caster";
+            // From the seats' roles height a caster must be a seat: a record that seats anyone else is not signed.
+            if (currentHeight + 1 >= Globals.SeatRolesHeight && !ValidatorSeats.IsSeatAt(added.Address, currentHeight + 1))
+                return "candidate is not a validator seat";
             if (!Globals.NetworkValidators.TryGetValue(added.Address, out var validator) || validator == null)
                 return "candidate not in NetworkValidators";
             string? keyAddress = null;
@@ -1803,6 +1809,14 @@ namespace VerifiedXCore.Services
                 if (!Globals.NetworkValidators.TryGetValue(proposal.CandidateAddress, out var validator))
                 {
                     response.Reason = "Candidate not in NetworkValidators";
+                    return response;
+                }
+
+                // Seat gate: from the seats' roles height a caster must be a seat in force at the next block.
+                var seatHeight = (Globals.LastBlock?.Height ?? 0) + 1;
+                if (seatHeight >= Globals.SeatRolesHeight && !ValidatorSeats.IsSeatAt(proposal.CandidateAddress, seatHeight))
+                {
+                    response.Reason = "Candidate is not a validator seat";
                     return response;
                 }
 

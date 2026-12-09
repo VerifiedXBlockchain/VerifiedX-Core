@@ -363,8 +363,15 @@ namespace VerifiedXCore.Services
         internal static HashSet<string>? ElectorSupersetAt(long anchor)
         {
             if (anchor < 0 || (Globals.LastBlock?.Height ?? -1) < anchor || string.IsNullOrEmpty(VrfSeed.BlockHashAt(anchor))) return null;
-            return ActiveAtAnchor(anchor).Where(v => !string.IsNullOrEmpty(v.ValidatorAddress) && v.RegistrationBlockHeight < anchor)
+            var superset = ActiveAtAnchor(anchor).Where(v => !string.IsNullOrEmpty(v.ValidatorAddress) && v.RegistrationBlockHeight < anchor)
                 .Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+            // From the seats' roles height an elector is a seat in force at the bond height, which lies between the anchor and
+            // this node's tip: every seat of every set taken over that span may sign.
+            var tip = Globals.LastBlock?.Height ?? -1;
+            for (var cp = ValidatorSeats.ChangePointAtOrBelow(anchor); cp >= 0 && cp <= tip && Globals.SeatChangePointBlocks > 0; cp += Globals.SeatChangePointBlocks)
+                if (cp + Globals.SeatChangePointBlocks >= Globals.SeatRolesHeight) // the set taken at cp is in force up to cp + the interval
+                    superset.UnionWith(ValidatorSeats.SetAt(cp)?.Members ?? new List<string>());
+            return superset;
         }
 
         private sealed record CachedEpoch(string Key, long At, ElectionEpoch Epoch);
@@ -395,13 +402,31 @@ namespace VerifiedXCore.Services
             var latest = VrfSeed.ActiveAt(bondHeight).Where(v => !string.IsNullOrEmpty(v.ValidatorAddress))
                 .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             var electors = new Dictionary<string, VBTCValidator>(StringComparer.Ordinal);
-            foreach (var v in ActiveAtAnchor(anchor))
+            if (bondHeight >= Globals.SeatRolesHeight)
             {
-                if (string.IsNullOrEmpty(v.ValidatorAddress) || v.RegistrationBlockHeight >= anchor || excluded.Contains(v.ValidatorAddress))
-                    continue;
-                if (!ElectorEligible(v.ValidatorAddress, bondHeight))
-                    continue;
-                electors[v.ValidatorAddress] = latest.TryGetValue(v.ValidatorAddress, out var current) && !string.IsNullOrEmpty(current.IPAddress) ? current : v;
+                // From the seats' roles height the electors are the seats in force at the bond height, less the committee:
+                // bonded, aged 30 days, public, and not decided by whose heartbeats were mined. A seat's IP and key come
+                // from the registry where it has them; one with none can still ratify, and is never ranked as a candidate.
+                var atAnchor = ActiveAtAnchor(anchor).Where(v => !string.IsNullOrEmpty(v.ValidatorAddress))
+                    .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+                foreach (var seat in ValidatorSeats.SetInForceAt(bondHeight)?.Members ?? new List<string>())
+                {
+                    if (excluded.Contains(seat)) continue;
+                    electors[seat] = latest.TryGetValue(seat, out var current) && !string.IsNullOrEmpty(current.IPAddress) ? current
+                        : atAnchor.TryGetValue(seat, out var then) ? then
+                        : new VBTCValidator { ValidatorAddress = seat, IPAddress = "" };
+                }
+            }
+            else
+            {
+                foreach (var v in ActiveAtAnchor(anchor))
+                {
+                    if (string.IsNullOrEmpty(v.ValidatorAddress) || v.RegistrationBlockHeight >= anchor || excluded.Contains(v.ValidatorAddress))
+                        continue;
+                    if (!ElectorEligible(v.ValidatorAddress, bondHeight))
+                        continue;
+                    electors[v.ValidatorAddress] = latest.TryGetValue(v.ValidatorAddress, out var current) && !string.IsNullOrEmpty(current.IPAddress) ? current : v;
+                }
             }
             var epoch = new ElectionEpoch
             {
