@@ -510,6 +510,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Stands in for the Base transaction in tests: function name and arguments in, transaction hash out.</summary>
         internal static Func<string, object[], Task<string?>>? SubmitForTests;
 
+        /// <summary>Stands in for the Base block a test's transaction landed in (<see cref="SubmitForTests"/>); none: not known.</summary>
+        internal static Func<string, long?>? SubmittedBlockForTests;
+
         /// <summary>
         /// Background: the contract's members veto a pending removal that names a live member, and once an epoch bring its
         /// casters and validators in step with VFX.
@@ -965,7 +968,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var now = TimeUtil.GetTime();
             if (RemovalStands(pending, now))
             {
-                if (pending.VfxBlockHeight is { } proposedAt) EjectedProposalSeen(pending.Validators, proposedAt);
+                // Gone only from a finalized block past the newest one it was read pending at.
+                if (pending.VfxBlockHeight is { } proposedAt) EjectedProposalSeen(pending.Validators, proposedAt, pending.ReadAtBaseBlocks?.Highest + 1);
                 var ofEjectedOnly = pending.Validators.Count > 0 && pending.Validators.All(v => ejected.ContainsKey((v ?? "").Trim().ToLowerInvariant()));
                 if (!ofEjectedOnly || now < pending.Eta) return;
                 var dueSeed = pending.Eta.ToString();
@@ -986,7 +990,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(seed)) return;
             var turn = members.OrderBy(m => BaseSignerSetPolicy.RankOf(seed, m), StringComparer.Ordinal).ToList().IndexOf(myBase);
             if (tip < height + BaseSignerSetPolicy.EjectionRemovalDepth + (long)turn * SubmitTurnBlocks) return;
-            if (!EjectedRemovalMayBeProposed(names, height, tip)) return;
+            if (!EjectedRemovalMayBeProposed(names, height, tip, pending.ReadAtBaseBlocks?.Lowest)) return;
 
             var nonce = view.AdminNonce.ToString();
             var ipOf = AddressesOf(view, height, tip);
@@ -1008,11 +1012,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
             }
             LogUtility.Log($"[BaseValidatorSync] Proposing the removal of {names.Length} seat(s) ejected by block {height}.", "BaseValidatorSyncService");
-            if (await SubmitAsync("proposeRemoval", new object[]
+            var (proposed, landedIn) = await SubmitPlacedAsync("proposeRemoval", new object[]
             {
                 names.ToList(), new System.Numerics.BigInteger(height), BaseMintV6.InSignerOrder(sigs).Select(HexBytes).ToList(),
-            }, BaseBridgeService.CONTRACT_ABI_V6))
-                EjectedProposalSeen(names, height);
+            }, BaseBridgeService.CONTRACT_ABI_V6);
+            if (proposed) EjectedProposalSeen(names, height, landedIn);
         }
 
         // ── Proposing an ejected seats' removal again ─────────────────────────────────────────────────────────────
@@ -1025,15 +1029,27 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// How long after this node last saw a removal of ejected seats (sent it, or read it pending) its absence is not yet
-        /// taken as a veto: the contract is read at the providers' finalized blocks, which trail the one it landed in.
+        /// taken as a veto, whatever block it is read at. Time alone does not decide it: the contract is read at the
+        /// providers' finalized blocks, which trail the newest one by however long Base takes to finalize (21 to 22 minutes
+        /// on Base Sepolia, December 2026), so the absence also has to be read at a finalized block at or past the one the
+        /// removal landed in, or past the newest one it was read pending at.
         /// </summary>
         public static readonly TimeSpan EjectedProposalVisibleWait = TimeSpan.FromMinutes(30);
+
+        /// <summary>
+        /// How long the absence of a removal this node sent is not taken as a veto when its block is not known (no receipt
+        /// came while it waited for one, and it was not read pending since): about four times the finality lag measured on
+        /// Base Sepolia. A transaction still unmined this long after it was sent is taken as dropped.
+        /// </summary>
+        public static readonly TimeSpan EjectedProposalUnplacedWait = TimeSpan.FromMinutes(90);
 
         private const int EjectedAttemptsKept = 256;
 
         private sealed class EjectedAttempt
         {
             public DateTime? LastSeen;
+            /// <summary>The lowest finalized Base block an absence counts at: where it landed, or one past where it was last read pending; null: not known.</summary>
+            public long? GoneFromBlock;
             public int GoneUncarried;
             public DateTime NotBefore;
             public long Height;
@@ -1046,11 +1062,20 @@ namespace VerifiedXCore.Bitcoin.Services
         private static string EjectedAttemptKey(IEnumerable<string> names, System.Numerics.BigInteger height) =>
             $"{BaseBridgeService.ContractAddress}|{height}|" + string.Join(",", names.Select(n => (n ?? "").Trim().ToLowerInvariant()).OrderBy(n => n, StringComparer.Ordinal));
 
-        /// <summary>A removal of these seats at this height was sent by this node or read pending on the contract.</summary>
-        private static void EjectedProposalSeen(IEnumerable<string> names, System.Numerics.BigInteger height)
+        /// <summary>
+        /// A removal of these seats at this height was sent by this node or read pending on the contract. Its absence counts
+        /// only when read at a finalized Base block at or past <paramref name="goneFromBlock"/>: the block it landed in, or
+        /// one past the block it was read pending at; null when that is not known (this node sent it and saw no receipt).
+        /// </summary>
+        private static void EjectedProposalSeen(IEnumerable<string> names, System.Numerics.BigInteger height, long? goneFromBlock)
         {
             var attempt = _ejectedAttempts.GetOrAdd(EjectedAttemptKey(names, height), _ => new EjectedAttempt { Height = (long)height });
-            lock (attempt) attempt.LastSeen = Clock();
+            lock (attempt)
+            {
+                attempt.LastSeen = Clock();
+                // A send whose block is not known may land later than any block seen so far; a sighting never lowers one.
+                attempt.GoneFromBlock = goneFromBlock is { } from ? Math.Max(from, attempt.GoneFromBlock ?? from) : null;
+            }
             if (_ejectedAttempts.Count > EjectedAttemptsKept)
                 foreach (var old in _ejectedAttempts.ToArray().OrderBy(e => e.Value.Height).Take(_ejectedAttempts.Count - EjectedAttemptsKept))
                     _ejectedAttempts.TryRemove(old.Key, out _);
@@ -1058,10 +1083,15 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Whether this node may propose the removal of <paramref name="names"/> at <paramref name="height"/> now, while no
-        /// removal stands: always the first time; after one went away without being carried out, once the wait (doubling
-        /// with each) has passed, and never once a change point above the ejection has passed (it removes the seats).
+        /// removal stands (as read at the finalized Base block <paramref name="absentAtBlock"/>, the lowest the agreeing
+        /// providers read at): always the first time; after one went away without being carried out, once the wait
+        /// (doubling with each) has passed, and never once a change point above the ejection has passed (it removes the
+        /// seats). One this node saw is taken as gone only once <see cref="EjectedProposalVisibleWait"/> has passed and it
+        /// is absent at a finalized block at or past the one it landed in or was last read pending at; while that block is
+        /// not known, once <see cref="EjectedProposalUnplacedWait"/> has passed. A removal still on its way to finality is
+        /// never counted as vetoed, however long Base takes to finalize it.
         /// </summary>
-        internal static bool EjectedRemovalMayBeProposed(IReadOnlyList<string> names, long height, long tip)
+        internal static bool EjectedRemovalMayBeProposed(IReadOnlyList<string> names, long height, long tip, long? absentAtBlock)
         {
             if (!_ejectedAttempts.TryGetValue(EjectedAttemptKey(names, height), out var attempt)) return true;
             var now = Clock();
@@ -1070,7 +1100,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (attempt.LastSeen is { } seen)
                 {
                     if (now - seen < EjectedProposalVisibleWait) return false;
+                    if (attempt.GoneFromBlock is { } goneFrom ? absentAtBlock is not { } at || at < goneFrom : now - seen < EjectedProposalUnplacedWait)
+                        return false;
                     attempt.LastSeen = null;
+                    attempt.GoneFromBlock = null;
                     attempt.GoneUncarried++;
                     attempt.NotBefore = now + EjectedRetryFirstWait * Math.Pow(2, Math.Min(attempt.GoneUncarried - 1, 10));
                     LogUtility.Log($"[BaseValidatorSync] The removal of {names.Count} seat(s) ejected by block {height} went away without being carried out ({attempt.GoneUncarried} time(s)); proposing it again from {attempt.NotBefore:u} unless a change point removes them first.", "BaseValidatorSyncService");
@@ -1189,14 +1222,25 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>Sends the change from this validator's Base address (it pays the gas); a send the contract would refuse stops at the estimate.</summary>
         /// <summary>Sends one contract call from this validator's Base address. False when nothing was sent, or it reverted.</summary>
-        private static async Task<bool> SubmitAsync(string function, object[] args, string? abi = null)
+        private static async Task<bool> SubmitAsync(string function, object[] args, string? abi = null) =>
+            (await SubmitPlacedAsync(function, args, abi)).Sent;
+
+        /// <summary>
+        /// <see cref="SubmitAsync"/>, and the Base block the transaction landed in: null when its receipt did not come
+        /// within <see cref="ReceiptWait"/>.
+        /// </summary>
+        private static async Task<(bool Sent, long? Block)> SubmitPlacedAsync(string function, object[] args, string? abi = null)
         {
             string? txHash;
-            if (SubmitForTests != null) txHash = await SubmitForTests(function, args);
+            if (SubmitForTests != null)
+            {
+                txHash = await SubmitForTests(function, args);
+                if (!string.IsNullOrEmpty(txHash) && SubmittedBlockForTests?.Invoke(function) is { } landedIn) return (true, landedIn);
+            }
             else
             {
                 var account = AccountData.GetSingleAccount(Globals.ValidatorAddress);
-                if (account == null) return false;
+                if (account == null) return (false, null);
                 var privHex = account.GetKey;
                 if (privHex.Length % 2 != 0) privHex = "0" + privHex;
                 var ethAccount = new Nethereum.Web3.Accounts.Account(new Nethereum.Signer.EthECKey(HexByteUtility.HexToByte(privHex), true), BaseBridgeService.BaseChainId);
@@ -1204,7 +1248,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!ethOk || eth <= 0)
                 {
                     LogUtility.Log($"[BaseValidatorSync] {function}: this validator's Base address {ethAccount.Address} has no ETH for gas; the next validator in turn sends it.", "BaseValidatorSyncService");
-                    return false;
+                    return (false, null);
                 }
                 var web3 = await BaseRpc.SenderAsync(ethAccount);
                 var fn = web3.Eth.GetContract(abi ?? ValidatorSetAbi, BaseBridgeService.ContractAddress).GetFunction(function);
@@ -1215,11 +1259,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (receipt != null)
                 {
                     LogUtility.Log($"[BaseValidatorSync] {function} {txHash} {(receipt.Status?.Value == 1 ? "confirmed" : "reverted")} in Base block {receipt.BlockNumber?.Value}", "BaseValidatorSyncService");
-                    return receipt.Status?.Value == 1;
+                    return (receipt.Status?.Value == 1, receipt.BlockNumber?.Value is { } block ? (long)block : null);
                 }
             }
             LogUtility.Log($"[BaseValidatorSync] Sent {function}: {txHash}", "BaseValidatorSyncService");
-            return !string.IsNullOrEmpty(txHash);
+            return (!string.IsNullOrEmpty(txHash), null);
         }
 
         internal static readonly TimeSpan ReceiptPollEvery = TimeSpan.FromSeconds(3);

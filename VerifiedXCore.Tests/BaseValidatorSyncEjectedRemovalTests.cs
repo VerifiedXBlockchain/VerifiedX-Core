@@ -48,6 +48,12 @@ namespace VerifiedXCore.Tests
         private BaseBridgeService.PendingRemoval _pending = new(Array.Empty<string>(), Array.Empty<string>(), 0);
         private BaseValidatorSyncService.PendingChangeV6 _change = new(Array.Empty<string>(), Array.Empty<string>(), 0);
         private string[] _onContract;
+        /// <summary>Base's newest block: each read of the contract and each transaction sent moves it on by one.</summary>
+        private long _baseHead = 5_000_000;
+        /// <summary>How many blocks the providers' finalized block trails Base's newest (0: what lands is final at once).</summary>
+        private long _finalityLag;
+        /// <summary>Whether a transaction sent here has a receipt that says which block it landed in.</summary>
+        private bool _receiptBlockKnown = true;
 
         public BaseValidatorSyncEjectedRemovalTests()
         {
@@ -89,8 +95,13 @@ namespace VerifiedXCore.Tests
             _onContract = _v.Select(v => v.Base).ToArray();
             BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
                 new BaseBridgeService.SignerView(_onContract, VbtcbTypedData.MessageVersionV6, 4, Nonce));
-            BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(_pending);
+            BaseBridgeService.ReadPendingRemovalForTests = () =>
+            {
+                var finalized = System.Threading.Interlocked.Increment(ref _baseHead) - _finalityLag;
+                return Task.FromResult<BaseBridgeService.PendingRemoval?>(_pending with { ReadAtBaseBlocks = (finalized, finalized) });
+            };
             BaseValidatorSyncService.SubmitForTests = (f, args) => { lock (_sent) _sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            BaseValidatorSyncService.SubmittedBlockForTests = _ => _receiptBlockKnown ? System.Threading.Interlocked.Increment(ref _baseHead) : null;
             BaseValidatorSyncService.PendingChangeEtaForTests = () => Task.FromResult<System.Numerics.BigInteger?>(0);
             BaseValidatorSyncService.PendingChangeForTests = () => Task.FromResult<BaseValidatorSyncService.PendingChangeV6?>(_change);
             BaseSignerSetPolicy.HasValidV2Certificate = b => _certified.Contains(b.Height);
@@ -112,6 +123,7 @@ namespace VerifiedXCore.Tests
             BaseBridgeService.ReadSignerViewForTests = null;
             BaseBridgeService.ReadPendingRemovalForTests = null;
             BaseValidatorSyncService.SubmitForTests = null;
+            BaseValidatorSyncService.SubmittedBlockForTests = null;
             BaseValidatorSyncService.PendingChangeEtaForTests = null;
             BaseValidatorSyncService.PendingChangeForTests = null;
             BaseValidatorSyncService.SignerViewCache = null;
@@ -503,6 +515,88 @@ namespace VerifiedXCore.Tests
             // Only the change point held it: with none past the ejection, the doubled wait is over.
             Globals.SeatChangePointBlocks = priorBlocks;
             At(260);
+            Assert.True(Proposes(await SyncPass(me)));
+        }
+
+        /// <summary>
+        /// The contract is read at the providers' finalized block, which trails Base's newest by however long Base takes to
+        /// finalize. A removal this node proposed that is not final yet is absent there: that is not a veto, however long
+        /// it lasts, and it is not proposed again meanwhile. Once it is read pending and then really vetoed, the first wait
+        /// applies, not a doubled one.
+        /// </summary>
+        [Fact]
+        public async Task ARemovalStillOnItsWayToFinality_IsNotCountedAsVetoed_HoweverLongBaseTakes()
+        {
+            var seed = VrfSeed.SeedMaterialAt(Slash)!;
+            var order = _v.OrderBy(v => BaseSignerSetPolicy.RankOf(seed, v.Base), StringComparer.Ordinal).ToList();
+            var (me, ejected) = (order[0], order[4]);
+            Slashed(ejected, Slash);
+            for (var h = Slash + 1; h <= 300; h++) _certified.Add(h);
+            var clock = DateTime.UtcNow;
+            BaseValidatorSyncService.Clock = () => clock;
+            At(Slash + BaseSignerSetPolicy.EjectionRemovalDepth);
+            _finalityLag = 100_000;                                                            // far longer than 30 minutes of Base blocks
+
+            Assert.True(Proposes(await SyncPass(me)));
+            clock += TimeSpan.FromMinutes(45);
+            Assert.False(Proposes(await SyncPass(me)));                                        // absent at the finalized block: not a veto
+            clock += BaseValidatorSyncService.EjectedRetryFirstWait + TimeSpan.FromHours(1);
+            Assert.False(Proposes(await SyncPass(me)));                                        // nor proposed again while it lands
+
+            // Finality catches up: it is read pending. Then it is vetoed, and that absence is read past the block it was pending at.
+            _finalityLag = 0;
+            _pending = Pending(new[] { ejected.Base }, TimeUtil.GetTime() + 3_600, Slash);
+            Assert.False(Proposes(await SyncPass(me)));
+            _pending = new BaseBridgeService.PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0);
+            clock += BaseValidatorSyncService.EjectedProposalVisibleWait + TimeSpan.FromMinutes(1);
+            Assert.False(Proposes(await SyncPass(me)));                                        // gone: the wait starts
+            clock += BaseValidatorSyncService.EjectedRetryFirstWait - TimeSpan.FromMinutes(1);
+            Assert.False(Proposes(await SyncPass(me)));
+            clock += TimeSpan.FromMinutes(2);
+            Assert.True(Proposes(await SyncPass(me)));                                         // the first wait: the lag was not counted
+        }
+
+        /// <summary>
+        /// A removal that really went away (vetoed) counts as gone once it is absent at a finalized block at or past the one
+        /// it landed in, and the wall-clock floor has passed. When the block it landed in is not known (no receipt came), the
+        /// absence counts only after the longer wait.
+        /// </summary>
+        [Fact]
+        public async Task AVetoReadAtAFinalizedBlockPastTheProposal_StartsTheWait_AndAnUnplacedOneWaitsLonger()
+        {
+            var seed = VrfSeed.SeedMaterialAt(Slash)!;
+            var order = _v.OrderBy(v => BaseSignerSetPolicy.RankOf(seed, v.Base), StringComparer.Ordinal).ToList();
+            var (me, ejected) = (order[0], order[4]);
+            Slashed(ejected, Slash);
+            for (var h = Slash + 1; h <= 300; h++) _certified.Add(h);
+            var clock = DateTime.UtcNow;
+            BaseValidatorSyncService.Clock = () => clock;
+            At(Slash + BaseSignerSetPolicy.EjectionRemovalDepth);
+
+            // Lands, is vetoed before this node reads it pending. Read behind the block it landed in: not yet gone.
+            _finalityLag = 1_000;
+            Assert.True(Proposes(await SyncPass(me)));
+            clock += BaseValidatorSyncService.EjectedProposalVisibleWait + TimeSpan.FromMinutes(1);
+            Assert.False(Proposes(await SyncPass(me)));
+            clock += BaseValidatorSyncService.EjectedRetryFirstWait + TimeSpan.FromMinutes(1);
+            Assert.False(Proposes(await SyncPass(me)));                                        // the wait has not started
+            // Read past it: gone, and the wait starts now.
+            _finalityLag = 0;
+            Assert.False(Proposes(await SyncPass(me)));
+            clock += BaseValidatorSyncService.EjectedRetryFirstWait - TimeSpan.FromMinutes(1);
+            Assert.False(Proposes(await SyncPass(me)));
+            clock += TimeSpan.FromMinutes(2);
+            _receiptBlockKnown = false;
+            Assert.True(Proposes(await SyncPass(me)));                                         // proposed again; no receipt this time
+
+            // No receipt said where that one landed: its absence counts only after the longer wait.
+            clock += BaseValidatorSyncService.EjectedProposalVisibleWait + TimeSpan.FromMinutes(1);
+            Assert.False(Proposes(await SyncPass(me)));
+            clock += BaseValidatorSyncService.EjectedProposalUnplacedWait - BaseValidatorSyncService.EjectedProposalVisibleWait;
+            Assert.False(Proposes(await SyncPass(me)));                                        // gone: the doubled wait starts
+            clock += BaseValidatorSyncService.EjectedRetryFirstWait * 2 - TimeSpan.FromMinutes(1);
+            Assert.False(Proposes(await SyncPass(me)));
+            clock += TimeSpan.FromMinutes(2);
             Assert.True(Proposes(await SyncPass(me)));
         }
 
