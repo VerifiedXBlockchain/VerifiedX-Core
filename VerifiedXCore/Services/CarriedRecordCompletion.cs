@@ -314,8 +314,11 @@ namespace VerifiedXCore.Services
             Timestamp = block.Timestamp, ConsensusCertificate = block.ConsensusCertificate, MembershipRecord = r,
         };
 
+        /// <summary>A copy's identity: its hash, its signatures and, last and fixed-length, its caster entries (from the V2 height
+        /// an election record's hash leaves out the casters' IPs and keys, so a copy carrying others must not stand in for it).</summary>
         private static string Key(CasterMembershipRecord r) =>
-            r.RecordHash + "|" + string.Join(",", (r.Signatures ?? new List<RecordSignature>()).Select(s => $"{s?.SignerAddress}:{s?.Signature}"));
+            r.RecordHash + "|" + string.Join(",", (r.Signatures ?? new List<RecordSignature>()).Select(s => $"{s?.SignerAddress}:{s?.Signature}"))
+            + "|" + CasterMembershipStore.ComputeCasterEntriesHash(r);
 
         private static void PruneLocked(long tip)
         {

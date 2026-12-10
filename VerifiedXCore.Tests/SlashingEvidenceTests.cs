@@ -27,12 +27,14 @@ namespace VerifiedXCore.Tests
     public class SlashingEvidenceTests : BtcAttestTestBase
     {
         private readonly (long, long) _prior = (Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height);
+        private const string Genesis = "9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        private static readonly string Epoch1 = new('e', 64);
 
         public SlashingEvidenceTests() : base(realMainnetRules: false)
         {
             Globals.EvidenceRecordHeight = H1;
             Globals.SlashableMessageV2Height = 0;
-            BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 0, Hash = "genesis-of-this-chain", Transactions = new List<Transaction>() });
+            BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 0, Hash = Genesis, Transactions = new List<Transaction>() });
             ConsensusMessageFormatter.ForgetGenesisForTests();
             foreach (var v in Signers)
                 DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Upsert(new ValidatorBondRow { Address = v.Address, BondedAtHeight = 1 });
@@ -61,8 +63,8 @@ namespace VerifiedXCore.Tests
 
         private static CasterMembershipRecord Record(string epoch, int rung, params string[] casters) => new()
         {
-            RecordSeq = 7, EffectiveFromHeight = H1, PrevRecordHash = "prev-record", ChangeType = VreeElection.EmergencyElectionChangeType,
-            EpochHash = epoch, Rung = rung, Casters = casters.Select(c => new CasterInfo { Address = c, PeerIP = "10.0.0.1", PublicKey = "04" }).ToList(),
+            RecordSeq = 7, EffectiveFromHeight = H1, PrevRecordHash = new string('c', 64), ChangeType = VreeElection.EmergencyElectionChangeType,
+            EpochHash = epoch, Rung = rung, SchemeVersion = 1, LapseHeight = H1 + VreeElection.TermBlocks, Casters = casters.Select(c => new CasterInfo { Address = c, PeerIP = "10.0.0.1", PublicKey = "04" }).ToList(),
         };
 
         private static JObject Signed(V by, CasterMembershipRecord r) => new()
@@ -144,14 +146,14 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             var culprit = Signers[1];
-            var a = Record("epoch-1", 0, "xC1", "xC2", "xC3");
-            var b = Record("epoch-1", 0, "xC1", "xC2", "xC4");
+            var a = Record(Epoch1, 0, "xC1", "xC2", "xC3");
+            var b = Record(Epoch1, 0, "xC1", "xC2", "xC4");
             var (ok, why) = await Verify(Sent(Signers[0], TwoRecords(culprit, a, b)), H1 + 1);
             Assert.True(ok, why);
 
-            Assert.Contains("one epoch and rung", (await Verify(Sent(Signers[0], TwoRecords(culprit, a, Record("epoch-1", 1, "xC1", "xC2", "xC4"))), H1 + 1)).Why);
-            Assert.Contains("same record", (await Verify(Sent(Signers[0], TwoRecords(culprit, a, Record("epoch-1", 0, "xC1", "xC2", "xC3"))), H1 + 1)).Why);
-            var notElection = Record("epoch-1", 0, "xC1", "xC2", "xC5");
+            Assert.Contains("one epoch and rung", (await Verify(Sent(Signers[0], TwoRecords(culprit, a, Record(Epoch1, 1, "xC1", "xC2", "xC4"))), H1 + 1)).Why);
+            Assert.Contains("same record", (await Verify(Sent(Signers[0], TwoRecords(culprit, a, Record(Epoch1, 0, "xC1", "xC2", "xC3"))), H1 + 1)).Why);
+            var notElection = Record(Epoch1, 0, "xC1", "xC2", "xC5");
             notElection.ChangeType = "Rotation";
             Assert.Contains("two election records", (await Verify(Sent(Signers[0], TwoRecords(culprit, a, notElection)), H1 + 1)).Why);
 
@@ -177,6 +179,58 @@ namespace VerifiedXCore.Tests
             var row = SlashingEvidence.Row(culprit.Address)!;
             Assert.Equal(SlashingEvidence.ElectionKind, row.Kind);
             Assert.Equal(H1, row.MessageHeight);
+        }
+
+        /// <summary>
+        /// From the V2 height an election record is signed as the V2 election text, and the offence is two different texts for
+        /// one epoch and rung: IPs and keys are not in the text, so a copy that differs only there is one record, while any
+        /// field the chain acts on (a later lapse, another parent on another fork) makes another record.
+        /// </summary>
+        [Fact]
+        public async Task TwoV2RecordsForOneRung_ConflictByTheirTexts_NeverByIpsOrKeys()
+        {
+            await Start();
+            var culprit = Signers[1];
+            async Task<(bool Ok, string Why)> Check(JObject evidence) => await Verify(Sent(Signers[0], evidence), H1 + 1);
+            var a = Record(Epoch1, 0, "xC1", "xC2", "xC3");
+
+            // The same casters at other IPs and keys, listed in another order: one text, so one signature, not two.
+            var moved = Record(Epoch1, 0, "xC3", "xC2", "xC1");
+            foreach (var c in moved.Casters) { c.PeerIP = "10.9.9.9"; c.PublicKey = "04ff"; }
+            Assert.Equal(CasterMembershipStore.CanonicalPayload(a), CasterMembershipStore.CanonicalPayload(moved));
+            Assert.Contains("same record", (await Check(TwoRecords(culprit, a, moved))).Why);
+
+            // The same casters under another signed field (a later lapse, as one rung signed on two forks gives): two texts
+            // for one rung, which an honest elector never signs, so the offence.
+            var later = Record(Epoch1, 0, "xC1", "xC2", "xC3");
+            later.LapseHeight += 1;
+            Assert.NotEqual(CasterMembershipStore.CanonicalPayload(a), CasterMembershipStore.CanonicalPayload(later));
+            var (laterOk, laterWhy) = await Check(TwoRecords(culprit, a, later));
+            Assert.True(laterOk, laterWhy);
+
+            // Another caster set for the rung is the offence, whatever IPs either carries.
+            var other = Record(Epoch1, 0, "xC1", "xC2", "xC4");
+            foreach (var c in other.Casters) c.PeerIP = "10.9.9.9";
+            var (ok, why) = await Check(TwoRecords(culprit, a, other));
+            Assert.True(ok, why);
+
+            // A signature over the record's pre-V2 payload is not one over its V2 text.
+            var oldForm = TwoRecords(culprit, a, other);
+            var oldPayload = ConsensusMessageFormatter.FormatCasterMembershipV1(other.RecordSeq, other.EffectiveFromHeight, other.PrevRecordHash, other.ChangeType, other.ChangedAddress,
+                other.Casters.OrderBy(c => c.Address, StringComparer.Ordinal).Select(c => (c.Address, c.PeerIP, c.PublicKey))) + VreeElection.PayloadSuffix(other);
+            oldForm["B"]!["Signature"] = SignatureService.CreateSignature(oldPayload, culprit.Key, culprit.Pub);
+            Assert.Contains("not signed by", (await Check(oldForm)).Why);
+
+            // A record outside the text's grammar cannot be read.
+            var unreadable = Record(Epoch1, 0, "xC1", "xC2", "xC4");
+            unreadable.PrevRecordHash = "prev-record";
+            var unreadableEvidence = TwoRecords(culprit, a, other);
+            unreadableEvidence["B"]!["Record"] = JObject.FromObject(unreadable);
+            Assert.Contains("cannot be read", (await Check(unreadableEvidence)).Why);
+
+            // Below the height no election record is evidence.
+            Globals.SlashableMessageV2Height = H1 + 1;
+            Assert.Contains("never taken", (await Check(TwoRecords(culprit, a, other))).Why);
         }
 
         /// <summary>The raw route (a pre-signed transaction) and the local route (this node's wallet signs) hold the same rules.</summary>

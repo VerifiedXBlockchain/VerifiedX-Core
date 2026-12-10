@@ -400,6 +400,10 @@ namespace VerifiedXCore.Services
         {
             if (request?.Candidate == null)
                 return null;
+            // An election or rotation is never signed here (the electorate signs it, VreeService), and every one was refused
+            // below. From the V2 height it is refused first: its text is built only from a record known to be in its grammar.
+            if (ElectionTextV2.AppliesTo(request.Candidate))
+                return null;
 
             // Wave 6: GENESIS signing — only a hardcoded seed, only while in an active bootstrap
             // agreement, and only for the exact boundary that agreement produced. This is how the

@@ -168,15 +168,21 @@ namespace VerifiedXCore.Tests
             var record = new CasterMembershipRecord
             {
                 RecordSeq = 7, EffectiveFromHeight = 1_000, PrevRecordHash = new string('c', 64), ChangeType = VreeElection.EmergencyElectionChangeType,
-                ChangedAddress = "", Casters = new List<CasterInfo>(), EpochHash = new string('d', 64), Rung = 1, SchemeVersion = 1,
+                ChangedAddress = "", Casters = new List<CasterInfo> { new() { Address = "xCaster1", PeerIP = "10.0.0.1", PublicKey = "04aa" } },
+                EpochHash = new string('d', 64), Rung = 1, SchemeVersion = 1,
             };
             Globals.SlashableMessageV2Height = 1_001;
             var before = CasterMembershipStore.CanonicalPayload(record);
             Assert.Contains("|VREE-V1|mainnet|", before);
+            // From the height it is the V2 election text, which names the chain with its epoch at the record's height.
             Globals.SlashableMessageV2Height = 1_000;
             var after = CasterMembershipStore.CanonicalPayload(record);
-            Assert.Contains("|VREE-V2|mainnet:" + _genesis + "|", after);
+            Assert.StartsWith("VFX_ELECT_V2|mainnet:" + _genesis + ":0|", after);
             Assert.NotEqual(CasterMembershipStore.ComputeRecordHash(record), ComputeAt(record, 1_001));
+
+            // A maintenance hold keeps the suffix form at the height.
+            record.ChangeType = VreeElection.MaintenanceHoldChangeType;
+            Assert.Contains("|VREE-V2|mainnet:" + _genesis + "|", CasterMembershipStore.CanonicalPayload(record));
         }
 
         private static string ComputeAt(CasterMembershipRecord r, long gate)
