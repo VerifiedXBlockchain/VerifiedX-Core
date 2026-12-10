@@ -461,7 +461,8 @@ namespace VerifiedXCore.Tests
             Assert.False(ValidatorBond.SlashedBefore(bond, second.Height + 1));
             Assert.Equal(2, SlashDigest.AllEntries().Count(e => e.Kind == SlashDigest.CorrectionKind));
             Assert.Null(SlashDigest.MismatchWithEvidence());
-            Assert.Contains("corrected", (await TransactionValidatorService.VerifyTX(Offence(Signers[2], culprit, s2 - 1))).Item2);
+            // Another offence below the second correction (not the second burn's own height, whose row the mempool finds first).
+            Assert.Contains("corrected", (await TransactionValidatorService.VerifyTX(Offence(Signers[2], culprit, s2 - 2))).Item2);
         }
 
         /// <summary>The pinned amount must be the row's burn: another amount is a logged no-op on every node; the same corrects.</summary>
