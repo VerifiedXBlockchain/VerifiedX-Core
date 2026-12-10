@@ -132,34 +132,45 @@ namespace VerifiedXCore.Utilities
             }
             if (pending == null) return;
 
-            Block? tip;
-            try { tip = BlockchainData.GetBlockByHeight(pending.TipHeight); }
+            // Which of the blocks the rollback was removing are still stored: a stop can come before any is deleted, or after
+            // only the newer ones are. Rows recorded by a block that is still stored go back; rows of deleted blocks stay out.
+            var stillStored = new HashSet<long>();
+            try
+            {
+                // Another block at the old tip's height: the rollback completed and the chain has moved on since.
+                var atTip = BlockchainData.GetBlockByHeight(pending.TipHeight);
+                if (atTip == null || string.Equals(atTip.Hash, pending.TipHash, StringComparison.Ordinal))
+                    for (var h = pending.TargetHeight + 1; h <= pending.TipHeight; h++)
+                        if (BlockchainData.GetBlockByHeight(h) != null) stillStored.Add(h);
+            }
             catch (Exception ex)
             {
                 // Whether the blocks are still stored is unknown: the pending row stays for the next start, and the node is flagged.
                 StateTreiStatusService.SetIncompleteApply($"A fast rollback to block {pending.TargetHeight} left evidence rows removed, and the block store could not be read to put them back ({ex.Message}).");
                 return;
             }
-            if (tip == null || !string.Equals(tip.Hash, pending.TipHash, StringComparison.Ordinal))
+            if (stillStored.Count == 0)
             {
                 ClearEvidenceRollbackPending();
                 LogUtility.Log($"[RollbackFast] The rollback to block {pending.TargetHeight} completed before the node stopped: cleared its pending row.", "BlockRollback");
                 return;
             }
 
+            var back = pending.Rows.Where(r => stillStored.Contains(r.LastModifiedHeight)).ToList();
             string what;
             try
             {
-                SlashingEvidence.PutBack(pending.Rows);
-                what = $"its {pending.Rows.Count} evidence row(s) were put back";
+                if (back.Count > 0) SlashingEvidence.PutBack(back);
+                else ClearEvidenceRollbackPending();
+                what = $"{back.Count} of its {pending.Rows.Count} evidence row(s), those of blocks still stored, were put back";
             }
             catch (Exception ex)
             {
-                what = $"its {pending.Rows.Count} evidence row(s) could not be put back ({ex.Message})";
+                what = $"its {back.Count} evidence row(s) of blocks still stored could not be put back ({ex.Message})";
                 ClearEvidenceRollbackPending();
             }
             StateTreiStatusService.SetIncompleteApply(
-                $"A fast rollback to block {pending.TargetHeight} stopped before it removed the blocks above it (tip {pending.TipHeight}): {what}, and their balances and nonces may be partly reversed.");
+                $"A fast rollback to block {pending.TargetHeight} stopped before it removed every block above it (tip {pending.TipHeight}): {what}, and their balances and nonces may be partly reversed.");
         }
 
         /// <summary>

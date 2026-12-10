@@ -1102,6 +1102,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A node that stopped part way through removing two evidence blocks (the newer one gone, the older one still stored):
+        /// at its next start the older block's rows go back, the newer block's stay out, and the node is flagged.
+        /// </summary>
+        [Fact]
+        public async Task AStopWithSomeBlocksRemoved_PutsBackOnlyTheRowsOfBlocksStillStored_AndFlagsTheNode()
+        {
+            await StartTheChain(3);
+            await Advance(4);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var other = _members[^2];
+            var below = Tip;
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
+            var older = Tip;
+            Assert.True(await Take(Next(Sent(Signers[2], Pair(other, Text(Tip - 2, 1, 1_000), Text(Tip - 2, 2, 1_001))))));
+            Assert.Equal(2, SlashingEvidence.AllRows().Count);
+
+            Assert.Equal(2, SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock).Count);
+            VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > older);
+            BlockRollbackUtility.RefreshInMemoryTip(older);
+
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+            var back = Assert.Single(SlashingEvidence.AllRows());
+            Assert.Equal(older, back.LastModifiedHeight);
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>
         /// A node that stopped after the blocks were removed and before the pending row was deleted: the rollback completed, so
         /// at its next start only the pending row goes, also when a different block now stands at the removed height. The rows
         /// stay removed and the node is not flagged.
