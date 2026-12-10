@@ -420,12 +420,6 @@ namespace VerifiedXCore.Services
                 && !VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Recording(blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
                 return (false, "A withdrawal's fee is raised only from the Bitcoin attestation's recording height.");
 
-            // Evidence of a validator's conflicting signatures: from its height, checked from the evidence and the bond row
-            // alone (SlashingEvidence). The usual checks below (hash, signature, nonce, fee) still apply.
-            if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE
-                && SlashingEvidence.Check(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)).Refusal is { } evidenceRefusal)
-                return (false, evidenceRefusal);
-
             // A bridge exit is checked against the bridge's locks and exits below only once its sender signed it: the same
             // hash and signature checks every transaction passes further down, so only the order of refusals changes.
             if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC)
@@ -529,7 +523,8 @@ namespace VerifiedXCore.Services
                 && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC
                 && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
                 && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL
-                && !(txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND && (blockHeight ?? (Globals.LastBlock.Height + 1)) >= Globals.BridgeBurnRefundHeight))
+                && !(txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND && (blockHeight ?? (Globals.LastBlock.Height + 1)) >= Globals.BridgeBurnRefundHeight)
+                && !(txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE && SlashingEvidence.Active(blockHeight ?? (Globals.LastBlock.Height + 1))))
             {
                 return (txResult, "Fee cannot be less than or equal to zero.");
             }
@@ -548,7 +543,8 @@ namespace VerifiedXCore.Services
                     && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC
                     && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE
                     && txRequest.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL
-                    && !(txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND && (blockHeight ?? (Globals.LastBlock.Height + 1)) >= Globals.BridgeBurnRefundHeight))
+                    && !(txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND && (blockHeight ?? (Globals.LastBlock.Height + 1)) >= Globals.BridgeBurnRefundHeight)
+                    && !(txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE && SlashingEvidence.Active(blockHeight ?? (Globals.LastBlock.Height + 1))))
                 {
                     return (txResult, "Fee cannot be less than 0.000003 VFX");
                 }
@@ -629,6 +625,15 @@ namespace VerifiedXCore.Services
             var earlySignatureError = SignatureError(txRequest);
             if (earlySignatureError != null)
                 return (txResult, earlySignatureError);
+
+            // Evidence of a validator's conflicting signatures: from its height, checked in full here, at admission, in block
+            // building (against the parent) and in a block, from the two messages and chain data alone (SlashingEvidence).
+            // It pays no fee. Only once the sender's account, nonce, size, hash and signature have passed: the check reads
+            // the membership chain, the election's epoch and the bond, and a transaction from no account or signed by
+            // nobody never reaches those reads.
+            if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE
+                && SlashingEvidence.Check(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)).Refusal is { } evidenceRefusal)
+                return (false, evidenceRefusal);
 
             // The rules below read the contract call the dispatcher runs, or the transaction is refused.
             var contractCallError = LedgerIntegrityRules.ContractCallIsReadable(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))

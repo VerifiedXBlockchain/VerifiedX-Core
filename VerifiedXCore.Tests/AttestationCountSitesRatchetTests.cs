@@ -54,14 +54,12 @@ namespace VerifiedXCore.Tests
 
             ("Services/ConsensusMessageFormatter.cs", "FormatAttestationV1(", 2, "its definition and FormatAttestation's"),
 
-            ("Services/ConsensusMessageFormatter.cs", "FormatAttestationV2(", 1, "its definition: nothing signs it"),
-            ("Services/SlashingEvidence.cs", "FormatAttestationV2(", 1, "the attestation evidence check, until the text predicate replaces it; counts no certificate"),
-
             ("Services/ConsensusCertificateVerifier.cs", "VerifySignature(", 4, "CountAttestations, CountV2 (over the carried text), the pre-bound V1 loops"),
             ("Utilities/ForkChoiceUtility.cs", "VerifySignature(", 1, "the pre-bound V1 loop, after the V2 return"),
             ("Controllers/ValidatorController.cs", "VerifySignature(", 2, "SubmitAttestation over the carried text from the V2 height; RequestBlock's request"),
             ("Services/HeldClaimResolver.cs", "VerifySignature(", 1, "SignedBy below the V2 height; CountV2 above it"),
-            ("Services/SlashingEvidence.cs", "VerifySignature(", 3, "evidence, not a certificate count"),
+            ("Services/SlashingEvidence.cs", "VerifySignature(", 4, "evidence: each of its two messages against the signer it names (an attestation pair, an election pair), not a certificate count"),
+            ("Services/ReleaseProof.cs", "VerifySignature(", 1, "IsAgainst: a release proof's witness, another member's signed text at the height read against a given-up block; it counts no entry of a certificate"),
             ("Services/BlockStaging.cs", "VerifySignature(", 1, "the producer's block signature"),
             ("Services/VreeService.cs", "VerifySignature(", 2, "electors' and validators' answers, not attestations"),
         };
@@ -87,8 +85,8 @@ namespace VerifiedXCore.Tests
                 var file = Path.GetRelativePath(source, path).Replace(Path.DirectorySeparatorChar, '/');
                 foreach (var call in Calls)
                     if (Occurrences(text, call) is > 0 and var n) found.Add((file, call, n));
-                // A signature check in a file that handles attestations.
-                if ((text.Contains("CasterAttestation") || text.Contains("FormatAttestation")) && Occurrences(text, "VerifySignature(") is > 0 and var v)
+                // A signature check in a file that handles attestations, or reads a carried V2 attestation text.
+                if ((text.Contains("CasterAttestation") || text.Contains("FormatAttestation") || text.Contains("AttestationV2.TryParse")) && Occurrences(text, "VerifySignature(") is > 0 and var v)
                     found.Add((file, "VerifySignature(", v));
             }
             var allowed = Allowed.Select(a => (a.File, a.Call, a.Count)).ToList();
@@ -233,7 +231,8 @@ namespace VerifiedXCore.Tests
         {
             await StartTheChain(size);
             string V1(Block x) => ConsensusMessageFormatter.FormatAttestationV1(x.Height, x.Hash, x.Validator, x.PrevHash);
-            string Six(Block x) => ConsensusMessageFormatter.FormatAttestationV2(x.Height, x.Hash, x.Validator, x.PrevHash);
+            // The six-field form that named the chain before the ten-field text; nothing in the node builds it any more.
+            string Six(Block x) => $"VFX_ATTEST_V2|{ConsensusMessageFormatter.ChainId}|{x.Height}|{x.Hash.ToLowerInvariant()}|{x.Validator}|{x.PrevHash.ToLowerInvariant()}";
 
             var cases = new (string Name, Func<Block, string> Signed, Func<Block, string?> Carried, int Expected)[]
             {

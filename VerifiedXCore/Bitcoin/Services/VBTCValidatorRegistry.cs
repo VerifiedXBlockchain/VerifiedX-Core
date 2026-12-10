@@ -77,8 +77,31 @@ namespace VerifiedXCore.Bitcoin.Services
             if (cached != null && cached.Height == height && cached.Hash == tipHash)
                 return cached.Validators.Select(Copy).ToList();
             var scanned = ScanBlocks(height, consensus: true);
-            _atHeightCache = new AtHeight(height, tipHash, scanned.Select(Copy).ToList());
+            if (!IsReadingAside) _atHeightCache = new AtHeight(height, tipHash, scanned.Select(Copy).ToList());
             return scanned;
+        }
+
+        private static readonly System.Threading.AsyncLocal<bool> _readingAside = new();
+
+        /// <summary>
+        /// Whether reads in this flow leave the single-entry caches of the live chain's reads as they are (a matching entry
+        /// is still read; none is stored): set by <see cref="ReadingAside"/>, for reads at heights the live chain is not at.
+        /// </summary>
+        internal static bool IsReadingAside => _readingAside.Value;
+
+        /// <summary>Marks this flow as reading aside (<see cref="IsReadingAside"/>) until the result is disposed.</summary>
+        internal static IDisposable ReadingAside()
+        {
+            var prior = _readingAside.Value;
+            _readingAside.Value = true;
+            return new RestoreReadingAside(prior);
+        }
+
+        private sealed class RestoreReadingAside : IDisposable
+        {
+            private readonly bool _prior;
+            public RestoreReadingAside(bool prior) => _prior = prior;
+            public void Dispose() => _readingAside.Value = _prior;
         }
 
         /// <summary>

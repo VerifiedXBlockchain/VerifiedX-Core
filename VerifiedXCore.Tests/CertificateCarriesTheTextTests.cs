@@ -118,10 +118,14 @@ namespace VerifiedXCore.Tests
                 kind == Entry.WithDigest ? Other : AttestationV2.None));
         }
 
+        /// <summary>The six-field form that named the chain before the ten-field text; nothing in the node builds it any more.</summary>
+        private static string SixField(VfxBlock b) =>
+            $"VFX_ATTEST_V2|{ConsensusMessageFormatter.ChainId}|{b.Height}|{b.Hash.ToLowerInvariant()}|{b.Validator}|{b.PrevHash.ToLowerInvariant()}";
+
         private CasterAttestation Attest(V m, VfxBlock b, Entry kind)
         {
-            var text = kind == Entry.SixFieldForm ? ConsensusMessageFormatter.FormatAttestationV2(b.Height, b.Hash, b.Validator, b.PrevHash) : Text(b, kind);
-            var signed = kind == Entry.SignedOverARebuiltText ? ConsensusMessageFormatter.FormatAttestationV2(b.Height, b.Hash, b.Validator, b.PrevHash) : text;
+            var text = kind == Entry.SixFieldForm ? SixField(b) : Text(b, kind);
+            var signed = kind == Entry.SignedOverARebuiltText ? SixField(b) : text;
             return new CasterAttestation
             {
                 CasterAddress = m.Address, Timestamp = TimeUtil.GetTime(), Signature = SignatureService.CreateSignature(signed, m.Key, m.Pub),
