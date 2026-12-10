@@ -59,11 +59,21 @@ namespace VerifiedXCore.Services
         private const string CheckpointCommitmentTag = "fncommit";
 
         /// <summary>
-        /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): all the chain state a
-        /// snapshot copies, but the commitments themselves, which chain from each other instead.
+        /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): only those whose every
+        /// field is the chain's, the same on every node that applied the same blocks. Several snapshot collections carry a
+        /// node's own fields beside chain data (a withdrawal request's local signing attempts and sessions, a consumed
+        /// burn's local clock time), and hashing those would split honest nodes. A collection joins this list only once
+        /// it is checked to hold nothing node-local; a test names the list.
         /// </summary>
+        internal static readonly string[] CommittedTags =
+        {
+            "astate", "scstate", "vledger",
+            "btchdr", "btcscript", "btccoin", "btctotal", "btcmeta", "btcsigners", "btcwd", "btcpay",
+            "valbond", "valseat", "valseatset", "valevid", "burnatt",
+        };
+
         internal static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> CommittedSources =>
-            Specs.Where(s => s.Tag != CheckpointCommitmentTag).Select(s => (s.Tag, s.SourceDb, s.SourceColl));
+            Specs.Where(s => CommittedTags.Contains(s.Tag)).Select(s => (s.Tag, s.SourceDb, s.SourceColl));
 
         private static readonly SnapColl[] Specs =
         {

@@ -325,6 +325,19 @@ namespace VerifiedXCore.Data
             StateWriteContext.SetHeight(block.Height); //stamp LastModifiedHeight on state writes for snapshot diffing
             LedgerIntegrityRules.NormalizeTransactionHeights(block); // NEW-13: every apply path uses the block's height
             using var contractClock = ContractClock.ForBlock(block.Timestamp, block.Height); // contract code is read as of this block
+            // First, before anything this block changes: the state through the block before, when it was a finality checkpoint,
+            // is committed. Every later block-start step (burns, the pools' reset, expiries, bonds, seats) is this block's.
+            var commitmentFailed = false;
+            try
+            {
+                VerifiedXCore.Services.CheckpointCommitment.OnBlockStart(block);
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) commitmentFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the checkpoint commitment step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
             await ApplyForgedVfxBurnsAsync(block); // fund-loss audit item 1 (burn): at ForgedVfxBurnHeight, before the block's transactions
             try
             {
@@ -339,7 +352,7 @@ namespace VerifiedXCore.Data
             // The steps a block takes before its transactions write consensus state (signer sets, bonds). One that
             // fails on this node is counted like a transaction that failed to apply: the block's state is reported as
             // incomplete, so the node is flagged, not left quietly holding other state than its peers.
-            var blockStartFailed = false;
+            var blockStartFailed = commitmentFailed;
             if (block.Height >= Globals.VaultLedgerHeight)
             {
                 // The contracts' ledgers move into their own collection at the height (or at the first block after it on a
@@ -415,17 +428,6 @@ namespace VerifiedXCore.Data
                 if (IsNodeLocalFault(ex)) blockStartFailed = true;
                 NoteApplyStepFailed(block.Height, ex);
                 ErrorLogUtility.LogError($"Block {block.Height}: the committee seed block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
-            }
-            try
-            {
-                // Before this block's writes: the state through the block before, when it was a finality checkpoint, is committed.
-                VerifiedXCore.Services.CheckpointCommitment.OnBlockStart(block);
-            }
-            catch (Exception ex)
-            {
-                if (IsNodeLocalFault(ex)) blockStartFailed = true;
-                NoteApplyStepFailed(block.Height, ex);
-                ErrorLogUtility.LogError($"Block {block.Height}: the checkpoint commitment block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
             }
             var txList = block.Transactions.ToList();
             var txCount = txList.Count();
