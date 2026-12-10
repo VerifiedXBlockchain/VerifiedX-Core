@@ -1432,6 +1432,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The eta of a removal proposed at most ten minutes before <paramref name="at"/> under the contract's least delay: the
+        /// first member's turn has come at <paramref name="at"/>, and every member's a day later.
+        /// </summary>
+        private static System.Numerics.BigInteger EtaOfAProposalAt(DateTime at) =>
+            new((long)(at - DateTime.UnixEpoch).TotalSeconds + BaseRemovalProposal.MinDelaySeconds - Random.Shared.Next(0, 599));
+
+        /// <summary>
         /// A pending removal that names a live member (a caster still in the committee, a validator still seen) is vetoed by
         /// the members themselves: each signs CancelPending only when it sees that itself, and the member in turn sends it
         /// once either group's blocking minority signed. One that only clears members gone dark is left to run.
@@ -1460,7 +1467,7 @@ namespace VerifiedXCore.Tests
             BaseValidatorSyncService.Clock = () => t0;
             var dark = NewKey();
             BaseBridgeService.PendingRemoval Pending(IEnumerable<string> v, IEnumerable<string> c) =>
-                new(v.ToList(), c.ToList(), new System.Numerics.BigInteger(Random.Shared.NextInt64(1, long.MaxValue)));
+                new(v.ToList(), c.ToList(), EtaOfAProposalAt(t0));
             async Task Watch()                                                    // as the loop runs it: before and after every turn came
             {
                 BaseValidatorSyncService.Clock = () => t0;
@@ -1651,7 +1658,7 @@ namespace VerifiedXCore.Tests
                     var key = cells.Single(c => c.What == what).Key;
                     sent.Clear();
                     Contract(22, members.Append(key).ToArray(), members);
-                    var pending = new BaseBridgeService.PendingRemoval(new[] { key.Base }, Array.Empty<string>(), new System.Numerics.BigInteger(Random.Shared.NextInt64(1, long.MaxValue)));
+                    var pending = new BaseBridgeService.PendingRemoval(new[] { key.Base }, Array.Empty<string>(), EtaOfAProposalAt(t0));
                     BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(pending);
                     BaseValidatorSyncService.Clock = () => t0;
                     await Settled(BaseValidatorSyncService.CancelHostileRemovalAsync());
@@ -1731,7 +1738,7 @@ namespace VerifiedXCore.Tests
             /// <summary>A removal of these validators at this VFX block height; Base can say which nonce it was proposed under only when one is given.</summary>
             public BaseBridgeService.PendingRemoval Removal(int? proposedUnder, long height, params string[] validators)
             {
-                var removal = new BaseBridgeService.PendingRemoval(validators, Array.Empty<string>(), new System.Numerics.BigInteger(Random.Shared.NextInt64(1, long.MaxValue)), height);
+                var removal = new BaseBridgeService.PendingRemoval(validators, Array.Empty<string>(), EtaOfAProposalAt(_t0), height);
                 if (proposedUnder is int nonce) _proposedUnder[Key(removal)] = nonce;
                 return removal;
             }
