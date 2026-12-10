@@ -124,6 +124,7 @@ namespace VerifiedXCore.Tests
                 var committee = BridgeCasterConsensus.GetCommitteeForHeight(Height);
                 var required = BridgeCasterConsensus.RequiredVotesFor(committee);
                 var slashed = _casters[0].Address;
+                BondTheCommittee(committee);
                 DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
                     .Upsert(new ValidatorBondRow { Address = slashed, BondedAtHeight = 1, SlashedAtHeight = Height - 1 });
                 var bound = Enumerable.Range(0, required).Select(i => BoundVote(i)).ToList();
@@ -147,6 +148,66 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(required, BurnExitConsensusService.RequiredCasterSignatures);
 
                 // With one more honest vote the required count is met without it.
+                if (required < Casters)
+                    Assert.True(Bound(Enumerable.Range(0, required + 1).Select(i => BoundVote(i)).ToList(), admission: false).Ok);
+            }
+            finally { Globals.SlashBurnHeight = priorBurn; }
+        }
+
+        /// <summary>From the burn height every member of the committee holds a bond (as the gate requires), here from block 1.</summary>
+        private static void BondTheCommittee(IEnumerable<string> committee)
+        {
+            var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+            foreach (var member in committee) bonds.Upsert(new ValidatorBondRow { Address = member, BondedAtHeight = 1 });
+        }
+
+        /// <summary>
+        /// From the burn height a caster whose bond's exit was recorded below the block judged, or that held no bond as of its
+        /// parent, counts for nothing on the bridge, as a slashed one does: its vote is not counted while the votes required
+        /// stay the whole committee's, it submits nothing and it is not of the exit committee. In the block that recorded the
+        /// exit, and below the gate, it counts as before.
+        /// </summary>
+        [Theory]
+        [InlineData("exited")]
+        [InlineData("no bond row")]
+        [InlineData("released")]
+        public void AnExitedOrUnbondedCaster_CountsForNothingOnTheBridge_AndTheRequiredVotesStay(string how)
+        {
+            var priorBurn = Globals.SlashBurnHeight;
+            try
+            {
+                var committee = BridgeCasterConsensus.GetCommitteeForHeight(Height);
+                var required = BridgeCasterConsensus.RequiredVotesFor(committee);
+                var departed = _casters[0].Address;
+                BondTheCommittee(committee);
+                var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                switch (how)
+                {
+                    case "exited": bonds.Upsert(new ValidatorBondRow { Address = departed, BondedAtHeight = 1, ExitHeight = Height - 1 }); break;
+                    case "no bond row": bonds.Delete(departed); break;
+                    default: bonds.Upsert(new ValidatorBondRow { Address = departed, BondedAtHeight = 1, Released = true }); break;
+                }
+                var bound = Enumerable.Range(0, required).Select(i => BoundVote(i)).ToList();
+                var legacy = Enumerable.Range(0, required).Select(i => LegacyVote(i)).ToList();
+
+                Globals.SlashBurnHeight = long.MaxValue;
+                Assert.True(Bound(bound, admission: false).Ok);
+                Assert.True(Legacy(legacy, admission: false).Ok);
+                Assert.Contains(departed, BridgeCasterConsensus.CountingCommitteeForHeight(Height));
+
+                Globals.SlashBurnHeight = Height - 10;
+                Assert.Contains($"{required - 1}/{required}", Bound(bound, admission: false).Reason);
+                Assert.Contains($"{required - 1}/{required}", Legacy(legacy, admission: false).Reason);
+                if (how == "exited")
+                    Assert.True(BridgeCasterConsensus.VerifyBoundVotes(bound, Burn, "POOL_EXIT", Sats, Destination, Height - 1).Ok);   // the block that recorded the exit
+                var counting = BridgeCasterConsensus.CountingCommitteeForHeight(Height);
+                Assert.DoesNotContain(departed, counting);
+                Assert.Equal(committee.Count - 1, counting.Count);
+                Assert.Equal((false, BridgeTxRules.SubmitterNotInCommitteeReason), BridgeTxRules.CheckSubmitter(departed, counting));
+                Assert.DoesNotContain(departed, BurnExitConsensusService.ExitCommittee());
+                Assert.False(VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.IsCommitteeCaster(departed));
+                Assert.True(VerifiedXCore.Bitcoin.FROST.FrostSigningAuthorization.IsCommitteeCaster(_casters[1].Address));
+                Assert.Equal(required, BurnExitConsensusService.RequiredCasterSignatures);
                 if (required < Casters)
                     Assert.True(Bound(Enumerable.Range(0, required + 1).Select(i => BoundVote(i)).ToList(), admission: false).Ok);
             }

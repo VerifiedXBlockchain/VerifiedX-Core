@@ -69,18 +69,23 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The members of <see cref="GetCommitteeForHeight"/> whose votes, submissions and signing roles count for a block at
-        /// <paramref name="height"/>: all of them, less (from Globals.SlashBurnHeight) any slashed by a block below it. A
-        /// required count is always the whole committee's (<see cref="RequiredVotesFor"/>), as a certificate's is.
+        /// <paramref name="height"/>: all of them, less (from Globals.SlashBurnHeight) any slashed, whose bond's exit was
+        /// recorded, or that held no bond, as of the block's parent (<see cref="WithoutDeparted"/>). A required count is always
+        /// the whole committee's (<see cref="RequiredVotesFor"/>), as a certificate's is.
         /// </summary>
-        public static HashSet<string> CountingCommitteeForHeight(long height) => WithoutSlashed(GetCommitteeForHeight(height), height);
+        public static HashSet<string> CountingCommitteeForHeight(long height) => WithoutDeparted(GetCommitteeForHeight(height), height);
 
-        /// <summary><paramref name="committee"/> less the members slashed by a block below <paramref name="height"/> (none below Globals.SlashBurnHeight).</summary>
-        public static HashSet<string> WithoutSlashed(HashSet<string> committee, long height)
+        /// <summary>
+        /// <paramref name="committee"/> less the members slashed, exited or holding no bond as of the parent of a block at
+        /// <paramref name="height"/> (VerifiedXCore.Services.ValidatorBond.DepartedAmong; none below Globals.SlashBurnHeight),
+        /// as a certificate leaves them out: evidence could not burn their stake, so their votes count for nothing.
+        /// </summary>
+        public static HashSet<string> WithoutDeparted(HashSet<string> committee, long height)
         {
-            var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(committee, height);
-            if (slashed.Count == 0) return committee;
+            var departed = VerifiedXCore.Services.ValidatorBond.DepartedAmong(committee, height);
+            if (departed.Count == 0) return committee;
             var counting = new HashSet<string>(committee, StringComparer.Ordinal);
-            counting.ExceptWith(slashed);
+            counting.ExceptWith(departed);
             return counting;
         }
 
@@ -302,7 +307,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var whole = GetCommitteeForHeight(height);
             if (whole.Count == 0) return (false, CommitteeUnavailableReason);
             var required = RequiredVotesFor(whole);
-            var committee = WithoutSlashed(whole, height); // a slashed caster's vote counts for nothing; the required count stays the whole committee's
+            var committee = WithoutDeparted(whole, height); // a departed caster's vote counts for nothing; the required count stays the whole committee's
 
             var ok = new HashSet<string>(StringComparer.Ordinal);
             var listed = eachCasterOnce ? new HashSet<string>(StringComparer.Ordinal) : null;
@@ -412,7 +417,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var whole = GetCommitteeForHeight(height);
             if (whole.Count == 0) return (false, CommitteeUnavailableReason);
             var required = RequiredVotesFor(whole);
-            var committee = WithoutSlashed(whole, height); // a slashed caster's vote counts for nothing; the required count stays the whole committee's
+            var committee = WithoutDeparted(whole, height); // a departed caster's vote counts for nothing; the required count stays the whole committee's
 
             var ok = new HashSet<string>(StringComparer.Ordinal);
             var listed = eachCasterOnce ? new HashSet<string>(StringComparer.Ordinal) : null;
