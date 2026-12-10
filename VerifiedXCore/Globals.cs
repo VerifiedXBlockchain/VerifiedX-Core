@@ -1286,6 +1286,76 @@ namespace VerifiedXCore
         public const long ElectionSlashBurnTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height every caster committee serves a term that ends at the next seat change point, and the committee
+        /// after it is drawn from the seats with a seed taken from a Bitcoin block fixed before it was mined
+        /// (Services.CommitteeSeed); a seat that falls vacant is filled in the draw's order, not by the committee's choice.
+        /// Never before <see cref="SeatRolesHeight"/>, <see cref="MembershipChainHeight"/> or <see cref="VreeActivationHeight"/>.
+        /// </summary>
+        public static long DrawnCommitteeHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long DrawnCommitteeTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// Bitcoin blocks between the newest attested Bitcoin block at a change point and the block whose hash seeds the next
+        /// term's draw, when the attested tip is current: the block is mined after the height is fixed, so nobody on VFX can
+        /// know its hash when the height is chosen.
+        /// </summary>
+        public static long CommitteeSeedLagBitcoinBlocks = CommitteeSeedLagStandardBitcoinBlocks;
+        public const long CommitteeSeedLagStandardBitcoinBlocks = 36L;
+        /// <summary>
+        /// Bitcoin blocks added to the lag for each <see cref="CommitteeSeedLagStepSeconds"/> the attested tip's header time is
+        /// behind the change point's block time: Bitcoin reports held back so the committee could see blocks VFX has not
+        /// attested only push the seed's block further out, never into blocks already mined.
+        /// </summary>
+        public const long CommitteeSeedLagBlocksPerStep = 2L;
+        public const long CommitteeSeedLagStepSeconds = 600L;
+        /// <summary>Blocks before a term ends by which its successor's seed must be ready; without it the term lapses and the emergency election runs.</summary>
+        public static long CommitteeSeedDeadlineBlocks = CommitteeSeedDeadlineStandardBlocks;
+        public const long CommitteeSeedDeadlineStandardBlocks = 300L;
+
+        /// <summary>
+        /// From this height the seats vote on checkpoints (every <see cref="FinalityEpochBlocks"/> blocks) and the votes,
+        /// justification and finality are recorded in chain state with a commitment to the state at each checkpoint. Recorded
+        /// only: nothing acts on finality yet. Never before <see cref="SeatRolesHeight"/>, <see cref="SlashableMessageV2Height"/>
+        /// or <see cref="EvidenceRecordHeight"/>.
+        /// </summary>
+        public static long FinalityVoteHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long FinalityVoteTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height nothing rolls back below the last final checkpoint, fork choice and sync read finality, vBTC acts
+        /// only on records in final blocks, a committee censoring votes can be replaced by election, and seats silent through
+        /// a finality stall are suspended. Never before <see cref="FinalityVoteHeight"/>.
+        /// </summary>
+        public static long FinalityEnforceHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long FinalityEnforceTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height recorded evidence of a double or surround finality vote burns and ejects as a conflicting
+        /// attestation does. Never before <see cref="FinalityVoteHeight"/> or <see cref="SlashBurnHeight"/>.
+        /// </summary>
+        public static long FinalitySlashBurnHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long FinalitySlashBurnTestnetHeight = long.MaxValue;
+
+        /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
+        public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
+        public const long FinalityEpochStandardBlocks = 50L;
+        /// <summary>A seat votes for a checkpoint once this many blocks are on it: past the automatic reorg bound and the sync slack.</summary>
+        public const int FinalityVoteDelayBlocks = VerifiedXCore.Utilities.ForkChoiceUtility.MAX_REORG_DEPTH + 2;
+        /// <summary>Votes one finality transaction carries, and its data's size cap.</summary>
+        public const int FinalityVotesPerTx = 64;
+        public const int FinalityTxMaxChars = 32_768;
+        /// <summary>Epochs a node keeps the votes it receives: the proof a censoring committee is replaced on.</summary>
+        public const int FinalityVoteKeepEpochs = 6;
+        /// <summary>Epochs with no new justified checkpoint, votes for one held, before electors may replace the committee.</summary>
+        public const int FinalityCensorshipEpochs = 6;
+        /// <summary>Epochs finality must have stalled before seats with no vote counted are suspended at the next change point.</summary>
+        public const int FinalityOutageEpochs = 24;
+
+        /// <summary>
         /// From this height the Base contract's validator list is the seats and a mint is signed in the V6 form. Set on a
         /// network once the V6 contract is deployed there. Never before <see cref="SeatRolesHeight"/>.
         /// </summary>
