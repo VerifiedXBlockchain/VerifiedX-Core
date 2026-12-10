@@ -424,6 +424,7 @@ namespace VerifiedXCore.Tests
                 Assert.Null(AttestationGuard.SignFor(block, out var why));
                 Assert.Contains("outvoted", why);
                 Assert.Contains("outvoted", SigningRecord.Refusal(Tip + 1));
+                Assert.Contains("outvoted", SigningRecord.ElectionRefusal(Tip, Tip + 1, Tip + 1));
 
                 // No self-heal rolls it back, however long it stays stuck with peers ahead.
                 Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "test"));
