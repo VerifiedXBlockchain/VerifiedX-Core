@@ -263,20 +263,50 @@ namespace VerifiedXCore.Data
         public static long StateAppliedThrough => Volatile.Read(ref _stateAppliedThrough);
         private static long _stateAppliedThrough = -1;
 
-        /// <summary>The state was taken back to, or put back as of, block <paramref name="height"/> (-1: wiped).</summary>
-        internal static void NoteStateAppliedThrough(long height) => Volatile.Write(ref _stateAppliedThrough, height);
+        /// <summary>
+        /// The state was taken back to, or put back as of, block <paramref name="height"/> (-1: wiped). Lowering always
+        /// holds. Raising does not while the state waits for a rebuild or a restore
+        /// (<see cref="Services.StateTreiStatusService.HoldsStateAppliedThroughDown"/>): blocks applied on a state missing
+        /// writes, or on one outvoted on the slashing digest, do not make it applied through them. Only a completed rebuild
+        /// or restore lifts it (<see cref="RaiseStateAppliedThroughOnRepair"/>).
+        /// </summary>
+        internal static void NoteStateAppliedThrough(long height)
+        {
+            if (height > StateAppliedThrough && Services.StateTreiStatusService.HoldsStateAppliedThroughDown()) return;
+            Volatile.Write(ref _stateAppliedThrough, height);
+        }
+
+        /// <summary>
+        /// The state was just marked as needing a rebuild or a restore: it is applied through no block above the one below the
+        /// tip, so the slashing digest of the next block is not settled (SlashDigest.ForBlock), and no count or signature
+        /// reads it, until a rebuild or a restore completes.
+        /// </summary>
+        internal static void HoldStateAppliedThroughBelowTip()
+        {
+            var belowTip = (Globals.LastBlock?.Height ?? 0) - 1;
+            if (StateAppliedThrough > belowTip) Volatile.Write(ref _stateAppliedThrough, belowTip);
+        }
+
+        /// <summary>A completed rebuild or restore (the state marked synced at <paramref name="height"/>): applied through it.</summary>
+        internal static void RaiseStateAppliedThroughOnRepair(long height)
+        {
+            if (height > StateAppliedThrough) Volatile.Write(ref _stateAppliedThrough, height);
+        }
 
         /// <summary>
         /// At start, once the tip is read from the store: the state on disk was applied through it, unless a rebuild or a
-        /// restore that did not finish says otherwise (that node judges no block until one completes). Nothing changes when
-        /// this process already applied or rebuilt state.
+        /// restore that did not finish says otherwise (that node judges no block until one completes). A state that is
+        /// missing writes, or was outvoted on the slashing digest, is held below the tip: a block is stored before its state
+        /// is applied, so the tip's own writes may be the missing ones, and its digest is not read until a rebuild or a
+        /// restore repairs it. Nothing changes when this process already applied or rebuilt state.
         /// </summary>
         internal static void SeedStateAppliedThroughAtStart()
         {
             if (StateAppliedThrough >= 0 || Globals.LastBlock == null || Globals.LastBlock.Height < 0) return;
             var status = Services.StateTreiStatusService.GetStatus();
             if (status?.RestoreDestroyed == true || status?.RebuildInProgress == true || Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
-            NoteStateAppliedThrough(Globals.LastBlock.Height);
+            var tip = Globals.LastBlock.Height;
+            Volatile.Write(ref _stateAppliedThrough, Services.StateTreiStatusService.HoldsStateAppliedThroughDown() ? tip - 1 : tip);
         }
 
         public static async Task<bool> UpdateTreis(Block block)
@@ -321,7 +351,7 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"Block {block.Height}: {stateWrites.Count} write(s) to the state failed on this node's storage; the block's apply is incomplete.", "StateData.UpdateTreis()");
                     return false;
                 }
-                if (applied) Volatile.Write(ref _stateAppliedThrough, block.Height); // only a block applied in full
+                if (applied) NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
                 return applied;
             }
             finally
