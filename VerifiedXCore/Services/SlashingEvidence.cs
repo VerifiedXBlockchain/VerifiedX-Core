@@ -134,9 +134,10 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Two election records by <paramref name="signer"/> for one epoch and rung, naming different caster sets, each signed as
-        /// the V2 election text of this chain. Two texts that differ in any other field but seat the same casters are not an
-        /// offence: the offence is two committees for one rung, compared by address, never by IP, key or payload bytes.
+        /// Two election records by <paramref name="signer"/> for one epoch and rung whose V2 election texts differ, each signed as
+        /// the V2 election text of this chain. An honest elector signs one record per epoch and rung, so any two different texts
+        /// there are the offence, including the same casters under another signed field (a later lapse, another parent). The
+        /// text holds no IP, key or probe result, so two copies that differ only there are one record.
         /// </summary>
         private static (string?, long) CheckElectionRecords(JObject data, string signer)
         {
