@@ -151,7 +151,7 @@ namespace VerifiedXCore.Tests
             var theirs = Chain(genesis, 1_150, 1_250, 1_350);
             Hold(ours);
             Assert.True(CasterMembershipStore.TryMarkSigned(3, "a-record-signed-on-the-old-history", "its-set", 1_300));
-            Assert.True(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "a-rung", 1));
+            Assert.True(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "a-rung", 1, 2, 1));
 
             await PullAt(0, All(theirs));
             Assert.Contains("prevRecordHash mismatch", CasterDiscoveryService.LastAdoptionRefusal);   // what the node logged for days
@@ -168,7 +168,7 @@ namespace VerifiedXCore.Tests
             // What it signed stays: no second set at a seq it signed, no second record for a rung.
             var mark = DbContext.DB_Config!.GetCollection<CasterMembershipStore.SignedSeqMarker>("rsrv_membership_signed").FindById(3L);
             Assert.Equal("its-set", mark?.SetHash);
-            Assert.False(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "another-rung", 1));
+            Assert.False(CasterMembershipStore.TryMarkElectionSigned("an-epoch", 0, "another-rung", 1, 2, 1));
 
             // And it now follows its peers: their next record is taken as ordinary sync takes it.
             var next = theirs.Concat(new[] { Reset(theirs[^1], 1_450) }).ToList();

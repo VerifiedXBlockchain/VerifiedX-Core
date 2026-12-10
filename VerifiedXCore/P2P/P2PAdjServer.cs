@@ -260,6 +260,8 @@ namespace VerifiedXCore.P2P
                 {
                     // A peer's transaction: only validators check vBTC owner deposits against Electrum.
                     using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);
+                    // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
+                    using var evidenceVerdict = EvidenceAdmission.Watch();
                     bool output = false;
                     if (Globals.BlocksDownloadSlim.CurrentCount != 0)
                     {
@@ -278,6 +280,7 @@ namespace VerifiedXCore.P2P
                                         {
 
                                             var txResult = await TransactionValidatorService.VerifyTX(transaction);
+                                            if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(GetIP(Context), transaction, evidenceVerdict, "P2PAdjServer.ReceiveTX()");
                                             if (txResult.Item1 == true)
                                             {
                                                 var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
@@ -351,6 +354,7 @@ namespace VerifiedXCore.P2P
                                     {
 
                                         var txResult = await TransactionValidatorService.VerifyTX(transaction);
+                                        if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(GetIP(Context), transaction, evidenceVerdict, "P2PAdjServer.ReceiveTX()");
                                         if (txResult.Item1 == true)
                                         {
                                             var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
