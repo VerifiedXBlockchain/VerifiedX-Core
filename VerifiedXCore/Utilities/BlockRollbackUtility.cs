@@ -112,6 +112,87 @@ namespace VerifiedXCore.Utilities
             return false;
         }
 
+        /// <summary>Deletes the evidence rollback's pending row (<see cref="SlashingEvidence.RollbackPending"/>); a failure is logged.</summary>
+        private static void ClearEvidenceRollbackPending()
+        {
+            try { SlashingEvidence.ClearRollbackPending(); }
+            catch (Exception ex)
+            {
+                // The start-up repair matches blocks by hash, so a row left behind can't restore evidence onto another branch;
+                // the node is flagged all the same, since its own record of the rollback is now stale.
+                ErrorLogUtility.LogError($"Could not clear the pending evidence rollback: {ex.Message}", "BlockRollbackUtility.ClearEvidenceRollbackPending");
+                StateTreiStatusService.SetIncompleteApply($"The pending evidence rollback could not be cleared after it finished ({ex.Message}).");
+            }
+        }
+
+        /// <summary>
+        /// At node start, before any block is taken, validated or made, and before a revert or rebuild: a fast rollback that
+        /// removed evidence rows and slashing digest entries (<see cref="SlashingEvidence.UndoAbove"/>) and stopped before it
+        /// removed the blocks above its target. While those blocks are still stored (the rollback's tip, by height and hash),
+        /// the rows and entries they recorded go back exactly as they were, and the node is flagged for repair: the rollback may have reversed some of their balances and
+        /// nonces. When the blocks are gone the rollback completed and only its pending row is left: it is deleted, nothing else.
+        /// </summary>
+        public static void RepairInterruptedEvidenceRollback()
+        {
+            EvidenceRollbackPending? pending;
+            try { pending = SlashingEvidence.RollbackPending(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not read the pending evidence rollback: {ex.Message}", "BlockRollbackUtility.RepairInterruptedEvidenceRollback");
+                return;
+            }
+            if (pending == null) return;
+
+            // Which of the blocks the rollback was removing are still stored: a stop can come before any is deleted, or after
+            // only the newer ones are. Rows recorded by a block that is still stored go back; rows of deleted blocks stay out.
+            var stillStored = new HashSet<long>();
+            try
+            {
+                // A height counts only while the block stored there is the very one the rollback was removing (by hash): a
+                // replacement block taken since is another branch, and the rows of the removed one stay out.
+                for (var h = pending.TargetHeight + 1; h <= pending.TipHeight; h++)
+                {
+                    var original = pending.BlockHashes.TryGetValue(h, out var hash) ? hash : h == pending.TipHeight ? pending.TipHash : null;
+                    if (string.IsNullOrEmpty(original)) continue;   // not known: never put back on a guess
+                    if (BlockchainData.GetBlockByHeight(h)?.Hash is { } stored && string.Equals(stored, original, StringComparison.Ordinal)) stillStored.Add(h);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Whether the blocks are still stored is unknown: the pending row stays for the next start, and the node is flagged.
+                StateTreiStatusService.SetIncompleteApply($"A fast rollback to block {pending.TargetHeight} left evidence rows removed, and the block store could not be read to put them back ({ex.Message}).");
+                return;
+            }
+            if (stillStored.Count == 0)
+            {
+                ClearEvidenceRollbackPending();
+                LogUtility.Log($"[RollbackFast] The rollback to block {pending.TargetHeight} completed before the node stopped: cleared its pending row.", "BlockRollback");
+                return;
+            }
+
+            // The slashing digest entries go back with the rows of the same blocks, so the table still matches the rows.
+            var back = new SlashingEvidence.Removed();
+            back.Rows.AddRange(pending.Rows.Where(r => stillStored.Contains(r.LastModifiedHeight)));
+            back.DigestEntries.AddRange((pending.DigestEntries ?? new List<SlashDigestEntry>()).Where(e => stillStored.Contains(e.LastModifiedHeight)));
+            // Flagged first, durably, before the put-back deletes the pending row: a stop between the two must still leave the
+            // node marked for repair, since the stopped rollback may have reversed some balances and nonces.
+            StateTreiStatusService.SetIncompleteApply(
+                $"A fast rollback to block {pending.TargetHeight} stopped before it removed every block above it (tip {pending.TipHeight}); its balances and nonces may be partly reversed.");
+            string what;
+            try
+            {
+                if (back.Count > 0) SlashingEvidence.PutBack(back);
+                else ClearEvidenceRollbackPending();
+                what = $"{back.Rows.Count} of its {pending.Rows.Count} evidence row(s) and {back.DigestEntries.Count} of its {pending.DigestEntries?.Count ?? 0} slashing digest entry(ies), those of blocks still stored, were put back";
+            }
+            catch (Exception ex)
+            {
+                what = $"its {back.Rows.Count} evidence row(s) and {back.DigestEntries.Count} slashing digest entry(ies) of blocks still stored could not be put back ({ex.Message})";
+                ClearEvidenceRollbackPending();
+            }
+            LogUtility.Log($"[RollbackFast] Repaired an interrupted rollback to block {pending.TargetHeight}: {what}.", "BlockRollback");
+        }
+
         /// <summary>
         /// FORK-RECOVERY FAST PATH: Incremental rollback that undoes state changes for
         /// only the removed block(s) rather than replaying the entire chain from genesis.
@@ -139,6 +220,9 @@ namespace VerifiedXCore.Utilities
             // The evidence rows this rollback removed, put back if it then does not complete (FallBackAfterUndo).
             var removedEvidence = new SlashingEvidence.Removed();
             var undoTip = 0L;
+            // Set once Step 3 writes its first reversal: from then on a rollback that does not complete may leave balances and
+            // nonces partly reversed, which no later block repairs.
+            var reversalBegan = false;
             // The state's applied-through height before the undo: put back with the evidence when the rollback does not complete.
             var appliedBeforeUndo = StateData.StateAppliedThrough;
             void PutBack()
@@ -148,8 +232,20 @@ namespace VerifiedXCore.Utilities
             }
             async Task<bool> FallBackAfterUndo()
             {
-                var restored = await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
-                if (!restored) PutBack();
+                var restored = false;
+                try { restored = await RollbackBlocks(numBlocksRollback, manageIsResyncing: false); }
+                finally
+                {
+                    if (!restored)
+                    {
+                        // Flagged before the put-back clears the pending row, so a stop between the two still leaves the mark.
+                        if (reversalBegan && !SnapshotRestoreUtility.StateDestroyedByFailedRestore)
+                            StateTreiStatusService.SetIncompleteApply($"A fast rollback from block {undoTip} that did not complete had begun reversing its blocks' balances and nonces: they may be partly reversed.");
+                        PutBack();
+                        reversalBegan = false;
+                    }
+                    ClearEvidenceRollbackPending();
+                }
                 return restored;
             }
 
@@ -197,7 +293,7 @@ namespace VerifiedXCore.Utilities
                     // target is not read until the rollback completes (the tip then is the target) or is put back.
                     appliedBeforeUndo = StateData.StateAppliedThrough;
                     StateData.NoteStateAppliedThrough(Math.Min(appliedBeforeUndo, targetHeight));
-                    removedEvidence = SlashingEvidence.UndoAbove(targetHeight);
+                    removedEvidence = SlashingEvidence.UndoAbove(targetHeight, tip: blocksToRemove[0], removing: blocksToRemove);
                     if (removedEvidence.Count > 0)
                         LogUtility.Log($"[RollbackFast] Removed {removedEvidence.Rows.Count} evidence row(s) and {removedEvidence.DigestEntries.Count} slashing digest entry(ies) recorded above block {targetHeight}.", "BlockRollback");
                 }
@@ -225,6 +321,7 @@ namespace VerifiedXCore.Utilities
                         try
                         {
                             ReverseTxForTests?.Invoke(tx);
+                            reversalBegan = true;
 
                             // Reverse From address: restore balance (add back amount + fee), decrement nonce
                             if (tx.FromAddress != "Coinbase_TrxFees" && tx.FromAddress != "Coinbase_BlkRwd")
@@ -296,6 +393,9 @@ namespace VerifiedXCore.Utilities
                 // Step 5 + 6: Update Globals.LastBlock to the new tip and clear stale in-memory
                 // queues (shared with SnapshotRestoreUtility).
                 RefreshInMemoryTip(targetHeight);
+
+                // The blocks are gone and the tip moved: the evidence rows they recorded no longer need putting back.
+                ClearEvidenceRollbackPending();
 
                 LogUtility.Log(
                     $"[RollbackFast] SUCCESS: Rolled back {numBlocksRollback} block(s). " +

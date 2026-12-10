@@ -817,10 +817,10 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void test_equivocation_a_validator_signs_one_record_per_rung()
         {
-            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-a", 1));
-            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-a", 1));
-            Assert.False(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-b", 1));
-            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 1, "record-b", 1));
+            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-a", 1, 2, 1));
+            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-a", 1, 2, 1));
+            Assert.False(CasterMembershipStore.TryMarkElectionSigned("epoch", 0, "record-b", 1, 2, 1));
+            Assert.True(CasterMembershipStore.TryMarkElectionSigned("epoch", 1, "record-b", 1, 2, 1));
         }
 
         /// <summary>

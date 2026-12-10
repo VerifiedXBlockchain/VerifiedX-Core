@@ -61,5 +61,13 @@ namespace VerifiedXCore.Models
 
         /// <summary>The height of the block <see cref="SlashDigestOutvoted"/> was recorded at.</summary>
         public long? SlashDigestOutvotedAt { get; set; }
+
+        /// <summary>
+        /// Set with <see cref="IncompleteApply"/> when a burn that a stop cut off between its writes is found at the next look
+        /// (SlashingEvidence.CompletePendingBurns): whatever became of its debit, the rest of that block's writes may be
+        /// missing, so this node judges and commits no block until a rebuild or a snapshot restore repairs the state. Cleared
+        /// as IncompleteApply is.
+        /// </summary>
+        public bool? BurnCutOff { get; set; }
     }
 }

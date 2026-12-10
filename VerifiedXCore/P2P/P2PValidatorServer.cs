@@ -853,6 +853,8 @@ namespace VerifiedXCore.P2P
                 {
                     // A peer's transaction: only validators check vBTC owner deposits against Electrum.
                     using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);
+                    // Evidence refused for good costs its relayer (EvidenceAdmission).
+                    using var evidenceVerdict = EvidenceAdmission.Watch();
                     var result = "";
 
                     var data = JsonConvert.SerializeObject(txReceived);
@@ -878,6 +880,7 @@ namespace VerifiedXCore.P2P
                                 var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(txReceived) : await TransactionValidatorService.VerifyTX(txReceived, false, false, true); //sends tx to connected peers
                                 if (txResult.Item1 == false)
                                 {
+                                    EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PValidatorServer.SendTxToMempoolVals()");
                                     try
                                     {
                                         TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
@@ -1001,6 +1004,7 @@ namespace VerifiedXCore.P2P
                             var txResult = await TransactionValidatorService.VerifyTX(txReceived);
                             if (!txResult.Item1)
                             {
+                                EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PValidatorServer.SendTxToMempoolVals()");
                                 try
                                 {
                                     TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy

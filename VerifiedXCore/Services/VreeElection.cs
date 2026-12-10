@@ -247,7 +247,8 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The candidates a probe found down at the tip: no answer, or an answer at another height. A member of a rung of this
+        /// The candidates a probe found down at the tip: no answer, an answer at another height, or one silenced past the tip
+        /// (it would sit seated and sign nothing, as a restarted node under its floor does). A member of a rung of this
         /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>).
         /// A candidate whose address was not probed is not found down.
         /// </summary>
@@ -258,7 +259,7 @@ namespace VerifiedXCore.Services
             foreach (var (address, ip, seated) in candidates)
             {
                 if (!byIp.TryGetValue(ip, out var reply)) continue;
-                if (reply.Height != tipHeight || (seated && !reply.Casting)) down.Add(address);
+                if (reply.Height != tipHeight || (seated && !reply.Casting) || reply.SilencedThrough > tipHeight) down.Add(address);
             }
             return down;
         }
@@ -813,17 +814,23 @@ namespace VerifiedXCore.Services
             var payload = CasterMembershipStore.CanonicalPayload(c);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var slashed = ValidatorBond.SlashedAmong(signatures.Select(sig => sig?.SignerAddress ?? ""), c.EffectiveFromHeight);
-            var valid = 0;
+            var verified = new List<RecordSignature>();
+            string? refusal = null;
             foreach (var sig in signatures)
             {
-                if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature)) return "an empty signature";
-                if (!epoch.Electors.ContainsKey(sig.SignerAddress)) return $"a signature from {sig.SignerAddress}, which is not an elector";
-                if (!seen.Add(sig.SignerAddress)) return $"two signatures from {sig.SignerAddress}";
+                if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature)) { refusal = "an empty signature"; break; }
+                if (!epoch.Electors.ContainsKey(sig.SignerAddress)) { refusal = $"a signature from {sig.SignerAddress}, which is not an elector"; break; }
+                if (!seen.Add(sig.SignerAddress)) { refusal = $"two signatures from {sig.SignerAddress}"; break; }
+                // A slashed elector's signature counts for nothing (and is not verified): it never makes evidence either, as
+                // evidence against a slashed address is refused.
                 if (slashed.Contains(sig.SignerAddress)) continue;
-                if (!SignatureService.VerifySignature(sig.SignerAddress, payload, sig.Signature)) return $"an invalid signature from {sig.SignerAddress}";
-                valid++;
+                if (!SignatureService.VerifySignature(sig.SignerAddress, payload, sig.Signature)) { refusal = $"an invalid signature from {sig.SignerAddress}"; break; }
+                verified.Add(sig);
             }
-            return valid >= need ? null : $"signatures {valid}/{need} from the electorate";
+            // Node-local, and never changes the answer: the electors' signatures this check verified, an elector's two texts
+            // for one rung making evidence. The watcher verifies nothing itself, so a junk record costs no more than before.
+            EvidenceWatcher.SawElectionRecord(epoch, c, payload, verified);
+            return refusal ?? (verified.Count >= need ? null : $"signatures {verified.Count}/{need} from the electorate");
         }
 
         /// <summary>

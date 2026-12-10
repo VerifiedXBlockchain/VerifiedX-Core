@@ -36,6 +36,7 @@ namespace VerifiedXCore.Tests
             (Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height, Globals.VrfSeedHeight, Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight);
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
+        private readonly IReadOnlyList<ChainEpochs.Entry> _priorEpochs = Globals.ChainEpochList;
         private const string Genesis = "9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
         private static readonly string Parent = new('a', 64);
         private static readonly string Other = new('3', 64);
@@ -62,6 +63,9 @@ namespace VerifiedXCore.Tests
             ConsensusMessageFormatter.ForgetGenesisForTests();
             SlashingEvidence.AfterEachWriteForTests = null;
             SlashingEvidence.BeforeChainReadForTests = null;
+            SlashingEvidence.ForgetSeatRefusalsForTests();
+            SignatureService.BeforeVerifyForTests = null;
+            Globals.ChainEpochList = _priorEpochs;
             BlockRollbackUtility.ReverseTxForTests = null;
             StateData.TxApplyForTests = null;
             base.Dispose();
@@ -421,17 +425,24 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(pending.Hash, (await TransactionData.ProcessTxPool()).Select(t => t.Hash));
             Assert.Null(pool.FindOne(x => x.Hash == pending.Hash));
 
-            // Two pending for one offence: both go into the block, which is valid, and the second records nothing.
+            // A second evidence for an offence already waiting is refused by the mempool, at admission before its signatures
+            // and at insert, never swapped in; a block that carries two for one offence (as another producer's may) is still
+            // valid, and the second records nothing.
             var a = Sent(Signers[0], Pair(k, Text(h - 1, 1, 1_000), Text(h - 1, 2, 1_001)));
             var b = Sent(Signers[3], Pair(k, Text(h - 1, 3, 1_002), Text(h - 1, 4, 1_003)));
             await Admit(a);
-            await Admit(b);
+            var (verified, verifiedWhy) = await TransactionValidatorService.VerifyTX(b);
+            Assert.False(verified);
+            Assert.Contains("already waiting", verifiedWhy);
+            b.TransactionRating = TransactionRating.A;
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(b, pool, out var secondWhy));
+            Assert.Contains("already waiting", secondWhy);
             var chosen = await TransactionData.ProcessTxPool();
             Assert.Contains(a.Hash, chosen.Select(t => t.Hash));
-            Assert.Contains(b.Hash, chosen.Select(t => t.Hash));
-            Assert.True(await Take(Next(chosen.ToArray())));
+            Assert.DoesNotContain(b.Hash, chosen.Select(t => t.Hash));
+            Assert.True(await Take(Next(a, b)));
             Assert.Equal(2, SlashingEvidence.RowsFor(k.Address).Count);
-            Assert.Contains(SlashingEvidence.Row(Key(k, h - 1))!.TransactionHash, new[] { a.Hash, b.Hash });
+            Assert.Equal(a.Hash, SlashingEvidence.Row(Key(k, h - 1))!.TransactionHash);
         }
 
         /// <summary>
@@ -880,6 +891,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(balanceStepFailed);
                 Assert.Equal(tip, Tip);
                 Assert.Equal(recorded, Image());
+                Assert.Null(SlashingEvidence.RollbackPending());
                 Assert.False(StateTreiStatusService.NeedsRepair());
 
                 // The rows cannot go back: the node is flagged.
@@ -889,6 +901,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(balanceStepFailed);
                 Assert.Equal(tip, Tip);
                 Assert.Empty(SlashingEvidence.AllRows());
+                Assert.Null(SlashingEvidence.RollbackPending());
                 Assert.True(StateTreiStatusService.NeedsRepair());
             }
             finally
@@ -1033,6 +1046,212 @@ namespace VerifiedXCore.Tests
             Assert.False(StateData.LastApplyHadNodeLocalFault);
             Assert.Equal(recorded, Image());
             Assert.False(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>
+        /// The fast rollback writes the pending row with the undo, holding the target, its tip and the rows removed, and deletes
+        /// it once the blocks are gone. A rollback that removes no evidence row (here a block that carries none) writes none.
+        /// </summary>
+        [Fact]
+        public async Task TheFastRollback_HoldsAPendingRowWhileItRuns_AndACompletedOneLeavesNone()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var below = Tip;
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
+            var (tip, recorded) = (Globals.LastBlock, Image());
+
+            EvidenceRollbackPending? duringReversal = null;
+            BlockRollbackUtility.ReverseTxForTests = _ => duringReversal ??= SlashingEvidence.RollbackPending();
+            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            Assert.NotNull(duringReversal);
+            Assert.Equal((below, tip.Height, tip.Hash), (duringReversal!.TargetHeight, duringReversal.TipHeight, duringReversal.TipHash));
+            Assert.Equal(recorded, JsonConvert.SerializeObject(duringReversal.Rows));
+            Assert.Equal(SlashingEvidence.AttestationKind, Assert.Single(duringReversal.DigestEntries).Kind);
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.False(StateTreiStatusService.NeedsRepair());
+
+            // No evidence above the target: nothing is written, during the rollback or after it.
+            Assert.True(await Take(Next()));
+            var reversals = 0;
+            BlockRollbackUtility.ReverseTxForTests = _ => { reversals++; Assert.Null(SlashingEvidence.RollbackPending()); };
+            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            Assert.Equal(below, Tip);
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.Equal(0, SlashingEvidence.UndoAbove(below).Count);
+            Assert.Null(SlashingEvidence.RollbackPending());
+        }
+
+        /// <summary>
+        /// A node that stopped after the undo and before the blocks were removed (the undo's own write, then nothing) still
+        /// holds the evidence block: at its next start the rows go back exactly as they were, the pending row goes, and the
+        /// node is flagged, since the stopped rollback may have reversed some of the block's balances and nonces.
+        /// </summary>
+        [Fact]
+        public async Task AStopAfterTheUndo_BeforeTheBlocksGo_PutsTheRowsBackAtStart_AndFlagsTheNode()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var h = Tip - 1;
+            var below = Tip;
+            Assert.True(await Take(Next(
+                Sent(Signers[0], Pair(culprit, Text(h, 1, 1_000), Text(h, 2, 1_001))),
+                Sent(Signers[2], Pair(culprit, Text(h - 1, 1, 1_000), Text(h - 1, 2, 1_001))))));
+            var (tip, recorded) = (Tip, Image());
+            Assert.Equal(2, SlashingEvidence.AllRows().Count);
+
+            var entries = JsonConvert.SerializeObject(SlashDigest.AllEntries());
+            var removed = SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock);
+            Assert.Equal((2, 2), (removed.Rows.Count, removed.DigestEntries.Count));
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.Empty(SlashDigest.AllEntries());
+            Assert.NotNull(SlashingEvidence.RollbackPending());
+
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+            Assert.Equal(recorded, Image());
+            Assert.Equal(entries, JsonConvert.SerializeObject(SlashDigest.AllEntries()));
+            Assert.Null(SlashDigest.MismatchWithEvidence());
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.Equal(tip, Tip);
+            Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>
+        /// A node that stopped part way through removing two evidence blocks (the newer one gone, the older one still stored):
+        /// at its next start the older block's rows go back, the newer block's stay out, and the node is flagged.
+        /// </summary>
+        [Fact]
+        public async Task AStopWithSomeBlocksRemoved_PutsBackOnlyTheRowsOfBlocksStillStored_AndFlagsTheNode()
+        {
+            await StartTheChain(3);
+            await Advance(4);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var other = _members[^2];
+            var below = Tip;
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
+            var older = Tip;
+            var olderBlock = Globals.LastBlock;
+            Assert.True(await Take(Next(Sent(Signers[2], Pair(other, Text(Tip - 2, 1, 1_000), Text(Tip - 2, 2, 1_001))))));
+            Assert.Equal(2, SlashingEvidence.AllRows().Count);
+
+            var removed = SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock, removing: new[] { Globals.LastBlock, olderBlock });
+            Assert.Equal((2, 2), (removed.Rows.Count, removed.DigestEntries.Count));
+            VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > older);
+            BlockRollbackUtility.RefreshInMemoryTip(older);
+
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+            var back = Assert.Single(SlashingEvidence.AllRows());
+            Assert.Equal(older, back.LastModifiedHeight);
+            Assert.Equal(older, Assert.Single(SlashDigest.AllEntries()).Height);
+            Assert.Null(SlashDigest.MismatchWithEvidence());
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>
+        /// A finished rollback whose pending row was left behind, with a replacement block taken since at a removed height below
+        /// the old tip: that block is another branch's (its hash differs), so none of the removed evidence comes back.
+        /// </summary>
+        [Fact]
+        public async Task AReplacementBlockAtARemovedHeight_GetsNoneOfTheRemovedEvidence()
+        {
+            await StartTheChain(3);
+            await Advance(4);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var below = Tip;
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
+            var first = Globals.LastBlock;
+            Assert.True(await Take(Next()));
+            var second = Globals.LastBlock;
+            Assert.Single(SlashingEvidence.UndoAbove(below, tip: second, removing: new[] { second, first }).Rows);
+            VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > below);
+            BlockRollbackUtility.RefreshInMemoryTip(below);
+            Assert.True(await Take(Next()));                       // another block at the first removed height
+            Assert.NotEqual(first.Hash, Globals.LastBlock.Hash);
+
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.False(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>
+        /// A node that stopped after the blocks were removed and before the pending row was deleted: the rollback completed, so
+        /// at its next start only the pending row goes, also when a different block now stands at the removed height. The rows
+        /// stay removed and the node is not flagged.
+        /// </summary>
+        [Fact]
+        public async Task AStopAfterTheBlocksWent_BeforeThePendingRowWasCleared_StartDeletesOnlyThePendingRow()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var below = Tip;
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
+            Assert.Single(SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock).Rows);
+            VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > below);
+            BlockRollbackUtility.RefreshInMemoryTip(below);
+            Assert.Equal(below, Tip);
+
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.Equal(below, Tip);
+            Assert.False(StateTreiStatusService.NeedsRepair());
+
+            // Again, with another block taken at the removed height before the start.
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
+            var evidenceTip = Globals.LastBlock;
+            Assert.Single(SlashingEvidence.UndoAbove(below, tip: evidenceTip).Rows);
+            VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > below);
+            BlockRollbackUtility.RefreshInMemoryTip(below);
+            Assert.True(await Take(Next()));
+            Assert.Equal(evidenceTip.Height, Tip);
+            Assert.NotEqual(evidenceTip.Hash, Globals.LastBlock.Hash);
+
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.False(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>
+        /// A fast rollback that fails once it has begun reversing balances (here at the block's second transaction), with no
+        /// snapshot to restore: the rows go back and the pending row goes, and the node is flagged, as the first transaction's
+        /// balances and nonce stay reversed. A failure before any reversal flags nothing (the test above).
+        /// </summary>
+        [Fact]
+        public async Task AFallbackAfterTheBalancesBeganReversing_FlagsTheNode()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var h = Tip - 1;
+            Assert.True(await Take(Next(
+                Sent(Signers[0], Pair(culprit, Text(h, 1, 1_000), Text(h, 2, 1_001))),
+                Sent(Signers[2], Pair(culprit, Text(h - 1, 1, 1_000), Text(h - 1, 2, 1_001))))));
+            var (tip, recorded) = (Tip, Image());
+
+            var reversals = 0;
+            BlockRollbackUtility.ReverseTxForTests = _ => { if (++reversals == 2) throw new IOException("injected second reversal"); };
+            try { Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            Assert.Equal(2, reversals);
+            Assert.Equal(tip, Tip);
+            Assert.Equal(recorded, Image());
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.True(StateTreiStatusService.NeedsRepair());
         }
 
         // ── Election records ────────────────────────────────────────────────────────────────────────
