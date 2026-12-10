@@ -592,6 +592,7 @@ namespace VerifiedXCore.Tests
             Globals.IsCustomTestNet = false;
             Globals.SlashableMessageV2Height = 9_000_000L;
             Globals.EvidenceRecordHeight = 9_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
             Globals.ReleaseProofHeight = 9_000_000L;
             Globals.MembershipChainHeight = 8_000_000L;
 
