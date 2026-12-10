@@ -52,6 +52,7 @@ namespace VerifiedXCore.Tests
             foreach (var s in _seats)
                 DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Upsert(new ValidatorBondRow { Address = s.Address, BondedAtHeight = 1, FundedSinceHeight = 1 });
             FinalityVotePool.ResetForTests();
+            FinalityVoteService.ResetForTests();
         }
 
         public void Dispose()
@@ -227,7 +228,19 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((60L, 61L, _seats[0].Address), (v!.SourceEpoch, v.TargetEpoch, v.Voter));
                 Assert.Equal(CheckpointCommitment.At(610)!.Commitment, v.TargetCommitment);
                 Assert.Single(FinalityVotePool.ForTarget(61));
-                Assert.Equal("voted already", await FinalityVoteService.VoteOnceAsync());
+                Assert.Equal("voted already, sent recently", await FinalityVoteService.VoteOnceAsync());
+
+                // A send that failed is made again, the same vote, once the wait between sends has passed.
+                FinalityVoteService.ResetForTests();
+                FinalityVotePool.ResetForTests();
+                var resent = await FinalityVoteService.VoteOnceAsync();
+                Assert.Equal("resent: " + text, resent);
+                Assert.Single(FinalityVotePool.ForTarget(61));
+
+                // Once a block carries it, it is not sent again.
+                await Apply(623, VotesTx(FinalityVotePool.ForTarget(61).Single()));
+                FinalityVoteService.ResetForTests();
+                Assert.Equal("voted already, and carried", await FinalityVoteService.VoteOnceAsync());
             }
             finally
             {
