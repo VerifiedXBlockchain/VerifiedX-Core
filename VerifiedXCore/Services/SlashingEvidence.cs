@@ -133,7 +133,12 @@ namespace VerifiedXCore.Services
                 ? null : (hash!, winner!, prev!, sig!);
         }
 
-        /// <summary>Two election records by <paramref name="signer"/> for one epoch and rung, with different contents, each naming this chain.</summary>
+        /// <summary>
+        /// Two election records by <paramref name="signer"/> for one epoch and rung whose V2 election texts differ, each signed as
+        /// the V2 election text of this chain. An honest elector signs one record per epoch and rung, so any two different texts
+        /// there are the offence, including the same casters under another signed field (a later lapse, another parent). The
+        /// text holds no IP, key or probe result, so two copies that differ only there are one record.
+        /// </summary>
         private static (string?, long) CheckElectionRecords(JObject data, string signer)
         {
             var a = ElectionRecord(data["A"]);
@@ -148,7 +153,11 @@ namespace VerifiedXCore.Services
             string pa, pb;
             try { (pa, pb) = (CasterMembershipStore.CanonicalPayload(ra), CasterMembershipStore.CanonicalPayload(rb)); }
             catch { return ("A record in the evidence cannot be read.", 0); }
-            if (string.Equals(pa, pb, StringComparison.Ordinal)) return ("The two records are the same record.", 0);
+            // The V2 text holds every field the chain acts on and no IP, key or probe result, so an honest elector, which signs
+            // one record per epoch and rung, never signs two texts there: any two different texts are the offence, the same
+            // caster set on two forks included.
+            if (string.Equals(pa, pb, StringComparison.Ordinal))
+                return ("The two records are the same record.", 0);
             if (!SignatureService.VerifySignature(signer, pa, sa) || !SignatureService.VerifySignature(signer, pb, sb))
                 return ($"A record in the evidence is not signed by {signer}.", 0);
             return (null, Math.Min(ra.EffectiveFromHeight, rb.EffectiveFromHeight));
