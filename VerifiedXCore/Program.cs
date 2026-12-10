@@ -942,6 +942,7 @@ namespace VerifiedXCore
             _ = FortisPoolService.PopulateFortisPoolCache();
             _ = MempoolBroadcastService.Run();
             _ = ValidatorMembershipPull.RunLoop();
+            _ = EvidenceWatcher.RunAsync();
 
             //_ = ValidatorService.ValidatingMonitorService();
 

@@ -173,6 +173,9 @@ namespace VerifiedXCore
             // the chain, and the Base list is the seats only once the roles read them: on any network.
             Globals.SeatRolesHeight = Math.Max(Globals.SeatRolesHeight, Globals.SeatPopulationHeight);
             Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height);
+            // Evidence is read with its dates as text and signed in the canonical form: never before either rule.
+            Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.CanonicalSignatureHeight);
+            Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.DataDatesAsTextHeight);
             // A release proof is checked only on the text that carries it, nothing burns before it is recorded, and an
             // election record burns only once an attestation does: on any network.
             Globals.ReleaseProofHeight = Math.Max(Globals.ReleaseProofHeight, Globals.SlashableMessageV2Height);

@@ -797,14 +797,20 @@ namespace VerifiedXCore.Services
             if (signatures.Count > need) return $"{signatures.Count} signatures, more than the {need} that ratify";
             var payload = CasterMembershipStore.CanonicalPayload(c);
             var valid = new HashSet<string>(StringComparer.Ordinal);
+            var verified = new List<RecordSignature>();
+            string? refusal = null;
             foreach (var sig in signatures)
             {
-                if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature)) return "an empty signature";
-                if (!epoch.Electors.ContainsKey(sig.SignerAddress)) return $"a signature from {sig.SignerAddress}, which is not an elector";
-                if (!valid.Add(sig.SignerAddress)) return $"two signatures from {sig.SignerAddress}";
-                if (!SignatureService.VerifySignature(sig.SignerAddress, payload, sig.Signature)) return $"an invalid signature from {sig.SignerAddress}";
+                if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature)) { refusal = "an empty signature"; break; }
+                if (!epoch.Electors.ContainsKey(sig.SignerAddress)) { refusal = $"a signature from {sig.SignerAddress}, which is not an elector"; break; }
+                if (!valid.Add(sig.SignerAddress)) { refusal = $"two signatures from {sig.SignerAddress}"; break; }
+                if (!SignatureService.VerifySignature(sig.SignerAddress, payload, sig.Signature)) { refusal = $"an invalid signature from {sig.SignerAddress}"; break; }
+                verified.Add(sig);
             }
-            return valid.Count >= need ? null : $"signatures {valid.Count}/{need} from the electorate";
+            // Node-local, and never changes the answer: the electors' signatures this check verified, an elector's two texts
+            // for one rung making evidence. The watcher verifies nothing itself, so a junk record costs no more than before.
+            EvidenceWatcher.SawElectionRecord(epoch, c, payload, verified);
+            return refusal ?? (valid.Count >= need ? null : $"signatures {valid.Count}/{need} from the electorate");
         }
 
         /// <summary>

@@ -450,6 +450,16 @@ namespace VerifiedXCore.Services
             var watchedCancel = txRequest.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_CANCEL
                 && VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.IsWatched(txRequest);
 
+            // Evidence at admission: the cheap structural checks first (size, form, kind, window, the signer's bond, the
+            // offence's record), before the sender's account and signature, and long before the check's own signature and
+            // membership reads below. Node-local: a block is judged as before, by SlashingEvidence.Check.
+            if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE && blockHeight == null && !blockVerify && !blockDownloads
+                && SlashingEvidence.AdmissionRefusal(txRequest, (Globals.LastBlock?.Height ?? 0) + 1) is { Refusal: { } admissionRefusal } admissionVerdict)
+            {
+                EvidenceAdmission.Note(admissionVerdict.ForGood);
+                return (false, admissionRefusal);
+            }
+
             var accStTrei = StateData.GetAccountStateTrei();
             var from = StateData.GetSpecificAccountStateTrei(txRequest.FromAddress);
 
@@ -632,8 +642,12 @@ namespace VerifiedXCore.Services
             // the membership chain, the election's epoch and the bond, and a transaction from no account or signed by
             // nobody never reaches those reads.
             if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE
-                && SlashingEvidence.Check(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)).Refusal is { } evidenceRefusal)
+                && SlashingEvidence.Judge(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1),
+                    admission: blockHeight == null && !blockVerify && !blockDownloads) is { Refusal: { } evidenceRefusal } evidenceVerdict)
+            {
+                EvidenceAdmission.Note(evidenceVerdict.ForGood); // node-local: the receiving route may penalise its relayer
                 return (false, evidenceRefusal);
+            }
 
             // The rules below read the contract call the dispatcher runs, or the transaction is refused.
             var contractCallError = LedgerIntegrityRules.ContractCallIsReadable(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
