@@ -97,7 +97,7 @@ namespace VerifiedXCore.Tests
             Services.SlashCorrection At(string key, long height, decimal amount = 5_000M, string address = a) => new(address, key, height, amount);
             var good = new[]
             {
-                At(Key(1_000), 2_000), At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.ElectionKind, "e", 1), 2_100, 0.5M),
+                At(Key(1_000), 2_000), At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.ElectionKind, new string('e', 64), 1), 2_100, 0.5M),
                 At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalityDoubleKind, 7L), 2_200),
                 At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalitySurroundKind, 9L, 8L), 2_300),
             };
@@ -130,6 +130,66 @@ namespace VerifiedXCore.Tests
                 Assert.Throws<FormatException>(() => Globals.ApplyNetworkHeights());
             }
             finally { Globals.CustomTestNetSlashCorrections = priorCustom; }
+        }
+
+        /// <summary>
+        /// A correction names its offence as evidence records it, every part present and well formed for its kind: a key with a
+        /// part missing, a part too many, or a height, epoch, rung or hash that is not one stops the node at start, never a
+        /// silent no-op at its block.
+        /// </summary>
+        [Theory]
+        [InlineData("Attestation|1000", true)]
+        [InlineData("Attestation|0", true)]
+        [InlineData("Attestation|", false)]
+        [InlineData("Attestation", false)]
+        [InlineData("Attestation|x", false)]
+        [InlineData("Attestation|-5", false)]
+        [InlineData("Attestation|+5", false)]
+        [InlineData("Attestation|05", false)]
+        [InlineData("Attestation| 5", false)]
+        [InlineData("Attestation|1.5", false)]
+        [InlineData("Attestation|99999999999999999999", false)]
+        [InlineData("Attestation|1000|7", false)]
+        [InlineData("Election|HASH|2", true)]
+        [InlineData("Election|HASH|0", true)]
+        [InlineData("Election|HASH|", false)]
+        [InlineData("Election|HASH", false)]
+        [InlineData("Election||2", false)]
+        [InlineData("Election|e|2", false)]
+        [InlineData("Election|UPPERHASH|2", false)]
+        [InlineData("Election|HASH|-1", false)]
+        [InlineData("Election|HASH|r", false)]
+        [InlineData("Election|HASH|2147483648", false)]
+        [InlineData("Election|HASH|2|3", false)]
+        [InlineData("FinalityDouble|7", true)]
+        [InlineData("FinalityDouble|", false)]
+        [InlineData("FinalityDouble", false)]
+        [InlineData("FinalityDouble|seven", false)]
+        [InlineData("FinalityDouble|7|8", false)]
+        [InlineData("FinalitySurround|9|8", true)]
+        [InlineData("FinalitySurround|9|", false)]
+        [InlineData("FinalitySurround||8", false)]
+        [InlineData("FinalitySurround|9", false)]
+        [InlineData("FinalitySurround|9|x", false)]
+        [InlineData("FinalitySurround|8|8", false)]
+        [InlineData("FinalitySurround|8|9", false)]
+        [InlineData("FinalitySurround|9|8|7", false)]
+        [InlineData("attestation|1000", false)]
+        public void SlashCorrections_AnOffenceKeyMissingOrMalformingAPart_StopsTheNode(string offence, bool taken)
+        {
+            const string a = "RAddressOfTheCorrectedValidator000";
+            var key = $"{a}|{offence.Replace("UPPERHASH", new string('E', 64)).Replace("HASH", new string('e', 64))}";
+            var list = new[] { new Services.SlashCorrection(a, key, 2_000, 5_000M) };
+            if (taken)
+            {
+                Services.SlashCorrections.Validate(list, 1_500);
+                Assert.Null(Services.SlashCorrections.OffenceKeyRefusal(a, key));
+            }
+            else
+            {
+                var refused = Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(list, 1_500));
+                Assert.Contains("is not an offence of", refused.Message);
+            }
         }
 
         [Fact]

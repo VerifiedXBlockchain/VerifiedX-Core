@@ -1,3 +1,4 @@
+using System.Globalization;
 using LiteDB;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -33,9 +34,44 @@ namespace VerifiedXCore.Services
         };
 
         /// <summary>
+        /// Why <paramref name="key"/> is not an offence key of <paramref name="address"/> as evidence records one, or null:
+        /// <c>address|Attestation|height</c>, <c>address|Election|epochHash|rung</c> (the epoch hash 64 lower-case hex characters,
+        /// as the V2 election text holds it), <c>address|FinalityDouble|targetEpoch</c> or
+        /// <c>address|FinalitySurround|outerTargetEpoch|innerTargetEpoch</c> (the outer target above the inner). Heights, epochs
+        /// and rungs are whole numbers of 0 or more, written as the key writes them (no sign, no leading zero). Pure.
+        /// </summary>
+        internal static string? OffenceKeyRefusal(string address, string key)
+        {
+            var parts = key.Split('|');
+            if (parts.Length < 3 || !string.Equals(parts[0], address, StringComparison.Ordinal) || !OffenceKinds.Contains(parts[1], StringComparer.Ordinal))
+                return $"it does not start with {address}| and one of the kinds {string.Join(", ", OffenceKinds)}";
+            var kind = parts[1];
+            var expected = kind == SlashingEvidence.ElectionKind || kind == SlashingEvidence.FinalitySurroundKind ? 4 : 3;
+            if (parts.Length != expected) return $"a {kind} offence has {expected - 2} value(s) after its kind, not {parts.Length - 2}";
+            switch (kind)
+            {
+                case SlashingEvidence.AttestationKind:
+                    return WholeNumber(parts[2]) == null ? $"the height '{parts[2]}' is not a whole number" : null;
+                case SlashingEvidence.ElectionKind:
+                    if (!AttestationV2.IsHash64(parts[2])) return $"the epoch hash '{parts[2]}' is not 64 lower-case hex characters";
+                    return WholeNumber(parts[3]) is not { } rung || rung > int.MaxValue ? $"the rung '{parts[3]}' is not a whole number" : null;
+                case SlashingEvidence.FinalityDoubleKind:
+                    return WholeNumber(parts[2]) == null ? $"the target epoch '{parts[2]}' is not a whole number" : null;
+                default:
+                    if (WholeNumber(parts[2]) is not { } outer) return $"the outer target epoch '{parts[2]}' is not a whole number";
+                    if (WholeNumber(parts[3]) is not { } inner) return $"the inner target epoch '{parts[3]}' is not a whole number";
+                    return outer > inner ? null : $"the outer target epoch {outer} is not above the inner {inner}";
+            }
+        }
+
+        /// <summary>The whole number of 0 or more <paramref name="s"/> writes as a key writes it, or null.</summary>
+        private static long? WholeNumber(string s) =>
+            long.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out var v) && v.ToString(CultureInfo.InvariantCulture) == s ? v : null;
+
+        /// <summary>
         /// Refuses a list a node cannot apply as every other node does (run where the heights are applied, so a node with one
-        /// does not start, as with ChainEpochs): each entry names an address and one of its offences (signer|Attestation|…,
-        /// signer|Election|…, signer|FinalityDouble|… or signer|FinalitySurround|…), at a block above
+        /// does not start, as with ChainEpochs): each entry names an address and one of its offences, every part of the key
+        /// present and well formed (<see cref="OffenceKeyRefusal"/>), at a block above
         /// <paramref name="burnHeight"/> (nothing is burned at or below it), with the amount it gives back: above 0 and at most
         /// the stake a bond holds (a burn takes no more); heights never go down; no offence is corrected twice, and no address
         /// twice in one block (its one slash is corrected once).
@@ -50,8 +86,8 @@ namespace VerifiedXCore.Services
             {
                 if (c == null || string.IsNullOrWhiteSpace(c.Address) || string.IsNullOrWhiteSpace(c.OffenceKey))
                     throw new FormatException("SlashCorrections: an entry names no address or no offence.");
-                if (!OffenceKinds.Any(kind => c.OffenceKey.StartsWith($"{c.Address}|{kind}|", StringComparison.Ordinal)))
-                    throw new FormatException($"SlashCorrections: '{c.OffenceKey}' is not an offence of {c.Address}.");
+                if (OffenceKeyRefusal(c.Address, c.OffenceKey) is { } malformed)
+                    throw new FormatException($"SlashCorrections: '{c.OffenceKey}' is not an offence of {c.Address}: {malformed}.");
                 if (burnHeight == long.MaxValue || c.Height <= burnHeight)
                     throw new FormatException($"SlashCorrections: the correction of {c.OffenceKey} at block {c.Height} is not above the burn height ({burnHeight}).");
                 if (c.Height < previous)
@@ -191,8 +227,11 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// As <see cref="CompletePendingBurns"/>, for a correction a stop cut off before its credit was known to land: the
         /// balance the correction read means the credit is made now, once; that plus the amount means it landed. Either way the
-        /// state is flagged as missing the rest of that block's writes. Any other balance proves neither: flagged, and no block
-        /// is judged until a snapshot restore or a rebuild. Returns how many credits are still owed.
+        /// rest of that block's writes may be missing, so the state is flagged as cut off (StateTreiStatus.BurnCutOff) before the
+        /// credit or the mark, and the node judges and commits no block until a snapshot restore or a rebuild repairs it
+        /// (<see cref="HoldsBlocks"/>): a stop from then on leaves the row still marked or the state held, never neither. A flag
+        /// that cannot be written leaves the row marked, to be looked at again. Any other balance proves neither: the row stays
+        /// marked, the state is flagged and held. Returns how many credits are still owed.
         /// </summary>
         private static int CompletePendingCredits(LiteDatabase d)
         {
@@ -200,37 +239,44 @@ namespace VerifiedXCore.Services
             var owed = 0;
             foreach (var row in pending)
             {
-                string done;
                 try
                 {
                     var account = StateData.GetSpecificAccountStateTrei(row.Address);
+                    bool creditNow;
+                    string done;
                     if (account != null && account.Balance == row.BalanceBeforeCredit)
-                    {
-                        account.Balance += row.Burned;
-                        if (row.CorrectedAtHeight is long at && BlockchainData.GetBlockByHeight(at)?.StateRoot is { } root) account.StateRoot = root;
-                        var written = CorrectionCreditForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
-                        if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
-                        done = $"its credit of {row.Burned} VFX had not landed and was made now";
-                    }
+                        (creditNow, done) = (true, $"its credit of {row.Burned} VFX had not landed and is made now");
                     else if (account != null && account.Balance == row.BalanceBeforeCredit + row.Burned)
-                        done = "its credit had landed";
+                        (creditNow, done) = (false, "its credit had landed");
                     else
                     {
                         owed++;
-                        StateTreiStatusService.SetIncompleteApply(
+                        StateTreiStatusService.SetBurnCutOff(
                             $"The correction of offence {row.Key} in block {row.CorrectedAtHeight} was cut off before its credit was known to land, and the balance of {row.Address} " +
                             $"({account?.Balance.ToString() ?? "no account"}) is neither {row.BalanceBeforeCredit} nor {row.BalanceBeforeCredit + row.Burned}: no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
                         continue;
+                    }
+                    // The hold is written, and read back, before the credit and the mark. Not written, the row stays marked and
+                    // blocks stay held.
+                    if (!StateTreiStatusService.SetBurnCutOff($"Block {row.CorrectedAtHeight} was cut off in the correction of offence {row.Key} ({done}); the rest of that block's writes may be missing: no block is judged until a snapshot restore or a rebuild ('rebuildstate')."))
+                    {
+                        owed++;
+                        continue;
+                    }
+                    if (creditNow)
+                    {
+                        account!.Balance += row.Burned;
+                        if (row.CorrectedAtHeight is long at && BlockchainData.GetBlockByHeight(at)?.StateRoot is { } root) account.StateRoot = root;
+                        var written = CorrectionCreditForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
+                        if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
                     }
                     MarkCredited(row.Key, d);
                 }
                 catch (Exception ex)
                 {
                     owed++;
-                    StateTreiStatusService.SetIncompleteApply($"The correction of offence {row.Key} in block {row.CorrectedAtHeight} owes its credit and could not be completed ({ex.Message}): no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
-                    continue;
+                    StateTreiStatusService.SetBurnCutOff($"The correction of offence {row.Key} in block {row.CorrectedAtHeight} owes its credit and could not be completed ({ex.Message}): no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
                 }
-                StateTreiStatusService.SetIncompleteApply($"Block {row.CorrectedAtHeight} was cut off in the correction of offence {row.Key} ({done}); the rest of that block's writes may be missing.");
             }
             return owed;
         }

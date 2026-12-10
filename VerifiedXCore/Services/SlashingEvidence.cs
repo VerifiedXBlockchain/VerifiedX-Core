@@ -880,9 +880,10 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether this node may judge no block: a burn still owes its debit after <see cref="CompletePendingBurns"/>, or a burn
-        /// a stop cut off was completed (or found landed) and the rest of its block's writes may be missing, until a snapshot
-        /// restore or a rebuild repairs the state (StateTreiStatusService.HeldForBurnRepair). Called under the block lock only,
+        /// Whether this node may judge no block: a burn still owes its debit (or a correction its credit) after
+        /// <see cref="CompletePendingBurns"/>, or a burn or correction a stop cut off was completed (or found landed) and the
+        /// rest of its block's writes may be missing, until a snapshot restore or a rebuild repairs the state
+        /// (StateTreiStatusService.HeldForBurnRepair). Called under the block lock only,
         /// where no block is being applied (a row is marked while its own block applies).
         /// </summary>
         public static bool HoldsBlocks(LiteDatabase? db = null) =>

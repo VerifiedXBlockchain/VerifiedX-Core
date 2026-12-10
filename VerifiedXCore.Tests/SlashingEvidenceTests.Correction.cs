@@ -337,9 +337,68 @@ namespace VerifiedXCore.Tests
             Assert.Equal(5_000M, Balance(culprit));
             Assert.False(SlashingEvidence.Row(key)!.CreditPending);
             Assert.True(StateTreiStatusService.NeedsRepair());
+            Assert.True(StateTreiStatusService.HeldForBurnRepair());
+            Assert.True(SlashingEvidence.HoldsBlocks());
             Assert.False(SlashingEvidence.AnyDebitPending());
             Assert.Equal(0, SlashingEvidence.ApplyCorrections(at, "root"));     // corrected already
             Assert.Equal(5_000M, Balance(culprit));
+        }
+
+        /// <summary>
+        /// Completing a correction a stop cut off writes the state's repair hold first, and reads it back, before the credit
+        /// and before the row's mark comes off: a node that stops again anywhere in that completion restarts with the row
+        /// still marked and the hold in place, so it judges no block, credits exactly once in all, and stays held until a
+        /// restore or a rebuild repairs the rest of the block the first stop cut off.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACorrectionCutOff_IsHeldForRepairBeforeItsCreditIsCompleted_AndCreditedOnce(bool stopAfterTheCredit)
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            var culprit = _members[^1];
+            var (key, _) = await BurnAtTip(culprit, 5_000M, Signers[0]);
+            var at = Tip + 1;
+            Pin(new SlashCorrection(culprit.Address, key, at, 5_000M));
+            SlashingEvidence.StopAfterCorrectionWriteForTests = () => throw Stopped;
+            try { Assert.Throws<InvalidOperationException>(() => SlashingEvidence.ApplyCorrections(at, "root")); }
+            finally { SlashingEvidence.StopAfterCorrectionWriteForTests = null; }
+            Assert.True(SlashingEvidence.Row(key)!.CreditPending);
+            Assert.Equal(0M, Balance(culprit));
+            Assert.False(StateTreiStatusService.HeldForBurnRepair());
+            var next = Next(); // the network's next block, made while this node's digest is still read
+            var tip = Tip;
+
+            // The completion stops again: before its credit is written, or after it and before the row's mark comes off.
+            bool? heldAtTheCredit = null;
+            SlashingEvidence.CorrectionCreditForTests = account =>
+            {
+                heldAtTheCredit = StateTreiStatusService.HeldForBurnRepair();
+                if (stopAfterTheCredit) Assert.True(StateData.GetAccountStateTrei().UpdateSafe(account));
+                throw Stopped;
+            };
+            try { Assert.Equal(1, SlashingEvidence.CompletePendingBurns()); }
+            finally { SlashingEvidence.CorrectionCreditForTests = null; }
+            Assert.True(heldAtTheCredit);                                       // the hold was durable before the credit
+            Assert.True(SlashingEvidence.Row(key)!.CreditPending);
+            Assert.Equal(stopAfterTheCredit ? 5_000M : 0M, Balance(culprit));
+            Assert.True(StateTreiStatusService.HeldForBurnRepair());
+
+            // The restart completes it from the balance: credited once in all, the mark off, and blocks still held.
+            Assert.Equal(0, SlashingEvidence.CompletePendingBurns());
+            Assert.Equal(5_000M, Balance(culprit));
+            Assert.False(SlashingEvidence.Row(key)!.CreditPending);
+            Assert.True(StateTreiStatusService.HeldForBurnRepair());
+            Assert.True(SlashingEvidence.HoldsBlocks());
+            Assert.False(await Take(next));
+            Assert.Equal(tip, Tip);
+            Assert.Equal(0, SlashingEvidence.CompletePendingBurns());
+            Assert.Equal(5_000M, Balance(culprit));
+
+            // A restore or a completed rebuild marks the state synced: blocks are judged again.
+            StateTreiStatusService.SetSynced(Tip);
+            Assert.False(SlashingEvidence.HoldsBlocks());
         }
 
         /// <summary>
