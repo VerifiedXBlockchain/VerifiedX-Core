@@ -100,6 +100,10 @@ namespace VerifiedXCore.Services
             LastFinal(db) is { } f && height <= FinalityVote.HeightOf(f.Epoch);
 
         /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats in force at the last final checkpoint at or below it.</summary>
+        /// <summary>Whether <paramref name="voter"/> is one of the voters of a link from <paramref name="sourceEpoch"/>.</summary>
+        public static bool IsVoterOf(string voter, long sourceEpoch, LiteDatabase? db = null) =>
+            VotersFor(sourceEpoch, db).BinarySearch(voter, StringComparer.Ordinal) >= 0;
+
         public static List<string> VotersFor(long sourceEpoch, LiteDatabase? db = null)
         {
             var final = Checkpoints(db).Find(x => x.Final && x.Epoch <= sourceEpoch).OrderByDescending(x => x.Epoch).FirstOrDefault();
@@ -239,7 +243,12 @@ namespace VerifiedXCore.Services
             var mine = CheckpointCommitment.At(targetHeight, db)?.Commitment ?? "";
             var other = onLink.Where(r => !r.Counted).GroupBy(r => r.Commitment).OrderByDescending(g => g.Count()).FirstOrDefault();
             if (other != null && other.Count() >= need)
+            {
+                // A lasting stop: this node signs nothing slashable (attestations, election records, votes) from state two
+                // thirds of the seats rejected, until an operator restores or rebuilds it and clears the record.
+                SigningRecord.Silence(long.MaxValue / 4, $"finality: two thirds of the seats committed to another state at checkpoint {targetHeight}");
                 throw new NodeStateFaultException($"{other.Count()} of {voters.Count} seats committed to state {other.Key} at checkpoint {targetHeight}, and this node's state there is {(mine.Length > 0 ? mine : "not committed")}: it has diverged and must be restored or rebuilt");
+            }
 
             if (onLink.Count(r => r.Counted) < need) return;
             var targetRow = Checkpoints(db).FindById(target);
@@ -263,8 +272,8 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>The votes this node holds that a block at <paramref name="height"/> could carry now, in transactions of at most the votes a transaction holds.</summary>
-        public static List<List<FinalityVotePool.Received>> Includable(long height, LiteDatabase? db = null)
+        /// <summary>The votes this node holds that a block at <paramref name="height"/> could carry now.</summary>
+        public static List<FinalityVotePool.Received> Includable(long height, LiteDatabase? db = null)
         {
             var current = FinalityVote.EpochOf(height);
             var ready = new List<FinalityVotePool.Received>();
@@ -272,7 +281,26 @@ namespace VerifiedXCore.Services
             for (var epoch = current - Globals.FinalityVoteKeepEpochs; epoch <= current; epoch++)
                 foreach (var r in FinalityVotePool.ForTarget(epoch))
                     if (VoteRefusal(new Carried(r.Vote, r.Signature), height, db, cache) == null) ready.Add(r);
-            return ready.Select((r, i) => (r, i)).GroupBy(x => x.i / Globals.FinalityVotesPerTx).Select(g => g.Select(x => x.r).ToList()).ToList();
+            return ready;
+        }
+
+        /// <summary>
+        /// Pure: votes split into transactions a block accepts: each at most Globals.FinalityVotesPerTx votes and
+        /// Globals.FinalityTxMaxChars characters of data. A vote too long to go alone is left out.
+        /// </summary>
+        public static List<List<FinalityVotePool.Received>> Chunks(IEnumerable<FinalityVotePool.Received> votes)
+        {
+            var chunks = new List<List<FinalityVotePool.Received>>();
+            var current = new List<FinalityVotePool.Received>();
+            foreach (var v in votes)
+            {
+                var next = current.Append(v).ToList();
+                if (next.Count <= Globals.FinalityVotesPerTx && ToData(next).Length <= Globals.FinalityTxMaxChars) { current = next; continue; }
+                if (current.Count > 0) chunks.Add(current);
+                current = ToData(new[] { v }).Length <= Globals.FinalityTxMaxChars ? new List<FinalityVotePool.Received> { v } : new List<FinalityVotePool.Received>();
+            }
+            if (current.Count > 0) chunks.Add(current);
+            return chunks;
         }
     }
 }
