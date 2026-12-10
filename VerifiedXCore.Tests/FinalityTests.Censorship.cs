@@ -34,8 +34,8 @@ namespace VerifiedXCore.Tests
                 await ApplyThrough(681);
                 Hold(_seats.Take(3).Select(s => Vote(s, 60, 66)).ToArray());
                 Assert.Null(Finality.CommitteeCensorsVotes(661));                 // six epochs, but the quorum is new: time to carry it
-                Assert.Null(Finality.CommitteeCensorsVotes(675));
-                Assert.Contains("which no block carries", Finality.CommitteeCensorsVotes(681)); // twenty blocks on
+                // The quorum for 65 was held from 655, before the stall counted: twenty blocks on, at 675, it is proof.
+                Assert.Contains("would justify epoch 65", Finality.CommitteeCensorsVotes(675));
 
                 Globals.FinalityEnforceHeight = long.MaxValue;
                 Assert.Null(Finality.CommitteeCensorsVotes(661));
@@ -56,6 +56,26 @@ namespace VerifiedXCore.Tests
                 Hold(Vote(_seats[2], 60, 66, commitment: new string('e', 64)));    // a third, for another state
                 Assert.Null(Finality.CommitteeCensorsVotes(661));
                 Assert.Null(Finality.CommitteeCensorsVotes(700));
+            }
+            finally { Globals.FinalityEnforceHeight = prior; }
+        }
+
+        /// <summary>
+        /// A quorum held from early on is tracked from then: once the stall is long enough, the time it has already waited
+        /// counts towards its grace, before its target leaves the votes kept.
+        /// </summary>
+        [Fact]
+        public async Task AQuorumHeldFromEarlyOn_CountsItsWaitingTime()
+        {
+            var prior = Globals.FinalityEnforceHeight;
+            try
+            {
+                Globals.FinalityEnforceHeight = 600;
+                Finality.ResetCensorshipForTests();
+                await ApplyThrough(661);
+                Hold(_seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray());
+                Assert.Null(Finality.CommitteeCensorsVotes(622));                 // held since 622, the stall not long enough yet
+                Assert.Contains("epoch 61", Finality.CommitteeCensorsVotes(660)); // six epochs: proof at once, its grace long past
             }
             finally { Globals.FinalityEnforceHeight = prior; }
         }
