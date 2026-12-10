@@ -11,6 +11,20 @@ namespace VerifiedXCore.Services
     public static class ConsensusCertificateHelper
     {
         /// <summary>
+        /// Counts the attestations a peer served for a block at <paramref name="height"/> as
+        /// <see cref="ConsensusCertificateVerifier.Count"/> does, and shows each one it counted (its signature verified) to the
+        /// evidence watcher, which holds what this node heard from that caster there (node-local; nothing counted changes).
+        /// </summary>
+        private static void CountPolled(long height, List<CasterAttestation>? polled, HashSet<string> attestors, ConsensusCertificateVerifier.AttestationTarget target, int need,
+            Dictionary<string, CasterAttestation> merged)
+        {
+            var had = new HashSet<string>(merged.Keys, StringComparer.Ordinal);
+            ConsensusCertificateVerifier.Count(polled, attestors, target, need, merged);
+            foreach (var counted in merged.Where(kv => !had.Contains(kv.Key)).Select(kv => kv.Value).ToList())
+                EvidenceWatcher.SawPolled(height, counted);
+        }
+
+        /// <summary>
         /// The check run on a block before this node signs it: the validation a producer runs on its own block, at this
         /// node's tip, with nothing written. Replaceable in tests.
         /// </summary>
@@ -95,7 +109,7 @@ namespace VerifiedXCore.Services
                         if (!resp.IsSuccessStatusCode)
                             continue;
                         var body = await resp.Content.ReadAsStringAsync();
-                        MergeVerified(JsonConvert.DeserializeObject<List<CasterAttestation>>(body));
+                        CountPolled(height, JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestorSet, target, need, merged);
                     }
                     catch { }
                 }
@@ -266,7 +280,7 @@ namespace VerifiedXCore.Services
                         if (!resp.IsSuccessStatusCode)
                             continue;
                         var body = await resp.Content.ReadAsStringAsync();
-                        ConsensusCertificateVerifier.Count(JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestors, target, needCount, merged);
+                        CountPolled(block.Height, JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestors, target, needCount, merged);
                     }
                     catch { }
                 }
@@ -336,7 +350,7 @@ namespace VerifiedXCore.Services
                             using var resp = await client.GetAsync(uri).WaitAsync(TimeSpan.FromSeconds(3));
                             if (!resp.IsSuccessStatusCode) continue;
                             var body = await resp.Content.ReadAsStringAsync();
-                            ConsensusCertificateVerifier.Count(JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestorSet, target, need, merged);
+                            CountPolled(block.Height, JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestorSet, target, need, merged);
                         }
                         catch { }
                     }

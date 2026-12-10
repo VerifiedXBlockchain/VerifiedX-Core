@@ -106,7 +106,8 @@ namespace VerifiedXCore.Services
     /// <item><b>Ejection</b> (from Globals.SlashBurnHeight): an address whose bond was slashed by a block below a change point
     /// is out at that change point, the first after its slash, without waiting for the leave pace, and never a seat or queued
     /// again. The reference drops by it there too: previous - <see cref="LeavesAt"/>(n) + new seats - ejected. Until that
-    /// change point it is still in the set stored, which the funds paths filter from the block after the slash.</item>
+    /// change point it is still in the set stored; the funds paths leave it out from the block after the slash, and so do
+    /// the Bitcoin report signers of an epoch that starts after the slash (drawn at its first block).</item>
     /// </list>
     ///
     /// Nothing reads P for a decision before <see cref="Globals.SeatRolesHeight"/>. The rows live with the other

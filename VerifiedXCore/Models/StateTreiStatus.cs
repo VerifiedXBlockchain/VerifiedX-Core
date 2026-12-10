@@ -49,5 +49,25 @@ namespace VerifiedXCore.Models
         /// rebuild (which starts a new record) or a state marked synced (a completed rebuild or restore) does.
         /// </summary>
         public bool? IncompleteApply { get; set; }
+
+        /// <summary>
+        /// Set when a quorum of otherwise valid attestations for the block on this node's tip signed a slashing digest other
+        /// than this node's (slashing design v1 §8): "outvoted at block h: mine X, theirs Y". This node's slashing state is not
+        /// the chain's. While set it judges no block, signs nothing, its caster sits out and no self-heal rewinds it. Like
+        /// <see cref="IncompleteApply"/>, only a rebuild (which starts a new record) or a state marked synced by a completed
+        /// rebuild or snapshot restore clears it; a clean streak does not.
+        /// </summary>
+        public string? SlashDigestOutvoted { get; set; }
+
+        /// <summary>The height of the block <see cref="SlashDigestOutvoted"/> was recorded at.</summary>
+        public long? SlashDigestOutvotedAt { get; set; }
+
+        /// <summary>
+        /// Set with <see cref="IncompleteApply"/> when a burn that a stop cut off between its writes is found at the next look
+        /// (SlashingEvidence.CompletePendingBurns): whatever became of its debit, the rest of that block's writes may be
+        /// missing, so this node judges and commits no block until a rebuild or a snapshot restore repairs the state. Cleared
+        /// as IncompleteApply is.
+        /// </summary>
+        public bool? BurnCutOff { get; set; }
     }
 }

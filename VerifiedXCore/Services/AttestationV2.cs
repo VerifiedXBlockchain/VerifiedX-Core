@@ -29,10 +29,14 @@ namespace VerifiedXCore.Services
 
     /// <summary>
     /// What a verifier knows of the block a V2 attestation must name (rule D spec 3.5): the chain at its height on this node,
-    /// the height, hash, producer, parent, time and committee field. A null <see cref="Time"/> is not compared: the election
-    /// probe holds no block time, and reads it from the texts.
+    /// the height, hash, producer, parent, time, committee field and slashing digest. A null <see cref="Time"/> is not
+    /// compared: the election probe holds no block time, and reads it from the texts. <see cref="Digest"/> is '-' below
+    /// <see cref="Globals.EvidenceRecordHeight"/>, and from it this node's digest as of the block's parent
+    /// (<see cref="SlashDigest.ForBlock"/>); null where this node does not hold that parent (the probe, a block above its
+    /// tip or on another branch), and then any digest but '-' is taken.
     /// </summary>
-    public sealed record AttestationV2Expected(string Chain, long Height, string Block, string Winner, string Prev, long? Time, string Committee);
+    public sealed record AttestationV2Expected(string Chain, long Height, string Block, string Winner, string Prev, long? Time, string Committee,
+        string? Digest = AttestationV2.None);
 
     /// <summary>
     /// The V2 block attestation: the exact bytes a caster signs from <see cref="Globals.SlashableMessageV2Height"/>, and the
@@ -106,13 +110,14 @@ namespace VerifiedXCore.Services
         public static AttestationV2Expected? ExpectedFor(Block block) =>
             MembershipChain.TryCommitteeField(block, out var committee, parentHere: false)
                 ? new AttestationV2Expected(ConsensusMessageFormatter.ChainIdAt(block.Height), block.Height, ConsensusMessageFormatter.NormalizeHash(block.Hash),
-                    block.Validator ?? "", ConsensusMessageFormatter.NormalizeHash(block.PrevHash), block.Timestamp, committee)
+                    block.Validator ?? "", ConsensusMessageFormatter.NormalizeHash(block.PrevHash), block.Timestamp, committee, SlashDigest.ForBlock(block))
                 : null;
 
         /// <summary>
         /// What a V2 attestation of the tip an election probe names must say (rule D spec 3.5). The probe carries the block's
-        /// header without its time or the record it carried, and the tip may not be on this node's chain: the time is read
-        /// from the texts, and the committee is the record this node holds for the height ('-' where the chain does not judge it).
+        /// header without its time or the record it carried, and the tip may not be on this node's chain: the time and the
+        /// slashing digest are read from the texts ('-' below the evidence height, any other digest from it), and the committee
+        /// is the record this node holds for the height ('-' where the chain does not judge it).
         /// </summary>
         public static AttestationV2Expected ExpectedForProbe(Block header)
         {
@@ -120,16 +125,23 @@ namespace VerifiedXCore.Services
             var committee = before == null || before.Count == 0 ? None
                 : (CasterMembershipStore.GetForHeight(header.Height)?.RecordHash ?? before[^1].RecordHash).ToLowerInvariant();
             return new AttestationV2Expected(ConsensusMessageFormatter.ChainIdAt(header.Height), header.Height, ConsensusMessageFormatter.NormalizeHash(header.Hash),
-                header.Validator ?? "", ConsensusMessageFormatter.NormalizeHash(header.PrevHash), null, committee);
+                header.Validator ?? "", ConsensusMessageFormatter.NormalizeHash(header.PrevHash), null, committee,
+                SlashDigest.Active(header.Height) ? null : None);
         }
 
         /// <summary>
         /// Whether <paramref name="t"/> names exactly the block <paramref name="e"/> describes: every field the verifier knows,
-        /// and no slashing digest (the digest slot holds '-' until it is defined).
+        /// the slashing digest included ('-' below the evidence height; from it this node's digest as of the block's parent,
+        /// or any digest but '-' where this node does not hold that parent). A text whose digest is not this node's counts
+        /// for nothing here, as one with a bad signature does (slashing design v1 §8).
         /// </summary>
         public static bool Names(AttestationV2Fields t, AttestationV2Expected e) =>
+            NamesBlock(t, e) && (e.Digest == null ? t.Digest != None : t.Digest == e.Digest);
+
+        /// <summary><see cref="Names"/> without the digest: what the odd-one-out check counts texts by before it groups them by their digest.</summary>
+        internal static bool NamesBlock(AttestationV2Fields t, AttestationV2Expected e) =>
             t.Chain == e.Chain && t.Height == e.Height && t.Block == e.Block && t.Winner == e.Winner && t.Prev == e.Prev
-            && (e.Time == null || t.Time == e.Time) && t.Committee == e.Committee && t.Digest == None;
+            && (e.Time == null || t.Time == e.Time) && t.Committee == e.Committee;
 
         /// <summary>Why <paramref name="f"/> is outside the grammar, or null.</summary>
         private static string? FieldsRefusal(AttestationV2Fields f)

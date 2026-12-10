@@ -107,6 +107,9 @@ namespace VerifiedXCore.Services
         /// <paramref name="expected"/> describes, until <paramref name="need"/> are counted. Only an attestor's first entry in
         /// the list is looked at. It counts when the text it carries parses, names that block in every field this node knows
         /// (<see cref="AttestationV2.Names"/>), and the signature verifies over those carried bytes: no text is ever built here.
+        /// From <see cref="Globals.EvidenceRecordHeight"/> that includes the slashing digest: a text whose digest is not this
+        /// node's as of the block's parent counts for nothing, as one with a bad signature does, at every count site
+        /// (<see cref="ThrowIfDigestOutvoted"/> is where a node outvoted on it stops).
         /// An entry without a text counts for nothing. A text naming blocks given up at the height counts only when
         /// <see cref="ReleaseProof.Check"/> passes: below <see cref="Globals.ReleaseProofHeight"/> as it is (the fallback), from
         /// it with the witnesses it carries proving each given-up block can never be certified, judged by
@@ -400,6 +403,86 @@ namespace VerifiedXCore.Services
             }
 
             return validSigners.Count >= need;
+        }
+
+        /// <summary>
+        /// The slashing digests a refused certificate's otherwise valid texts signed (slashing design v1 §8): for each digest
+        /// ('-' included), how many attestors' first texts are valid in every other way (an attestor's first entry, naming
+        /// the block, signed, with its release proof) and sign it. <see cref="Local"/> is this node's digest for the block
+        /// (<see cref="SlashDigest.ForBlock"/>: null where it does not hold the parent, <see cref="SlashDigest.Unsettled"/>
+        /// while its state is not applied through it). <see cref="Outvoting"/> is set only for the block on this node's tip
+        /// (its height one above the tip, its parent hash the tip's hash) with this node's digest settled: a quorum agreeing
+        /// on one digest, not '-', that is not this node's.
+        /// </summary>
+        public sealed record DigestTally(string? Local, int Need, IReadOnlyList<(string Digest, int Count)> Counts, (string Digest, int Count)? Outvoting)
+        {
+            /// <summary>"digest: count" for each digest, the most signed first, this node's marked.</summary>
+            public string Describe() =>
+                (Counts.Count == 0 ? "none" : string.Join(", ", Counts.Select(c => $"{c.Digest}: {c.Count}{(c.Digest == Local ? " (this node's)" : "")}")))
+                + $"; this node's {Local ?? "not known here"}, {Need} needed";
+        }
+
+        /// <summary>
+        /// The tally of <paramref name="block"/>'s certificate by the slashing digest its otherwise valid texts sign
+        /// (<see cref="DigestTally"/>), from <see cref="Globals.EvidenceRecordHeight"/>; null below it, below the V2 height,
+        /// for a block that needs no certificate or whose certificate does not name it, and where the committee cannot be
+        /// judged. What block validation logs when it refuses a certificate there, and where a node outvoted stops.
+        /// </summary>
+        public static DigestTally? TallyDigests(Block block)
+        {
+            if (block == null || !SlashDigest.Active(block.Height) || !ConsensusMessageFormatter.NamesTheChainAt(block.Height)) return null;
+            var cert = block.ConsensusCertificate;
+            if (!Required(block) || cert?.Attestations == null || !NamesBlock(cert, block)) return null;
+            using (JudgingFromV2(block))
+            {
+                var expected = AttestationV2.ExpectedFor(block);
+                if (expected == null) return null;
+                var attestors = AttestorSetFor(block);
+                var need = RequiredAttestationsFor(block);
+                if (attestors.Count == 0 || need <= 0 || need == int.MaxValue) return null;
+                var judges = ReleaseProof.JudgesAt(block, expected.Committee);
+                // Every attestor's first text, counted as it would be with any digest but '-', and again with '-'.
+                var signed = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                CountV2(cert.Attestations, attestors, expected with { Digest = null }, judges, int.MaxValue, signed);
+                var dashes = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                CountV2(cert.Attestations, attestors, expected with { Digest = AttestationV2.None }, judges, int.MaxValue, dashes);
+                var counts = signed.Values.Concat(dashes.Values)
+                    .Select(a => AttestationV2.TryParse(a.Text, out var t) ? t!.Digest : null)
+                    .Where(d => d != null)
+                    .GroupBy(d => d!, StringComparer.Ordinal)
+                    .Select(g => (Digest: g.Key, Count: g.Count()))
+                    .OrderByDescending(g => g.Count).ThenBy(g => g.Digest, StringComparer.Ordinal)
+                    .ToList();
+                var tip = Globals.LastBlock;
+                var onTip = tip != null && block.Height == tip.Height + 1
+                    && ConsensusMessageFormatter.NormalizeHash(block.PrevHash) == ConsensusMessageFormatter.NormalizeHash(tip.Hash);
+                var settled = expected.Digest != null && expected.Digest != AttestationV2.None && expected.Digest != SlashDigest.Unsettled;
+                (string Digest, int Count)? outvoting = null;
+                if (onTip && settled)
+                {
+                    var top = counts.FirstOrDefault(g => g.Digest != AttestationV2.None && g.Digest != expected.Digest && g.Count >= need);
+                    if (top.Digest != null) outvoting = top;
+                }
+                return new DigestTally(expected.Digest, need, counts, outvoting);
+            }
+        }
+
+        /// <summary>
+        /// The odd-one-out check of the slashing digest (slashing design v1 §8), for a certificate <see cref="VerifyOrNotRequired"/>
+        /// refused: throws <see cref="Data.NodeStateFaultException"/>, naming both digests, when a quorum of the certificate's
+        /// texts are valid in every other way and agree on one digest that is not this node's as of the block's parent
+        /// (<see cref="TallyDigests"/>). Otherwise returns: texts with a wrong digest only lose their own count. Judged only for
+        /// the block on this node's tip, from <see cref="Globals.EvidenceRecordHeight"/>, with this node's state applied
+        /// through that tip: there the digest compared is this node's state as of exactly the block's parent, which it holds
+        /// whether it is synced or catching up, so a node behind the chain, on another branch, or judging a block above its
+        /// tip never reaches it. A quorum of texts signing '-' is not a digest and never stops a node. Nothing is banned and
+        /// nothing rolled back; block validation records the stop durably.
+        /// </summary>
+        public static void ThrowIfDigestOutvoted(Block block)
+        {
+            var tally = TallyDigests(block);
+            if (tally?.Outvoting is { } theirs)
+                throw SlashDigest.OutvotedFault(block, tally.Local!, theirs.Digest, theirs.Count, tally.Need);
         }
 
         /// <summary>

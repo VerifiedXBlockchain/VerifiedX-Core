@@ -113,7 +113,7 @@ namespace VerifiedXCore.Services
 
             var now = TimeUtil.GetTime();
             var height = Globals.LastBlock?.Height ?? 0;
-            var results = await Task.WhenAll(members.Select(async m => (m.Address, Present: await IsCastingAsync(m.PeerIP))));
+            var results = await Task.WhenAll(members.Select(async m => (m.Address, Present: await IsPresentAsync(m.PeerIP, height))));
             foreach (var r in results)
                 Observe(r.Address, r.Present, now, height);
         }
@@ -135,21 +135,48 @@ namespace VerifiedXCore.Services
             catch { return false; }
         }
 
-        /// <summary>Present = reachable and reporting that it casts (<c>Casting</c>; older builds: <c>IsBlockCaster</c>).</summary>
-        internal static async Task<bool> IsCastingAsync(string? peerIp)
+        /// <summary>
+        /// How far past the observer's own tip a member's reported silence may run and the member still count as present for
+        /// its absence timer: a restart floor (13 blocks) does not start the grace period; a missing-record silence does.
+        /// </summary>
+        internal const long SilenceAbsenceBlocks = 25;
+
+        /// <summary>
+        /// Pure: whether a member counts as present for its absence timer. Casting, or not casting only because it is silenced
+        /// through a height at most <see cref="SilenceAbsenceBlocks"/> past <paramref name="observerTip"/> (0: no silence).
+        /// </summary>
+        internal static bool PresentForAbsence(bool casting, long silencedThrough, long observerTip) =>
+            casting || (silencedThrough > 0 && silencedThrough <= observerTip + SilenceAbsenceBlocks);
+
+        /// <summary>
+        /// The absence timer's probe: reachable, and casting or briefly silenced (<see cref="PresentForAbsence"/>). An old build
+        /// without <c>SilencedThrough</c> reads as 0.
+        /// </summary>
+        internal static async Task<bool> IsPresentAsync(string? peerIp, long observerTip) =>
+            await ReadHealthAsync(peerIp) is { } h && PresentForAbsence(h.Casting, h.SilencedThrough, observerTip);
+
+        /// <summary>
+        /// Present = reachable and reporting that it casts (<c>Casting</c>; older builds: <c>IsBlockCaster</c>). The heal re-add
+        /// probe reads this: a silenced member is not re-added as casting.
+        /// </summary>
+        internal static async Task<bool> IsCastingAsync(string? peerIp) =>
+            await ReadHealthAsync(peerIp) is { } h && h.Casting;
+
+        /// <summary>A member's Health: whether it casts, and the height it signs nothing through (0: none; older builds: 0). Null when unreachable.</summary>
+        private static async Task<(bool Casting, long SilencedThrough)?> ReadHealthAsync(string? peerIp)
         {
-            if (!InputValidationHelper.IsPeerIPAddress(peerIp)) return false;
+            if (!InputValidationHelper.IsPeerIPAddress(peerIp)) return null;
             try
             {
                 using var client = Globals.HttpClientFactory.CreateClient();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                var resp = await client.GetAsync($"http://{peerIp.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/Health", cts.Token);
-                if (!resp.IsSuccessStatusCode) return false;
+                var resp = await client.GetAsync($"http://{peerIp!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/Health", cts.Token);
+                if (!resp.IsSuccessStatusCode) return null;
                 var body = await resp.Content.ReadAsStringAsync();
-                var health = JsonConvert.DeserializeAnonymousType(body, new { IsBlockCaster = (bool?)null, Casting = (bool?)null });
-                return health?.Casting ?? health?.IsBlockCaster ?? false;
+                var health = JsonConvert.DeserializeAnonymousType(body, new { IsBlockCaster = (bool?)null, Casting = (bool?)null, SilencedThrough = (long?)null });
+                return (health?.Casting ?? health?.IsBlockCaster ?? false, health?.SilencedThrough ?? 0);
             }
-            catch { return false; }
+            catch { return null; }
         }
 
         // ── This node's casting state ───────────────────────────────────────────────────────────────
@@ -164,8 +191,14 @@ namespace VerifiedXCore.Services
 
         public static bool NeedsResume => CasterMembershipStore.RecordEraActive && !ResumeConfirmed && !Globals.IsBootstrapMode;
 
-        /// <summary>What /Health reports as <c>Casting</c>, and what peers time absence by. Never once this node is ejected (<see cref="EjectedReason"/>).</summary>
-        public static bool CastingNow => Globals.IsBlockCaster && !NeedsResume && !HeldByRecord && EjectedReason((Globals.LastBlock?.Height ?? -1) + 1) == null;
+        /// <summary>
+        /// What /Health reports as <c>Casting</c>, and what peers time absence by: also false while the signing record holds
+        /// the next height back (a missing record, a stored silence, the restart floor), since the node then signs nothing,
+        /// and never once this node is ejected (<see cref="EjectedReason"/>).
+        /// </summary>
+        public static bool CastingNow => Globals.IsBlockCaster && !NeedsResume && !HeldByRecord
+            && SigningRecord.Refusal((Globals.LastBlock?.Height ?? -1) + 1) == null
+            && EjectedReason((Globals.LastBlock?.Height ?? -1) + 1) == null;
 
         /// <summary>
         /// Why this node's own role on a committee has ended for a block at <paramref name="height"/>, or null: from

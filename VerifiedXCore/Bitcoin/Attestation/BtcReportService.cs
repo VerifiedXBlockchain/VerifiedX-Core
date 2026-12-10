@@ -574,6 +574,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (set == null) return null;
             var required = BtcAttestRules.RequiredSignatures(set.Addresses.Count);
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+            // A member slashed by the next block's parent counts for nothing there (BtcReportVerifier.CheckSignatures).
+            members.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(set.Addresses, (Globals.LastBlock?.Height ?? 0) + 1));
             // What this node was sent, and what members endorsed on chain in their heartbeats: a seat's published endorsement
             // is its signature, whether or not it sent it.
             var held = BtcReportSignatures.For(reportHash, report.SignerEpoch)

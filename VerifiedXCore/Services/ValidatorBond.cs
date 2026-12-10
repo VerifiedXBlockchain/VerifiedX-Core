@@ -584,9 +584,12 @@ namespace VerifiedXCore.Services
             return WithoutSlashed(validators.Where(v => v.IsS3C || seats.Contains(v.ValidatorAddress ?? "")).ToList(), height);
         }
 
-        /// <summary>From Globals.SlashBurnHeight a slashed address takes part in no key ceremony, from the block after its slash.</summary>
-        private static List<VBTCValidator> WithoutSlashed(List<VBTCValidator> validators, long height) =>
-            BurnActive(height) ? validators.Where(v => !SlashedBefore(Row(v.ValidatorAddress), height)).ToList() : validators;
+        /// <summary>
+        /// From Globals.SlashBurnHeight a slashed address takes part in no key ceremony and signs for no Bitcoin report epoch,
+        /// from the block after its slash.
+        /// </summary>
+        private static List<VBTCValidator> WithoutSlashed(List<VBTCValidator> validators, long height, LiteDatabase? db = null) =>
+            BurnActive(height) ? validators.Where(v => !SlashedBefore(Row(v.ValidatorAddress, db), height)).ToList() : validators;
 
         /// <summary>
         /// <see cref="CeremonyEligible"/> with an exit mined in the block at <paramref name="height"/> itself not counted
@@ -622,11 +625,12 @@ namespace VerifiedXCore.Services
         ///
         /// The set is taken before the block's own bond step. In the block where the bonds start and in the one after
         /// it no stake has been looked at yet, so there the set is the funded validators, as it was before the bond:
-        /// the same validators the first look then counts as aged.
+        /// the same validators the first look then counts as aged. From Globals.SlashBurnHeight an address slashed by a
+        /// block below <paramref name="height"/> is never eligible, funded and aged or not.
         /// </summary>
         public static List<VBTCValidator> SignerEligible(IEnumerable<VBTCValidator> active, long height, LiteDatabase? db = null)
         {
-            var funded = VBTCValidatorRegistry.FundedOnly(active);
+            var funded = WithoutSlashed(VBTCValidatorRegistry.FundedOnly(active), height, db);
             if (!Active(height)) return funded;
             var marker = Rows(db).FindById(SeededMarker);
             if (marker == null) return funded;
