@@ -269,7 +269,40 @@ namespace VerifiedXCore.Services
             var orphan = entries.FirstOrDefault(e => e.Kind != CorrectionKind && !rowKeys.Contains(e.Source));
             if (orphan != null)
                 return $"the slashing digest entry {orphan.Id} of block {orphan.Height} names the evidence row {orphan.Source}, which this node does not hold.";
+            if (CorrectionsMismatch(entries, rows, d) is { } corrections) return corrections;
             return Chains(d) ? null : "the slashing digest's entries do not chain from D_0.";
+        }
+
+        /// <summary>
+        /// The corrections' part of <see cref="MismatchWithEvidence"/>: every corrected evidence row has its one Correction
+        /// entry (the block that applied it, the signer and the amount the row burned) and is a pinned correction; every
+        /// Correction entry is a corrected row's; and no pinned correction at or below the block this state is applied through
+        /// should have applied and did not (a state that crossed it on a build without it).
+        /// </summary>
+        private static string? CorrectionsMismatch(List<SlashDigestEntry> entries, List<ValidatorEvidenceRow> rows, LiteDatabase d)
+        {
+            var corrections = entries.Where(e => e.Kind == CorrectionKind).GroupBy(e => e.Source, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+            var pinned = Globals.SlashCorrections;
+            foreach (var row in rows.Where(r => r.CorrectedAtHeight != null))
+            {
+                var source = SlashCorrections.SourceOf(row.Key);
+                if (!corrections.TryGetValue(source, out var mine) || mine.Count != 1)
+                    return $"the evidence row {row.Key} corrected at block {row.CorrectedAtHeight} has {(mine?.Count ?? 0)} correction entries, not one.";
+                var e = mine[0];
+                if (e.Height != row.CorrectedAtHeight || e.Address != row.Address || e.Amount != row.Burned)
+                    return $"the correction entry {e.Id} is not the one the evidence row {row.Key} gives (block {e.Height}/{row.CorrectedAtHeight}, amount {e.Amount}/{row.Burned}).";
+                if (!pinned.Any(c => c.OffenceKey == row.Key && c.Address == row.Address && c.Height == row.CorrectedAtHeight && c.Amount == row.Burned))
+                    return $"the evidence row {row.Key} was corrected at block {row.CorrectedAtHeight}, which no correction this node holds pins.";
+            }
+            var corrected = rows.Where(r => r.CorrectedAtHeight != null).Select(r => SlashCorrections.SourceOf(r.Key)).ToHashSet(StringComparer.Ordinal);
+            var stray = entries.FirstOrDefault(e => e.Kind == CorrectionKind && !corrected.Contains(e.Source));
+            if (stray != null)
+                return $"the correction entry {stray.Id} of block {stray.Height} names {stray.Source}, which no corrected evidence row gives.";
+            var through = StateData.StateAppliedThrough;
+            foreach (var c in pinned.Where(c => c.Height <= through))
+                if (SlashingEvidence.CorrectionNoOp(c, c.Height, d) == null)
+                    return $"the correction of {c.OffenceKey} at block {c.Height} was not applied to this state (applied through block {through}).";
+            return null;
         }
 
         /// <summary>

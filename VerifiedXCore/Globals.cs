@@ -1267,6 +1267,18 @@ namespace VerifiedXCore
         public static IReadOnlyList<string> SlashDigestCarriedSlashed = Array.Empty<string>();
 
         /// <summary>
+        /// The corrections in force (slashing design v1 §7.3, Services.SlashCorrections): each credits back the burn one
+        /// evidence row made, at its pinned block, like <see cref="ForgedVfxBurns"/>, with no seat or age back. Set from
+        /// <see cref="SlashCorrectionsMainnet"/>, <see cref="SlashCorrectionsTestnet"/> or the custom testnet's list
+        /// (GlobalsNetworkHeights) when the heights are applied, and checked there: a list a node cannot apply stops it.
+        /// </summary>
+        public static IReadOnlyList<Services.SlashCorrection> SlashCorrections = Array.Empty<Services.SlashCorrection>();
+        /// <summary>Mainnet's corrections, pinned in the release: only for a burn shown to come from a software bug. Empty.</summary>
+        public static readonly IReadOnlyList<Services.SlashCorrection> SlashCorrectionsMainnet = Array.Empty<Services.SlashCorrection>();
+        /// <summary>The live testnet's corrections, pinned in the release. Empty.</summary>
+        public static readonly IReadOnlyList<Services.SlashCorrection> SlashCorrectionsTestnet = Array.Empty<Services.SlashCorrection>();
+
+        /// <summary>
         /// From this height a certificate counts an attestation that names blocks its signer gave up on only with proof that
         /// the signer was released from them. Equal to <see cref="SlashableMessageV2Height"/> by default; left unset only
         /// to ship the V2 text without that proof. Never before <see cref="SlashableMessageV2Height"/>.
@@ -1339,6 +1351,18 @@ namespace VerifiedXCore
         public static long FinalitySlashBurnHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long FinalitySlashBurnTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a key not yet swept that a holder who left still has a share of gets the set response once
+        /// <see cref="VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks"/> have passed since that holder's
+        /// exit (trust model of 3 December 2026, section 7): its re-key goes first, the node's feed and the published figures
+        /// name it, the deposit-address route stops giving its vault's address, and from
+        /// <see cref="VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks"/> it is published with the Bitcoin it
+        /// holds. Node-local: nothing here changes what a block means.
+        /// </summary>
+        public static long UnsweptResponseHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long UnsweptResponseTestnetHeight = long.MaxValue;
 
         /// <summary>
         /// From this height a key off the pair that has been due for a full <see cref="RekeyBudgetBlocks"/> without being

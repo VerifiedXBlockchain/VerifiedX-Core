@@ -139,6 +139,7 @@ namespace VerifiedXCore
             Globals.FinalityVoteHeight = Globals.IsTestNet ? Globals.FinalityVoteTestnetHeight : Globals.FinalityVoteHeight;
             Globals.FinalityEnforceHeight = Globals.IsTestNet ? Globals.FinalityEnforceTestnetHeight : Globals.FinalityEnforceHeight;
             Globals.FinalitySlashBurnHeight = Globals.IsTestNet ? Globals.FinalitySlashBurnTestnetHeight : Globals.FinalitySlashBurnHeight;
+            Globals.UnsweptResponseHeight = Globals.IsTestNet ? Globals.UnsweptResponseTestnetHeight : Globals.UnsweptResponseHeight;
             Globals.StaggerMoveOnHeight = Globals.IsTestNet ? Globals.StaggerMoveOnTestnetHeight : Globals.StaggerMoveOnHeight;
             Globals.MigrateFirstHeight = Globals.IsTestNet ? Globals.MigrateFirstTestnetHeight : Globals.MigrateFirstHeight;
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
@@ -176,6 +177,7 @@ namespace VerifiedXCore
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.IsTestNet ? Globals.ChainEpochsTestnet : Globals.ChainEpochsMainnet);
+            Globals.SlashCorrections = Globals.IsTestNet ? Globals.SlashCorrectionsTestnet : Globals.SlashCorrectionsMainnet;
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
             // A bridge exit names the Base address that burned only from ExitPartRefundHeight, and from
             // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
@@ -210,6 +212,9 @@ namespace VerifiedXCore
             Globals.FinalityEnforceHeight = Math.Max(Globals.FinalityEnforceHeight, Globals.FinalityVoteHeight);
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
+            // A correction list this node cannot apply as every node does (a malformed entry, one at or below the burn height)
+            // stops it here, as unreadable chain epochs do.
+            Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
         }
 
         /// <summary>
@@ -324,6 +329,11 @@ namespace VerifiedXCore
         public const long CustomTestNetSlashBurnHeight = long.MaxValue;
         public const long CustomTestNetElectionSlashBurnHeight = long.MaxValue;
         /// <summary>
+        /// Marigold's corrections (Globals.SlashCorrections), for the drill: pinned in the release that runs it, above its
+        /// SlashBurnHeight. Empty. Set only here (and by the tests).
+        /// </summary>
+        public static IReadOnlyList<Services.SlashCorrection> CustomTestNetSlashCorrections { get; internal set; } = Array.Empty<Services.SlashCorrection>();
+        /// <summary>
         /// Marigold's heights for drawn committees and finality (Globals.DrawnCommitteeHeight, FinalityVoteHeight,
         /// FinalityEnforceHeight, FinalitySlashBurnHeight). Unset: each is given a block above Marigold's tip on the day its
         /// step is switched on there.
@@ -332,6 +342,8 @@ namespace VerifiedXCore
         public const long CustomTestNetFinalityVoteHeight = long.MaxValue;
         public const long CustomTestNetFinalityEnforceHeight = long.MaxValue;
         public const long CustomTestNetFinalitySlashBurnHeight = long.MaxValue;
+        /// <summary>Marigold's height for the response to a key a departed holder still has a share of (Globals.UnsweptResponseHeight): unset until switched on there.</summary>
+        public const long CustomTestNetUnsweptResponseHeight = long.MaxValue;
         /// <summary>Marigold's height for the stagger moving on past a stuck pick (Globals.StaggerMoveOnHeight): unset until switched on there.</summary>
         public const long CustomTestNetStaggerMoveOnHeight = long.MaxValue;
         /// <summary>Marigold's height for a leaving seat migrating first (Globals.MigrateFirstHeight): unset until switched on there.</summary>
@@ -483,6 +495,7 @@ namespace VerifiedXCore
             Globals.FinalityVoteHeight = CustomTestNetFinalityVoteHeight;
             Globals.FinalityEnforceHeight = CustomTestNetFinalityEnforceHeight;
             Globals.FinalitySlashBurnHeight = CustomTestNetFinalitySlashBurnHeight;
+            Globals.UnsweptResponseHeight = CustomTestNetUnsweptResponseHeight;
             Globals.StaggerMoveOnHeight = CustomTestNetStaggerMoveOnHeight;
             Globals.MigrateFirstHeight = CustomTestNetMigrateFirstHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
@@ -502,6 +515,7 @@ namespace VerifiedXCore
             Globals.CheckpointPins = new List<Services.CheckpointPin>();
             // A custom testnet's epochs come from its configuration: the farm raises the epoch when it rolls the chain back.
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.CustomTestNetChainEpochs);
+            Globals.SlashCorrections = CustomTestNetSlashCorrections;
         }
     }
 }

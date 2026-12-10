@@ -28,8 +28,9 @@ namespace VerifiedXCore.Services
         /// </summary>
         public bool Grandfathered { get; set; }
         /// <summary>
-        /// Set at the first look for a validator bonded by the start alone that did not hold its stake: the bond holds
-        /// nothing of it. (A later registration or heartbeat, which needs the balance, starts a bond of its own.)
+        /// Set at the first look for a validator bonded by the start alone that did not hold its stake, and by a correction
+        /// of its slash (<see cref="SlashCorrectedAtHeight"/>): the bond holds nothing of it. (A later registration or
+        /// heartbeat, which needs the balance, starts a bond of its own.)
         /// </summary>
         public bool Released { get; set; }
         /// <summary>
@@ -42,10 +43,32 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The block whose evidence burned this bond and ejected the address for good (from Globals.SlashBurnHeight); null
         /// while it has not. The bond then holds nothing (<see cref="ValidatorBond.Holds"/>), and the address does not
-        /// register, send a heartbeat, sit on a committee, elect or take part in a vault's funds from the next block.
+        /// register, send a heartbeat, sit on a committee, elect or take part in a vault's funds from the next block. Only a
+        /// correction lifts it (<see cref="SlashCorrectedAtHeight"/>), and then only from its lift: the mark stays as history.
         /// </summary>
         public long? SlashedAtHeight { get; set; }
+        /// <summary>
+        /// The block whose correction (Globals.SlashCorrections) credited back this address's burn; null while none has. The
+        /// slash stays on the row as history, read until <see cref="ValidatorBond.SlashLiftHeight"/>; the bond it ended stays
+        /// ended (exited at its slash and released), so the address takes no seat or role back: it registers again and its new
+        /// bond ages from the start. Carried to that new bond, with the slash; a later slash moves the pair to
+        /// <see cref="CorrectedSlashes"/>.
+        /// </summary>
+        public long? SlashCorrectedAtHeight { get; set; }
+        /// <summary>
+        /// The earlier corrected slashes a later burn replaced on <see cref="SlashedAtHeight"/>, oldest first: each still reads
+        /// as a slash from its block up to its lift, as it did when those blocks were judged. Null while there are none (the
+        /// row's stored form is then unchanged).
+        /// </summary>
+        public List<CorrectedSlash>? CorrectedSlashes { get; set; }
         public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>A slash and the correction that lifted it, kept on the bond row once a later burn replaced the mark.</summary>
+    public sealed class CorrectedSlash
+    {
+        public long SlashedAtHeight { get; set; }
+        public long CorrectedAtHeight { get; set; }
     }
 
     /// <summary>
@@ -205,8 +228,43 @@ namespace VerifiedXCore.Services
         /// <summary>Whether evidence mined at <paramref name="height"/> burns and ejects, and ejections are read there.</summary>
         public static bool BurnActive(long height) => height >= Globals.SlashBurnHeight;
 
-        /// <summary>Whether the bond was slashed by a block below <paramref name="height"/>: as of the parent of a block at that height.</summary>
-        public static bool SlashedBefore(ValidatorBondRow? row, long height) => row?.SlashedAtHeight is long s && s < height;
+        /// <summary>
+        /// Whether the bond was slashed by a block below <paramref name="height"/>: as of the parent of a block at that height.
+        /// A corrected slash reads as one up to its lift (<see cref="SlashLiftHeight"/>) and no more from there.
+        /// </summary>
+        public static bool SlashedBefore(ValidatorBondRow? row, long height) =>
+            row != null && (SlashReads(row.SlashedAtHeight, row.SlashCorrectedAtHeight, height)
+                || row.CorrectedSlashes?.Any(p => SlashReads(p.SlashedAtHeight, p.CorrectedAtHeight, height)) == true);
+
+        /// <summary>
+        /// Whether the bond was slashed as of the parent of a block at <paramref name="height"/>, or by that block itself so far
+        /// (its earlier evidence, as the block being applied has left the row): the read of a block's own apply. Unlike
+        /// <see cref="SlashedBefore"/> at the next height, the last block a corrected slash reads in stays slashed.
+        /// </summary>
+        public static bool SlashedAsOfThisBlock(ValidatorBondRow? row, long height) =>
+            SlashedBefore(row, height) || row?.SlashedAtHeight == height;
+
+        /// <summary>Whether a slash at <paramref name="slashedAt"/>, lifted by a correction at <paramref name="correctedAt"/> (or not), reads for a block at <paramref name="height"/>.</summary>
+        private static bool SlashReads(long? slashedAt, long? correctedAt, long height) =>
+            slashedAt is long s && s < height && !(correctedAt is long c && height >= LiftOf(s, c));
+
+        /// <summary>
+        /// The first block for which a corrected slash no longer reads (long.MaxValue for a slash not corrected): the block
+        /// after both its correction and the first change point above the slash, where the seats ejected the address (none
+        /// where the seats were not running at the slash). Up to there the address is out of every role and funds path as a
+        /// slashed one, so a correction landing before that change point still ejects it there, with the reference lowered at
+        /// once, and the set in force until then never counts it again; from there it may register and send heartbeats. A
+        /// pure function of the row and the network's constants, so every node, a rebuild and a restore agree.
+        /// </summary>
+        public static long SlashLiftHeight(ValidatorBondRow row) =>
+            row.SlashedAtHeight is long s && row.SlashCorrectedAtHeight is long c ? LiftOf(s, c) : long.MaxValue;
+
+        /// <summary>The lift of a slash at <paramref name="s"/> corrected at <paramref name="c"/> (<see cref="SlashLiftHeight"/>).</summary>
+        private static long LiftOf(long s, long c)
+        {
+            var ejectedAt = ValidatorSeats.Active(s) && Globals.SeatChangePointBlocks > 0 ? ValidatorSeats.ChangePointAtOrBelow(s) + Globals.SeatChangePointBlocks : -1;
+            return Math.Max(c, ejectedAt) + 1;
+        }
 
         /// <summary>
         /// Whether its exit was recorded by a block below <paramref name="height"/>: the role of the bond in force as of the
@@ -225,7 +283,8 @@ namespace VerifiedXCore.Services
         public static long? ExitAsOf(ValidatorBondRow? row, long height)
         {
             if (row == null) return null;
-            if (row.BondedAtHeight < height)
+            // A bond a correction ended (released, its span closed at its slash) reads its exit from that span, as any closed one.
+            if (row.BondedAtHeight < height && !(row.Released && row.SlashCorrectedAtHeight != null))
                 return !row.Released && row.ExitHeight != 0 && row.ExitHeight < height ? row.ExitHeight : null;
             var span = row.ClosedSpans?.Where(s => SpanStart(s) is > 0 and var start && start < height)
                 .OrderByDescending(SpanStart).ThenByDescending(s => s.ExitHeight).FirstOrDefault();
@@ -278,9 +337,32 @@ namespace VerifiedXCore.Services
             return $"no bond held a stake at block {height - 1}";
         }
 
-        /// <summary>Why a registration or heartbeat mined at <paramref name="height"/> is refused because its sender was slashed, or null.</summary>
+        /// <summary>
+        /// Why a registration or heartbeat mined at <paramref name="height"/> is refused because its sender was slashed, or null:
+        /// slashed as of the block's parent, or past a corrected slash's lift while the membership record in force as of that
+        /// parent (MembershipChain, chain data) still names it (<see cref="CorrectedStillSeatedRefusal"/>).
+        /// </summary>
         public static string? SlashedRefusal(string? address, long height) =>
-            SlashedBefore(address, height) ? $"{address} was slashed at block {Row(address)!.SlashedAtHeight}: it can never be a validator again." : null;
+            SlashedBefore(address, height) ? $"{address} was slashed at block {Row(address)!.SlashedAtHeight}: it can never be a validator again."
+            : CorrectedStillSeatedRefusal(address, height);
+
+        /// <summary>
+        /// Why an address whose slash a correction lifted may not start a new bond at <paramref name="height"/> yet, or null:
+        /// the bond the slash ended is still its bond (released, not replaced by a registration), and the last record of the
+        /// membership chain as of the block's parent still names it. Its attestations count for nothing while that bond is its
+        /// bond (<see cref="DepartedAmong"/> reads it exited at its slash); a new bond would make them count again on a bond
+        /// not aged. Read from the chain's records below the block only, so admission, validation and a rebuild agree. A
+        /// Demotion or an election that leaves it out ends the refusal.
+        /// </summary>
+        public static string? CorrectedStillSeatedRefusal(string? address, long height)
+        {
+            if (string.IsNullOrEmpty(address) || !BurnActive(height)) return null;
+            var row = Row(address);
+            if (row?.SlashCorrectedAtHeight == null || !row.Released) return null;
+            var head = MembershipChain.ChainBefore(height)?.LastOrDefault();
+            if (head?.Casters?.Any(c => string.Equals(c.Address, address, StringComparison.Ordinal)) != true) return null;
+            return $"{address}'s slash was corrected at block {row.SlashCorrectedAtHeight}, and membership record {head.RecordSeq} still names it: it registers again once a record leaves it out.";
+        }
 
         /// <summary>The stake the bond of <paramref name="address"/> holds for a block at <paramref name="height"/>: what a burn there takes at most.</summary>
         internal static decimal StakeHeldAt(string address, long height, LiteDatabase? db) => Holds(Row(address, db), height) ? Stake : 0M;
@@ -289,26 +371,84 @@ namespace VerifiedXCore.Services
         /// The burn's write to the bond (<see cref="SlashingEvidence"/>): the row is slashed at <paramref name="height"/>, for
         /// good. Part of the evidence's one write; returns the row's height stamp before it, which an incomplete burn puts back.
         /// </summary>
-        internal static long MarkSlashed(string address, long height, LiteDatabase? db)
+        internal static SlashMarkPrior MarkSlashed(string address, long height, LiteDatabase? db)
         {
             var row = Row(address, db) ?? throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is gone at its burn in block {height}");
-            if (row.SlashedAtHeight != null) throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is already slashed at block {row.SlashedAtHeight}");
-            var prior = row.LastModifiedHeight;
+            // Slashed as this block has left it so far. A corrected slash past its lift is history: a new burn moves it to the
+            // row's corrected slashes, where it still reads up to its lift.
+            if (SlashedAsOfThisBlock(row, height)) throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is already slashed at block {row.SlashedAtHeight}");
+            var prior = new SlashMarkPrior(row.LastModifiedHeight, row.SlashedAtHeight, row.SlashCorrectedAtHeight, row.CorrectedSlashes?.Count);
+            if (row.SlashedAtHeight is long earlier && row.SlashCorrectedAtHeight is long correctedAt)
+                (row.CorrectedSlashes ??= new List<CorrectedSlash>()).Add(new CorrectedSlash { SlashedAtHeight = earlier, CorrectedAtHeight = correctedAt });
             row.SlashedAtHeight = height;
+            row.SlashCorrectedAtHeight = null;
             Save(row, db);
             if (Row(address, db)?.SlashedAtHeight != height) throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} was not marked slashed");
             return prior;
         }
 
-        /// <summary>A burn that did not complete: the mark it wrote is taken off again (its row's earlier height stamp put back).</summary>
-        internal static void UnmarkSlashed(string address, long height, long priorModifiedHeight, LiteDatabase? db)
+        /// <summary>What a burn's mark replaced on the bond row, which a burn that did not complete puts back.</summary>
+        internal readonly record struct SlashMarkPrior(long ModifiedHeight, long? SlashedAtHeight, long? SlashCorrectedAtHeight, int? CorrectedSlashCount);
+
+        /// <summary>A burn that did not complete: the mark it wrote is taken off again (its row's earlier fields put back).</summary>
+        internal static void UnmarkSlashed(string address, long height, SlashMarkPrior prior, LiteDatabase? db)
         {
             var row = Row(address, db);
             if (row == null || row.SlashedAtHeight != height) return;
-            row.SlashedAtHeight = null;
-            row.LastModifiedHeight = priorModifiedHeight;
+            row.SlashedAtHeight = prior.SlashedAtHeight;
+            row.SlashCorrectedAtHeight = prior.SlashCorrectedAtHeight;
+            row.CorrectedSlashes = prior.CorrectedSlashCount is int count ? row.CorrectedSlashes?.Take(count).ToList() : null;
+            row.LastModifiedHeight = prior.ModifiedHeight;
             Rows(db).Upsert(row);
         }
+
+        /// <summary>
+        /// A correction's write to the bond (SlashingEvidence.ApplyCorrection), inside its one write: the bond the slash ended
+        /// stays ended. Its exit is recorded at the slash (or at an earlier exit), its span kept for the heights it held, and it
+        /// is released, so it holds no stake and no role from here, and no age or seat: the address registers again for a new
+        /// bond, which ages from the start. The slash stays as history until <see cref="SlashLiftHeight"/>. Returns the row as
+        /// it was, which a correction that does not complete puts back.
+        /// </summary>
+        internal static ValidatorBondRow MarkSlashCorrected(string address, long slashedAt, long height, LiteDatabase? db)
+        {
+            var row = Row(address, db) ?? throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is gone at its correction in block {height}");
+            if (row.SlashedAtHeight != slashedAt || row.SlashCorrectedAtHeight != null)
+                throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is not slashed at block {slashedAt} uncorrected at its correction in block {height}");
+            var prior = Copy(row);
+            if (!row.Released)
+            {
+                var endedAt = row.ExitHeight != 0 && row.ExitHeight < slashedAt ? row.ExitHeight : slashedAt;
+                row.ExitHeight = endedAt;
+                CloseSpan(row);
+                row.Released = true;
+            }
+            row.SlashCorrectedAtHeight = height;
+            Save(row, db);
+            if (Row(address, db)?.SlashCorrectedAtHeight != height) throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} was not marked corrected");
+            return prior;
+        }
+
+        /// <summary>A correction that did not complete: the bond row goes back as it was, field for field.</summary>
+        internal static void PutBack(ValidatorBondRow prior, LiteDatabase? db) => Rows(db).Upsert(prior);
+
+        private static ValidatorBondRow Copy(ValidatorBondRow row) => new()
+        {
+            Address = row.Address, BondedAtHeight = row.BondedAtHeight, ExitHeight = row.ExitHeight, FundedSinceHeight = row.FundedSinceHeight,
+            Grandfathered = row.Grandfathered, Released = row.Released,
+            ClosedSpans = row.ClosedSpans?.Select(s => new BondSpan { FundedSinceHeight = s.FundedSinceHeight, ExitHeight = s.ExitHeight, BondedAtHeight = s.BondedAtHeight }).ToList() ?? new List<BondSpan>(),
+            SlashedAtHeight = row.SlashedAtHeight, SlashCorrectedAtHeight = row.SlashCorrectedAtHeight,
+            CorrectedSlashes = row.CorrectedSlashes?.Select(p => new CorrectedSlash { SlashedAtHeight = p.SlashedAtHeight, CorrectedAtHeight = p.CorrectedAtHeight }).ToList(),
+            LastModifiedHeight = row.LastModifiedHeight,
+        };
+
+        /// <summary>
+        /// Whether a correction of the address's slash forgives an offence at <paramref name="messageHeight"/>, for evidence
+        /// judged at <paramref name="height"/> (<paramref name="sameBlock"/>: as the block being applied has left the table):
+        /// everything it signed below the correction's block, which the correction answered for. Read from the bond row, which
+        /// carries the correction to the address's next bond, so a burn the correction gave back is never taken again.
+        /// </summary>
+        public static bool ForgivenByCorrection(ValidatorBondRow? row, long messageHeight, long height, bool sameBlock) =>
+            row?.SlashCorrectedAtHeight is long c && (sameBlock ? c <= height : c < height) && messageHeight < c;
 
         /// <summary>
         /// Whether the bond held the stake at block <paramref name="height"/>, read from its row on a tip at or above it: the
@@ -438,6 +578,9 @@ namespace VerifiedXCore.Services
                         CloseSpan(row);
                         fresh.ClosedSpans = row.ClosedSpans;
                         fresh.SlashedAtHeight = row.SlashedAtHeight;
+                        // A corrected slash goes with it: read as history up to its lift, and what it forgave stays forgiven.
+                        fresh.SlashCorrectedAtHeight = row.SlashCorrectedAtHeight;
+                        fresh.CorrectedSlashes = row.CorrectedSlashes;
                     }
                     Save(fresh, db);
                     return;
@@ -697,9 +840,14 @@ namespace VerifiedXCore.Services
                 // The same age: it is in the signer set taken at the first epoch start at or after this height (while active).
                 CountsForReportSignersFromHeight = row == null || row.ExitHeight != 0 || row.FundedSinceHeight == 0 ? (long?)null : row.FundedSinceHeight + CeremonyAgeBlocks,
                 SlashedAtHeight = row?.SlashedAtHeight,
+                SlashCorrectedAtHeight = row?.SlashCorrectedAtHeight,
                 Note = !Active(next) ? "The validator bond is not in force yet."
                     : row == null ? "This address has no validator bond."
-                    : row.SlashedAtHeight != null ? $"Slashed at block {row.SlashedAtHeight}: its stake was burned and the address is ejected for good."
+                    : row.SlashCorrectedAtHeight != null && SlashedBefore(row, next) ? $"Slashed at block {row.SlashedAtHeight}, corrected at block {row.SlashCorrectedAtHeight}: its burn was credited back; it may register again from block {SlashLiftHeight(row)}, once no membership record names it, and its new bond ages from the start."
+                    : row.SlashCorrectedAtHeight != null && row.Released ? CorrectedStillSeatedRefusal(row.Address, next) is { } seated
+                        ? $"Slashed at block {row.SlashedAtHeight}, corrected at block {row.SlashCorrectedAtHeight}: its burn was credited back; {seated}"
+                        : $"Slashed at block {row.SlashedAtHeight}, corrected at block {row.SlashCorrectedAtHeight}: its burn was credited back and it may register again; its new bond ages from the start."
+                    : row.SlashedAtHeight != null && SlashedBefore(row, next) ? $"Slashed at block {row.SlashedAtHeight}: its stake was burned and the address is ejected for good."
                     : row.ExitHeight != 0 && held ? $"Exited: the stake unlocks at block {UnlockHeight(row)}."
                     : row.ExitHeight != 0 ? "Exited and unlocked."
                     : row.FundedSinceHeight == 0 ? $"Bonded, but not yet seen holding {Stake} VFX: it counts for nothing until it does."

@@ -37,6 +37,7 @@ namespace VerifiedXCore.Tests
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
         private readonly IReadOnlyList<ChainEpochs.Entry> _priorEpochs = Globals.ChainEpochList;
+        private readonly IReadOnlyList<SlashCorrection> _priorCorrections = Globals.SlashCorrections;
         private const string Genesis = "9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
         private static readonly string Parent = new('a', 64);
         private static readonly string Other = new('3', 64);
@@ -57,6 +58,9 @@ namespace VerifiedXCore.Tests
             SlashingEvidence.BurnDebitForTests = null;
             SlashingEvidence.StopAfterRowForTests = null;
             SlashingEvidence.StopAfterDebitForTests = null;
+            Globals.SlashCorrections = _priorCorrections;
+            SlashingEvidence.CorrectionCreditForTests = null;
+            SlashingEvidence.StopAfterCorrectionWriteForTests = null;
             VrfSeed.ActiveAt = _priorActiveAt;
             VreeElection.ElectorEligible = _priorEligible;
             VreeElection.ClearCachesForTests();

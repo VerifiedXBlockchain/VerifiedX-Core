@@ -471,6 +471,19 @@ namespace VerifiedXCore.Data
             }
             try
             {
+                // After the seats' step (a change point judges the slash as the parent left it), before the transactions (the
+                // block's evidence is applied after its corrections, and their digest entries follow): slashing design v1 §7.3.
+                VerifiedXCore.Services.SlashingEvidence.ApplyCorrections(block.Height, block.StateRoot);
+            }
+            catch (Exception ex)
+            {
+                // Every step of a correction is this node's own: any failure leaves its state unlike its peers'.
+                blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex as NodeStateFaultException ?? new NodeStateFaultException($"the slash corrections of block {block.Height} failed: {ex.Message}", ex));
+                ErrorLogUtility.LogError($"Block {block.Height}: the slash corrections failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
+            try
+            {
                 // After the seats' step: the seed of the next committee's draw is fixed at a change point, and its seed at the deadline.
                 VerifiedXCore.Services.CommitteeSeed.OnBlockStart(block);
             }

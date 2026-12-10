@@ -72,6 +72,126 @@ namespace VerifiedXCore.Tests
                 .Where(f => f.Name.EndsWith("Height", StringComparison.Ordinal) || f.Name.StartsWith("TXHeightRule", StringComparison.Ordinal))
                 .Where(f => !NotRuleHeights.Contains(f.Name));
 
+        /// <summary>
+        /// The slash corrections are empty on every network, Marigold's drill list included, and a list a node cannot apply
+        /// as every node does stops it where the heights are applied: a malformed entry, one at or below the burn height (or
+        /// with no burn height), an amount not above 0 or above the stake a burn takes at most, heights out of order, an
+        /// offence corrected twice, one address corrected twice in one block. One address corrected at two blocks (a second
+        /// burn after a correction) is a list a node applies.
+        /// </summary>
+        [Fact]
+        public void SlashCorrections_AreEmptyEverywhere_AndAListANodeCannotApplyStopsIt()
+        {
+            Assert.Empty(Globals.SlashCorrectionsMainnet);
+            Assert.Empty(Globals.SlashCorrectionsTestnet);
+            Assert.Empty(Globals.CustomTestNetSlashCorrections);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Empty(Globals.SlashCorrections);
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Empty(Globals.SlashCorrections);
+
+            const string a = "RAddressOfTheCorrectedValidator000";
+            string Key(long h) => Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.AttestationKind, h);
+            Services.SlashCorrection At(string key, long height, decimal amount = 5_000M, string address = a) => new(address, key, height, amount);
+            var good = new[]
+            {
+                At(Key(1_000), 2_000), At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.ElectionKind, new string('e', 64), 1), 2_100, 0.5M),
+                At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalityDoubleKind, 7L), 2_200),
+                At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalitySurroundKind, 9L, 8L), 2_300),
+            };
+            Services.SlashCorrections.Validate(good, 1_500);
+            Services.SlashCorrections.Validate(Array.Empty<Services.SlashCorrection>(), long.MaxValue);
+            foreach (var bad in new[]
+            {
+                new[] { At(Key(1_000), 2_000, address: "") },
+                new[] { At("", 2_000) },
+                new[] { At(Services.SlashingEvidence.OffenceKey("ROther", Services.SlashingEvidence.AttestationKind, 1_000), 2_000) },
+                new[] { At($"{a}|Downtime|1000", 2_000) },
+                new[] { At(Key(1_000), 1_500) },
+                new[] { At(Key(1_000), 2_000, 0M) },
+                new[] { At(Key(1_000), 2_000, -1M) },
+                new[] { At(Key(1_000), 2_000, 5_000.00000001M) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_100), 1_900) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_000), 2_100) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_100), 2_000) },
+            })
+                Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(bad, 1_500));
+            Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(good, long.MaxValue));
+
+            // A custom testnet's list is applied with its heights: with the burn height unset there, any entry stops the node.
+            var priorCustom = Globals.CustomTestNetSlashCorrections;
+            try
+            {
+                Globals.CustomTestNetSlashCorrections = new[] { At(Key(1_000), 2_000) };
+                Globals.IsTestNet = true;
+                Globals.IsCustomTestNet = true;
+                Assert.Throws<FormatException>(() => Globals.ApplyNetworkHeights());
+            }
+            finally { Globals.CustomTestNetSlashCorrections = priorCustom; }
+        }
+
+        /// <summary>
+        /// A correction names its offence as evidence records it, every part present and well formed for its kind: a key with a
+        /// part missing, a part too many, or a height, epoch, rung or hash that is not one stops the node at start, never a
+        /// silent no-op at its block.
+        /// </summary>
+        [Theory]
+        [InlineData("Attestation|1000", true)]
+        [InlineData("Attestation|0", true)]
+        [InlineData("Attestation|", false)]
+        [InlineData("Attestation", false)]
+        [InlineData("Attestation|x", false)]
+        [InlineData("Attestation|-5", false)]
+        [InlineData("Attestation|+5", false)]
+        [InlineData("Attestation|05", false)]
+        [InlineData("Attestation| 5", false)]
+        [InlineData("Attestation|1.5", false)]
+        [InlineData("Attestation|99999999999999999999", false)]
+        [InlineData("Attestation|1000|7", false)]
+        [InlineData("Election|HASH|2", true)]
+        [InlineData("Election|HASH|0", true)]
+        [InlineData("Election|HASH|", false)]
+        [InlineData("Election|HASH", false)]
+        [InlineData("Election||2", false)]
+        [InlineData("Election|e|2", false)]
+        [InlineData("Election|UPPERHASH|2", false)]
+        [InlineData("Election|HASH|-1", false)]
+        [InlineData("Election|HASH|r", false)]
+        [InlineData("Election|HASH|2147483648", false)]
+        [InlineData("Election|HASH|2|3", false)]
+        [InlineData("FinalityDouble|7", true)]
+        [InlineData("FinalityDouble|", false)]
+        [InlineData("FinalityDouble", false)]
+        [InlineData("FinalityDouble|seven", false)]
+        [InlineData("FinalityDouble|7|8", false)]
+        [InlineData("FinalitySurround|9|8", true)]
+        [InlineData("FinalitySurround|9|", false)]
+        [InlineData("FinalitySurround||8", false)]
+        [InlineData("FinalitySurround|9", false)]
+        [InlineData("FinalitySurround|9|x", false)]
+        [InlineData("FinalitySurround|8|8", false)]
+        [InlineData("FinalitySurround|8|9", false)]
+        [InlineData("FinalitySurround|9|8|7", false)]
+        [InlineData("attestation|1000", false)]
+        public void SlashCorrections_AnOffenceKeyMissingOrMalformingAPart_StopsTheNode(string offence, bool taken)
+        {
+            const string a = "RAddressOfTheCorrectedValidator000";
+            var key = $"{a}|{offence.Replace("UPPERHASH", new string('E', 64)).Replace("HASH", new string('e', 64))}";
+            var list = new[] { new Services.SlashCorrection(a, key, 2_000, 5_000M) };
+            if (taken)
+            {
+                Services.SlashCorrections.Validate(list, 1_500);
+                Assert.Null(Services.SlashCorrections.OffenceKeyRefusal(a, key));
+            }
+            else
+            {
+                var refused = Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(list, 1_500));
+                Assert.Contains("is not an offence of", refused.Message);
+            }
+        }
+
         [Fact]
         public void Marigold_EveryRuleIsActiveBy401_ExceptRulesAddedWhileItRuns()
         {
@@ -81,7 +201,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(401, Globals.CustomTestNetRulesHeight);
             // Rules added after Marigold was already running start at CustomTestNetInputRulesHeight instead (a past
             // height would judge blocks produced under the old rules); every other rule is active by 401.
-            var addedWhileRunning = new[] { nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight), nameof(Globals.ReplacementRealSizeHeight), nameof(Globals.CertificateCheckBoundHeight), nameof(Globals.RetiredKeyHealthHeight), nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.DownloadCertificateHeight), nameof(Globals.VreeRungReplaceHeight), nameof(Globals.RewindMustDivergeHeight), nameof(Globals.ExitReopenFromVoidingBlockHeight), nameof(Globals.BtcTxMoneyRangeHeight), nameof(Globals.BtcHeaderLimitsHeight), nameof(Globals.FreezeRecreatedCoinHeight), nameof(Globals.ShownPaymentHoldsItsCoinsHeight), nameof(Globals.RekeyEligibleBeforeBlockHeight), nameof(Globals.SignerSetCapHeight), nameof(Globals.SignerEndorsementHeight), nameof(Globals.DepositMaturityHeight), nameof(Globals.RekeyCeremonyTimeHeight), nameof(Globals.VaultKeyPairHeight), nameof(Globals.SiblingKeyHeight), nameof(Globals.RekeyDueTimeHeight), nameof(Globals.RekeyDueTimeBackfillHeight), nameof(Globals.KeyAbovePairHeight), nameof(Globals.WithdrawalUniqueIdUnpaddedHeight), nameof(Globals.ExitBurnerRequiredHeight), nameof(Globals.SalePaymentsReadAsAppliedHeight), nameof(Globals.BridgeAllocationsDrawnHeight), nameof(Globals.ExitShareGivenBackHeight), nameof(Globals.SeatPopulationHeight), nameof(Globals.SeatRolesHeight), nameof(Globals.CeremonyStartSignedHeight), nameof(Globals.SlashableMessageV2Height), nameof(Globals.EvidenceRecordHeight), nameof(Globals.BaseBridgeV6Height), nameof(Globals.ReleaseProofHeight), nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.DrawnCommitteeHeight), nameof(Globals.FinalityVoteHeight), nameof(Globals.FinalityEnforceHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.StaggerMoveOnHeight), nameof(Globals.MigrateFirstHeight) };
+            var addedWhileRunning = new[] { nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight), nameof(Globals.ReplacementRealSizeHeight), nameof(Globals.CertificateCheckBoundHeight), nameof(Globals.RetiredKeyHealthHeight), nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.DownloadCertificateHeight), nameof(Globals.VreeRungReplaceHeight), nameof(Globals.RewindMustDivergeHeight), nameof(Globals.ExitReopenFromVoidingBlockHeight), nameof(Globals.BtcTxMoneyRangeHeight), nameof(Globals.BtcHeaderLimitsHeight), nameof(Globals.FreezeRecreatedCoinHeight), nameof(Globals.ShownPaymentHoldsItsCoinsHeight), nameof(Globals.RekeyEligibleBeforeBlockHeight), nameof(Globals.SignerSetCapHeight), nameof(Globals.SignerEndorsementHeight), nameof(Globals.DepositMaturityHeight), nameof(Globals.RekeyCeremonyTimeHeight), nameof(Globals.VaultKeyPairHeight), nameof(Globals.SiblingKeyHeight), nameof(Globals.RekeyDueTimeHeight), nameof(Globals.RekeyDueTimeBackfillHeight), nameof(Globals.KeyAbovePairHeight), nameof(Globals.WithdrawalUniqueIdUnpaddedHeight), nameof(Globals.ExitBurnerRequiredHeight), nameof(Globals.SalePaymentsReadAsAppliedHeight), nameof(Globals.BridgeAllocationsDrawnHeight), nameof(Globals.ExitShareGivenBackHeight), nameof(Globals.SeatPopulationHeight), nameof(Globals.SeatRolesHeight), nameof(Globals.CeremonyStartSignedHeight), nameof(Globals.SlashableMessageV2Height), nameof(Globals.EvidenceRecordHeight), nameof(Globals.BaseBridgeV6Height), nameof(Globals.ReleaseProofHeight), nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.DrawnCommitteeHeight), nameof(Globals.FinalityVoteHeight), nameof(Globals.FinalityEnforceHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.StaggerMoveOnHeight), nameof(Globals.UnsweptResponseHeight), nameof(Globals.MigrateFirstHeight) };
             var late = RuleHeights()
                 .Where(f => !addedWhileRunning.Contains(f.Name))
                 .Select(f => (f.Name, Value: (long)f.GetValue(null)!))
@@ -302,6 +422,7 @@ namespace VerifiedXCore.Tests
             new object[] { nameof(Globals.DrawnCommitteeHeight) }, new object[] { nameof(Globals.FinalityVoteHeight) },
             new object[] { nameof(Globals.FinalityEnforceHeight) }, new object[] { nameof(Globals.FinalitySlashBurnHeight) },
             new object[] { nameof(Globals.StaggerMoveOnHeight) },
+            new object[] { nameof(Globals.UnsweptResponseHeight) },
             new object[] { nameof(Globals.MigrateFirstHeight) },
         };
 

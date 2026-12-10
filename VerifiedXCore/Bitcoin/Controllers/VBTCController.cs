@@ -1273,6 +1273,20 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 }
 
+                // From Globals.UnsweptResponseHeight a vault whose current key a departed holder still has a share of, long after
+                // its exit, is not offered for deposits: its key is being replaced first, and what still arrives is swept with the rest.
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit((Globals.LastBlock?.Height ?? 0) + 1, onlyVault: scUID)
+                        .FirstOrDefault(k => !k.Retired) is { } pastExit)
+                {
+                    return JsonConvert.SerializeObject(new
+                    {
+                        Success = false,
+                        KeyHeldPastExit = true,
+                        Message = $"DO NOT DEPOSIT: a holder of this vault's key ({pastExit.Holder}) left at block {pastExit.HolderExitHeight} and the key is not replaced yet. Ask again once its new key is in place.",
+                        SmartContractUID = scUID,
+                    });
+                }
+
                 // Bitcoin sent to a frozen vault is never credited; a caller about to deposit must be told.
                 var depositKind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID);
                 return JsonConvert.SerializeObject(new
