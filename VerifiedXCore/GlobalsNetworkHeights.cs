@@ -139,6 +139,7 @@ namespace VerifiedXCore
             Globals.FinalityVoteHeight = Globals.IsTestNet ? Globals.FinalityVoteTestnetHeight : Globals.FinalityVoteHeight;
             Globals.FinalityEnforceHeight = Globals.IsTestNet ? Globals.FinalityEnforceTestnetHeight : Globals.FinalityEnforceHeight;
             Globals.FinalitySlashBurnHeight = Globals.IsTestNet ? Globals.FinalitySlashBurnTestnetHeight : Globals.FinalitySlashBurnHeight;
+            Globals.UnsweptResponseHeight = Globals.IsTestNet ? Globals.UnsweptResponseTestnetHeight : Globals.UnsweptResponseHeight;
             Globals.StaggerMoveOnHeight = Globals.IsTestNet ? Globals.StaggerMoveOnTestnetHeight : Globals.StaggerMoveOnHeight;
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -331,6 +332,8 @@ namespace VerifiedXCore
         public const long CustomTestNetFinalityVoteHeight = long.MaxValue;
         public const long CustomTestNetFinalityEnforceHeight = long.MaxValue;
         public const long CustomTestNetFinalitySlashBurnHeight = long.MaxValue;
+        /// <summary>Marigold's height for the response to a key a departed holder still has a share of (Globals.UnsweptResponseHeight): unset until switched on there.</summary>
+        public const long CustomTestNetUnsweptResponseHeight = long.MaxValue;
         /// <summary>Marigold's height for the stagger moving on past a stuck pick (Globals.StaggerMoveOnHeight): unset until switched on there.</summary>
         public const long CustomTestNetStaggerMoveOnHeight = long.MaxValue;
         /// <summary>
@@ -480,6 +483,7 @@ namespace VerifiedXCore
             Globals.FinalityVoteHeight = CustomTestNetFinalityVoteHeight;
             Globals.FinalityEnforceHeight = CustomTestNetFinalityEnforceHeight;
             Globals.FinalitySlashBurnHeight = CustomTestNetFinalitySlashBurnHeight;
+            Globals.UnsweptResponseHeight = CustomTestNetUnsweptResponseHeight;
             Globals.StaggerMoveOnHeight = CustomTestNetStaggerMoveOnHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

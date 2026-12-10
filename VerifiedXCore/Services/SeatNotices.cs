@@ -21,6 +21,10 @@ namespace VerifiedXCore.Services
         public const string SeatAged = "SeatAged";
         public const string SeatQueued = "SeatQueued";
         public const string EnteredP = "EnteredP";
+        /// <summary>From Globals.UnsweptResponseHeight: a key not yet swept that a departed holder still has a share of, 150,000 blocks after its exit (Address: the key's deposit address; At: the exit).</summary>
+        public const string KeyHeldPastExit = "KeyHeldPastExit";
+        /// <summary>The same key, 204,000 blocks after the exit: published with the Bitcoin it holds.</summary>
+        public const string KeyPublished = "KeyPublished";
 
         /// <summary>
         /// One step, at the <paramref name="Height"/> the chain recorded it (the cursor pages by it), and <paramref name="At"/>,
@@ -77,6 +81,12 @@ namespace VerifiedXCore.Services
                 if (seat.AgedAtHeight > 0) events.Add(new SeatEvent(Math.Max(seat.AgedAtHeight, seat.QueuedAtHeight), SeatAged, seat.Address, seat.AgedAtHeight));
                 if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address, seat.QueuedAtHeight));
                 if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address, seat.EnteredAtHeight));
+            }
+            foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(tip, db))
+            {
+                events.Add(new SeatEvent(key.HolderExitHeight + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks, KeyHeldPastExit, key.DepositAddress, key.HolderExitHeight));
+                if (key.Published)
+                    events.Add(new SeatEvent(key.HolderExitHeight + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks, KeyPublished, key.DepositAddress, key.HolderExitHeight));
             }
             var ordered = events.Where(e => e.Height > sinceHeight && e.Height <= tip).Distinct()
                 .OrderBy(e => e.Height).ThenBy(e => e.Kind, StringComparer.Ordinal).ThenBy(e => e.Address, StringComparer.Ordinal).ToList();
@@ -200,6 +210,17 @@ namespace VerifiedXCore.Services
                             lines.Add($"[SEATS] ALARM: operator {op.Operator} has {op.Waiting} waiting to join, {op.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")}: at least a {op.Level} (it holds {op.Seats} seats).");
                         _lastOperatorLevel[op.Operator] = op.Level;
                     }
+                    // From Globals.UnsweptResponseHeight: a key a departed holder still has a share of, told on the block 150,000
+                    // after the exit and again at 204,000, when it is published. The keys are read only on such a block.
+                    if (tell && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(height, db))
+                        foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(height, db))
+                        {
+                            var since = height - key.HolderExitHeight;
+                            if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks)
+                                lines.Add($"[SEATS] ALARM: vault {key.SmartContractUID}'s key {key.DepositAddress} (generation {key.Generation}) is not swept {since} blocks after its holder {key.Holder} left; it holds {key.BitcoinSats} sats. Its re-key goes first; deposits to the vault are not offered.");
+                            else if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks)
+                                lines.Add($"[SEATS] ALARM: vault {key.SmartContractUID}'s key {key.DepositAddress} is still not swept {since} blocks after its holder {key.Holder} left: published with the {key.BitcoinSats} sats it holds, its share counted as an adversary's.");
+                        }
                     _primed = true;
                 }
                 LastLinesForTests = lines;

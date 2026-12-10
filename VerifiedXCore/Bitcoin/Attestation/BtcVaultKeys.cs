@@ -362,6 +362,60 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return byKey;
         }
 
+        /// <summary>Blocks after a holder's exit from which a key not yet swept that it has a share of gets the set response (Globals.UnsweptResponseHeight).</summary>
+        public const long UnsweptResponseBlocks = 150_000;
+        /// <summary>Blocks after a holder's exit from which such a key is published with the Bitcoin it holds (its share is counted as an adversary's).</summary>
+        public const long UnsweptPublishBlocks = 204_000;
+
+        /// <summary>
+        /// A key not yet swept (a public vault's current key, or a retired one with coins under it) that a holder who left
+        /// still has a share of, <see cref="UnsweptResponseBlocks"/> or more after that holder's exit: the earliest such holder,
+        /// the Bitcoin under the key, and whether it is published (<see cref="UnsweptPublishBlocks"/>).
+        /// </summary>
+        public sealed record KeyPastExit(string SmartContractUID, string ScriptHex, string DepositAddress, int Generation, bool Retired,
+            string Holder, long HolderExitHeight, long BitcoinSats, bool Published);
+
+        /// <summary>
+        /// The keys past a holder's exit at <paramref name="height"/>, read from chain state: a holder has left when its bond's
+        /// current span has exited (ValidatorBondRow.ExitHeight). Empty below Globals.UnsweptResponseHeight, and with no read
+        /// of the keys while no bond's exit is old enough.
+        /// </summary>
+        public static List<KeyPastExit> HeldPastExit(long height, LiteDatabase? db = null, string? onlyVault = null)
+        {
+            var found = new List<KeyPastExit>();
+            if (height < Globals.UnsweptResponseHeight) return found;
+            var departed = VerifiedXCore.Services.ValidatorBond.AllRows(db)
+                .Where(b => !b.Released && b.ExitHeight > 0 && height - b.ExitHeight >= UnsweptResponseBlocks)
+                .ToDictionary(b => b.Address, b => b.ExitHeight, StringComparer.Ordinal);
+            if (departed.Count == 0) return found;
+            var scripts = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+            foreach (var vault in (onlyVault == null ? scripts.FindAll() : scripts.Find(k => k.SmartContractUID == onlyVault))
+                         .GroupBy(k => k.SmartContractUID).OrderBy(g => g.Key, StringComparer.Ordinal))
+            {
+                if (VBTCChainView.GetVault(vault.Key)?.Feature?.IsS3C == true) continue; // an S3C vault is its owner's matter
+                var keys = vault.ToList();
+                Dictionary<string, long>? held = null;
+                foreach (var key in keys.OrderBy(k => k.Generation))
+                {
+                    var holder = Holders(key).Where(departed.ContainsKey).OrderBy(h => departed[h]).ThenBy(h => h, StringComparer.Ordinal).FirstOrDefault();
+                    if (holder == null) continue;
+                    held ??= HeldByKey(vault.Key, keys, db);
+                    var sats = held.TryGetValue(key.ScriptHex, out var s) ? s : 0;
+                    var retired = key.RetiredAtVfxHeight > 0;
+                    if (retired && sats == 0) continue;                       // swept
+                    found.Add(new KeyPastExit(key.SmartContractUID, key.ScriptHex, key.DepositAddress, key.Generation, retired,
+                        holder, departed[holder], sats, height - departed[holder] >= UnsweptPublishBlocks));
+                }
+            }
+            return found;
+        }
+
+        /// <summary>Whether some bond's exit is exactly <see cref="UnsweptResponseBlocks"/> or <see cref="UnsweptPublishBlocks"/> before <paramref name="height"/>: only then can a key reach either step there.</summary>
+        public static bool KeyMayReachAStepAt(long height, LiteDatabase? db = null) =>
+            height >= Globals.UnsweptResponseHeight
+            && VerifiedXCore.Services.ValidatorBond.AllRows(db).Any(b => !b.Released && b.ExitHeight > 0
+                && (height - b.ExitHeight == UnsweptResponseBlocks || height - b.ExitHeight == UnsweptPublishBlocks));
+
         /// <summary>Sats in the coins held under this key (unspent or pinned), the coins the chain counts for its vault.</summary>
         public static long HeldUnder(VaultDepositScriptRow key, LiteDatabase? db = null) =>
             HeldByKey(key.SmartContractUID, new[] { key }, db).TryGetValue(key.ScriptHex, out var sats) ? sats : 0;

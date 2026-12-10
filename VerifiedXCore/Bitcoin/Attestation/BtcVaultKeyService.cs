@@ -56,7 +56,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// One pass: the keys that are due, the vaults holding the most Bitcoin first; this validator leads at most one
+        /// One pass: the keys that are due, those a departed holder still has a share of long after its exit first
+        /// (Globals.UnsweptResponseHeight), then the vaults holding the most Bitcoin; this validator leads at most one
         /// ceremony, for the first whose turn has come to it. Returns the vaults it led a re-key for.
         /// </summary>
         internal static async Task<List<string>> TickAsync(string me, long tipHeight)
@@ -65,10 +66,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var eligible = Eligible(tipHeight);
             if (!eligible.Contains(me, StringComparer.Ordinal)) return led;
 
+            // From Globals.UnsweptResponseHeight a key a departed holder still has a share of, long after its exit, goes first.
+            var pastExit = BtcVaultKeys.HeldPastExit(tipHeight + 1).Where(k => !k.Retired).Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal);
             var due = BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
                 .Find(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0).ToList()
                 .Where(k => VBTCChainView.GetVault(k.SmartContractUID) is { } v && !v.Feature.IsS3C)
-                .OrderByDescending(k => BtcAttestStore.Total(k.SmartContractUID).HeldSats).ThenBy(k => k.ScriptHex, StringComparer.Ordinal)
+                .OrderByDescending(k => pastExit.Contains(k.ScriptHex))
+                .ThenByDescending(k => BtcAttestStore.Total(k.SmartContractUID).HeldSats).ThenBy(k => k.ScriptHex, StringComparer.Ordinal)
                 .ToList();
             foreach (var key in due)
             {
