@@ -68,6 +68,26 @@ namespace VerifiedXCore.Tests
             finally { (Globals.FinalityEnforceHeight, Globals.SeatSuspendBlocks) = prior; }
         }
 
+        /// <summary>
+        /// A seat suspended for plain silence, or one that has left, is not a voter either: a stale heartbeat or an exit
+        /// served at the same change point must not keep finality stuck.
+        /// </summary>
+        [Fact]
+        public void SeatsSuspendedForSilence_OrOutOfP_AreNotVoters()
+        {
+            SeatRows(400);
+            var rows = DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection);
+            var silent = rows.FindById(_seats[2].Address)!;
+            silent.State = SeatState.Suspended;
+            silent.SuspendedForFinality = false;
+            rows.Upsert(silent);
+            var gone = rows.FindById(_seats[3].Address)!;
+            gone.State = SeatState.Out;
+            rows.Upsert(gone);
+            DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).Upsert(new FinalityCheckpointRow { Epoch = 60, Hash = Hex(600), Justified = true, Final = true });
+            Assert.Equal(new[] { _seats[0].Address, _seats[1].Address }.OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60).OrderBy(a => a, StringComparer.Ordinal));
+        }
+
         [Fact]
         public async Task BelowTheEnforceGate_NoOutageIsCounted_AndAVoteIsNoSignOfLife()
         {

@@ -116,8 +116,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats in force at the last final checkpoint at or below it.</summary>
         /// <remarks>
-        /// Less the seats suspended for a finality outage (ValidatorSeats.Step, from the enforce height): when finality has
-        /// stalled, the seats still voting must be able to finalize. This shrinks the set only on a chain whose blocks go
+        /// Less the seats suspended (for a finality outage, ValidatorSeats.Step from the enforce height, or for silence) and
+        /// those out of P: when finality has stalled, the seats still voting must be able to finalize. This shrinks the set only on a chain whose blocks go
         /// on (a change point must be reached), and only one side of a split network has a committee quorum to make blocks
         /// or the electorate to elect one, so two sides cannot each shrink their voters and finalize apart.
         /// </remarks>
@@ -126,7 +126,9 @@ namespace VerifiedXCore.Services
             var final = Checkpoints(db).Find(x => x.Final && x.Epoch <= sourceEpoch).OrderByDescending(x => x.Epoch).FirstOrDefault();
             if (final == null) return new List<string>();
             var members = ValidatorSeats.SetInForceAt(FinalityVote.HeightOf(final.Epoch), db)?.Members ?? new List<string>();
-            return members.Where(a => ValidatorSeats.Row(a, db) is not { State: SeatState.Suspended, SuspendedForFinality: true }).ToList();
+            // Less every member that is suspended (for a finality outage or for plain silence) or out (it left, or its bond
+            // went): one that does not vote must not keep the count needed out of reach, and leaving never makes it a voter.
+            return members.Where(a => ValidatorSeats.Row(a, db) is not { State: SeatState.Suspended or SeatState.Out }).ToList();
         }
 
         /// <summary>
