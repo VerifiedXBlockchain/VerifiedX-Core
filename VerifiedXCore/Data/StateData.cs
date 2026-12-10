@@ -416,6 +416,17 @@ namespace VerifiedXCore.Data
                 NoteApplyStepFailed(block.Height, ex);
                 ErrorLogUtility.LogError($"Block {block.Height}: the committee seed block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
             }
+            try
+            {
+                // Before this block's writes: the state through the block before, when it was a finality checkpoint, is committed.
+                VerifiedXCore.Services.CheckpointCommitment.OnBlockStart(block);
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the checkpoint commitment block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
             var txList = block.Transactions.ToList();
             var txCount = txList.Count();
             int txTreiUpdateSuccessCount = 0;

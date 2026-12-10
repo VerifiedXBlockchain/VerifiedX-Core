@@ -56,6 +56,15 @@ namespace VerifiedXCore.Services
         /// <summary>The collections every snapshot copies (tests).</summary>
         internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
 
+        private const string CheckpointCommitmentTag = "fncommit";
+
+        /// <summary>
+        /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): all the chain state a
+        /// snapshot copies, but the commitments themselves, which chain from each other instead.
+        /// </summary>
+        internal static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> CommittedSources =>
+            Specs.Where(s => s.Tag != CheckpointCommitmentTag).Select(s => (s.Tag, s.SourceDb, s.SourceColl));
+
         private static readonly SnapColl[] Specs =
         {
             new SnapColl { Tag = "astate", SourceDb = () => DbContext.DB_AccountStateTrei, SourceColl = DbContext.RSRV_ASTATE_TREI, DiffTracked = true, KeyField = "Key", TombstoneTag = StateTombstone.COLL_ASTATE },
@@ -107,6 +116,8 @@ namespace VerifiedXCore.Services
             // The seeds the committees are drawn with: one small row a change point, never deleted.
             new SnapColl { Tag = "cmseed", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CommitteeSeed.Collection, DiffTracked = true },
             new SnapColl { Tag = "cmemseed", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CommitteeSeed.EmergencyCollection, DiffTracked = true },
+            // The finality checkpoints' state commitments: one small row a checkpoint, never deleted.
+            new SnapColl { Tag = CheckpointCommitmentTag, SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CheckpointCommitment.Collection, DiffTracked = true },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so
             // full-copy is required for correctness anyway; promote to diff-tracking if the pool
             // ever grows into the tens of MB.
