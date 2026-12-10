@@ -49,6 +49,17 @@ namespace VerifiedXCore
         public static bool IsTestNet = false;
         public static bool IsCustomTestNet = false;
         public static string CustomTestNetName = "";
+        /// <summary>
+        /// The chain epochs in force (Services.ChainEpochs): set from <see cref="ChainEpochsMainnet"/>,
+        /// <see cref="ChainEpochsTestnet"/> or a custom testnet's configuration when the heights are applied.
+        /// </summary>
+        public static IReadOnlyList<Services.ChainEpochs.Entry> ChainEpochList = Array.Empty<Services.ChainEpochs.Entry>();
+        /// <summary>Mainnet's chain epochs, pinned in the release ("height:number,..."; empty: epoch 0 throughout).</summary>
+        public const string ChainEpochsMainnet = "";
+        /// <summary>The live testnet's chain epochs, pinned in the release.</summary>
+        public const string ChainEpochsTestnet = "";
+        /// <summary>A custom testnet's chain epochs, from its configuration (ChainEpochs=...).</summary>
+        public static string CustomTestNetChainEpochs = "";
 
         public static string LeadAddress = "RBXpH37qVvNwzLjtcZiwEnb3aPNG815TUY";      
         public static Timer? ValidatorListTimer;//checks currents peers and old peers and will request others to try. 

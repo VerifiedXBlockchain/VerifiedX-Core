@@ -57,6 +57,8 @@ namespace VerifiedXCore.Config
 		public int ElmahFileStore { get; set; }
 		public string? ReportedIP { get; set; }
         public string? TestNetName { get; set; }
+        /// <summary>A custom testnet's chain epochs, "height:number,..." (Services.ChainEpochs). Ignored on mainnet and the live testnet.</summary>
+        public string? ChainEpochs { get; set; }
         public Bitcoin.Bitcoin.BitcoinAddressFormat BitcoinAddressFormat { get; set; }
         
         // HAL-17 Fix: Configurable timeout settings
@@ -167,6 +169,7 @@ namespace VerifiedXCore.Config
                 config.ReportedIP = dict.ContainsKey("IPAddress") ? dict["IPAddress"] : 
                                     dict.ContainsKey("ReportedIP") ? dict["ReportedIP"] : null;
                 config.TestNetName = dict.ContainsKey("TestNetName") ? dict["TestNetName"] : null;
+                config.ChainEpochs = dict.ContainsKey("ChainEpochs") ? dict["ChainEpochs"] : null;
 
                 config.AutoDownloadNFTAsset = dict.ContainsKey("AutoDownloadNFTAsset") ? Convert.ToBoolean(dict["AutoDownloadNFTAsset"]) : false;
                 config.IgnoreIncomingNFTs = dict.ContainsKey("IgnoreIncomingNFTs") ? Convert.ToBoolean(dict["IgnoreIncomingNFTs"]) : false;
@@ -467,6 +470,7 @@ namespace VerifiedXCore.Config
                         FailCount = 0
                     }).ToList();
                     // The heights were applied before this config was read; again now, with Marigold's (all rules by 401).
+                    Globals.CustomTestNetChainEpochs = config.ChainEpochs ?? "";
                     Globals.ApplyNetworkHeights();
                 }
                 else if(config.TestNetName == "someothernet")

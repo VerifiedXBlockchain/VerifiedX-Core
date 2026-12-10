@@ -125,6 +125,42 @@ namespace VerifiedXCore.Services
         /// carried election or reset at that height must extend.</summary>
         public static List<CasterMembershipRecord>? ChainBefore(long height) => Cached(height, carriedAtHeight: false);
 
+        /// <summary>
+        /// The committee field of a V2 attestation of <paramref name="block"/> (rule D spec 2.2), from chain data only: '-'
+        /// where the chain does not judge the block's height; the election or reset the block validly carries; else the last
+        /// record the chain has in force before the block. Read as block validation reads it (inside <see cref="Judging"/>),
+        /// never from a record this node merely holds. False when the block is not on this node's chain (its parent is not
+        /// the block this node holds below it) or carries a record that cannot be judged yet: nothing is signed then, since
+        /// the records before the block depend on its parent.
+        /// </summary>
+        public static bool TryCommitteeField(Block block, out string field)
+        {
+            field = AttestationV2.None;
+            if (block.Height > 0)
+            {
+                var tip = Globals.LastBlock;
+                var parent = tip != null && tip.Height == block.Height - 1 ? tip : BlockchainData.GetBlockByHeight(block.Height - 1);
+                if (parent?.Hash != block.PrevHash) return false;
+            }
+            var before = ChainBefore(block.Height);
+            if (before == null || before.Count == 0) return true;
+            if (block.MembershipRecord is { } carried && IsCarriedType(carried.ChangeType))
+            {
+                using (Judging(block))
+                {
+                    var verdict = VreeElection.JudgeCarried(block);
+                    if (verdict == VreeElection.CarriedVerdict.CannotJudge) return false;
+                    if (verdict == VreeElection.CarriedVerdict.Valid)
+                    {
+                        field = carried.RecordHash.ToLowerInvariant();
+                        return true;
+                    }
+                }
+            }
+            field = before[^1].RecordHash.ToLowerInvariant();
+            return true;
+        }
+
         private static List<CasterMembershipRecord>? Cached(long height, bool carriedAtHeight)
         {
             if (!Configured || height <= Globals.MembershipChainHeight) return null;

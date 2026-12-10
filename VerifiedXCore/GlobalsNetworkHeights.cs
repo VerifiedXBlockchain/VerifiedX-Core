@@ -163,6 +163,7 @@ namespace VerifiedXCore
             Globals.MembershipChainHeight = Globals.IsTestNet ? Globals.MembershipChainTestnetHeight : Globals.MembershipChainHeight;
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
+            Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.IsTestNet ? Globals.ChainEpochsTestnet : Globals.ChainEpochsMainnet);
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
             // A bridge exit names the Base address that burned only from ExitPartRefundHeight, and from
             // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
@@ -437,6 +438,8 @@ namespace VerifiedXCore
             Globals.RekeyBudgetBlocks = CustomTestNetRekeyBudgetBlocks;
             Globals.PairMoveLastBlocks = CustomTestNetPairMoveLastBlocks;
             Globals.SigningRecordBlocks = CustomTestNetSigningRecordBlocks;
+            // A custom testnet's epochs come from its configuration: the farm raises the epoch when it rolls the chain back.
+            Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.CustomTestNetChainEpochs);
         }
     }
 }
