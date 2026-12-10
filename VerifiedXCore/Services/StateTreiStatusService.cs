@@ -207,13 +207,13 @@ namespace VerifiedXCore.Services
         public static void SetIncompleteApply(string reason) => MarkIncomplete(reason, burnCutOff: false);
 
         /// <summary>
-        /// As <see cref="SetIncompleteApply"/>, for a burn a stop cut off between its writes, and with
+        /// As <see cref="SetIncompleteApply"/>, for a burn or a correction a stop cut off between its writes, and with
         /// <see cref="StateTreiStatus.BurnCutOff"/> set in the same write: this node then judges no block until a rebuild or a
         /// snapshot restore repairs the state (<see cref="HeldForBurnRepair"/>). Returns whether both marks were written.
         /// </summary>
         public static bool SetBurnCutOff(string reason) => MarkIncomplete(reason, burnCutOff: true);
 
-        /// <summary>Whether a burn a stop cut off left the state missing writes, and no rebuild or restore has repaired it since.</summary>
+        /// <summary>Whether a burn or a correction a stop cut off left the state missing writes, and no rebuild or restore has repaired it since.</summary>
         public static bool HeldForBurnRepair() => GetStatus() is { IncompleteApply: true, BurnCutOff: true };
 
         private static bool MarkIncomplete(string reason, bool burnCutOff)
