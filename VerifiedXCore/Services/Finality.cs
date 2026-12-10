@@ -101,6 +101,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats in force at the last final checkpoint at or below it.</summary>
         /// <summary>Whether <paramref name="voter"/> is one of the voters of a link from <paramref name="sourceEpoch"/>.</summary>
+        public static bool VoteCarried(long targetEpoch, string voter, LiteDatabase? db = null) =>
+            Votes(db).FindById($"{targetEpoch}|{voter}") != null;
+
         public static bool IsVoterOf(string voter, long sourceEpoch, LiteDatabase? db = null) =>
             VotersFor(sourceEpoch, db).BinarySearch(voter, StringComparer.Ordinal) >= 0;
 
