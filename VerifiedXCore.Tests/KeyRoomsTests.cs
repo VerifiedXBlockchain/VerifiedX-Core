@@ -146,6 +146,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From MigrateFirstHeight a seat that asked to leave counts as gone in every current key it holds, and each such key
+        /// is due though it has room to spare: it is replaced without the seat. A key it does not hold is left. Below the
+        /// height the same keys are not due.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void FromTheHeight_EveryKeyALeavingSeatHolds_FallsDue(bool migrateFirst)
+        {
+            var prior = Globals.MigrateFirstHeight;
+            try
+            {
+                Globals.MigrateFirstHeight = migrateFirst ? At - 100 : long.MaxValue;
+                var leaving = _seats[0];
+                DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                    .Upsert(new ValidatorSeatRow { Address = leaving, State = SeatState.Seat, LastSignOfLifeHeight = 950, LeaveRequestedAtHeight = 960 });
+                var t = FrostDkgAttestation.PairThreshold(55);            // room 4, above the spare of 3
+                Key("held:1", "aa", _seats.Take(55).ToList(), t);
+                Key("free:1", "bb", _seats.Skip(1).Take(55).ToList(), t);
+                BtcVaultKeys.CheckHealth(At);
+                Assert.Equal(migrateFirst ? At : 0, DueSince("aa"));
+                Assert.Equal(0, DueSince("bb"));
+                Assert.Equal(migrateFirst ? 54 : 55, BtcAttestStore.ScriptRow("aa")!.HealthyHolders);
+            }
+            finally { Globals.MigrateFirstHeight = prior; }
+        }
+
+        /// <summary>
         /// With the key floor and the pair in force, keys below the floor (51% keys, under the pair's 55%) still move one at a
         /// time: the floor no longer makes them all due at once once the rooms judge the keys.
         /// </summary>

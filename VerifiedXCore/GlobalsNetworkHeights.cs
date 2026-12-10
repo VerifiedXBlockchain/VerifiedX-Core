@@ -139,6 +139,7 @@ namespace VerifiedXCore
             Globals.FinalityVoteHeight = Globals.IsTestNet ? Globals.FinalityVoteTestnetHeight : Globals.FinalityVoteHeight;
             Globals.FinalityEnforceHeight = Globals.IsTestNet ? Globals.FinalityEnforceTestnetHeight : Globals.FinalityEnforceHeight;
             Globals.FinalitySlashBurnHeight = Globals.IsTestNet ? Globals.FinalitySlashBurnTestnetHeight : Globals.FinalitySlashBurnHeight;
+            Globals.MigrateFirstHeight = Globals.IsTestNet ? Globals.MigrateFirstTestnetHeight : Globals.MigrateFirstHeight;
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
             Globals.CommitteeSeedDeadlineBlocks = Globals.CommitteeSeedDeadlineStandardBlocks;
@@ -330,6 +331,8 @@ namespace VerifiedXCore
         public const long CustomTestNetFinalityVoteHeight = long.MaxValue;
         public const long CustomTestNetFinalityEnforceHeight = long.MaxValue;
         public const long CustomTestNetFinalitySlashBurnHeight = long.MaxValue;
+        /// <summary>Marigold's height for a leaving seat migrating first (Globals.MigrateFirstHeight): unset until switched on there.</summary>
+        public const long CustomTestNetMigrateFirstHeight = long.MaxValue;
         /// <summary>
         /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
         /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
@@ -477,6 +480,7 @@ namespace VerifiedXCore
             Globals.FinalityVoteHeight = CustomTestNetFinalityVoteHeight;
             Globals.FinalityEnforceHeight = CustomTestNetFinalityEnforceHeight;
             Globals.FinalitySlashBurnHeight = CustomTestNetFinalitySlashBurnHeight;
+            Globals.MigrateFirstHeight = CustomTestNetMigrateFirstHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
             Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;

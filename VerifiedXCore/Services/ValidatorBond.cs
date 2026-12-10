@@ -595,13 +595,16 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// From Globals.SeatRolesHeight a public validator counts for a key ceremony only as a seat in force at
-        /// <paramref name="height"/> (ValidatorSeats); S3C validators, which hold their owners' vaults, are left as they are.
+        /// <paramref name="height"/> (ValidatorSeats), and from Globals.MigrateFirstHeight only one that has not asked to leave;
+        /// S3C validators, which hold their owners' vaults, are left as they are.
         /// The list leaders and wallets pick a ceremony's participants from, and the one participants check.
         /// </summary>
         private static List<VBTCValidator> SeatsOnly(List<VBTCValidator> validators, long height)
         {
             if (height < Globals.SeatRolesHeight) return WithoutSlashed(validators, height);
             var seats = new HashSet<string>(ValidatorSeats.SetInForceAt(height)?.Members ?? new List<string>(), StringComparer.Ordinal);
+            // From Globals.MigrateFirstHeight a seat that asked to leave holds no share of a new key: its keys move without it.
+            seats.ExceptWith(ValidatorSeats.Leaving(height));
             return WithoutSlashed(validators.Where(v => v.IsS3C || seats.Contains(v.ValidatorAddress ?? "")).ToList(), height);
         }
 
