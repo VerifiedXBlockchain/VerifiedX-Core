@@ -265,6 +265,22 @@ namespace VerifiedXCore.Tests
             finally { Globals.VrfSeedHeight = priorVrf; }
         }
 
+        /// <summary>The emergency seed's Bitcoin height, like the term seed's, ignores the anchor block's timestamp.</summary>
+        [Fact]
+        public async Task TheEmergencySeedsBitcoinHeight_IgnoresTheAnchorBlocksTimestamp()
+        {
+            var priorVrf = Globals.VrfSeedHeight;
+            try
+            {
+                Globals.VrfSeedHeight = 1_000;
+                Attest(1_000, 1_010, Now - 50_000);
+                await Apply(600);
+                await Apply(9_540, timestamp: Now);
+                Assert.Equal(1_013, CommitteeSeed.EmergencyRow(2)!.BitcoinHeight);
+            }
+            finally { Globals.VrfSeedHeight = priorVrf; }
+        }
+
         [Fact]
         public void TheSeed_NamesTheChain_TheTerm_AndTheBlock()
         {
