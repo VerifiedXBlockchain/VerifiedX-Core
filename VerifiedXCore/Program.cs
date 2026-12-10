@@ -685,6 +685,7 @@ namespace VerifiedXCore
             //await StartupService.GetAdjudicatorPool();
             StartupService.DisplayValidatorAddress();
             StartupService.CheckForDuplicateBlocks();
+            SlashBurnGateReadout.LogAtStartup(); // who would hold no role from SlashBurnHeight, as of the stored tip
 
 
             await StartupService.SetSelfBeacon();

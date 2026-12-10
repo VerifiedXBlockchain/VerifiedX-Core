@@ -481,6 +481,28 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
+        /// The slashing gate's readout, as of this node's tip: every committee member, elector (of an emergency election at the
+        /// tip, and of the open term's rotation) and hard-coded seed that would hold no role from SlashBurnHeight, because it
+        /// was slashed, its exit was recorded, or no bond holds its stake, with why. Clear is true when there are none and
+        /// everything was read: run it before the height is set and again before the gate is reached. Read-only; answers
+        /// whether or not the gate is set.
+        /// </summary>
+        [HttpGet("GetSlashGateReadout")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public Task<string> GetSlashGateReadout()
+        {
+            try
+            {
+                var report = VerifiedXCore.Services.SlashBurnGateReadout.Compute();
+                return Task.FromResult(JsonConvert.SerializeObject(new { Success = true, Message = VerifiedXCore.Services.SlashBurnGateReadout.Line(report), Readout = report }));
+            }
+            catch (Exception ex)
+            {
+                return Task.FromResult(JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }));
+            }
+        }
+
+        /// <summary>
         /// Send the validator exit transaction for an address this wallet holds: the graceful way out. The validator
         /// stops counting on chain at once, and its bonded 5,000 VFX unlocks 1,200 blocks after the exit is mined.
         /// Works for a validator that is no longer running too (it is still bonded until it exits). If this node is

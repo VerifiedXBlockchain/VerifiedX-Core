@@ -202,7 +202,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Why this node's own role on a committee has ended for a block at <paramref name="height"/>, or null: from
-        /// Globals.SlashBurnHeight, its bond was slashed or its exit recorded by a block below it. It then casts nothing,
+        /// Globals.SlashBurnHeight, its bond was slashed or its exit recorded by a block below it, or no bond held a stake for
+        /// it there (<see cref="ValidatorBond.DepartedAmong"/>). It then casts nothing,
         /// reports that it is not casting, and departs (<see cref="DepartIfEjectedAsync"/>).
         /// </summary>
         public static string? EjectedReason(long height)
@@ -211,11 +212,12 @@ namespace VerifiedXCore.Services
             if (!ValidatorBond.BurnActive(height) || string.IsNullOrEmpty(self)) return null;
             var row = ValidatorBond.Row(self);
             if (ValidatorBond.SlashedBefore(row, height)) return $"this validator was slashed at block {row!.SlashedAtHeight}";
-            if (ValidatorBond.ExitedBefore(row, height)) return $"this validator's exit was recorded at block {row!.ExitHeight}";
+            if (ValidatorBond.ExitedBefore(row, height)) return $"this validator's exit was recorded at block {ValidatorBond.ExitAsOf(row, height)}";
+            if (ValidatorBond.UnbondedBefore(row, height)) return "this validator holds no validator bond";
             return null;
         }
 
-        /// <summary>The members of <paramref name="head"/> slashed or exited as of the block after this node's tip (none below Globals.SlashBurnHeight).</summary>
+        /// <summary>The members of <paramref name="head"/> slashed, exited or holding no bond as of the block after this node's tip (none below Globals.SlashBurnHeight).</summary>
         internal static HashSet<string> Departed(CasterMembershipRecord head) =>
             ValidatorBond.DepartedAmong(head.Casters.Select(c => c.Address), (Globals.LastBlock?.Height ?? -1) + 1);
 

@@ -152,7 +152,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// validation checks the exit's votes and the height its signers check the leader at
         /// (FrostSigningAuthorization.IsCommitteeCaster). Read at the tip, a rotation taking effect at the next block made
         /// the elected handler one the signers refused, and a one-vault exit failed (#292). From Globals.SlashBurnHeight a
-        /// caster slashed below that block is not of it: it is not elected, and its proposal, alert or confirmation counts for
+        /// caster slashed, exited or holding no bond as of the tip is not of it: it is not elected, and its proposal, alert or confirmation counts for
         /// nothing; the votes required stay the whole committee's (<see cref="RequiredCasterSignatures"/>).
         /// </summary>
         internal static HashSet<string> ExitCommittee() => BridgeCasterConsensus.CountingCommitteeForHeight((Globals.LastBlock?.Height ?? 0) + 1);

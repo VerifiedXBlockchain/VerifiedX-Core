@@ -82,7 +82,8 @@ namespace VerifiedXCore.Services
     /// height (an election one from <see cref="Globals.ElectionSlashBurnHeight"/>, a finality one from
     /// <see cref="Globals.FinalitySlashBurnHeight"/>) also burns min(balance, the stake) from
     /// the signer, with nothing credited, and slashes its bond for good (<see cref="ValidatorBondRow.SlashedAtHeight"/>): the
-    /// address is ejected, and evidence against it is refused from then on. P is untouched until its next change point.
+    /// address is ejected, and evidence against it is refused from then on. P is untouched until its next change point. From
+    /// that height too an attestation signed above the signer's exit height is no offence: its roles ended there.
     /// From <see cref="Globals.FinalityVoteHeight"/> it also takes the two finality offences (FinalityVote): two different
     /// votes of one voter for one target epoch, or one vote whose link surrounds another's, each vote from a voter of its
     /// link whose bond held at its target, recorded the same way and burned from <see cref="Globals.FinalitySlashBurnHeight"/>.
@@ -279,6 +280,11 @@ namespace VerifiedXCore.Services
             if (bond == null) return (NoBond(claim.BondHeightBeforeSeat), null, false);
             bool BondHeld(long at) => ValidatorBond.HeldAt(bond, at) || (claim.BondAsCounted && ValidatorBond.Holds(bond, at));
             if (claim.BondHeightBeforeSeat is { } known && !BondHeld(known)) return (NoBond(known), null, false);
+            // From the burn height a member's roles end at its exit height: the verifier counts nothing it signs above it, so
+            // such an attestation is no offence. Read at the message's own height, as the verifier read the member there (an
+            // act below the gate counted, and stays evidence).
+            if (kind == AttestationKind && ValidatorBond.BurnActive(claim.MessageHeight) && ValidatorBond.ExitAsOf(bond, claim.MessageHeight) is long exitedAt)
+                return ($"{signer} exited at block {exitedAt}: its role had ended before height {claim.MessageHeight}, so nothing it signed there counts.", null, false);
             BeforeChainReadForTests?.Invoke();
             var (seatRefusal, bondHeight) = claim.Seat();
             seatRefusal ??= BondHeld(bondHeight) ? null : NoBond(bondHeight);

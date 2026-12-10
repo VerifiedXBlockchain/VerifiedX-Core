@@ -319,7 +319,7 @@ namespace VerifiedXCore.Services
             if (r.EffectiveFromHeight >= height) return $"it takes effect at {r.EffectiveFromHeight}, not before this block";
             if (r.EffectiveFromHeight <= prev.EffectiveFromHeight) return "effective height not advancing";
             // As a carried record is judged at the block it rode on (VreeElection.JudgeCarried); none can below the burn height.
-            if (CasterMembershipStore.SeatsSlashedRefusal(prev, r, r.EffectiveFromHeight) is { } seatsSlashed) return seatsSlashed;
+            if (CasterMembershipStore.SeatsDepartedRefusal(prev, r, r.EffectiveFromHeight) is { } seatsSlashed) return seatsSlashed;
             if (r.ChangeType == CasterMembershipStore.BootstrapResetChangeType)
                 return CasterMembershipStore.ValidateBootstrapReset(r, long.MaxValue, out var why) ? null : why;
             // An election is judged on its own, against the record before it as this run carries it, on this chain's

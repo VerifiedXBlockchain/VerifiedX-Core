@@ -78,9 +78,10 @@ namespace VerifiedXCore.Tests
                 ["CasterMembershipStore.FieldHoldingTheSeparator"] = 2,
                 ["CasterMembershipStore.ValidateSuccessor"] = 1,
                 ["CasterMembershipStore.ValidateBootstrapReset"] = 1,
-                // Whether a record seats an address slashed below the height it is judged at: the record's own addresses
-                // against the slash heights on the bond rows, which the chain carries.
-                ["CasterMembershipStore.SeatsSlashedRefusal"] = 1,
+                // Whether a record seats an address slashed, exited or holding no bond as of the height it is judged at: the
+                // record's own addresses against the slash and exit heights and the stake history on the bond rows, which the
+                // chain carries.
+                ["CasterMembershipStore.SeatsDepartedRefusal"] = 1,
                 // A producer offers the records it holds (AttachPending); each is judged as every verifier judges it, and a
                 // block without them is taken, so what one node holds never decides a verdict. A caster declines to certify
                 // a start that leaves out an election or reset it holds, or puts in force one it does not hold as in force

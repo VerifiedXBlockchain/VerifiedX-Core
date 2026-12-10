@@ -581,6 +581,48 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The burn is at least two blocks above the block that seeds the bonds, on any network: at or below it every caster
+        /// reads unbonded, and one above it a bond released at its first look reads differently on validate and on rebuild.
+        /// A later burn is left as it is, and an unset bond height leaves the burn unset with no overflow.
+        /// </summary>
+        [Fact]
+        public void TheBurn_IsAtLeastTwoBlocksAboveTheBondsStart()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SlashableMessageV2Height = 9_000_000L;
+            Globals.EvidenceRecordHeight = 9_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.ReleaseProofHeight = 9_000_000L;
+            Globals.MembershipChainHeight = 8_000_000L;
+
+            Globals.ValidatorBondHeight = 9_100_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ElectionSlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_100_002L, Globals.SlashBurnHeight);
+            Assert.Equal(9_100_002L, Globals.ElectionSlashBurnHeight);
+
+            Globals.ValidatorBondHeight = 9_100_000L;
+            Globals.SlashBurnHeight = 9_100_001L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_100_002L, Globals.SlashBurnHeight);
+
+            Globals.ValidatorBondHeight = 9_000_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_020_000L, Globals.SlashBurnHeight);
+
+            foreach (var unset in new[] { long.MaxValue, long.MaxValue - 1, long.MaxValue - 2 })
+            {
+                Globals.ValidatorBondHeight = unset;
+                Globals.SlashBurnHeight = 9_020_000L;
+                Globals.ApplyNetworkHeights();
+                Assert.Equal(long.MaxValue, Globals.SlashBurnHeight);
+            }
+        }
+
+        /// <summary>
         /// Evidence reaches back exactly as far as a validator's signing record, on every network: 14,400 blocks on mainnet
         /// and the live testnet, 600 on Marigold. The attestation guard keeps at least that many heights, so a node never
         /// forgets a signature that evidence could still name.

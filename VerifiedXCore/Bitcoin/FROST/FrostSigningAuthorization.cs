@@ -901,7 +901,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static bool IsCommitteeCaster(string? address) =>
             !string.IsNullOrEmpty(address)
-            && BridgeCasterConsensus.CountingCommitteeForHeight((Globals.LastBlock?.Height ?? 0) + 1).Contains(address); // a slashed caster leads nothing
+            && BridgeCasterConsensus.CountingCommitteeForHeight((Globals.LastBlock?.Height ?? 0) + 1).Contains(address); // a slashed, exited or unbonded caster leads nothing
 
         internal static bool IsKnownCaster(string address)
         {

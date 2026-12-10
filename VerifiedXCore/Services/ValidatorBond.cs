@@ -76,8 +76,10 @@ namespace VerifiedXCore.Services
     /// address's transactions of one block taken together.</item>
     /// <item><b>Exit.</b> A mined exit starts the wait. The stake unlocks <see cref="ExitWaitBlocks"/> blocks later:
     /// two signer epochs, the longest a report signed under a set the validator was in is still accepted. From
-    /// Globals.SlashBurnHeight a bond still locked there is held through the evidence window (<see cref="WaitAfter"/>).
-    /// Going quiet unlocks nothing; only the exit does. A registration or heartbeat during the wait resumes the bond.</item>
+    /// Globals.SlashBurnHeight a bond still locked there is held through the evidence window (<see cref="WaitAfter"/>), and
+    /// its roles end at its exit height. Going quiet unlocks nothing; only the exit does. Below that height and the seats'
+    /// height a registration or heartbeat during the wait resumes the bond; from either it is refused, and the address
+    /// registers again once its stake unlocks.</item>
     /// <item><b>Age.</b> A validator counts for a key ceremony, and for an epoch's Bitcoin report signers, once its
     /// stake has been locked for <see cref="CeremonyAgeBlocks"/> blocks (two days), and only while it is still active
     /// (<see cref="CeremonyEligible"/>, <see cref="SignerEligible"/>).</item>
@@ -104,6 +106,17 @@ namespace VerifiedXCore.Services
         public const int ExitWaitBlocks = 1_200;
         /// <summary>Blocks the hold runs past the evidence window, for evidence carried at the window's end to be mined.</summary>
         public const int HoldMarginBlocks = 100;
+
+        /// <summary>
+        /// The design's K: where the seats are off, an exit mined at a height is recorded K blocks above it, and the address's
+        /// roles end there (from Globals.SlashBurnHeight). It is 0, so one mined exit ends a caster's role at once, and three
+        /// exits in one block of a five-member committee halt certification until an election. From that height the caster's
+        /// own heartbeat or registration in the wait is refused (InExitWaitRefusal): it does not cancel the exit, and the
+        /// address comes back only by registering once its stake unlocks. The value is Aaron's call, still open (B2 review S3). A K above 0 records an exit
+        /// height above the mined one: every reader of ExitHeight (Holds, ExitAsOf, the wait refusals, the seats) must be
+        /// checked for that before it changes. Where the seats are active the exit is their paced change point and K does not apply.
+        /// </summary>
+        public const long ExitRoleDelayBlocks = 0;
 
         /// <summary>
         /// The hold: from Globals.SlashBurnHeight a bond stays burnable for the evidence window after its exit
@@ -196,11 +209,28 @@ namespace VerifiedXCore.Services
         public static bool SlashedBefore(ValidatorBondRow? row, long height) => row?.SlashedAtHeight is long s && s < height;
 
         /// <summary>
-        /// Whether its exit was recorded by a block below <paramref name="height"/>. A bond released at the start (it never held
-        /// a stake) is not an exit: nothing the address did ended a role.
+        /// Whether its exit was recorded by a block below <paramref name="height"/>: the role of the bond in force as of the
+        /// parent of a block at that height had ended there (<see cref="ExitAsOf"/>). A bond released at the start (it never
+        /// held a stake) is not an exit: nothing the address did ended a role.
         /// </summary>
-        public static bool ExitedBefore(ValidatorBondRow? row, long height) =>
-            row != null && !row.Released && row.ExitHeight != 0 && row.ExitHeight < height;
+        public static bool ExitedBefore(ValidatorBondRow? row, long height) => ExitAsOf(row, height) != null;
+
+        /// <summary>
+        /// The exit height of the bond in force as of the parent of a block at <paramref name="height"/>, when that exit was
+        /// recorded below the height (its roles ended there); null when the bond then had not exited, or there was none. Read
+        /// from the row on any tip at or above that parent, so a later bond does not change the answer: the current bond when it
+        /// started below the height, else the latest span an exit closed that started below it
+        /// (<see cref="ValidatorBondRow.ClosedSpans"/>). On the tip itself this is the current bond's exit, as before.
+        /// </summary>
+        public static long? ExitAsOf(ValidatorBondRow? row, long height)
+        {
+            if (row == null) return null;
+            if (row.BondedAtHeight < height)
+                return !row.Released && row.ExitHeight != 0 && row.ExitHeight < height ? row.ExitHeight : null;
+            var span = row.ClosedSpans?.Where(s => SpanStart(s) is > 0 and var start && start < height)
+                .OrderByDescending(SpanStart).ThenByDescending(s => s.ExitHeight).FirstOrDefault();
+            return span != null && span.ExitHeight < height ? span.ExitHeight : null;
+        }
 
         /// <summary>
         /// Whether <paramref name="address"/> was slashed as of the parent of a block at <paramref name="height"/>; never below
@@ -215,13 +245,38 @@ namespace VerifiedXCore.Services
             : addresses.Where(a => SlashedBefore(Row(a, db), height)).ToHashSet(StringComparer.Ordinal);
 
         /// <summary>
-        /// The addresses of <paramref name="addresses"/> slashed, or whose exit was recorded, as of the parent of a block at
-        /// <paramref name="height"/>; none below Globals.SlashBurnHeight. A committee member so read has ended its role: it is
-        /// removed with no grace, counts as unreachable for an election, and stops casting itself.
+        /// Whether no bond held a stake for the address as of the parent of a block at <paramref name="height"/>: it has no
+        /// bond row, or its row held nothing at that parent (released, never registered by then, or past an exit's wait),
+        /// read from the row's history (<see cref="HeldAt"/>) so a later registration does not change the answer. Evidence
+        /// cannot burn such an address, so from Globals.SlashBurnHeight it holds no committee role (<see cref="DepartedAmong"/>).
+        /// </summary>
+        public static bool UnbondedBefore(ValidatorBondRow? row, long height) => row == null || !HeldAt(row, height - 1);
+
+        /// <summary>
+        /// The addresses of <paramref name="addresses"/> slashed, whose exit was recorded, or that held no bond, as of the
+        /// parent of a block at <paramref name="height"/>; none below Globals.SlashBurnHeight. A committee member so read has
+        /// ended its role, or never had one evidence could answer for: its attestations and record signatures count for
+        /// nothing, it is removed with no grace, counts as unreachable for an election, and stops casting itself; no record
+        /// seats such an address.
         /// </summary>
         public static HashSet<string> DepartedAmong(IEnumerable<string>? addresses, long height, LiteDatabase? db = null) =>
             !BurnActive(height) || addresses == null ? new HashSet<string>(StringComparer.Ordinal)
-            : addresses.Where(a => Row(a, db) is { } row && (SlashedBefore(row, height) || ExitedBefore(row, height))).ToHashSet(StringComparer.Ordinal);
+            : addresses.Where(a => DepartureReason(Row(a, db), height) != null).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Why <see cref="DepartedAmong"/> drops an address whose bond row is <paramref name="row"/> for a block at
+        /// <paramref name="height"/>, read whatever Globals.SlashBurnHeight is (the gate's readout asks before it is set), or
+        /// null when it holds its roles there: slashed, else exited, else holding no bond, as of the block's parent.
+        /// </summary>
+        public static string? DepartureReason(ValidatorBondRow? row, long height)
+        {
+            if (SlashedBefore(row, height)) return $"slashed at block {row!.SlashedAtHeight}";
+            if (ExitAsOf(row, height) is long exit) return $"exit recorded at block {exit}";
+            if (!UnbondedBefore(row, height)) return null;
+            if (row == null) return "no validator bond";
+            if (row.Released) return "bond released: it held no stake";
+            return $"no bond held a stake at block {height - 1}";
+        }
 
         /// <summary>Why a registration or heartbeat mined at <paramref name="height"/> is refused because its sender was slashed, or null.</summary>
         public static string? SlashedRefusal(string? address, long height) =>
@@ -357,9 +412,10 @@ namespace VerifiedXCore.Services
                 {
                     var row = Row(tx.FromAddress, db);
                     if (row != null && row.ExitHeight == 0) return;          // bonded already: nothing changes
-                    // From the seats' height an exit cannot be withdrawn: a registration or heartbeat in the wait (which
-                    // admission and blocks refuse) changes nothing.
-                    if (row != null && Holds(row, height) && ValidatorSeats.Active(height)) return;
+                    // From the seats' height, and from the burn height, an exit cannot be withdrawn: a registration or heartbeat
+                    // in the wait (which admission and blocks refuse; one after the exit in the exit's own block reaches here)
+                    // changes nothing. A mined exit ends the address's roles for good, and its stake is held through the wait.
+                    if (row != null && Holds(row, height) && ExitIsFinal(height)) return;
                     if (row != null && Holds(row, height))
                     {
                         // ... but its age starts again (from the path-audit rules): a validator could leave in the middle of
@@ -399,7 +455,9 @@ namespace VerifiedXCore.Services
                         ValidatorSeats.RequestLeave(tx.FromAddress, height, toS3C: false, db);
                         return;
                     }
-                    row.ExitHeight = height;
+                    // Where the seats are off the exit is recorded at the mined height plus the design's K (ExitRoleDelayBlocks,
+                    // 0): from Globals.SlashBurnHeight the address's roles end there (ExitAsOf), and its stake is held WaitAfter it.
+                    row.ExitHeight = height + ExitRoleDelayBlocks;
                     Save(row, db);
                     return;
                 }
@@ -419,12 +477,20 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Whether an exit mined before <paramref name="height"/> stands for good: from the seats' height (where it is a paced
+        /// leave) and from Globals.SlashBurnHeight (where it ends the address's roles at once). A registration or heartbeat in
+        /// its wait is then refused, and resumes nothing. Read from the height alone.
+        /// </summary>
+        private static bool ExitIsFinal(long height) => ValidatorSeats.Active(height) || BurnActive(height);
+
+        /// <summary>
         /// Why a registration or heartbeat mined at <paramref name="height"/> is refused by the bond, or null: from the seats'
-        /// height an exit cannot be withdrawn, so an address in its exit wait registers again only once its stake is free.
+        /// height, and from Globals.SlashBurnHeight, an exit cannot be withdrawn, so an address in its exit wait registers again
+        /// only once its stake is free. Below both a registration or heartbeat in the wait resumes the bond, as before.
         /// </summary>
         public static string? InExitWaitRefusal(string? address, long height)
         {
-            if (!ValidatorSeats.Active(height)) return null;
+            if (!ExitIsFinal(height)) return null;
             var row = Row(address);
             return row != null && row.ExitHeight != 0 && Holds(row, height)
                 ? $"This validator exited at block {row.ExitHeight}: an exit cannot be withdrawn, and it can register again from block {UnlockHeight(row)}, when its stake unlocks."
