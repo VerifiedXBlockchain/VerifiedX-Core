@@ -32,9 +32,13 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("not final yet", FrostSigningAuthorization.RequestNotSettled("wrh", 615, 632, (_, _) => true));
                 Assert.Null(FrostSigningAuthorization.RequestNotSettled("wrh", 605, 632, (_, _) => true));
 
-                // A lock's mint is not attested before its block is final, however deep.
+                // A lock's mint is not attested before its block is final, however deep: the tip moves on with no new
+                // votes, so a lock above the final checkpoint passes the old depth and still waits for finality alone.
+                await ApplyThrough(660);
+                Assert.Equal(61, Finality.LastFinal()!.Epoch);
+                Assert.True(660 - 615 >= BaseBridgeAttestationService.MintAttestationDepth);
                 Assert.True(BaseBridgeAttestationService.InsideReorgWindow(new VBTCBridgeLockState { LockBlockHeight = 615 }));
-                Assert.False(BaseBridgeAttestationService.InsideReorgWindow(new VBTCBridgeLockState { LockBlockHeight = 600 }));
+                Assert.False(BaseBridgeAttestationService.InsideReorgWindow(new VBTCBridgeLockState { LockBlockHeight = 605 }));
 
                 Globals.FinalityEnforceHeight = long.MaxValue;
                 Assert.Null(Finality.BitcoinActRefusal(615));
