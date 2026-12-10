@@ -37,6 +37,13 @@ namespace VerifiedXCore.Services
             public Block? Block { get; set; }
             [JsonBound(Bytes = 1024)]
             public string? Signature { get; set; }
+            /// <summary>From Globals.SlashableMessageV2Height: the exact text the signature is over, as stored when it was signed.</summary>
+            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+            [JsonBound(Bytes = 1024)]
+            public string? Text { get; set; }
+            /// <summary>The witnesses stored with that text (none: absent).</summary>
+            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+            public List<AttestationWitness>? Proof { get; set; }
         }
 
         public enum Step { None, Resume }
@@ -148,6 +155,13 @@ namespace VerifiedXCore.Services
         {
             var answer = new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = AttestationGuard.SignedBlockAt(height) };
             if (answer.Block == null || string.IsNullOrEmpty(answer.Hash)) return answer;
+            if (ConsensusMessageFormatter.NamesTheChainAt(height))
+            {
+                // The bytes stored when the block was signed, never a new text.
+                if (AttestationGuard.SignFor(answer.Block, out _) is { } stored)
+                    (answer.Text, answer.Signature, answer.Proof) = (stored.Text, stored.Signature, stored.Proof);
+                return answer;
+            }
             lock (OwnLock)
             {
                 if (_ownSignature.Height != height || _ownSignature.Hash != answer.Hash)
