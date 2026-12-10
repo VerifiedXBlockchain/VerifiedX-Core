@@ -88,13 +88,15 @@ namespace VerifiedXCore.Services
         /// <paramref name="expected"/> describes, until <paramref name="need"/> are counted. Only an attestor's first entry in
         /// the list is looked at. It counts when the text it carries parses, names that block in every field this node knows
         /// (<see cref="AttestationV2.Names"/>), and the signature verifies over those carried bytes: no text is ever built here.
-        /// An entry without a text counts for nothing. A text naming blocks given up at the height counts only below
-        /// <see cref="Globals.ReleaseProofHeight"/> (the fallback: from that height it needs a release proof this build does not
-        /// check), and never under the committee field '-'. A null <paramref name="expected"/> (the block's committee cannot be
-        /// judged here) counts nothing.
+        /// An entry without a text counts for nothing. A text naming blocks given up at the height counts only when
+        /// <see cref="ReleaseProof.Check"/> passes: below <see cref="Globals.ReleaseProofHeight"/> as it is (the fallback), from
+        /// it with the witnesses it carries proving each given-up block can never be certified, judged by
+        /// <paramref name="judges"/> (the block's record, its countable members and quorum; null from that height counts no
+        /// such text), and never under the committee field '-'. A null <paramref name="expected"/> (the block's committee
+        /// cannot be judged here) counts nothing.
         /// </summary>
-        public static void CountV2(IEnumerable<CasterAttestation>? list, HashSet<string> attestors, AttestationV2Expected? expected, int need,
-            IDictionary<string, CasterAttestation> counted)
+        public static void CountV2(IEnumerable<CasterAttestation>? list, HashSet<string> attestors, AttestationV2Expected? expected, ReleaseProof.Judges? judges,
+            int need, IDictionary<string, CasterAttestation> counted)
         {
             if (list == null || expected == null) return;
             var looked = new HashSet<string>(StringComparer.Ordinal);
@@ -104,8 +106,8 @@ namespace VerifiedXCore.Services
                 if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)) continue;
                 if (counted.ContainsKey(a.CasterAddress) || !attestors.Contains(a.CasterAddress) || !looked.Add(a.CasterAddress)) continue;
                 if (!AttestationV2.TryParse(a.Text, out var text) || !AttestationV2.Names(text!, expected)) continue;
-                if (text!.GaveUp.Count > 0 && (text.Committee == AttestationV2.None || text.Height >= Globals.ReleaseProofHeight)) continue;
-                if (SignatureService.VerifySignature(a.CasterAddress, a.Text!, a.Signature))
+                // A proof is read only for a text that carries a member's valid signature (rule D spec 3.3).
+                if (SignatureService.VerifySignature(a.CasterAddress, a.Text!, a.Signature) && ReleaseProof.Check(text!, a.CasterAddress, a.Proof, judges))
                 {
                     KeepReadFields(a, expected.Height);
                     counted[a.CasterAddress] = a;
@@ -137,13 +139,22 @@ namespace VerifiedXCore.Services
                 a.Proof = null;
                 return;
             }
-            static bool Bounded(AttestationWitness? w) => w != null
-                && (w.CasterAddress?.Length ?? 0) <= BlockStaging.MaxAttestationAddressChars
-                && (w.Signature?.Length ?? 0) <= BlockStaging.MaxAttestationSignatureChars
-                && (w.Text?.Length ?? 0) <= AttestationV2.MaxTextBytes;
             if (a.Proof.Count > AttestationV2.MaxProofWitnesses || !a.Proof.All(Bounded))
-                a.Proof = a.Proof.Take(AttestationV2.MaxProofWitnesses).Where(Bounded).ToList();
+                a.Proof = KeptWitnesses(a.Proof).ToList();
         }
+
+        private static bool Bounded(AttestationWitness? w) => w != null
+            && (w.CasterAddress?.Length ?? 0) <= BlockStaging.MaxAttestationAddressChars
+            && (w.Signature?.Length ?? 0) <= BlockStaging.MaxAttestationSignatureChars
+            && (w.Text?.Length ?? 0) <= AttestationV2.MaxTextBytes;
+
+        /// <summary>
+        /// The witnesses of a proof an entry keeps (<see cref="KeepReadFields(CasterAttestation, long)"/>): the first
+        /// <see cref="AttestationV2.MaxProofWitnesses"/>, less any longer than an entry's fields may be. The release proof reads
+        /// them so, so a proof counts the same before and after it is kept.
+        /// </summary>
+        public static IEnumerable<AttestationWitness> KeptWitnesses(IEnumerable<AttestationWitness>? proof) =>
+            proof == null ? Enumerable.Empty<AttestationWitness>() : proof.Take(AttestationV2.MaxProofWitnesses).Where(Bounded);
 
         /// <summary><see cref="KeepReadFields(CasterAttestation, long)"/> for every entry of <paramref name="block"/>'s certificate, at its height.</summary>
         public static void KeepReadFields(Block? block)
@@ -181,19 +192,44 @@ namespace VerifiedXCore.Services
             public bool IsV2 { get; }
             public string? V1Text { get; }
             public AttestationV2Expected? Expected { get; }
+            /// <summary>From <see cref="Globals.ReleaseProofHeight"/>, who judges the release proofs of the block's texts (<see cref="ReleaseProof.JudgesAt"/>).</summary>
+            public ReleaseProof.Judges? Judges { get; }
 
-            private AttestationTarget(long height, bool isV2, string? v1Text, AttestationV2Expected? expected) =>
-                (Height, IsV2, V1Text, Expected) = (height, isV2, v1Text, expected);
+            private AttestationTarget(long height, bool isV2, string? v1Text, AttestationV2Expected? expected, ReleaseProof.Judges? judges) =>
+                (Height, IsV2, V1Text, Expected, Judges) = (height, isV2, v1Text, expected, judges);
 
             /// <summary>The only way to make one: the form is chosen by the block's own height, so no V1 target exists for a V2 height.</summary>
-            internal static AttestationTarget For(Block block) =>
-                ConsensusMessageFormatter.NamesTheChainAt(block.Height)
-                    ? new AttestationTarget(block.Height, true, null, AttestationV2.ExpectedFor(block))
-                    : new AttestationTarget(block.Height, false, ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash), null);
+            internal static AttestationTarget For(Block block)
+            {
+                if (!ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+                    return new AttestationTarget(block.Height, false, ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash), null, null);
+                var expected = AttestationV2.ExpectedFor(block);
+                return new AttestationTarget(block.Height, true, null, expected, ReleaseProof.JudgesAt(block, expected?.Committee));
+            }
         }
 
-        /// <summary>What <paramref name="block"/>'s attestations are counted against at its height.</summary>
-        public static AttestationTarget TargetFor(Block block) => AttestationTarget.For(block);
+        /// <summary>
+        /// What <paramref name="block"/>'s attestations are counted against at its height. From the V2 height it is made in the
+        /// block's own judging (<see cref="JudgingFromV2"/>), where its collectors read its attestors and quorum.
+        /// </summary>
+        public static AttestationTarget TargetFor(Block block)
+        {
+            using (JudgingFromV2(block))
+                return AttestationTarget.For(block);
+        }
+
+        /// <summary>
+        /// From <see cref="Globals.ReleaseProofHeight"/>, whether an entry for <paramref name="block"/> carries a release proof
+        /// its certificate reads as passing (<see cref="ReleaseProof.Check"/> in the block's own judging); null below it, where
+        /// no proof is read. What <see cref="ConsensusAttestationStore.TryAdd"/> keeps the better of two copies of one text by.
+        /// </summary>
+        public static Func<CasterAttestation, bool>? ProofCountsFor(Block? block)
+        {
+            if (block == null || block.Height < Globals.ReleaseProofHeight || !ConsensusMessageFormatter.NamesTheChainAt(block.Height)) return null;
+            // Read only when two copies of one text meet: a first copy is kept without it.
+            var judges = new Lazy<ReleaseProof.Judges?>(() => TargetFor(block).Judges);
+            return a => a != null && AttestationV2.TryParse(a.Text, out var t) && ReleaseProof.Check(t!, a.CasterAddress, a.Proof, judges.Value);
+        }
 
         /// <summary>The count every collector makes of a list: <see cref="CountV2"/> from the V2 height, <see cref="CountAttestations"/> below it.</summary>
         public static void Count(IEnumerable<CasterAttestation>? list, HashSet<string> attestors, AttestationTarget target, int need,
@@ -202,7 +238,7 @@ namespace VerifiedXCore.Services
             if (target.IsV2 != ConsensusMessageFormatter.NamesTheChainAt(target.Height))
                 throw new InvalidOperationException($"the attestation target for height {target.Height} is not in the form that height is counted in");
             if (target.IsV2)
-                CountV2(list, attestors, target.Expected, need, counted);
+                CountV2(list, attestors, target.Expected, target.Judges, need, counted);
             else
                 CountAttestations(list, attestors, target.V1Text!, need, counted);
         }
@@ -218,7 +254,10 @@ namespace VerifiedXCore.Services
             if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
             {
                 using (MembershipChain.Judging(block))
-                    CountV2(list, AttestorSetFor(block), AttestationV2.ExpectedFor(block), need, counted);
+                {
+                    var expected = AttestationV2.ExpectedFor(block);
+                    CountV2(list, AttestorSetFor(block), expected, ReleaseProof.JudgesAt(block, expected?.Committee), need, counted);
+                }
                 return;
             }
             var attestors = AttestorSetFor(block);
@@ -312,7 +351,8 @@ namespace VerifiedXCore.Services
             if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
             {
                 var v2 = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-                CountV2(cert.Attestations, casterSet, expectedFor(block), need, v2);
+                var expected = expectedFor(block);
+                CountV2(cert.Attestations, casterSet, expected, ReleaseProof.JudgesAt(block, expected?.Committee), need, v2);
                 return v2.Count >= need;
             }
 

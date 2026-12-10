@@ -649,7 +649,14 @@ namespace VerifiedXCore.Controllers
                 // Witnesses are kept only beside a text naming blocks given up at the height, and only as many as may be read.
                 ConsensusCertificateVerifier.KeepReadFields(att, body.BlockHeight);
 
-                if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, body.BlockHash, att, out var err))
+                // Where the block is in hand (the one this caster signed there, or one staged), a copy whose release proof passes
+                // replaces one kept first whose proof does not. The block is looked for only when two copies meet.
+                var proofCounts = new Lazy<Func<CasterAttestation, bool>?>(() => ConsensusCertificateVerifier.ProofCountsFor(
+                    AttestationGuard.SignedBlockAt(body.BlockHeight) is { } signedHere && string.Equals(signedHere.Hash, body.BlockHash, StringComparison.OrdinalIgnoreCase) ? signedHere
+                    : BlockDownloadService.BlockDict.TryGetValue(body.BlockHeight, out var staged)
+                        ? staged.ToList().Select(x => x.block).FirstOrDefault(b => string.Equals(b?.Hash, body.BlockHash, StringComparison.OrdinalIgnoreCase)) : null));
+                if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, body.BlockHash, att, out var err,
+                        text == null ? null : a => proofCounts.Value?.Invoke(a) ?? false))
                     return Conflict(err);
 
                 return Ok();
