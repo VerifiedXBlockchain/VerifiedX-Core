@@ -1302,13 +1302,6 @@ namespace VerifiedXCore
         /// </summary>
         public static long CommitteeSeedLagBitcoinBlocks = CommitteeSeedLagStandardBitcoinBlocks;
         public const long CommitteeSeedLagStandardBitcoinBlocks = 36L;
-        /// <summary>
-        /// Bitcoin blocks added to the lag for each <see cref="CommitteeSeedLagStepSeconds"/> the attested tip's header time is
-        /// behind the change point's block time: Bitcoin reports held back so the committee could see blocks VFX has not
-        /// attested only push the seed's block further out, never into blocks already mined.
-        /// </summary>
-        public const long CommitteeSeedLagBlocksPerStep = 2L;
-        public const long CommitteeSeedLagStepSeconds = 600L;
         /// <summary>Blocks before a term ends by which its successor's seed must be ready; without it the term lapses and the emergency election runs.</summary>
         public static long CommitteeSeedDeadlineBlocks = CommitteeSeedDeadlineStandardBlocks;
         public const long CommitteeSeedDeadlineStandardBlocks = 300L;
