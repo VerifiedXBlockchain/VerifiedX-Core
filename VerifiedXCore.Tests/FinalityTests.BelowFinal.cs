@@ -73,6 +73,11 @@ namespace VerifiedXCore.Tests
                 checkpoints.Upsert(row);
                 Assert.Equal(60, Finality.LastFinal()!.Epoch);
                 Assert.Contains("block 610 is final", Finality.RollbackRefusal(605));
+
+                // A mark that cannot be read refuses the rollback rather than forget what it holds.
+                Finality.AcceptedFinalReadFailsForTests = true;
+                try { Assert.Contains("cannot be read", Finality.RollbackRefusal(605)); }
+                finally { Finality.AcceptedFinalReadFailsForTests = false; }
             }
             finally { Globals.FinalityEnforceHeight = prior; }
         }

@@ -136,7 +136,10 @@ namespace VerifiedXCore.Services
             if (final != null) NoteFinal(FinalityVote.HeightOf(final.Epoch), final.Hash);
             // The highest final checkpoint this node has accepted, not only the state's: a snapshot from before the votes
             // that finalized a checkpoint would otherwise make it forgotten, and a later rollback could remove it.
-            var finalHeight = Math.Max(final == null ? -1 : FinalityVote.HeightOf(final.Epoch), AcceptedFinalHeight());
+            // A mark that cannot be read may be the only record of a newer final checkpoint: nothing is removed then.
+            if (AcceptedFinalHeight() is not long accepted)
+                return "the node's mark of the final checkpoint it accepted cannot be read; nothing is rolled back until it can";
+            var finalHeight = Math.Max(final == null ? -1 : FinalityVote.HeightOf(final.Epoch), accepted);
             if (finalHeight < 0) return null;
             if (targetHeight >= finalHeight) return null;
             if (PinOrders(targetHeight)) return null;
@@ -174,16 +177,26 @@ namespace VerifiedXCore.Services
             catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint could not be noted: {ex.Message}", "Finality.NoteFinal"); }
         }
 
-        /// <summary>The height of the highest final checkpoint this node accepted on this chain, or -1.</summary>
-        internal static long AcceptedFinalHeight()
+        /// <summary>Test seam: a failing read of the mark.</summary>
+        internal static bool AcceptedFinalReadFailsForTests;
+
+        /// <summary>The height of the highest final checkpoint this node accepted on this chain, -1 for none, or null when it cannot be read.</summary>
+        internal static long? AcceptedFinalHeight()
         {
             try
             {
-                var row = DbContext.DB_Config?.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection).FindById(1);
+                if (AcceptedFinalReadFailsForTests) throw new IOException("test");
+                var db = DbContext.DB_Config;
+                if (db == null) return null;
+                var row = db.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection).FindById(1);
                 if (row == null || row.Height <= 0) return -1;
                 return row.ChainId == ConsensusMessageFormatter.ChainIdAt(row.Height) ? row.Height : -1;
             }
-            catch { return -1; }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint cannot be read: {ex.Message}", "Finality.AcceptedFinalHeight");
+                return null;
+            }
         }
 
         /// <summary>Whether a pinned checkpoint above <paramref name="targetHeight"/> names another block than this node holds there.</summary>
