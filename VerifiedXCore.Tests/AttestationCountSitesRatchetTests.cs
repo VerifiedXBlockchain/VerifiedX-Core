@@ -41,8 +41,8 @@ namespace VerifiedXCore.Tests
             ("Utilities/ForkChoiceUtility.cs", "CountAttestationsAsAt(", 1, "CountValidCertWeight at a V2 height"),
             ("Services/VreeService.cs", "CountAttestationsAsAt(", 1, "the probe's trim of a stored certificate"),
 
-            ("Services/ConsensusCertificateHelper.cs", "ConsensusCertificateVerifier.Count(", 7,
-                "the majority poll; the attach (carried certificate, own entry, peers); the top-up (carried, store, peers): each with TargetFor(block)"),
+            ("Services/ConsensusCertificateHelper.cs", "ConsensusCertificateVerifier.Count(", 6,
+                "the majority poll (the store); the attach (carried certificate, own entry); the top-up (carried, store); CountPolled, which every peer poll goes through (it shows the evidence watcher what it counted): each with TargetFor(block)"),
 
             ("Services/ConsensusMessageFormatter.cs", "FormatAttestation(", 1, "its definition: it throws at a V2 height"),
             ("Services/ConsensusCertificateVerifier.cs", "FormatAttestation(", 4,
@@ -59,6 +59,7 @@ namespace VerifiedXCore.Tests
             ("Controllers/ValidatorController.cs", "VerifySignature(", 2, "SubmitAttestation over the carried text from the V2 height; RequestBlock's request"),
             ("Services/HeldClaimResolver.cs", "VerifySignature(", 1, "SignedBy below the V2 height; CountV2 above it"),
             ("Services/SlashingEvidence.cs", "VerifySignature(", 4, "evidence: each of its two messages against the signer it names (an attestation pair, an election pair), not a certificate count"),
+            ("Services/EvidenceWatcher.cs", "VerifySignature(", 1, "the evidence watcher: a text against the signer it names before it or a pair is kept, not a certificate count"),
             ("Services/BlockStaging.cs", "VerifySignature(", 1, "the producer's block signature"),
             ("Services/VreeService.cs", "VerifySignature(", 2, "electors' and validators' answers, not attestations"),
         };

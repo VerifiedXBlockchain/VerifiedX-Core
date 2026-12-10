@@ -23,9 +23,15 @@ namespace VerifiedXCore.Services
         public const int MaxBlocksPerCaster = 8;
         private const int RetainHeightsBehindTip = 64;
 
+        /// <summary>
+        /// Heights kept behind the tip: 64, and never past the evidence window (<see cref="SlashingEvidence.WindowBlocks"/>),
+        /// whose texts no evidence can name. Every network's window is longer (600 blocks on devnet, 14,400 elsewhere).
+        /// </summary>
+        private static long RetainHeights => Math.Min(RetainHeightsBehindTip, SlashingEvidence.WindowBlocks);
+
         private static void PruneUnsafe(long lastCommittedHeight)
         {
-            var floor = lastCommittedHeight - RetainHeightsBehindTip;
+            var floor = lastCommittedHeight - RetainHeights;
             foreach (var key in Store.Keys.Where(k => k < floor).ToList())
                 Store.Remove(key);
         }
@@ -44,6 +50,9 @@ namespace VerifiedXCore.Services
         {
             error = null;
             blockHash = (blockHash ?? "").ToLowerInvariant();
+            // What the evidence watcher is shown once the lock is released (node-local; it never changes what is kept).
+            CasterAttestation? sameBlock = null;
+            List<CasterAttestation>? otherBlocks = null;
             lock (Mut)
             {
                 PruneUnsafe(Globals.LastBlock.Height);
@@ -65,17 +74,36 @@ namespace VerifiedXCore.Services
                     inner[casterAddress] = mine;
                 }
 
-                if (mine.Any(x => string.Equals(x.Hash, blockHash, StringComparison.Ordinal)))
+                var held = mine.FirstOrDefault(x => string.Equals(x.Hash, blockHash, StringComparison.Ordinal));
+                if (held.Attestation != null)
                 {
                     error = "Duplicate attestation for caster";
-                    return false;
+                    sameBlock = held.Attestation;
                 }
-
-                if (mine.Count >= MaxBlocksPerCaster)
-                    mine.RemoveAt(0);
-                mine.Add((blockHash, attestation));
-                return true;
+                else
+                {
+                    otherBlocks = mine.Select(x => x.Attestation).ToList();
+                    if (mine.Count >= MaxBlocksPerCaster)
+                        mine.RemoveAt(0);
+                    mine.Add((blockHash, attestation));
+                }
             }
+            if (sameBlock != null)
+            {
+                EvidenceWatcher.SawSameBlock(height, casterAddress, sameBlock, attestation);
+                return false;
+            }
+            EvidenceWatcher.SawAttestation(height, casterAddress, attestation, otherBlocks!);
+            return true;
+        }
+
+        /// <summary>The kept attestations of <paramref name="casterAddress"/> at the height, newest first (for the evidence watcher).</summary>
+        public static IReadOnlyList<CasterAttestation> GetForCaster(long height, string casterAddress)
+        {
+            lock (Mut)
+                return Store.TryGetValue(height, out var inner) && inner.TryGetValue(casterAddress, out var mine)
+                    ? Enumerable.Reverse(mine).Select(x => x.Attestation).ToList()
+                    : Array.Empty<CasterAttestation>();
         }
 
         /// <summary>

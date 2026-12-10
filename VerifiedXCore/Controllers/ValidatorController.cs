@@ -2080,7 +2080,8 @@ namespace VerifiedXCore.Controllers
                         .ToList(),
                     ApprovedBlockHashes = approvedHashes,
                     RecentRounds = rounds,
-                    AttestationCounts = attestationCounts
+                    AttestationCounts = attestationCounts,
+                    EvidenceWatcher = EvidenceWatcher.Snapshot()
                 };
                 return Ok(JsonConvert.SerializeObject(payload, Formatting.Indented));
             }

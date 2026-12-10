@@ -30,11 +30,12 @@ namespace VerifiedXCore.Tests
     /// (ProcessTxPool), the raw route and the local route, for committees of three to five.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class SlashingEvidenceTests : MembershipChainTestBase
+    public partial class SlashingEvidenceTests : MembershipChainTestBase
     {
         private readonly (long Evidence, long V2, long VrfSeed) _prior = (Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height, Globals.VrfSeedHeight);
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
+        private readonly IReadOnlyList<ChainEpochs.Entry> _priorEpochs = Globals.ChainEpochList;
         private const string Genesis = "9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
         private static readonly string Parent = new('a', 64);
         private static readonly string Other = new('3', 64);
@@ -58,6 +59,9 @@ namespace VerifiedXCore.Tests
             ConsensusMessageFormatter.ForgetGenesisForTests();
             SlashingEvidence.AfterEachWriteForTests = null;
             SlashingEvidence.BeforeChainReadForTests = null;
+            SlashingEvidence.ForgetSeatRefusalsForTests();
+            SignatureService.BeforeVerifyForTests = null;
+            Globals.ChainEpochList = _priorEpochs;
             BlockRollbackUtility.ReverseTxForTests = null;
             StateData.TxApplyForTests = null;
             base.Dispose();
@@ -416,17 +420,24 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(pending.Hash, (await TransactionData.ProcessTxPool()).Select(t => t.Hash));
             Assert.Null(pool.FindOne(x => x.Hash == pending.Hash));
 
-            // Two pending for one offence: both go into the block, which is valid, and the second records nothing.
+            // A second evidence for an offence already waiting is refused by the mempool, at admission before its signatures
+            // and at insert, never swapped in; a block that carries two for one offence (as another producer's may) is still
+            // valid, and the second records nothing.
             var a = Sent(Signers[0], Pair(k, Text(h - 1, 1, 1_000), Text(h - 1, 2, 1_001)));
             var b = Sent(Signers[3], Pair(k, Text(h - 1, 3, 1_002), Text(h - 1, 4, 1_003)));
             await Admit(a);
-            await Admit(b);
+            var (verified, verifiedWhy) = await TransactionValidatorService.VerifyTX(b);
+            Assert.False(verified);
+            Assert.Contains("already waiting", verifiedWhy);
+            b.TransactionRating = TransactionRating.A;
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(b, pool, out var secondWhy));
+            Assert.Contains("already waiting", secondWhy);
             var chosen = await TransactionData.ProcessTxPool();
             Assert.Contains(a.Hash, chosen.Select(t => t.Hash));
-            Assert.Contains(b.Hash, chosen.Select(t => t.Hash));
-            Assert.True(await Take(Next(chosen.ToArray())));
+            Assert.DoesNotContain(b.Hash, chosen.Select(t => t.Hash));
+            Assert.True(await Take(Next(a, b)));
             Assert.Equal(2, SlashingEvidence.RowsFor(k.Address).Count);
-            Assert.Contains(SlashingEvidence.Row(Key(k, h - 1))!.TransactionHash, new[] { a.Hash, b.Hash });
+            Assert.Equal(a.Hash, SlashingEvidence.Row(Key(k, h - 1))!.TransactionHash);
         }
 
         /// <summary>

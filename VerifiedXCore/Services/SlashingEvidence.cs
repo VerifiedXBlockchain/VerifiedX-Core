@@ -71,6 +71,12 @@ namespace VerifiedXCore.Services
         /// <summary>The key of one offence: the signer, the kind, and the height (an attestation) or the epoch and rung (an election).</summary>
         public static string OffenceKey(string signer, string kind, params object[] at) => string.Join("|", new object[] { signer, kind }.Concat(at));
 
+        /// <summary>
+        /// Whether the table holds the offence under any spelling of its key (the store's lookups ignore case). Node-local
+        /// readers only (the watcher): what the check reads is <see cref="Row"/>, matched exactly.
+        /// </summary>
+        internal static bool RecordedUnderAnySpelling(string? key) => !string.IsNullOrEmpty(key) && Db != null && Rows(null).FindById(key) != null;
+
         /// <summary>The evidence recorded for an offence, or null. (The store's lookups ignore case; a key is matched exactly.)</summary>
         public static ValidatorEvidenceRow? Row(string? key, LiteDatabase? db = null)
         {
@@ -105,7 +111,7 @@ namespace VerifiedXCore.Services
         /// gives the height its bond is judged at or why it is refused. An attestation's bond height is its own, known
         /// before that read (<c>BondHeightBeforeSeat</c>); an election's is the election's.
         /// </summary>
-        private sealed record Claim(string Key, long MessageHeight, long? BondHeightBeforeSeat, Func<bool> SignaturesHold, Func<(string? Refusal, long BondHeight)> Seat);
+        private sealed record Claim(string Key, long MessageHeight, long? BondHeightBeforeSeat, Func<bool> SignaturesHold, Func<(string? Refusal, long BondHeight)> Seat, string SeatKey);
 
         /// <summary>Test seam: called before each read of the membership chain or an election's epoch that a check makes.</summary>
         internal static Action? BeforeChainReadForTests;
@@ -129,41 +135,66 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static (string? Refusal, Finding? Finding) CheckAgainst(Transaction tx, long height, LiteDatabase? db, Func<ValidatorEvidenceRow, bool>? counts)
         {
+            var (refusal, finding, _) = Judge(tx, height, db, counts);
+            return (refusal, finding);
+        }
+
+        /// <summary>
+        /// <see cref="Check"/>, with whether a refusal holds for good: the transaction or its two messages are wrong in
+        /// themselves (their form, chain, order, an exempt pair, a signature), so every node refuses them at every height. A
+        /// refusal that depends on when or where it is judged (the gate, the window, the evidence table, the bond, the
+        /// membership chain) does not: an honest node may have judged it otherwise a moment before. Node-local use only (a
+        /// relaying peer's penalty, the watcher dropping a pair); what a block may hold reads <see cref="Check"/>. Reads only
+        /// the rows of the evidence table that <paramref name="counts"/> takes (all when null), as <see cref="CheckAgainst"/>.
+        /// With <paramref name="admission"/> (mempool admission only, never a block), a refusal from the membership chain or
+        /// the election's epoch is remembered for a short while (<see cref="AdmissionRefusal"/> reads it first).
+        /// </summary>
+        internal static (string? Refusal, Finding? Finding, bool ForGood) Judge(Transaction tx, long height, LiteDatabase? db = null, Func<ValidatorEvidenceRow, bool>? counts = null, bool admission = false)
+        {
             bool Counts(ValidatorEvidenceRow r) => counts == null || counts(r);
-            if (!Active(height)) return ("Evidence of a validator's conflicting signatures is taken only from the evidence height.", null);
-            if (tx.Amount != 0M) return ("An evidence transaction carries no amount.", null);
-            if (tx.Fee != 0M) return ("An evidence transaction pays no fee.", null);
-            if (tx.ToAddress != tx.FromAddress) return ("An evidence transaction is sent to its own sender.", null);
-            if (string.IsNullOrEmpty(tx.Data) || tx.Data.Length > MaxDataChars) return ($"An evidence transaction's data is 1 to {MaxDataChars} characters.", null);
+            if (!Active(height)) return ("Evidence of a validator's conflicting signatures is taken only from the evidence height.", null, false);
+            if (tx.Amount != 0M) return ("An evidence transaction carries no amount.", null, true);
+            if (tx.Fee != 0M) return ("An evidence transaction pays no fee.", null, true);
+            if (tx.ToAddress != tx.FromAddress) return ("An evidence transaction is sent to its own sender.", null, true);
+            if (string.IsNullOrEmpty(tx.Data) || tx.Data.Length > MaxDataChars) return ($"An evidence transaction's data is 1 to {MaxDataChars} characters.", null, true);
             JObject data;
             try { data = ConsensusData.ParseObjectNoDates(tx.Data, height); }
-            catch { return ("The evidence cannot be read.", null); }
+            catch { return ("The evidence cannot be read.", null, true); }
 
             var signer = data["Signer"]?.Type == JTokenType.String ? data["Signer"]!.Value<string>() : null;
-            if (string.IsNullOrEmpty(signer)) return ("The evidence names no signer.", null);
+            if (string.IsNullOrEmpty(signer)) return ("The evidence names no signer.", null, true);
             var kind = data["Kind"]?.Type == JTokenType.String ? data["Kind"]!.Value<string>() : null;
+            var timed = false;
             (string? refusal, Claim? claim) = kind switch
             {
-                AttestationKind => CheckAttestations(data, signer!, height),
-                ElectionKind => CheckElectionRecords(data, signer!, height),
+                AttestationKind => CheckAttestations(data, signer!, height, out timed),
+                ElectionKind => CheckElectionRecords(data, signer!, height, out timed),
                 _ => ($"The evidence's kind is {AttestationKind} or {ElectionKind}.", (Claim?)null),
             };
-            if (refusal != null) return (refusal, null);
+            if (refusal != null) return (refusal, null, !timed);
 
-            if (!claim!.SignaturesHold()) return ($"A message in the evidence is not signed by {signer}.", null);
-            if (AlreadySlashed(signer!, db)) return ($"{signer} is already slashed.", null);
-            if (Row(claim.Key, db) is { } recorded && Counts(recorded)) return ($"Evidence of this offence by {signer} is already recorded.", null);
-            if (RowsFor(signer, db).Count(Counts) >= MaxRowsPerSigner) return ($"{MaxRowsPerSigner} offences by {signer} are already recorded.", null);
+            // An election record is signed as the V2 election text, which names this chain's epoch at its height from this
+            // node's list of epochs (a custom testnet's come from its configuration, and a release raises them): a node with
+            // another list reads another text, so a signature that fails here may hold there. Not for good. An attestation
+            // is carried as the text signed, so its signature fails on every node alike.
+            if (!claim!.SignaturesHold()) return ($"A message in the evidence is not signed by {signer}.", null, kind != ElectionKind);
+            if (AlreadySlashed(signer!, db)) return ($"{signer} is already slashed.", null, false);
+            if (Row(claim.Key, db) is { } recorded && Counts(recorded)) return ($"Evidence of this offence by {signer} is already recorded.", null, false);
+            if (RowsFor(signer, db).Count(Counts) >= MaxRowsPerSigner) return ($"{MaxRowsPerSigner} offences by {signer} are already recorded.", null, false);
             // The bond before any block is read, where its height is known (an attestation's): no validator signed otherwise.
             var bond = ValidatorBond.Row(signer, db);
             string NoBond(long? at) => $"{signer} held no validator bond{(at is { } h ? $" at block {h}" : "")}: there is no validator to record evidence against.";
-            if (bond == null) return (NoBond(claim.BondHeightBeforeSeat), null);
-            if (claim.BondHeightBeforeSeat is { } known && !ValidatorBond.HeldAt(bond, known)) return (NoBond(known), null);
+            if (bond == null) return (NoBond(claim.BondHeightBeforeSeat), null, false);
+            if (claim.BondHeightBeforeSeat is { } known && !ValidatorBond.HeldAt(bond, known)) return (NoBond(known), null, false);
             BeforeChainReadForTests?.Invoke();
             var (seatRefusal, bondHeight) = claim.Seat();
-            if (seatRefusal != null) return (seatRefusal, null);
-            if (!ValidatorBond.HeldAt(bond, bondHeight)) return (NoBond(bondHeight), null);
-            return (null, new Finding(signer!, kind!, claim.MessageHeight, claim.Key));
+            seatRefusal ??= ValidatorBond.HeldAt(bond, bondHeight) ? null : NoBond(bondHeight);
+            if (seatRefusal != null)
+            {
+                if (admission) RememberSeatRefusal(claim.SeatKey, seatRefusal);
+                return (seatRefusal, null, false);
+            }
+            return (null, new Finding(signer!, kind!, claim.MessageHeight, claim.Key), false);
         }
 
         /// <summary>
@@ -172,8 +203,9 @@ namespace VerifiedXCore.Services
         /// names a committee of this chain at h with the signer on it, A's block hash is below B's, and neither is a released
         /// re-sign of the other (<see cref="Exempt"/>). The texts are read as carried and never rebuilt.
         /// </summary>
-        private static (string?, Claim?) CheckAttestations(JObject data, string signer, long height)
+        private static (string?, Claim?) CheckAttestations(JObject data, string signer, long height, out bool timed)
         {
+            timed = false;
             var a = SignedText(data["A"]);
             var b = SignedText(data["B"]);
             if (a == null || b == null) return ("The evidence needs two attestations, each a text and its signature.", null);
@@ -182,18 +214,30 @@ namespace VerifiedXCore.Services
             var h = ta!.Height;
             if (tb!.Height != h) return ("The two attestations are not at one height.", null);
             if (!ConsensusMessageFormatter.NamesTheChainAt(h)) return ("An attestation below the height its form names the chain is never taken as evidence.", null);
-            if (WindowRefusal(h, h, height) is { } window) return (window, null);
+            if (WindowRefusal(h, h, height) is { } window) { timed = true; return (window, null); }
             var chain = ConsensusMessageFormatter.ChainIdAt(h);
-            if (ta.Chain != chain || tb.Chain != chain) return ($"An attestation names another chain, or another epoch of this one, than {chain}.", null);
+            if (ta.Chain != chain || tb.Chain != chain)
+            {
+                // Another network or genesis is wrong on every node. Another epoch of this chain is not: the epochs come from
+                // each node's list (a custom testnet's from its configuration, and a release raises them), so a node with
+                // another list may take what this one refuses.
+                timed = OfThisChain(ta.Chain) && OfThisChain(tb.Chain);
+                return ($"An attestation names another chain, or another epoch of this one, than {chain}.", null);
+            }
             // Two texts over one block are never evidence: an honest caster keeps one text per block, and this release
             // punishes only two blocks.
             if (ta.Block == tb.Block) return ("The two attestations are of the same block.", null);
             if (string.CompareOrdinal(ta.Block, tb.Block) > 0) return ("The attestations are in canonical order: A's block hash is below B's.", null);
             if (Exempt(ta, tb)) return ("One attestation names the other at its time, with one parent and one committee: a released re-sign, not an offence.", null);
-            return (null, new Claim(OffenceKey(signer, AttestationKind, h), h, h,
+            var key = OffenceKey(signer, AttestationKind, h);
+            return (null, new Claim(key, h, h,
                 () => SignatureService.VerifySignature(signer, a.Value.Text, a.Value.Signature) && SignatureService.VerifySignature(signer, b.Value.Text, b.Value.Signature),
-                () => (CommitteeRefusal(signer, h, height, ta.Committee, tb.Committee), h)));
+                () => (CommitteeRefusal(signer, h, height, ta.Committee, tb.Committee), h),
+                AttestationSeatKey(key, ta.Committee, tb.Committee)));
         }
+
+        /// <summary>Whether a chain id names this network and genesis, at any epoch.</summary>
+        private static bool OfThisChain(string? chain) => chain != null && chain.StartsWith(ConsensusMessageFormatter.ChainId + ":", StringComparison.Ordinal);
 
         /// <summary>
         /// The evidence with its two attestations in the order a block takes them (A's block hash below B's), for a sender
@@ -225,7 +269,7 @@ namespace VerifiedXCore.Services
         /// reset this chain's block at h carried; E_h is read only below the carrying block, whose parent holds that block.
         /// Refused outright where the membership chain does not judge h.
         /// </summary>
-        private static string? CommitteeRefusal(string signer, long h, long height, params string[] fields)
+        internal static string? CommitteeRefusal(string signer, long h, long height, params string[] fields)
         {
             var (governing, seated) = CommitteesAt(h, height);
             if (governing == null) return $"The membership chain does not judge height {h}: no committee holds a signer to it.";
@@ -289,8 +333,9 @@ namespace VerifiedXCore.Services
         /// (<see cref="VreeElection.EpochOnChain"/>), the bond judged at the election's bond height. Two texts that differ
         /// only in caster IPs or keys are one text: the offence is two texts for one rung, never two payloads.
         /// </summary>
-        private static (string?, Claim?) CheckElectionRecords(JObject data, string signer, long height)
+        private static (string?, Claim?) CheckElectionRecords(JObject data, string signer, long height, out bool timed)
         {
+            timed = false;
             var a = ElectionRecord(data["A"]);
             var b = ElectionRecord(data["B"]);
             if (a == null || b == null) return ("The evidence needs two election records, each with its signature.", null);
@@ -301,7 +346,7 @@ namespace VerifiedXCore.Services
             if (!ConsensusMessageFormatter.NamesTheChainAt(ra.EffectiveFromHeight) || !ConsensusMessageFormatter.NamesTheChainAt(rb.EffectiveFromHeight))
                 return ("A record below the height its form names the chain is never taken as evidence.", null);
             var messageHeight = Math.Min(ra.EffectiveFromHeight, rb.EffectiveFromHeight);
-            if (WindowRefusal(messageHeight, Math.Max(ra.EffectiveFromHeight, rb.EffectiveFromHeight), height) is { } window) return (window, null);
+            if (WindowRefusal(messageHeight, Math.Max(ra.EffectiveFromHeight, rb.EffectiveFromHeight), height) is { } window) { timed = true; return (window, null); }
             string pa, pb;
             try { (pa, pb) = (CasterMembershipStore.CanonicalPayload(ra), CasterMembershipStore.CanonicalPayload(rb)); }
             catch { return ("A record in the evidence cannot be read.", null); }
@@ -310,14 +355,16 @@ namespace VerifiedXCore.Services
             // caster set on two forks included.
             if (string.Equals(pa, pb, StringComparison.Ordinal))
                 return ("The two records are the same record.", null);
-            return (null, new Claim(OffenceKey(signer, ElectionKind, ra.EpochHash, ra.Rung), messageHeight, null,
+            var key = OffenceKey(signer, ElectionKind, ra.EpochHash, ra.Rung);
+            return (null, new Claim(key, messageHeight, null,
                 () => SignatureService.VerifySignature(signer, pa, sa) && SignatureService.VerifySignature(signer, pb, sb),
                 () =>
                 {
                     // One record of this chain's election is enough, as one committee field is for attestations.
                     var epoch = new[] { ra, rb }.Select(VreeElection.EpochOnChainUncached).FirstOrDefault(e => e != null && e.Electors.ContainsKey(signer));
                     return epoch == null ? ($"{signer} is not an elector of this chain's election for that epoch.", 0L) : (null, epoch.BondHeight);
-                }));
+                },
+                ElectionSeatKey(key, ra, rb)));
         }
 
         private static (CasterMembershipRecord Record, string Signature)? ElectionRecord(JToken? t)
@@ -505,6 +552,207 @@ namespace VerifiedXCore.Services
                 Rows(d).Insert(r);
                 if (Row(r.Key, d) == null) throw new NodeStateFaultException($"the evidence row {r.Key} was not put back");
             })).ToList());
+        }
+
+        // ── The mempool (node-local: what a block may hold is judged by Check alone) ──────────────────────────────────
+
+        /// <summary>
+        /// The longest attestation evidence the mempool takes: two texts of at most <see cref="AttestationV2.MaxTextBytes"/>,
+        /// two signatures (under 200 characters each), the signer and the keys come to under 2,700 characters, so anything
+        /// near this is padding carried for free. Election evidence carries two records and keeps <see cref="MaxDataChars"/>.
+        /// </summary>
+        public const int MaxAttestationEvidenceChars = 4_096;
+
+        private static readonly HashSet<string> EvidenceKeys = new(StringComparer.Ordinal) { "Kind", "Signer", "A", "B" };
+        private static readonly HashSet<string> SignedTextKeys = new(StringComparer.Ordinal) { "Text", "Signature" };
+        private static readonly HashSet<string> SignedRecordKeys = new(StringComparer.Ordinal) { "Record", "Signature" };
+        private static readonly HashSet<string> RecordKeys = new(typeof(CasterMembershipRecord).GetProperties().Select(p => p.Name), StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// What an evidence transaction names, read from its structure alone (no signature, no chain read): the offence, and
+        /// <c>SeatKey</c>, the offence with every field the check's read of the membership chain or the election's epoch
+        /// depends on (<see cref="AdmissionRefusal"/>).
+        /// </summary>
+        public sealed record Pending(string Key, string Signer, string Kind, long MessageHeight, string SeatKey);
+
+        private static string AttestationSeatKey(string key, string committeeA, string committeeB) => $"{key}|{committeeA}|{committeeB}";
+
+        private static string ElectionSeatKey(string key, CasterMembershipRecord a, CasterMembershipRecord b) =>
+            $"{key}|{a.ChangeType}|{a.EffectiveFromHeight}|{ConsensusMessageFormatter.NormalizeHash(a.EpochHash)}|{b.ChangeType}|{b.EffectiveFromHeight}|{ConsensusMessageFormatter.NormalizeHash(b.EpochHash)}";
+
+        // ── Seat refusals remembered at admission (node-local) ──────────────────────────────────────
+
+        /// <summary>
+        /// How long a refusal from the membership chain or the election's epoch is remembered at admission: two minutes, a
+        /// dozen blocks. Its answer changes only with the chain (a block that seats a committee, a reorg), so evidence that
+        /// names the same seat inputs again within it is refused before its signatures and the chain read; a sender that
+        /// was refused because this node was behind sends it again later, as the watcher does after its interval.
+        /// </summary>
+        public static readonly TimeSpan SeatRefusalTtl = TimeSpan.FromMinutes(2);
+        /// <summary>Seat refusals remembered at once; past it, expired ones go and nothing new is kept until one does.</summary>
+        public const int MaxSeatRefusals = 4_096;
+        private static readonly Dictionary<string, (string Refusal, DateTime UntilUtc)> SeatRefusals = new(StringComparer.Ordinal);
+
+        private static void RememberSeatRefusal(string seatKey, string refusal)
+        {
+            var now = DateTime.UtcNow;
+            lock (SeatRefusals)
+            {
+                if (SeatRefusals.Count >= MaxSeatRefusals)
+                    foreach (var gone in SeatRefusals.Where(kv => kv.Value.UntilUtc <= now).Select(kv => kv.Key).ToList())
+                        SeatRefusals.Remove(gone);
+                if (SeatRefusals.Count < MaxSeatRefusals || SeatRefusals.ContainsKey(seatKey))
+                    SeatRefusals[seatKey] = (refusal, now + SeatRefusalTtl);
+            }
+        }
+
+        private static string? RememberedSeatRefusal(string seatKey)
+        {
+            lock (SeatRefusals)
+            {
+                if (!SeatRefusals.TryGetValue(seatKey, out var held)) return null;
+                if (held.UntilUtc > DateTime.UtcNow) return held.Refusal;
+                SeatRefusals.Remove(seatKey);
+                return null;
+            }
+        }
+
+        /// <summary>Test seam: forgets the seat refusals remembered at admission.</summary>
+        internal static void ForgetSeatRefusalsForTests() { lock (SeatRefusals) SeatRefusals.Clear(); }
+
+        /// <summary>
+        /// The offence <paramref name="tx"/> names, as <see cref="Check"/> keys it, and the older message's height; null when it
+        /// is not evidence or cannot be read. Keys of one offence spelled in another case are one offence here.
+        /// </summary>
+        public static Pending? PendingOf(Transaction tx)
+        {
+            if (tx?.TransactionType != TransactionType.VALIDATOR_EVIDENCE || string.IsNullOrEmpty(tx.Data) || tx.Data.Length > MaxDataChars) return null;
+            JObject data;
+            try { data = ConsensusData.ParseObjectNoDates(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1); }
+            catch { return null; }
+            var signer = data["Signer"]?.Type == JTokenType.String ? data["Signer"]!.Value<string>() : null;
+            var kind = data["Kind"]?.Type == JTokenType.String ? data["Kind"]!.Value<string>() : null;
+            if (string.IsNullOrEmpty(signer)) return null;
+            if (kind == AttestationKind)
+            {
+                var (a, b) = (SignedText(data["A"]), SignedText(data["B"]));
+                if (a == null || b == null || !AttestationV2.TryParse(a.Value.Text, out var ta) || !AttestationV2.TryParse(b.Value.Text, out var tb)) return null;
+                var key = OffenceKey(signer!, AttestationKind, ta!.Height);
+                return new Pending(key, signer!, kind, ta.Height, AttestationSeatKey(key, ta.Committee, tb!.Committee));
+            }
+            if (kind == ElectionKind)
+            {
+                var (a, b) = (ElectionRecord(data["A"]), ElectionRecord(data["B"]));
+                if (a == null || b == null) return null;
+                var key = OffenceKey(signer!, ElectionKind, a.Value.Record.EpochHash, a.Value.Record.Rung);
+                return new Pending(key, signer!, kind, Math.Min(a.Value.Record.EffectiveFromHeight, b.Value.Record.EffectiveFromHeight),
+                    ElectionSeatKey(key, a.Value.Record, b.Value.Record));
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Why the mempool refuses evidence for a block at <paramref name="height"/> before any signature is checked, or null,
+        /// with whether the refusal holds for good. In order of cost: the size (an attestation's at most
+        /// <see cref="MaxAttestationEvidenceChars"/>), the form (only the fields the check reads, written compactly, so
+        /// nothing rides along for free), the kind, the window, then one row read each for the signer's bond and the offence's
+        /// record; then a refusal from the membership chain or the election's epoch remembered for these seat inputs
+        /// (<see cref="SeatRefusalTtl"/>), and evidence of the offence already waiting in the pool (one per offence: every
+        /// valid evidence of it records the same row). The full <see cref="Check"/> follows once the sender's signature
+        /// holds. Admission only: a block is judged by <see cref="Check"/> as before.
+        /// </summary>
+        public static (string? Refusal, bool ForGood) AdmissionRefusal(Transaction tx, long height)
+        {
+            if (tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE || !Active(height)) return (null, false);
+            if (string.IsNullOrEmpty(tx.Data) || tx.Data.Length > MaxDataChars) return ($"An evidence transaction's data is 1 to {MaxDataChars} characters.", true);
+            JObject data;
+            try { data = ConsensusData.ParseObjectNoDates(tx.Data, height); }
+            catch { return ("The evidence cannot be read.", true); }
+            var kind = data["Kind"]?.Type == JTokenType.String ? data["Kind"]!.Value<string>() : null;
+            if (kind == AttestationKind && tx.Data.Length > MaxAttestationEvidenceChars)
+                return ($"Attestation evidence is at most {MaxAttestationEvidenceChars} characters in the mempool.", true);
+            if (FormRefusal(data, kind) is { } form) return (form, true);
+            if (tx.Data.Length > data.ToString(Formatting.None).Length) return ("Evidence is sent written compactly, with nothing between its fields.", true);
+            if (PendingOf(tx) is not { } pending) return ("The evidence names no offence that can be read.", true);
+            if (pending.MessageHeight > height || pending.MessageHeight < height - WindowBlocks)
+                return ($"The evidence's message (height {pending.MessageHeight}) is outside the {WindowBlocks} blocks below {height}.", false);
+            if (ValidatorBond.Row(pending.Signer) == null) return ($"{pending.Signer} holds no validator bond.", false);
+            if (Row(pending.Key) != null) return ($"Evidence of this offence by {pending.Signer} is already recorded.", false);
+            if (RememberedSeatRefusal(pending.SeatKey) is { } seat) return (seat, false);
+            if (MempoolEvictionUtility.EvidencePendingRefusal(tx) is { } waiting) return (waiting, false);
+            return (null, false);
+        }
+
+        /// <summary>Why the evidence carries a field the check does not read, or null.</summary>
+        private static string? FormRefusal(JObject data, string? kind)
+        {
+            const string extra = "Evidence carries only the fields its check reads.";
+            if (kind != AttestationKind && kind != ElectionKind) return $"The evidence's kind is {AttestationKind} or {ElectionKind}.";
+            if (data.Properties().Any(p => !EvidenceKeys.Contains(p.Name))) return extra;
+            foreach (var side in new[] { data["A"], data["B"] })
+            {
+                if (side is not JObject o) return "The evidence needs two messages.";
+                if (o.Properties().Any(p => !(kind == AttestationKind ? SignedTextKeys : SignedRecordKeys).Contains(p.Name))) return extra;
+                if (kind != ElectionKind) continue;
+                if (o["Record"] is not JObject record || record.Properties().Any(p => !RecordKeys.Contains(p.Name))) return extra;
+                if (RecordFormRefusal(record) is { } recordForm) return recordForm;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// The longest a record's text field may be in evidence the mempool takes. A hash (the record's, its predecessor's,
+        /// the epoch's block) is 64 hex characters; an address is about 34 and never past 64; a caster's IP is at most 45 (the
+        /// longest written IPv6 address, an IPv4 tail included); its key at most 130 (an uncompressed secp256k1 key in hex);
+        /// a change type is a short name. None of the IP, the key or the record hash is in the V2 election text the signature
+        /// covers, so without a bound each would be room carried for free.
+        /// </summary>
+        private static readonly Dictionary<string, int> RecordStringBounds = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [nameof(CasterMembershipRecord.PrevRecordHash)] = 64, [nameof(CasterMembershipRecord.RecordHash)] = 64,
+            [nameof(CasterMembershipRecord.EpochHash)] = 64, [nameof(CasterMembershipRecord.ChangedAddress)] = 64,
+            [nameof(CasterMembershipRecord.ChangeType)] = 32,
+        };
+        private static readonly Dictionary<string, int> CasterStringBounds = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [nameof(CasterInfo.Address)] = 64, [nameof(CasterInfo.PeerIP)] = 45, [nameof(CasterInfo.PublicKey)] = 130,
+        };
+        private const int MaxReplacedAddressChars = 64;
+
+        /// <summary>
+        /// Why a record in election evidence carries more than the check reads, or null: no signatures (the evidence carries
+        /// the one signature it names beside the record), each text field within <see cref="RecordStringBounds"/>, each caster
+        /// an object with fields within <see cref="CasterStringBounds"/>, and the replaced members at most
+        /// <see cref="MaxRecordCasters"/> addresses. Numbers are as the record has them.
+        /// </summary>
+        private static string? RecordFormRefusal(JObject record)
+        {
+            const string extra = "Evidence carries only the fields its check reads.";
+            static bool Within(JToken? v, int bound) => v == null || v.Type == JTokenType.Null || (v.Type == JTokenType.String && v.Value<string>()!.Length <= bound);
+            foreach (var p in record.Properties())
+            {
+                if (p.Name.Equals(nameof(CasterMembershipRecord.Signatures), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (p.Value.Type != JTokenType.Null && (p.Value is not JArray signatures || signatures.Count != 0))
+                        return "A record in evidence carries no signatures: the evidence names the one it shows.";
+                }
+                else if (p.Name.Equals(nameof(CasterMembershipRecord.Casters), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (p.Value is not JArray casters) return extra;
+                    foreach (var c in casters)
+                        if (c is not JObject co || co.Properties().Any(f => !CasterStringBounds.TryGetValue(f.Name, out var bound) || !Within(f.Value, bound)))
+                            return extra;
+                }
+                else if (p.Name.Equals(nameof(CasterMembershipRecord.Replaced), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (p.Value.Type != JTokenType.Null && (p.Value is not JArray replaced || replaced.Count > MaxRecordCasters
+                        || replaced.Any(r => r.Type != JTokenType.String || !Within(r, MaxReplacedAddressChars))))
+                        return extra;
+                }
+                else if (RecordStringBounds.TryGetValue(p.Name, out var bound) ? !Within(p.Value, bound) : p.Value is JContainer)
+                    return extra;
+            }
+            return null;
         }
 
         /// <summary>
