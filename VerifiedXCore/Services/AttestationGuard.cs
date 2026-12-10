@@ -57,6 +57,8 @@ namespace VerifiedXCore.Services
             public string Text { get; set; } = "";
             /// <summary>Null until signed: the claim is written before the signature exists.</summary>
             public string? Signature { get; set; }
+            /// <summary>The validator address that signed this claim: a signature is served only to the key that made it.</summary>
+            public string? Signer { get; set; }
             public bool Released { get; set; }
             /// <summary>
             /// The witnesses this claim's text carries, fixed when it was signed: those that released the earlier claims at the
@@ -68,7 +70,7 @@ namespace VerifiedXCore.Services
 
             internal Claim Copy() => new()
             {
-                Hash = Hash, Time = Time, PrevHash = PrevHash, Committee = Committee, Text = Text, Signature = Signature, Released = Released,
+                Hash = Hash, Time = Time, PrevHash = PrevHash, Committee = Committee, Text = Text, Signature = Signature, Signer = Signer, Released = Released,
                 Proof = CopyOf(Proof), ReleaseWitnesses = CopyOf(ReleaseWitnesses),
             };
 
@@ -337,6 +339,14 @@ namespace VerifiedXCore.Services
 
             // Bytes already signed are served as they are: re-serving them makes no new signature, so nothing holds them back
             // (a node restarted under its floor still helps finish the block it signed).
+            // Claims made by another validator key (the operator switched keys on this data folder): neither served under this
+            // key's address nor built on. The height is signed again once it leaves the record's window.
+            if (claims != null && claims.Any(c => c.Signer != null && !string.Equals(c.Signer, acc.Address, StringComparison.Ordinal)))
+            {
+                refusal = "the claims at this height were made by another validator key";
+                return null;
+            }
+
             if (claims != null && claims[^1].Hash == block.Hash && !string.IsNullOrEmpty(claims[^1].Signature))
             {
                 if (_store.LoadBlock(height)?.Hash != block.Hash && TimeIsBound(block)) _store.SaveBlock(block);
@@ -380,7 +390,7 @@ namespace VerifiedXCore.Services
             catch (ArgumentException ex) { refusal = ex.Message; return null; }
 
             // The claim, with the text, is on disk before the signature exists.
-            var claim = new Claim { Hash = block.Hash, Time = block.Timestamp, PrevHash = block.PrevHash, Committee = committee, Text = text, Proof = proof };
+            var claim = new Claim { Hash = block.Hash, Time = block.Timestamp, PrevHash = block.PrevHash, Committee = committee, Text = text, Proof = proof, Signer = acc.Address };
             var next = new SignedHeight
             {
                 Id = height, Hash = block.Hash, Timestamp = block.Timestamp,
