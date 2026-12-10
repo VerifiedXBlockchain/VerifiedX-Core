@@ -38,7 +38,48 @@ namespace VerifiedXCore.Services
             public long Timestamp { get; set; }
             /// <summary>Set when the block was proven never to gather a certificate: a block made after it may be signed.</summary>
             public bool Released { get; set; }
+            /// <summary>
+            /// From <see cref="Globals.SlashableMessageV2Height"/>: every block signed at the height, oldest first, at most
+            /// <see cref="AttestationV2.MaxGaveUp"/> + 1, each with the exact text signed (<see cref="SignFor"/>). The fields
+            /// above are the last claim's. Null below that height, and then not written at all.
+            /// </summary>
+            public List<Claim>? Claims { get; set; }
         }
+
+        /// <summary>One block signed at a V2 height, with the bytes signed: they are what every route serves, never rebuilt.</summary>
+        public class Claim
+        {
+            public string Hash { get; set; } = "";
+            public long Time { get; set; }
+            public string PrevHash { get; set; } = "";
+            /// <summary>The committee field signed (<see cref="MembershipChain.TryCommitteeField"/>).</summary>
+            public string Committee { get; set; } = "";
+            public string Text { get; set; } = "";
+            /// <summary>Null until signed: the claim is written before the signature exists.</summary>
+            public string? Signature { get; set; }
+            /// <summary>The validator address that signed this claim: a signature is served only to the key that made it.</summary>
+            public string? Signer { get; set; }
+            public bool Released { get; set; }
+            /// <summary>
+            /// The witnesses this claim's text carries, fixed when it was signed: those that released the earlier claims at the
+            /// height (null: none). Served with the text, unchanged for as long as the claim is kept.
+            /// </summary>
+            public List<AttestationWitness>? Proof { get; set; }
+            /// <summary>Other members' signed texts that proved this block can never be certified, kept when it was released.</summary>
+            public List<AttestationWitness>? ReleaseWitnesses { get; set; }
+
+            internal Claim Copy() => new()
+            {
+                Hash = Hash, Time = Time, PrevHash = PrevHash, Committee = Committee, Text = Text, Signature = Signature, Signer = Signer, Released = Released,
+                Proof = CopyOf(Proof), ReleaseWitnesses = CopyOf(ReleaseWitnesses),
+            };
+
+            internal static List<AttestationWitness>? CopyOf(List<AttestationWitness>? list) =>
+                list?.Select(w => new AttestationWitness { CasterAddress = w.CasterAddress, Text = w.Text, Signature = w.Signature }).ToList();
+        }
+
+        /// <summary>A V2 attestation as this node signed it: the exact text, the signature over it, and the witnesses it carries (null: none).</summary>
+        public sealed record SignedAttestation(string Text, string Signature, List<AttestationWitness>? Proof);
 
         /// <summary>The block this node signed at a height (Id = height), kept so it can be offered again after a restart.</summary>
         public class SignedBlock
@@ -118,14 +159,21 @@ namespace VerifiedXCore.Services
             private readonly Dictionary<long, SignedHeight> _rows = new();
             internal readonly Dictionary<long, Block> Blocks = new();
             public bool Available = true;
+            /// <summary>Claim writes that succeed before the store stops taking them (null: no limit), as a stop part-way would.</summary>
+            public int? WritesLeft;
             public List<SignedHeight>? Load() => Available ? _rows.Values.Select(Copy).ToList() : null;
             public bool Save(SignedHeight row, bool replace)
             {
                 if (!Available || (!replace && _rows.ContainsKey(row.Id))) return false;
+                if (WritesLeft is { } left)
+                {
+                    if (left <= 0) return false;
+                    WritesLeft = left - 1;
+                }
                 _rows[row.Id] = Copy(row);
                 return true;
             }
-            private static SignedHeight Copy(SignedHeight r) => new() { Id = r.Id, Hash = r.Hash, Timestamp = r.Timestamp, Released = r.Released };
+            private static SignedHeight Copy(SignedHeight r) => new() { Id = r.Id, Hash = r.Hash, Timestamp = r.Timestamp, Released = r.Released, Claims = r.Claims?.Select(c => c.Copy()).ToList() };
             public void DeleteBelow(long height) { foreach (var h in _rows.Keys.Where(k => k < height).ToList()) _rows.Remove(h); }
             public void Clear() { _rows.Clear(); Blocks.Clear(); }
             public void SaveBlock(Block block) { if (Available) Blocks[block.Height] = block; }
@@ -153,6 +201,8 @@ namespace VerifiedXCore.Services
         public static bool TryClaim(long height, string? hash)
         {
             if (string.IsNullOrEmpty(hash)) return false;
+            // A V2 height is claimed and signed only by SignFor, which keeps the bytes it signed.
+            if (ConsensusMessageFormatter.NamesTheChainAt(height)) return false;
             lock (Mut)
                 return ClaimUnsafe(height, hash, 0);
         }
@@ -224,6 +274,7 @@ namespace VerifiedXCore.Services
         public static bool TryClaim(Block block)
         {
             if (block == null || string.IsNullOrEmpty(block.Hash)) return false;
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height)) return false;   // SignFor only, as above
             // The block's time is kept only when the block is its hash, its time bound by it: it orders what this caster may sign later.
             var timestamp = TimeIsBound(block) ? block.Timestamp : 0;
             lock (Mut)
@@ -239,20 +290,190 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// The only way this node signs a block attestation from <see cref="Globals.SlashableMessageV2Height"/>: the V2 text
+        /// (<see cref="AttestationV2"/>) and the signature over it, or null with the reason refused. The claim row keeps the
+        /// exact text, written before the signature exists, and the signature once made, so every route serves the same
+        /// bytes for one block, across restarts. A block whose hash has a claim is never given a new text.
+        ///
+        /// The same block as the last claim returns what was stored (signing the stored text when a stop came between the
+        /// claim and its signature). Another block is signed only when its time is bound by its hash, and, when the height
+        /// holds a claim, only when that claim was released, the block is later than it, has the same parent and the same
+        /// committee (never '-'), at most <see cref="AttestationV2.MaxGaveUp"/> blocks were given up there, and the node is
+        /// not in bootstrap. Its text then names every block given up at the height, at its time.
+        /// </summary>
+        public static SignedAttestation? SignFor(Block block, out string refusal)
+        {
+            refusal = "";
+            if (block == null || string.IsNullOrEmpty(block.Hash)) { refusal = "no block"; return null; }
+            if (!ConsensusMessageFormatter.NamesTheChainAt(block.Height)) { refusal = "the height is signed in the V1 form"; return null; }
+            var acc = AccountData.GetLocalValidator();
+            if (acc?.GetPrivKey == null) { refusal = "this node holds no validator key"; return null; }
+            lock (Mut)
+            {
+                var signed = SignForUnsafe(block, acc, out refusal);
+                if (signed == null)
+                    CasterLogUtility.Log($"ATTEST-GUARD: h={block.Height} not signing {block.Hash[..Math.Min(16, block.Hash.Length)]}: {refusal}.", "CERT");
+                return signed;
+            }
+        }
+
+        private static SignedAttestation? SignForUnsafe(Block block, Account acc, out string refusal)
+        {
+            var height = block.Height;
+            var signed = Loaded();
+            if (signed == null) { refusal = "the signed-height store could not be read"; return null; }
+            signed.TryGetValue(height, out var row);
+            var claims = row?.Claims;
+            // A claim without its text (written by a build that kept none) can be neither served nor given up from here.
+            if (row != null && (claims == null || claims.Count == 0)) { refusal = $"the claim on {row.Hash[..Math.Min(16, row.Hash.Length)]} holds no signed text"; return null; }
+
+            // Claims signed under an earlier chain epoch do not bind this one: a signature naming another epoch is never
+            // evidence against one naming this epoch, and the epoch is raised exactly where a rollback kept the record.
+            var chainNow = ConsensusMessageFormatter.ChainIdAt(height);
+            if (claims != null && !(AttestationV2.TryParse(claims[^1].Text, out var lastFields) && lastFields!.Chain == chainNow))
+            {
+                CasterLogUtility.Log($"ATTEST-GUARD: h={height} {claims.Count} claim(s) from another chain epoch set aside; the height is signed afresh in {chainNow}.", "CERT");
+                row = null;
+                claims = null;
+            }
+
+            // Bytes already signed are served as they are: re-serving them makes no new signature, so nothing holds them back
+            // (a node restarted under its floor still helps finish the block it signed).
+            // Claims made by another validator key (the operator switched keys on this data folder): neither served under this
+            // key's address nor built on. The height is signed again once it leaves the record's window.
+            if (claims != null && claims.Any(c => c.Signer != null && !string.Equals(c.Signer, acc.Address, StringComparison.Ordinal)))
+            {
+                refusal = "the claims at this height were made by another validator key";
+                return null;
+            }
+
+            if (claims != null && claims[^1].Hash == block.Hash && !string.IsNullOrEmpty(claims[^1].Signature))
+            {
+                if (_store.LoadBlock(height)?.Hash != block.Hash && TimeIsBound(block)) _store.SaveBlock(block);
+                return SignStoredUnsafe(row!, acc, out refusal);
+            }
+            // Everything below makes a new signature.
+            if (SigningRecord.Refusal(height) is { } notNow) { refusal = notNow; return null; }
+            if (VreeService.StandDownReason(height) is { } standDown) { refusal = standDown; return null; }
+            if (MembershipChain.ActivationSigningRefusal(block) is { } activation) { refusal = activation; return null; }
+
+            if (claims != null && claims[^1].Hash == block.Hash)
+                return SignStoredUnsafe(row!, acc, out refusal);
+            if (claims != null && claims.Any(c => c.Hash == block.Hash)) { refusal = "this block was given up here"; return null; }
+            if (!TimeIsBound(block)) { refusal = "the block's time is not bound by its hash"; return null; }
+            if (!MembershipChain.TryCommitteeField(block, out var committee)) { refusal = "the block's committee cannot be judged yet"; return null; }
+
+            var gaveUp = new List<GaveUpEntry>();
+            List<AttestationWitness>? proof = null;
+            if (claims != null)
+            {
+                var last = claims[^1];
+                if (!last.Released) { refusal = $"already signed {last.Hash[..Math.Min(16, last.Hash.Length)]} here"; return null; }
+                if (block.Timestamp <= last.Time) { refusal = "the block is not later than the one given up"; return null; }
+                if (block.PrevHash != last.PrevHash) { refusal = "the block has another parent than the one given up"; return null; }
+                if (committee == AttestationV2.None || committee != last.Committee) { refusal = "the block is not judged by the committee of the one given up"; return null; }
+                if (claims.Count > AttestationV2.MaxGaveUp) { refusal = $"{AttestationV2.MaxGaveUp} blocks were already given up here"; return null; }
+                if (Globals.IsBootstrapMode) { refusal = "a node in bootstrap signs no second block at a height"; return null; }
+                if (!ReleaseProofAllowsResign(height)) { refusal = "a second block at this height needs a release proof this build cannot check"; return null; }
+                gaveUp = claims.Select(c => new GaveUpEntry(c.Hash, c.Time)).OrderBy(e => e.Hash, StringComparer.Ordinal).ToList();
+                proof = claims.Where(c => c.ReleaseWitnesses != null).SelectMany(c => c.ReleaseWitnesses!)
+                    .GroupBy(w => (w.CasterAddress, w.Text)).Select(g => g.First()).ToList();
+                if (proof.Count == 0) proof = null;
+            }
+
+            string text;
+            try
+            {
+                text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(height), height, block.Hash, block.Validator,
+                    block.PrevHash, block.Timestamp, committee, gaveUp, AttestationV2.None));
+            }
+            catch (ArgumentException ex) { refusal = ex.Message; return null; }
+
+            // The claim, with the text, is on disk before the signature exists.
+            var claim = new Claim { Hash = block.Hash, Time = block.Timestamp, PrevHash = block.PrevHash, Committee = committee, Text = text, Proof = proof, Signer = acc.Address };
+            var next = new SignedHeight
+            {
+                Id = height, Hash = block.Hash, Timestamp = block.Timestamp,
+                Claims = (claims ?? new List<Claim>()).Select(c => c.Copy()).Append(claim).ToList(),
+            };
+            if (!_store.Save(next, replace: signed.ContainsKey(height))) { refusal = "the signed-height store could not be written"; return null; }
+            signed[height] = next;
+            _claimedThisProcess.Add(height);
+            if (_store.LoadBlock(height)?.Hash != block.Hash)
+            {
+                _store.SaveBlock(block);
+                _store.DeleteBlocksBelow(height - RetainBlockHeights);
+            }
+            if (claims != null)
+                CasterLogUtility.Log($"ATTEST-GUARD: h={height} signing {block.Hash[..Math.Min(16, block.Hash.Length)]} (time {block.Timestamp}) after giving up {claims.Count} block(s) here, proven never to be certified.", "CERT");
+            else if (signed.Count > RetainHeights * 2)
+                Prune(signed, height);
+            return SignStoredUnsafe(next, acc, out refusal);
+        }
+
+        /// <summary>The last claim's stored text and signature; the text is signed now, and the signature stored, when it has none.</summary>
+        private static SignedAttestation? SignStoredUnsafe(SignedHeight row, Account acc, out string refusal)
+        {
+            refusal = "";
+            var last = row.Claims![^1];
+            if (!string.IsNullOrEmpty(last.Signature))
+                return new SignedAttestation(last.Text, last.Signature, Claim.CopyOf(last.Proof));
+
+            var sig = SignatureService.CreateSignature(last.Text, acc.GetPrivKey, acc.PublicKey);
+            if (string.IsNullOrEmpty(sig) || sig == "ERROR") { refusal = "the stored text could not be signed"; return null; }
+            var withSig = new SignedHeight
+            {
+                Id = row.Id, Hash = row.Hash, Timestamp = row.Timestamp, Released = row.Released,
+                Claims = row.Claims.Select(c => c.Copy()).ToList(),
+            };
+            withSig.Claims[^1].Signature = sig;
+            // A signature not stored is not given out: the next call signs the same stored text again.
+            if (!_store.Save(withSig, replace: true)) { refusal = "the signed-height store could not be written"; return null; }
+            Loaded()![row.Id] = withSig;
+            return new SignedAttestation(last.Text, sig, Claim.CopyOf(last.Proof));
+        }
+
+        /// <summary>
+        /// Whether a second block may be signed at <paramref name="height"/> as far as the release proof goes. From
+        /// <see cref="Globals.ReleaseProofHeight"/> a re-sign is allowed only when the proof it carries passes the check
+        /// certificates apply to it; this build has no such check yet, so from that height no re-sign is allowed at all.
+        /// </summary>
+        private static bool ReleaseProofAllowsResign(long height) => height < Globals.ReleaseProofHeight;
+
+        /// <summary>
         /// Gives up the claim on <paramref name="hash"/> at the height, so a block made after it may be signed there. Called
         /// only with proof that the block can never be certified (<see cref="HeldClaimResolver.DeadClaims"/>). False when
         /// that is not the claim, its time is not known, or the store cannot be written: the claim then stays.
+        /// At a V2 height the claim keeps <paramref name="witnesses"/>, the signed texts that proved it, and the last block a
+        /// caster may sign at a height (its <see cref="AttestationV2.MaxGaveUp"/> + 1st) is never given up.
         /// </summary>
-        public static bool Release(long height, string hash)
+        public static bool Release(long height, string hash, IReadOnlyList<AttestationWitness>? witnesses = null)
         {
             lock (Mut)
             {
                 var signed = Loaded();
                 if (signed == null || !signed.TryGetValue(height, out var claimed) || !string.Equals(claimed.Hash, hash, StringComparison.Ordinal)) return false;
-                if (claimed.Released) return true;
+                if (claimed.Released)
+                {
+                    // Released before its witnesses were in hand: they are kept when they come, until a later block is signed.
+                    var last = claimed.Claims?[^1];
+                    if (last == null || !(witnesses?.Count > 0) || last.ReleaseWitnesses?.Count > 0) return true;
+                    var withWitnesses = new SignedHeight { Id = height, Hash = claimed.Hash, Timestamp = claimed.Timestamp, Released = true, Claims = claimed.Claims!.Select(c => c.Copy()).ToList() };
+                    withWitnesses.Claims[^1].ReleaseWitnesses = witnesses.Select(w => new AttestationWitness { CasterAddress = w.CasterAddress, Text = w.Text, Signature = w.Signature }).ToList();
+                    if (_store.Save(withWitnesses, replace: true)) signed[height] = withWitnesses;
+                    return true;
+                }
+                if (claimed.Claims?.Count > AttestationV2.MaxGaveUp) return false;
                 var time = ClaimedTimeUnsafe(height, claimed);
                 if (time <= 0) return false;
                 var released = new SignedHeight { Id = height, Hash = claimed.Hash, Timestamp = time, Released = true };
+                if (claimed.Claims != null)
+                {
+                    released.Claims = claimed.Claims.Select(c => c.Copy()).ToList();
+                    released.Claims[^1].Released = true;
+                    if (witnesses?.Count > 0)
+                        released.Claims[^1].ReleaseWitnesses = witnesses.Select(w => new AttestationWitness { CasterAddress = w.CasterAddress, Text = w.Text, Signature = w.Signature }).ToList();
+                }
                 if (!_store.Save(released, replace: true)) return false;
                 signed[height] = released;
                 CasterLogUtility.Log($"ATTEST-GUARD: h={height} gave up {hash[..Math.Min(16, hash.Length)]}: a quorum signed blocks that rule it out.", "CERT");

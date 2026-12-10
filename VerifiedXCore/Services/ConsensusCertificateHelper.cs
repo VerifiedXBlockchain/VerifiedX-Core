@@ -51,21 +51,30 @@ namespace VerifiedXCore.Services
         /// (height, hash, winner, prevHash) tuple from the local store first, then from peer
         /// casters' GetAttestations endpoints. Every signature is verified against the canonical
         /// payload and signers must be current casters. Returns true only when a majority of the
-        /// operational caster committee has attested this exact block.
+        /// operational caster committee has attested this exact block. From the V2 height the attestors and the quorum are
+        /// the block's own, as its verifier has them, and each attestation's carried text is read against the block.
         /// </summary>
-        public static async Task<bool> TryGetMajorityAttestationsAsync(long height, string blockHash, string winner, string prevHash, int maxPollRounds = 4)
+        public static async Task<bool> TryGetMajorityAttestationsAsync(Block block, int maxPollRounds = 4)
         {
-            // Wave 3/4: quorum basis + eligible signers come from the shared committee helpers.
-            var need = ConsensusCertificateVerifier.RequiredAttestationsForHeight(height);
-            if (need == int.MaxValue)
-                return false;
-
-            var attestorSet = ConsensusCertificateVerifier.AttestorSetForHeight(height);
-            var msg = ConsensusMessageFormatter.FormatAttestation(height, blockHash, winner, prevHash);
+            var height = block.Height;
+            var blockHash = block.Hash;
+            var v2 = ConsensusMessageFormatter.NamesTheChainAt(height);
+            // Wave 3/4: quorum basis + eligible signers come from the shared committee helpers. From the V2 height they are
+            // read as the block's validation reads them (JudgingFromV2).
+            int need;
+            HashSet<string> attestorSet;
+            using (ConsensusCertificateVerifier.JudgingFromV2(block))
+            {
+                need = v2 ? ConsensusCertificateVerifier.RequiredAttestationsFor(block) : ConsensusCertificateVerifier.RequiredAttestationsForHeight(height);
+                if (need == int.MaxValue)
+                    return false;
+                attestorSet = v2 ? ConsensusCertificateVerifier.AttestorSetFor(block) : ConsensusCertificateVerifier.AttestorSetForHeight(height);
+            }
+            var target = ConsensusCertificateVerifier.TargetFor(block);
             var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
 
             void MergeVerified(IEnumerable<CasterAttestation>? list) =>
-                ConsensusCertificateVerifier.CountAttestations(list, attestorSet, msg, need, merged);
+                ConsensusCertificateVerifier.Count(list, attestorSet, target, need, merged);
 
             MergeVerified(ConsensusAttestationStore.GetForHeight(height, blockHash));
             if (merged.Count >= need)
@@ -120,12 +129,15 @@ namespace VerifiedXCore.Services
             // are not covered by the block's hash, and any number of them can come from made-up keys.
             if (block.ConsensusCertificate?.Attestations?.Count > 0)
             {
-                var have = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
-                var carried = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-                ConsensusCertificateVerifier.CountAttestations(block.ConsensusCertificate.Attestations, ConsensusCertificateVerifier.AttestorSetFor(block),
-                    ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash), have, carried);
-                if (carried.Count >= have)
-                    return true;
+                using (ConsensusCertificateVerifier.JudgingFromV2(block))
+                {
+                    var have = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
+                    var carried = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                    ConsensusCertificateVerifier.Count(block.ConsensusCertificate.Attestations, ConsensusCertificateVerifier.AttestorSetFor(block),
+                        ConsensusCertificateVerifier.TargetFor(block), have, carried);
+                    if (carried.Count >= have)
+                        return true;
+                }
             }
 
             if (!Globals.IsBlockCaster)
@@ -159,8 +171,16 @@ namespace VerifiedXCore.Services
                 return false;
             }
 
+            // From the V2 height the guard signs and keeps the bytes it signed (AttestationGuard.SignFor); it logs a refusal.
+            var stored = default(AttestationGuard.SignedAttestation);
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+            {
+                stored = AttestationGuard.SignFor(block, out _);
+                if (stored == null)
+                    return false;
+            }
             // One block per height: never sign a second, different block at a height this node already signed.
-            if (!AttestationGuard.TryClaim(block))
+            else if (!AttestationGuard.TryClaim(block))
             {
                 var signed = AttestationGuard.SignedAt(block.Height) ?? "";
                 var why = signed.Length > 0
@@ -170,8 +190,9 @@ namespace VerifiedXCore.Services
                 return false;
             }
 
-            var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
-            var sig = SignatureService.CreateSignature(msg, acc.GetPrivKey, acc.PublicKey);
+            // What the peers' attestations are counted against; below the V2 height, also what this node signs.
+            var target = ConsensusCertificateVerifier.TargetFor(block);
+            var sig = stored?.Signature ?? SignatureService.CreateSignature(target.V1Text!, acc.GetPrivKey, acc.PublicKey);
             if (sig == "ERROR")
                 return false;
 
@@ -181,7 +202,9 @@ namespace VerifiedXCore.Services
             {
                 CasterAddress = acc.Address,
                 Signature = sig,
-                Timestamp = TimeUtil.GetTime()
+                Timestamp = TimeUtil.GetTime(),
+                Text = stored?.Text,
+                Proof = stored?.Proof
             }, out _);
 
             var submit = new SubmitAttestationRequest
@@ -191,7 +214,9 @@ namespace VerifiedXCore.Services
                 WinnerAddress = block.Validator,
                 PrevHash = block.PrevHash,
                 CasterAddress = acc.Address,
-                Signature = sig
+                Signature = sig,
+                Text = stored?.Text,
+                Proof = stored?.Proof
             };
             var json = JsonConvert.SerializeObject(submit);
 
@@ -210,12 +235,21 @@ namespace VerifiedXCore.Services
                 catch { }
             }
 
-            var needCount = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
-            var attestors = ConsensusCertificateVerifier.AttestorSetFor(block);
-            var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal)
+            int needCount;
+            HashSet<string> attestors;
+            using (ConsensusCertificateVerifier.JudgingFromV2(block))
             {
-                [acc.Address] = new CasterAttestation { CasterAddress = acc.Address, Signature = sig, Timestamp = TimeUtil.GetTime() }
-            };
+                needCount = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
+                attestors = ConsensusCertificateVerifier.AttestorSetFor(block);
+            }
+            var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            var own = new CasterAttestation { CasterAddress = acc.Address, Signature = sig, Timestamp = TimeUtil.GetTime(), Text = stored?.Text, Proof = stored?.Proof };
+            // From the V2 height this node's own entry counts only as a peer's would: its stored text must name the block as
+            // the block's verifier reads it, by an attestor of the block.
+            if (target.IsV2)
+                ConsensusCertificateVerifier.Count(new[] { own }, attestors, target, needCount, merged);
+            else
+                merged[acc.Address] = own;
 
             for (var i = 0; i < maxPollRounds && merged.Count < needCount; i++)
             {
@@ -232,7 +266,7 @@ namespace VerifiedXCore.Services
                         if (!resp.IsSuccessStatusCode)
                             continue;
                         var body = await resp.Content.ReadAsStringAsync();
-                        ConsensusCertificateVerifier.CountAttestations(JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestors, msg, needCount, merged);
+                        ConsensusCertificateVerifier.Count(JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestors, target, needCount, merged);
                     }
                     catch { }
                 }
@@ -271,17 +305,22 @@ namespace VerifiedXCore.Services
                     || !ConsensusCertificateRules.SupportsConsensusCertificate(block.Version))
                     return;
 
-                var need = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
-                var attestorSet = ConsensusCertificateVerifier.AttestorSetFor(block);
-                var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
+                int need;
+                HashSet<string> attestorSet;
+                using (ConsensusCertificateVerifier.JudgingFromV2(block))
+                {
+                    need = ConsensusCertificateVerifier.RequiredAttestationsFor(block);
+                    attestorSet = ConsensusCertificateVerifier.AttestorSetFor(block);
+                }
+                var target = ConsensusCertificateVerifier.TargetFor(block);
                 var merged = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
 
                 // The carried certificate is complete only for the attestations in it that count, not for its length.
-                ConsensusCertificateVerifier.CountAttestations(block.ConsensusCertificate?.Attestations, attestorSet, msg, need, merged);
+                ConsensusCertificateVerifier.Count(block.ConsensusCertificate?.Attestations, attestorSet, target, need, merged);
                 if (merged.Count >= need)
                     return;
 
-                ConsensusCertificateVerifier.CountAttestations(ConsensusAttestationStore.GetForHeight(block.Height, block.Hash), attestorSet, msg, need, merged);
+                ConsensusCertificateVerifier.Count(ConsensusAttestationStore.GetForHeight(block.Height, block.Hash), attestorSet, target, need, merged);
 
                 if (merged.Count < need)
                 {
@@ -297,7 +336,7 @@ namespace VerifiedXCore.Services
                             using var resp = await client.GetAsync(uri).WaitAsync(TimeSpan.FromSeconds(3));
                             if (!resp.IsSuccessStatusCode) continue;
                             var body = await resp.Content.ReadAsStringAsync();
-                            ConsensusCertificateVerifier.CountAttestations(JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestorSet, msg, need, merged);
+                            ConsensusCertificateVerifier.Count(JsonConvert.DeserializeObject<List<CasterAttestation>>(body), attestorSet, target, need, merged);
                         }
                         catch { }
                     }

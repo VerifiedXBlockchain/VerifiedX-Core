@@ -78,18 +78,149 @@ namespace VerifiedXCore.Services
                 if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)) continue;
                 if (counted.ContainsKey(a.CasterAddress) || !attestors.Contains(a.CasterAddress) || !looked.Add(a.CasterAddress)) continue;
                 if (SignatureService.VerifySignature(a.CasterAddress, message, a.Signature))
-                    counted[a.CasterAddress] = a;
+                    counted[a.CasterAddress] = WithoutV2Fields(a);
             }
+        }
+
+        /// <summary>
+        /// From <see cref="Globals.SlashableMessageV2Height"/>, what <see cref="CountAttestations"/> is below it (rule D spec
+        /// 3.5): adds to <paramref name="counted"/> the attestations of one list that count for the block
+        /// <paramref name="expected"/> describes, until <paramref name="need"/> are counted. Only an attestor's first entry in
+        /// the list is looked at. It counts when the text it carries parses, names that block in every field this node knows
+        /// (<see cref="AttestationV2.Names"/>), and the signature verifies over those carried bytes: no text is ever built here.
+        /// An entry without a text counts for nothing. A text naming blocks given up at the height counts only below
+        /// <see cref="Globals.ReleaseProofHeight"/> (the fallback: from that height it needs a release proof this build does not
+        /// check), and never under the committee field '-'. A null <paramref name="expected"/> (the block's committee cannot be
+        /// judged here) counts nothing.
+        /// </summary>
+        public static void CountV2(IEnumerable<CasterAttestation>? list, HashSet<string> attestors, AttestationV2Expected? expected, int need,
+            IDictionary<string, CasterAttestation> counted)
+        {
+            if (list == null || expected == null) return;
+            var looked = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var a in list)
+            {
+                if (counted.Count >= need) return;
+                if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)) continue;
+                if (counted.ContainsKey(a.CasterAddress) || !attestors.Contains(a.CasterAddress) || !looked.Add(a.CasterAddress)) continue;
+                if (!AttestationV2.TryParse(a.Text, out var text) || !AttestationV2.Names(text!, expected)) continue;
+                if (text!.GaveUp.Count > 0 && (text.Committee == AttestationV2.None || text.Height >= Globals.ReleaseProofHeight)) continue;
+                if (SignatureService.VerifySignature(a.CasterAddress, a.Text!, a.Signature))
+                {
+                    KeepReadFields(a, expected.Height);
+                    counted[a.CasterAddress] = a;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Cuts what <paramref name="a"/> carries beside its address and signature down to what a rule at
+        /// <paramref name="height"/> reads, in place. A certificate's entries are not covered by the block's hash, so whoever
+        /// passes a block on, or answers for attestations, can add to them. Below <see cref="Globals.SlashableMessageV2Height"/>
+        /// no rule reads a text or witnesses: both are removed, so an entry is kept, sized and served exactly as before. From it
+        /// a text longer than <see cref="AttestationV2.MaxTextBytes"/> (never read) is removed, and witnesses are kept only
+        /// beside a text that names blocks given up at the height: at most <see cref="AttestationV2.MaxProofWitnesses"/>, each
+        /// no longer than an entry's address, signature and text may be. Nothing removed here is counted at that height.
+        /// </summary>
+        public static void KeepReadFields(CasterAttestation? a, long height)
+        {
+            if (a == null) return;
+            if (!ConsensusMessageFormatter.NamesTheChainAt(height))
+            {
+                WithoutV2Fields(a);
+                return;
+            }
+            if (a.Text != null && a.Text.Length > AttestationV2.MaxTextBytes) a.Text = null;
+            if (a.Proof == null) return;
+            if (!AttestationV2.TryParse(a.Text, out var text) || text!.GaveUp.Count == 0)
+            {
+                a.Proof = null;
+                return;
+            }
+            static bool Bounded(AttestationWitness? w) => w != null
+                && (w.CasterAddress?.Length ?? 0) <= BlockStaging.MaxAttestationAddressChars
+                && (w.Signature?.Length ?? 0) <= BlockStaging.MaxAttestationSignatureChars
+                && (w.Text?.Length ?? 0) <= AttestationV2.MaxTextBytes;
+            if (a.Proof.Count > AttestationV2.MaxProofWitnesses || !a.Proof.All(Bounded))
+                a.Proof = a.Proof.Take(AttestationV2.MaxProofWitnesses).Where(Bounded).ToList();
+        }
+
+        /// <summary><see cref="KeepReadFields(CasterAttestation, long)"/> for every entry of <paramref name="block"/>'s certificate, at its height.</summary>
+        public static void KeepReadFields(Block? block)
+        {
+            if (block?.ConsensusCertificate?.Attestations is not { } entries) return;
+            foreach (var a in entries)
+                KeepReadFields(a, block.Height);
+        }
+
+        /// <summary>The entry with no V2 text or witnesses, as below the V2 height it is kept: in place, written only where one was set.</summary>
+        private static CasterAttestation WithoutV2Fields(CasterAttestation a)
+        {
+            if (a.Text != null) a.Text = null;
+            if (a.Proof != null) a.Proof = null;
+            return a;
+        }
+
+        /// <summary>
+        /// From the V2 height, the context the committee reads of one count are made in: <paramref name="block"/>'s own, as block
+        /// validation reads them (<see cref="MembershipChain.Judging"/>), so the attestors and the quorum come from the same chain
+        /// record (or the election or reset the block validly carries) as the committee field its texts must name, never from a
+        /// record this node merely holds for the next height. Null below that height: those reads are as they were.
+        /// </summary>
+        public static IDisposable? JudgingFromV2(Block block) =>
+            ConsensusMessageFormatter.NamesTheChainAt(block.Height) ? MembershipChain.Judging(block) : null;
+
+        /// <summary>
+        /// What one block's attestations are counted against, fixed once where they are collected: below
+        /// <see cref="Globals.SlashableMessageV2Height"/> the V1 text every signer signed (<see cref="V1Text"/>), from it what
+        /// this node knows of the block (<see cref="Expected"/>, for <see cref="CountV2"/>).
+        /// </summary>
+        public sealed class AttestationTarget
+        {
+            public long Height { get; }
+            public bool IsV2 { get; }
+            public string? V1Text { get; }
+            public AttestationV2Expected? Expected { get; }
+
+            private AttestationTarget(long height, bool isV2, string? v1Text, AttestationV2Expected? expected) =>
+                (Height, IsV2, V1Text, Expected) = (height, isV2, v1Text, expected);
+
+            /// <summary>The only way to make one: the form is chosen by the block's own height, so no V1 target exists for a V2 height.</summary>
+            internal static AttestationTarget For(Block block) =>
+                ConsensusMessageFormatter.NamesTheChainAt(block.Height)
+                    ? new AttestationTarget(block.Height, true, null, AttestationV2.ExpectedFor(block))
+                    : new AttestationTarget(block.Height, false, ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash), null);
+        }
+
+        /// <summary>What <paramref name="block"/>'s attestations are counted against at its height.</summary>
+        public static AttestationTarget TargetFor(Block block) => AttestationTarget.For(block);
+
+        /// <summary>The count every collector makes of a list: <see cref="CountV2"/> from the V2 height, <see cref="CountAttestations"/> below it.</summary>
+        public static void Count(IEnumerable<CasterAttestation>? list, HashSet<string> attestors, AttestationTarget target, int need,
+            IDictionary<string, CasterAttestation> counted)
+        {
+            if (target.IsV2 != ConsensusMessageFormatter.NamesTheChainAt(target.Height))
+                throw new InvalidOperationException($"the attestation target for height {target.Height} is not in the form that height is counted in");
+            if (target.IsV2)
+                CountV2(list, attestors, target.Expected, need, counted);
+            else
+                CountAttestations(list, attestors, target.V1Text!, need, counted);
         }
 
         /// <summary>
         /// Adds to <paramref name="counted"/> the attestations of <paramref name="list"/> that count for <paramref name="block"/>
         /// as its verifier counts them at its height, until <paramref name="need"/> are counted. From
         /// <see cref="Globals.CertificateCheckBoundHeight"/> that is <see cref="CountAttestations"/>; before it, an attestor's
-        /// entry counts when its signature verifies, wherever it stands in the list.
+        /// entry counts when its signature verifies, wherever it stands in the list. From the V2 height it is <see cref="CountV2"/>.
         /// </summary>
         public static void CountAttestationsAsAt(Block block, IEnumerable<CasterAttestation>? list, int need, IDictionary<string, CasterAttestation> counted)
         {
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+            {
+                using (MembershipChain.Judging(block))
+                    CountV2(list, AttestorSetFor(block), AttestationV2.ExpectedFor(block), need, counted);
+                return;
+            }
             var attestors = AttestorSetFor(block);
             var message = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
             if (block.Height >= Globals.CertificateCheckBoundHeight)
@@ -104,7 +235,7 @@ namespace VerifiedXCore.Services
                 if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)) continue;
                 if (counted.ContainsKey(a.CasterAddress) || !attestors.Contains(a.CasterAddress)) continue;
                 if (SignatureService.VerifySignature(a.CasterAddress, message, a.Signature))
-                    counted[a.CasterAddress] = a;
+                    counted[a.CasterAddress] = WithoutV2Fields(a);
             }
         }
 
@@ -134,8 +265,24 @@ namespace VerifiedXCore.Services
             return VerifyOrNotRequired(block);
         }
 
-        /// <summary>True if certificate is not required, or present and valid (M-of-N caster ECDSA on §12.1 payload).</summary>
+        /// <summary>
+        /// True if certificate is not required, or present and valid (M-of-N caster ECDSA on §12.1 payload). From the V2 height
+        /// it is judged as block validation judges it (<see cref="JudgingFromV2"/>), wherever it is called from.
+        /// </summary>
         public static bool VerifyOrNotRequired(Block block)
+        {
+            using (JudgingFromV2(block))
+                return VerifyOrNotRequired(block, AttestationV2.ExpectedFor);
+        }
+
+        /// <summary>
+        /// <see cref="HasValidCertificate"/> for the header an election probe carries: from the V2 height its texts are read
+        /// against <see cref="AttestationV2.ExpectedForProbe"/>, as the header has no time and its block may not be here.
+        /// </summary>
+        internal static bool HasValidProbeCertificate(Block header) =>
+            header?.ConsensusCertificate != null && Required(header) && VerifyOrNotRequired(header, AttestationV2.ExpectedForProbe);
+
+        private static bool VerifyOrNotRequired(Block block, Func<Block, AttestationV2Expected?> expectedFor)
         {
             // Wave 4: bootstrap no longer skips certs — bootstrap blocks carry ≥2 seed
             // attestations (RequiredAttestationsForHeight handles the reduced quorum).
@@ -160,6 +307,14 @@ namespace VerifiedXCore.Services
 
             if (cert.Attestations == null)
                 return false;
+
+            // From the V2 height each entry's carried text is read; nothing is rebuilt.
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+            {
+                var v2 = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                CountV2(cert.Attestations, casterSet, expectedFor(block), need, v2);
+                return v2.Count >= need;
+            }
 
             // From the height: one signature check per committee member at most, stopping once enough have verified. Before
             // it, every entry naming a member was checked, so a copy padded with that member's name cost a check per entry.

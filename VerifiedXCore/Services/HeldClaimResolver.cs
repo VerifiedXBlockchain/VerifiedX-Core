@@ -37,6 +37,13 @@ namespace VerifiedXCore.Services
             public Block? Block { get; set; }
             [JsonBound(Bytes = 1024)]
             public string? Signature { get; set; }
+            /// <summary>From Globals.SlashableMessageV2Height: the exact text the signature is over, as stored when it was signed.</summary>
+            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+            [JsonBound(Bytes = 1024)]
+            public string? Text { get; set; }
+            /// <summary>The witnesses stored with that text (none: absent).</summary>
+            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+            public List<AttestationWitness>? Proof { get; set; }
         }
 
         public enum Step { None, Resume }
@@ -148,6 +155,13 @@ namespace VerifiedXCore.Services
         {
             var answer = new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = AttestationGuard.SignedBlockAt(height) };
             if (answer.Block == null || string.IsNullOrEmpty(answer.Hash)) return answer;
+            if (ConsensusMessageFormatter.NamesTheChainAt(height))
+            {
+                // The bytes stored when the block was signed, never a new text.
+                if (AttestationGuard.SignFor(answer.Block, out _) is { } stored)
+                    (answer.Text, answer.Signature, answer.Proof) = (stored.Text, stored.Signature, stored.Proof);
+                return answer;
+            }
             lock (OwnLock)
             {
                 if (_ownSignature.Height != height || _ownSignature.Hash != answer.Hash)
@@ -185,9 +199,24 @@ namespace VerifiedXCore.Services
             try
             {
                 return Extends(answer.Block, answer.Hash, height, tip) && !string.IsNullOrEmpty(answer.Signature)
-                    && SignatureService.VerifySignature(member, Message(answer.Block!), answer.Signature) ? answer.Hash : null;
+                    && SignedBy(member, answer) ? answer.Hash : null;
             }
             catch { return null; }
+        }
+
+        /// <summary>
+        /// Whether the answer's signature is <paramref name="member"/>'s over the block it names. From the V2 height that is the
+        /// text the answer carries, counted as a certificate counts it (<see cref="ConsensusCertificateVerifier.CountV2"/>),
+        /// never a text rebuilt here.
+        /// </summary>
+        private static bool SignedBy(string member, Answer answer)
+        {
+            if (!ConsensusMessageFormatter.NamesTheChainAt(answer.Block!.Height))
+                return SignatureService.VerifySignature(member, Message(answer.Block), answer.Signature!);
+            var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            ConsensusCertificateVerifier.CountV2(new[] { new CasterAttestation { CasterAddress = member, Signature = answer.Signature!, Text = answer.Text, Proof = answer.Proof } },
+                new HashSet<string>(StringComparer.Ordinal) { member }, AttestationV2.ExpectedFor(answer.Block), 1, counted);
+            return counted.Count == 1;
         }
 
         /// <summary>
@@ -208,10 +237,14 @@ namespace VerifiedXCore.Services
                 {
                     var carried = VreeElection.CarriedCommittee(block) != null;
                     if (!carried && !recordEra) return null;
-                    var members = ConsensusCertificateVerifier.AttestorSetFor(block);
-                    var all = new HashSet<string>(known, StringComparer.Ordinal);
-                    all.UnionWith(members);
-                    return new Verifier(members, ConsensusCertificateVerifier.RequiredAttestationsFor(block), ConsensusQuorum.Required(all.Count));
+                    // The committee and quorum the verifier reads for this block (one judging context from the V2 height).
+                    using (ConsensusCertificateVerifier.JudgingFromV2(block))
+                    {
+                        var members = ConsensusCertificateVerifier.AttestorSetFor(block);
+                        var all = new HashSet<string>(known, StringComparer.Ordinal);
+                        all.UnionWith(members);
+                        return new Verifier(members, ConsensusCertificateVerifier.RequiredAttestationsFor(block), ConsensusQuorum.Required(all.Count));
+                    }
                 }
                 catch { return null; }   // a peer's block this node cannot judge: nothing is given up on it
             };

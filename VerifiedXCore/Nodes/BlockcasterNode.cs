@@ -3542,8 +3542,7 @@ namespace VerifiedXCore.Nodes
                         // this exact block — never a blind accept.
                         // Its hash is registered as the agreed one on acceptance: only for a block that is exactly that hash.
                         var attested = nextBlock.GetBlockHash() == nextBlock.Hash
-                            && await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(
-                                nextBlock.Height, nextBlock.Hash, nextBlock.Validator, nextBlock.PrevHash);
+                            && await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(nextBlock);
                         if (!attested)
                         {
                             ConsoleWriterService.OutputValCaster($"[Consensus Gate] Mid-round REJECT: height {nextBlock.Height} — no agreement after {spin.ElapsedMilliseconds}ms spin and no majority attestation quorum. Round retry will resolve.");
@@ -3566,8 +3565,7 @@ namespace VerifiedXCore.Nodes
                     // A4 FIX: require a majority attestation quorum instead of trusting the broadcast.
                     // Its hash is registered as the agreed one on acceptance: only for a block that is exactly that hash.
                     var attested = nextBlock.GetBlockHash() == nextBlock.Hash
-                        && await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(
-                            nextBlock.Height, nextBlock.Hash, nextBlock.Validator, nextBlock.PrevHash);
+                        && await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(nextBlock);
                     if (!attested)
                     {
                         ConsoleWriterService.OutputValCaster($"[Consensus Gate] No-round REJECT: height {nextBlock.Height} — no majority attestation quorum for peer broadcast. Reconcile will resolve.");
@@ -4724,7 +4722,7 @@ namespace VerifiedXCore.Nodes
                 CasterLogUtility.Log($"GOSSIP-GATE REFUSE: h={block.Height} hash={shortHash} from {source} — the block is not its own hash.", "GOSSIP-GATE");
                 return false;
             }
-            var attested = await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(block.Height, block.Hash, block.Validator, block.PrevHash);
+            var attested = await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(block);
             if (attested)
             {
                 RegisterGossipPin(block.Height, block.Hash!);
