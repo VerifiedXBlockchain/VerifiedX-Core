@@ -241,6 +241,31 @@ namespace VerifiedXCore.Tests
             finally { Globals.VrfSeedHeight = priorVrf; }
         }
 
+        /// <summary>
+        /// An epoch whose committed Bitcoin block is not attested deep enough by its anchor has no Bitcoin seed for good,
+        /// even when the depth arrives later: its stalls draw with the anchor's material.
+        /// </summary>
+        [Fact]
+        public async Task AnEmergencySeedWhoseBlockMissesTheAnchor_StaysEmpty_WhenTheBlockArrivesLater()
+        {
+            var priorVrf = Globals.VrfSeedHeight;
+            try
+            {
+                Globals.VrfSeedHeight = 1_000;
+                Attest(1_000, 1_010, Now);
+                await Apply(600);
+                await Apply(9_540);
+                Attest(1_011, 1_014, Now + 3_000); // 1,013 committed; one short of the depth
+                await Apply(18_180);
+                Assert.Equal(18_180, CommitteeSeed.EmergencyRow(2)!.SeedFixedAtHeight);
+                Assert.Null(CommitteeSeed.EmergencyFor(18_300));
+                Attest(1_015, 1_016, Now + 4_000);
+                await Apply(18_200);
+                Assert.Null(CommitteeSeed.EmergencyFor(18_300));
+            }
+            finally { Globals.VrfSeedHeight = priorVrf; }
+        }
+
         [Fact]
         public void TheSeed_NamesTheChain_TheTerm_AndTheBlock()
         {

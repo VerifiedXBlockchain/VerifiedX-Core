@@ -174,7 +174,17 @@ namespace VerifiedXCore.Tests
             // Below the gate the anchor's material, as before.
             Globals.DrawnCommitteeHeight = long.MaxValue;
             VreeElection.ClearCachesForTests();
-            Assert.NotEqual(DrawnSeed, VreeElection.EpochForStall(H, "h")!.Seed);
+            var anchorMaterial = VreeElection.EpochForStall(H, "h")!.Seed;
+            Assert.NotEqual(DrawnSeed, anchorMaterial);
+
+            // From the gate, an epoch whose Bitcoin seed was not ready at its anchor draws with the anchor's material too.
+            Globals.DrawnCommitteeHeight = H;
+            DbContext.DB_BtcAttest.GetCollection<EmergencySeedRow>(CommitteeSeed.EmergencyCollection).Upsert(new EmergencySeedRow
+            {
+                Epoch = VrfSeed.Epoch(H), Seed = "", SeedFixedAtHeight = 1,
+            });
+            VreeElection.ClearCachesForTests();
+            Assert.Equal(anchorMaterial, VreeElection.EpochForStall(H, "h")!.Seed);
         }
 
         [Fact]
