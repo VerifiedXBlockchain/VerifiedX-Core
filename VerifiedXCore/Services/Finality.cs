@@ -166,6 +166,26 @@ namespace VerifiedXCore.Services
                 : $"block {height} is pinned by this release as {pin.Hash}, not {hash}: this chain is not this network's";
         }
 
+        /// <summary>
+        /// Why <paramref name="block"/>, with the chain stored below it, is not this network's, or null: from the enforce
+        /// height every checkpoint pin at or below the block must be the block there (the block itself, its parent, or the
+        /// stored block). Asked of every block validated and applied, so a rebuild stops at a stored block that parts from a
+        /// pin, and a node whose stored chain conflicts with a pin a release added below its tip goes no further.
+        /// </summary>
+        public static string? PinnedChainRefusal(Block block)
+        {
+            if (block == null || Globals.CheckpointPins.Count == 0) return null;
+            foreach (var pin in Globals.CheckpointPins)
+            {
+                if (pin.Height < Globals.FinalityEnforceHeight || pin.Height > block.Height) continue;
+                var hash = pin.Height == block.Height ? block.Hash
+                    : pin.Height == block.Height - 1 ? block.PrevHash
+                    : BlockchainData.GetBlockByHeight(pin.Height)?.Hash;
+                if (CheckpointPinRefusal(pin.Height, hash ?? "(not held)") is { } refusal) return refusal;
+            }
+            return null;
+        }
+
         /// <summary>Whether votes for <paramref name="targetEpoch"/> are pardoned by a pinned checkpoint (never finality evidence).</summary>
         public static bool Pardoned(long targetEpoch) =>
             Globals.PinnedCheckpoints.Any(p => targetEpoch >= p.FirstPardonedEpoch && targetEpoch <= p.LastPardonedEpoch);
@@ -176,8 +196,9 @@ namespace VerifiedXCore.Services
         public static void OnBlockStart(Block block, LiteDatabase? db = null)
         {
             if (block == null) return;
-            // A rebuild from stored blocks applies them without validating them again: the pinned block is checked here too.
-            if (block.Height > 0 && CheckpointPinRefusal(block.Height - 1, block.PrevHash) is { } notPinned)
+            // A rebuild from stored blocks applies them without validating them again: the pins are checked here too, the
+            // block's own hash included, and every pin below it against the stored chain.
+            if (PinnedChainRefusal(block) is { } notPinned)
                 throw new NodeStateFaultException($"{notPinned}; this node's stored chain must be replaced");
             if (FirstEpoch == long.MaxValue) return;
             var first = FinalityVote.HeightOf(FirstEpoch);
