@@ -219,9 +219,9 @@ namespace VerifiedXCore.Tests
             Assert.All(row.Claims!, c => Assert.False(string.IsNullOrEmpty(c.Signature)));
         }
 
-        /// <summary>From the release-proof height a re-sign needs a proof this build cannot check yet: none is made.</summary>
+        /// <summary>From the release-proof height a re-sign is made only with a proof its certificate would count (ReleaseProofTests): none, without one.</summary>
         [Fact]
-        public async Task FromTheReleaseProofHeight_NoSecondBlockIsSigned()
+        public async Task FromTheReleaseProofHeight_NoSecondBlockIsSignedWithoutAProof()
         {
             var x = await Ready();
             Globals.ReleaseProofHeight = x.Height;

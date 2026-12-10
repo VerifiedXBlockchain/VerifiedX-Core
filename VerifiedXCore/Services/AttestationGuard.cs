@@ -65,7 +65,10 @@ namespace VerifiedXCore.Services
             /// height (null: none). Served with the text, unchanged for as long as the claim is kept.
             /// </summary>
             public List<AttestationWitness>? Proof { get; set; }
-            /// <summary>Other members' signed texts that proved this block can never be certified, kept when it was released.</summary>
+            /// <summary>
+            /// Other members' signed texts that proved this block can never be certified (<see cref="ReleaseProof.CheckEntry"/>),
+            /// kept when it was released.
+            /// </summary>
             public List<AttestationWitness>? ReleaseWitnesses { get; set; }
 
             internal Claim Copy() => new()
@@ -384,7 +387,6 @@ namespace VerifiedXCore.Services
                 if (committee == AttestationV2.None || committee != last.Committee) { refusal = "the block is not judged by the committee of the one given up"; return null; }
                 if (claims.Count > AttestationV2.MaxGaveUp) { refusal = $"{AttestationV2.MaxGaveUp} blocks were already given up here"; return null; }
                 if (Globals.IsBootstrapMode) { refusal = "a node in bootstrap signs no second block at a height"; return null; }
-                if (!ReleaseProofAllowsResign(height)) { refusal = "a second block at this height needs a release proof this build cannot check"; return null; }
                 gaveUp = claims.Select(c => new GaveUpEntry(c.Hash, c.Time)).OrderBy(e => e.Hash, StringComparer.Ordinal).ToList();
                 proof = claims.Where(c => c.ReleaseWitnesses != null).SelectMany(c => c.ReleaseWitnesses!)
                     .GroupBy(w => (w.CasterAddress, w.Text)).Select(g => g.First()).ToList();
@@ -392,12 +394,15 @@ namespace VerifiedXCore.Services
             }
 
             string text;
+            AttestationV2Fields fields;
             try
             {
-                text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(height), height, block.Hash, block.Validator,
-                    block.PrevHash, block.Timestamp, committee, gaveUp, AttestationV2.None));
+                fields = new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(height), height, block.Hash, block.Validator,
+                    block.PrevHash, block.Timestamp, committee, gaveUp, AttestationV2.None);
+                text = AttestationV2.Build(fields);
             }
             catch (ArgumentException ex) { refusal = ex.Message; return null; }
+            if (claims != null && ReleaseProofRefusal(block, fields, acc.Address, proof) is { } unproven) { refusal = unproven; return null; }
 
             // The claim, with the text, is on disk before the signature exists.
             var claim = new Claim { Hash = block.Hash, Time = block.Timestamp, PrevHash = block.PrevHash, Committee = committee, Text = text, Proof = proof, Signer = acc.Address };
@@ -458,15 +463,28 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether a second block may be signed at <paramref name="height"/> as far as the release proof goes. From
-        /// <see cref="Globals.ReleaseProofHeight"/> a re-sign is allowed only when the proof it carries passes the check
-        /// certificates apply to it; this build has no such check yet, so from that height no re-sign is allowed at all.
+        /// Why the text <paramref name="fields"/> of a later block at a height, with the witnesses <paramref name="proof"/> it
+        /// would carry, is not signed, or null. From <see cref="Globals.ReleaseProofHeight"/> it is signed only when its
+        /// certificate would count it (<see cref="ReleaseProof.Check"/>, judged by the block's own committee as its validation
+        /// reads it), so a caster never signs a re-sign that cannot count. Below that height a named, ordered re-sign counts as
+        /// it is (the fallback).
         /// </summary>
-        private static bool ReleaseProofAllowsResign(long height) => height < Globals.ReleaseProofHeight;
+        private static string? ReleaseProofRefusal(Block block, AttestationV2Fields fields, string signer, List<AttestationWitness>? proof)
+        {
+            try
+            {
+                ReleaseProof.Judges? judges;
+                using (ConsensusCertificateVerifier.JudgingFromV2(block))
+                    judges = ReleaseProof.JudgesAt(block, fields.Committee);
+                return ReleaseProof.Check(fields, signer, proof, judges) ? null : "the release proof kept does not prove that every block given up here can never be certified";
+            }
+            catch (Exception ex) { return $"the release proof could not be checked: {ex.GetType().Name}"; }
+        }
 
         /// <summary>
         /// Gives up the claim on <paramref name="hash"/> at the height, so a block made after it may be signed there. Called
-        /// only with proof that the block can never be certified (<see cref="HeldClaimResolver.DeadClaims"/>). False when
+        /// only with proof that the block can never be certified (<see cref="HeldClaimResolver.DeadClaims"/>; from the V2 height,
+        /// <paramref name="witnesses"/> that pass <see cref="ReleaseProof.CheckEntry"/>). False when
         /// that is not the claim, its time is not known, or the store cannot be written: the claim then stays.
         /// At a V2 height the claim keeps <paramref name="witnesses"/>, the signed texts that proved it, and the last block a
         /// caster may sign at a height (its <see cref="AttestationV2.MaxGaveUp"/> + 1st) is never given up.
@@ -585,6 +603,12 @@ namespace VerifiedXCore.Services
                 _claimedThisProcess.Clear();
                 return store;
             }
+        }
+
+        /// <summary>Test hook: <paramref name="store"/> as this node's, read afresh, as one of several casters a test runs in turn.</summary>
+        internal static void UseStoreForTests(MemoryStore store)
+        {
+            lock (Mut) { _store = store; _signed = null; _claimedThisProcess.Clear(); }
         }
 
         /// <summary>Test hook: the node's own database store, as production has it, and no cached claims.</summary>
