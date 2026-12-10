@@ -17,5 +17,16 @@ namespace VerifiedXCore.Models
         public string CasterAddress { get; set; } = string.Empty;
         public string Signature { get; set; } = string.Empty;
         public long Timestamp { get; set; }
+        /// <summary>
+        /// From Globals.SlashableMessageV2Height: the exact V2 text signed (Services.AttestationV2). Verifiers read it and never
+        /// rebuild it; an entry without it counts for nothing there. Absent below that height.
+        /// </summary>
+        [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        [VerifiedXCore.Utilities.JsonBound(Bytes = 1024)] public string? Text { get; set; }
+        /// <summary>The witnesses carried with a text that names blocks given up at the height. Absent when there are none.</summary>
+        [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public List<AttestationWitness>? Proof { get; set; }
     }
 }

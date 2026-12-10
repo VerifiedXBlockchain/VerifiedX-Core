@@ -123,6 +123,7 @@ namespace VerifiedXCore.Services
             if (block == null) { reason = "null block"; return false; }
             if (block.ChainRefId != BlockchainData.ChainRef) { reason = "wrong chain"; return false; }
             if (block.Size < 0) { reason = "negative size"; return false; }
+            TrimCertificate(block);   // measured as it would be kept
             var size = LocalSize(block);
             var maxSize = Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760; // unset → config default (10 MB)
             if (size > maxSize) { reason = $"size {size} exceeds {maxSize}"; return false; }
@@ -167,7 +168,9 @@ namespace VerifiedXCore.Services
         /// Cuts a block's certificate down to entries that could count: named and signed, no longer than an address and a
         /// signature can be, one per address, at most <see cref="MaxCertificateEntries"/>. The certificate is not covered by the block's hash, so whoever passes a block
         /// on can add to it; a copy with a few hundred thousand empty entries still verified, and was too large to store.
-        /// An honest certificate (one attestation per committee member) is left as it is.
+        /// An honest certificate (one attestation per committee member) is left as it is. Each kept entry carries only what a
+        /// rule at the block's height reads (<see cref="ConsensusCertificateVerifier.KeepReadFields(CasterAttestation, long)"/>):
+        /// below Globals.SlashableMessageV2Height no text and no witnesses, before the block is sized or kept.
         /// </summary>
         public static void TrimCertificate(Block? block)
         {
@@ -181,6 +184,7 @@ namespace VerifiedXCore.Services
                 if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)
                     || a.CasterAddress.Length > MaxAttestationAddressChars || a.Signature.Length > MaxAttestationSignatureChars
                     || !seen.Add(a.CasterAddress)) continue;
+                ConsensusCertificateVerifier.KeepReadFields(a, block!.Height);
                 kept.Add(a);
             }
             if (kept.Count != entries.Count)
