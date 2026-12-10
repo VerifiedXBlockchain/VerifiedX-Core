@@ -158,6 +158,21 @@ namespace VerifiedXCore.Services
             return Convert.ToHexString(sha256.ComputeHash(Encoding.UTF8.GetBytes("CASTER-SET-V1|" + joined))).ToLowerInvariant();
         }
 
+        /// <summary>
+        /// Identity of a record's caster ENTRIES: address, IP and key, in address order. From the V2 height an election
+        /// record's hash covers its casters' addresses only (<see cref="ElectionTextV2"/>), so wherever two copies under one
+        /// record hash must be the same record, this is compared as well. Below the height the hash covers the entries, and
+        /// comparing this too changes nothing. Read only after <see cref="FieldHoldingTheSeparator"/>, so the join is exact.
+        /// </summary>
+        public static string ComputeCasterEntriesHash(CasterMembershipRecord r)
+        {
+            var joined = string.Join("|", (r.Casters ?? new List<CasterInfo>())
+                .OrderBy(c => c?.Address, StringComparer.Ordinal)
+                .Select(c => $"{c?.Address}|{c?.PeerIP}|{c?.PublicKey}"));
+            using var sha256 = SHA256.Create();
+            return Convert.ToHexString(sha256.ComputeHash(Encoding.UTF8.GetBytes("CASTER-ENTRIES-V1|" + joined))).ToLowerInvariant();
+        }
+
         /// <summary>What this node signed for one rung of one election (Id = epoch hash | rung).</summary>
         public class ElectionSignMark
         {
@@ -167,9 +182,12 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// A validator signs one record per rung of an election: false when another record was signed for it, the store
-        /// cannot say, or the node's signing record holds it back at <paramref name="tipHeight"/> (<see cref="SigningRecord"/>).
+        /// cannot say, or the node's signing record holds it back (<see cref="SigningRecord.ElectionRefusal"/>: from
+        /// Globals.SlashableMessageV2Height, read at the record's <paramref name="effectiveHeight"/>, also the restart floor
+        /// against the election's <paramref name="firstSignableTip"/> and a <paramref name="tipHeight"/> that is not this
+        /// node's tip). The mark is on disk before the record is signed.
         /// </summary>
-        public static bool TryMarkElectionSigned(string epochHash, int rung, string recordHash, long tipHeight)
+        public static bool TryMarkElectionSigned(string epochHash, int rung, string recordHash, long tipHeight, long effectiveHeight, long firstSignableTip)
         {
             lock (Mut)
             {
@@ -177,14 +195,25 @@ namespace VerifiedXCore.Services
                 if (col == null) return false;
                 var id = $"{epochHash}|{rung}";
                 var existing = col.FindById(id);
-                if (existing != null) return string.Equals(existing.RecordHash, recordHash, StringComparison.OrdinalIgnoreCase);
-                if (SigningRecord.Refusal(tipHeight + 1) is { } refusal)
+                // The same record again: signed only once the mark is known to be on disk (an earlier flush may have failed).
+                if (existing != null) return string.Equals(existing.RecordHash, recordHash, StringComparison.OrdinalIgnoreCase) && SigningRecord.Durable();
+                if (SigningRecord.ElectionRefusal(tipHeight, effectiveHeight, firstSignableTip) is { } refusal)
                 {
                     CasterLogUtility.Log($"VREE: not signing rung {rung}: {refusal}.", "VREE");
                     return false;
                 }
                 col.Insert(id, new ElectionSignMark { Id = id, RecordHash = recordHash });
-                return true;
+                return SigningRecord.Durable();
+            }
+        }
+
+        /// <summary>The record hash this node marked as signed for one rung of one election, or null.</summary>
+        public static string? ElectionMarkFor(string epochHash, int rung)
+        {
+            lock (Mut)
+            {
+                try { return DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed").FindById($"{epochHash}|{rung}")?.RecordHash; }
+                catch { return null; }
             }
         }
 
@@ -307,6 +336,9 @@ namespace VerifiedXCore.Services
 
         public static string CanonicalPayload(CasterMembershipRecord r)
         {
+            // From the V2 height an election or rotation record is signed, and hashed, as the V2 election text: its casters by
+            // address only. Every other record, and every record below the height, keeps the payload it always had.
+            if (ElectionTextV2.AppliesTo(r)) return ElectionTextV2.Build(r);
             var sorted = r.Casters.OrderBy(c => c.Address, StringComparer.Ordinal)
                 .Select(c => (c.Address, c.PeerIP, c.PublicKey));
             var payload = ConsensusMessageFormatter.FormatCasterMembershipV1(
@@ -630,7 +662,8 @@ namespace VerifiedXCore.Services
         /// The signed payload joins a record's fields with '|' (FormatCasterMembershipV1). A field that holds '|' made two
         /// records with different fields - a longer ChangedAddress and one member fewer, say - the same bytes, so the
         /// signatures on one were valid on the other. No honest field holds it (addresses, IPs, hex keys and hashes, a
-        /// change name), so a record with one is refused: with none, the payload reads back as exactly one record.
+        /// change name), so a record with one is refused: with none, the payload reads back as exactly one record. An
+        /// election record from the V2 height is refused here too when a field is outside the V2 election text's grammar.
         /// </summary>
         internal static string? FieldHoldingTheSeparator(CasterMembershipRecord r)
         {
@@ -644,6 +677,9 @@ namespace VerifiedXCore.Services
             // The replaced members are joined with ',' inside their field, so neither may appear in one.
             foreach (var a in r.Replaced ?? new List<string>())
                 if (a == null || Has(a) || a.Contains(',')) return "a replaced member";
+            // From the V2 height an election record is signed as the V2 election text, whose every field has a closed grammar.
+            // One outside it is refused here, before anything hashes it: the text is never built from it (ElectionTextV2.Build throws).
+            if (ElectionTextV2.AppliesTo(r) && ElectionTextV2.RecordRefusal(r) is { } outside) return $"a field outside the V2 election text ({outside})";
             return null;
         }
 

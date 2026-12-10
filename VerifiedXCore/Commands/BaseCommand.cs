@@ -263,6 +263,12 @@ namespace VerifiedXCore.Commands
                     Globals.StopConsoleOutput = false;
                     commandResult = "_EXIT";
                     break;
+                case "/resumeafterrestart":
+                    // The operator's resume statement: lifts the restart floor, never a missing-record silence.
+                    Globals.StopConsoleOutput = true;
+                    Console.WriteLine(SigningRecord.ResumeAfterRestart(commandParameter).Message);
+                    Globals.StopConsoleOutput = false;
+                    break;
                 case "/maintenance":
                     // SEAT-HEAL: before a planned caster restart — peers hold the seat for 10 minutes instead of 5.
                     Globals.StopConsoleOutput = true;
