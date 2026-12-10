@@ -370,10 +370,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static HashSet<string> HoldersOfUnswept(LiteDatabase? db = null)
         {
             var holders = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var key in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll())
+            // A vault's coins are read once for all its retired keys.
+            foreach (var vault in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll().GroupBy(k => k.SmartContractUID))
             {
-                if (key.RetiredAtVfxHeight > 0 && HeldUnder(key, db) == 0) continue;
-                holders.UnionWith(Holders(key));
+                var retired = vault.Where(k => k.RetiredAtVfxHeight > 0).ToList();
+                var held = retired.Count == 0 ? new Dictionary<string, long>() : HeldByKey(vault.Key, retired, db);
+                foreach (var key in vault)
+                    if (key.RetiredAtVfxHeight == 0 || (held.TryGetValue(key.ScriptHex, out var sats) && sats > 0))
+                        holders.UnionWith(Holders(key));
             }
             return holders;
         }

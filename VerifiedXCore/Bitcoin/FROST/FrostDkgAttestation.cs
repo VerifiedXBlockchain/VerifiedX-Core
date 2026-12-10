@@ -411,7 +411,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             // stay in the set until the next change point but take no part.
             var basis = isS3C ? s3cPoolSize
                 : bySeats ? (VerifiedXCore.Services.ValidatorSeats.SetInForceAt(next)?.Members is { } seats
-                    ? seats.Count - VerifiedXCore.Services.ValidatorBond.SlashedAmong(seats, next).Count : 0)
+                    ? seats.Count - VerifiedXCore.Services.ValidatorBond.SlashedAmong(seats, next).Count
+                        - seats.Count(VerifiedXCore.Services.ValidatorSeats.Leaving(next).Contains) : 0)
                 : EligibleAtTip().Count(v => v.IsActive && !v.IsS3C);
             var need = isS3C ? Math.Max(MinParticipants, s3cPoolSize) : RequiredParticipants(basis, share);
             // A key may have at most MaxParticipants holders. A ceremony that would need more is refused before it runs,
@@ -517,6 +518,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             // From the burn height a slashed address takes no part in a ceremony from the block after its slash: the re-key an
             // ejection causes must not hand it a new share.
             if (judgedAt.HasValue) eligible.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(eligible, judgedAt.Value));
+            // From Globals.MigrateFirstHeight a seat that asked to leave takes no share of a new key either: its keys move
+            // without it (ValidatorSeats.Leaving; empty below the height).
+            if (bySeats) eligible.ExceptWith(VerifiedXCore.Services.ValidatorSeats.Leaving(judgedAt!.Value));
             var notEligible = canonical.FirstOrDefault(p => !eligible.Contains(p));
             if (notEligible != null)
                 return $"vBTC V2 contract key ceremony participant {notEligible} is not an eligible validator.";
