@@ -82,44 +82,88 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// The figures as chain state holds them at the node's tip, all read from one applied state: block validation and
-        /// application hold BlockValidatorService.ValidateBlockSemaphore, which this takes for the read, and nothing is read
-        /// while a fork recovery rewinds state. Null when the node is busy with either for longer than <paramref name="wait"/>.
+        /// The figures as chain state holds them at the node's tip, all read from one applied state. They are read once a
+        /// tip and served from that read to every caller until the next block, so a caller costs the node nothing more. The
+        /// read never takes BlockValidatorService.ValidateBlockSemaphore: a block is never held up behind it. It waits until
+        /// no block is being validated or applied, reads, and is kept only when no block began or landed meanwhile (else it
+        /// reads again). Nothing is read while a fork recovery rewinds state. Null when the node is busy with either for
+        /// longer than <paramref name="wait"/>.
         /// </summary>
         public static async Task<Figures?> ComputeAsync(TimeSpan wait)
         {
+            if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
+            var tip = Globals.LastBlock;
+            var key = (Height: tip?.Height ?? 0, Hash: tip?.Hash ?? "", Db: (object)BtcAttestStore.Db);
+            Task<Figures?> read;
+            lock (CacheLock)
+            {
+                if (_cached is { } c && Same(c.Key, key)) return c.Figures;
+                if (_reading is { } r && Same(r.Key, key) && !r.Read.IsCompleted) read = r.Read;   // one read a tip, shared
+                else
+                {
+                    read = Task.Run(() => ReadAsync(wait));
+                    _reading = (key, read);
+                }
+            }
+            return await read;
+        }
+
+        private static readonly object CacheLock = new();
+        private static ((long Height, string Hash, object Db) Key, Figures Figures)? _cached;
+        private static ((long Height, string Hash, object Db) Key, Task<Figures?> Read)? _reading;
+
+        /// <summary>The same tip of the same state store (a restore or a test opens another).</summary>
+        private static bool Same((long Height, string Hash, object Db) a, (long Height, string Hash, object Db) b) =>
+            a.Height == b.Height && a.Hash == b.Hash && ReferenceEquals(a.Db, b.Db);
+
+        /// <summary>A block is being validated or applied (or state rebuilt under the same lock).</summary>
+        private static bool BlockBusy => VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0;
+
+        /// <summary>Milliseconds between looks at whether the block in hand is done.</summary>
+        private const int BusyPollMs = 25;
+
+        private static async Task<Figures?> ReadAsync(TimeSpan wait)
+        {
+            var deadline = DateTime.UtcNow + wait;
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
-                // The operators are read from committed blocks before the state is held: the first read of the window can
-                // take many blocks from the store, and block validation does not wait on it. The tip they were read at is
-                // checked under the lock; a block applied meanwhile has them read again (the window is kept, so quickly).
+                // The operators are read from committed blocks first: the first read of the window can take many blocks from
+                // the store. The tip they were read at is checked after the state is read; a block applied meanwhile has them
+                // read again (the window is kept, so quickly).
                 var before = Globals.LastBlock;
                 var (height, hash) = (before?.Height ?? 0, before?.Hash ?? "");
+                var db = (object)BtcAttestStore.Db;
                 var operators = Operators(height);
                 AfterOperatorsReadForTests?.Invoke();
-                if (!await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(wait)) return null;
-                try
+                while (BlockBusy)
                 {
-                    if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
-                    var tip = Globals.LastBlock;
-                    if ((tip?.Height ?? 0) != height || (tip?.Hash ?? "") != hash) continue;
-                    var figures = Compute();
-                    figures.Operators = operators;
-                    return VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress || figures.AsOfHeight != (Globals.LastBlock?.Height ?? 0) ? null : figures;
+                    if (DateTime.UtcNow >= deadline) return null;
+                    await Task.Delay(BusyPollMs);
                 }
-                finally
-                {
-                    VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.Release();
-                }
+                if (!AtTip(height, hash)) continue;
+                var figures = Compute();
+                figures.Operators = operators;
+                if (VerifiedXCore.Utilities.ForkRecoveryUtility.IsRecoveryInProgress) return null;
+                // A block that began while the state was read is still in hand; one that landed moved the tip. Either way
+                // the read may mix two states, and is done again.
+                if (BlockBusy || !AtTip(height, hash) || figures.AsOfHeight != height) continue;
+                lock (CacheLock) _cached = ((height, hash, db), figures);
+                return figures;
             }
             return null;   // blocks kept arriving: the caller is told to ask again
         }
 
-        /// <summary>Test hook: runs between the operators' read and taking the lock, where a block may be applied.</summary>
+        private static bool AtTip(long height, string hash) =>
+            (Globals.LastBlock?.Height ?? 0) == height && (Globals.LastBlock?.Hash ?? "") == hash;
+
+        /// <summary>Test hook: forget the figures read, as at the next block.</summary>
+        internal static void ForgetForTests() { lock (CacheLock) { _cached = null; _reading = null; } }
+
+        /// <summary>Test hook: runs between the operators' read and the state's, where a block may be applied.</summary>
         internal static Action? AfterOperatorsReadForTests;
 
-        /// <summary>The figures as chain state holds them at the node's tip; the caller keeps the state still (<see cref="ComputeAsync"/>).</summary>
+        /// <summary>The figures as chain state holds them at the node's tip; the caller checks the state held still (<see cref="ComputeAsync"/>).</summary>
         internal static Figures Compute()
         {
             var tip = Globals.LastBlock?.Height ?? 0;

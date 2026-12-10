@@ -137,6 +137,57 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The figures are read once a tip, without the block lock, and served from that read: while the next block is
+        /// validated and applied the route still answers, with the tip's figures. They are the figures a direct computation
+        /// gives at that height.
+        /// </summary>
+        [Fact]
+        public async Task TheRouteAnswersWhileABlockIsApplied_WithTheFiguresOfItsTip()
+        {
+            Bond("xA"); Bond("xB");
+            Key("v1", "bb", 1, retired: false, holders: 5, threshold: 3);
+            Coin("t1:0", "bb", 77_000, VaultCoinStatus.Unspent);
+            Globals.LastBlock = new Block { Height = 2_000, Hash = $"fig-{Guid.NewGuid():N}" };
+            var reads = 0;
+            VerifiedXCore.Bitcoin.Services.SecurityFigures.AfterOperatorsReadForTests = () => reads++;
+            try
+            {
+                var first = JObject.Parse(await new VBTCController().GetSecurityFigures());
+                Assert.True(first["Success"]!.Value<bool>(), first.ToString());
+                var direct = JObject.FromObject(VerifiedXCore.Bitcoin.Services.SecurityFigures.Compute());
+                var served = (JObject)first["Figures"]!.DeepClone();
+                served.Remove("Operators"); direct.Remove("Operators");
+                Assert.True(JToken.DeepEquals(direct, served), $"route {served} direct {direct}");
+
+                await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();   // the next block is being applied
+                try
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    var during = JObject.Parse(await new VBTCController().GetSecurityFigures());
+                    Assert.True(during["Success"]!.Value<bool>(), during.ToString());
+                    Assert.True(watch.ElapsedMilliseconds < 2_000, $"{watch.ElapsedMilliseconds} ms");
+                    Assert.True(JToken.DeepEquals(first["Figures"], during["Figures"]));
+                }
+                finally
+                {
+                    BlockValidatorService.ValidateBlockSemaphore.Release();
+                }
+                Assert.Equal(1, reads);                                            // one read for the tip
+
+                Coin("t2:0", "bb", 3_000, VaultCoinStatus.Unspent);               // the next block landed
+                Globals.LastBlock = new Block { Height = 2_001, Hash = $"fig-{Guid.NewGuid():N}" };
+                var next = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
+                Assert.Equal(2, reads);
+                Assert.Equal(2_001, next["AsOfHeight"]!.Value<long>());
+                Assert.Equal(80_000, next["PublicVaultSats"]!.Value<long>());
+            }
+            finally
+            {
+                VerifiedXCore.Bitcoin.Services.SecurityFigures.AfterOperatorsReadForTests = null;
+            }
+        }
+
+        /// <summary>
         /// From SeatPopulationHeight the route also shows the seats: N, the reference and the ceremony stop, each seat's age,
         /// the join and leave queues in their order, suspended seats, the bonded stake outside P, how many of each key's holders
         /// are seats, and from SeatRolesHeight the vBTC.b ceiling and any excess over it.
