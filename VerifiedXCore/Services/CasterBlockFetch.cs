@@ -102,6 +102,8 @@ namespace VerifiedXCore.Services
                         continue; // not ready yet, refused or too large: retry
 
                     var block = JsonConvert.DeserializeObject<Block>(responseBody);
+                    // Served on to other casters from the round before it is staged: only the fields its height reads.
+                    BlockStaging.TrimCertificate(block);
                     if (block != null)
                         return block;
                 }
@@ -121,7 +123,9 @@ namespace VerifiedXCore.Services
                 var responseBody = await NodeHttp.GetForShortReplyAsync(baseUri + $"GetBlock/{blockHeight}", cancel, RequestTimeout, NodeHttp.MaxBlockAnswerBytes).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(responseBody) || responseBody == "0")
                     return null;
-                return JsonConvert.DeserializeObject<Block>(responseBody);
+                var block = JsonConvert.DeserializeObject<Block>(responseBody);
+                BlockStaging.TrimCertificate(block);
+                return block;
             }
             catch
             {

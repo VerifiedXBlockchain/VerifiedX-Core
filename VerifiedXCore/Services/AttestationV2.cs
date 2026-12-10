@@ -1,4 +1,5 @@
 using System.Text;
+using VerifiedXCore.Models;
 
 namespace VerifiedXCore.Services
 {
@@ -27,6 +28,13 @@ namespace VerifiedXCore.Services
     }
 
     /// <summary>
+    /// What a verifier knows of the block a V2 attestation must name (rule D spec 3.5): the chain at its height on this node,
+    /// the height, hash, producer, parent, time and committee field. A null <see cref="Time"/> is not compared: the election
+    /// probe holds no block time, and reads it from the texts.
+    /// </summary>
+    public sealed record AttestationV2Expected(string Chain, long Height, string Block, string Winner, string Prev, long? Time, string Committee);
+
+    /// <summary>
     /// The V2 block attestation: the exact bytes a caster signs from <see cref="Globals.SlashableMessageV2Height"/>, and the
     /// one way to read them back. Ten fields joined by nine '|', ASCII only, no whitespace:
     /// <c>VFX_ATTEST_V2|chain|height|block|winner|prev|time|committee|gaveup|digest</c>.
@@ -43,6 +51,11 @@ namespace VerifiedXCore.Services
         public const int MaxGaveUp = 4;
         /// <summary>The longest legal text is under 900 bytes; anything longer is not read.</summary>
         public const int MaxTextBytes = 1024;
+        /// <summary>
+        /// The most witnesses a certificate entry keeps beside its text: <see cref="MaxGaveUp"/> for each seat of the largest
+        /// committee (<see cref="CasterDiscoveryService.MaxCasters"/>), at least the MaxGaveUp × (n − 1) a release proof reads.
+        /// </summary>
+        public const int MaxProofWitnesses = MaxGaveUp * CasterDiscoveryService.MaxCasters;
         private const int FieldCount = 10;
         private const int MaxWinnerChars = 64;
         private const int MaxNetworkSuffixChars = 32;
@@ -84,6 +97,39 @@ namespace VerifiedXCore.Services
             fields = parsed;
             return true;
         }
+
+        /// <summary>
+        /// What a V2 attestation of <paramref name="block"/> must say, from this node's chain: its chain at the height, the
+        /// block's own fields and its committee field (<see cref="MembershipChain.TryCommitteeField"/>, read as block validation
+        /// reads it). Null when that committee cannot be judged here: nothing counts for the block then.
+        /// </summary>
+        public static AttestationV2Expected? ExpectedFor(Block block) =>
+            MembershipChain.TryCommitteeField(block, out var committee, parentHere: false)
+                ? new AttestationV2Expected(ConsensusMessageFormatter.ChainIdAt(block.Height), block.Height, ConsensusMessageFormatter.NormalizeHash(block.Hash),
+                    block.Validator ?? "", ConsensusMessageFormatter.NormalizeHash(block.PrevHash), block.Timestamp, committee)
+                : null;
+
+        /// <summary>
+        /// What a V2 attestation of the tip an election probe names must say (rule D spec 3.5). The probe carries the block's
+        /// header without its time or the record it carried, and the tip may not be on this node's chain: the time is read
+        /// from the texts, and the committee is the record this node holds for the height ('-' where the chain does not judge it).
+        /// </summary>
+        public static AttestationV2Expected ExpectedForProbe(Block header)
+        {
+            var before = MembershipChain.ChainBefore(header.Height);
+            var committee = before == null || before.Count == 0 ? None
+                : (CasterMembershipStore.GetForHeight(header.Height)?.RecordHash ?? before[^1].RecordHash).ToLowerInvariant();
+            return new AttestationV2Expected(ConsensusMessageFormatter.ChainIdAt(header.Height), header.Height, ConsensusMessageFormatter.NormalizeHash(header.Hash),
+                header.Validator ?? "", ConsensusMessageFormatter.NormalizeHash(header.PrevHash), null, committee);
+        }
+
+        /// <summary>
+        /// Whether <paramref name="t"/> names exactly the block <paramref name="e"/> describes: every field the verifier knows,
+        /// and no slashing digest (the digest slot holds '-' until it is defined).
+        /// </summary>
+        public static bool Names(AttestationV2Fields t, AttestationV2Expected e) =>
+            t.Chain == e.Chain && t.Height == e.Height && t.Block == e.Block && t.Winner == e.Winner && t.Prev == e.Prev
+            && (e.Time == null || t.Time == e.Time) && t.Committee == e.Committee && t.Digest == None;
 
         /// <summary>Why <paramref name="f"/> is outside the grammar, or null.</summary>
         private static string? FieldsRefusal(AttestationV2Fields f)

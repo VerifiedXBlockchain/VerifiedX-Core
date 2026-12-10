@@ -131,12 +131,13 @@ namespace VerifiedXCore.Services
         /// record the chain has in force before the block. Read as block validation reads it (inside <see cref="Judging"/>),
         /// never from a record this node merely holds. False when the block is not on this node's chain (its parent is not
         /// the block this node holds below it) or carries a record that cannot be judged yet: nothing is signed then, since
-        /// the records before the block depend on its parent.
+        /// the records before the block depend on its parent. A verifier (<paramref name="parentHere"/> false) reads the field
+        /// for a block whose parent it does not hold as it reads that block's attestors, from the chain it holds.
         /// </summary>
-        public static bool TryCommitteeField(Block block, out string field)
+        public static bool TryCommitteeField(Block block, out string field, bool parentHere = true)
         {
             field = AttestationV2.None;
-            if (block.Height > 0)
+            if (parentHere && block.Height > 0)
             {
                 var tip = Globals.LastBlock;
                 var parent = tip != null && tip.Height == block.Height - 1 ? tip : BlockchainData.GetBlockByHeight(block.Height - 1);

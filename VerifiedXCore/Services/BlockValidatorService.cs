@@ -756,6 +756,8 @@ namespace VerifiedXCore.Services
 
             await ValidateBlockSemaphore.WaitAsync();
             using var judging = MembershipChain.Judging(block); // committee reads in this validation: the chain's and this block's own
+            // Its certificate's entries carry only what a rule at its height reads, before anything judges or stores it.
+            ConsensusCertificateVerifier.KeepReadFields(block);
 
             long? committedHeight = null; // set once the block is written: from then on a failure leaves the state behind it
             Action? undoCarriedRecord = null; // set once the block's record replaces siblings, cleared once the block is taken

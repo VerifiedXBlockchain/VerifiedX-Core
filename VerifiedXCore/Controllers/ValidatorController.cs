@@ -621,7 +621,20 @@ namespace VerifiedXCore.Controllers
                 if (!IsCasterParticipantAddress(body.CasterAddress))
                     return Unauthorized();
 
-                var msg = ConsensusMessageFormatter.FormatAttestation(body.BlockHeight, body.BlockHash, body.WinnerAddress, body.PrevHash);
+                // From the V2 height the body carries the exact text signed. It must name this chain and the block the body
+                // names, and the signature must be over it; it is kept as it came. What only the block tells (its time and
+                // committee) is read by the collector that counts it (ConsensusCertificateVerifier.CountV2).
+                string? text = null;
+                if (ConsensusMessageFormatter.NamesTheChainAt(body.BlockHeight))
+                {
+                    if (!AttestationV2.TryParse(body.Text, out var named) || named!.Chain != ConsensusMessageFormatter.ChainIdAt(body.BlockHeight)
+                        || named.Height != body.BlockHeight || named.Block != ConsensusMessageFormatter.NormalizeHash(body.BlockHash)
+                        || named.Winner != body.WinnerAddress || named.Prev != ConsensusMessageFormatter.NormalizeHash(body.PrevHash))
+                        return BadRequest("the text is not an attestation of this block");
+                    text = body.Text;
+                }
+
+                var msg = text ?? ConsensusMessageFormatter.FormatAttestation(body.BlockHeight, body.BlockHash, body.WinnerAddress, body.PrevHash);
                 if (!SignatureService.VerifySignature(body.CasterAddress, msg, body.Signature))
                     return Unauthorized();
 
@@ -629,8 +642,12 @@ namespace VerifiedXCore.Controllers
                 {
                     CasterAddress = body.CasterAddress,
                     Signature = body.Signature,
-                    Timestamp = TimeUtil.GetTime()
+                    Timestamp = TimeUtil.GetTime(),
+                    Text = text,
+                    Proof = text == null ? null : body.Proof
                 };
+                // Witnesses are kept only beside a text naming blocks given up at the height, and only as many as may be read.
+                ConsensusCertificateVerifier.KeepReadFields(att, body.BlockHeight);
 
                 if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, body.BlockHash, att, out var err))
                     return Conflict(err);
