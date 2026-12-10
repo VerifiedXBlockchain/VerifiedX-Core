@@ -33,11 +33,15 @@ namespace VerifiedXCore.Tests
             SigningRecord.OnSynced(tip.Height);
         }
 
-        private static IDisposable V2From(long height)
+        private IDisposable FloorV2From(long height)
         {
             var prior = Globals.SlashableMessageV2Height;
             Globals.SlashableMessageV2Height = height;
             ConsensusMessageFormatter.UseGenesisForTests(new string('0', 64));
+            // V2 election texts name block hashes as a chain has them (the harness's are short words).
+            for (var h = H - 2; h <= H; h++) _hashes[h] = Sha($"block-{h}");
+            StallAt(H, 400);
+            VreeElection.ClearCachesForTests();
             return new Restore(() =>
             {
                 Globals.SlashableMessageV2Height = prior;
@@ -46,18 +50,11 @@ namespace VerifiedXCore.Tests
             });
         }
 
-        private sealed class Restore : IDisposable
-        {
-            private readonly Action _undo;
-            public Restore(Action undo) => _undo = undo;
-            public void Dispose() => _undo();
-        }
-
         /// <summary>Also the R-10 mutation "lazy count": counted at this request, the floor would cover the stall.</summary>
         [Fact]
         public void AnElectorThatRestartedBeforeTheStall_SignsARung_ItsFloorCountedAtTheSyncTransition()
         {
-            using var gate = V2From(1);
+            using var gate = FloorV2From(1);
             var stall = Globals.LastBlock;
             RestartedAndSyncedAt(H - 30);
             Globals.LastBlock = stall;                                                  // the chain went on, then stalled at H
@@ -71,7 +68,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void AnElectorWhoseFloorCoversTheStalledTip_SignsNoRung_FromTheV2Height_AndSignsBelowIt()
         {
-            using (V2From(1))
+            using (FloorV2From(1))
             {
                 var stall = Globals.LastBlock;
                 RestartedAndSyncedAt(H);
@@ -84,7 +81,7 @@ namespace VerifiedXCore.Tests
             }
 
             // The record takes effect below the V2 height: nothing changes there.
-            using (V2From(H + 2))
+            using (FloorV2From(H + 2))
             {
                 var stall = Globals.LastBlock;
                 RestartedAndSyncedAt(H);
