@@ -621,5 +621,91 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.SeatChangePointBlocks = priorEvery; }
         }
+
+        /// <summary>
+        /// The voter's double vote for epoch F + 2 burned at the block after checkpoint F + 3 and corrected at the next one,
+        /// which is checkpoint F + <paramref name="epochsAfterF"/>'s: the setup of the test above. Returns the correction's block.
+        /// </summary>
+        private async Task<long> AFinalityBurnCorrectedAtCheckpoint(long epochsAfterF)
+        {
+            await StartFinality(3);
+            await AdvanceThrough(At(F + 3));
+            Globals.SlashBurnHeight = At(F + 2);
+            Globals.FinalitySlashBurnHeight = At(F + 2);
+            Assert.True(await Take(Next(Sent(Signers[2], DoubleVote(_voter, F, F + 2)))));
+            var key = DoubleKey(_voter, F + 2);
+            var correctAt = Tip + 1;
+            Assert.Equal(At(F + epochsAfterF), correctAt);
+            Pin(new SlashCorrection(_voter.Address, key, correctAt, 5_000M));
+            Assert.True(await Take(Next()));
+            Assert.Equal(8_000M, StateData.GetSpecificAccountStateTrei(_voter.Address)!.Balance);
+            return correctAt;
+        }
+
+        /// <summary>
+        /// A correction forgives only an offence both of whose votes were signed below it. From the lift a surround whose
+        /// inner vote targets a checkpoint below the correction and whose outer vote targets the correction's own checkpoint
+        /// is evidence: recorded, and slashing the address again (the bond the first slash ended holds no stake, so nothing
+        /// burns). One with both targets below the correction is refused as corrected.
+        /// </summary>
+        [Fact]
+        public async Task AfterAFinalityCorrection_ASurroundWhoseOuterVoteIsAtOrAboveIt_IsEvidence_OneWhollyBelowIsNot()
+        {
+            var correctAt = await AFinalityBurnCorrectedAtCheckpoint(4);
+            var priorEvery = Globals.SeatChangePointBlocks;
+            try
+            {
+                // The first change point above the slash is the correction's block, which ejected the voter: the lift is the
+                // next block, and the seats the votes' links read (below it) still hold the voter.
+                Globals.SeatChangePointBlocks = correctAt - Globals.SeatPopulationHeight;
+                var seats = ValidatorSeats.SetInForceAt(correctAt)!;
+                DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(new SeatSetRow
+                {
+                    ChangePointHeight = correctAt, Members = seats.Members.Where(m => m != _voter.Address).ToList(),
+                });
+                Assert.Equal(Tip + 1, ValidatorBond.SlashLiftHeight(ValidatorBond.Row(_voter.Address)!));
+
+                var whollyBelow = SurroundVote(_voter, (F, F + 3), (F + 1, F + 2));
+                Assert.Contains("corrected", await Refusal(whollyBelow));
+                var straddling = SurroundVote(_voter, (F, F + 4), (F + 1, F + 2));
+                Assert.Null(await Refusal(straddling));
+
+                Assert.True(await Take(Next(Sent(Signers[2], straddling))));
+                var row = SlashingEvidence.Row(SurroundKey(_voter, F + 4, F + 2))!;
+                // The bond the first slash ended holds no stake: the offence is recorded and slashes the address, burning nothing.
+                Assert.Equal((Tip, 0M, (long?)null), (row.RecordedAtHeight, row.Burned, row.CorrectedAtHeight));
+                Assert.Equal(8_000M, StateData.GetSpecificAccountStateTrei(_voter.Address)!.Balance);
+                var bond = ValidatorBond.Row(_voter.Address)!;
+                Assert.Equal(((long?)Tip, (long?)correctAt), (bond.SlashedAtHeight, bond.CorrectedSlashes?.Single().CorrectedAtHeight));
+                Assert.Null(SlashDigest.MismatchWithEvidence());
+            }
+            finally { Globals.SeatChangePointBlocks = priorEvery; }
+        }
+
+        /// <summary>
+        /// The same for two election records for one epoch and rung: from the lift of a correction at c, a pair whose effective
+        /// heights straddle c is evidence and a pair wholly below c is refused as corrected.
+        /// </summary>
+        [Fact]
+        public async Task AfterACorrection_ElectionRecordsStraddlingIt_AreEvidence_RecordsWhollyBelowAreNot()
+        {
+            await StartTheChain(3);
+            await Advance(12);
+            var stall = Tip - 3;
+            ElectionsFrom(stall);
+            var culprit = Signers[1];
+            var correctAt = Tip - 1;
+            Bond(new ValidatorBondRow { Address = culprit.Address, BondedAtHeight = 1, FundedSinceHeight = 1, SlashedAtHeight = correctAt - 1, SlashCorrectedAtHeight = correctAt });
+            var priorEvery = Globals.SeatChangePointBlocks;
+            try
+            {
+                Globals.SeatChangePointBlocks = 0;
+                Assert.True(ValidatorBond.SlashLiftHeight(ValidatorBond.Row(culprit.Address)!) <= Tip + 1);
+                var a = Election(stall + 1, Epoch1, 0, "xC1", "xC2", "xC3");
+                Assert.Contains("corrected", await Refusal(TwoRecords(culprit, a, Election(correctAt - 1, Epoch1, 0, "xC1", "xC2", "xC4"))));
+                Assert.Null(await Refusal(TwoRecords(culprit, a, Election(correctAt, Epoch1, 0, "xC1", "xC2", "xC4"))));
+            }
+            finally { Globals.SeatChangePointBlocks = priorEvery; }
+        }
     }
 }

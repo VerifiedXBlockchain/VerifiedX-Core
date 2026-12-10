@@ -206,7 +206,12 @@ namespace VerifiedXCore.Services
         /// votes) the bond also holds where Finality.Countable took it (ValidatorBond.Holds on the row as it stands), so a vote
         /// that counted is never refused for its bond.
         /// </summary>
-        private sealed record Claim(string Key, long MessageHeight, long? BondHeightBeforeSeat, Func<bool> SignaturesHold, Func<(string? Refusal, long BondHeight)> Seat, string SeatKey, bool BondAsCounted = false);
+        /// <summary>
+        /// One offence as judged. MessageHeight is the lower of its two messages' heights (the window, the burn gate and the exit
+        /// read it); LatestHeight, when the two differ, the higher: a correction forgives only an offence both of whose messages
+        /// were signed below it, so it reads that one.
+        /// </summary>
+        private sealed record Claim(string Key, long MessageHeight, long? BondHeightBeforeSeat, Func<bool> SignaturesHold, Func<(string? Refusal, long BondHeight)> Seat, string SeatKey, bool BondAsCounted = false, long? LatestHeight = null);
 
         /// <summary>Test seam: called before each read of the membership chain or an election's epoch that a check makes.</summary>
         internal static Action? BeforeChainReadForTests;
@@ -282,7 +287,7 @@ namespace VerifiedXCore.Services
             // Slashed as the table is read: by a block below this one, or (the apply, so far) by this block's earlier evidence.
             if (Slashed(ValidatorBond.Row(signer, db))) return ($"{signer} is already slashed.", null, false);
             // A correction answered for everything the address signed below its block: none of it burns the address again.
-            if (ValidatorBond.ForgivenByCorrection(ValidatorBond.Row(signer, db), claim.MessageHeight, height, sameBlock))
+            if (ValidatorBond.ForgivenByCorrection(ValidatorBond.Row(signer, db), claim.LatestHeight ?? claim.MessageHeight, height, sameBlock))
                 return ($"{signer}'s slash was corrected at block {ValidatorBond.Row(signer, db)!.SlashCorrectedAtHeight}: nothing it signed below that block is evidence.", null, false);
             if (Row(claim.Key, db) is { } recorded && Counts(recorded)) return ($"Evidence of this offence by {signer} is already recorded.", null, false);
             // The cap bounds rows that burn nothing; it never shields a burn.
@@ -477,7 +482,7 @@ namespace VerifiedXCore.Services
                     var epoch = new[] { ra, rb }.Select(VreeElection.EpochOnChainUncached).FirstOrDefault(e => e != null && e.Electors.ContainsKey(signer));
                     return epoch == null ? ($"{signer} is not an elector of this chain's election for that epoch.", 0L) : (null, epoch.BondHeight);
                 },
-                ElectionSeatKey(key, ra, rb)));
+                ElectionSeatKey(key, ra, rb), LatestHeight: Math.Max(ra.EffectiveFromHeight, rb.EffectiveFromHeight)));
         }
 
         private static (CasterMembershipRecord Record, string Signature)? ElectionRecord(JToken? t)
@@ -558,7 +563,7 @@ namespace VerifiedXCore.Services
             return (null, new Claim(key, Math.Min(ha, hb), Math.Min(ha, hb),
                 () => SignatureService.VerifySignature(signer, sa.Text, sa.Signature) && SignatureService.VerifySignature(signer, sb.Text, sb.Signature),
                 () => (FinalityVoterRefusal(signer, va2, height, db) ?? FinalityVoterRefusal(signer, vb2, height, db), Math.Max(ha, hb)),
-                FinalitySeatKey(key, va2, vb2), BondAsCounted: true));
+                FinalitySeatKey(key, va2, vb2), BondAsCounted: true, LatestHeight: Math.Max(ha, hb)));
         }
 
         /// <summary>
