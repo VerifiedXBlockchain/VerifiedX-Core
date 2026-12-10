@@ -1341,6 +1341,13 @@ namespace VerifiedXCore
         public const long FinalitySlashBurnTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a key off the pair that has been due for a full <see cref="RekeyBudgetBlocks"/> without being
+        /// replaced no longer holds the stagger back: the pick moves on to the next key, and the first stays due
+        /// (BtcVaultKeys.SeatRooms.StaggerPick).
+        /// </summary>
+        public static long StaggerMoveOnHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long StaggerMoveOnTestnetHeight = long.MaxValue;
         /// From this height a seat that asked to leave migrates first (trust model of 3 December 2026, section 7): every
         /// current vault key it holds falls due with it counted as gone, it takes part in no new key, and its paced exit
         /// point is served only once it holds no share of a key not yet swept, or <see cref="ValidatorSeats.MigrateFirstMaxBlocks"/>

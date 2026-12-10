@@ -176,7 +176,7 @@ namespace VerifiedXCore.Tests
         public void OnlyTheThreeOwners_NameTheClaim_Silence_AndElectionMarkCollections()
         {
             var owners = new[] { "/Services/AttestationGuard.cs", "/Services/SigningRecord.cs", "/Services/CasterMembershipStore.cs" };
-            var named = new Regex(@"""rsrv_attestation_signed""|""rsrv_signing_record""|""rsrv_vree_signed""|SigningRecord\.COLLECTION_NAME|GetCollection<\s*(AttestationGuard\.)?SignedHeight\s*>|GetCollection<\s*(SigningRecord\.)?SilenceRow\s*>|GetCollection<\s*(CasterMembershipStore\.)?ElectionSignMark\s*>");
+            var named = new Regex(@"""rsrv_attestation_signed""|""rsrv_attestation_pruned""|""rsrv_signing_record""|""rsrv_vree_signed""|SigningRecord\.COLLECTION_NAME|GetCollection<\s*(AttestationGuard\.)?SignedHeight\s*>|GetCollection<\s*(AttestationGuard\.)?PrunedBelow\s*>|GetCollection<\s*(SigningRecord\.)?SilenceRow\s*>|GetCollection<\s*(CasterMembershipStore\.)?ElectionSignMark\s*>");
             var offenders = new List<string>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var file in Directory.EnumerateFiles(Path.Combine(RepoRoot(), "VerifiedXCore"), "*.cs", SearchOption.AllDirectories))

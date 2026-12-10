@@ -235,6 +235,39 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The ejected seats' removal (VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.EjectedForRemovalAt) needs a block above the ejection that carries a
+        /// valid V2 certificate, read back from the store when the ejection is 30 to 60 blocks under the tip. The real check
+        /// (VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.HasValidV2Certificate, no seam) gives a stored block at every one of those depths the answer
+        /// block validation gave it, and a stored certificate one attestation short is refused.
+        /// </summary>
+        [Fact]
+        public async Task AStoredBlock30To60Deep_KeepsTheV2CertificateAnswerBlockValidationGave()
+        {
+            await StartTheChain(3);
+            Globals.SlashableMessageV2Height = Tip + 1;
+            var certified = Fresh();
+            Certify(certified, Entry.Valid);
+            Assert.True(await Take(certified));
+            for (var depth = 1; depth <= 2 * VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.EjectionRemovalDepth; depth++)
+            {
+                // One second after the block before it (Fresh spaces blocks made at one height, and would run ahead of the clock here).
+                var next = NextBlock(null, null);
+                next.Timestamp = Math.Max(next.Timestamp, Globals.LastBlock.Timestamp + 1);
+                next.Hash = next.GetBlockHash();
+                next.ValidatorSignature = SignatureService.CreateSignature(next.Hash, Producer.Key, Producer.Pub);
+                Certify(next, Entry.Valid);
+                Assert.True(await Take(next), $"block {depth} above");
+                Assert.Equal(certified.Height + depth, Tip);
+                if (depth < VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.EjectionRemovalDepth) continue;
+                var stored = BlockchainData.GetBlockByHeight(certified.Height);
+                Assert.True(stored != null && VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.HasValidV2Certificate(stored), $"{depth} deep");
+            }
+            var short1 = BlockchainData.GetBlockByHeight(certified.Height)!;
+            short1.ConsensusCertificate!.Attestations.RemoveAt(0);
+            Assert.False(VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.HasValidV2Certificate(short1));
+        }
+
         /// <summary>The route refuses an entry whose text it can read as wrong without the block, and keeps the rest exactly as signed.</summary>
         [Fact]
         public async Task AtTheV2Height_TheSubmitRouteKeepsTheTextAsSigned_AndRefusesOneThatIsNotOfTheBlock()
