@@ -484,6 +484,151 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A silence write that fails before the record holds it: this process refuses through the same heights (and only those)
+        /// while the write keeps failing, the text is not remembered, so each sighting tries again without a second alarm, and
+        /// the first sighting after storage recovers writes the silence; only then is the text remembered.
+        /// </summary>
+        [Fact]
+        public async Task AFailedOwnKeySilenceWrite_KeepsTheNodeRefusingThroughItsScope_AndTheNextSightingWritesIt()
+        {
+            var writes = 0;
+            try
+            {
+                await StartTheChain(3);
+                await Advance(3);
+                var own = _members[0];
+                SignOwnKeyAs(own);
+                var h = Tip + 1;
+                var text = Att(own, Text(h, 7, 1_000));
+
+                SigningRecord.BeforeWriteForTests = _ => { writes++; throw new IOException("disk full"); };
+                Assert.True(ConsensusAttestationStore.TryAdd(h, own.Address, Hash(7), text, out _));
+                Assert.Equal(1, writes);
+                Assert.Equal(0, StoredSilence()?.AlarmThrough ?? 0);
+                Assert.Contains("own-key alarm", SigningRecord.Refusal(h));
+                Assert.Contains("held in this process", SigningRecord.Refusal(h + SigningRecord.RestartFloorBlocks));
+                Assert.Null(SigningRecord.Refusal(h + SigningRecord.RestartFloorBlocks + 1));
+                Assert.Equal(h + SigningRecord.RestartFloorBlocks, SigningRecord.SilencedThrough());
+                Assert.Null(AttestationGuard.SignFor(Next(), out var why));
+                Assert.Contains("own-key alarm", why);
+                Assert.Equal(1, Raised);
+                Assert.Equal(-1, (long)Alarm()["LastSilencedThrough"]!);
+
+                // Still failing: the next sighting tries the write again and raises no second alarm.
+                EvidenceWatcher.SawPolled(h, text);
+                Assert.Equal(2, writes);
+                Assert.Equal(1, Raised);
+                Assert.Contains("held in this process", SigningRecord.Refusal(h));
+
+                // Storage recovers: the next sighting writes the silence, through the same heights, in the same epoch.
+                SigningRecord.BeforeWriteForTests = _ => writes++;
+                EvidenceWatcher.SawPolled(h, text);
+                Assert.Equal(3, writes);
+                var row = StoredSilence()!;
+                Assert.Equal((h + SigningRecord.RestartFloorBlocks, ChainEpochs.EpochAt(Globals.ChainEpochList, h)), (row.AlarmThrough, row.AlarmEpoch));
+                Assert.Contains("own-key alarm", SigningRecord.Refusal(h + SigningRecord.RestartFloorBlocks));
+                Assert.DoesNotContain("held in this process", SigningRecord.Refusal(h + SigningRecord.RestartFloorBlocks));
+                Assert.Equal(1, Raised);
+                Assert.Equal(h + SigningRecord.RestartFloorBlocks, (long)Alarm()["LastSilencedThrough"]!);
+
+                // Remembered now: a further sighting writes nothing.
+                EvidenceWatcher.SawPolled(h, text);
+                Assert.Equal(3, writes);
+            }
+            finally
+            {
+                SigningRecord.BeforeWriteForTests = null;
+                ForgetOwnKey();
+            }
+        }
+
+        /// <summary>
+        /// The alarm is on disk once raised: the last flush comes after its row is written, and a reopened config database holds
+        /// it. A flush that fails is reported on the snapshot (Unsaved) and the alarm is still read from this process; the next
+        /// snapshot after storage recovers writes it again.
+        /// </summary>
+        [Fact]
+        public async Task TheOwnKeyAlarmIsOnDiskWhenRaised_AndAFailedFlushIsReportedAndWrittenAgain()
+        {
+            try
+            {
+                await StartTheChain(3);
+                await Advance(3);
+                var own = _members[0];
+                SignOwnKeyAs(own);
+                OwnKeyAlarm.AlarmRow? Stored() => DbContext.DB_Config.GetCollection<OwnKeyAlarm.AlarmRow>(OwnKeyAlarm.Collection).FindById(1);
+
+                var h = Tip + 1;
+                long? raisedAtLastFlush = null;
+                SigningRecord.DurableForTests = () => { raisedAtLastFlush = Stored()?.Raised; DbContext.DB_Config.Checkpoint(); return true; };
+                Assert.True(ConsensusAttestationStore.TryAdd(h, own.Address, Hash(7), Att(own, Text(h, 7, 1_000)), out _));
+                Assert.Equal(1, raisedAtLastFlush);
+                SigningRecord.DurableForTests = null;
+
+                var path = GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_CONFIG;
+                DbContext.DB_Config.Dispose();
+                DbContext.DB_Config = new LiteDB.LiteDatabase(new LiteDB.ConnectionString { Filename = path, Connection = LiteDB.ConnectionType.Direct, ReadOnly = false });
+                var row = Stored()!;
+                Assert.Equal((1L, "attestation", h, h + SigningRecord.RestartFloorBlocks), (row.Raised, row.LastKind, row.LastHeight, row.LastSilencedThrough));
+                Assert.False((bool)Alarm()["Unsaved"]!);
+
+                // A flush that fails after the silence is written: reported, and the alarm still reads from this process.
+                var flushes = 0;
+                SigningRecord.DurableForTests = () => ++flushes == 1;
+                Assert.True(ConsensusAttestationStore.TryAdd(h + 1, own.Address, Hash(8), Att(own, Text(h + 1, 8, 1_001)), out _));
+                Assert.Equal(2, flushes);
+                Assert.Equal(h + 1 + SigningRecord.RestartFloorBlocks, StoredSilence()!.AlarmThrough);
+                var alarm = Alarm();
+                Assert.True((bool)alarm["Unsaved"]!);
+                Assert.Equal(h + 1, (long)alarm["LastHeight"]!);
+
+                // Storage recovers: the next snapshot writes it.
+                SigningRecord.DurableForTests = null;
+                alarm = Alarm();
+                Assert.False((bool)alarm["Unsaved"]!);
+                Assert.Equal(h + 1, Stored()!.LastHeight);
+            }
+            finally
+            {
+                SigningRecord.DurableForTests = null;
+                ForgetOwnKey();
+            }
+        }
+
+        /// <summary>
+        /// Finality votes too are never kept as evidence against this node's own key: its double vote makes no pair, while the
+        /// same two texts make one once the key is not this node's.
+        /// </summary>
+        [Fact]
+        public async Task AnOwnKeyFinalityDoubleVote_IsNeverKeptAsEvidence()
+        {
+            var priorValidator = Globals.ValidatorAddress;
+            try
+            {
+                await StartFinality(4);
+                await AdvanceThrough(At(F + 4));
+                FinalityVote Parsed(string text) { Assert.True(FinalityVote.TryParse(text, out var v, out var e), e); return v!; }
+                string Sig(string text) => SignatureService.CreateSignature(text, _voter.Key, _voter.Pub);
+                var (a, b) = (FinalityText(_voter, F, F + 4, fork: 0), FinalityText(_voter, F, F + 4, fork: 1));
+
+                Globals.ValidatorAddress = _voter.Address;
+                EvidenceWatcher.SawFinalityVote(Parsed(a), Sig(a));
+                EvidenceWatcher.SawFinalityVote(Parsed(b), Sig(b));
+                Assert.Empty(EvidenceWatcher.HeldPairs());
+
+                Globals.ValidatorAddress = Signers[0].Address;
+                var c = FinalityText(_voter, F, F + 4, fork: 2);
+                EvidenceWatcher.SawFinalityVote(Parsed(c), Sig(c));
+                Assert.Equal(DoubleKey(_voter, F + 4), Assert.Single(EvidenceWatcher.HeldPairs()).Key);
+            }
+            finally
+            {
+                Globals.ValidatorAddress = priorValidator;
+                ForgetOwnKey();
+            }
+        }
+
         private static async Task<(HttpStatusCode Status, string Body)> SendOperator<TStartup>(string path, string from = "127.0.0.1", bool withToken = true) where TStartup : class
         {
             using var server = new TestServer(new WebHostBuilder().UseStartup<TStartup>());

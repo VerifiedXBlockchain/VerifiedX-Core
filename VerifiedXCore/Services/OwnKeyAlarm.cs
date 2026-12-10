@@ -52,8 +52,10 @@ namespace VerifiedXCore.Services
 
         private static readonly object Mut = new();
         private static readonly Dictionary<string, long> Seen = new(StringComparer.Ordinal);
-        /// <summary>The row when the config database is not open.</summary>
+        /// <summary>The row as last saved: read when the config database is not open, or while the row is not on disk.</summary>
         private static AlarmRow _memoryRow = new();
+        /// <summary>The last save did not reach disk: the row in memory is the alarm, and the next save or snapshot writes it again.</summary>
+        private static bool _unsaved;
 
         private static long Tip => Globals.LastBlock?.Height ?? 0;
 
@@ -153,31 +155,41 @@ namespace VerifiedXCore.Services
         /// The silence through <paramref name="through"/> in <paramref name="height"/>'s chain epoch first, then the alarm: the
         /// error log and the count. Nothing when the silence already covers it or the missing-record wait is still to be
         /// counted (then the text is judged again later); only the caster log when an alarm waits and its silence was in force.
+        /// A silence that could not be written is held in this process (<see cref="SigningRecord.Extend"/>) and the text is not
+        /// remembered, so its next sighting writes the silence again; each failure is logged as an error.
         /// </summary>
         private static void Raise(string seen, string kind, long height, long through, string what)
         {
             var reason = $"own-key alarm: this node's key signed an {kind} text its signing record lacks ({what})";
             var extension = SigningRecord.Extend(through, ChainEpochs.EpochAt(Globals.ChainEpochList, height), reason);
             if (extension.Outcome == SigningRecord.ExtendOutcome.RecordPending) return;
-            Remember(seen, height);
+            var written = extension.Outcome != SigningRecord.ExtendOutcome.Unwritable;
+            if (written) Remember(seen, height);
             if (extension.Outcome == SigningRecord.ExtendOutcome.AlreadyCovered) return;
-            var silenced = extension.Outcome == SigningRecord.ExtendOutcome.Unwritable ? -1 : extension.Through;
+            var silenced = written ? extension.Through : -1;
             lock (Mut)
             {
                 var row = ReadUnsafe();
-                if (silenced >= 0 && extension.AlarmWasInForce && row.Raised > row.Acknowledged)
+                if (extension.AlarmWasInForce && row.Raised > row.Acknowledged)
                 {
                     // The waiting alarm's cause again: its silence grows, and no second alarm is raised.
                     row.LastHeight = height;
                     row.LastWhat = what;
                     row.LastSilencedThrough = silenced;
                     SaveUnsafe(row);
-                    CasterLogUtility.Log($"OWN-KEY ALARM (still waiting): this node's key signed an {kind} text its signing record lacks ({what}); nothing slashable is signed through height {silenced}.", "CERT");
+                    if (written)
+                        CasterLogUtility.Log($"OWN-KEY ALARM (still waiting): this node's key signed an {kind} text its signing record lacks ({what}); nothing slashable is signed through height {silenced}.", "CERT");
+                    else
+                    {
+                        var still = $"OWN-KEY ALARM (still waiting): this node's key signed an {kind} text its signing record lacks ({what}). The silence through height {through} could not be written to the signing record: this process signs nothing slashable through it and writes it again at the text's next sighting.";
+                        ErrorLogUtility.LogError(still, "OwnKeyAlarm.Raise()");
+                        CasterLogUtility.Log(still, "CERT");
+                    }
                     return;
                 }
             }
             var message = silenced < 0
-                ? $"OWN-KEY ALARM: this node's key {Globals.ValidatorAddress} signed an {kind} text its signing record lacks ({what}). The silence through height {through} could not be written to the signing record. Stop this node and find the other copy of its key or disk."
+                ? $"OWN-KEY ALARM: this node's key {Globals.ValidatorAddress} signed an {kind} text its signing record lacks ({what}). The silence through height {through} could not be written to the signing record: this process signs nothing slashable through it and writes it again at the text's next sighting, but a restart forgets it. Stop this node and find the other copy of its key or disk."
                 : $"OWN-KEY ALARM: this node's key {Globals.ValidatorAddress} signed an {kind} text its signing record lacks ({what}). Another copy of this key or of an older disk may be signing. Nothing slashable is signed through height {silenced}. Find the other copy, then acknowledge with AcknowledgeOwnKeyAlarm; acknowledging does not shorten the silence.";
             ErrorLogUtility.LogError(message, "OwnKeyAlarm.Raise()");
             CasterLogUtility.Log(message, "CERT");
@@ -218,14 +230,24 @@ namespace VerifiedXCore.Services
             return (true, message);
         }
 
-        /// <summary>The alarm as the operator sees it on GetConsensusState.</summary>
+        /// <summary>
+        /// The alarm as the operator sees it on GetConsensusState. A row whose last save did not reach disk is written again
+        /// first; <c>Unsaved</c> says it still is not.
+        /// </summary>
         public static object Snapshot()
         {
             AlarmRow row;
-            lock (Mut) row = ReadUnsafe();
+            bool unsaved;
+            lock (Mut)
+            {
+                if (_unsaved) SaveUnsafe(Copy(_memoryRow));
+                row = ReadUnsafe();
+                unsaved = _unsaved;
+            }
             return new
             {
                 Waiting = row.Raised > row.Acknowledged,
+                Unsaved = unsaved,
                 row.Raised,
                 row.Acknowledged,
                 row.LastKind,
@@ -242,6 +264,7 @@ namespace VerifiedXCore.Services
 
         private static AlarmRow ReadUnsafe()
         {
+            if (_unsaved) return Copy(_memoryRow);
             try
             {
                 if (Rows() is { } rows) return rows.FindById(1) ?? new AlarmRow();
@@ -250,11 +273,28 @@ namespace VerifiedXCore.Services
             return Copy(_memoryRow);
         }
 
+        /// <summary>
+        /// Writes the row and puts it on disk (<see cref="SigningRecord.Durable"/>) before it counts as saved, so a crash cannot
+        /// leave the silence without the alarm that explains it. A write or flush that fails is logged as an error and the row
+        /// is kept in memory, written again at the next save or snapshot.
+        /// </summary>
         private static void SaveUnsafe(AlarmRow row)
         {
             _memoryRow = Copy(row);
-            try { Rows()?.Upsert(row); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"The own-key alarm could not be written: {ex.Message}", "OwnKeyAlarm.SaveUnsafe()"); }
+            try
+            {
+                if (Rows() is { } rows)
+                {
+                    rows.Upsert(row);
+                    if (!SigningRecord.Durable()) throw new IOException("the config database could not be flushed");
+                }
+                _unsaved = false;
+            }
+            catch (Exception ex)
+            {
+                _unsaved = true;
+                ErrorLogUtility.LogError($"OWN-KEY ALARM: the alarm (raised {row.Raised}, acknowledged {row.Acknowledged}, last {row.LastKind} at {row.LastHeight}) could not be written to disk: {ex.Message}. It is held in this process and written again at the next alarm or GetConsensusState; a restart before then loses it, while the signing record's silence stays.", "OwnKeyAlarm.SaveUnsafe()");
+            }
         }
 
         private static AlarmRow Copy(AlarmRow r) => new()
@@ -276,6 +316,7 @@ namespace VerifiedXCore.Services
             {
                 Seen.Clear();
                 _memoryRow = new AlarmRow();
+                _unsaved = false;
                 try { Rows()?.DeleteAll(); } catch { }
             }
         }

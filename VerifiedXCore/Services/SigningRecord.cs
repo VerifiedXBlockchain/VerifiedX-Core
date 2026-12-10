@@ -124,6 +124,14 @@ namespace VerifiedXCore.Services
         private static long _floorThrough;
         /// <summary>The chain epoch in force at the count tip: a height of a later epoch is outside the floor.</summary>
         private static long _floorEpoch;
+        /// <summary>
+        /// The own-key alarm's silence held in this process (<see cref="Extend"/>): set before its write and kept until a write
+        /// that covers it is on disk, so a write that fails leaves the node refusing through the same heights and epoch scope
+        /// in this process. A restart forgets it; the alarm writes it again at the text's next sighting.
+        /// </summary>
+        private static HeldAlarm? _alarmInProcess;
+
+        private sealed record HeldAlarm(long Through, long Epoch, string Reason);
 
         /// <summary>
         /// Production start-up (StartupService.StartupDatabase), once the databases are open: takes the one-writer lock
@@ -259,11 +267,12 @@ namespace VerifiedXCore.Services
                 _noRecordAtStart = false;
             }
 
-            if (row == null) return null;
-            if (height <= row.SilencedThrough && !(textNamesEpoch && row.CountedInEpoch is { } epoch && LaterEpoch(height, epoch)))
+            if (row != null && height <= row.SilencedThrough && !(textNamesEpoch && row.CountedInEpoch is { } epoch && LaterEpoch(height, epoch)))
                 return $"silenced through height {row.SilencedThrough}: {row.Reason}";
-            return height <= row.AlarmThrough && !(textNamesEpoch && LaterEpoch(height, row.AlarmEpoch))
-                ? $"silenced through height {row.AlarmThrough}: {row.AlarmReason}"
+            if (row != null && height <= row.AlarmThrough && !(textNamesEpoch && LaterEpoch(height, row.AlarmEpoch)))
+                return $"silenced through height {row.AlarmThrough}: {row.AlarmReason}";
+            return _alarmInProcess is { } held && height <= held.Through && !(textNamesEpoch && LaterEpoch(height, held.Epoch))
+                ? $"silenced through height {held.Through} (held in this process until the signing record is written): {held.Reason}"
                 : null;
         }
 
@@ -286,6 +295,7 @@ namespace VerifiedXCore.Services
                 var next = tip + 1;
                 var through = row != null && !(row.CountedInEpoch is { } epoch && LaterEpoch(next, epoch)) ? row.SilencedThrough : 0;
                 if (row != null && !LaterEpoch(next, row.AlarmEpoch)) through = Math.Max(through, row.AlarmThrough);
+                if (_alarmInProcess is { } held && !LaterEpoch(next, held.Epoch)) through = Math.Max(through, held.Through);
                 CountFloorUnsafe(tip);
                 if (_floorPending)
                 {
@@ -354,7 +364,8 @@ namespace VerifiedXCore.Services
         /// and while it is in force a later text's epoch is added to it. Nothing is written when a silence in force already
         /// covers <paramref name="through"/> in that epoch, or while the missing-record wait is still to be counted (that
         /// record is known to be incomplete, and its silence covers the whole window once counted). The operator's clear
-        /// keeps <see cref="Silence"/>.
+        /// keeps <see cref="Silence"/>. The silence is held in this process before it is written and until a write covering
+        /// it is on disk; while one is held nothing counts as already covered, so the next call writes it with its own.
         /// </summary>
         public static Extension Extend(long through, long epoch, string reason)
         {
@@ -362,33 +373,62 @@ namespace VerifiedXCore.Services
             {
                 var tip = Globals.LastBlock?.Height ?? -1;
                 _ = RecordRefusalUnsafe(tip + 1, textNamesEpoch: false);   // counts the missing-record wait once synced, as signing would
-                if (!TryRead(out var row)) return new Extension(ExtendOutcome.Unwritable, -1, false);
-                var inForce = row != null && row.AlarmThrough > tip;
+                // Only a held silence still above the tip is carried, as only a stored one in force is.
+                var held = _alarmInProcess is { } h && h.Through > tip ? h : null;
+                if (!TryRead(out var row))
+                {
+                    HoldAlarmUnsafe(held, through, epoch, reason);
+                    ErrorLogUtility.LogError($"SIGNING-RECORD: the own-key alarm's silence through height {through} could not be written (the record cannot be read); this process signs nothing slashable through it until it is written.", "SigningRecord.Extend");
+                    return new Extension(ExtendOutcome.Unwritable, -1, held != null);
+                }
+                var storedInForce = row != null && row.AlarmThrough > tip;
+                var inForce = storedInForce || held != null;
                 if (_noRecordAtStart || row?.PendingNoRecord == true) return new Extension(ExtendOutcome.RecordPending, row?.SilencedThrough ?? 0, inForce);
-                if (row != null && row.SilencedThrough >= through && (row.CountedInEpoch is not { } counted || counted >= epoch))
-                    return new Extension(ExtendOutcome.AlreadyCovered, row.SilencedThrough, inForce);
-                if (inForce && row!.AlarmThrough >= through && row.AlarmEpoch >= epoch)
-                    return new Extension(ExtendOutcome.AlreadyCovered, row.AlarmThrough, inForce);
+                if (held == null)
+                {
+                    if (row != null && row.SilencedThrough >= through && (row.CountedInEpoch is not { } counted || counted >= epoch))
+                        return new Extension(ExtendOutcome.AlreadyCovered, row.SilencedThrough, inForce);
+                    if (storedInForce && row!.AlarmThrough >= through && row.AlarmEpoch >= epoch)
+                        return new Extension(ExtendOutcome.AlreadyCovered, row.AlarmThrough, inForce);
+                }
+                // Held before the write: signing refuses these heights whatever the write does.
+                var asked = HoldAlarmUnsafe(held, through, epoch, reason);
                 var next = new SilenceRow
                 {
                     Id = 1, SilencedThrough = row?.SilencedThrough ?? 0, Reason = row?.Reason ?? "", SetAtUnix = row?.SetAtUnix ?? 0,
                     PendingNoRecord = false, CountedInEpoch = row?.CountedInEpoch,
-                    AlarmThrough = inForce ? Math.Max(row!.AlarmThrough, through) : through,
-                    AlarmEpoch = inForce ? Math.Max(row!.AlarmEpoch, epoch) : epoch,
+                    AlarmThrough = storedInForce ? Math.Max(row!.AlarmThrough, asked.Through) : asked.Through,
+                    AlarmEpoch = storedInForce ? Math.Max(row!.AlarmEpoch, asked.Epoch) : asked.Epoch,
                     AlarmReason = reason,
                 };
-                return WriteUnsafe(next, next.AlarmThrough, reason) == null
-                    ? new Extension(ExtendOutcome.Unwritable, -1, inForce)
-                    : new Extension(ExtendOutcome.Extended, next.AlarmThrough, inForce);
+                if (WriteUnsafe(next, next.AlarmThrough, reason) == null)
+                {
+                    ErrorLogUtility.LogError($"SIGNING-RECORD: the own-key alarm's silence through height {asked.Through} could not be written; this process signs nothing slashable through it until it is written.", "SigningRecord.Extend");
+                    return new Extension(ExtendOutcome.Unwritable, -1, inForce);
+                }
+                _alarmInProcess = null;   // on disk now: the record holds it
+                return new Extension(ExtendOutcome.Extended, next.AlarmThrough, inForce);
             }
         }
 
-        /// <summary>The height silenced through (the stored silence or the alarm's, whichever reaches higher), 0 when none.</summary>
+        /// <summary>Holds the alarm's silence through <paramref name="through"/> in <paramref name="epoch"/> in this process, with <paramref name="held"/>'s.</summary>
+        private static HeldAlarm HoldAlarmUnsafe(HeldAlarm? held, long through, long epoch, string reason)
+        {
+            var next = new HeldAlarm(Math.Max(held?.Through ?? 0, through), Math.Max(held?.Epoch ?? 0, epoch), reason);
+            _alarmInProcess = next;
+            return next;
+        }
+
+        /// <summary>
+        /// The height silenced through (the stored silence, the alarm's or the alarm's held in this process, whichever reaches
+        /// higher), 0 when none.
+        /// </summary>
         public static long SilencedThrough()
         {
             lock (Mut)
             {
-                return TryRead(out var row) && row != null ? Math.Max(row.SilencedThrough, row.AlarmThrough) : 0;
+                var stored = TryRead(out var row) && row != null ? Math.Max(row.SilencedThrough, row.AlarmThrough) : 0;
+                return Math.Max(stored, _alarmInProcess?.Through ?? 0);
             }
         }
 
@@ -424,10 +464,15 @@ namespace VerifiedXCore.Services
                 {
                     var col = Collection();
                     if (col == null) return null;
+                    BeforeWriteForTests?.Invoke(row);
                     col.Upsert(row);
                     if (!Durable()) return null;
                 }
-                catch { return null; }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"SIGNING-RECORD: the signing record could not be written ({ex.Message}); nothing is signed over the write.", "SigningRecord.WriteUnsafe");
+                    return null;
+                }
             }
             if (through > 0)
                 CasterLogUtility.Log($"SIGNING-RECORD: nothing slashable is signed through height {through} ({reason}).", "CERT");
@@ -462,6 +507,9 @@ namespace VerifiedXCore.Services
         /// <summary>Tests: what a flush returns (null: the real checkpoint).</summary>
         internal static Func<bool>? DurableForTests;
 
+        /// <summary>Test seam: runs with the row just before it is written to the database; a throw stands for a write that fails.</summary>
+        internal static Action<SilenceRow>? BeforeWriteForTests;
+
         /// <summary>Test hook: no silence, no lock, record present.</summary>
         internal static void ResetForTests()
         {
@@ -472,6 +520,7 @@ namespace VerifiedXCore.Services
                 _anotherWriter = false;
                 _noRecordAtStart = false;
                 _memoryRow = null;
+                _alarmInProcess = null;
                 ResetFloorUnsafe();
                 try { Collection()?.DeleteAll(); } catch { }
             }
@@ -480,7 +529,7 @@ namespace VerifiedXCore.Services
         /// <summary>Test hook: keep the silence in memory (true) or in the config database, as production does (false).</summary>
         internal static void UseMemoryForTests(bool memory)
         {
-            lock (Mut) { _memory = memory; _memoryRow = null; if (memory) { _noRecordAtStart = false; _anotherWriter = false; ResetFloorUnsafe(); } }
+            lock (Mut) { _memory = memory; _memoryRow = null; _alarmInProcess = null; if (memory) { _noRecordAtStart = false; _anotherWriter = false; ResetFloorUnsafe(); } }
         }
 
         private static void ResetFloorUnsafe()
