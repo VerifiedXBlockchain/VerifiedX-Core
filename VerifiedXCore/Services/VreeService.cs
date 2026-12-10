@@ -311,6 +311,7 @@ namespace VerifiedXCore.Services
                 HoldActive = VreeElection.HoldActive(recent, view.TipHeight, Globals.LastBlock?.Timestamp ?? 0, now, VreeElection.BlockAt),
                 RatifiedHold = VreeElection.WithinRatifiedHold(head, view.Epoch.EpochHash, now),
                 Down = fresh && survey!.Down != null ? survey.Down : new HashSet<string>(StringComparer.Ordinal),
+                FinalityCensored = Finality.CommitteeCensorsVotes(view.TipHeight) != null,
             };
         }
 
@@ -678,6 +679,10 @@ namespace VerifiedXCore.Services
             // committee it elected is not the other side: two thirds of the electorate signed, and it needs a third of them.
             var elected = VreeElection.UnderHolds(CasterMembershipStore.GetCurrent(), CasterMembershipStore.GetBySeq) is { } current && VreeElection.IsElectionRecord(current) && current.Casters.Any(c => c.Address == probe.Prober);
             if (!elected && TimeUtil.GetTime() - _lastSignedUnix < VreeElection.RatifiedHoldSeconds) return No("signed an election within the hold");
+
+            // A committee that keeps finality votes out of its blocks loses this validator: with two thirds holding the proof
+            // it stands down, the chain stalls, and the electors replace it (rule 3).
+            if (Finality.CommitteeCensorsVotes(tip.Height) is { } censoring) return No($"finality: {censoring}");
 
             var mine = _myAck;
             if (mine == null || mine.Height != probe.Height || mine.Hash != probe.Hash || mine.Address != self)
