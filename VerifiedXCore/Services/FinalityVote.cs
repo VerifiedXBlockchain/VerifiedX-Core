@@ -221,12 +221,16 @@ namespace VerifiedXCore.Services
         public static List<Received> Held(string voter, long targetEpoch) =>
             Votes.TryGetValue((voter, targetEpoch), out var l) ? l.ToList() : new List<Received>();
 
+        private static long _prunedAtEpoch = -1;
+
+        /// <summary>Drops the votes older than the epochs kept: once an epoch, not on every vote received.</summary>
         private static void Prune(long currentEpoch)
         {
+            if (Interlocked.Exchange(ref _prunedAtEpoch, currentEpoch) == currentEpoch) return;
             foreach (var key in Votes.Keys.Where(k => k.Target < currentEpoch - Globals.FinalityVoteKeepEpochs).ToList())
                 Votes.TryRemove(key, out _);
         }
 
-        internal static void ResetForTests() => Votes.Clear();
+        internal static void ResetForTests() { Votes.Clear(); Interlocked.Exchange(ref _prunedAtEpoch, -1); }
     }
 }

@@ -167,5 +167,15 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = new Block { Height = 999 };
             Assert.Contains("not taken", FinalityVotePool.Receive(Signed(Vote(18, 19)).Text, Signed(Vote(18, 19)).Signature));
         }
+
+        [Fact]
+        public void ThePool_DropsVotesOlderThanTheEpochsKept_OnceTheEpochMovesOn()
+        {
+            Assert.Null(FinalityVotePool.Receive(Signed(Vote(17, 18)).Text, Signed(Vote(17, 18)).Signature)); // epoch 24 now: 18 is kept
+            Globals.LastBlock = new Block { Height = 1_260 };                                                   // epoch 25: 18 is not
+            Assert.Null(FinalityVotePool.Receive(Signed(Vote(23, 25)).Text, Signed(Vote(23, 25)).Signature));
+            Assert.Empty(FinalityVotePool.ForTarget(18));
+            Assert.Single(FinalityVotePool.ForTarget(25));
+        }
     }
 }
