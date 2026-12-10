@@ -1206,9 +1206,13 @@ namespace VerifiedXCore
         public static long PairMoveLastBlocks = 204_000L;
         /// <summary>
         /// Heights the record of what this node signed covers (Services.SigningRecord), and how long it signs nothing
-        /// slashable after the record is cleared or found missing: about two days. Node-local.
+        /// slashable after the record is cleared or found missing: about two days. Also the evidence window
+        /// (SlashingEvidence.WindowBlocks), so it is a consensus value: one per network, set in ApplyNetworkHeights, never
+        /// read from node configuration.
         /// </summary>
-        public static long SigningRecordBlocks = 14_400L;
+        public static long SigningRecordBlocks = SigningRecordStandardBlocks;
+        /// <summary><see cref="SigningRecordBlocks"/> on mainnet and the live testnet.</summary>
+        public const long SigningRecordStandardBlocks = 14_400L;
 
         /// <summary>
         /// From this height the signing roles read the seats: Bitcoin report signers, cancellation voters, emergency
@@ -1243,6 +1247,32 @@ namespace VerifiedXCore
         public static long EvidenceRecordHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long EvidenceRecordTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height a certificate counts an attestation that names blocks its signer gave up on only with proof that
+        /// the signer was released from them. Equal to <see cref="SlashableMessageV2Height"/> by default; left unset only
+        /// to ship the V2 text without that proof. Never before <see cref="SlashableMessageV2Height"/>.
+        /// </summary>
+        public static long ReleaseProofHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long ReleaseProofTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height recorded evidence of a conflicting block attestation burns the signer's bond and ejects the
+        /// address, and a bond still locked here waits out the evidence window before it is freed. Never before
+        /// <see cref="EvidenceRecordHeight"/>.
+        /// </summary>
+        public static long SlashBurnHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long SlashBurnTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height recorded evidence of a conflicting emergency election record burns and ejects as well. Never
+        /// before <see cref="SlashBurnHeight"/>.
+        /// </summary>
+        public static long ElectionSlashBurnHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long ElectionSlashBurnTestnetHeight = long.MaxValue;
 
         /// <summary>
         /// From this height the Base contract's validator list is the seats and a mint is signed in the V6 form. Set on a
@@ -1481,8 +1511,24 @@ namespace VerifiedXCore
         /// rule until H1 (<see cref="BitcoinAttestationRecordHeight"/>), so until then a peer on the previous major
         /// version is accepted; from H1 a node that has not upgraded cannot follow the chain and is refused.
         /// </summary>
-        public static int MinimumPeerMajorVersion(long height) =>
-            height >= Math.Min(BitcoinAttestationRecordHeight, ValidatorBondHeight) ? MajorVer : Math.Min(MajorVer, PriorMajorVer); // the bonds start one block before H1: the two releases part there
+        public static int MinimumPeerMajorVersion(long height)
+        {
+            var required = height >= Math.Min(BitcoinAttestationRecordHeight, ValidatorBondHeight) ? MajorVer : Math.Min(MajorVer, PriorMajorVer); // the bonds start one block before H1: the two releases part there
+            // Per network: a release that sets the V2 height on one network leaves another's gate as it was.
+            if (SlashableMessageV2MajorVer <= 0 || SlashableMessageV2Height == long.MaxValue) return required;
+            // Two builds of one major version would disagree on the V2 messages, so the release that sets
+            // SlashableMessageV2Height raises the major version: its peers are on it from that height, and on the one
+            // before it below that height, so the network can upgrade one node at a time.
+            return height >= SlashableMessageV2Height
+                ? Math.Max(required, SlashableMessageV2MajorVer)
+                : Math.Min(required, SlashableMessageV2MajorVer - 1);
+        }
+
+        /// <summary>
+        /// The major version of the release that sets <see cref="SlashableMessageV2Height"/> on a network: peers must run
+        /// it from that height (<see cref="MinimumPeerMajorVersion"/>). 0 until that release; set with the height.
+        /// </summary>
+        public static int SlashableMessageV2MajorVer = 0;
 
         /// <summary>
         /// Where this chain's view of Bitcoin starts on mainnet (plan section 8.1). Height of the LAST of the twelve
