@@ -133,8 +133,11 @@ namespace VerifiedXCore.Services
             var final = Checkpoints(db).Find(x => x.Final && x.Epoch <= sourceEpoch).OrderByDescending(x => x.Epoch).FirstOrDefault();
             if (final == null) return new List<string>();
             var members = ValidatorSeats.SetInForceAt(FinalityVote.HeightOf(final.Epoch), db)?.Members ?? new List<string>();
-            // Less every member that is suspended (for a finality outage or for plain silence) or out (it left, or its bond
-            // went): one that does not vote must not keep the count needed out of reach, and leaving never makes it a voter.
+            // From the enforce height, judged by the source's height so every node and every block reads one answer for a
+            // link: less every member that is suspended (for a finality outage or for plain silence) or out (it left, or its
+            // bond went). One that does not vote must not keep the count needed out of reach, and leaving never makes it a
+            // voter. While finality is only recorded, the voters are the set as it was.
+            if (FinalityVote.HeightOf(sourceEpoch) < Globals.FinalityEnforceHeight) return members;
             return members.Where(a => ValidatorSeats.Row(a, db) is not { State: SeatState.Suspended or SeatState.Out }).ToList();
         }
 

@@ -85,7 +85,16 @@ namespace VerifiedXCore.Tests
             gone.State = SeatState.Out;
             rows.Upsert(gone);
             DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).Upsert(new FinalityCheckpointRow { Epoch = 60, Hash = Hex(600), Justified = true, Final = true });
-            Assert.Equal(new[] { _seats[0].Address, _seats[1].Address }.OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60).OrderBy(a => a, StringComparer.Ordinal));
+            var prior = Globals.FinalityEnforceHeight;
+            try
+            {
+                // While finality is only recorded, the voters are the set as it was.
+                Globals.FinalityEnforceHeight = long.MaxValue;
+                Assert.Equal(4, Finality.VotersFor(60).Count);
+                Globals.FinalityEnforceHeight = 600;
+                Assert.Equal(new[] { _seats[0].Address, _seats[1].Address }.OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60).OrderBy(a => a, StringComparer.Ordinal));
+            }
+            finally { Globals.FinalityEnforceHeight = prior; }
         }
 
         [Fact]
