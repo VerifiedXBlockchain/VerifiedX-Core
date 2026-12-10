@@ -159,21 +159,37 @@ namespace VerifiedXCore.Bitcoin.Services
         /// the rest wait for a later change. Never one that leaves the contract below its minimum: removals give way to
         /// additions until it does not. When more additions are due than there is room for, the ones that fill it are drawn
         /// by <paramref name="drawSeed"/> (<see cref="DrawSeedV6"/>), so seats that never sign cannot keep the same places
-        /// from one proposal to the next.
+        /// from one proposal to the next. A removal pending on the contract (<paramref name="pendingRemoval"/>, the validators
+        /// it names) takes its validators off too, whichever of the two runs first, so the minimum is kept counting them:
+        /// otherwise the second to run would revert and stay pending until it lapsed.
         /// </summary>
-        public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract, string drawSeed)
+        public static ChangeV6 ChangeTo(long changePoint, IEnumerable<string> target, IEnumerable<string> contract, string drawSeed,
+            IEnumerable<string>? pendingRemoval = null)
         {
             var want = new HashSet<string>(target.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
             var have = new HashSet<string>(contract.Select(a => a.ToLowerInvariant()), StringComparer.Ordinal);
             var adds = want.Except(have).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var removes = have.Except(want).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var alsoLeaving = (pendingRemoval ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(have.Contains).Distinct().ToList();
             var r = Math.Min(removes.Count, MaxChangeV6);
             int AddsBeside(int removed) => Math.Min(adds.Count, MaxChangeV6 - removed);
-            while (r > 0 && have.Count - r + AddsBeside(r) < MinValidators) r--;
+            int Leaving(int removed) => removed + alsoLeaving.Count(a => !removes.Take(removed).Contains(a, StringComparer.Ordinal));
+            while (r > 0 && have.Count - Leaving(r) + AddsBeside(r) < MinValidators) r--;
             var room = AddsBeside(r);
             var drawn = adds.Count <= room ? adds
                 : adds.OrderBy(a => RankOf(drawSeed, a), StringComparer.Ordinal).ThenBy(a => a, StringComparer.Ordinal).Take(room).OrderBy(a => a, StringComparer.Ordinal).ToList();
             return new ChangeV6(changePoint, drawn, removes.Take(r).ToList());
+        }
+
+        /// <summary>
+        /// The validators left on <paramref name="contract"/> once a change that removes <paramref name="remove"/> and seats
+        /// <paramref name="adds"/> has run beside a pending removal of <paramref name="pendingRemoval"/>, in either order.
+        /// </summary>
+        public static int LeftAfter(IEnumerable<string> contract, IEnumerable<string> remove, int adds, IEnumerable<string>? pendingRemoval)
+        {
+            var have = new HashSet<string>(contract.Select(a => (a ?? "").Trim().ToLowerInvariant()), StringComparer.Ordinal);
+            var leaving = new HashSet<string>(remove.Concat(pendingRemoval ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(have.Contains), StringComparer.Ordinal);
+            return have.Count - leaving.Count + adds;
         }
 
         /// <summary>
@@ -396,6 +412,191 @@ namespace VerifiedXCore.Bitcoin.Services
             var validators = VBTCValidatorRegistry.FundedOnly(seen).Select(v => BaseAddressOf(v.FrostPublicKey).ToLowerInvariant())
                 .Where(a => a.Length > 0).ToHashSet();
             return new RemovalLiveness(validators, casters);
+        }
+
+        // ── An ejected seat's removal (V6, from Globals.SlashBurnHeight) ─────────────────────────────────────
+
+        /// <summary>
+        /// Blocks on top of the block that ejected a seat before this node signs or proposes its removal from the V6 list,
+        /// beside a block above the ejection that carries a valid V2 certificate (<see cref="EjectedForRemovalAt"/>).
+        /// </summary>
+        public const int EjectionRemovalDepth = 30;
+
+        /// <summary>Blocks above an ejection searched for one with a valid V2 certificate: the next block normally has one.</summary>
+        internal const int CertifiedSearchBlocks = 2 * EjectionRemovalDepth;
+
+        /// <summary>Whether a block on this node's chain carries a valid V2 certificate. Test seam.</summary>
+        internal static volatile Func<VerifiedXCore.Models.Block, bool> HasValidV2Certificate = block =>
+            VerifiedXCore.Services.ConsensusMessageFormatter.NamesTheChainAt(block.Height) && VerifiedXCore.Services.ConsensusCertificateVerifier.HasValidCertificate(block);
+
+        /// <summary>The certified block found above each ejection (by the ejecting height), checked again by its hash on every read.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, (long Height, string Hash)> _certifiedAbove = new();
+
+        internal static void ForgetCertifiedAbove() => _certifiedAbove.Clear();
+
+        /// <summary>
+        /// The Base addresses ejected on this node's chain as of <paramref name="tip"/>, each with the block that ejected it:
+        /// an address whose bond was slashed (ValidatorBondRow.SlashedAtHeight, read from Globals.SlashBurnHeight) at or below
+        /// the tip, by the Base address of the key its latest registration or heartbeat gives (<see cref="SeatContactsV6"/>)
+        /// when that key is its own. A slashed address with no registration or heartbeat in that window is read back from the
+        /// block that slashed it (<see cref="SlashedBaseAddressOf"/>), so an ejection does not end when its last contact ages
+        /// out. A Base address that another, unslashed VFX address also gives is not ejected. Chain data only; any depth.
+        /// </summary>
+        public static IReadOnlyDictionary<string, long> EjectionsAt(long tip)
+        {
+            // Memoized by the tip's hash: the validator API, the veto pass and the sync read it every request and every minute,
+            // and once a bond is slashed each read walks every bond and the contact window. A new tip or a rollback changes the
+            // key; so does the burn height.
+            var key = BlockchainData.GetBlockByHeight(tip)?.Hash is { Length: > 0 } hash
+                ? $"{tip}|{hash}|{Globals.LastBlock?.Height}|{Globals.LastBlock?.Hash}|{Globals.SlashBurnHeight}" : null;
+            if (key != null && _ejections is { } known && known.Key == key) return known.Ejected;
+            System.Threading.Interlocked.Increment(ref _ejectionScans[0]);
+            var ejected = ScanEjections(tip);
+            if (key != null) _ejections = new EjectionsMemo(key, ejected);
+            return ejected;
+        }
+
+        private sealed record EjectionsMemo(string Key, IReadOnlyDictionary<string, long> Ejected);
+
+        private static volatile EjectionsMemo? _ejections;
+        private static readonly long[] _ejectionScans = new long[1];
+
+        /// <summary>How many times <see cref="EjectionsAt"/> read the bonds and contacts rather than its memo. Tests.</summary>
+        internal static long EjectionScans => System.Threading.Interlocked.Read(ref _ejectionScans[0]);
+
+        internal static void ForgetEjections()
+        {
+            _ejections = null;
+            _slashedBase.Clear();
+        }
+
+        private static IReadOnlyDictionary<string, long> ScanEjections(long tip)
+        {
+            var slashed = VerifiedXCore.Services.ValidatorBond.AllRows()
+                .Where(r => r.SlashedAtHeight is long s && s <= tip && VerifiedXCore.Services.ValidatorBond.BurnActive(s))
+                .ToDictionary(r => r.Address, r => r.SlashedAtHeight!.Value, StringComparer.Ordinal);
+            var ejected = new Dictionary<string, long>(StringComparer.Ordinal);
+            if (slashed.Count == 0) return ejected;
+            var notEjected = new HashSet<string>(StringComparer.Ordinal);
+            var contacts = SeatContactsV6(tip);
+            foreach (var (address, contact) in contacts)
+            {
+                var b = BaseAddressOf(contact.PublicKey).ToLowerInvariant();
+                if (!IsAddress(b)) continue;
+                if (!slashed.TryGetValue(address, out var at)) { notEjected.Add(b); continue; }
+                // A slashed address ejects the Base address of its own key only: a registration or heartbeat that gives
+                // another's key does not eject that one's seat (VerifiedXCore.Bitcoin.FROST.FrostShareCrypto.IsOwnKey).
+                if (!VerifiedXCore.Bitcoin.FROST.FrostShareCrypto.IsOwnKey(contact.PublicKey, address)) continue;
+                ejected[b] = Math.Max(at, ejected.TryGetValue(b, out var known) ? known : 0);
+            }
+            // A slashed address whose last registration or heartbeat is older than the window stays ejected: a removal of its
+            // seat proposed while it was in the window is carried out after the contract's delay, which can outlast it.
+            foreach (var (address, at) in slashed)
+            {
+                if (contacts.ContainsKey(address)) continue;
+                var b = SlashedBaseAddressOf(address, at);
+                if (!IsAddress(b)) continue;
+                ejected[b] = Math.Max(at, ejected.TryGetValue(b, out var known) ? known : 0);
+            }
+            foreach (var b in notEjected) ejected.Remove(b);
+            return ejected;
+        }
+
+        /// <summary>The Base address found for a slashed address at its slashing block, by that block's hash.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Address, long At), (string Hash, string Base)> _slashedBase = new();
+
+        /// <summary>
+        /// The Base address of the key <paramref name="address"/>'s latest registration or heartbeat gives, as of the block
+        /// that slashed it (<paramref name="slashedAt"/>), when that key is its own; "" otherwise. From the next block a slashed
+        /// address sends neither, so this is its latest at any tip above. Searched back from that block over the window
+        /// <see cref="SeatContactsV6"/> reads there, and kept by that block's hash: a reorganisation below it searches again.
+        /// Chain data only.
+        /// </summary>
+        internal static string SlashedBaseAddressOf(string address, long slashedAt)
+        {
+            var hash = BlockchainData.GetBlockByHeight(slashedAt)?.Hash;
+            if (string.IsNullOrEmpty(hash)) return "";
+            if (_slashedBase.TryGetValue((address, slashedAt), out var known) && known.Hash == hash) return known.Base;
+            var window = Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + VerifiedXCore.Services.ValidatorBond.WaitAfter(slashedAt);
+            var found = "";
+            for (var h = slashedAt; h >= Math.Max(0, slashedAt - window); h--)
+            {
+                var txs = BlockchainData.GetBlockByHeight(h)?.Transactions;
+                if (txs == null) continue;
+                var key = txs.AsEnumerable().Reverse().Select(tx => ContactKeyOf(tx, address, h)).FirstOrDefault(k => k != null);
+                if (key == null) continue;
+                if (VerifiedXCore.Bitcoin.FROST.FrostShareCrypto.IsOwnKey(key, address)) found = BaseAddressOf(key).ToLowerInvariant();
+                break;
+            }
+            _slashedBase[(address, slashedAt)] = (hash, found);
+            return found;
+        }
+
+        /// <summary>The key a registration or heartbeat of <paramref name="address"/> gives, as <see cref="SeatContactsV6"/> reads it; null if none.</summary>
+        private static string? ContactKeyOf(VerifiedXCore.Models.Transaction tx, string address, long height)
+        {
+            if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER
+                && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return null;
+            if (tx.FromAddress != address) return null;
+            Newtonsoft.Json.Linq.JObject data;
+            // Data that does not parse gives no key, as the contact window reads it.
+            try { data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height); }
+            catch (Exception) { return null; }
+            var pub = data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null;
+            return string.IsNullOrEmpty(pub) ? null : pub;
+        }
+
+        /// <summary>
+        /// The Base addresses whose removal from the V6 list this node signs and proposes at <paramref name="tip"/>, ascending,
+        /// each with the block that ejected it: ejected (<see cref="EjectionsAt"/>) by a block at least
+        /// <see cref="EjectionRemovalDepth"/> below the tip and below a block of this node's chain with a valid V2 certificate.
+        /// An ejection a reorganisation could still undo is not here, and one a reorganisation did undo has no slash mark.
+        /// </summary>
+        public static SortedDictionary<string, long> EjectedForRemovalAt(long tip)
+        {
+            var ready = new SortedDictionary<string, long>(StringComparer.Ordinal);
+            foreach (var (b, at) in EjectionsAt(tip))
+                if (tip - at >= EjectionRemovalDepth && CertifiedAbove(at, tip)) ready[b] = at;
+            return ready;
+        }
+
+        /// <summary>
+        /// The validators one V6 removal of ejected seats names: those of <paramref name="ready"/> (<see cref="EjectedForRemovalAt"/>)
+        /// on the contract, ascending, as many from the lowest as keep the contract its minimum. A validator change pending
+        /// beside it (<paramref name="changeAdds"/>, <paramref name="changeRemoves"/>; none when it lapsed) is counted as run
+        /// too, whichever of the two runs first: otherwise the second to run would revert and stay pending until it lapsed,
+        /// holding back every other proposal of its kind. The node proposes this list and signs no other.
+        /// </summary>
+        public static string[] EjectedRemovalOf(IReadOnlyDictionary<string, long> ready, IEnumerable<string> contract,
+            IEnumerable<string>? changeAdds = null, IEnumerable<string>? changeRemoves = null)
+        {
+            var members = new HashSet<string>(contract.Select(a => (a ?? "").Trim().ToLowerInvariant()), StringComparer.Ordinal);
+            var changeOut = (changeRemoves ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(members.Contains).Distinct().ToList();
+            var changeIn = (changeAdds ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).Where(a => a.Length > 0 && !members.Contains(a)).Distinct().Count();
+            var names = new List<string>();
+            foreach (var b in ready.Keys.Select(k => k.ToLowerInvariant()).Where(members.Contains).Distinct().OrderBy(k => k, StringComparer.Ordinal))
+            {
+                var count = names.Count + 1;
+                var leaving = count + changeOut.Count(a => a != b && !names.Contains(a));
+                if (members.Count - count < MinValidators || members.Count - leaving + changeIn < MinValidators) break;
+                names.Add(b);
+            }
+            return names.ToArray();
+        }
+
+        /// <summary>Whether a block above <paramref name="height"/>, at or below the tip, carries a valid V2 certificate.</summary>
+        private static bool CertifiedAbove(long height, long tip)
+        {
+            if (_certifiedAbove.TryGetValue(height, out var found) && found.Height <= tip
+                && BlockchainData.GetBlockByHeight(found.Height)?.Hash is { } hash && hash == found.Hash)
+                return true;
+            for (var h = height + 1; h <= Math.Min(tip, height + CertifiedSearchBlocks); h++)
+            {
+                if (BlockchainData.GetBlockByHeight(h) is not { } block || !HasValidV2Certificate(block)) continue;
+                _certifiedAbove[height] = (h, block.Hash);
+                return true;
+            }
+            return false;
         }
 
         private static volatile SeenAtBlock? _seen;
