@@ -1352,6 +1352,15 @@ namespace VerifiedXCore
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long FinalitySlashBurnTestnetHeight = long.MaxValue;
 
+        /// <summary>
+        /// From this height a key off the pair that has been due for a full <see cref="RekeyBudgetBlocks"/> without being
+        /// replaced no longer holds the stagger back: the pick moves on to the next key, and the first stays due
+        /// (BtcVaultKeys.SeatRooms.StaggerPick).
+        /// </summary>
+        public static long StaggerMoveOnHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long StaggerMoveOnTestnetHeight = long.MaxValue;
+
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
         public const long FinalityEpochStandardBlocks = 50L;

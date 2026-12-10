@@ -311,15 +311,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             /// <summary>
             /// The one key off the pair to fall due now: none while another such key is due and not yet replaced; otherwise the
-            /// public current key off the pair with the least room (then by script).
+            /// public current key off the pair with the least room (then by script). From <see cref="Globals.StaggerMoveOnHeight"/>
+            /// a key due for a full <see cref="Globals.RekeyBudgetBlocks"/> no longer holds the pick back (its ceremonies are
+            /// refused or stalled): the pick moves on to the next key not yet due, and that key stays due.
             /// </summary>
             public string? StaggerPick(LiteDatabase? db)
             {
                 var offPair = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.RetiredAtVfxHeight == 0)
                     .Where(IsPublic).Select(k => (Key: k, Holders: Holders(k), Threshold: MinSigners(k)))
                     .Where(x => x.Holders.Count > 0 && x.Threshold > 0 && OffThePair(x.Holders, x.Threshold)).ToList();
-                if (offPair.Any(x => x.Key.RekeyDueSinceVfxHeight > 0)) return null;
-                return offPair.OrderBy(x => Room(x.Holders, x.Threshold)).ThenBy(x => x.Key.ScriptHex, StringComparer.Ordinal).FirstOrDefault().Key?.ScriptHex;
+                var movesOn = _height >= Globals.StaggerMoveOnHeight;
+                if (offPair.Any(x => x.Key.RekeyDueSinceVfxHeight > 0 && (!movesOn || _height - x.Key.RekeyDueSinceVfxHeight < Globals.RekeyBudgetBlocks))) return null;
+                return offPair.Where(x => x.Key.RekeyDueSinceVfxHeight == 0)
+                    .OrderBy(x => Room(x.Holders, x.Threshold)).ThenBy(x => x.Key.ScriptHex, StringComparer.Ordinal).FirstOrDefault().Key?.ScriptHex;
             }
 
             /// <summary>Whether a current key is due under the rooms rule or the move to the pair.</summary>
@@ -328,8 +332,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!IsPublic(key)) return false;
                 if (Room(holders, threshold) <= Spare) return true;
                 if (!OffThePair(holders, threshold)) return false;
-                // Once picked, due until replaced: the pick moves on only when no key off the pair is due, and a key that
-                // stopped being due would refuse the replacement it was already making.
+                // Once picked, due until replaced: the pick moves on only when no key off the pair is due (from
+                // StaggerMoveOnHeight, none due for less than a re-key budget), and a key that stopped being due would refuse
+                // the replacement it was already making.
                 return key.RekeyDueSinceVfxHeight > 0
                     || string.Equals(key.ScriptHex, staggerPick, StringComparison.Ordinal)
                     || _height >= Globals.SeatRolesHeight + Globals.PairMoveLastBlocks;
