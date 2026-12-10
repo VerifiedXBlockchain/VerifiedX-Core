@@ -218,6 +218,8 @@ namespace VerifiedXCore.Services
                 if (held.Count >= 2) return "two votes of this voter for this target are held already";
                 held.Add(new Received(vote, signature));
             }
+            // Node-local: the evidence watcher keeps it beyond the epochs kept here, for a double or surround within the window.
+            EvidenceWatcher.SawFinalityVote(vote, signature);
             return null;
         }
 

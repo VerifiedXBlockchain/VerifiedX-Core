@@ -11,13 +11,22 @@ namespace VerifiedXCore.Services
     /// <summary>A validator's recorded equivocation (TM-S3), as chain state holds it: one row per offence.</summary>
     public sealed class ValidatorEvidenceRow
     {
-        /// <summary>The offence (<see cref="SlashingEvidence.OffenceKey"/>): <c>signer|Attestation|height</c> or <c>signer|Election|epochHash|rung</c>.</summary>
+        /// <summary>
+        /// The offence (<see cref="SlashingEvidence.OffenceKey"/>): <c>signer|Attestation|height</c>, <c>signer|Election|epochHash|rung</c>,
+        /// <c>voter|FinalityDouble|targetEpoch</c> or <c>voter|FinalitySurround|outerTargetEpoch|innerTargetEpoch</c>.
+        /// </summary>
         [BsonId] public string Key { get; set; } = "";
         /// <summary>The validator whose key signed both messages.</summary>
         public string Address { get; set; } = "";
-        /// <summary><see cref="SlashingEvidence.AttestationKind"/> or <see cref="SlashingEvidence.ElectionKind"/>.</summary>
+        /// <summary>
+        /// <see cref="SlashingEvidence.AttestationKind"/>, <see cref="SlashingEvidence.ElectionKind"/>,
+        /// <see cref="SlashingEvidence.FinalityDoubleKind"/> or <see cref="SlashingEvidence.FinalitySurroundKind"/>.
+        /// </summary>
         public string Kind { get; set; } = "";
-        /// <summary>The height of the older of the two messages (an attestation's height, a record's effective height).</summary>
+        /// <summary>
+        /// The height of the older of the two messages (an attestation's height, a record's effective height, the lower of two
+        /// finality votes' target checkpoint heights).
+        /// </summary>
         public long MessageHeight { get; set; }
         public string TransactionHash { get; set; } = "";
         public string SubmittedBy { get; set; } = "";
@@ -79,10 +88,14 @@ namespace VerifiedXCore.Services
     /// on the committee the text names, or was an elector of the election), the bond row (held at the message height), this
     /// chain's id and epoch at that height, and the evidence table. Each offence is recorded once, from the block that
     /// carries its first accepted evidence. From <see cref="Globals.SlashBurnHeight"/> an attestation offence at or above that
-    /// height (an election one from <see cref="Globals.ElectionSlashBurnHeight"/>) also burns min(balance, the stake) from
+    /// height (an election one from <see cref="Globals.ElectionSlashBurnHeight"/>, a finality one from
+    /// <see cref="Globals.FinalitySlashBurnHeight"/>) also burns min(balance, the stake) from
     /// the signer, with nothing credited, and slashes its bond for good (<see cref="ValidatorBondRow.SlashedAtHeight"/>): the
     /// address is ejected, and evidence against it is refused from then on. P is untouched until its next change point. From
     /// that height too an attestation signed above the signer's exit height is no offence: its roles ended there.
+    /// From <see cref="Globals.FinalityVoteHeight"/> it also takes the two finality offences (FinalityVote): two different
+    /// votes of one voter for one target epoch, or one vote whose link surrounds another's, each vote from a voter of its
+    /// link whose bond held at its target, recorded the same way and burned from <see cref="Globals.FinalitySlashBurnHeight"/>.
     /// </summary>
     public static partial class SlashingEvidence
     {
@@ -91,6 +104,16 @@ namespace VerifiedXCore.Services
         public const string RollbackPendingCollection = "evidence_rollback_pending";
         public const string AttestationKind = "Attestation";
         public const string ElectionKind = "Election";
+        /// <summary>One voter's two different finality votes for one target epoch (FinalityVote.IsDouble), from Globals.FinalityVoteHeight.</summary>
+        public const string FinalityDoubleKind = "FinalityDouble";
+        /// <summary>One voter's two finality votes, one link strictly inside the other (FinalityVote.Surrounds), from Globals.FinalityVoteHeight.</summary>
+        public const string FinalitySurroundKind = "FinalitySurround";
+
+        /// <summary>Whether <paramref name="kind"/> is one of the two finality offences.</summary>
+        public static bool IsFinalityKind(string? kind) => kind == FinalityDoubleKind || kind == FinalitySurroundKind;
+
+        /// <summary>Whether a block at <paramref name="height"/> takes finality evidence: from Globals.FinalityVoteHeight (never before the evidence height).</summary>
+        public static bool FinalityActive(long height) => Active(height) && height >= Globals.FinalityVoteHeight;
         /// <summary>
         /// The older message must be at most this many blocks below the block that carries the evidence: the heights a
         /// validator's signing record covers (<see cref="Globals.SigningRecordBlocks"/>), one value per network that no node
@@ -163,12 +186,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether an offence of <paramref name="kind"/> by a message at <paramref name="messageHeight"/> burns: an attestation
-        /// from <see cref="Globals.SlashBurnHeight"/>, an election from <see cref="Globals.ElectionSlashBurnHeight"/>. The message
-        /// height decides, so an act from before the gate is only ever recorded.
+        /// from <see cref="Globals.SlashBurnHeight"/>, an election from <see cref="Globals.ElectionSlashBurnHeight"/>, a double or
+        /// surround finality vote from <see cref="Globals.FinalitySlashBurnHeight"/> (the lower target's checkpoint height). The
+        /// message height decides, so an act from before the gate is only ever recorded.
         /// </summary>
         public static bool Burns(string kind, long messageHeight) =>
             kind == AttestationKind ? messageHeight >= Globals.SlashBurnHeight
-            : kind == ElectionKind && messageHeight >= Globals.ElectionSlashBurnHeight;
+            : kind == ElectionKind ? messageHeight >= Globals.ElectionSlashBurnHeight
+            : IsFinalityKind(kind) && messageHeight >= Globals.FinalitySlashBurnHeight;
 
         /// <summary>What a checked evidence says: whose key, which kind, the older message's height, and the offence.</summary>
         public sealed record Finding(string Signer, string Kind, long MessageHeight, string Key);
@@ -177,9 +202,11 @@ namespace VerifiedXCore.Services
         /// One offence as its messages state it, from their structure alone: the key, the older message's height, the check
         /// of the two signatures, and the read that places the signer on the chain (the committee or the electorate), which
         /// gives the height its bond is judged at or why it is refused. An attestation's bond height is its own, known
-        /// before that read (<c>BondHeightBeforeSeat</c>); an election's is the election's.
+        /// before that read (<c>BondHeightBeforeSeat</c>); an election's is the election's. With <c>BondAsCounted</c> (finality
+        /// votes) the bond also holds where Finality.Countable took it (ValidatorBond.Holds on the row as it stands), so a vote
+        /// that counted is never refused for its bond.
         /// </summary>
-        private sealed record Claim(string Key, long MessageHeight, long? BondHeightBeforeSeat, Func<bool> SignaturesHold, Func<(string? Refusal, long BondHeight)> Seat, string SeatKey);
+        private sealed record Claim(string Key, long MessageHeight, long? BondHeightBeforeSeat, Func<bool> SignaturesHold, Func<(string? Refusal, long BondHeight)> Seat, string SeatKey, bool BondAsCounted = false);
 
         /// <summary>Test seam: called before each read of the membership chain or an election's epoch that a check makes.</summary>
         internal static Action? BeforeChainReadForTests;
@@ -241,7 +268,8 @@ namespace VerifiedXCore.Services
             {
                 AttestationKind => CheckAttestations(data, signer!, height, out timed),
                 ElectionKind => CheckElectionRecords(data, signer!, height, out timed),
-                _ => ($"The evidence's kind is {AttestationKind} or {ElectionKind}.", (Claim?)null),
+                FinalityDoubleKind or FinalitySurroundKind => CheckFinalityVotes(data, signer!, kind!, height, db, out timed),
+                _ => (KindRefusal(height), (Claim?)null),
             };
             if (refusal != null) return (refusal, null, !timed);
 
@@ -249,6 +277,7 @@ namespace VerifiedXCore.Services
             // node's list of epochs (a custom testnet's come from its configuration, and a release raises them): a node with
             // another list reads another text, so a signature that fails here may hold there. Not for good. An attestation
             // is carried as the text signed, so its signature fails on every node alike.
+            // A finality vote, like an attestation, is carried as the text signed.
             if (!claim!.SignaturesHold()) return ($"A message in the evidence is not signed by {signer}.", null, kind != ElectionKind);
             // Slashed as the table is read: by a block below this one, or (the apply, so far) by this block's earlier evidence.
             if (Slashed(ValidatorBond.Row(signer, db))) return ($"{signer} is already slashed.", null, false);
@@ -263,7 +292,8 @@ namespace VerifiedXCore.Services
             var bond = ValidatorBond.Row(signer, db);
             string NoBond(long? at) => $"{signer} held no validator bond{(at is { } h ? $" at block {h}" : "")}: there is no validator to record evidence against.";
             if (bond == null) return (NoBond(claim.BondHeightBeforeSeat), null, false);
-            if (claim.BondHeightBeforeSeat is { } known && !ValidatorBond.HeldAt(bond, known)) return (NoBond(known), null, false);
+            bool BondHeld(long at) => ValidatorBond.HeldAt(bond, at) || (claim.BondAsCounted && ValidatorBond.Holds(bond, at));
+            if (claim.BondHeightBeforeSeat is { } known && !BondHeld(known)) return (NoBond(known), null, false);
             // From the burn height a member's roles end at its exit height: the verifier counts nothing it signs above it, so
             // such an attestation is no offence. Read at the message's own height, as the verifier read the member there (an
             // act below the gate counted, and stays evidence).
@@ -271,7 +301,7 @@ namespace VerifiedXCore.Services
                 return ($"{signer} exited at block {exitedAt}: its role had ended before height {claim.MessageHeight}, so nothing it signed there counts.", null, false);
             BeforeChainReadForTests?.Invoke();
             var (seatRefusal, bondHeight) = claim.Seat();
-            seatRefusal ??= ValidatorBond.HeldAt(bond, bondHeight) ? null : NoBond(bondHeight);
+            seatRefusal ??= BondHeld(bondHeight) ? null : NoBond(bondHeight);
             if (seatRefusal != null)
             {
                 if (admission) RememberSeatRefusal(claim.SeatKey, seatRefusal);
@@ -463,6 +493,139 @@ namespace VerifiedXCore.Services
             return record == null || !VreeElection.IsElectionRecord(record) || string.IsNullOrWhiteSpace(record.EpochHash) || string.IsNullOrEmpty(sig)
                 ? null : (record, sig!);
         }
+
+        /// <summary>
+        /// Why the evidence's kind is not one this height takes. Below Globals.FinalityVoteHeight the answer every node gave
+        /// before the finality kinds existed; a finality kind there is refused for now, not for good (a node a block ahead takes it).
+        /// </summary>
+        private static string KindRefusal(long height) =>
+            FinalityActive(height) ? $"The evidence's kind is {AttestationKind}, {ElectionKind}, {FinalityDoubleKind} or {FinalitySurroundKind}."
+            : $"The evidence's kind is {AttestationKind} or {ElectionKind}.";
+
+        private const string FinalityGateRefusal = "Evidence of a finality vote is taken only from the finality vote height.";
+
+        /// <summary>
+        /// Two finality votes by <paramref name="signer"/> (FinalityVote), the offence <paramref name="kind"/> names: a double
+        /// (two different texts for one target epoch, FinalityVote.IsDouble) or a surround (one link strictly inside the
+        /// other, FinalityVote.Surrounds), in either order. Each text parses in its one spelling, names the signer as its
+        /// voter and this chain at its epoch at its target checkpoint's height, and its target is above the epoch of
+        /// Globals.FinalityVoteHeight, inside the window measured from its own checkpoint height, at or below the carrying
+        /// block, and outside every pinned checkpoint's pardoned range (Finality.Pardoned). The bond is judged at both target
+        /// heights (the lower before any state is read, the higher after), held there as ValidatorBond.HeldAt reads it or as
+        /// counting took it (ValidatorBond.Holds), and the signer must be one of the voters counting can have read for each
+        /// link (<see cref="MayHaveCounted"/>, as the carrying block's parent left the checkpoints). Evidence takes a superset
+        /// of what counts. The texts are read as carried and never rebuilt.
+        /// </summary>
+        private static (string?, Claim?) CheckFinalityVotes(JObject data, string signer, string kind, long height, LiteDatabase? db, out bool timed)
+        {
+            timed = false;
+            if (!FinalityActive(height)) { timed = true; return (FinalityGateRefusal, null); }
+            var a = SignedText(data["A"]);
+            var b = SignedText(data["B"]);
+            if (a == null || b == null) return ("The evidence needs two finality votes, each a text and its signature.", null);
+            if (!FinalityVote.TryParse(a.Value.Text, out var va, out _) || !FinalityVote.TryParse(b.Value.Text, out var vb, out _))
+                return ("A vote in the evidence is not a finality vote text.", null);
+            if (va!.Voter != signer || vb!.Voter != signer) return ($"A vote in the evidence is not {signer}'s.", null);
+            if (string.Equals(a.Value.Text, b.Value.Text, StringComparison.Ordinal)) return ("The two votes are the same vote.", null);
+            if (FinalityOffenceKey(signer, kind, va, vb) is not { } key)
+                return (kind == FinalityDoubleKind
+                    ? "The two votes are not for one target epoch: not a double vote."
+                    : "Neither vote's link lies strictly inside the other's: not a surround vote.", null);
+            // A target at or below the gate's own epoch is never one a vote counted, on any node.
+            var floor = FinalityVote.EpochOf(Globals.FinalityVoteHeight);
+            if (va.TargetEpoch <= floor || vb.TargetEpoch <= floor)
+                return ("A vote whose target is at or below the finality vote height's checkpoint is never taken as evidence.", null);
+            // Each target's checkpoint height, from the epoch, once the epoch is known to be at or below this block's (no overflow).
+            var newestEpoch = Math.Max(va.TargetEpoch, vb.TargetEpoch);
+            if (newestEpoch > FinalityVote.EpochOf(height)) { timed = true; return ($"A vote in the evidence targets epoch {newestEpoch}, above this block's.", null); }
+            var (ha, hb) = (FinalityVote.HeightOf(va.TargetEpoch), FinalityVote.HeightOf(vb.TargetEpoch));
+            if (WindowRefusal(Math.Min(ha, hb), Math.Max(ha, hb), height) is { } window) { timed = true; return (window, null); }
+            var (ca, cb) = (ConsensusMessageFormatter.ChainIdAt(ha), ConsensusMessageFormatter.ChainIdAt(hb));
+            if (va.ChainId != ca || vb.ChainId != cb)
+            {
+                // As for attestations: another network or genesis is wrong on every node, another epoch of this chain is not.
+                timed = OfThisChain(va.ChainId) && OfThisChain(vb.ChainId);
+                return ($"A vote names another chain, or another epoch of this one, than the chain at its target ({ca}).", null);
+            }
+            // A pin a release adds pardons what it covers; a node of an earlier release, without it, judges otherwise.
+            if (Finality.Pardoned(va.TargetEpoch) || Finality.Pardoned(vb.TargetEpoch))
+            {
+                timed = true;
+                return ("A vote's target epoch is pardoned by a pinned checkpoint: never finality evidence.", null);
+            }
+            var (va2, vb2) = (va, vb);
+            var (sa, sb) = (a.Value, b.Value);
+            return (null, new Claim(key, Math.Min(ha, hb), Math.Min(ha, hb),
+                () => SignatureService.VerifySignature(signer, sa.Text, sa.Signature) && SignatureService.VerifySignature(signer, sb.Text, sb.Signature),
+                () => (FinalityVoterRefusal(signer, va2, height, db) ?? FinalityVoterRefusal(signer, vb2, height, db), Math.Max(ha, hb)),
+                FinalitySeatKey(key, va2, vb2), BondAsCounted: true));
+        }
+
+        /// <summary>
+        /// The offence two votes by <paramref name="signer"/> are under <paramref name="kind"/>, or null when they are not it:
+        /// <c>voter|FinalityDouble|targetEpoch</c>, or <c>voter|FinalitySurround|outerTargetEpoch|innerTargetEpoch</c> in
+        /// whichever order the two are given. Pure.
+        /// </summary>
+        internal static string? FinalityOffenceKey(string signer, string? kind, FinalityVote a, FinalityVote b)
+        {
+            if (a.Voter != signer || b.Voter != signer) return null;
+            if (kind == FinalityDoubleKind)
+                return FinalityVote.IsDouble(a, b) ? OffenceKey(signer, FinalityDoubleKind, a.TargetEpoch) : null;
+            if (kind != FinalitySurroundKind) return null;
+            var (outer, inner) = FinalityVote.Surrounds(a, b) ? (a, b) : FinalityVote.Surrounds(b, a) ? (b, a) : (null, null);
+            return outer == null ? null : OffenceKey(signer, FinalitySurroundKind, outer.TargetEpoch, inner!.TargetEpoch);
+        }
+
+        /// <summary>
+        /// Why <paramref name="signer"/> is not one of the voters <see cref="MayHaveCounted"/> gives for <paramref name="vote"/>'s
+        /// link to a block at <paramref name="height"/>, or null. A vote no node could count is no offence.
+        /// </summary>
+        private static string? FinalityVoterRefusal(string signer, FinalityVote vote, long height, LiteDatabase? db) =>
+            MayHaveCounted(signer, vote.SourceEpoch, vote.TargetEpoch, height, db)
+                ? null
+                : $"{signer} is not one of the voters of the link {vote.SourceEpoch}->{vote.TargetEpoch} at its target.";
+
+        /// <summary>
+        /// Whether <paramref name="signer"/> is in any set of voters Finality.Count can have read for the link
+        /// <paramref name="sourceEpoch"/> → <paramref name="targetEpoch"/>, as the chain stands for a block at
+        /// <paramref name="height"/> (only checkpoints made final by a block below it, so the answer is the same whether the
+        /// block is judged against its parent or while it is applied). Evidence takes a superset of what counts, so every
+        /// vote finality counts is slashable.
+        /// <para>Count reads the members of P at the last checkpoint final at or below the source, at each block that carries
+        /// a vote of the link, the earliest of which is the target's checkpoint plus Globals.FinalityVoteDelayBlocks. That
+        /// checkpoint only rises as blocks go on, and it is never above the source. So the sets it can have read are those of
+        /// the final checkpoints at or below the source from the last one final before that earliest block up to the newest:
+        /// every one of them is read here, newest first. A checkpoint made final in between but never the newest at a
+        /// counting block is read too; that only widens the set.</para>
+        /// <para>No seat state is read: a seat suspended or out at the block judged (Count leaves those out from
+        /// Globals.FinalityEnforceHeight) is still one of the members of P at that checkpoint, so going quiet or leaving after
+        /// a double vote does not escape it. An honest seat never signs two votes that conflict (FinalityVoteRecord.TrySign),
+        /// so the wider set costs it nothing.</para>
+        /// </summary>
+        internal static bool MayHaveCounted(string signer, long sourceEpoch, long targetEpoch, long height, LiteDatabase? db = null)
+        {
+            var earliestCarry = FinalityVote.HeightOf(targetEpoch) + Globals.FinalityVoteDelayBlocks;
+            // Newest first along the key's index, read lazily: the loop stops at the cutoff below, so a recent link reads only
+            // the few newest checkpoints, not the whole history.
+            var finals = (db ?? Db).GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).Query()
+                .Where(x => x.Epoch <= sourceEpoch).OrderByDescending(x => x.Epoch).ToEnumerable()
+                .Where(x => x.Final && x.FinalAtHeight < height);
+            var changePoints = new HashSet<long>();
+            foreach (var checkpoint in finals)
+            {
+                var checkpointHeight = FinalityVote.HeightOf(checkpoint.Epoch);
+                // One read per change point: checkpoints under one set read the same members.
+                if (changePoints.Add(ValidatorSeats.ChangePointAtOrBelow(checkpointHeight - 1))
+                    && (ValidatorSeats.SetInForceAt(checkpointHeight, db)?.Members.BinarySearch(signer, StringComparer.Ordinal) ?? -1) >= 0)
+                    return true;
+                // The last checkpoint final before the earliest carrying block: no block that counts the link reads below it.
+                if (checkpoint.FinalAtHeight < earliestCarry) break;
+            }
+            return false;
+        }
+
+        private static string FinalitySeatKey(string key, FinalityVote a, FinalityVote b) =>
+            $"{key}|{a.SourceEpoch}|{a.TargetEpoch}|{b.SourceEpoch}|{b.TargetEpoch}";
 
         /// <summary>What applying one transaction did to the evidence table.</summary>
         public enum ApplyOutcome
@@ -947,15 +1110,31 @@ namespace VerifiedXCore.Services
                 return new Pending(key, signer!, kind, Math.Min(a.Value.Record.EffectiveFromHeight, b.Value.Record.EffectiveFromHeight),
                     ElectionSeatKey(key, a.Value.Record, b.Value.Record));
             }
+            if (IsFinalityKind(kind))
+            {
+                var (a, b) = (SignedText(data["A"]), SignedText(data["B"]));
+                if (a == null || b == null || !FinalityVote.TryParse(a.Value.Text, out var va, out _) || !FinalityVote.TryParse(b.Value.Text, out var vb, out _)) return null;
+                // As for the other kinds, the offence the pair names, before the check says whether it is one: two votes of
+                // the signer for one target epoch name a double, two whose links nest a surround.
+                if (va!.Voter != signer || vb!.Voter != signer) return null;
+                var key = kind == FinalityDoubleKind
+                    ? (va.TargetEpoch == vb.TargetEpoch ? OffenceKey(signer!, FinalityDoubleKind, va.TargetEpoch) : null)
+                    : FinalityOffenceKey(signer!, kind, va, vb);
+                if (key == null) return null;
+                // The lower target's checkpoint height, for an epoch whose height a long holds.
+                var lower = Math.Min(va.TargetEpoch, vb.TargetEpoch);
+                if (Globals.FinalityEpochBlocks <= 0 || lower > long.MaxValue / Globals.FinalityEpochBlocks) return null;
+                return new Pending(key, signer!, kind!, FinalityVote.HeightOf(lower), FinalitySeatKey(key, va, vb));
+            }
             return null;
         }
 
         /// <summary>
         /// Why the mempool refuses evidence for a block at <paramref name="height"/> before any signature is checked, or null,
-        /// with whether the refusal holds for good. In order of cost: the size (an attestation's at most
+        /// with whether the refusal holds for good. In order of cost: the size (an attestation's or a finality pair's at most
         /// <see cref="MaxAttestationEvidenceChars"/>), the form (only the fields the check reads, written compactly, so
         /// nothing rides along for free), the kind, the window, then one row read each for the signer's bond and the offence's
-        /// record; then a refusal from the membership chain or the election's epoch remembered for these seat inputs
+        /// record; then a refusal from the membership chain, the election's epoch or a finality link's voters remembered for these seat inputs
         /// (<see cref="SeatRefusalTtl"/>), and evidence of the offence already waiting in the pool (one per offence: every
         /// valid evidence of it records the same row). The full <see cref="Check"/> follows once the sender's signature
         /// holds. Admission only: a block is judged by <see cref="Check"/> as before.
@@ -968,9 +1147,14 @@ namespace VerifiedXCore.Services
             try { data = ConsensusData.ParseObjectNoDates(tx.Data, height); }
             catch { return ("The evidence cannot be read.", true); }
             var kind = data["Kind"]?.Type == JTokenType.String ? data["Kind"]!.Value<string>() : null;
+            // Below the finality vote height a finality kind is refused as before, but not for good: a node a block ahead takes it.
+            if (IsFinalityKind(kind) && !FinalityActive(height)) return (FinalityGateRefusal, false);
             if (kind == AttestationKind && tx.Data.Length > MaxAttestationEvidenceChars)
                 return ($"Attestation evidence is at most {MaxAttestationEvidenceChars} characters in the mempool.", true);
-            if (FormRefusal(data, kind) is { } form) return (form, true);
+            // Two vote texts of at most 512 characters and two signatures: well inside the attestation bound.
+            if (IsFinalityKind(kind) && tx.Data.Length > MaxAttestationEvidenceChars)
+                return ($"Finality evidence is at most {MaxAttestationEvidenceChars} characters in the mempool.", true);
+            if (FormRefusal(data, kind, height) is { } form) return (form, true);
             if (tx.Data.Length > data.ToString(Formatting.None).Length) return ("Evidence is sent written compactly, with nothing between its fields.", true);
             if (PendingOf(tx) is not { } pending) return ("The evidence names no offence that can be read.", true);
             if (pending.MessageHeight > height || pending.MessageHeight < height - WindowBlocks)
@@ -983,15 +1167,15 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Why the evidence carries a field the check does not read, or null.</summary>
-        private static string? FormRefusal(JObject data, string? kind)
+        private static string? FormRefusal(JObject data, string? kind, long height)
         {
             const string extra = "Evidence carries only the fields its check reads.";
-            if (kind != AttestationKind && kind != ElectionKind) return $"The evidence's kind is {AttestationKind} or {ElectionKind}.";
+            if (kind != AttestationKind && kind != ElectionKind && !(IsFinalityKind(kind) && FinalityActive(height))) return KindRefusal(height);
             if (data.Properties().Any(p => !EvidenceKeys.Contains(p.Name))) return extra;
             foreach (var side in new[] { data["A"], data["B"] })
             {
                 if (side is not JObject o) return "The evidence needs two messages.";
-                if (o.Properties().Any(p => !(kind == AttestationKind ? SignedTextKeys : SignedRecordKeys).Contains(p.Name))) return extra;
+                if (o.Properties().Any(p => !(kind == ElectionKind ? SignedRecordKeys : SignedTextKeys).Contains(p.Name))) return extra;
                 if (kind != ElectionKind) continue;
                 if (o["Record"] is not JObject record || record.Properties().Any(p => !RecordKeys.Contains(p.Name))) return extra;
                 if (RecordFormRefusal(record) is { } recordForm) return recordForm;
@@ -1075,6 +1259,21 @@ namespace VerifiedXCore.Services
             };
             tx.Build();
             return tx;
+        }
+
+        /// <summary>
+        /// The check of <paramref name="evidence"/> (the Kind, the Signer and the two messages) as a block at
+        /// <paramref name="height"/> would judge it from any sender, against the table as the block's parent left it.
+        /// Node-local: the watcher asks it before it keeps a pair, so it keeps only what a block would take.
+        /// </summary>
+        internal static (string? Refusal, Finding? Finding, bool ForGood) JudgeEvidence(JObject evidence, long height)
+        {
+            var tx = new Transaction
+            {
+                FromAddress = "-", ToAddress = "-", Amount = 0M.ToNormalizeDecimal(), Fee = 0M.ToNormalizeDecimal(),
+                TransactionType = TransactionType.VALIDATOR_EVIDENCE, Data = evidence.ToString(Formatting.None),
+            };
+            return Judge(tx, height);
         }
     }
 }
