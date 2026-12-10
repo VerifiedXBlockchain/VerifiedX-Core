@@ -429,6 +429,17 @@ namespace VerifiedXCore.Data
                 NoteApplyStepFailed(block.Height, ex);
                 ErrorLogUtility.LogError($"Block {block.Height}: the committee seed block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
             }
+            try
+            {
+                // The first checkpoint from the gate is justified and final by definition.
+                VerifiedXCore.Services.Finality.OnBlockStart(block);
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the finality block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
             var txList = block.Transactions.ToList();
             var txCount = txList.Count();
             int txTreiUpdateSuccessCount = 0;
@@ -1043,6 +1054,8 @@ namespace VerifiedXCore.Data
                         VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Apply(tx, block.Height);
                     if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
                         VerifiedXCore.Bitcoin.Services.BurnAttestations.Apply(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.FINALITY_VOTES)
+                        VerifiedXCore.Services.Finality.Apply(tx, block.Height);
 
                     txTreiUpdateSuccessCount += 1;
                 }

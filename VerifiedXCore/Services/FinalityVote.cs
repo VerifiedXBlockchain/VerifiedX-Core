@@ -187,8 +187,8 @@ namespace VerifiedXCore.Services
 
         private static readonly ConcurrentDictionary<(string Voter, long Target), List<Received>> Votes = new();
 
-        /// <summary>Whether <paramref name="voter"/> may vote at all (a seat at the target's height). Test seam.</summary>
-        internal static Func<string, long, bool> IsVoter = (voter, height) => ValidatorSeats.IsSeatAt(voter, height);
+        /// <summary>Whether <paramref name="voter"/> is a voter of a link from the source epoch given, as counting reads it. Test seam.</summary>
+        internal static Func<string, long, bool> IsVoter = (voter, sourceEpoch) => Finality.IsVoterOf(voter, sourceEpoch);
 
         /// <summary>Takes a received vote, or says why not. "known" when it is already held.</summary>
         public static string? Receive(string? text, string? signature)
@@ -200,7 +200,7 @@ namespace VerifiedXCore.Services
             if (vote!.TargetEpoch < current - Globals.FinalityVoteKeepEpochs || vote.TargetEpoch > current + 1) return "the target epoch is outside the votes kept";
             var targetHeight = FinalityVote.HeightOf(vote.TargetEpoch);
             if (!string.Equals(vote.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
-            if (!IsVoter(vote.Voter, targetHeight)) return "the voter is not a seat";
+            if (!IsVoter(vote.Voter, vote.SourceEpoch)) return "the voter is not one of its link's voters";
             Prune(current);
             var key = (vote.Voter, vote.TargetEpoch);
             if (Votes.TryGetValue(key, out var known))

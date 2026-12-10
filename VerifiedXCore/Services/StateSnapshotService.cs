@@ -70,6 +70,7 @@ namespace VerifiedXCore.Services
             "astate", "scstate", "vledger",
             "btchdr", "btcscript", "btccoin", "btctotal", "btcmeta", "btcsigners", "btcwd", "btcpay",
             "valbond", "valseat", "valseatset", "valevid", "burnatt",
+            "fnvotes", "fnckpt",
         };
 
         internal static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> CommittedSources =>
@@ -128,6 +129,9 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "cmemseed", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CommitteeSeed.EmergencyCollection, DiffTracked = true },
             // The finality checkpoints' state commitments: one small row a checkpoint, never deleted.
             new SnapColl { Tag = CheckpointCommitmentTag, SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CheckpointCommitment.Collection, DiffTracked = true },
+            // Finality's votes and checkpoints: rows never deleted. In the state commitment like any other chain state.
+            new SnapColl { Tag = "fnvotes", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = Finality.VotesCollection, DiffTracked = true },
+            new SnapColl { Tag = "fnckpt", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = Finality.CheckpointsCollection, DiffTracked = true },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so
             // full-copy is required for correctness anyway; promote to diff-tracking if the pool
             // ever grows into the tens of MB.
