@@ -181,6 +181,40 @@ namespace VerifiedXCore.Services
             return $"block {vfxHeight} is not final yet (the last final checkpoint is {(final == null ? "none" : FinalityVote.HeightOf(final.Epoch).ToString())}); nothing is paid or attested for it before it is";
         }
 
+        /// <summary>
+        /// This node's proof that the committee is keeping finality votes out of blocks, or null. From the enforce height:
+        /// no checkpoint has been justified for Globals.FinalityCensorshipEpochs epochs, and this node holds, from the newest
+        /// justified source, enough countable votes for a newer checkpoint of this chain to justify it, every one committing
+        /// to this node's own state there. Votes exist and agree, and no block carries them. An outage (too few votes) or a
+        /// split state (votes for other states) is no proof. With it a validator stops acknowledging the committee, which
+        /// then stands down, and the electors may replace it (VreeService, VreeElection rule 3).
+        /// </summary>
+        public static string? CommitteeCensorsVotes(long tipHeight, LiteDatabase? db = null)
+        {
+            if (tipHeight + 1 < Globals.FinalityEnforceHeight) return null;
+            var source = LastJustified(db);
+            if (source == null) return null;
+            var current = FinalityVote.EpochOf(tipHeight);
+            if (current - source.Epoch < Globals.FinalityCensorshipEpochs) return null;
+            var voters = VotersFor(source.Epoch, db);
+            var need = Need(voters.Count);
+            for (var target = current; target > source.Epoch; target--)
+            {
+                var targetHeight = FinalityVote.HeightOf(target);
+                var mine = CheckpointCommitment.At(targetHeight, db)?.Commitment;
+                var block = BlockchainData.GetBlockByHeight(targetHeight);
+                if (mine == null || block == null) continue;
+                var held = FinalityVotePool.ForTarget(target).Count(r => r.Vote.SourceEpoch == source.Epoch
+                    && string.Equals(r.Vote.SourceHash, source.Hash, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(r.Vote.TargetHash, block.Hash, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(r.Vote.TargetCommitment, mine, StringComparison.Ordinal)
+                    && Countable(r.Vote.Voter, voters, targetHeight, db));
+                if (held >= need)
+                    return $"no checkpoint justified since epoch {source.Epoch}, and this node holds {held} of the {need} votes that justify epoch {target}, which no block carries";
+            }
+            return null;
+        }
+
         /// <summary>The longest a node waits for a fresh block to be final: three checkpoints and the vote delay, with room.</summary>
         public static int WaitSeconds =>
             (int)Math.Min(int.MaxValue, (3 * Globals.FinalityEpochBlocks + Globals.FinalityVoteDelayBlocks) * Math.Max(1, Globals.BlockTime / 1000) + 300);
