@@ -21,7 +21,7 @@ namespace VerifiedXCore.Tests
     /// at the earliest; three of four votes justify. Blocks are applied with StateData.UpdateTreis.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FinalityTests : IDisposable
+    public partial class FinalityTests : IDisposable
     {
         private sealed record Seat(PrivateKey Key, string Pub, string Address);
 

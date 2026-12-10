@@ -1,0 +1,76 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// From FinalityEnforceHeight nothing rolls back below the last final checkpoint, by any path: the fast rollback, the
+    /// rollback through a snapshot, and the snapshot restore all ask Finality.RollbackRefusal before removing a block. A
+    /// release's pinned checkpoint naming another block than this node's is the one way past it.
+    /// </summary>
+    public partial class FinalityTests
+    {
+        /// <summary>Checkpoint 610 (epoch 61) made final at block 632.</summary>
+        private async Task FinalThrough610()
+        {
+            await ApplyThrough(621);
+            await Apply(622, VotesTx(_seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray()));
+            await ApplyThrough(631);
+            await Apply(632, VotesTx(_seats.Take(3).Select(s => Vote(s, 61, 62)).ToArray()));
+            Assert.Equal(61, Finality.LastFinal()!.Epoch);
+        }
+
+        [Fact]
+        public async Task FromTheEnforceGate_NoRollbackGoesBelowTheLastFinalCheckpoint()
+        {
+            var prior = (Globals.FinalityEnforceHeight, Globals.PinnedCheckpoints);
+            try
+            {
+                Globals.FinalityEnforceHeight = 600;
+                await FinalThrough610();
+                Assert.Null(Finality.RollbackRefusal(610));
+                Assert.Contains("block 610 is final", Finality.RollbackRefusal(609));
+
+                Assert.False(await BlockRollbackUtility.RollbackBlocksFast(30));
+                Assert.False(await BlockRollbackUtility.RollbackBlocks(30));
+                Assert.Equal(632, Globals.LastBlock.Height);
+                Assert.NotNull(Data.BlockchainData.GetBlockByHeight(632));
+
+                // A release pinning another block at 610 lets the node go back below it to take the pinned branch.
+                Globals.PinnedCheckpoints = new List<PinnedCheckpoint> { new(610, Hex(9_610), 60, 62) };
+                Assert.Null(Finality.RollbackRefusal(605));
+                Assert.True(Finality.Pardoned(61));
+                Assert.False(Finality.Pardoned(63));
+                // A pin naming the block this node holds orders nothing.
+                Globals.PinnedCheckpoints = new List<PinnedCheckpoint> { new(610, Hex(610), 60, 62) };
+                Assert.NotNull(Finality.RollbackRefusal(605));
+            }
+            finally { (Globals.FinalityEnforceHeight, Globals.PinnedCheckpoints) = prior; }
+        }
+
+        [Fact]
+        public async Task BelowTheEnforceGate_RollbacksAreAsBefore()
+        {
+            var prior = Globals.FinalityEnforceHeight;
+            try
+            {
+                Globals.FinalityEnforceHeight = long.MaxValue;
+                await FinalThrough610();
+                Assert.Null(Finality.RollbackRefusal(500));
+            }
+            finally { Globals.FinalityEnforceHeight = prior; }
+        }
+
+        [Fact]
+        public void PinnedCheckpoints_AreEmptyOnEveryNetwork()
+        {
+            Assert.Empty(Globals.PinnedCheckpointsMainnet);
+            Assert.Empty(Globals.PinnedCheckpointsTestnet);
+        }
+    }
+}

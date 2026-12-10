@@ -26,6 +26,14 @@ namespace VerifiedXCore.Services
         public long LastModifiedHeight { get; set; }
     }
 
+    /// <summary>
+    /// A checkpoint a release pins (Globals.PinnedCheckpoints): the canonical chain has <paramref name="Hash"/> at
+    /// <paramref name="Height"/>. It is the one path that can supersede a final checkpoint: a node holding another block
+    /// there may roll back below its final checkpoint to take the pinned one, and votes with target epochs from
+    /// <paramref name="FirstPardonedEpoch"/> to <paramref name="LastPardonedEpoch"/> are never finality evidence.
+    /// </summary>
+    public sealed record PinnedCheckpoint(long Height, string Hash, long FirstPardonedEpoch, long LastPardonedEpoch);
+
     /// <summary>A checkpoint of this chain that is justified (and perhaps final). The id is its epoch.</summary>
     public sealed class FinalityCheckpointRow
     {
@@ -110,6 +118,36 @@ namespace VerifiedXCore.Services
         /// <summary>Whether a voter's vote for a target counts: it is a voter of the link and its bond holds at the target.</summary>
         internal static bool Countable(string voter, List<string> voters, long targetHeight, LiteDatabase? db) =>
             voters.BinarySearch(voter, StringComparer.Ordinal) >= 0 && ValidatorBond.Holds(ValidatorBond.Row(voter, db), targetHeight);
+
+        // ── Nothing below final (Globals.FinalityEnforceHeight) ───────────────────────────────────
+
+        /// <summary>
+        /// Why this node may not roll its chain back to <paramref name="targetHeight"/> (keeping blocks up to it), or null.
+        /// From the enforce gate nothing goes below the last final checkpoint, by any path (a reorg, a deep reorg, a
+        /// snapshot restore, a self-heal): BlockRollbackUtility and SnapshotRestoreUtility ask this before they remove a
+        /// block. The one exception is a release's pinned checkpoint naming another block than this node's at a height it
+        /// holds: the node may go back below that height to take the pinned branch.
+        /// </summary>
+        public static string? RollbackRefusal(long targetHeight, LiteDatabase? db = null)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            if (tip + 1 < Globals.FinalityEnforceHeight) return null;
+            var final = LastFinal(db);
+            if (final == null) return null;
+            var finalHeight = FinalityVote.HeightOf(final.Epoch);
+            if (targetHeight >= finalHeight) return null;
+            if (PinOrders(targetHeight)) return null;
+            return $"block {finalHeight} is final: nothing is rolled back below it (asked to keep blocks up to {targetHeight})";
+        }
+
+        /// <summary>Whether a pinned checkpoint above <paramref name="targetHeight"/> names another block than this node holds there.</summary>
+        private static bool PinOrders(long targetHeight) =>
+            Globals.PinnedCheckpoints.Any(p => p.Height > targetHeight
+                && BlockchainData.GetBlockByHeight(p.Height)?.Hash is { } mine && !string.Equals(mine, p.Hash, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>Whether votes for <paramref name="targetEpoch"/> are pardoned by a pinned checkpoint (never finality evidence).</summary>
+        public static bool Pardoned(long targetEpoch) =>
+            Globals.PinnedCheckpoints.Any(p => targetEpoch >= p.FirstPardonedEpoch && targetEpoch <= p.LastPardonedEpoch);
 
         // ── Block start ───────────────────────────────────────────────────────────────────────────
 
