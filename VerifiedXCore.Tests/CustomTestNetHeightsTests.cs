@@ -419,6 +419,45 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Each prerequisite holds the new gates back on its own: the draw behind the seats' roles, the membership chain and
+        /// the election; votes behind the seats' roles, the V2 messages and evidence; the finality burn behind the
+        /// attestation burn. In each case that prerequisite alone is the highest.
+        /// </summary>
+        [Theory]
+        [InlineData("SeatRoles")]
+        [InlineData("MembershipChain")]
+        [InlineData("Vree")]
+        [InlineData("V2")]
+        [InlineData("Evidence")]
+        [InlineData("SlashBurn")]
+        public void EachPrerequisite_HoldsTheDrawnCommitteeAndFinalityGatesBack(string highest)
+        {
+            const long low = 9_000_000L, top = 9_500_000L;
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SeatPopulationHeight = low;
+            Globals.SeatRolesHeight = highest == "SeatRoles" ? top : low;
+            Globals.MembershipChainHeight = highest == "MembershipChain" ? top : low;
+            Globals.VreeActivationHeight = highest == "Vree" ? top : low;
+            Globals.SlashableMessageV2Height = highest == "V2" ? top : low;
+            Globals.EvidenceRecordHeight = highest == "Evidence" ? top : low;
+            Globals.SlashBurnHeight = highest == "SlashBurn" ? top : low;
+            Globals.DrawnCommitteeHeight = low;
+            Globals.FinalityVoteHeight = low;
+            Globals.FinalityEnforceHeight = low;
+            Globals.FinalitySlashBurnHeight = low;
+            Globals.ApplyNetworkHeights();
+
+            var drawHeldBack = highest is "SeatRoles" or "MembershipChain" or "Vree";
+            var votesHeldBack = highest is "SeatRoles" or "V2" or "Evidence";
+            Assert.Equal(drawHeldBack ? top : low, Globals.DrawnCommitteeHeight);
+            Assert.Equal(votesHeldBack ? top : low, Globals.FinalityVoteHeight);
+            Assert.Equal(votesHeldBack ? top : low, Globals.FinalityEnforceHeight);
+            Assert.Equal(votesHeldBack || highest == "SlashBurn" ? top : low, Globals.FinalitySlashBurnHeight);
+        }
+
+        /// <summary>
         /// The order rules only raise a height: finality may be enforced, and burned for, later than it is recorded.
         /// </summary>
         [Fact]

@@ -86,7 +86,9 @@ namespace VerifiedXCore.Tests
             var view = View();
             Assert.True(view.IsRotation);
             Assert.Equal(DrawnOpens, view.OpensAt);
-            Assert.Equal(VrfSeed.BlockHashAt(DrawnOpens), view.Epoch.EpochHash);
+            // Under its own epoch hash, never a block's: an emergency at this very block keys its signatures apart.
+            Assert.NotEqual(VrfSeed.BlockHashAt(DrawnOpens), view.Epoch.EpochHash);
+            Assert.Equal(VreeElection.RotationEpochHash(VreeElection.TermOf(_head, CasterMembershipStore.GetBySeq)!, VrfSeed.BlockHashAt), view.Epoch.EpochHash);
             Assert.Equal(DrawnLapse + VreeElection.HandoverBlocks, view.EffectiveFor(0));
             Assert.Null(view.RungClosed(0));
             // The candidates are the seats in force less the outgoing committee, in the seed's order.
@@ -155,6 +157,62 @@ namespace VerifiedXCore.Tests
             Assert.True(view.GoverningLapsed);
             var facts = new VreeElection.SignFacts { IsElector = true, CommitteeUnreachable = false, SurveyFresh = true };
             Assert.Null(VreeElection.SignRefusal(view, 0, facts));
+        }
+
+        /// <summary>
+        /// A stall inside the rotation's signing window, before the lapse, is an emergency: the rotation's later rungs would
+        /// take effect at the tip, below the lapse, where no block could carry them.
+        /// </summary>
+        [Fact]
+        public void AStallBeforeTheLapse_IsAnEmergency_AndTheRotationsLaterRungsWaitForTheLapse()
+        {
+            using var gates = new DrawnGates(H);
+            SeatsForTheDrawnTerm();
+            SeedFor(DrawnLapse, DrawnSeed);
+            VreeElection.ClearCachesForTests();
+
+            StallAt(DrawnOpens + 10, 5);
+            var rotation = View();
+            Assert.True(rotation.IsRotation);
+            Assert.Equal("a rotation's later rungs open at the lapse", rotation.RungClosed(1));
+            // The rotation is drawn from what the chain held when it opened, not from the lapse still ahead.
+            Assert.Equal(DrawnOpens, rotation.Epoch.BondHeight);
+
+            StallAt(DrawnOpens + 10, 400);
+            var stalled = View();
+            Assert.False(stalled.IsRotation);
+            Assert.Equal(VreeElection.EmergencyElectionChangeType, stalled.Epoch.ChangeType);
+
+            // A stall at the opening block itself: the emergency is keyed apart from the rotation some electors signed.
+            StallAt(DrawnOpens, 5);
+            var rotationAtOpening = View();
+            StallAt(DrawnOpens, 400);
+            var emergencyAtOpening = View();
+            Assert.True(rotationAtOpening.IsRotation);
+            Assert.False(emergencyAtOpening.IsRotation);
+            Assert.NotEqual(rotationAtOpening.Epoch.EpochHash, emergencyAtOpening.Epoch.EpochHash);
+        }
+
+        /// <summary>
+        /// After a seedless term lapses, a ratified emergency rung not yet in effect does not hide the lapse: the committee
+        /// stalled at the tip is still the lapsed one, so the electors may sign the next rung.
+        /// </summary>
+        [Fact]
+        public void APendingEmergencyRung_DoesNotHideTheLapsedCommitteeAtTheTip()
+        {
+            using var gates = new DrawnGates(H);
+            SeatsForTheDrawnTerm();
+            VreeElection.ClearCachesForTests();
+            StallAt(DrawnLapse + VreeElection.HandoverBlocks, 400);
+            var rung0 = Ratified(0);
+            Assert.True(CasterMembershipStore.TryAppend(rung0, out var why), why);
+            Assert.True(rung0.EffectiveFromHeight > Globals.LastBlock.Height);
+
+            StallAt(DrawnLapse + VreeElection.HandoverBlocks, 500);
+            var view = View();
+            Assert.True(view.GoverningLapsed);
+            var facts = new VreeElection.SignFacts { IsElector = true, CommitteeUnreachable = false, SurveyFresh = true };
+            Assert.DoesNotContain("rule 3", VreeElection.SignRefusal(view, 1, facts) ?? "");
         }
 
         [Fact]
