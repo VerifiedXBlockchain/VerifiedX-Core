@@ -26,6 +26,14 @@ namespace VerifiedXCore.Services
         public long LastModifiedHeight { get; set; }
     }
 
+    /// <summary>
+    /// A checkpoint a release pins (Globals.PinnedCheckpoints): the canonical chain has <paramref name="Hash"/> at
+    /// <paramref name="Height"/>. It is the one path that can supersede a final checkpoint: a node holding another block
+    /// there may roll back below its final checkpoint to take the pinned one, and votes with target epochs from
+    /// <paramref name="FirstPardonedEpoch"/> to <paramref name="LastPardonedEpoch"/> are never finality evidence.
+    /// </summary>
+    public sealed record PinnedCheckpoint(long Height, string Hash, long FirstPardonedEpoch, long LastPardonedEpoch);
+
     /// <summary>A checkpoint of this chain that is justified (and perhaps final). The id is its epoch.</summary>
     public sealed class FinalityCheckpointRow
     {
@@ -117,6 +125,95 @@ namespace VerifiedXCore.Services
         /// <summary>Whether a voter's vote for a target counts: it is a voter of the link and its bond holds at the target.</summary>
         internal static bool Countable(string voter, List<string> voters, long targetHeight, LiteDatabase? db) =>
             voters.BinarySearch(voter, StringComparer.Ordinal) >= 0 && ValidatorBond.Holds(ValidatorBond.Row(voter, db), targetHeight);
+
+        // ── Nothing below final (Globals.FinalityEnforceHeight) ───────────────────────────────────
+
+        /// <summary>
+        /// Why this node may not roll its chain back to <paramref name="targetHeight"/> (keeping blocks up to it), or null.
+        /// From the enforce gate nothing goes below the last final checkpoint, by any path (a reorg, a deep reorg, a
+        /// snapshot restore, a self-heal): BlockRollbackUtility and SnapshotRestoreUtility ask this before they remove a
+        /// block. The one exception is a release's pinned checkpoint naming another block than this node's at a height it
+        /// holds: the node may go back below that height to take the pinned branch.
+        /// </summary>
+        public static string? RollbackRefusal(long targetHeight, LiteDatabase? db = null)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            if (tip + 1 < Globals.FinalityEnforceHeight) return null;
+            var final = LastFinal(db);
+            if (final != null) NoteFinal(FinalityVote.HeightOf(final.Epoch), final.Hash);
+            // The highest final checkpoint this node has accepted, not only the state's: a snapshot from before the votes
+            // that finalized a checkpoint would otherwise make it forgotten, and a later rollback could remove it.
+            // A mark that cannot be read may be the only record of a newer final checkpoint: nothing is removed then.
+            if (AcceptedFinalHeight() is not long accepted)
+                return "the node's mark of the final checkpoint it accepted cannot be read; nothing is rolled back until it can";
+            var finalHeight = Math.Max(final == null ? -1 : FinalityVote.HeightOf(final.Epoch), accepted);
+            if (finalHeight < 0) return null;
+            if (targetHeight >= finalHeight) return null;
+            if (PinOrders(targetHeight)) return null;
+            return $"block {finalHeight} is final: nothing is rolled back below it (asked to keep blocks up to {targetHeight})";
+        }
+
+        /// <summary>This node's mark of the highest final checkpoint it accepted (its config database: outside the state a restore replaces).</summary>
+        public sealed class AcceptedFinalRow
+        {
+            public int Id { get; set; } = 1;
+            /// <summary>The chain's name at the checkpoint when it was accepted: a mark from another chain epoch (a chain reset) does not count.</summary>
+            public string ChainId { get; set; } = "";
+            public long Height { get; set; }
+            public string Hash { get; set; } = "";
+        }
+
+        private const string AcceptedFinalCollection = "rsrv_finality_accepted";
+        private static readonly object AcceptedLock = new();
+
+        /// <summary>Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.</summary>
+        internal static void NoteFinal(long height, string hash)
+        {
+            try
+            {
+                var col = DbContext.DB_Config?.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection);
+                if (col == null) return;
+                var chainId = ConsensusMessageFormatter.ChainIdAt(height);
+                lock (AcceptedLock)
+                {
+                    var row = col.FindById(1);
+                    if (row != null && row.ChainId == chainId && row.Height >= height) return;
+                    col.Upsert(new AcceptedFinalRow { ChainId = chainId, Height = height, Hash = hash ?? "" });
+                }
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint could not be noted: {ex.Message}", "Finality.NoteFinal"); }
+        }
+
+        /// <summary>Test seam: a failing read of the mark.</summary>
+        internal static bool AcceptedFinalReadFailsForTests;
+
+        /// <summary>The height of the highest final checkpoint this node accepted on this chain, -1 for none, or null when it cannot be read.</summary>
+        internal static long? AcceptedFinalHeight()
+        {
+            try
+            {
+                if (AcceptedFinalReadFailsForTests) throw new IOException("test");
+                var db = DbContext.DB_Config;
+                if (db == null) return null;
+                var row = db.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection).FindById(1);
+                if (row == null || row.Height <= 0) return -1;
+                return row.ChainId == ConsensusMessageFormatter.ChainIdAt(row.Height) ? row.Height : -1;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint cannot be read: {ex.Message}", "Finality.AcceptedFinalHeight");
+                return null;
+            }
+        }
+
+        /// <summary>Whether a pinned checkpoint above <paramref name="targetHeight"/> names another block than this node holds there.</summary>
+        private static bool PinOrders(long targetHeight) =>
+            Globals.PinnedCheckpoints.Any(p => p.Height > targetHeight
+                && BlockchainData.GetBlockByHeight(p.Height)?.Hash is { } mine && !string.Equals(mine, p.Hash, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>Whether votes for <paramref name="targetEpoch"/> are pardoned by a pinned checkpoint (never finality evidence).</summary>
+        public static bool Pardoned(long targetEpoch) =>
+            Globals.PinnedCheckpoints.Any(p => targetEpoch >= p.FirstPardonedEpoch && targetEpoch <= p.LastPardonedEpoch);
 
         // ── Block start ───────────────────────────────────────────────────────────────────────────
 
@@ -272,6 +369,7 @@ namespace VerifiedXCore.Services
                 sourceRow.FinalAtHeight = height;
                 sourceRow.LastModifiedHeight = StateWriteContext.StampHeight;
                 Checkpoints(db).Upsert(sourceRow);
+                if (db == null) NoteFinal(FinalityVote.HeightOf(sourceRow.Epoch), sourceRow.Hash);
             }
         }
 
