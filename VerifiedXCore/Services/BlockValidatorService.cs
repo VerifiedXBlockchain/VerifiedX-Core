@@ -872,6 +872,15 @@ namespace VerifiedXCore.Services
                     return result;//block rejected due to chainref difference
                 }
 
+                // From the finality enforce height a release's checkpoint pins name blocks of this network's chain: a block
+                // at a pinned height with another hash is from a chain that is not this network's, however it arrived.
+                if (Finality.CheckpointPinRefusal(block.Height, block.Hash) is { } notPinned)
+                {
+                    NoteRefusedForItsContents(block);
+                    DbContext.Rollback("BlockValidatorService.ValidateBlock()-checkpointPin", notPinned);
+                    return result;
+                }
+
                 var blockVersion = BlockVersionUtility.GetBlockVersion(block.Height);
 
                 if (block.Version != blockVersion)

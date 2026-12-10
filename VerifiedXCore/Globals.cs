@@ -1365,6 +1365,15 @@ namespace VerifiedXCore
         public static readonly List<Services.PinnedCheckpoint> PinnedCheckpointsTestnet = new();
 
         /// <summary>
+        /// Recent final checkpoints each release carries (Services.Finality.CheckpointPinRefusal): from
+        /// <see cref="FinalityEnforceHeight"/> a chain without these blocks is not this network's. Empty until a release
+        /// sets one; the network's list is set when its heights are applied.
+        /// </summary>
+        public static List<Services.CheckpointPin> CheckpointPins = new();
+        public static readonly List<Services.CheckpointPin> CheckpointPinsMainnet = new();
+        public static readonly List<Services.CheckpointPin> CheckpointPinsTestnet = new();
+
+        /// <summary>
         /// From this height the Base contract's validator list is the seats and a mint is signed in the V6 form. Set on a
         /// network once the V6 contract is deployed there. Never before <see cref="SeatRolesHeight"/>.
         /// </summary>
