@@ -31,8 +31,12 @@ namespace VerifiedXCore.Tests
         private sealed class AsValidator : IDisposable
         {
             private readonly (string, bool, bool, bool, string) _prior = (Globals.ValidatorAddress, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers, BaseBridgeService.ContractAddress);
+            private readonly Func<Task<BaseBridgeService.PendingRemoval?>>? _priorPending = BaseBridgeService.ReadPendingRemovalForTests;
             public AsValidator(V validator, string contract)
             {
+                // No removal pending unless a test says otherwise: a V6 change is judged beside it.
+                BaseBridgeService.ReadPendingRemovalForTests ??= () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0));
                 AccountData.GetAccounts().InsertSafe(new Account { Address = validator.Address, PublicKey = validator.Pub, PrivateKey = "0" + validator.Key.secret.ToString("x") });
                 Globals.ValidatorAddress = validator.Address;
                 Globals.IsChainSynced = true;
@@ -44,6 +48,7 @@ namespace VerifiedXCore.Tests
             {
                 (Globals.ValidatorAddress, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers, BaseBridgeService.ContractAddress) = _prior;
                 BaseBridgeService.ReadSignerViewForTests = null;
+                BaseBridgeService.ReadPendingRemovalForTests = _priorPending;
             }
         }
 
