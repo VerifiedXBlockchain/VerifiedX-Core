@@ -51,7 +51,7 @@ namespace VerifiedXCore.Tests
             }
             var committee = ConsensusCertificateVerifier.TargetFor(block).Expected?.Committee ?? Committee;
             var text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(block.Height), block.Height, block.Hash, block.Validator,
-                block.PrevHash, block.Timestamp, committee, new List<GaveUpEntry>(), AttestationV2.None));
+                block.PrevHash, block.Timestamp, committee, new List<GaveUpEntry>(), SlashDigest.ForBlock(block)!));
             block.ConsensusCertificate = new ConsensusCertificate
             {
                 BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,

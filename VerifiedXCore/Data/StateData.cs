@@ -254,9 +254,30 @@ namespace VerifiedXCore.Data
             return names.ToArray();
         }
 
-        /// <summary>The height of the last block whose state was applied in full (an incomplete or failed apply does not count), or -1. Read without a lock.</summary>
+        /// <summary>
+        /// The height of the last block whose state was applied in full (an incomplete or failed apply does not count), or -1.
+        /// Read without a lock. Lowered where the state is taken back (a wipe for a rebuild or restore, the slot a restore
+        /// copies, a fast rollback's undo) and seeded with the stored tip at start; the slashing digest of a block is read
+        /// only once this reaches its parent (SlashDigest.ForBlock).
+        /// </summary>
         public static long StateAppliedThrough => Volatile.Read(ref _stateAppliedThrough);
         private static long _stateAppliedThrough = -1;
+
+        /// <summary>The state was taken back to, or put back as of, block <paramref name="height"/> (-1: wiped).</summary>
+        internal static void NoteStateAppliedThrough(long height) => Volatile.Write(ref _stateAppliedThrough, height);
+
+        /// <summary>
+        /// At start, once the tip is read from the store: the state on disk was applied through it, unless a rebuild or a
+        /// restore that did not finish says otherwise (that node judges no block until one completes). Nothing changes when
+        /// this process already applied or rebuilt state.
+        /// </summary>
+        internal static void SeedStateAppliedThroughAtStart()
+        {
+            if (StateAppliedThrough >= 0 || Globals.LastBlock == null || Globals.LastBlock.Height < 0) return;
+            var status = Services.StateTreiStatusService.GetStatus();
+            if (status?.RestoreDestroyed == true || status?.RebuildInProgress == true || Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
+            NoteStateAppliedThrough(Globals.LastBlock.Height);
+        }
 
         public static async Task<bool> UpdateTreis(Block block)
         {

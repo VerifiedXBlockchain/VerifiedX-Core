@@ -99,6 +99,9 @@ namespace VerifiedXCore.Services
             // Evidence recorded against validators: small. A row is deleted only by a fast rollback, which removes the rows
             // recorded above its target and marks every slot above it unusable, so no slot's diff misses a deletion.
             new SnapColl { Tag = "valevid", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = SlashingEvidence.Collection, DiffTracked = true },
+            // The slashing digest's entries, written and removed with the evidence rows (and, from B5, the corrections): the
+            // same rule. Without them a restored node would sign D_0 and its certificates would count for nothing.
+            new SnapColl { Tag = "slashdig", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = SlashDigest.Collection, DiffTracked = true },
             // Burns the seats attested: small, rows never deleted.
             new SnapColl { Tag = "burnatt", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, DiffTracked = true },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so

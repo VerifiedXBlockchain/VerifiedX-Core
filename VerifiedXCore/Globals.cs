@@ -1260,6 +1260,13 @@ namespace VerifiedXCore
         public const long EvidenceRecordTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// The addresses a new genesis carries as slashed (slashing design v1 §8): they enter the slashing digest's D_0
+        /// (Services.SlashDigest.Initial). Empty on every network; only the new genesis's release fills it, and it is a
+        /// consensus value, never read from node configuration.
+        /// </summary>
+        public static IReadOnlyList<string> SlashDigestCarriedSlashed = Array.Empty<string>();
+
+        /// <summary>
         /// From this height a certificate counts an attestation that names blocks its signer gave up on only with proof that
         /// the signer was released from them. Equal to <see cref="SlashableMessageV2Height"/> by default; left unset only
         /// to ship the V2 text without that proof. Never before <see cref="SlashableMessageV2Height"/>.
