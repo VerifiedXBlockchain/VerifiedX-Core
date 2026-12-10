@@ -527,7 +527,7 @@ namespace VerifiedXCore.Services
                 // the bond's slash. The balance is in another database: it is debited after them, and a debit that fails takes
                 // them off again. The row is written marked as owing its debit, with the balance the debit is taken from, and
                 // the mark comes off once the debit has landed: a node that stops between any two of these writes holds a marked
-                // row, and judges no block until the debit is completed once (or found landed) from those two numbers, or its
+                // row, and judges no block until the debit is completed once (or found landed) from those two numbers and then its
                 // state is restored or rebuilt (CompletePendingBurns). A replay of the block finds the row and never debits twice.
                 var priorBondStamp = 0L;
                 var writes = new List<Action>
@@ -619,7 +619,9 @@ namespace VerifiedXCore.Services
         /// marked as owing its debit was cut off by a stop between its writes. The signer's balance says which: still the
         /// balance the burn read, the debit never landed and is made now, once; that less the amount burned, it landed and
         /// only the mark is taken off. Either way the rest of that block's writes may be missing, so the state is flagged as
-        /// incomplete (a restore or rebuild repairs it). Any other balance proves neither: the row stays marked, the state is
+        /// cut off in a burn (StateTreiStatus.BurnCutOff), before the debit or the mark, and the node judges and commits no
+        /// block until a snapshot restore or a rebuild repairs it (<see cref="HoldsBlocks"/>). A flag that cannot be written
+        /// leaves the row marked, to be looked at again. Any other balance proves neither: the row stays marked, the state is
         /// flagged, and the node judges no block until a snapshot restore or a rebuild replaces the state. Returns how many
         /// burns are still owed.
         /// </summary>
@@ -631,46 +633,57 @@ namespace VerifiedXCore.Services
             var owed = 0;
             foreach (var row in pending)
             {
-                string done;
                 try
                 {
                     var account = StateData.GetSpecificAccountStateTrei(row.Address);
+                    bool debitNow;
+                    string done;
                     if (account != null && account.Balance == row.BalanceBeforeDebit)
-                    {
-                        account.Balance -= row.Burned;
-                        if (BlockchainData.GetBlockByHeight(row.RecordedAtHeight)?.StateRoot is { } root) account.StateRoot = root;
-                        var written = BurnDebitForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
-                        if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
-                        done = $"its debit of {row.Burned} VFX had not landed and was made now";
-                    }
+                        (debitNow, done) = (true, $"its debit of {row.Burned} VFX had not landed and is made now");
                     else if (account != null && account.Balance == row.BalanceBeforeDebit - row.Burned)
-                        done = "its debit had landed";
+                        (debitNow, done) = (false, "its debit had landed");
                     else
                     {
                         owed++;
-                        StateTreiStatusService.SetIncompleteApply(
+                        StateTreiStatusService.SetBurnCutOff(
                             $"The burn of offence {row.Key} in block {row.RecordedAtHeight} was cut off before its debit was known to land, and the balance of {row.Address} " +
                             $"({account?.Balance.ToString() ?? "no account"}) is neither {row.BalanceBeforeDebit} nor {row.BalanceBeforeDebit - row.Burned}: no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
                         continue;
+                    }
+                    // The hold is written before the debit and the mark: a stop from here on leaves the row still marked (looked
+                    // at again) or the state flagged, never neither. Not written, the row stays marked and blocks stay held.
+                    if (!StateTreiStatusService.SetBurnCutOff($"Block {row.RecordedAtHeight} was cut off in the burn of offence {row.Key} ({done}); the rest of that block's writes may be missing: no block is judged until a snapshot restore or a rebuild ('rebuildstate')."))
+                    {
+                        owed++;
+                        continue;
+                    }
+                    if (debitNow)
+                    {
+                        account!.Balance -= row.Burned;
+                        if (BlockchainData.GetBlockByHeight(row.RecordedAtHeight)?.StateRoot is { } root) account.StateRoot = root;
+                        var written = BurnDebitForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
+                        if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
                     }
                     MarkDebited(row.Key, d);
                 }
                 catch (Exception ex)
                 {
                     owed++;
-                    StateTreiStatusService.SetIncompleteApply($"The burn of offence {row.Key} in block {row.RecordedAtHeight} owes its debit and could not be completed ({ex.Message}): no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
+                    StateTreiStatusService.SetBurnCutOff($"The burn of offence {row.Key} in block {row.RecordedAtHeight} owes its debit and could not be completed ({ex.Message}): no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
                     continue;
                 }
-                StateTreiStatusService.SetIncompleteApply($"Block {row.RecordedAtHeight} was cut off in the burn of offence {row.Key} ({done}); the rest of that block's writes may be missing.");
             }
             return owed;
         }
 
         /// <summary>
-        /// Whether this node may judge no block: a burn still owes its debit after <see cref="CompletePendingBurns"/>. Called
-        /// under the block lock only, where no block is being applied (a row is marked while its own block applies).
+        /// Whether this node may judge no block: a burn still owes its debit after <see cref="CompletePendingBurns"/>, or a burn
+        /// a stop cut off was completed (or found landed) and the rest of its block's writes may be missing, until a snapshot
+        /// restore or a rebuild repairs the state (StateTreiStatusService.HeldForBurnRepair). Called under the block lock only,
+        /// where no block is being applied (a row is marked while its own block applies).
         /// </summary>
-        public static bool HoldsBlocks(LiteDatabase? db = null) => AnyDebitPending(db) && CompletePendingBurns(db) > 0;
+        public static bool HoldsBlocks(LiteDatabase? db = null) =>
+            (AnyDebitPending(db) && CompletePendingBurns(db) > 0) || StateTreiStatusService.HeldForBurnRepair();
 
         /// <summary>
         /// Runs <paramref name="writes"/> as one write to <paramref name="db"/>: each in turn, then committed together, or
