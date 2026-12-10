@@ -754,6 +754,9 @@ namespace VerifiedXCore
             // vBTC.b: contract validators keep the Base contract's validator set in step with VFX (from BaseBridgeV4Height)
             _ = Task.Run(Bitcoin.Services.BaseValidatorSyncService.ValidatorSyncLoop);
 
+            // Finality (from FinalityVoteHeight): seats vote on checkpoints; casters gather the votes into blocks.
+            _ = Task.Run(Services.FinalityVoteService.VoteLoop);
+
             // V2 Bridge: Caster consensus for burn exits
             _ = Task.Run(() => Bitcoin.Services.BurnExitConsensusService.ConsensusLoop(CancellationToken.None));
 
