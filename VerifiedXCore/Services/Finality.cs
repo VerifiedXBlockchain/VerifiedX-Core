@@ -128,16 +128,20 @@ namespace VerifiedXCore.Services
         /// on (a change point must be reached), and only one side of a split network has a committee quorum to make blocks
         /// or the electorate to elect one, so two sides cannot each shrink their voters and finalize apart.
         /// </remarks>
-        public static List<string> VotersFor(long sourceEpoch, LiteDatabase? db = null)
+        /// <param name="atHeight">The height being judged (the block carrying or counting the vote; the tip + 1 for a node's
+        /// own reads, the default). From the enforce height the suspended and departed members are left out whatever the
+        /// source's height, so an outage that began before the gate can still recover after it.</param>
+        public static List<string> VotersFor(long sourceEpoch, LiteDatabase? db = null, long? atHeight = null)
         {
             var final = Checkpoints(db).Find(x => x.Final && x.Epoch <= sourceEpoch).OrderByDescending(x => x.Epoch).FirstOrDefault();
             if (final == null) return new List<string>();
             var members = ValidatorSeats.SetInForceAt(FinalityVote.HeightOf(final.Epoch), db)?.Members ?? new List<string>();
-            // From the enforce height, judged by the source's height so every node and every block reads one answer for a
-            // link: less every member that is suspended (for a finality outage or for plain silence) or out (it left, or its
-            // bond went). One that does not vote must not keep the count needed out of reach, and leaving never makes it a
-            // voter. While finality is only recorded, the voters are the set as it was.
-            if (FinalityVote.HeightOf(sourceEpoch) < Globals.FinalityEnforceHeight) return members;
+            // From the enforce height, at the height being judged (a block's, the same on every node): less every member that
+            // is suspended (for a finality outage or for plain silence) or out (it left, or its bond went). One that does not
+            // vote must not keep the count needed out of reach, and leaving never makes it a voter. Below it, while finality
+            // is only recorded, the voters are the set as it was, so blocks judged then keep their rules.
+            var judged = atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
+            if (judged < Globals.FinalityEnforceHeight) return members;
             return members.Where(a => ValidatorSeats.Row(a, db) is not { State: SeatState.Suspended or SeatState.Out }).ToList();
         }
 
@@ -296,7 +300,7 @@ namespace VerifiedXCore.Services
             {
                 var held = FinalityVotePool.ForTarget(target).Where(r => r.Vote.SourceEpoch == source.Epoch
                     && string.Equals(r.Vote.SourceHash, source.Hash, StringComparison.OrdinalIgnoreCase)).ToList();
-                voters ??= VotersFor(source.Epoch, db);
+                voters ??= VotersFor(source.Epoch, db, tipHeight + 1);
                 var need = Need(voters.Count);
                 if (held.Count == 0) { QuorumSeen.TryRemove(target, out _); continue; }
                 var targetHeight = FinalityVote.HeightOf(target);
@@ -444,7 +448,7 @@ namespace VerifiedXCore.Services
             if (target == null || !string.Equals(target.Hash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
             var source = Checkpoints(db).FindById(v.SourceEpoch);
             if (source == null || !source.Justified || !string.Equals(source.Hash, v.SourceHash, StringComparison.OrdinalIgnoreCase)) return "the source is not a justified checkpoint of this chain";
-            if (!votersCache.TryGetValue(v.SourceEpoch, out var voters)) votersCache[v.SourceEpoch] = voters = VotersFor(v.SourceEpoch, db);
+            if (!votersCache.TryGetValue(v.SourceEpoch, out var voters)) votersCache[v.SourceEpoch] = voters = VotersFor(v.SourceEpoch, db, height);
             if (!Countable(v.Voter, voters, targetHeight, db)) return "not a voter of the link with a bond held at the target";
             if (Votes(db).FindById($"{v.TargetEpoch}|{v.Voter}") != null) return "this voter's vote for this target is already carried";
             if (string.IsNullOrEmpty(c.Signature) || !SignatureService.VerifySignature(v.Voter, v.Text, c.Signature)) return "the signature is not the voter's";
@@ -481,7 +485,7 @@ namespace VerifiedXCore.Services
 
         private static void Count(long source, long target, long height, LiteDatabase? db)
         {
-            var voters = VotersFor(source, db);
+            var voters = VotersFor(source, db, height);
             var need = Need(voters.Count);
             var targetHeight = FinalityVote.HeightOf(target);
             var onLink = Votes(db).Find(x => x.TargetEpoch == target && x.SourceEpoch == source).ToList()

@@ -93,6 +93,11 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(4, Finality.VotersFor(60).Count);
                 Globals.FinalityEnforceHeight = 600;
                 Assert.Equal(new[] { _seats[0].Address, _seats[1].Address }.OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60).OrderBy(a => a, StringComparer.Ordinal));
+                // Judged by the height being judged, not the source's: a source from before the gate, an outage that began
+                // then, still recovers once blocks are judged past the gate; blocks judged before it keep the old set.
+                Globals.FinalityEnforceHeight = 700;
+                Assert.Equal(4, Finality.VotersFor(60, null, 699).Count);
+                Assert.Equal(2, Finality.VotersFor(60, null, 700).Count);
             }
             finally { Globals.FinalityEnforceHeight = prior; }
         }
