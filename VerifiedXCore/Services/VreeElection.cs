@@ -462,7 +462,9 @@ namespace VerifiedXCore.Services
             if (committee == null)
                 return null;
             var anchor = VrfSeed.AnchorHeight(stallHeight);
-            return BuildEpoch(EmergencyElectionChangeType, stallHash, VrfSeed.SeedMaterialAt(anchor), anchor, stallHeight, committee);
+            // From the draw's gate the seed is a Bitcoin block's, fixed an epoch ahead (CommitteeSeed.EmergencyFor): the
+            // committee chooses which block at the anchor is certified, so the anchor's own material was its to choose among.
+            return BuildEpoch(EmergencyElectionChangeType, stallHash, CommitteeSeed.EmergencyFor(stallHeight) ?? VrfSeed.SeedMaterialAt(anchor), anchor, stallHeight, committee);
         }
 
         /// <summary>E': the rotation ending the term <paramref name="term"/> started, replacing the committee of <paramref name="current"/>.</summary>

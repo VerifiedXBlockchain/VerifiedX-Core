@@ -158,6 +158,26 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void FromTheGate_TheEmergencyElection_DrawsWithTheBitcoinSeedFixedAnEpochAhead()
+        {
+            using var gates = new DrawnGates(H);
+            SeatsInForceAt(H, _electors.Concat(_committee).Select(m => m.Address));
+            DbContext.DB_BtcAttest.GetCollection<EmergencySeedRow>(CommitteeSeed.EmergencyCollection).Upsert(new EmergencySeedRow
+            {
+                Epoch = VrfSeed.Epoch(H), Seed = DrawnSeed, SeedFixedAtHeight = 1,
+            });
+            VreeElection.ClearCachesForTests();
+            var drawn = VreeElection.EpochForStall(H, "h")!;
+            Assert.Equal(DrawnSeed, drawn.Seed);
+            Assert.Equal(VreeElection.Ranked(DrawnSeed, _electors.Select(m => m.Address)), drawn.Ranked);
+
+            // Below the gate the anchor's material, as before.
+            Globals.DrawnCommitteeHeight = long.MaxValue;
+            VreeElection.ClearCachesForTests();
+            Assert.NotEqual(DrawnSeed, VreeElection.EpochForStall(H, "h")!.Seed);
+        }
+
+        [Fact]
         public void BeforeItsTermEnds_AReachableCommitteeIsNotReplaced()
         {
             using var gates = new DrawnGates(H);
