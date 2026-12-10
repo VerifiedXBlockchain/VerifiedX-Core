@@ -125,18 +125,17 @@ namespace VerifiedXCore.Tests
             Assert.Equal(700, row.LastModifiedHeight);
         }
 
+        /// <summary>
+        /// The block's timestamp, which its producer chooses (any time after its parent's), does not move the seed's block:
+        /// a lag read from it would let the producer pick among Bitcoin blocks already mined.
+        /// </summary>
         [Fact]
-        public async Task ATipBehindTheBlockTime_PushesTheSeedsBlockFurtherOut()
+        public async Task TheBlocksTimestamp_DoesNotMoveTheSeedsBlock()
         {
-            // 25 minutes behind: two steps of ten minutes, two Bitcoin blocks each.
-            Attest(1_000, 1_010, Now - 1_500);
+            Attest(1_000, 1_010, Now - 50_000);
             await Apply(600);
-            await Apply(700);
-            Assert.Equal(1_010 + 3 + 4, CommitteeSeed.Row(800)!.BitcoinHeight);
-            // A tip time ahead of the block (a miner's clock) adds nothing.
-            Assert.Equal(3, CommitteeSeed.LagBlocks(-5_000));
-            Assert.Equal(3 + 2, CommitteeSeed.LagBlocks(600));
-            Assert.Equal(3 + 2, CommitteeSeed.LagBlocks(1_199));
+            await Apply(700, timestamp: Now);
+            Assert.Equal(1_010 + 3, CommitteeSeed.Row(800)!.BitcoinHeight);
         }
 
         [Fact]
