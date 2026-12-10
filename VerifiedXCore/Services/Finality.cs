@@ -196,24 +196,43 @@ namespace VerifiedXCore.Services
             if (source == null) return null;
             var current = FinalityVote.EpochOf(tipHeight);
             if (current - source.Epoch < Globals.FinalityCensorshipEpochs) return null;
-            var voters = VotersFor(source.Epoch, db);
-            var need = Need(voters.Count);
-            for (var target = current; target > source.Epoch; target--)
+            List<string>? voters = null;
+            // Only the targets the pool can hold, newest first; the pool is asked before any stored state is read.
+            for (var target = current; target > source.Epoch && target >= current - Globals.FinalityVoteKeepEpochs; target--)
             {
+                var held = FinalityVotePool.ForTarget(target).Where(r => r.Vote.SourceEpoch == source.Epoch
+                    && string.Equals(r.Vote.SourceHash, source.Hash, StringComparison.OrdinalIgnoreCase)).ToList();
+                voters ??= VotersFor(source.Epoch, db);
+                var need = Need(voters.Count);
+                if (held.Count == 0) { QuorumSeen.TryRemove(target, out _); continue; }
                 var targetHeight = FinalityVote.HeightOf(target);
                 var mine = CheckpointCommitment.At(targetHeight, db)?.Commitment;
                 var block = BlockchainData.GetBlockByHeight(targetHeight);
                 if (mine == null || block == null) continue;
-                var held = FinalityVotePool.ForTarget(target).Count(r => r.Vote.SourceEpoch == source.Epoch
-                    && string.Equals(r.Vote.SourceHash, source.Hash, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(r.Vote.TargetHash, block.Hash, StringComparison.OrdinalIgnoreCase)
+                // A held vote counts only while nothing of its voter for this target is carried: a voter whose other vote
+                // is in a block can add nothing, and the votes the link already counted are added from state.
+                var uncarried = held.Count(r => string.Equals(r.Vote.TargetHash, block.Hash, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(r.Vote.TargetCommitment, mine, StringComparison.Ordinal)
+                    && Votes(db).FindById($"{target}|{r.Vote.Voter}") == null
                     && Countable(r.Vote.Voter, voters, targetHeight, db));
-                if (held >= need)
-                    return $"no checkpoint justified since epoch {source.Epoch}, and this node holds {held} of the {need} votes that justify epoch {target}, which no block carries";
+                var counted = Votes(db).Find(x => x.TargetEpoch == target && x.SourceEpoch == source.Epoch && x.Counted).ToList()
+                    .Count(x => Countable(x.Voter, voters, targetHeight, db));
+                if (uncarried == 0 || uncarried + counted < need) { QuorumSeen.TryRemove(target, out _); continue; }
+                // The committee is given time to carry a quorum that has just formed (after an outage, say).
+                var since = QuorumSeen.GetOrAdd(target, tipHeight);
+                if (tipHeight - since < CensorshipGraceBlocks) continue;
+                return $"no checkpoint justified since epoch {source.Epoch}, and for {tipHeight - since} blocks this node has held {uncarried} votes that with the {counted} carried would justify epoch {target}, which no block carries";
             }
             return null;
         }
+
+        /// <summary>Blocks a quorum this node holds is given to be carried before its absence is taken as censorship: two checkpoints.</summary>
+        public static long CensorshipGraceBlocks => 2 * Globals.FinalityEpochBlocks;
+
+        /// <summary>Node-local: the tip at which this node first held an includable quorum for a target.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> QuorumSeen = new();
+
+        internal static void ResetCensorshipForTests() => QuorumSeen.Clear();
 
         /// <summary>The longest a node waits for a fresh block to be final: three checkpoints and the vote delay, with room.</summary>
         public static int WaitSeconds =>
