@@ -154,6 +154,7 @@ namespace VerifiedXCore.Services
                     RestoreDestroyed = restoreDestroyed,
                     RebuildInProgress = existing?.RebuildInProgress,
                     IncompleteApply = existing?.IncompleteApply, // a later failure does not repair the omitted writes
+                    BurnCutOff = existing?.BurnCutOff,
                 };
 
                 // One write replaces the record: a delete then an insert left no record (and no restore stop) if
@@ -179,25 +180,40 @@ namespace VerifiedXCore.Services
         /// <see cref="StateTreiStatus.IncompleteApply"/> keeps probation from marking it synced until a rebuild or a snapshot
         /// restore repairs the omitted writes.
         /// </summary>
-        public static void SetIncompleteApply(string reason)
+        public static void SetIncompleteApply(string reason) => MarkIncomplete(reason, burnCutOff: false);
+
+        /// <summary>
+        /// As <see cref="SetIncompleteApply"/>, for a burn a stop cut off between its writes, and with
+        /// <see cref="StateTreiStatus.BurnCutOff"/> set in the same write: this node then judges no block until a rebuild or a
+        /// snapshot restore repairs the state (<see cref="HeldForBurnRepair"/>). Returns whether both marks were written.
+        /// </summary>
+        public static bool SetBurnCutOff(string reason) => MarkIncomplete(reason, burnCutOff: true);
+
+        /// <summary>Whether a burn a stop cut off left the state missing writes, and no rebuild or restore has repaired it since.</summary>
+        public static bool HeldForBurnRepair() => GetStatus() is { IncompleteApply: true, BurnCutOff: true };
+
+        private static bool MarkIncomplete(string reason, bool burnCutOff)
         {
             SetFailed(reason);
             try
             {
                 var db = DbContext.DB_AccountStateTrei;
-                if (db == null) return;
+                if (db == null) return false;
                 var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
                 var status = col.FindOne(x => true);
-                if (status == null) return;
+                if (status == null) return false;
                 status.IncompleteApply = true;
+                if (burnCutOff) status.BurnCutOff = true;
                 col.Upsert(status);
                 db.Checkpoint();
                 ErrorLogUtility.LogError($"{reason} Blocks that apply cleanly afterwards do not restore the writes it omitted: run rebuildstate, or restore a snapshot, to repair the state.",
                     "StateTreiStatusService.SetIncompleteApply");
+                return !burnCutOff || HeldForBurnRepair();
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Could not record the incomplete state application: {ex.Message}", "StateTreiStatusService.SetIncompleteApply");
+                return false;
             }
         }
 

@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
     /// Transactions are judged as block validation judges them (VerifyTX at a block height) and applied with UpdateTreis.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class ValidatorBondTests : IDisposable
+    public partial class ValidatorBondTests : IDisposable
     {
         private const long Rule = 200;
         private const long Grandfather = 180;

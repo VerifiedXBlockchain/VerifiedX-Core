@@ -24,8 +24,20 @@ namespace VerifiedXCore.Services
         public long RecordedAtHeight { get; set; }
         /// <summary>The evidence as it was sent: both messages and both signatures, for anyone to check again.</summary>
         public string Evidence { get; set; } = "";
-        /// <summary>Whether this evidence burned the signer's bond. False while evidence is only recorded.</summary>
-        public bool Burned { get; set; }
+        /// <summary>
+        /// The VFX this evidence burned from the signer: min(balance, the stake its bond held) for an offence at or above the
+        /// burn height of its kind, 0 for one that is only recorded (or whose bond no longer held a stake, which still ejects).
+        /// A rollback across its block puts it back (a restore, as the bond row changed with it).
+        /// </summary>
+        public decimal Burned { get; set; }
+        /// <summary>
+        /// Set while this row's burn is written but its debit is not known to have landed: the row and the slash are one
+        /// write, the balance (another database) is debited after it, and the mark comes off once the debit has. A row still
+        /// marked when no block is being applied is a burn a stopped node left half done (<see cref="SlashingEvidence.CompletePendingBurns"/>).
+        /// </summary>
+        public bool DebitPending { get; set; }
+        /// <summary>The signer's balance as the burn read it, before its debit: what tells, after a stop, whether the debit landed.</summary>
+        public decimal BalanceBeforeDebit { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -55,7 +67,10 @@ namespace VerifiedXCore.Services
     /// for it. Every node checks it from the two signed messages and chain data alone: the membership chain (the signer sat
     /// on the committee the text names, or was an elector of the election), the bond row (held at the message height), this
     /// chain's id and epoch at that height, and the evidence table. Each offence is recorded once, from the block that
-    /// carries its first accepted evidence; nothing else changes. Nobody is burned or ejected, and P is untouched.
+    /// carries its first accepted evidence. From <see cref="Globals.SlashBurnHeight"/> an attestation offence at or above that
+    /// height (an election one from <see cref="Globals.ElectionSlashBurnHeight"/>) also burns min(balance, the stake) from
+    /// the signer, with nothing credited, and slashes its bond for good (<see cref="ValidatorBondRow.SlashedAtHeight"/>): the
+    /// address is ejected, and evidence against it is refused from then on. P is untouched until its next change point.
     /// </summary>
     public static class SlashingEvidence
     {
@@ -74,7 +89,7 @@ namespace VerifiedXCore.Services
         public const int MaxDataChars = 32_768;
         /// <summary>A record with more casters than this is not a committee's: refused before any payload is built.</summary>
         public const int MaxRecordCasters = 256;
-        /// <summary>The most offences recorded against one signer while evidence burns nothing.</summary>
+        /// <summary>The most offences recorded against one signer that burn nothing. An offence that burns is never refused by it.</summary>
         public const int MaxRowsPerSigner = 16;
 
         private static LiteDatabase Db => DbContext.DB_BtcAttest;
@@ -88,6 +103,7 @@ namespace VerifiedXCore.Services
             var rows = db.GetCollection<ValidatorEvidenceRow>(Collection);
             rows.EnsureIndex(x => x.LastModifiedHeight);
             rows.EnsureIndex(x => x.Address);
+            rows.EnsureIndex(x => x.DebitPending);
         }
 
         /// <summary>The key of one offence: the signer, the kind, and the height (an attestation) or the epoch and rung (an election).</summary>
@@ -113,16 +129,33 @@ namespace VerifiedXCore.Services
             : Rows(db).Find(x => x.Address == address).Where(r => string.Equals(r.Address, address, StringComparison.Ordinal))
                 .OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
 
+        /// <summary>
+        /// The VFX that evidence recorded by the block at <paramref name="height"/> burned from <paramref name="address"/>, its
+        /// debit landed: what the block's parent left on the balance beyond what it holds now. Zero for a block not yet applied.
+        /// </summary>
+        public static decimal BurnedInBlock(string? address, long height, LiteDatabase? db = null) =>
+            RowsFor(address, db).Where(r => r.RecordedAtHeight == height && !r.DebitPending).Sum(r => r.Burned);
+
         /// <summary>Every recorded evidence, for the read route.</summary>
         public static List<ValidatorEvidenceRow> AllRows(LiteDatabase? db = null) =>
             (db == null && Db == null) ? new List<ValidatorEvidenceRow>() : Rows(db).FindAll().OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
 
         /// <summary>
-        /// Whether the address has already lost its bond to evidence. Nothing is slashed while evidence is only recorded, so
-        /// never; the burn (Globals.SlashBurnHeight) answers it from the bond row, and evidence against a slashed address is
-        /// then refused.
+        /// Whether the address had lost its bond to evidence as of the parent of a block at <paramref name="height"/>: its bond
+        /// row carries a block below the height that slashed it (<see cref="ValidatorBondRow.SlashedAtHeight"/>, written only
+        /// from Globals.SlashBurnHeight). A slash at or above the height is not read, so a later one never changes how an
+        /// earlier block is judged. Evidence against an address so slashed is refused.
         /// </summary>
-        public static bool AlreadySlashed(string address, LiteDatabase? db = null) => false;
+        public static bool AlreadySlashed(string address, long height, LiteDatabase? db = null) => ValidatorBond.SlashedBefore(address, height, db);
+
+        /// <summary>
+        /// Whether an offence of <paramref name="kind"/> by a message at <paramref name="messageHeight"/> burns: an attestation
+        /// from <see cref="Globals.SlashBurnHeight"/>, an election from <see cref="Globals.ElectionSlashBurnHeight"/>. The message
+        /// height decides, so an act from before the gate is only ever recorded.
+        /// </summary>
+        public static bool Burns(string kind, long messageHeight) =>
+            kind == AttestationKind ? messageHeight >= Globals.SlashBurnHeight
+            : kind == ElectionKind && messageHeight >= Globals.ElectionSlashBurnHeight;
 
         /// <summary>What a checked evidence says: whose key, which kind, the older message's height, and the offence.</summary>
         public sealed record Finding(string Signer, string Kind, long MessageHeight, string Key);
@@ -146,18 +179,20 @@ namespace VerifiedXCore.Services
         /// name, then the evidence table and the bond row, and only then the membership chain or the election's epoch, which
         /// read blocks. Judged against the state before the block: a second evidence for one offence in the same block passes
         /// here and changes nothing when applied (<see cref="OnTransactionApplied"/>), and in any later block it is refused.
+        /// Only rows recorded, and slashes made, by blocks below the height are read: a node judging an older block (a
+        /// rescan) on a later table reaches the verdict that block was given.
         /// </summary>
         public static (string? Refusal, Finding? Finding) Check(Transaction tx, long height, LiteDatabase? db = null) =>
-            CheckAgainst(tx, height, db, null);
+            CheckAgainst(tx, height, db, sameBlock: false);
 
         /// <summary>
-        /// <see cref="Check"/>, reading only the rows of the evidence table that <paramref name="counts"/> takes (all when
-        /// null). The apply reads the table as the block's parent left it this way, to tell a refusal the block's own earlier
-        /// evidence caused from any other.
+        /// <see cref="Check"/> as the table stands: as the block's parent left it (<paramref name="sameBlock"/> false: only rows
+        /// recorded and slashes made below the height), or as the block being applied has left it so far (true: this block's
+        /// own earlier evidence too). The apply reads both, to tell a refusal the block's own earlier evidence caused from any other.
         /// </summary>
-        private static (string? Refusal, Finding? Finding) CheckAgainst(Transaction tx, long height, LiteDatabase? db, Func<ValidatorEvidenceRow, bool>? counts)
+        private static (string? Refusal, Finding? Finding) CheckAgainst(Transaction tx, long height, LiteDatabase? db, bool sameBlock)
         {
-            var (refusal, finding, _) = Judge(tx, height, db, counts);
+            var (refusal, finding, _) = Judge(tx, height, db, sameBlock);
             return (refusal, finding);
         }
 
@@ -166,14 +201,15 @@ namespace VerifiedXCore.Services
         /// themselves (their form, chain, order, an exempt pair, a signature), so every node refuses them at every height. A
         /// refusal that depends on when or where it is judged (the gate, the window, the evidence table, the bond, the
         /// membership chain) does not: an honest node may have judged it otherwise a moment before. Node-local use only (a
-        /// relaying peer's penalty, the watcher dropping a pair); what a block may hold reads <see cref="Check"/>. Reads only
-        /// the rows of the evidence table that <paramref name="counts"/> takes (all when null), as <see cref="CheckAgainst"/>.
+        /// relaying peer's penalty, the watcher dropping a pair); what a block may hold reads <see cref="Check"/>. Reads the
+        /// table as <see cref="CheckAgainst"/> does for <paramref name="sameBlock"/> (false: as the block's parent left it).
         /// With <paramref name="admission"/> (mempool admission only, never a block), a refusal from the membership chain or
         /// the election's epoch is remembered for a short while (<see cref="AdmissionRefusal"/> reads it first).
         /// </summary>
-        internal static (string? Refusal, Finding? Finding, bool ForGood) Judge(Transaction tx, long height, LiteDatabase? db = null, Func<ValidatorEvidenceRow, bool>? counts = null, bool admission = false)
+        internal static (string? Refusal, Finding? Finding, bool ForGood) Judge(Transaction tx, long height, LiteDatabase? db = null, bool sameBlock = false, bool admission = false)
         {
-            bool Counts(ValidatorEvidenceRow r) => counts == null || counts(r);
+            bool Counts(ValidatorEvidenceRow r) => sameBlock ? r.RecordedAtHeight <= height : r.RecordedAtHeight < height;
+            bool Slashed(ValidatorBondRow? r) => ValidatorBond.BurnActive(height) && r?.SlashedAtHeight is long s && (sameBlock ? s <= height : s < height);
             if (!Active(height)) return ("Evidence of a validator's conflicting signatures is taken only from the evidence height.", null, false);
             if (tx.Amount != 0M) return ("An evidence transaction carries no amount.", null, true);
             if (tx.Fee != 0M) return ("An evidence transaction pays no fee.", null, true);
@@ -200,9 +236,12 @@ namespace VerifiedXCore.Services
             // another list reads another text, so a signature that fails here may hold there. Not for good. An attestation
             // is carried as the text signed, so its signature fails on every node alike.
             if (!claim!.SignaturesHold()) return ($"A message in the evidence is not signed by {signer}.", null, kind != ElectionKind);
-            if (AlreadySlashed(signer!, db)) return ($"{signer} is already slashed.", null, false);
+            // Slashed as the table is read: by a block below this one, or (the apply, so far) by this block's earlier evidence.
+            if (Slashed(ValidatorBond.Row(signer, db))) return ($"{signer} is already slashed.", null, false);
             if (Row(claim.Key, db) is { } recorded && Counts(recorded)) return ($"Evidence of this offence by {signer} is already recorded.", null, false);
-            if (RowsFor(signer, db).Count(Counts) >= MaxRowsPerSigner) return ($"{MaxRowsPerSigner} offences by {signer} are already recorded.", null, false);
+            // The cap bounds rows that burn nothing; it never shields a burn.
+            if (!Burns(kind!, claim.MessageHeight) && RowsFor(signer, db).Count(Counts) >= MaxRowsPerSigner)
+                return ($"{MaxRowsPerSigner} offences by {signer} are already recorded.", null, false);
             // The bond before any block is read, where its height is known (an attestation's): no validator signed otherwise.
             var bond = ValidatorBond.Row(signer, db);
             string NoBond(long? at) => $"{signer} held no validator bond{(at is { } h ? $" at block {h}" : "")}: there is no validator to record evidence against.";
@@ -432,7 +471,9 @@ namespace VerifiedXCore.Services
         /// evidence is left written. A check that throws on what the transaction carries throws on every node alike: nothing
         /// is recorded and no node is marked.
         /// </summary>
-        public static ApplyOutcome OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null)
+        /// <param name="stateRoot">The block's state root, set on the signer's account when a burn debits it, as every other
+        /// account write of the block sets it.</param>
+        public static ApplyOutcome OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null, string? stateRoot = null)
         {
             if (tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE || !Active(height)) return ApplyOutcome.NotEvidence;
             // What is recorded is what the check read: the same signer, kind, message height and offence, never a second
@@ -440,9 +481,10 @@ namespace VerifiedXCore.Services
             (string? Refusal, Finding? Finding) judged, asParent = default;
             try
             {
-                judged = Check(tx, height, db);
+                // The table as this block has left it so far, its own earlier evidence included.
+                judged = CheckAgainst(tx, height, db, sameBlock: true);
                 // The table as the block's parent left it: every row but those this block recorded.
-                if (judged.Finding == null) asParent = CheckAgainst(tx, height, db, r => r.RecordedAtHeight != height);
+                if (judged.Finding == null) asParent = CheckAgainst(tx, height, db, sameBlock: false);
             }
             catch (Exception ex) when (StateData.IsNodeLocalFault(ex)) { throw Fault(tx, height, "could not be checked", ex); }
             catch (Exception ex)
@@ -468,6 +510,11 @@ namespace VerifiedXCore.Services
                     LogUtility.Log($"Evidence {tx.Hash} in block {height} records nothing: the offence is recorded as {held.Key}.", "SlashingEvidence.OnTransactionApplied()");
                     return ApplyOutcome.NoOp;
                 }
+                // The burn (from the burn height of the offence's kind): min(balance, the stake the bond holds here), nothing
+                // credited, and the bond slashed for good. A bond that no longer holds its stake is ejected with nothing burned.
+                var burns = Burns(finding.Kind, finding.MessageHeight);
+                var account = burns ? StateData.GetSpecificAccountStateTrei(finding.Signer) : null;
+                var burned = burns ? Math.Min(Math.Max(0M, account?.Balance ?? 0M), ValidatorBond.StakeHeldAt(finding.Signer, height, d)) : 0M;
                 var row = new ValidatorEvidenceRow
                 {
                     Key = finding.Key,
@@ -478,18 +525,37 @@ namespace VerifiedXCore.Services
                     SubmittedBy = tx.FromAddress ?? "",
                     RecordedAtHeight = height,
                     Evidence = tx.Data ?? "",
-                    Burned = false,
+                    Burned = burned,
+                    DebitPending = burned > 0M,
+                    BalanceBeforeDebit = burned > 0M ? account!.Balance : 0M,
                     LastModifiedHeight = StateWriteContext.StampHeight,
                 };
-                // Every write the evidence makes, in order, landed together or not at all. The burn adds its writes here.
-                WriteTogether(d, new Action[]
+                // Every write the evidence makes in this table, in order, landed together or not at all: the row, and for a burn
+                // the bond's slash. The balance is in another database: it is debited after them, and a debit that fails takes
+                // them off again. The row is written marked as owing its debit, with the balance the debit is taken from, and
+                // the mark comes off once the debit has landed: a node that stops between any two of these writes holds a marked
+                // row, and judges no block until the debit is completed once (or found landed) from those two numbers and then its
+                // state is restored or rebuilt (CompletePendingBurns). A replay of the block finds the row and never debits twice.
+                var priorBondStamp = 0L;
+                var writes = new List<Action>
                 {
                     () =>
                     {
                         Rows(d).Insert(row);
                         if (Row(row.Key, d) == null) throw new NodeStateFaultException($"the row of offence {row.Key} was not written");
                     },
-                });
+                };
+                if (burns) writes.Add(() => priorBondStamp = ValidatorBond.MarkSlashed(finding.Signer, height, d));
+                WriteTogether(d, writes);
+                if (burned > 0M)
+                {
+                    StopAfterRowForTests?.Invoke();
+                    Debit(account!, burned, tx, height, row, burns, priorBondStamp, d, stateRoot);
+                    StopAfterDebitForTests?.Invoke();
+                    MarkDebited(row.Key, d);
+                }
+                if (burns)
+                    LogUtility.Log($"Evidence {tx.Hash} in block {height} burned {burned} VFX from {finding.Signer} and ejected it ({finding.Key}).", "SlashingEvidence.OnTransactionApplied()");
                 return ApplyOutcome.Recorded;
             }
             catch (Exception ex) when (StateData.IsNodeLocalFault(ex)) { throw Fault(tx, height, "could not be recorded", ex); }
@@ -500,6 +566,131 @@ namespace VerifiedXCore.Services
                 return ApplyOutcome.NoOp;
             }
         }
+
+        /// <summary>Test seam: answers the burn's balance write in place of the store.</summary>
+        internal static Func<AccountStateTrei, bool>? BurnDebitForTests;
+
+        /// <summary>Test seams: a node that stops after the burn's row and slash are written, or after its debit, before the next write.</summary>
+        internal static Action? StopAfterRowForTests, StopAfterDebitForTests;
+
+        /// <summary>
+        /// The burn's debit of <paramref name="burned"/> from the signer's balance, after the row and the slash are written. A
+        /// debit that fails takes the row and the slash off again, in one write, and faults this node either way.
+        /// </summary>
+        private static void Debit(AccountStateTrei account, decimal burned, Transaction tx, long height, ValidatorEvidenceRow row, bool slashed, long priorBondStamp, LiteDatabase d, string? stateRoot)
+        {
+            try
+            {
+                account.Balance -= burned;
+                if (stateRoot != null) account.StateRoot = stateRoot;
+                var written = BurnDebitForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
+                if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
+            }
+            catch (Exception debit)
+            {
+                try
+                {
+                    WriteTogether(d, new Action[]
+                    {
+                        () => { if (!Rows(d).Delete(row.Key)) throw new NodeStateFaultException($"the row of offence {row.Key} was not taken off"); },
+                        () => { if (slashed) ValidatorBond.UnmarkSlashed(row.Address, height, priorBondStamp, d); },
+                    });
+                }
+                catch (Exception undo)
+                {
+                    throw new NodeStateFaultException($"evidence {tx.Hash} in block {height}: the burn's debit failed ({debit.Message}) and its row and slash could not be taken off ({undo.Message})", debit);
+                }
+                throw Fault(tx, height, "burned nothing: its debit failed", debit);
+            }
+        }
+
+        /// <summary>The burn's debit of <paramref name="key"/> has landed: its row's mark comes off. Throws when it cannot.</summary>
+        private static void MarkDebited(string key, LiteDatabase d)
+        {
+            var row = Rows(d).FindById(key) ?? throw new NodeStateFaultException($"the row of offence {key} is gone before its debit was marked");
+            row.DebitPending = false;
+            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            if (!Rows(d).Update(row) || Rows(d).FindById(key)?.DebitPending != false)
+                throw new NodeStateFaultException($"the debit of offence {key} landed and was not marked on its row");
+        }
+
+        /// <summary>Whether a burn's row still owes its debit (<see cref="ValidatorEvidenceRow.DebitPending"/>).</summary>
+        public static bool AnyDebitPending(LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            return d != null && Rows(d).Exists(x => x.DebitPending);
+        }
+
+        /// <summary>
+        /// Called only when no block is being applied (at startup, and before each block is judged): a burn whose row is still
+        /// marked as owing its debit was cut off by a stop between its writes. The signer's balance says which: still the
+        /// balance the burn read, the debit never landed and is made now, once; that less the amount burned, it landed and
+        /// only the mark is taken off. Either way the rest of that block's writes may be missing, so the state is flagged as
+        /// cut off in a burn (StateTreiStatus.BurnCutOff), before the debit or the mark, and the node judges and commits no
+        /// block until a snapshot restore or a rebuild repairs it (<see cref="HoldsBlocks"/>). A flag that cannot be written
+        /// leaves the row marked, to be looked at again. Any other balance proves neither: the row stays marked, the state is
+        /// flagged, and the node judges no block until a snapshot restore or a rebuild replaces the state. Returns how many
+        /// burns are still owed.
+        /// </summary>
+        public static int CompletePendingBurns(LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            if (d == null) return 0;
+            var pending = Rows(d).Find(x => x.DebitPending).OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
+            var owed = 0;
+            foreach (var row in pending)
+            {
+                try
+                {
+                    var account = StateData.GetSpecificAccountStateTrei(row.Address);
+                    bool debitNow;
+                    string done;
+                    if (account != null && account.Balance == row.BalanceBeforeDebit)
+                        (debitNow, done) = (true, $"its debit of {row.Burned} VFX had not landed and is made now");
+                    else if (account != null && account.Balance == row.BalanceBeforeDebit - row.Burned)
+                        (debitNow, done) = (false, "its debit had landed");
+                    else
+                    {
+                        owed++;
+                        StateTreiStatusService.SetBurnCutOff(
+                            $"The burn of offence {row.Key} in block {row.RecordedAtHeight} was cut off before its debit was known to land, and the balance of {row.Address} " +
+                            $"({account?.Balance.ToString() ?? "no account"}) is neither {row.BalanceBeforeDebit} nor {row.BalanceBeforeDebit - row.Burned}: no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
+                        continue;
+                    }
+                    // The hold is written before the debit and the mark: a stop from here on leaves the row still marked (looked
+                    // at again) or the state flagged, never neither. Not written, the row stays marked and blocks stay held.
+                    if (!StateTreiStatusService.SetBurnCutOff($"Block {row.RecordedAtHeight} was cut off in the burn of offence {row.Key} ({done}); the rest of that block's writes may be missing: no block is judged until a snapshot restore or a rebuild ('rebuildstate')."))
+                    {
+                        owed++;
+                        continue;
+                    }
+                    if (debitNow)
+                    {
+                        account!.Balance -= row.Burned;
+                        if (BlockchainData.GetBlockByHeight(row.RecordedAtHeight)?.StateRoot is { } root) account.StateRoot = root;
+                        var written = BurnDebitForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
+                        if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
+                    }
+                    MarkDebited(row.Key, d);
+                }
+                catch (Exception ex)
+                {
+                    owed++;
+                    StateTreiStatusService.SetBurnCutOff($"The burn of offence {row.Key} in block {row.RecordedAtHeight} owes its debit and could not be completed ({ex.Message}): no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
+                    continue;
+                }
+            }
+            return owed;
+        }
+
+        /// <summary>
+        /// Whether this node may judge no block: a burn still owes its debit after <see cref="CompletePendingBurns"/>, or a burn
+        /// a stop cut off was completed (or found landed) and the rest of its block's writes may be missing, until a snapshot
+        /// restore or a rebuild repairs the state (StateTreiStatusService.HeldForBurnRepair). Called under the block lock only,
+        /// where no block is being applied (a row is marked while its own block applies).
+        /// </summary>
+        public static bool HoldsBlocks(LiteDatabase? db = null) =>
+            (AnyDebitPending(db) && CompletePendingBurns(db) > 0) || StateTreiStatusService.HeldForBurnRepair();
 
         /// <summary>
         /// Runs <paramref name="writes"/> as one write to <paramref name="db"/>: each in turn, then committed together, or
@@ -532,14 +723,21 @@ namespace VerifiedXCore.Services
         /// Why the evidence rows written above <paramref name="vfxHeight"/> cannot be undone by removing them, or null. A row is
         /// written once, by the block whose evidence recorded its offence, and stamped with that block's height; removing the
         /// rows recorded above the height undoes exactly those blocks. A row recorded at or below it and changed above it
-        /// would need its earlier image, which is not kept.
+        /// would need its earlier image, which is not kept. A burn above it is not undone in place either: its slash is on the
+        /// bond row and its debit on the balance, which a snapshot restore (or a rebuild) brings back with the row, its amount
+        /// credited and the slash cleared.
         /// </summary>
         public static string? WhyNotUndoableAbove(long vfxHeight, LiteDatabase? db = null)
         {
             var d = db ?? Db;
             if (d == null) return null;
-            var changed = Rows(d).Find(x => x.LastModifiedHeight > vfxHeight).FirstOrDefault(r => r.RecordedAtHeight <= vfxHeight);
-            return changed == null ? null : $"The evidence row {changed.Key}, recorded at block {changed.RecordedAtHeight}, was changed above block {vfxHeight}.";
+            var above = Rows(d).Find(x => x.LastModifiedHeight > vfxHeight).ToList();
+            var changed = above.FirstOrDefault(r => r.RecordedAtHeight <= vfxHeight);
+            if (changed != null) return $"The evidence row {changed.Key}, recorded at block {changed.RecordedAtHeight}, was changed above block {vfxHeight}.";
+            var burned = above.FirstOrDefault(r => r.Burned != 0M);
+            if (burned != null) return $"The evidence {burned.Key}, recorded at block {burned.RecordedAtHeight}, burned {burned.Burned} VFX above block {vfxHeight}.";
+            var slashed = ValidatorBond.AllRows(d).FirstOrDefault(r => r.SlashedAtHeight > vfxHeight);
+            return slashed == null ? null : $"The bond of {slashed.Address} was slashed at block {slashed.SlashedAtHeight}, above block {vfxHeight}.";
         }
 
         /// <summary>

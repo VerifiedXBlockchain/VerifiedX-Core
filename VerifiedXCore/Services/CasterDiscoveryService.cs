@@ -325,7 +325,9 @@ namespace VerifiedXCore.Services
                              && !currentCasterAddresses.Contains(v.Address)
                              && v.CheckFailCount < 10
                              && v.IsFullyTrusted
-                             && (seatHeight < Globals.SeatRolesHeight || ValidatorSeats.IsSeatAt(v.Address, seatHeight)))
+                             && (seatHeight < Globals.SeatRolesHeight || ValidatorSeats.IsSeatAt(v.Address, seatHeight))
+                             // From the burn height a slashed or exited validator is never promoted: it would be removed at once.
+                             && ValidatorBond.DepartedAmong(new[] { v.Address }, seatHeight).Count == 0)
                     .ToList();
 
                 // Emit per-validator filter diagnostics so it's obvious why a validator isn't in the candidate pool.
@@ -1777,6 +1779,8 @@ namespace VerifiedXCore.Services
             // From the seats' roles height a caster must be a seat: a record that seats anyone else is not signed.
             if (currentHeight + 1 >= Globals.SeatRolesHeight && !ValidatorSeats.IsSeatAt(added.Address, currentHeight + 1))
                 return "candidate is not a validator seat";
+            if (ValidatorBond.DepartedAmong(new[] { added.Address }, currentHeight + 1).Count > 0)
+                return "candidate is slashed or has exited";
             if (!Globals.NetworkValidators.TryGetValue(added.Address, out var validator) || validator == null)
                 return "candidate not in NetworkValidators";
             string? keyAddress = null;
@@ -1827,6 +1831,11 @@ namespace VerifiedXCore.Services
                 if (seatHeight >= Globals.SeatRolesHeight && !ValidatorSeats.IsSeatAt(proposal.CandidateAddress, seatHeight))
                 {
                     response.Reason = "Candidate is not a validator seat";
+                    return response;
+                }
+                if (ValidatorBond.DepartedAmong(new[] { proposal.CandidateAddress }, seatHeight).Count > 0)
+                {
+                    response.Reason = "Candidate is slashed or has exited";
                     return response;
                 }
 

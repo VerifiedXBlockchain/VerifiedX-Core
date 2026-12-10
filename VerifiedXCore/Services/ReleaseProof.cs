@@ -19,8 +19,9 @@ namespace VerifiedXCore.Services
     {
         /// <summary>
         /// Who judges a block's release proofs: R, the members of the record its committee field names; U, those of them its
-        /// certificate counts; and q, the attestations it needs. U is R less the members slashed or past their exit as of
-        /// the block's parent (rule D spec 3.2); this build keeps no such set, so <see cref="JudgesFor"/> gives U = R.
+        /// certificate counts; and q, the attestations it needs. U is R less the members slashed as of the block's parent
+        /// (rule D spec 3.2; from Globals.SlashBurnHeight, <see cref="ConsensusCertificateVerifier.WithoutSlashed"/>), and q is
+        /// the full record's. A member past its exit is not left out of U yet: its attestations still count.
         /// </summary>
         public sealed record Judges(IReadOnlySet<string> Record, IReadOnlySet<string> Countable, int Required)
         {
@@ -37,8 +38,9 @@ namespace VerifiedXCore.Services
         /// election probe). The record is the one whose content hashes to the field: the chain's record before the height, the
         /// record this node reads for the height, or the record the block carries. Null for '-' or a field none of them has,
         /// and null (no named text counts, nothing is given up) unless the block's attestors are exactly that record's
-        /// members: a committee past its term (no attestors), seeds added in bootstrap, or attestors read from another
-        /// record than the field's never judge a proof, so a release never rests on attestors other nodes do not read.
+        /// members less those slashed as of the block's parent: a committee past its term (no attestors), seeds added in
+        /// bootstrap, or attestors read from another record than the field's never judge a proof, so a release never rests on
+        /// attestors other nodes do not read. The uncountable members are only that explicit slashed set.
         /// </summary>
         public static Judges? JudgesFor(Block block, string committee)
         {
@@ -48,8 +50,9 @@ namespace VerifiedXCore.Services
             var record = candidates.FirstOrDefault(r => r != null && CasterMembershipStore.ComputeRecordHash(r) == committee);
             if (record == null) return null;
             var members = record.Casters.Where(c => !string.IsNullOrEmpty(c.Address)).Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
-            if (members.Count == 0 || !ConsensusCertificateVerifier.AttestorSetFor(block).SetEquals(members)) return null;
-            return new Judges(members, members, ConsensusCertificateVerifier.RequiredAttestationsFor(block));
+            var countable = ConsensusCertificateVerifier.WithoutSlashed(members, block.Height);
+            if (members.Count == 0 || !ConsensusCertificateVerifier.AttestorSetFor(block).SetEquals(countable)) return null;
+            return new Judges(members, countable, ConsensusCertificateVerifier.RequiredAttestationsFor(block));
         }
 
         /// <summary>

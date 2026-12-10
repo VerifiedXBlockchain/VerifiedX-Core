@@ -322,7 +322,8 @@ namespace VerifiedXCore.Services
                     }
                     if (string.Equals(first.Payload, payload, StringComparison.Ordinal) || Held(key)) continue;
                     if (!Room(sig.SignerAddress) || ValidatorBond.Row(sig.SignerAddress) == null) continue;
-                    var firstRecord = JsonConvert.DeserializeObject<CasterMembershipRecord>(first.Record);
+                    // The text is this node's copy of a peer's record, read back as any peer's text is: bounded.
+                    var firstRecord = BoundedJson.Parse(first.Record, BoundedJson.ValidatorApi).ToObject<CasterMembershipRecord>();
                     if (firstRecord == null) continue;
                     var evidence = new JObject
                     {

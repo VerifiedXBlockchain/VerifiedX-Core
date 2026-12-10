@@ -395,6 +395,38 @@ namespace VerifiedXCore.Tests
             Assert.False(VBTCCancellationVoting.ApplyVote(VoteTx(c.CancellationUID, "xVal4", true, CancelHeight + 3)).Applied);
         }
 
+        /// <summary>
+        /// From the burn height the totals are those of the voters the denominator holds: an approval cast before its voter
+        /// was slashed counts for nothing once the voter set no longer holds it. Four active (three needed), xVal1 and xVal2
+        /// approve, xVal1 is slashed, and xVal3's approval leaves two of the three remaining voters: pending, approved only by
+        /// xVal4's. Below the gate the stored totals decide, as before.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AVoteFromAVoterSlashedSince_CountsForNothing_FromTheBurnHeight(bool gateOn)
+        {
+            var priorBurn = Globals.SlashBurnHeight;
+            try
+            {
+                Globals.SlashBurnHeight = gateOn ? RulesHeight : long.MaxValue;
+                var c = OpenCancellation();
+                Assert.Equal(VBTCCancellationVoting.Outcome.Pending, VBTCCancellationVoting.ApplyVote(VoteTx(c.CancellationUID, "xVal1", true, CancelHeight + 1)).Outcome);
+                Assert.Equal(VBTCCancellationVoting.Outcome.Pending, VBTCCancellationVoting.ApplyVote(VoteTx(c.CancellationUID, "xVal2", true, CancelHeight + 1)).Outcome);
+                DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Services.ValidatorBondRow>(VerifiedXCore.Services.ValidatorBond.Collection)
+                    .Upsert(new VerifiedXCore.Services.ValidatorBondRow { Address = "xVal1", BondedAtHeight = 1, SlashedAtHeight = CancelHeight + 1 });
+
+                var third = VBTCCancellationVoting.ApplyVote(VoteTx(c.CancellationUID, "xVal3", true, CancelHeight + 2));
+                Assert.Equal(gateOn ? 3 : 4, third.ActiveVoters);
+                Assert.Equal(gateOn ? VBTCCancellationVoting.Outcome.Pending : VBTCCancellationVoting.Outcome.Approved, third.Outcome);
+                if (!gateOn) return;
+                Assert.False(VBTCWithdrawalCancellation.GetCancellation(c.CancellationUID)!.IsProcessed);
+                Assert.Equal(VBTCWithdrawalStatus.Requested, VBTCWithdrawalRequest.GetByTransactionHash(RequestHash, Vault)!.Status);
+                Assert.Equal(VBTCCancellationVoting.Outcome.Approved, VBTCCancellationVoting.ApplyVote(VoteTx(c.CancellationUID, "xVal4", true, CancelHeight + 3)).Outcome);
+            }
+            finally { Globals.SlashBurnHeight = priorBurn; }
+        }
+
         [Fact]
         public void PlainRejections_RejectOnceApprovalIsOutOfReach()
         {

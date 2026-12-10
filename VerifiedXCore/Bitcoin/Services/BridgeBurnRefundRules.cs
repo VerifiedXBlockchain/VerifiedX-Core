@@ -104,7 +104,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!IsBurnerAddress(refund.Burner)) return "A bridge burn refund's BaseBurner is a Base address (\"0x\" and 40 lower-case hex digits).";
             if (ReasonRefusal(refund, height) is { } reasonRefusal) return reasonRefusal;
 
-            var (subOk, subReason) = BridgeTxRules.CheckSubmitter(tx.FromAddress, BridgeCasterConsensus.GetCommitteeForHeight(height));
+            var (subOk, subReason) = BridgeTxRules.CheckSubmitter(tx.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(height));
             if (!subOk) return subReason;
 
             if (VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(refund.BurnId) || VBTCBridgeRefundState.IsBurnRefunded(refund.BurnId))

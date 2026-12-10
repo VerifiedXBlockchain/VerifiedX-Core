@@ -39,6 +39,12 @@ namespace VerifiedXCore.Services
         /// aged there must still read as aged there once the row has moved on.
         /// </summary>
         public List<BondSpan> ClosedSpans { get; set; } = new();
+        /// <summary>
+        /// The block whose evidence burned this bond and ejected the address for good (from Globals.SlashBurnHeight); null
+        /// while it has not. The bond then holds nothing (<see cref="ValidatorBond.Holds"/>), and the address does not
+        /// register, send a heartbeat, sit on a committee, elect or take part in a vault's funds from the next block.
+        /// </summary>
+        public long? SlashedAtHeight { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -69,8 +75,9 @@ namespace VerifiedXCore.Services
     /// address may take its balance below the validator amount: refused at admission, in a block, and for the
     /// address's transactions of one block taken together.</item>
     /// <item><b>Exit.</b> A mined exit starts the wait. The stake unlocks <see cref="ExitWaitBlocks"/> blocks later:
-    /// two signer epochs, the longest a report signed under a set the validator was in is still accepted. Going quiet
-    /// unlocks nothing; only the exit does. A registration or heartbeat during the wait resumes the bond.</item>
+    /// two signer epochs, the longest a report signed under a set the validator was in is still accepted. From
+    /// Globals.SlashBurnHeight a bond still locked there is held through the evidence window (<see cref="WaitAfter"/>).
+    /// Going quiet unlocks nothing; only the exit does. A registration or heartbeat during the wait resumes the bond.</item>
     /// <item><b>Age.</b> A validator counts for a key ceremony, and for an epoch's Bitcoin report signers, once its
     /// stake has been locked for <see cref="CeremonyAgeBlocks"/> blocks (two days), and only while it is still active
     /// (<see cref="CeremonyEligible"/>, <see cref="SignerEligible"/>).</item>
@@ -89,8 +96,34 @@ namespace VerifiedXCore.Services
     /// </summary>
     public static class ValidatorBond
     {
-        /// <summary>VFX blocks the stake stays locked after the exit is mined: two report-signer epochs (about four and a half hours).</summary>
+        /// <summary>
+        /// VFX blocks the stake stays locked after the exit is mined: two report-signer epochs (about four and a half hours).
+        /// The wait of every bond freed by Globals.SlashBurnHeight; one still locked there waits <see cref="HoldBlocks"/>
+        /// (<see cref="WaitAfter"/>).
+        /// </summary>
         public const int ExitWaitBlocks = 1_200;
+        /// <summary>Blocks the hold runs past the evidence window, for evidence carried at the window's end to be mined.</summary>
+        public const int HoldMarginBlocks = 100;
+
+        /// <summary>
+        /// The hold: from Globals.SlashBurnHeight a bond stays burnable for the evidence window after its exit
+        /// (Globals.SigningRecordBlocks, SlashingEvidence.WindowBlocks) and <see cref="HoldMarginBlocks"/> more, and never less
+        /// than <see cref="ExitWaitBlocks"/>: 14,500 on mainnet and testnet, 1,200 on Marigold's devnet (window 600).
+        /// </summary>
+        public static long HoldBlocks => Math.Max(ExitWaitBlocks, Globals.SigningRecordBlocks + HoldMarginBlocks);
+
+        /// <summary>
+        /// The wait of a bond whose exit was recorded at <paramref name="exitHeight"/>: <see cref="HoldBlocks"/> for one still
+        /// locked at Globals.SlashBurnHeight under the old wait (its exit + <see cref="ExitWaitBlocks"/> above the gate, so a bond
+        /// freed a block after the gate is held too), else <see cref="ExitWaitBlocks"/> as before: a bond freed by the gate
+        /// stays free. A pure function of the row and the network's constants, so a replay agrees. Also the wait an exit mined
+        /// at <paramref name="exitHeight"/> would get, for what the routes tell a sender.
+        /// </summary>
+        public static long WaitAfter(long exitHeight) => exitHeight + ExitWaitBlocks > Globals.SlashBurnHeight ? HoldBlocks : ExitWaitBlocks;
+
+        /// <summary>The wait of an exit mined in the next block, for what the routes tell a validator that sends one.</summary>
+        public static long WaitForAnExitNow => WaitAfter((Globals.LastBlock?.Height ?? 0) + 1);
+
         /// <summary>VFX blocks a stake must have been locked before its validator counts for a key ceremony or among the Bitcoin report signers: two days at twelve seconds a block.</summary>
         public const int CeremonyAgeBlocks = 14_400;
         /// <summary>How often bonds not yet seen funded are looked at again, in blocks.</summary>
@@ -145,11 +178,82 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The first block at which an exited validator's stake is free again; 0 while it has not exited.</summary>
-        public static long UnlockHeight(ValidatorBondRow row) => row.ExitHeight == 0 ? 0 : row.ExitHeight + ExitWaitBlocks;
+        public static long UnlockHeight(ValidatorBondRow row) => row.ExitHeight == 0 ? 0 : row.ExitHeight + WaitAfter(row.ExitHeight);
 
-        /// <summary>Whether the bond holds the stake for a transaction mined at <paramref name="height"/>.</summary>
+        /// <summary>
+        /// Whether the bond holds the stake for a transaction mined at <paramref name="height"/>. A bond slashed by a block
+        /// below the height holds nothing: its stake was burned.
+        /// </summary>
         public static bool Holds(ValidatorBondRow? row, long height) =>
-            row != null && !row.Released && (row.ExitHeight == 0 || height < row.ExitHeight + ExitWaitBlocks);
+            row != null && !row.Released && !SlashedBefore(row, height) && (row.ExitHeight == 0 || height < UnlockHeight(row));
+
+        // ── Ejection ────────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>Whether evidence mined at <paramref name="height"/> burns and ejects, and ejections are read there.</summary>
+        public static bool BurnActive(long height) => height >= Globals.SlashBurnHeight;
+
+        /// <summary>Whether the bond was slashed by a block below <paramref name="height"/>: as of the parent of a block at that height.</summary>
+        public static bool SlashedBefore(ValidatorBondRow? row, long height) => row?.SlashedAtHeight is long s && s < height;
+
+        /// <summary>
+        /// Whether its exit was recorded by a block below <paramref name="height"/>. A bond released at the start (it never held
+        /// a stake) is not an exit: nothing the address did ended a role.
+        /// </summary>
+        public static bool ExitedBefore(ValidatorBondRow? row, long height) =>
+            row != null && !row.Released && row.ExitHeight != 0 && row.ExitHeight < height;
+
+        /// <summary>
+        /// Whether <paramref name="address"/> was slashed as of the parent of a block at <paramref name="height"/>; never below
+        /// Globals.SlashBurnHeight. The same answer on any tip at or above that parent: the slash height stays on the row.
+        /// </summary>
+        public static bool SlashedBefore(string? address, long height, LiteDatabase? db = null) =>
+            BurnActive(height) && SlashedBefore(Row(address, db), height);
+
+        /// <summary>The addresses of <paramref name="addresses"/> slashed as of the parent of a block at <paramref name="height"/>.</summary>
+        public static HashSet<string> SlashedAmong(IEnumerable<string>? addresses, long height, LiteDatabase? db = null) =>
+            !BurnActive(height) || addresses == null ? new HashSet<string>(StringComparer.Ordinal)
+            : addresses.Where(a => SlashedBefore(Row(a, db), height)).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The addresses of <paramref name="addresses"/> slashed, or whose exit was recorded, as of the parent of a block at
+        /// <paramref name="height"/>; none below Globals.SlashBurnHeight. A committee member so read has ended its role: it is
+        /// removed with no grace, counts as unreachable for an election, and stops casting itself.
+        /// </summary>
+        public static HashSet<string> DepartedAmong(IEnumerable<string>? addresses, long height, LiteDatabase? db = null) =>
+            !BurnActive(height) || addresses == null ? new HashSet<string>(StringComparer.Ordinal)
+            : addresses.Where(a => Row(a, db) is { } row && (SlashedBefore(row, height) || ExitedBefore(row, height))).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>Why a registration or heartbeat mined at <paramref name="height"/> is refused because its sender was slashed, or null.</summary>
+        public static string? SlashedRefusal(string? address, long height) =>
+            SlashedBefore(address, height) ? $"{address} was slashed at block {Row(address)!.SlashedAtHeight}: it can never be a validator again." : null;
+
+        /// <summary>The stake the bond of <paramref name="address"/> holds for a block at <paramref name="height"/>: what a burn there takes at most.</summary>
+        internal static decimal StakeHeldAt(string address, long height, LiteDatabase? db) => Holds(Row(address, db), height) ? Stake : 0M;
+
+        /// <summary>
+        /// The burn's write to the bond (<see cref="SlashingEvidence"/>): the row is slashed at <paramref name="height"/>, for
+        /// good. Part of the evidence's one write; returns the row's height stamp before it, which an incomplete burn puts back.
+        /// </summary>
+        internal static long MarkSlashed(string address, long height, LiteDatabase? db)
+        {
+            var row = Row(address, db) ?? throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is gone at its burn in block {height}");
+            if (row.SlashedAtHeight != null) throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is already slashed at block {row.SlashedAtHeight}");
+            var prior = row.LastModifiedHeight;
+            row.SlashedAtHeight = height;
+            Save(row, db);
+            if (Row(address, db)?.SlashedAtHeight != height) throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} was not marked slashed");
+            return prior;
+        }
+
+        /// <summary>A burn that did not complete: the mark it wrote is taken off again (its row's earlier height stamp put back).</summary>
+        internal static void UnmarkSlashed(string address, long height, long priorModifiedHeight, LiteDatabase? db)
+        {
+            var row = Row(address, db);
+            if (row == null || row.SlashedAtHeight != height) return;
+            row.SlashedAtHeight = null;
+            row.LastModifiedHeight = priorModifiedHeight;
+            Rows(db).Upsert(row);
+        }
 
         /// <summary>
         /// Whether the bond held the stake at block <paramref name="height"/>, read from its row on a tip at or above it: the
@@ -161,8 +265,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static bool HeldAt(ValidatorBondRow? row, long height) =>
             row != null
-            && ((!row.Released && row.BondedAtHeight <= height && (row.ExitHeight == 0 || height < row.ExitHeight + ExitWaitBlocks))
-                || (row.ClosedSpans?.Any(s => SpanStart(s) is > 0 and var start && start <= height && height < s.ExitHeight + ExitWaitBlocks) ?? false));
+            && ((!row.Released && row.BondedAtHeight <= height && (row.ExitHeight == 0 || height < UnlockHeight(row)))
+                || (row.ClosedSpans?.Any(s => SpanStart(s) is > 0 and var start && start <= height && height < s.ExitHeight + WaitAfter(s.ExitHeight)) ?? false));
 
         private static long SpanStart(BondSpan s) => s.BondedAtHeight != 0 ? s.BondedAtHeight : s.FundedSinceHeight;
 
@@ -270,12 +374,14 @@ namespace VerifiedXCore.Services
                         Save(row, db);
                         return;
                     }
-                    // A new bond (or one after a full exit, which keeps the spans the old bond held).
+                    // A new bond (or one after a full exit, which keeps the spans the old bond held, and a slash for good: a
+                    // registration judged before the block's own evidence slashed it does not lift it).
                     var fresh = new ValidatorBondRow { Address = tx.FromAddress, BondedAtHeight = height };
                     if (row != null)
                     {
                         CloseSpan(row);
                         fresh.ClosedSpans = row.ClosedSpans;
+                        fresh.SlashedAtHeight = row.SlashedAtHeight;
                     }
                     Save(fresh, db);
                     return;
@@ -302,7 +408,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// A seat's request to leave served at its exit point <paramref name="height"/> (ValidatorSeats): the exit is recorded
-        /// there, and the stake unlocks <see cref="ExitWaitBlocks"/> blocks after it.
+        /// there, and the stake unlocks <see cref="WaitAfter"/> its height blocks after it.
         /// </summary>
         public static void RecordExitPoint(string address, long height, LiteDatabase? db = null)
         {
@@ -358,7 +464,7 @@ namespace VerifiedXCore.Services
 
             var free = Math.Max(0M, account.Balance - Stake);
             return row!.ExitHeight == 0
-                ? $"{tx.FromAddress} is a registered validator: {Stake} VFX of its balance is bonded and cannot be sent. It can send {free} VFX now. To free the stake, stop validating (the validator exit transaction); it unlocks {ExitWaitBlocks} blocks after the exit is mined."
+                ? $"{tx.FromAddress} is a registered validator: {Stake} VFX of its balance is bonded and cannot be sent. It can send {free} VFX now. To free the stake, stop validating (the validator exit transaction); it unlocks {WaitAfter(height)} blocks after the exit is mined."
                 : $"{tx.FromAddress} has exited as a validator at block {row.ExitHeight}: its {Stake} VFX stake stays bonded until block {UnlockHeight(row)}. It can send {free} VFX now.";
         }
 
@@ -398,14 +504,28 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The validators that count for a vault's key ceremony judged at <paramref name="height"/>, out of those given
-        /// (the active set): holding the validator balance now and, from the bond height, with a stake locked for the
-        /// minimum age. The list a ceremony is checked against, and the list a coordinator picks from.
+        /// (the active set): holding the validator balance as the block's parent left it (<see cref="FundedBefore"/>) and,
+        /// from the bond height, with a stake locked for the minimum age. The list a ceremony is checked against, and the
+        /// list a coordinator picks from.
         /// </summary>
         public static List<VBTCValidator> CeremonyEligible(IEnumerable<VBTCValidator> active, long height)
         {
-            var funded = SeatsOnly(VBTCValidatorRegistry.FundedOnly(active), height);
+            var funded = SeatsOnly(FundedBefore(active, height), height);
             return Active(height) ? funded.Where(v => IsAged(v.ValidatorAddress, height)).ToList() : funded;
         }
+
+        /// <summary>
+        /// The validators of <paramref name="validators"/> that held the validator balance as the parent of the block at
+        /// <paramref name="height"/> left it: the balance now, with what evidence recorded earlier in that block burned from it
+        /// added back (SlashingEvidence.BurnedInBlock). Block validation judges a ceremony against the parent and apply judges
+        /// it again after the block's earlier transactions; a burn placed before a re-key took a participant below the
+        /// balance at apply only, and the re-key validation accepted was skipped. The bond keeps a send from going below
+        /// the stake, so within a block only a burn does. Below Globals.SlashBurnHeight nothing burns and this is
+        /// <see cref="VBTCValidatorRegistry.FundedOnly"/>, as it is for the next block (no evidence recorded there yet).
+        /// </summary>
+        internal static List<VBTCValidator> FundedBefore(IEnumerable<VBTCValidator> validators, long height, LiteDatabase? db = null) =>
+            !BurnActive(height) ? VBTCValidatorRegistry.FundedOnly(validators)
+            : validators.Where(v => v != null && VBTCValidatorRegistry.HoldsValidatorBalance(v.ValidatorAddress, SlashingEvidence.BurnedInBlock(v.ValidatorAddress, height, db))).ToList();
 
         /// <summary>
         /// From Globals.SeatRolesHeight a public validator counts for a key ceremony only as a seat in force at
@@ -414,21 +534,29 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static List<VBTCValidator> SeatsOnly(List<VBTCValidator> validators, long height)
         {
-            if (height < Globals.SeatRolesHeight) return validators;
+            if (height < Globals.SeatRolesHeight) return WithoutSlashed(validators, height);
             var seats = new HashSet<string>(ValidatorSeats.SetInForceAt(height)?.Members ?? new List<string>(), StringComparer.Ordinal);
-            return validators.Where(v => v.IsS3C || seats.Contains(v.ValidatorAddress ?? "")).ToList();
+            return WithoutSlashed(validators.Where(v => v.IsS3C || seats.Contains(v.ValidatorAddress ?? "")).ToList(), height);
         }
+
+        /// <summary>
+        /// From Globals.SlashBurnHeight a slashed address takes part in no key ceremony and signs for no Bitcoin report epoch,
+        /// from the block after its slash.
+        /// </summary>
+        private static List<VBTCValidator> WithoutSlashed(List<VBTCValidator> validators, long height, LiteDatabase? db = null) =>
+            BurnActive(height) ? validators.Where(v => !SlashedBefore(Row(v.ValidatorAddress, db), height)).ToList() : validators;
 
         /// <summary>
         /// <see cref="CeremonyEligible"/> with an exit mined in the block at <paramref name="height"/> itself not counted
         /// against a validator: aged at that height, as <see cref="IsAged"/> judges it (so the validators a ceremony picks
         /// for the next block are the ones it accepts), and not exited before it. A transaction judged in block validation
         /// against the state before the block, and again at apply after the block's earlier transactions, then gets the
-        /// same answer both times. (The stake is held by the bond, so within a block only an exit changes who is eligible.)
+        /// same answer both times. (The stake is held by the bond, so within a block only an exit, and a burn, which
+        /// <see cref="FundedBefore"/> adds back, change who is eligible.)
         /// </summary>
         public static List<VBTCValidator> CeremonyEligibleBefore(IEnumerable<VBTCValidator> active, long height, LiteDatabase? db = null)
         {
-            var funded = SeatsOnly(VBTCValidatorRegistry.FundedOnly(active), height);
+            var funded = SeatsOnly(FundedBefore(active, height, db), height);
             return Active(height) ? funded.Where(v => AgedNotExitedBefore(Row(v.ValidatorAddress, db), height)).ToList() : funded;
         }
 
@@ -453,11 +581,12 @@ namespace VerifiedXCore.Services
         ///
         /// The set is taken before the block's own bond step. In the block where the bonds start and in the one after
         /// it no stake has been looked at yet, so there the set is the funded validators, as it was before the bond:
-        /// the same validators the first look then counts as aged.
+        /// the same validators the first look then counts as aged. From Globals.SlashBurnHeight an address slashed by a
+        /// block below <paramref name="height"/> is never eligible, funded and aged or not.
         /// </summary>
         public static List<VBTCValidator> SignerEligible(IEnumerable<VBTCValidator> active, long height, LiteDatabase? db = null)
         {
-            var funded = VBTCValidatorRegistry.FundedOnly(active);
+            var funded = WithoutSlashed(VBTCValidatorRegistry.FundedOnly(active), height, db);
             if (!Active(height)) return funded;
             var marker = Rows(db).FindById(SeededMarker);
             if (marker == null) return funded;
@@ -492,14 +621,16 @@ namespace VerifiedXCore.Services
                 BondedAtHeight = row?.BondedAtHeight,
                 ExitHeight = row == null || row.ExitHeight == 0 ? (long?)null : row.ExitHeight,
                 UnlocksAtHeight = row == null || row.ExitHeight == 0 ? (long?)null : UnlockHeight(row),
-                ExitWaitBlocks,
+                ExitWaitBlocks = row == null || row.ExitHeight == 0 ? WaitAfter(next) : WaitAfter(row.ExitHeight),
                 StakeLockedSinceHeight = row == null || row.FundedSinceHeight == 0 ? (long?)null : row.FundedSinceHeight,
                 CountsForKeyCeremoniesFromHeight = row == null || row.ExitHeight != 0 || row.FundedSinceHeight == 0 ? (long?)null : row.FundedSinceHeight + CeremonyAgeBlocks,
                 CountsForKeyCeremoniesNow = IsAged(address, next),
                 // The same age: it is in the signer set taken at the first epoch start at or after this height (while active).
                 CountsForReportSignersFromHeight = row == null || row.ExitHeight != 0 || row.FundedSinceHeight == 0 ? (long?)null : row.FundedSinceHeight + CeremonyAgeBlocks,
+                SlashedAtHeight = row?.SlashedAtHeight,
                 Note = !Active(next) ? "The validator bond is not in force yet."
                     : row == null ? "This address has no validator bond."
+                    : row.SlashedAtHeight != null ? $"Slashed at block {row.SlashedAtHeight}: its stake was burned and the address is ejected for good."
                     : row.ExitHeight != 0 && held ? $"Exited: the stake unlocks at block {UnlockHeight(row)}."
                     : row.ExitHeight != 0 ? "Exited and unlocked."
                     : row.FundedSinceHeight == 0 ? $"Bonded, but not yet seen holding {Stake} VFX: it counts for nothing until it does."

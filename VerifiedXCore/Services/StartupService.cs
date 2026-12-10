@@ -1292,6 +1292,9 @@ namespace VerifiedXCore.Services
                     if (storedTip != null)
                         StateSnapshotService.DropDeletionRecordsAbove(storedTip.Value);
 
+                    // A burn a stop cut off between its writes is completed once, or the state flagged for a restore or rebuild.
+                    if (SlashingEvidence.AnyDebitPending()) SlashingEvidence.CompletePendingBurns();
+
                     var treiStatus = StateTreiStatusService.GetStatus();
                     if (treiStatus == null || !treiStatus.IsSynced)
                     {

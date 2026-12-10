@@ -122,7 +122,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static Dictionary<string, (string PublicKey, string IPAddress)> SeatContactsV6(long tip)
         {
-            var window = Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + VerifiedXCore.Services.ValidatorBond.ExitWaitBlocks;
+            // The longest exit wait of a seat that left by the tip: from Globals.SlashBurnHeight the hold, which keeps a departed
+            // seat on the list longer (ValidatorBond.WaitAfter); as before below it.
+            var window = Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + VerifiedXCore.Services.ValidatorBond.WaitAfter(tip);
             var latest = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
             foreach (var (height, tx) in VBTCValidatorRegistry.ValidatorTxsWithin(tip, (int)Math.Min(int.MaxValue, window)))
             {

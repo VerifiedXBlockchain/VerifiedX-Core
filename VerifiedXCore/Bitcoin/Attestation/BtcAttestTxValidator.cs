@@ -411,6 +411,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var set = BtcAttestStore.SignerSet(held.SignerEpoch);
             if (set == null) return false;
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+            members.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(set.Addresses, height)); // a slashed signer counts for nothing
             return held.Signers.Count(members.Contains) >= BtcAttestRules.RequiredSignatures(set.Addresses.Count);
         }
 

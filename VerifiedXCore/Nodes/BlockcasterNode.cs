@@ -410,6 +410,7 @@ namespace VerifiedXCore.Nodes
                 // SEAT-HEAL: time every member's absence, and past the grace period remove one (seat proposer only).
                 try
                 {
+                    await CasterSeatService.DepartIfEjectedAsync();
                     await CasterSeatService.ObserveCommitteeAsync();
                     await CasterSeatService.TryRemoveAbsentAsync();
                 }
@@ -2336,7 +2337,12 @@ namespace VerifiedXCore.Nodes
                 reason = committee != null && (string.IsNullOrEmpty(Globals.ValidatorAddress) || !committee.Contains(Globals.ValidatorAddress))
                     ? "this node is not in the chain's committee" : null;
             }
-            return reason ?? VreeService.StandDownReason(height);
+            // A member slashed or exited as of the round's parent has ended its role, whatever the record still lists. From the
+            // burn height a node whose state is missing writes (a burn's debit that faulted, among others) may not see a slash
+            // the network made: it casts nothing until a restore or rebuild repairs it.
+            return reason ?? CasterSeatService.EjectedReason(height)
+                ?? (ValidatorBond.BurnActive(height) && StateTreiStatusService.NeedsRepair() ? "this node's state is missing writes until a restore or rebuild" : null)
+                ?? VreeService.StandDownReason(height);
         }
 
         /// <summary>

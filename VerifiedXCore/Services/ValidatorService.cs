@@ -1103,7 +1103,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Sends the validator exit transaction for an address this wallet holds: the graceful way out. On chain the
-        /// validator stops counting at once; its bonded stake unlocks ValidatorBond.ExitWaitBlocks blocks after the
+        /// validator stops counting at once; its bonded stake unlocks ValidatorBond.WaitAfter its height after the
         /// exit is mined. Works whether or not this node is validating right now (a validator that has gone quiet is
         /// still bonded and exits the same way). Returns the transaction hash, or why it was not sent.
         /// </summary>
@@ -1187,7 +1187,7 @@ namespace VerifiedXCore.Services
                     {
                         var (ok, message) = await SendValidatorExit(address);
                         exitNote = ok
-                            ? $"Exit transaction sent for {address}: {message}. Its {ValidatorRequiredAmount()} VFX stake unlocks {ValidatorBond.ExitWaitBlocks} blocks after the exit is mined."
+                            ? $"Exit transaction sent for {address}: {message}. Its {ValidatorRequiredAmount()} VFX stake unlocks {ValidatorBond.WaitForAnExitNow} blocks after the exit is mined."
                             : !ValidatorBond.Active((Globals.LastBlock?.Height ?? 0) + 1) ? message
                             : $"The exit transaction for {address} was NOT sent: {message}. The stake stays bonded until an exit is mined (ExitValidator).";
                     }

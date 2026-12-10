@@ -31,8 +31,24 @@ namespace VerifiedXCore.Services
         /// Wave 3: the set of addresses whose attestations COUNT for a block at this height —
         /// the membership committee when active, else the legacy BlockCasters ∪ KnownCasters view.
         /// Wave 4: during cooperative bootstrap the agreed seeds are always eligible attestors.
+        /// From Globals.SlashBurnHeight less the members slashed as of the block's parent (<see cref="WithoutSlashed"/>).
         /// </summary>
-        public static HashSet<string> AttestorSetForHeight(long height)
+        public static HashSet<string> AttestorSetForHeight(long height) => WithoutSlashed(AttestorsForHeight(height), height);
+
+        /// <summary>
+        /// From Globals.SlashBurnHeight the attestations of a member slashed as of the parent of <paramref name="height"/>
+        /// count for nothing, while the attestations needed stay the record's (<see cref="RequiredAttestationsFor"/>): with
+        /// one of five slashed a block needs three of the other four. <paramref name="set"/> itself is left as it is. The
+        /// release proof reads the slashed members it leaves out as the uncountable ones (ReleaseProof.JudgesFor).
+        /// </summary>
+        public static HashSet<string> WithoutSlashed(HashSet<string> set, long height)
+        {
+            var slashed = ValidatorBond.SlashedAmong(set, height);
+            return slashed.Count == 0 ? set : set.Where(a => !slashed.Contains(a)).ToHashSet(StringComparer.Ordinal);
+        }
+
+        /// <summary><see cref="AttestorSetForHeight"/> with every member: what the legacy era's quorum is counted over.</summary>
+        internal static HashSet<string> AttestorsForHeight(long height)
         {
             var committee = CasterMembershipStore.GetCommitteeForHeight(height);
             var set = committee ?? BuildCasterAddressSet();
@@ -48,12 +64,13 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The attestors of this block. A block carrying a valid election record is judged by that record's committee,
         /// whatever this node holds: the record is what a node reorging onto the branch, or one that missed the gossip,
-        /// does not have yet. A block past an elected committee's term has no attestors.
+        /// does not have yet. A block past an elected committee's term has no attestors. From Globals.SlashBurnHeight the
+        /// members slashed as of its parent are not among them (<see cref="WithoutSlashed"/>).
         /// </summary>
         public static HashSet<string> AttestorSetFor(Block block)
         {
             var carried = VreeElection.CarriedCommittee(block);
-            if (carried != null) return carried;
+            if (carried != null) return WithoutSlashed(carried, block.Height);
             var bySeq = MembershipChain.ActiveAt(block.Height) ? MembershipChain.BySeqAt(block.Height) : CasterMembershipStore.GetBySeq;
             if (VreeElection.Lapsed(CasterMembershipStore.GetForHeight(block.Height), block.Height, bySeq))
                 return new HashSet<string>(StringComparer.Ordinal);

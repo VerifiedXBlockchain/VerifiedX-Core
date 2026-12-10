@@ -17,9 +17,12 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public class NodeLocalCasterReadsTests
     {
-        /// <summary>The membership record store, the committee lookups over it, and the node's own lists of casters.</summary>
+        /// <summary>
+        /// The membership record store, the committee lookups over it (the whole committee, and its members that count: those
+        /// not slashed), and the node's own lists of casters.
+        /// </summary>
         private static readonly Regex Read = new(
-            @"CasterMembershipStore\.\w+|\bGetCommitteeForHeight\b|Globals\.BlockCasters\b|\bKnownCasters\b|\bActiveCasterCount\b", RegexOptions.Compiled);
+            @"CasterMembershipStore\.\w+|\bGetCommitteeForHeight\b|\bCountingCommitteeForHeight\b|Globals\.BlockCasters\b|\bKnownCasters\b|\bActiveCasterCount\b", RegexOptions.Compiled);
 
         /// <summary>
         /// File, what is read, how many times. Every entry is a place a node behind on its record can judge otherwise than
@@ -29,8 +32,9 @@ namespace VerifiedXCore.Tests
         {
             ["Services/TransactionValidatorService.cs"] = new()
             {
-                // Who may send a pool unlock, an exit to Bitcoin, and an exit's completion or failure.
-                ["GetCommitteeForHeight"] = 3,
+                // Who may send a pool unlock, an exit to Bitcoin, and an exit's completion or failure: the committee's members
+                // less those slashed by a block below the height, which the chain carries.
+                ["CountingCommitteeForHeight"] = 3,
             },
             ["Services/BlockValidatorService.cs"] = new()
             {
@@ -56,8 +60,10 @@ namespace VerifiedXCore.Tests
             },
             ["Bitcoin/Services/BridgeCasterConsensus.cs"] = new()
             {
-                // The lookup itself, and the two vote counts that call it.
-                ["GetCommitteeForHeight"] = 3,
+                // The lookup itself, the committee less its slashed members (CountingCommitteeForHeight, whose slash heights
+                // the chain carries), and the two vote counts that call it.
+                ["GetCommitteeForHeight"] = 4,
+                ["CountingCommitteeForHeight"] = 1,
                 ["CasterMembershipStore.GetCommitteeForHeight"] = 1,
                 // The vote count of blocks below the height that bound votes to the committee.
                 ["ActiveCasterCount"] = 1,
@@ -72,6 +78,9 @@ namespace VerifiedXCore.Tests
                 ["CasterMembershipStore.FieldHoldingTheSeparator"] = 2,
                 ["CasterMembershipStore.ValidateSuccessor"] = 1,
                 ["CasterMembershipStore.ValidateBootstrapReset"] = 1,
+                // Whether a record seats an address slashed below the height it is judged at: the record's own addresses
+                // against the slash heights on the bond rows, which the chain carries.
+                ["CasterMembershipStore.SeatsSlashedRefusal"] = 1,
                 // A producer offers the records it holds (AttachPending); each is judged as every verifier judges it, and a
                 // block without them is taken, so what one node holds never decides a verdict. A caster declines to certify
                 // a start that leaves out an election or reset it holds, or puts in force one it does not hold as in force
@@ -137,9 +146,10 @@ namespace VerifiedXCore.Tests
                 "var a = CasterMembershipStore.GetForHeight(h); // not CasterMembershipStore.GetCurrent()\n" +
                 "/// <summary>Globals.BlockCasters</summary>\n" +
                 "if (BridgeCasterConsensus.GetCommitteeForHeight(h).Count > Globals.ActiveCasterCount) x = Globals.KnownCasters.Count + Globals.BlockCasters.Count;\n" +
-                "lock (Globals.KnownCastersLock) { }\n");
+                "lock (Globals.KnownCastersLock) { }\n" +
+                "var counting = BridgeCasterConsensus.CountingCommitteeForHeight(h);\n");
 
-            Assert.Equal(new[] { "ActiveCasterCount", "CasterMembershipStore.GetForHeight", "GetCommitteeForHeight", "Globals.BlockCasters", "KnownCasters" },
+            Assert.Equal(new[] { "ActiveCasterCount", "CasterMembershipStore.GetForHeight", "CountingCommitteeForHeight", "GetCommitteeForHeight", "Globals.BlockCasters", "KnownCasters" },
                 reads.Keys.OrderBy(k => k, StringComparer.Ordinal));
             Assert.All(reads.Values, n => Assert.Equal(1, n));
         }

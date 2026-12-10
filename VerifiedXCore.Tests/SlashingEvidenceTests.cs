@@ -32,7 +32,8 @@ namespace VerifiedXCore.Tests
     [Collection("DbContextSequential")]
     public partial class SlashingEvidenceTests : MembershipChainTestBase
     {
-        private readonly (long Evidence, long V2, long VrfSeed) _prior = (Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height, Globals.VrfSeedHeight);
+        private readonly (long Evidence, long V2, long VrfSeed, long Burn, long ElectionBurn) _prior =
+            (Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height, Globals.VrfSeedHeight, Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight);
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
         private readonly IReadOnlyList<ChainEpochs.Entry> _priorEpochs = Globals.ChainEpochList;
@@ -52,7 +53,10 @@ namespace VerifiedXCore.Tests
 
         public override void Dispose()
         {
-            (Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height, Globals.VrfSeedHeight) = _prior;
+            (Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height, Globals.VrfSeedHeight, Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight) = _prior;
+            SlashingEvidence.BurnDebitForTests = null;
+            SlashingEvidence.StopAfterRowForTests = null;
+            SlashingEvidence.StopAfterDebitForTests = null;
             VrfSeed.ActiveAt = _priorActiveAt;
             VreeElection.ElectorEligible = _priorEligible;
             VreeElection.ClearCachesForTests();
@@ -200,7 +204,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(SlashingEvidence.AttestationKind, row.Kind);
             Assert.Equal(h, row.MessageHeight);
             Assert.Equal(Signers[0].Address, row.SubmittedBy);
-            Assert.False(row.Burned);
+            Assert.Equal(0M, row.Burned);
 
             // In any later block the same offence is refused, at admission and in a block, and a block carrying it is refused.
             var third = Sent(Signers[3], Pair(culprit, Text(h, 5, 1_004), Text(h, 6, 1_005)));
