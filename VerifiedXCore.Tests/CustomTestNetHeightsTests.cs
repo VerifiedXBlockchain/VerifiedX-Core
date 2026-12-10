@@ -95,7 +95,12 @@ namespace VerifiedXCore.Tests
             const string a = "RAddressOfTheCorrectedValidator000";
             string Key(long h) => Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.AttestationKind, h);
             Services.SlashCorrection At(string key, long height, decimal amount = 5_000M, string address = a) => new(address, key, height, amount);
-            var good = new[] { At(Key(1_000), 2_000), At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.ElectionKind, "e", 1), 2_100, 0.5M) };
+            var good = new[]
+            {
+                At(Key(1_000), 2_000), At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.ElectionKind, "e", 1), 2_100, 0.5M),
+                At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalityDoubleKind, 7L), 2_200),
+                At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalitySurroundKind, 9L, 8L), 2_300),
+            };
             Services.SlashCorrections.Validate(good, 1_500);
             Services.SlashCorrections.Validate(Array.Empty<Services.SlashCorrection>(), long.MaxValue);
             foreach (var bad in new[]

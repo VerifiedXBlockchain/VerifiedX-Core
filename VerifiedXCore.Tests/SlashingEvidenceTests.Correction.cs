@@ -573,5 +573,53 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0M, ValidatorBond.LockedAmount(culprit.Address, Tip + 1));
             Assert.Null(SlashDigest.MismatchWithEvidence());
         }
+
+        /// <summary>
+        /// A burn for a finality offence is corrected as any other: the pin names its FinalityDouble key, the stored amount is
+        /// credited back with a digest entry, and the address reads slashed up to the lift. From the lift a finality offence
+        /// whose votes target checkpoints below the correction (a double or a surround) is no evidence: the correction answered
+        /// for it.
+        /// </summary>
+        [Fact]
+        public async Task AFinalityBurn_IsCorrectedAsAnyOther_AndFinalityVotesBelowTheCorrectionAreNoEvidenceFromTheLift()
+        {
+            await StartFinality(3);
+            await AdvanceThrough(At(F + 3));
+            Globals.SlashBurnHeight = At(F + 2);
+            Globals.FinalitySlashBurnHeight = At(F + 2);
+            Assert.True(await Take(Next(Sent(Signers[2], DoubleVote(_voter, F, F + 2)))));
+            var key = DoubleKey(_voter, F + 2);
+            var slashedAt = Tip;
+            Assert.Equal((slashedAt, 5_000M), (SlashingEvidence.Row(key)!.RecordedAtHeight, SlashingEvidence.Row(key)!.Burned));
+            Assert.Equal(3_000M, StateData.GetSpecificAccountStateTrei(_voter.Address)!.Balance);
+
+            var correctAt = Tip + 1;
+            Pin(new SlashCorrection(_voter.Address, key, correctAt, 5_000M));
+            SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
+            Assert.True(await Take(Next()));
+            Assert.Equal(correctAt, Tip);
+            Assert.Equal(8_000M, StateData.GetSpecificAccountStateTrei(_voter.Address)!.Balance);
+            Assert.Equal((long?)correctAt, SlashingEvidence.Row(key)!.CorrectedAtHeight);
+            var bond = ValidatorBond.Row(_voter.Address)!;
+            Assert.Equal(((long?)slashedAt, (long?)correctAt), (bond.SlashedAtHeight, bond.SlashCorrectedAtHeight));
+            var entry = SlashDigest.AllEntries()[^1];
+            Assert.Equal((SlashDigest.CorrectionKind, _voter.Address, correctAt, 5_000M, SlashCorrections.SourceOf(key)), (entry.Kind, entry.Address, entry.Height, entry.Amount, entry.Source));
+            Assert.Null(SlashDigest.MismatchWithEvidence());
+
+            // Up to the lift (the block after the change point above the slash, the seats running here) it still reads slashed.
+            var surround = SurroundVote(_voter, (F, F + 3), (F + 1, F + 2));
+            Assert.Contains("already slashed", await Refusal(surround));
+
+            // With no change point to wait for, the lift is the block after the correction: from there the votes are forgiven.
+            var priorEvery = Globals.SeatChangePointBlocks;
+            try
+            {
+                Globals.SeatChangePointBlocks = 0;
+                Assert.Equal(correctAt + 1, ValidatorBond.SlashLiftHeight(bond));
+                Assert.Contains("corrected", await Refusal(surround));
+                Assert.Contains("corrected", await Refusal(DoubleVote(_voter, F, F + 3)));
+            }
+            finally { Globals.SeatChangePointBlocks = priorEvery; }
+        }
     }
 }

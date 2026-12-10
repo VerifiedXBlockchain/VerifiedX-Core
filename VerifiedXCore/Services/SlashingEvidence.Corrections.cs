@@ -26,12 +26,19 @@ namespace VerifiedXCore.Services
         /// <summary>The corrections pinned at <paramref name="height"/>, in list order.</summary>
         public static IEnumerable<SlashCorrection> At(long height) => Globals.SlashCorrections.Where(c => c.Height == height);
 
+        /// <summary>The kinds of offence a burn is recorded under, and so a correction may name: every kind evidence takes.</summary>
+        private static readonly string[] OffenceKinds =
+        {
+            SlashingEvidence.AttestationKind, SlashingEvidence.ElectionKind, SlashingEvidence.FinalityDoubleKind, SlashingEvidence.FinalitySurroundKind,
+        };
+
         /// <summary>
         /// Refuses a list a node cannot apply as every other node does (run where the heights are applied, so a node with one
-        /// does not start, as with ChainEpochs): each entry names an address and one of its offences (signer|Attestation|… or
-        /// signer|Election|…), at a block above <paramref name="burnHeight"/> (nothing is burned at or below it), with the amount
-        /// it gives back: above 0 and at most the stake a bond holds (a burn takes no more); heights never go down; no offence
-        /// is corrected twice, and no address twice in one block (its one slash is corrected once).
+        /// does not start, as with ChainEpochs): each entry names an address and one of its offences (signer|Attestation|…,
+        /// signer|Election|…, signer|FinalityDouble|… or signer|FinalitySurround|…), at a block above
+        /// <paramref name="burnHeight"/> (nothing is burned at or below it), with the amount it gives back: above 0 and at most
+        /// the stake a bond holds (a burn takes no more); heights never go down; no offence is corrected twice, and no address
+        /// twice in one block (its one slash is corrected once).
         /// </summary>
         public static void Validate(IReadOnlyList<SlashCorrection>? list, long burnHeight)
         {
@@ -43,8 +50,7 @@ namespace VerifiedXCore.Services
             {
                 if (c == null || string.IsNullOrWhiteSpace(c.Address) || string.IsNullOrWhiteSpace(c.OffenceKey))
                     throw new FormatException("SlashCorrections: an entry names no address or no offence.");
-                if (!c.OffenceKey.StartsWith($"{c.Address}|{SlashingEvidence.AttestationKind}|", StringComparison.Ordinal)
-                    && !c.OffenceKey.StartsWith($"{c.Address}|{SlashingEvidence.ElectionKind}|", StringComparison.Ordinal))
+                if (!OffenceKinds.Any(kind => c.OffenceKey.StartsWith($"{c.Address}|{kind}|", StringComparison.Ordinal)))
                     throw new FormatException($"SlashCorrections: '{c.OffenceKey}' is not an offence of {c.Address}.");
                 if (burnHeight == long.MaxValue || c.Height <= burnHeight)
                     throw new FormatException($"SlashCorrections: the correction of {c.OffenceKey} at block {c.Height} is not above the burn height ({burnHeight}).");
