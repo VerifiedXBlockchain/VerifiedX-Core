@@ -185,6 +185,35 @@ namespace VerifiedXCore.Services
             Active(height) && Row(address, db) is { } row && (row.State == SeatState.Seat || row.State == SeatState.Suspended) && row.LeaveRequestedAtHeight == 0;
 
         /// <summary>Why an exit mined at <paramref name="height"/> is refused by the seats, or null: a request to leave is made once.</summary>
+        /// <summary>
+        /// Blocks a seat that asked to leave waits, at most, for its keys to be migrated (Globals.MigrateFirstHeight): past
+        /// them its exit point is served at the pace whatever it still holds (ceremonies refused or stalled), and the
+        /// bond's hold covers what is left.
+        /// </summary>
+        public const long MigrateFirstMaxBlocks = 29_400;
+
+        /// <summary>Whether a seat that asked to leave migrates first at <paramref name="height"/>.</summary>
+        public static bool MigratesFirst(long height) => Active(height) && height >= Globals.MigrateFirstHeight;
+
+        /// <summary>
+        /// From Globals.MigrateFirstHeight, the seats (or suspended seats) that asked to leave by a block below
+        /// <paramref name="height"/> and are not out yet: their keys are migrated without them and they take part in no
+        /// new key. Read from the state the block before left, so block validation and apply agree. Empty below the height.
+        /// </summary>
+        public static HashSet<string> Leaving(long height, LiteDatabase? db = null)
+        {
+            var leaving = new HashSet<string>(StringComparer.Ordinal);
+            if (!MigratesFirst(height)) return leaving;
+            foreach (var row in Rows(db).Find(r => r.State == SeatState.Seat || r.State == SeatState.Suspended))
+                if (row.LeaveRequestedAtHeight > 0 && row.LeaveRequestedAtHeight < height) leaving.Add(row.Address);
+            // A request served at this change point (OnBlockStart, before the block's transactions) is cleared by then, while
+            // the set in force for the block still holds the seat: it is still leaving for this block, as block validation saw
+            // it from the parent's state, so a ceremony judged here is judged alike at both.
+            foreach (var row in Rows(db).Find(r => r.ExitPointHeight == height))
+                leaving.Add(row.Address);
+            return leaving;
+        }
+
         public static string? ExitRefusal(string? address, long height, LiteDatabase? db = null) =>
             Active(height) && Row(address, db) is { LeaveRequestedAtHeight: > 0 } row
                 ? $"This validator asked to leave at block {row.LeaveRequestedAtHeight}: the request cannot be repeated or withdrawn, and is served in order at the next change points."
@@ -383,10 +412,18 @@ namespace VerifiedXCore.Services
                 }
             }
 
-            // Requests to leave: a suspended seat's at once, the seats' in the order they were made, at the pace.
+            // Requests to leave: a suspended seat's at once, the seats' in the order they were made, at the pace. From
+            // Globals.MigrateFirstHeight a seat's request waits its turn until the seat holds no share of a key not yet swept
+            // (its keys fell due without it), or MigrateFirstMaxBlocks after it asked; a request still migrating takes no
+            // place in the pace. A suspended seat's request is still served at once, holding keys or not: held back, it would
+            // stay in the reference (InReference) for up to MigrateFirstMaxBlocks and could keep ceremonies stopped, the very
+            // re-keys that move its shares. It is gone from its keys already (Leaving, SeatRooms), and the bond's hold covers it.
             foreach (var row in rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Suspended).ToList())
                 Leave(row, height, db);
-            foreach (var row in rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Seat)
+            var asking = rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Seat).ToList();
+            var unswept = MigratesFirst(height) && asking.Count > 0 ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HoldersOfUnswept(db) : null;
+            foreach (var row in asking
+                         .Where(r => unswept == null || !unswept.Contains(r.Address) || height - r.LeaveRequestedAtHeight >= MigrateFirstMaxBlocks)
                          .OrderBy(r => r.LeaveRequestedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
                          .Take(LeavesAt(n)).ToList())
                 Leave(row, height, db);

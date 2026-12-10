@@ -1372,6 +1372,14 @@ namespace VerifiedXCore
         public static long StaggerMoveOnHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long StaggerMoveOnTestnetHeight = long.MaxValue;
+        /// From this height a seat that asked to leave migrates first (trust model of 3 December 2026, section 7): every
+        /// current vault key it holds falls due with it counted as gone, it takes part in no new key, and its paced exit
+        /// point is served only once it holds no share of a key not yet swept, or <see cref="ValidatorSeats.MigrateFirstMaxBlocks"/>
+        /// after its request.
+        /// </summary>
+        public static long MigrateFirstHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long MigrateFirstTestnetHeight = long.MaxValue;
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;

@@ -161,6 +161,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var rooms = SeatRooms.For(vfxHeight, db);
             var stagger = rooms?.StaggerPick(db);
+            // From Globals.MigrateFirstHeight a seat that asked to leave counts as gone in every current key it holds, and each
+            // such key is due: it is replaced and swept without the seat before the seat's exit point is served.
+            var leaving = VerifiedXCore.Services.ValidatorSeats.Leaving(vfxHeight, db);
             var active = new HashSet<string>(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1)
                 .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
             // Each validator is looked at once per count, however many keys it holds a share of: the same validators
@@ -179,8 +182,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var holders = Holders(key);
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
-                var healthy = holders.Count(Counts);
+                var healthy = holders.Count(h => Counts(h) && !leaving.Contains(h));
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
+                    || (leaving.Count > 0 && holders.Any(leaving.Contains))
                     // From the seats' roles height keys off the pair move to it one at a time (below), not all at once: a key
                     // below the floor is off the pair too, and the rooms rule makes any key due at once that lacks the room.
                     || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight)
@@ -290,6 +294,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // From Globals.SlashBurnHeight a seat slashed by a block below the height is gone too, before the change point
                 // that ejects it: its share no longer counts. N, b, f and the spare stay those of the set in force until then.
                 goneSeats.UnionWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(seats, height, db));
+                // From Globals.MigrateFirstHeight a seat that asked to leave is gone too: its keys move without it.
+                goneSeats.UnionWith(VerifiedXCore.Services.ValidatorSeats.Leaving(height, db));
                 return new SeatRooms(height, seats, goneSeats);
             }
 
@@ -415,6 +421,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             height >= Globals.UnsweptResponseHeight
             && VerifiedXCore.Services.ValidatorBond.AllRows(db).Any(b => !b.Released && b.ExitHeight > 0
                 && (height - b.ExitHeight == UnsweptResponseBlocks || height - b.ExitHeight == UnsweptPublishBlocks));
+
+        /// <summary>
+        /// Every address that holds a share of a key not yet swept: a vault's current key, or a retired key with coins still
+        /// held under it. A seat that asked to leave is served its exit point once it is in none of them (Globals.MigrateFirstHeight).
+        /// </summary>
+        public static HashSet<string> HoldersOfUnswept(LiteDatabase? db = null)
+        {
+            var holders = new HashSet<string>(StringComparer.Ordinal);
+            // A vault's coins are read once for all its retired keys.
+            foreach (var vault in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll().GroupBy(k => k.SmartContractUID))
+            {
+                var retired = vault.Where(k => k.RetiredAtVfxHeight > 0).ToList();
+                var held = retired.Count == 0 ? new Dictionary<string, long>() : HeldByKey(vault.Key, retired, db);
+                foreach (var key in vault)
+                    if (key.RetiredAtVfxHeight == 0 || (held.TryGetValue(key.ScriptHex, out var sats) && sats > 0))
+                        holders.UnionWith(Holders(key));
+            }
+            return holders;
+        }
 
         /// <summary>Sats in the coins held under this key (unspent or pinned), the coins the chain counts for its vault.</summary>
         public static long HeldUnder(VaultDepositScriptRow key, LiteDatabase? db = null) =>
