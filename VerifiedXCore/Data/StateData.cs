@@ -405,6 +405,17 @@ namespace VerifiedXCore.Data
                 NoteApplyStepFailed(block.Height, ex);
                 ErrorLogUtility.LogError($"Block {block.Height}: the validator seats block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
             }
+            try
+            {
+                // After the seats' step: the seed of the next committee's draw is fixed at a change point, and its seed at the deadline.
+                VerifiedXCore.Services.CommitteeSeed.OnBlockStart(block);
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the committee seed block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
             var txList = block.Transactions.ToList();
             var txCount = txList.Count();
             int txTreiUpdateSuccessCount = 0;
