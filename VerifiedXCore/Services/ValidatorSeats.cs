@@ -98,7 +98,8 @@ namespace VerifiedXCore.Services
     /// <item><b>Leaving is paced</b> (from the same height): a seat's exit, or its declaration of S3C, is a request to leave
     /// that cannot be withdrawn or repeated. Requests are served in order at <see cref="LeavesAt"/> a change point; until
     /// its exit point the seat is a full seat. At the exit point the bond's exit is recorded, so its stake unlocks
-    /// ValidatorBond.ExitWaitBlocks after it. A suspended seat's request is served at the next change point, unpaced. An S3C
+    /// ValidatorBond.WaitAfter it (from Globals.SlashBurnHeight the hold), and from that height its roles end: the exit point
+    /// is its one exit height. A suspended seat's request is served at the next change point, unpaced. An S3C
     /// validator that declares itself public joins through the queue, its age started again.</item>
     /// <item>A seat or a place in the queue belongs to the bond it was taken with: if that bond exits and a new one is
     /// funded between two change points, the new one starts again from the queue once it is aged.</item>
@@ -410,7 +411,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// A request to leave served at <paramref name="height"/>, its exit point: the address is out of P, and an exit unlocks
-        /// the bond ExitWaitBlocks after this block. A declaration of S3C keeps the bond: the address goes on as an S3C validator.
+        /// the bond ValidatorBond.WaitAfter this block (from Globals.SlashBurnHeight the hold), its roles ending here. A
+        /// declaration of S3C keeps the bond: the address goes on as an S3C validator.
         /// </summary>
         private static void Leave(ValidatorSeatRow row, long height, LiteDatabase? db)
         {

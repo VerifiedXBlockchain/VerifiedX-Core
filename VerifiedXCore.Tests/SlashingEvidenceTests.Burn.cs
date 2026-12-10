@@ -195,7 +195,11 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Tip, ValidatorBond.Row(culprit.Address)!.SlashedAtHeight);
         }
 
-        /// <summary>A bond that no longer held its stake at the carrying block is ejected with nothing burned.</summary>
+        /// <summary>
+        /// A bond that no longer held its stake at the carrying block is ejected with nothing burned. The hold leaves no such
+        /// bond for an act that counted (an act after the exit is no offence, and one at or before it is carried inside the
+        /// hold), so the row here is one the chain never writes: a span that held at the act, and no bond at the carrying block.
+        /// </summary>
         [Fact]
         public async Task ABondPastItsExitWait_IsEjectedWithNothingBurned()
         {
@@ -205,8 +209,10 @@ namespace VerifiedXCore.Tests
             SetBalance(culprit, 6_000M);
             Globals.SlashBurnHeight = Tip;
             var h = Tip;
-            // The bond held at the act and its exit wait has ended by the carrying block (only reachable without the hold).
-            Bond(new ValidatorBondRow { Address = culprit.Address, BondedAtHeight = 1, ExitHeight = Tip + 1 - ValidatorBond.ExitWaitBlocks });
+            Bond(new ValidatorBondRow { Address = culprit.Address, BondedAtHeight = 1, Released = true,
+                ClosedSpans = new() { new BondSpan { BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = h } } });
+            Assert.True(ValidatorBond.HeldAt(ValidatorBond.Row(culprit.Address), h));
+            Assert.False(ValidatorBond.Holds(ValidatorBond.Row(culprit.Address), h + 1));
             Assert.True(await Take(Next(Offence(Signers[0], culprit, h))));
             Assert.Equal(0M, SlashingEvidence.Row(Key(culprit, h))!.Burned);
             Assert.Equal(6_000M, Balance(culprit));
