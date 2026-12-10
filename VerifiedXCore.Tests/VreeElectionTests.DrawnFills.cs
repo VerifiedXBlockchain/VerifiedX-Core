@@ -79,6 +79,74 @@ namespace VerifiedXCore.Tests
             Assert.Contains("at most 2", refused);
         }
 
+        /// <summary>
+        /// The first drawn term counts from the committee in force at the gate: removals and fills from before the gate take
+        /// nothing from its allowance, and who sat before it does not shorten its draw order.
+        /// </summary>
+        [Fact]
+        public void TheFirstDrawnTerm_CountsFromTheCommitteeInForceAtTheGate()
+        {
+            using var gates = new DrawnGates(H);
+            SeatsInForceAt(H, _electors.Concat(_committee).Select(m => m.Address));
+            StallAt(H - 50, 5);
+            var members = _committee.ToList();
+            var prev = _head;
+            var height = H - 40L;
+            for (var i = 0; i < 2; i++)
+            {
+                members.RemoveAt(members.Count - 1);
+                prev = Append(prev, height++, members, "Demotion", out var why);
+                Assert.True(why.Length == 0, why);
+                members.Add(_electors[i]);
+                prev = Append(prev, height++, members, "Promotion", out why);
+                Assert.True(why.Length == 0, why);
+            }
+
+            StallAt(H + 20, 5);
+            for (var i = 0; i < 2; i++)
+            {
+                members.RemoveAt(members.Count - 1);
+                prev = Append(prev, H + 21 + 2 * i, members, "Demotion", out var why);
+                Assert.True(why.Length == 0, why);
+                members.Add(Of(VreeElection.NextFill(prev, CasterMembershipStore.GetBySeq)!));
+                prev = Append(prev, H + 22 + 2 * i, members, "Promotion", out why);
+                Assert.True(why.Length == 0, why);
+            }
+        }
+
+        /// <summary>
+        /// Records that change nobody, however many, do not push a term's removals out of what is counted: the whole term is
+        /// read, so the allowance stays spent.
+        /// </summary>
+        [Fact]
+        public void RecordsThatChangeNobody_DoNotResetTheRemovalAllowance()
+        {
+            using var gates = new DrawnGates(H);
+            SeatsInForceAt(H, _electors.Concat(_committee).Select(m => m.Address));
+            StallAt(H + 20, 5);
+            var members = _committee.ToList();
+            var prev = _head;
+            var height = H + 21L;
+            for (var i = 0; i < 2; i++)
+            {
+                members.RemoveAt(members.Count - 1);
+                prev = Append(prev, height++, members, "Demotion", out var why);
+                Assert.True(why.Length == 0, why);
+                members.Add(Of(VreeElection.NextFill(prev, CasterMembershipStore.GetBySeq)!));
+                prev = Append(prev, height++, members, "Promotion", out why);
+                Assert.True(why.Length == 0, why);
+            }
+            for (var i = 0; i < 40; i++)
+            {
+                prev = Append(prev, height++, members, "Demotion", out var why);
+                Assert.True(why.Length == 0, why);
+            }
+            members.RemoveAt(members.Count - 1);
+            var third = Signed(Ordinary(prev.RecordSeq + 1, height, prev.RecordHash, members, "Demotion"), Members(prev).Take(3));
+            Assert.False(CasterMembershipStore.TryAppend(third, out var refused));
+            Assert.Contains("at most 2", refused);
+        }
+
         [Fact]
         public void ADrawnCommittee_FillsOneSeatAtATime()
         {

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using VerifiedXCore.Data;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -51,6 +52,34 @@ namespace VerifiedXCore.Tests
                 Assert.NotNull(Finality.RollbackRefusal(605));
             }
             finally { (Globals.FinalityEnforceHeight, Globals.PinnedCheckpoints) = prior; }
+        }
+
+        /// <summary>
+        /// A snapshot from before the votes that finalized a checkpoint does not make the node forget it: the highest final
+        /// checkpoint it accepted is kept outside the state a restore replaces.
+        /// </summary>
+        [Fact]
+        public async Task AFinalCheckpointTheNodeAccepted_StaysFinal_WhenItsStateIsRestoredFromBefore()
+        {
+            var prior = Globals.FinalityEnforceHeight;
+            try
+            {
+                Globals.FinalityEnforceHeight = 600;
+                await FinalThrough610();
+                // The state as a slot taken at 620 holds it: only the first checkpoint final there.
+                var checkpoints = DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
+                var row = checkpoints.FindById(61L)!;
+                row.Final = false;
+                checkpoints.Upsert(row);
+                Assert.Equal(60, Finality.LastFinal()!.Epoch);
+                Assert.Contains("block 610 is final", Finality.RollbackRefusal(605));
+
+                // A mark that cannot be read refuses the rollback rather than forget what it holds.
+                Finality.AcceptedFinalReadFailsForTests = true;
+                try { Assert.Contains("cannot be read", Finality.RollbackRefusal(605)); }
+                finally { Finality.AcceptedFinalReadFailsForTests = false; }
+            }
+            finally { Globals.FinalityEnforceHeight = prior; }
         }
 
         [Fact]
