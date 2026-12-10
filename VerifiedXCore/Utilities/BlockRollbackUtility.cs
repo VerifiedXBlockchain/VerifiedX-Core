@@ -166,6 +166,10 @@ namespace VerifiedXCore.Utilities
             }
 
             var back = pending.Rows.Where(r => stillStored.Contains(r.LastModifiedHeight)).ToList();
+            // Flagged first, durably, before the put-back deletes the pending row: a stop between the two must still leave the
+            // node marked for repair, since the stopped rollback may have reversed some balances and nonces.
+            StateTreiStatusService.SetIncompleteApply(
+                $"A fast rollback to block {pending.TargetHeight} stopped before it removed every block above it (tip {pending.TipHeight}); its balances and nonces may be partly reversed.");
             string what;
             try
             {
@@ -178,8 +182,7 @@ namespace VerifiedXCore.Utilities
                 what = $"its {back.Count} evidence row(s) of blocks still stored could not be put back ({ex.Message})";
                 ClearEvidenceRollbackPending();
             }
-            StateTreiStatusService.SetIncompleteApply(
-                $"A fast rollback to block {pending.TargetHeight} stopped before it removed every block above it (tip {pending.TipHeight}): {what}, and their balances and nonces may be partly reversed.");
+            LogUtility.Log($"[RollbackFast] Repaired an interrupted rollback to block {pending.TargetHeight}: {what}.", "BlockRollback");
         }
 
         /// <summary>
@@ -220,9 +223,10 @@ namespace VerifiedXCore.Utilities
                 {
                     if (!restored)
                     {
-                        PutBackEvidence(removedEvidence, undoTip);
+                        // Flagged before the put-back clears the pending row, so a stop between the two still leaves the mark.
                         if (reversalBegan && !SnapshotRestoreUtility.StateDestroyedByFailedRestore)
                             StateTreiStatusService.SetIncompleteApply($"A fast rollback from block {undoTip} that did not complete had begun reversing its blocks' balances and nonces: they may be partly reversed.");
+                        PutBackEvidence(removedEvidence, undoTip);
                         reversalBegan = false;
                     }
                     ClearEvidenceRollbackPending();
