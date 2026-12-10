@@ -152,6 +152,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var signers = BtcVaultKeys.Holders(key);
                 if (!signers.Contains(me, StringComparer.Ordinal)) continue;
                 if (tipHeight < pin.PinnedAtVfxHeight + SettleBlocks + (long)Turn(pin.Txid, me, signers) * TurnBlocks) continue;
+                if (VerifiedXCore.Services.Finality.BitcoinActRefusal(pin.PinnedAtVfxHeight) != null) continue;
 
                 // Led by this node a moment ago: give Bitcoin's relay and the other signers time before trying again.
                 if (Attempts.TryGetValue(pin.Txid, out var last) && DateTime.UtcNow - last.At < TimeSpan.FromMinutes(last.Broadcast ? 30 : 3))

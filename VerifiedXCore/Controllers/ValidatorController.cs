@@ -1616,6 +1616,19 @@ namespace VerifiedXCore.Controllers
         /// Wave 3: receives a finalized (majority-signed) membership record. Full validation runs
         /// in TryAppend; on success the live caster pool is reconciled to the record.
         /// </summary>
+        /// <summary>
+        /// A seat's finality vote, posted by the voter to every seat. Held when it is a seat's validly signed vote for this
+        /// chain inside the epochs kept (FinalityVotePool); nothing else is done with it here.
+        /// </summary>
+        [HttpPost]
+        [Route("FinalityVote")]
+        public ActionResult<string> FinalityVote([FromBody] FinalityVoteMessage? message)
+        {
+            if (message == null) return BadRequest();
+            var refusal = FinalityVotePool.Receive(message.Text, message.Signature);
+            return refusal == null || refusal == "known" ? Ok(refusal ?? "held") : BadRequest(refusal);
+        }
+
         [HttpPost]
         [Route("AnnounceMembershipRecord")]
         public ActionResult<string> AnnounceMembershipRecord([FromBody] CasterMembershipRecord? record)

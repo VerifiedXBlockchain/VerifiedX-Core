@@ -1356,6 +1356,24 @@ namespace VerifiedXCore
         public const int FinalityOutageEpochs = 24;
 
         /// <summary>
+        /// Checkpoints a release pins (Services.Finality.RollbackRefusal): the one path that can supersede a final checkpoint,
+        /// used only to correct a finalized mistake, published with the release. Empty on every network; the network's list
+        /// is set when its heights are applied.
+        /// </summary>
+        public static List<Services.PinnedCheckpoint> PinnedCheckpoints = new();
+        public static readonly List<Services.PinnedCheckpoint> PinnedCheckpointsMainnet = new();
+        public static readonly List<Services.PinnedCheckpoint> PinnedCheckpointsTestnet = new();
+
+        /// <summary>
+        /// Recent final checkpoints each release carries (Services.Finality.CheckpointPinRefusal): from
+        /// <see cref="FinalityEnforceHeight"/> a chain without these blocks is not this network's. Empty until a release
+        /// sets one; the network's list is set when its heights are applied.
+        /// </summary>
+        public static List<Services.CheckpointPin> CheckpointPins = new();
+        public static readonly List<Services.CheckpointPin> CheckpointPinsMainnet = new();
+        public static readonly List<Services.CheckpointPin> CheckpointPinsTestnet = new();
+
+        /// <summary>
         /// From this height the Base contract's validator list is the seats and a mint is signed in the V6 form. Set on a
         /// network once the V6 contract is deployed there. Never before <see cref="SeatRolesHeight"/>.
         /// </summary>

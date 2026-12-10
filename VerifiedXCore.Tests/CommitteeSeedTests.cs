@@ -208,6 +208,79 @@ namespace VerifiedXCore.Tests
             Assert.Contains(CommitteeSeed.Collection, StateSnapshotService.SourceCollectionNames);
         }
 
+        /// <summary>
+        /// The emergency election's seed (VRF epochs of 8,640 blocks from block 1,000 here: anchors at 9,540 and 18,180): the
+        /// Bitcoin height is committed at the anchor of the epoch before and the seed fixed at the epoch's own anchor.
+        /// </summary>
+        [Fact]
+        public async Task TheEmergencySeed_IsCommittedAnEpochAhead_AndFixedAtTheEpochsAnchor()
+        {
+            var priorVrf = Globals.VrfSeedHeight;
+            try
+            {
+                Globals.VrfSeedHeight = 1_000;
+                Attest(1_000, 1_010, Now);
+                await Apply(600);
+                await Apply(9_540);
+                var row = CommitteeSeed.EmergencyRow(2)!;
+                Assert.Equal(1_013, row.BitcoinHeight);
+                Assert.True(string.IsNullOrEmpty(row.Seed));
+                Assert.Null(CommitteeSeed.EmergencyFor(18_300));
+
+                var later = Attest(1_011, 1_015, Now + 3_000);
+                await Apply(18_180);
+                Assert.Equal(CommitteeSeed.EmergencySeedOf(2, later[1_013].Hash), CommitteeSeed.EmergencyFor(18_300));
+                Assert.Equal(CommitteeSeed.EmergencySeedOf(2, later[1_013].Hash), CommitteeSeed.EmergencyFor(18_280 + 8_639));
+                Assert.Null(CommitteeSeed.EmergencyFor(18_279)); // epoch 1 had no committed height
+                Assert.NotNull(CommitteeSeed.EmergencyRow(3));    // and epoch 3's is committed
+                Assert.True(CommitteeSeed.ChangedAbove(18_179));
+                Assert.Contains(CommitteeSeed.EmergencyCollection, BtcAttestStore.AllCollections);
+                Assert.Contains(CommitteeSeed.EmergencyCollection, StateSnapshotService.SourceCollectionNames);
+            }
+            finally { Globals.VrfSeedHeight = priorVrf; }
+        }
+
+        /// <summary>
+        /// An epoch whose committed Bitcoin block is not attested deep enough by its anchor has no Bitcoin seed for good,
+        /// even when the depth arrives later: its stalls draw with the anchor's material.
+        /// </summary>
+        [Fact]
+        public async Task AnEmergencySeedWhoseBlockMissesTheAnchor_StaysEmpty_WhenTheBlockArrivesLater()
+        {
+            var priorVrf = Globals.VrfSeedHeight;
+            try
+            {
+                Globals.VrfSeedHeight = 1_000;
+                Attest(1_000, 1_010, Now);
+                await Apply(600);
+                await Apply(9_540);
+                Attest(1_011, 1_014, Now + 3_000); // 1,013 committed; one short of the depth
+                await Apply(18_180);
+                Assert.Equal(18_180, CommitteeSeed.EmergencyRow(2)!.SeedFixedAtHeight);
+                Assert.Null(CommitteeSeed.EmergencyFor(18_300));
+                Attest(1_015, 1_016, Now + 4_000);
+                await Apply(18_200);
+                Assert.Null(CommitteeSeed.EmergencyFor(18_300));
+            }
+            finally { Globals.VrfSeedHeight = priorVrf; }
+        }
+
+        /// <summary>The emergency seed's Bitcoin height, like the term seed's, ignores the anchor block's timestamp.</summary>
+        [Fact]
+        public async Task TheEmergencySeedsBitcoinHeight_IgnoresTheAnchorBlocksTimestamp()
+        {
+            var priorVrf = Globals.VrfSeedHeight;
+            try
+            {
+                Globals.VrfSeedHeight = 1_000;
+                Attest(1_000, 1_010, Now - 50_000);
+                await Apply(600);
+                await Apply(9_540, timestamp: Now);
+                Assert.Equal(1_013, CommitteeSeed.EmergencyRow(2)!.BitcoinHeight);
+            }
+            finally { Globals.VrfSeedHeight = priorVrf; }
+        }
+
         [Fact]
         public void TheSeed_NamesTheChain_TheTerm_AndTheBlock()
         {
