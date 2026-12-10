@@ -28,6 +28,14 @@ namespace VerifiedXCore.Services
         private const long RetainBlockHeights = 2;
         private const string COLLECTION_NAME = "rsrv_attestation_signed";
         private const string BLOCK_COLLECTION_NAME = "rsrv_attestation_signed_block";
+        private const string PRUNED_COLLECTION_NAME = "rsrv_attestation_pruned";
+
+        /// <summary>Heights below <see cref="Height"/> were pruned from the record (Id = 1): what it held there is unknown.</summary>
+        public class PrunedBelow
+        {
+            public int Id { get; set; } = 1;
+            public long Height { get; set; }
+        }
 
         /// <summary>The block this node signed at a height (Id = height).</summary>
         public class SignedHeight
@@ -102,6 +110,10 @@ namespace VerifiedXCore.Services
             void SaveBlock(Block block);
             Block? LoadBlock(long height);
             void DeleteBlocksBelow(long height);
+            /// <summary>The height claims were pruned below (0: none), or null when the store is unavailable.</summary>
+            long? LoadPrunedBelow();
+            /// <summary>Writes the pruned-below height, on disk before any claim below it is deleted.</summary>
+            bool SavePrunedBelow(long height);
         }
 
         private sealed class LiteDbStore : IStore
@@ -163,6 +175,26 @@ namespace VerifiedXCore.Services
             {
                 try { BlockCol()?.DeleteMany(x => x.Id < height); } catch { }
             }
+
+            private static LiteDB.ILiteCollection<PrunedBelow>? PrunedCol() => DbContext.DB_Config?.GetCollection<PrunedBelow>(PRUNED_COLLECTION_NAME);
+
+            public long? LoadPrunedBelow()
+            {
+                try { return PrunedCol() is { } col ? col.FindById(1)?.Height ?? 0 : null; }
+                catch { return null; }
+            }
+
+            public bool SavePrunedBelow(long height)
+            {
+                try
+                {
+                    var col = PrunedCol();
+                    if (col == null) return false;
+                    col.Upsert(new PrunedBelow { Id = 1, Height = height });
+                    return SigningRecord.Durable();
+                }
+                catch { return false; }
+            }
         }
 
         /// <summary>Test store: survives <see cref="ForgetMemoryForTests"/> the way the database survives a restart.</summary>
@@ -191,6 +223,9 @@ namespace VerifiedXCore.Services
             public void SaveBlock(Block block) { if (Available) Blocks[block.Height] = block; }
             public Block? LoadBlock(long height) => Available && Blocks.TryGetValue(height, out var b) ? b : null;
             public void DeleteBlocksBelow(long height) { foreach (var h in Blocks.Keys.Where(k => k < height).ToList()) Blocks.Remove(h); }
+            internal long Pruned;
+            public long? LoadPrunedBelow() => Available ? Pruned : null;
+            public bool SavePrunedBelow(long height) { if (!Available) return false; Pruned = height; return true; }
         }
 
         private static readonly object Mut = new();
@@ -555,6 +590,24 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Whether the record holds <paramref name="text"/> as one of its claims at <paramref name="height"/> (released or not)
+        /// made by <paramref name="signer"/> (a claim kept without its signer counts as this key's), for the own-key alarm
+        /// (<see cref="OwnKeyAlarm"/>). Null when it cannot say: the store cannot be read, or the height is below where the
+        /// record was pruned, so a claim it held there is gone.
+        /// </summary>
+        public static bool? HoldsText(long height, string text, string signer)
+        {
+            lock (Mut)
+            {
+                var signed = Loaded();
+                if (signed == null || _store.LoadPrunedBelow() is not { } prunedBelow || height < prunedBelow) return null;
+                return signed.TryGetValue(height, out var row)
+                    && row.Claims?.Any(c => string.Equals(c.Text, text, StringComparison.Ordinal)
+                                         && (c.Signer == null || string.Equals(c.Signer, signer, StringComparison.Ordinal))) == true;
+            }
+        }
+
         /// <summary>The hash this node signed at the height, if any.</summary>
         public static string? SignedAt(long height)
         {
@@ -565,9 +618,20 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// Drops the claims more than <see cref="RetainHeights"/> below <paramref name="current"/>. Where it pruned is on disk
+        /// first, so the own-key alarm can tell a claim pruned from one never made (<see cref="HoldsText"/>); when that cannot
+        /// be written nothing is dropped this time.
+        /// </summary>
         private static void Prune(Dictionary<long, SignedHeight> signed, long current)
         {
             var cutoff = current - RetainHeights;
+            var prunedBelow = _store.LoadPrunedBelow();
+            if (prunedBelow == null || (cutoff > prunedBelow && !_store.SavePrunedBelow(cutoff)))
+            {
+                ErrorLogUtility.LogError($"The attestation guard could not record pruning below {cutoff}; its claims are kept for now.", "AttestationGuard.Prune()");
+                return;
+            }
             foreach (var h in signed.Keys.Where(k => k < cutoff).ToList())
                 signed.Remove(h);
             _store.DeleteBelow(cutoff);

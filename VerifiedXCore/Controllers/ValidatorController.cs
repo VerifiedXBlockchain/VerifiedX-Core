@@ -2092,7 +2092,8 @@ namespace VerifiedXCore.Controllers
                     ApprovedBlockHashes = approvedHashes,
                     RecentRounds = rounds,
                     AttestationCounts = attestationCounts,
-                    EvidenceWatcher = EvidenceWatcher.Snapshot()
+                    EvidenceWatcher = EvidenceWatcher.Snapshot(),
+                    OwnKeyAlarm = OwnKeyAlarm.Snapshot()
                 };
                 return Ok(JsonConvert.SerializeObject(payload, Formatting.Indented));
             }

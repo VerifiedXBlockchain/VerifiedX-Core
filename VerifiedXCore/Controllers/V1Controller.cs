@@ -2142,6 +2142,19 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// The operator acknowledges the own-key alarm (OwnKeyAlarm): a text signed by this node's key that its signing record
+        /// lacks was seen, and the node signs nothing slashable through the height it set. Acknowledging only marks the alarm
+        /// as seen; it never shortens that silence. The operator's route on this machine only, never on the validator port.
+        /// </summary>
+        [HttpPost("AcknowledgeOwnKeyAlarm")]
+        [OperatorRoute]
+        public string AcknowledgeOwnKeyAlarm()
+        {
+            var (acknowledged, message) = OwnKeyAlarm.Acknowledge();
+            return JsonConvert.SerializeObject(new { Success = acknowledged, Message = message, Alarm = OwnKeyAlarm.Snapshot() });
+        }
+
+        /// <summary>
         /// Dumps out CLI version
         /// </summary>
         /// <returns></returns>

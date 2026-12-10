@@ -217,6 +217,30 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// The record hash this node marked as signed for one rung of one election (<paramref name="recordHash"/>, null when
+        /// none); false when the store cannot be read, so a caller that must tell "none" from "unknown" can.
+        /// </summary>
+        public static bool TryReadElectionMark(string epochHash, int rung, out string? recordHash)
+        {
+            recordHash = null;
+            lock (Mut)
+            {
+                try
+                {
+                    var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed");
+                    if (col == null) return false;
+                    recordHash = col.FindById($"{epochHash}|{rung}")?.RecordHash;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"The election mark for {epochHash} rung {rung} could not be read: {ex.Message}", "CasterMembershipStore.TryReadElectionMark()");
+                    return false;
+                }
+            }
+        }
+
         internal enum SignedMarkDecision { Insert, Idempotent, SameSetRefresh, LegacyUpgrade, Refuse }
 
         /// <summary>
