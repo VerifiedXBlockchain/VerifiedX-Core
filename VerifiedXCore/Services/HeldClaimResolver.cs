@@ -23,6 +23,10 @@ namespace VerifiedXCore.Services
     /// a quorum of members has, B can never be certified (<see cref="DeadClaims"/>): its holders give it up and may sign a
     /// block made after it, a held one that can still win or the round's new one. Two certified blocks at the height would
     /// then need as many members signing two blocks as they need without this.
+    ///
+    /// From Globals.SlashableMessageV2Height a block is given up only on what every node can check (rule D spec 3.2): the
+    /// members' signed texts in hand pass <see cref="ReleaseProof.CheckEntry"/> against the block's own committee record,
+    /// with no threshold of this node's own. Those texts are kept with the claim and carried by the next block it signs.
     /// </summary>
     public static class HeldClaimResolver
     {
@@ -52,9 +56,10 @@ namespace VerifiedXCore.Services
         public sealed record Decision(Step Step, string? Hash, bool ReleaseOwn = false);
 
         /// <summary>
-        /// Who judges a block's certificate: its attestors and how many it needs (as the certificate verifier has them for
-        /// that block), and how many proven members against it this node asks for before giving it up (at least that, and at
-        /// least the quorum of every caster this node knows of, so a committee view smaller than the real one never lowers it).
+        /// Below the V2 height, who judges a block's certificate: its attestors and how many it needs (as the certificate
+        /// verifier has them for that block), and how many proven members against it this node asks for before giving it up
+        /// (at least that, and at least the quorum of every caster this node knows of, so a committee view smaller than the
+        /// real one never lowers it).
         /// </summary>
         public sealed record Verifier(ISet<string> Members, int Required, int AgainstNeeded);
 
@@ -94,13 +99,15 @@ namespace VerifiedXCore.Services
         /// Pure: what this caster does at the height. <paramref name="claims"/> holds, for each committee member whose answer
         /// verified, the hash it signed (null: nothing); <paramref name="unknown"/> is how many members did not answer or did
         /// not prove what they signed. <paramref name="withBody"/> are the claimed hashes whose block is in hand and extends
-        /// the tip; <paramref name="stamps"/> their times (none: no claim is ever counted given up).
+        /// the tip; <paramref name="stamps"/> their times (none: no claim is ever counted given up). <paramref name="witnessed"/>,
+        /// from the V2 height, are the blocks proven never to be certified by witnesses in hand (<see cref="WitnessedDead"/>):
+        /// then this only chooses the target, and <see cref="DeadClaims"/> decides nothing.
         /// </summary>
         public static Decision Decide(string self, IReadOnlyDictionary<string, string?> claims, int unknown, int required, ISet<string> withBody,
-            IReadOnlyDictionary<string, long>? stamps = null, Func<string, Verifier?>? verifierFor = null)
+            IReadOnlyDictionary<string, long>? stamps = null, Func<string, Verifier?>? verifierFor = null, ISet<string>? witnessed = null)
         {
             stamps ??= new Dictionary<string, long>(StringComparer.Ordinal);
-            var dead = DeadClaims(claims, stamps, verifierFor ?? OneCommittee(claims, unknown, required));
+            var dead = witnessed ?? DeadClaims(claims, stamps, verifierFor ?? OneCommittee(claims, unknown, required));
             claims.TryGetValue(self, out var mine);
             var releaseOwn = !string.IsNullOrEmpty(mine) && dead.Contains(mine);
 
@@ -123,6 +130,45 @@ namespace VerifiedXCore.Services
             // the round's new block to win.
             var free = open + claims.Values.Count(h => !string.IsNullOrEmpty(h) && dead.Contains(h!));
             return free < required ? new Decision(Step.Resume, target, releaseOwn) : new Decision(Step.None, null, releaseOwn);
+        }
+
+        /// <summary>
+        /// From the V2 height: the claimed blocks in hand that <paramref name="candidates"/> (members' signed texts) prove can
+        /// never be certified, each judged by its own committee record as its certificate is (<see cref="ReleaseProof.Select"/>),
+        /// and the witnesses that prove this caster's own block, when it is one: the ones it keeps and later carries, chosen
+        /// by what they say. Only the caster's own block excludes its own texts. Nothing is given up in bootstrap.
+        /// </summary>
+        internal static (HashSet<string> Dead, List<AttestationWitness>? Own) WitnessedDead(string self, IReadOnlyDictionary<string, string?> claims,
+            IReadOnlyDictionary<string, Block> bodies, IEnumerable<AttestationWitness> candidates, long height)
+        {
+            var dead = new HashSet<string>(StringComparer.Ordinal);
+            if (Globals.IsBootstrapMode) return (dead, null);
+            List<AttestationWitness>? own = null;
+            var chain = ConsensusMessageFormatter.ChainIdAt(height);
+            var pool = candidates.ToList();
+            claims.TryGetValue(self, out var mine);
+            foreach (var hash in claims.Values.Where(h => !string.IsNullOrEmpty(h)).Select(h => h!).Distinct(StringComparer.Ordinal))
+            {
+                if (!bodies.TryGetValue(hash, out var block)) continue;
+                ReleaseProof.Judges? judges;
+                using (ConsensusCertificateVerifier.JudgingFromV2(block))
+                    judges = AttestationV2.ExpectedFor(block) is { } expected ? ReleaseProof.JudgesFor(block, expected.Committee) : null;
+                if (judges == null) continue;
+                var ownBlock = hash == mine;
+                if (ReleaseProof.Select(chain, height, ownBlock ? self : "", new GaveUpEntry(hash, block.Timestamp), pool, judges) is not { } chosen) continue;
+                dead.Add(hash);
+                if (ownBlock) own = chosen;
+            }
+            return (dead, own);
+        }
+
+        /// <summary>A member's answer as witnesses: the text it signed, and those its text carries (at most as many as an entry keeps).</summary>
+        private static IEnumerable<AttestationWitness> WitnessesIn(string member, Answer answer)
+        {
+            if (!string.IsNullOrEmpty(answer.Text) && !string.IsNullOrEmpty(answer.Signature))
+                yield return new AttestationWitness { CasterAddress = member, Text = answer.Text, Signature = answer.Signature };
+            foreach (var w in ConsensusCertificateVerifier.KeptWitnesses(answer.Proof))
+                yield return w;
         }
 
         /// <summary>Asks a caster what it signed at the height. Replaceable in tests.</summary>
@@ -206,16 +252,21 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether the answer's signature is <paramref name="member"/>'s over the block it names. From the V2 height that is the
-        /// text the answer carries, counted as a certificate counts it (<see cref="ConsensusCertificateVerifier.CountV2"/>),
-        /// never a text rebuilt here.
+        /// text the answer carries, counted as a certificate of that block counts it (<see cref="ConsensusCertificateVerifier.CountV2"/>,
+        /// with the block's attestors in its own judging): a member the block's certificate would not count proves nothing.
+        /// Never a text rebuilt here.
         /// </summary>
         private static bool SignedBy(string member, Answer answer)
         {
             if (!ConsensusMessageFormatter.NamesTheChainAt(answer.Block!.Height))
                 return SignatureService.VerifySignature(member, Message(answer.Block), answer.Signature!);
             var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            var target = ConsensusCertificateVerifier.TargetFor(answer.Block);
+            HashSet<string> attestors;
+            using (ConsensusCertificateVerifier.JudgingFromV2(answer.Block))
+                attestors = ConsensusCertificateVerifier.AttestorSetFor(answer.Block);
             ConsensusCertificateVerifier.CountV2(new[] { new CasterAttestation { CasterAddress = member, Signature = answer.Signature!, Text = answer.Text, Proof = answer.Proof } },
-                new HashSet<string>(StringComparer.Ordinal) { member }, AttestationV2.ExpectedFor(answer.Block), 1, counted);
+                attestors, target.Expected, target.Judges, 1, counted);
             return counted.Count == 1;
         }
 
@@ -295,9 +346,16 @@ namespace VerifiedXCore.Services
 
             // A block's time is known only from the block itself, in hand: every other member's claim counted above came with its.
             var stamps = bodies.ToDictionary(kv => kv.Key, kv => kv.Value.Timestamp, StringComparer.Ordinal);
-            var decision = Decide(self, claims, unknown, required, new HashSet<string>(bodies.Keys, StringComparer.Ordinal), stamps, VerifierOf(bodies, height));
+            // From the V2 height a block is given up on the members' signed texts alone, as its certificate would judge them.
+            HashSet<string>? witnessed = null;
+            List<AttestationWitness>? ownWitnesses = null;
+            if (ConsensusMessageFormatter.NamesTheChainAt(height))
+                (witnessed, ownWitnesses) = WitnessedDead(self, claims, bodies,
+                    answers.Where(kv => kv.Value != null && committee.Contains(kv.Key)).SelectMany(kv => WitnessesIn(kv.Key, kv.Value!)), height);
+            var decision = Decide(self, claims, unknown, required, new HashSet<string>(bodies.Keys, StringComparer.Ordinal), stamps,
+                witnessed == null ? VerifierOf(bodies, height) : null, witnessed);
             if (decision.ReleaseOwn && claims.TryGetValue(self, out var mine) && !string.IsNullOrEmpty(mine))
-                AttestationGuard.Release(height, mine);
+                AttestationGuard.Release(height, mine, ownWitnesses);
             if (decision.Step != Step.Resume) return false;
             var block = bodies[decision.Hash!];
             CasterLogUtility.Log($"HELD-CLAIM: h={height} offering again block {decision.Hash![..Math.Min(16, decision.Hash.Length)]} signed before the casters stopped.", "CERT");

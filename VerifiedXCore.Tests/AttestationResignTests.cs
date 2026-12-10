@@ -174,8 +174,9 @@ namespace VerifiedXCore.Tests
 
             Assert.Contains("not later", Refused(Other(x, t, answer: "b")));                       // made at X's time
             Assert.Contains("not later", Refused(Other(x, t - 5)));                                 // made before it
-            // Another parent: refused before the re-sign rules, since its committee depends on a parent this node does not hold.
-            Assert.Contains("cannot be judged", Refused(Other(x, t + 10, prev: new string('9', 64))));
+            // Another parent: not on this node's tip, so refused before the re-sign rules (its committee depends on a parent
+            // this node does not hold).
+            Assert.Contains("nor on it", Refused(Other(x, t + 10, prev: new string('9', 64))));
 
             var second = Signs(y);
             var fields = Fields(second.Text);
@@ -218,9 +219,9 @@ namespace VerifiedXCore.Tests
             Assert.All(row.Claims!, c => Assert.False(string.IsNullOrEmpty(c.Signature)));
         }
 
-        /// <summary>From the release-proof height a re-sign needs a proof this build cannot check yet: none is made.</summary>
+        /// <summary>From the release-proof height a re-sign is made only with a proof its certificate would count (ReleaseProofTests): none, without one.</summary>
         [Fact]
-        public async Task FromTheReleaseProofHeight_NoSecondBlockIsSigned()
+        public async Task FromTheReleaseProofHeight_NoSecondBlockIsSignedWithoutAProof()
         {
             var x = await Ready();
             Globals.ReleaseProofHeight = x.Height;

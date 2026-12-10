@@ -57,18 +57,23 @@ namespace VerifiedXCore.Services
             public string Text { get; set; } = "";
             /// <summary>Null until signed: the claim is written before the signature exists.</summary>
             public string? Signature { get; set; }
+            /// <summary>The validator address that signed this claim: a signature is served only to the key that made it.</summary>
+            public string? Signer { get; set; }
             public bool Released { get; set; }
             /// <summary>
             /// The witnesses this claim's text carries, fixed when it was signed: those that released the earlier claims at the
             /// height (null: none). Served with the text, unchanged for as long as the claim is kept.
             /// </summary>
             public List<AttestationWitness>? Proof { get; set; }
-            /// <summary>Other members' signed texts that proved this block can never be certified, kept when it was released.</summary>
+            /// <summary>
+            /// Other members' signed texts that proved this block can never be certified (<see cref="ReleaseProof.CheckEntry"/>),
+            /// kept when it was released.
+            /// </summary>
             public List<AttestationWitness>? ReleaseWitnesses { get; set; }
 
             internal Claim Copy() => new()
             {
-                Hash = Hash, Time = Time, PrevHash = PrevHash, Committee = Committee, Text = Text, Signature = Signature, Released = Released,
+                Hash = Hash, Time = Time, PrevHash = PrevHash, Committee = Committee, Text = Text, Signature = Signature, Signer = Signer, Released = Released,
                 Proof = CopyOf(Proof), ReleaseWitnesses = CopyOf(ReleaseWitnesses),
             };
 
@@ -116,8 +121,17 @@ namespace VerifiedXCore.Services
                     var col = Col();
                     if (col == null) return false;
                     if (replace) col.Upsert(row);
+                    else if (col.FindById(row.Id) is { } held)
+                    {
+                        // A row this node wrote whose flush failed is still in the database but not in memory: the same claim
+                        // is flushed now, not inserted again (which would fail on the key and leave the height unsignable).
+                        if (!string.Equals(held.Hash, row.Hash, StringComparison.Ordinal)
+                            || !string.Equals(held.Claims?.LastOrDefault()?.Text, row.Claims?.LastOrDefault()?.Text, StringComparison.Ordinal))
+                            return false;
+                    }
                     else col.Insert(row.Id, row);
-                    return true;
+                    // On disk before anything is signed over it: a claim lost in a crash would let the height be signed again.
+                    return SigningRecord.Durable();
                 }
                 catch { return false; }
             }
@@ -337,6 +351,14 @@ namespace VerifiedXCore.Services
 
             // Bytes already signed are served as they are: re-serving them makes no new signature, so nothing holds them back
             // (a node restarted under its floor still helps finish the block it signed).
+            // Claims made by another validator key (the operator switched keys on this data folder): neither served under this
+            // key's address nor built on. The height is signed again once it leaves the record's window.
+            if (claims != null && claims.Any(c => c.Signer != null && !string.Equals(c.Signer, acc.Address, StringComparison.Ordinal)))
+            {
+                refusal = "the claims at this height were made by another validator key";
+                return null;
+            }
+
             if (claims != null && claims[^1].Hash == block.Hash && !string.IsNullOrEmpty(claims[^1].Signature))
             {
                 if (_store.LoadBlock(height)?.Hash != block.Hash && TimeIsBound(block)) _store.SaveBlock(block);
@@ -344,6 +366,7 @@ namespace VerifiedXCore.Services
             }
             // Everything below makes a new signature.
             if (SigningRecord.Refusal(height) is { } notNow) { refusal = notNow; return null; }
+            if (RouteRefusal(block) is { } offTip) { refusal = offTip; return null; }
             if (VreeService.StandDownReason(height) is { } standDown) { refusal = standDown; return null; }
             if (MembershipChain.ActivationSigningRefusal(block) is { } activation) { refusal = activation; return null; }
 
@@ -364,7 +387,6 @@ namespace VerifiedXCore.Services
                 if (committee == AttestationV2.None || committee != last.Committee) { refusal = "the block is not judged by the committee of the one given up"; return null; }
                 if (claims.Count > AttestationV2.MaxGaveUp) { refusal = $"{AttestationV2.MaxGaveUp} blocks were already given up here"; return null; }
                 if (Globals.IsBootstrapMode) { refusal = "a node in bootstrap signs no second block at a height"; return null; }
-                if (!ReleaseProofAllowsResign(height)) { refusal = "a second block at this height needs a release proof this build cannot check"; return null; }
                 gaveUp = claims.Select(c => new GaveUpEntry(c.Hash, c.Time)).OrderBy(e => e.Hash, StringComparer.Ordinal).ToList();
                 proof = claims.Where(c => c.ReleaseWitnesses != null).SelectMany(c => c.ReleaseWitnesses!)
                     .GroupBy(w => (w.CasterAddress, w.Text)).Select(g => g.First()).ToList();
@@ -372,15 +394,18 @@ namespace VerifiedXCore.Services
             }
 
             string text;
+            AttestationV2Fields fields;
             try
             {
-                text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(height), height, block.Hash, block.Validator,
-                    block.PrevHash, block.Timestamp, committee, gaveUp, AttestationV2.None));
+                fields = new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(height), height, block.Hash, block.Validator,
+                    block.PrevHash, block.Timestamp, committee, gaveUp, AttestationV2.None);
+                text = AttestationV2.Build(fields);
             }
             catch (ArgumentException ex) { refusal = ex.Message; return null; }
+            if (claims != null && ReleaseProofRefusal(block, fields, acc.Address, proof) is { } unproven) { refusal = unproven; return null; }
 
             // The claim, with the text, is on disk before the signature exists.
-            var claim = new Claim { Hash = block.Hash, Time = block.Timestamp, PrevHash = block.PrevHash, Committee = committee, Text = text, Proof = proof };
+            var claim = new Claim { Hash = block.Hash, Time = block.Timestamp, PrevHash = block.PrevHash, Committee = committee, Text = text, Proof = proof, Signer = acc.Address };
             var next = new SignedHeight
             {
                 Id = height, Hash = block.Hash, Timestamp = block.Timestamp,
@@ -399,6 +424,20 @@ namespace VerifiedXCore.Services
             else if (signed.Count > RetainHeights * 2)
                 Prune(signed, height);
             return SignStoredUnsafe(next, acc, out refusal);
+        }
+
+        /// <summary>
+        /// A new V2 attestation is made only for this node's committed tip (the publisher, after local acceptance) or a block
+        /// extending it (the judge): the restart floor bounds what a restored disk signed by the tip it syncs to, and a
+        /// signature at any other height would be outside that bound. Null when the block is one of the two.
+        /// </summary>
+        private static string? RouteRefusal(Block block)
+        {
+            var tip = Globals.LastBlock;
+            if (tip == null) return "this node has no tip";
+            if (block.Height == tip.Height && string.Equals(block.Hash, tip.Hash, StringComparison.Ordinal)) return null;
+            if (block.Height == tip.Height + 1 && string.Equals(block.PrevHash, tip.Hash, StringComparison.Ordinal)) return null;
+            return $"the block is neither this node's tip {tip.Height} nor on it";
         }
 
         /// <summary>The last claim's stored text and signature; the text is signed now, and the signature stored, when it has none.</summary>
@@ -424,15 +463,28 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether a second block may be signed at <paramref name="height"/> as far as the release proof goes. From
-        /// <see cref="Globals.ReleaseProofHeight"/> a re-sign is allowed only when the proof it carries passes the check
-        /// certificates apply to it; this build has no such check yet, so from that height no re-sign is allowed at all.
+        /// Why the text <paramref name="fields"/> of a later block at a height, with the witnesses <paramref name="proof"/> it
+        /// would carry, is not signed, or null. From <see cref="Globals.ReleaseProofHeight"/> it is signed only when its
+        /// certificate would count it (<see cref="ReleaseProof.Check"/>, judged by the block's own committee as its validation
+        /// reads it), so a caster never signs a re-sign that cannot count. Below that height a named, ordered re-sign counts as
+        /// it is (the fallback).
         /// </summary>
-        private static bool ReleaseProofAllowsResign(long height) => height < Globals.ReleaseProofHeight;
+        private static string? ReleaseProofRefusal(Block block, AttestationV2Fields fields, string signer, List<AttestationWitness>? proof)
+        {
+            try
+            {
+                ReleaseProof.Judges? judges;
+                using (ConsensusCertificateVerifier.JudgingFromV2(block))
+                    judges = ReleaseProof.JudgesAt(block, fields.Committee);
+                return ReleaseProof.Check(fields, signer, proof, judges) ? null : "the release proof kept does not prove that every block given up here can never be certified";
+            }
+            catch (Exception ex) { return $"the release proof could not be checked: {ex.GetType().Name}"; }
+        }
 
         /// <summary>
         /// Gives up the claim on <paramref name="hash"/> at the height, so a block made after it may be signed there. Called
-        /// only with proof that the block can never be certified (<see cref="HeldClaimResolver.DeadClaims"/>). False when
+        /// only with proof that the block can never be certified (<see cref="HeldClaimResolver.DeadClaims"/>; from the V2 height,
+        /// <paramref name="witnesses"/> that pass <see cref="ReleaseProof.CheckEntry"/>). False when
         /// that is not the claim, its time is not known, or the store cannot be written: the claim then stays.
         /// At a V2 height the claim keeps <paramref name="witnesses"/>, the signed texts that proved it, and the last block a
         /// caster may sign at a height (its <see cref="AttestationV2.MaxGaveUp"/> + 1st) is never given up.
@@ -551,6 +603,12 @@ namespace VerifiedXCore.Services
                 _claimedThisProcess.Clear();
                 return store;
             }
+        }
+
+        /// <summary>Test hook: <paramref name="store"/> as this node's, read afresh, as one of several casters a test runs in turn.</summary>
+        internal static void UseStoreForTests(MemoryStore store)
+        {
+            lock (Mut) { _store = store; _signed = null; _claimedThisProcess.Clear(); }
         }
 
         /// <summary>Test hook: the node's own database store, as production has it, and no cached claims.</summary>
