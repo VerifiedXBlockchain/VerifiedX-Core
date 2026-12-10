@@ -152,40 +152,31 @@ namespace VerifiedXCore.Services
         /// The absence timer's probe: reachable, and casting or briefly silenced (<see cref="PresentForAbsence"/>). An old build
         /// without <c>SilencedThrough</c> reads as 0.
         /// </summary>
-        internal static async Task<bool> IsPresentAsync(string? peerIp, long observerTip)
-        {
-            if (!InputValidationHelper.IsPeerIPAddress(peerIp)) return false;
-            try
-            {
-                using var client = Globals.HttpClientFactory.CreateClient();
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                var resp = await client.GetAsync($"http://{peerIp.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/Health", cts.Token);
-                if (!resp.IsSuccessStatusCode) return false;
-                var body = await resp.Content.ReadAsStringAsync();
-                var health = JsonConvert.DeserializeAnonymousType(body, new { IsBlockCaster = (bool?)null, Casting = (bool?)null, SilencedThrough = (long?)null });
-                return PresentForAbsence(health?.Casting ?? health?.IsBlockCaster ?? false, health?.SilencedThrough ?? 0, observerTip);
-            }
-            catch { return false; }
-        }
+        internal static async Task<bool> IsPresentAsync(string? peerIp, long observerTip) =>
+            await ReadHealthAsync(peerIp) is { } h && PresentForAbsence(h.Casting, h.SilencedThrough, observerTip);
 
         /// <summary>
         /// Present = reachable and reporting that it casts (<c>Casting</c>; older builds: <c>IsBlockCaster</c>). The heal re-add
         /// probe reads this: a silenced member is not re-added as casting.
         /// </summary>
-        internal static async Task<bool> IsCastingAsync(string? peerIp)
+        internal static async Task<bool> IsCastingAsync(string? peerIp) =>
+            await ReadHealthAsync(peerIp) is { } h && h.Casting;
+
+        /// <summary>A member's Health: whether it casts, and the height it signs nothing through (0: none; older builds: 0). Null when unreachable.</summary>
+        private static async Task<(bool Casting, long SilencedThrough)?> ReadHealthAsync(string? peerIp)
         {
-            if (!InputValidationHelper.IsPeerIPAddress(peerIp)) return false;
+            if (!InputValidationHelper.IsPeerIPAddress(peerIp)) return null;
             try
             {
                 using var client = Globals.HttpClientFactory.CreateClient();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                var resp = await client.GetAsync($"http://{peerIp.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/Health", cts.Token);
-                if (!resp.IsSuccessStatusCode) return false;
+                var resp = await client.GetAsync($"http://{peerIp!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/Health", cts.Token);
+                if (!resp.IsSuccessStatusCode) return null;
                 var body = await resp.Content.ReadAsStringAsync();
-                var health = JsonConvert.DeserializeAnonymousType(body, new { IsBlockCaster = (bool?)null, Casting = (bool?)null });
-                return health?.Casting ?? health?.IsBlockCaster ?? false;
+                var health = JsonConvert.DeserializeAnonymousType(body, new { IsBlockCaster = (bool?)null, Casting = (bool?)null, SilencedThrough = (long?)null });
+                return (health?.Casting ?? health?.IsBlockCaster ?? false, health?.SilencedThrough ?? 0);
             }
-            catch { return false; }
+            catch { return null; }
         }
 
         // ── This node's casting state ───────────────────────────────────────────────────────────────
