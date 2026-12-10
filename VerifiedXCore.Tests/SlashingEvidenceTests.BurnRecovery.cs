@@ -54,11 +54,17 @@ namespace VerifiedXCore.Tests
             Assert.Equal(afterTheDebit ? 2_500M : 7_500M, Balance(culprit));
             Assert.True(SlashingEvidence.AnyDebitPending());
             Assert.False(StateTreiStatusService.NeedsRepair());
+            // The row's slashing digest entry was written with it: the amount burned, at the block that recorded it.
+            var entry = Assert.Single(SlashDigest.AllEntries());
+            Assert.Equal((row.Key, row.RecordedAtHeight, 5_000M), (entry.Source, entry.Height, entry.Amount));
+            Assert.Null(SlashDigest.MismatchWithEvidence());
 
             // The next block judged first completes it: debited once in all, the mark off, and the state flagged as missing
             // the rest of the block the stop cut off. That block is not judged, nor committed: the state is missing writes.
+            // The network's next block, made while this node's digest is still read (held below the tip once flagged).
+            var next = Next();
             var tip = Tip;
-            Assert.False(await Take(Next()));
+            Assert.False(await Take(next));
             Assert.Equal(tip, Tip);
             Assert.Equal(2_500M, Balance(culprit));
             Assert.False(OnlyRow().DebitPending);
@@ -69,7 +75,7 @@ namespace VerifiedXCore.Tests
             // Again, and at a restart: nothing is owed, nothing debited, and blocks stay held.
             Assert.Equal(0, SlashingEvidence.CompletePendingBurns());
             Assert.True(SlashingEvidence.HoldsBlocks());
-            Assert.False(await Take(Next()));
+            Assert.False(await Take(next));
             Assert.Equal(tip, Tip);
             Assert.Equal(2_500M, Balance(culprit));
 
@@ -88,6 +94,10 @@ namespace VerifiedXCore.Tests
             Assert.True(await Take(Next()));
             Assert.Equal(tip + 1, Tip);
             Assert.Equal(2_500M, Balance(culprit));
+
+            // Completing it left the one entry as it was: the table still matches the rows and chains from D_0.
+            Assert.Equal(entry.Digest, Assert.Single(SlashDigest.AllEntries()).Digest);
+            Assert.Null(SlashDigest.MismatchWithEvidence());
         }
 
         [Fact]
@@ -107,17 +117,18 @@ namespace VerifiedXCore.Tests
 
             // The balance is neither the one the burn read nor that less the burn: whether the debit landed is not known.
             SetBalance(culprit, 6_000M);
-            Assert.False(await Take(Next()));
+            var next = Next(); // the network's next block, made while this node's digest is still read
+            Assert.False(await Take(next));
             Assert.Equal(6_000M, Balance(culprit));
             Assert.True(OnlyRow().DebitPending);
             Assert.True(StateTreiStatusService.NeedsRepair());
             Assert.Equal(1, SlashingEvidence.CompletePendingBurns());
-            Assert.False(await Take(Next()));
+            Assert.False(await Take(next));
 
             // A restore or rebuild replaces the evidence table with the rest of the state and marks it synced; then blocks are
             // judged again. The table alone is not enough.
             DbContext.DB_BtcAttest.GetCollection<ValidatorEvidenceRow>(SlashingEvidence.Collection).DeleteAll();
-            Assert.False(await Take(Next()));
+            Assert.False(await Take(next));
             StateTreiStatusService.SetSynced(Tip);
             Assert.True(await Take(Next()));
         }

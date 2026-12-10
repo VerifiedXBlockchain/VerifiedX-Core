@@ -58,6 +58,8 @@ namespace VerifiedXCore.Services
         public Dictionary<long, string> BlockHashes { get; set; } = new();
         /// <summary>The rows removed, as they were.</summary>
         public List<ValidatorEvidenceRow> Rows { get; set; } = new();
+        /// <summary>The slashing digest entries removed with them, as they were (none in a row written before the digest).</summary>
+        public List<SlashDigestEntry> DigestEntries { get; set; } = new();
     }
 
     /// <summary>
@@ -530,8 +532,9 @@ namespace VerifiedXCore.Services
                     BalanceBeforeDebit = burned > 0M ? account!.Balance : 0M,
                     LastModifiedHeight = StateWriteContext.StampHeight,
                 };
-                // Every write the evidence makes in this table, in order, landed together or not at all: the row, and for a burn
-                // the bond's slash. The balance is in another database: it is debited after them, and a debit that fails takes
+                // Every write the evidence makes in this table, in order, landed together or not at all: the row, for a burn
+                // the bond's slash, and the row's slashing digest entry (its burned amount, 0 for a row that burned nothing;
+                // SlashDigest). The balance is in another database: it is debited after them, and a debit that fails takes
                 // them off again. The row is written marked as owing its debit, with the balance the debit is taken from, and
                 // the mark comes off once the debit has landed: a node that stops between any two of these writes holds a marked
                 // row, and judges no block until the debit is completed once (or found landed) from those two numbers and then its
@@ -546,6 +549,7 @@ namespace VerifiedXCore.Services
                     },
                 };
                 if (burns) writes.Add(() => priorBondStamp = ValidatorBond.MarkSlashed(finding.Signer, height, d));
+                writes.Add(() => SlashDigest.Append(d, row.Kind, row.Address, height, row.Burned, row.Key));
                 WriteTogether(d, writes);
                 if (burned > 0M)
                 {
@@ -574,8 +578,8 @@ namespace VerifiedXCore.Services
         internal static Action? StopAfterRowForTests, StopAfterDebitForTests;
 
         /// <summary>
-        /// The burn's debit of <paramref name="burned"/> from the signer's balance, after the row and the slash are written. A
-        /// debit that fails takes the row and the slash off again, in one write, and faults this node either way.
+        /// The burn's debit of <paramref name="burned"/> from the signer's balance, after the row, the slash and the digest entry
+        /// are written. A debit that fails takes the three off again, in one write, and faults this node either way.
         /// </summary>
         private static void Debit(AccountStateTrei account, decimal burned, Transaction tx, long height, ValidatorEvidenceRow row, bool slashed, long priorBondStamp, LiteDatabase d, string? stateRoot)
         {
@@ -594,6 +598,7 @@ namespace VerifiedXCore.Services
                     {
                         () => { if (!Rows(d).Delete(row.Key)) throw new NodeStateFaultException($"the row of offence {row.Key} was not taken off"); },
                         () => { if (slashed) ValidatorBond.UnmarkSlashed(row.Address, height, priorBondStamp, d); },
+                        () => SlashDigest.Remove(d, row.Key, height),
                     });
                 }
                 catch (Exception undo)
@@ -725,7 +730,7 @@ namespace VerifiedXCore.Services
         /// rows recorded above the height undoes exactly those blocks. A row recorded at or below it and changed above it
         /// would need its earlier image, which is not kept. A burn above it is not undone in place either: its slash is on the
         /// bond row and its debit on the balance, which a snapshot restore (or a rebuild) brings back with the row, its amount
-        /// credited and the slash cleared.
+        /// credited and the slash cleared. The slashing digest's entries above it follow the same rule (SlashDigest.WhyNotUndoableAbove).
         /// </summary>
         public static string? WhyNotUndoableAbove(long vfxHeight, LiteDatabase? db = null)
         {
@@ -737,49 +742,74 @@ namespace VerifiedXCore.Services
             var burned = above.FirstOrDefault(r => r.Burned != 0M);
             if (burned != null) return $"The evidence {burned.Key}, recorded at block {burned.RecordedAtHeight}, burned {burned.Burned} VFX above block {vfxHeight}.";
             var slashed = ValidatorBond.AllRows(d).FirstOrDefault(r => r.SlashedAtHeight > vfxHeight);
-            return slashed == null ? null : $"The bond of {slashed.Address} was slashed at block {slashed.SlashedAtHeight}, above block {vfxHeight}.";
+            if (slashed != null) return $"The bond of {slashed.Address} was slashed at block {slashed.SlashedAtHeight}, above block {vfxHeight}.";
+            return SlashDigest.WhyNotUndoableAbove(vfxHeight, d);
+        }
+
+        /// <summary>What a rollback's undo removed (<see cref="UndoAbove"/>): the evidence rows and the slashing digest entries above its target.</summary>
+        public sealed class Removed
+        {
+            public List<ValidatorEvidenceRow> Rows { get; } = new();
+            public List<SlashDigestEntry> DigestEntries { get; } = new();
+            public int Count => Rows.Count + DigestEntries.Count;
+
+            /// <summary>Everything held, handed over once: this copy is empty afterwards.</summary>
+            public Removed Take()
+            {
+                var taken = new Removed();
+                taken.Rows.AddRange(Rows);
+                taken.DigestEntries.AddRange(DigestEntries);
+                Rows.Clear();
+                DigestEntries.Clear();
+                return taken;
+            }
         }
 
         /// <summary>
-        /// Rollback: removes the evidence rows written above <paramref name="vfxHeight"/> and records them, with the target
-        /// and the rollback's <paramref name="tip"/> (the stored tip when null), in the <see cref="EvidenceRollbackPending"/>
-        /// row, all in one write; returns them as they were, for <see cref="PutBack"/> when the rollback does not complete.
-        /// With no row to remove nothing is written. Only for rows <see cref="WhyNotUndoableAbove"/> passes.
+        /// Rollback: removes the evidence rows written above <paramref name="vfxHeight"/> and the slashing digest entries applied
+        /// above it, and records them, with the target and the rollback's <paramref name="tip"/> (the stored tip when null), in
+        /// the <see cref="EvidenceRollbackPending"/> row, all in one write; returns them as they were, for <see cref="PutBack"/>
+        /// when the rollback does not complete. With nothing to remove nothing is written. Only for what
+        /// <see cref="WhyNotUndoableAbove"/> passes.
         /// </summary>
-        public static List<ValidatorEvidenceRow> UndoAbove(long vfxHeight, LiteDatabase? db = null, Block? tip = null, IReadOnlyList<Block>? removing = null)
+        public static Removed UndoAbove(long vfxHeight, LiteDatabase? db = null, Block? tip = null, IReadOnlyList<Block>? removing = null)
         {
+            var removed = new Removed();
             var d = db ?? Db;
-            if (d == null) return new List<ValidatorEvidenceRow>();
+            if (d == null) return removed;
             if (WhyNotUndoableAbove(vfxHeight, d) is { } why) throw new InvalidOperationException(why);
             var rows = Rows(d).Find(x => x.LastModifiedHeight > vfxHeight).ToList();
-            if (rows.Count == 0) return rows;
+            var entries = SlashDigest.Above(vfxHeight, d);
+            if (rows.Count == 0 && entries.Count == 0) return removed;
             tip ??= Globals.LastBlock;
-            var pending = new EvidenceRollbackPending { TargetHeight = vfxHeight, TipHeight = tip?.Height ?? vfxHeight, TipHash = tip?.Hash ?? "", Rows = rows.ToList() };
+            var pending = new EvidenceRollbackPending { TargetHeight = vfxHeight, TipHeight = tip?.Height ?? vfxHeight, TipHash = tip?.Hash ?? "", Rows = rows.ToList(), DigestEntries = entries.ToList() };
             foreach (var b in removing ?? (tip != null ? new[] { tip } : Array.Empty<Block>()))
                 if (b != null && b.Height > vfxHeight) pending.BlockHashes[b.Height] = b.Hash;
             var writes = rows.Select(r => (Action)(() =>
             {
                 if (!Rows(d).Delete(r.Key)) throw new InvalidOperationException($"the evidence row {r.Key} was not removed");
-            })).ToList();
+            })).Concat(SlashDigest.Removals(d, entries)).ToList();
             writes.Add(() => RollbackPendingRows(d).Upsert(pending));
             WriteTogether(d, writes);
-            return rows;
+            removed.Rows.AddRange(rows);
+            removed.DigestEntries.AddRange(entries);
+            return removed;
         }
 
         /// <summary>
-        /// A rollback that removed <paramref name="rows"/> (<see cref="UndoAbove"/>) and then did not complete left the blocks
-        /// that recorded them in place: the rows go back, field for field, and the <see cref="EvidenceRollbackPending"/> row is
-        /// deleted, all in one write. Throws when they cannot.
+        /// A rollback that removed <paramref name="removed"/> (<see cref="UndoAbove"/>) and then did not complete left the blocks
+        /// that recorded them in place: the rows and the digest entries go back, field for field, and the
+        /// <see cref="EvidenceRollbackPending"/> row is deleted, all in one write. Throws when they cannot.
         /// </summary>
-        public static void PutBack(IReadOnlyList<ValidatorEvidenceRow> rows, LiteDatabase? db = null)
+        public static void PutBack(Removed removed, LiteDatabase? db = null)
         {
             var d = db ?? Db;
-            if (d == null || rows.Count == 0) return;
-            var writes = rows.Select(r => (Action)(() =>
+            if (d == null || removed.Count == 0) return;
+            var writes = removed.Rows.Select(r => (Action)(() =>
             {
                 Rows(d).Insert(r);
                 if (Row(r.Key, d) == null) throw new NodeStateFaultException($"the evidence row {r.Key} was not put back");
-            })).ToList();
+            })).Concat(SlashDigest.PutBacks(d, removed.DigestEntries)).ToList();
             writes.Add(() => RollbackPendingRows(d).Delete(1));
             WriteTogether(d, writes);
         }

@@ -2339,9 +2339,12 @@ namespace VerifiedXCore.Nodes
             }
             // A member slashed or exited as of the round's parent has ended its role, whatever the record still lists. From the
             // burn height a node whose state is missing writes (a burn's debit that faulted, among others) may not see a slash
-            // the network made: it casts nothing until a restore or rebuild repairs it.
+            // the network made: it casts nothing until a restore or rebuild repairs it. Nor does a node outvoted on the
+            // slashing digest.
             return reason ?? CasterSeatService.EjectedReason(height)
                 ?? (ValidatorBond.BurnActive(height) && StateTreiStatusService.NeedsRepair() ? "this node's state is missing writes until a restore or rebuild" : null)
+                // A node outvoted on the slashing digest signs nothing until a restore or rebuild: its caster sits out with it.
+                ?? (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted ? $"this node was outvoted on the slashing digest until a restore or rebuild: {outvoted}" : null)
                 ?? VreeService.StandDownReason(height);
         }
 
@@ -4959,6 +4962,12 @@ namespace VerifiedXCore.Nodes
         /// </summary>
         private static async Task ForkRecoveryAsync(long stuckHeight)
         {
+            if (ForkRecoveryUtility.OutvotedRefusal() is { } outvoted)
+            {
+                ForkRecoveryUtility.LogCertifiedTipRefusal("CasterSelfHeal", outvoted);
+                return;
+            }
+
             var certifiedTip = ForkRecoveryUtility.CertifiedTipRefusal(Globals.LastBlock);
             if (certifiedTip != null)
             {

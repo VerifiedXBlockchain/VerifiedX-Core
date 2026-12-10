@@ -104,8 +104,9 @@ namespace VerifiedXCore.Tests
                 block.Hash = block.GetBlockHash();
                 block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producer.Key, Producer.Pub);
             }
+            // Field 10 as every caster signs it: this chain's slashing digest as of the block's parent.
             var text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(block.Height), block.Height, block.Hash, block.Validator,
-                block.PrevHash, block.Timestamp, Committee, new List<GaveUpEntry>(), AttestationV2.None));
+                block.PrevHash, block.Timestamp, Committee, new List<GaveUpEntry>(), SlashDigest.ForBlock(block)!));
             block.ConsensusCertificate = new ConsensusCertificate
             {
                 BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
@@ -735,13 +736,13 @@ namespace VerifiedXCore.Tests
             // It hands back the rows it removed, field for field, and they can be put back in one write.
             var all = Image();
             var removed = SlashingEvidence.UndoAbove(target);
-            Assert.Equal(new[] { $"k|{H1 + 30}", $"k|{H1 + 31}" }, removed.Select(r => r.Key).OrderBy(k => k, StringComparer.Ordinal));
+            Assert.Equal(new[] { $"k|{H1 + 30}", $"k|{H1 + 31}" }, removed.Rows.Select(r => r.Key).OrderBy(k => k, StringComparer.Ordinal));
             Assert.Equal(new[] { $"k|{H1 + 10}", $"k|{H1 + 20}" }, SlashingEvidence.AllRows().Select(r => r.Key));
             SlashingEvidence.PutBack(removed);
             Assert.Equal(all, Image());
             Assert.Equal(2, SlashingEvidence.UndoAbove(target).Count);
             Assert.Equal(new[] { $"k|{H1 + 10}", $"k|{H1 + 20}" }, SlashingEvidence.AllRows().Select(r => r.Key));
-            Assert.Empty(SlashingEvidence.UndoAbove(target));
+            Assert.Equal(0, SlashingEvidence.UndoAbove(target).Count);
 
             var changed = EvidenceRows.FindById($"k|{H1 + 10}");
             changed.LastModifiedHeight = H1 + 25;
@@ -1069,6 +1070,7 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(duringReversal);
             Assert.Equal((below, tip.Height, tip.Hash), (duringReversal!.TargetHeight, duringReversal.TipHeight, duringReversal.TipHash));
             Assert.Equal(recorded, JsonConvert.SerializeObject(duringReversal.Rows));
+            Assert.Equal(SlashingEvidence.AttestationKind, Assert.Single(duringReversal.DigestEntries).Kind);
             Assert.Null(SlashingEvidence.RollbackPending());
             Assert.Empty(SlashingEvidence.AllRows());
             Assert.False(StateTreiStatusService.NeedsRepair());
@@ -1081,7 +1083,7 @@ namespace VerifiedXCore.Tests
             finally { BlockRollbackUtility.ReverseTxForTests = null; }
             Assert.Equal(below, Tip);
             Assert.Null(SlashingEvidence.RollbackPending());
-            Assert.Empty(SlashingEvidence.UndoAbove(below));
+            Assert.Equal(0, SlashingEvidence.UndoAbove(below).Count);
             Assert.Null(SlashingEvidence.RollbackPending());
         }
 
@@ -1105,12 +1107,17 @@ namespace VerifiedXCore.Tests
             var (tip, recorded) = (Tip, Image());
             Assert.Equal(2, SlashingEvidence.AllRows().Count);
 
-            Assert.Equal(2, SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock).Count);
+            var entries = JsonConvert.SerializeObject(SlashDigest.AllEntries());
+            var removed = SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock);
+            Assert.Equal((2, 2), (removed.Rows.Count, removed.DigestEntries.Count));
             Assert.Empty(SlashingEvidence.AllRows());
+            Assert.Empty(SlashDigest.AllEntries());
             Assert.NotNull(SlashingEvidence.RollbackPending());
 
             BlockRollbackUtility.RepairInterruptedEvidenceRollback();
             Assert.Equal(recorded, Image());
+            Assert.Equal(entries, JsonConvert.SerializeObject(SlashDigest.AllEntries()));
+            Assert.Null(SlashDigest.MismatchWithEvidence());
             Assert.Null(SlashingEvidence.RollbackPending());
             Assert.Equal(tip, Tip);
             Assert.True(StateTreiStatusService.NeedsRepair());
@@ -1135,13 +1142,16 @@ namespace VerifiedXCore.Tests
             Assert.True(await Take(Next(Sent(Signers[2], Pair(other, Text(Tip - 2, 1, 1_000), Text(Tip - 2, 2, 1_001))))));
             Assert.Equal(2, SlashingEvidence.AllRows().Count);
 
-            Assert.Equal(2, SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock, removing: new[] { Globals.LastBlock, olderBlock }).Count);
+            var removed = SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock, removing: new[] { Globals.LastBlock, olderBlock });
+            Assert.Equal((2, 2), (removed.Rows.Count, removed.DigestEntries.Count));
             VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > older);
             BlockRollbackUtility.RefreshInMemoryTip(older);
 
             BlockRollbackUtility.RepairInterruptedEvidenceRollback();
             var back = Assert.Single(SlashingEvidence.AllRows());
             Assert.Equal(older, back.LastModifiedHeight);
+            Assert.Equal(older, Assert.Single(SlashDigest.AllEntries()).Height);
+            Assert.Null(SlashDigest.MismatchWithEvidence());
             Assert.Null(SlashingEvidence.RollbackPending());
             Assert.True(StateTreiStatusService.NeedsRepair());
         }
@@ -1162,7 +1172,7 @@ namespace VerifiedXCore.Tests
             var first = Globals.LastBlock;
             Assert.True(await Take(Next()));
             var second = Globals.LastBlock;
-            Assert.Single(SlashingEvidence.UndoAbove(below, tip: second, removing: new[] { second, first }));
+            Assert.Single(SlashingEvidence.UndoAbove(below, tip: second, removing: new[] { second, first }).Rows);
             VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > below);
             BlockRollbackUtility.RefreshInMemoryTip(below);
             Assert.True(await Take(Next()));                       // another block at the first removed height
@@ -1188,7 +1198,7 @@ namespace VerifiedXCore.Tests
             var culprit = _members[^1];
             var below = Tip;
             Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
-            Assert.Single(SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock));
+            Assert.Single(SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock).Rows);
             VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > below);
             BlockRollbackUtility.RefreshInMemoryTip(below);
             Assert.Equal(below, Tip);
@@ -1202,7 +1212,7 @@ namespace VerifiedXCore.Tests
             // Again, with another block taken at the removed height before the start.
             Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
             var evidenceTip = Globals.LastBlock;
-            Assert.Single(SlashingEvidence.UndoAbove(below, tip: evidenceTip));
+            Assert.Single(SlashingEvidence.UndoAbove(below, tip: evidenceTip).Rows);
             VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > below);
             BlockRollbackUtility.RefreshInMemoryTip(below);
             Assert.True(await Take(Next()));

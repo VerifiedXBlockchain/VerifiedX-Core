@@ -122,6 +122,12 @@ namespace VerifiedXCore.Utilities
             if (WaitsForWithdrawalStore(caller, "FORK-RECOVERY"))
                 return false;
 
+            if (OutvotedRefusal() is { } outvoted)
+            {
+                LogCertifiedTipRefusal(caller, outvoted);
+                return false;
+            }
+
             var certifiedTip = CertifiedTipRefusal(Globals.LastBlock);
             if (certifiedTip != null)
             {
@@ -444,6 +450,12 @@ namespace VerifiedXCore.Utilities
             if (WaitsForWithdrawalStore(caller, "REORG"))
                 return false;
 
+            if (OutvotedRefusal() is { } outvoted)
+            {
+                LogCertifiedTipRefusal(caller, outvoted);
+                return false;
+            }
+
             if (Interlocked.CompareExchange(ref _recoveryInProgress, 1, 0) != 0)
             {
                 LogUtility.Log($"[{caller}] REORG: recovery already in progress, skipping.", $"{caller}.Reorg");
@@ -590,6 +602,12 @@ namespace VerifiedXCore.Utilities
 
             if (WaitsForWithdrawalStore(caller, "DEEP-REORG"))
                 return false;
+
+            if (OutvotedRefusal() is { } outvoted)
+            {
+                LogCertifiedTipRefusal(caller, outvoted);
+                return false;
+            }
 
             if (Interlocked.CompareExchange(ref _recoveryInProgress, 1, 0) != 0)
             {
@@ -776,6 +794,17 @@ namespace VerifiedXCore.Utilities
                 return null;
             return $"tip {tip.Height} {tip.Hash[..Math.Min(16, tip.Hash.Length)]} carries a valid committee certificate; a self-heal does not roll it back (fork choice weighs a certified competitor)";
         }
+
+        /// <summary>
+        /// Why no self-heal, reorg or snapshot restore runs on its own, or null: this node was outvoted on the slashing digest
+        /// (slashing design v1 §8). Its tip is the chain's (a quorum signed the next block on it); its slashing state is not.
+        /// Rewinding blocks repairs nothing there and a restore it chose itself would clear the mark without the operator, so
+        /// the node stays where it is, logs, and waits for a rebuild or a restore.
+        /// </summary>
+        internal static string? OutvotedRefusal() =>
+            Services.StateTreiStatusService.SlashDigestOutvoted() is { } outvoted
+                ? $"this node was outvoted on the slashing digest ({outvoted}); nothing is rolled back or restored until the operator rebuilds the state or restores a snapshot"
+                : null;
 
         /// <summary>
         /// Why a self-heal that rewinds the newest <paramref name="blocks"/> blocks (a rollback, or a snapshot restore below

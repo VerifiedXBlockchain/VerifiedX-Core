@@ -75,6 +75,10 @@ namespace VerifiedXCore.Services
 
                 col.Insert(status);
                 db.Checkpoint();
+                // The marks a rebuild or restore lifts are gone: so is the in-process outvoted mark, and the state is applied
+                // through the height it was marked synced at.
+                Volatile.Write(ref _outvotedInProcess, null);
+                StateData.RaiseStateAppliedThroughOnRepair(height);
 
                 LogUtility.Log(
                     $"[StateTreiStatusService] State trie marked as SYNCED at height {height}.",
@@ -126,6 +130,7 @@ namespace VerifiedXCore.Services
             col.Upsert(status);
             col.DeleteMany(x => x.Id != 1);
             db.Checkpoint();
+            Volatile.Write(ref _outvotedInProcess, null); // a rebuild starts a new record: the outvoted mark goes with the old one
         }
 
         /// <summary>
@@ -141,27 +146,7 @@ namespace VerifiedXCore.Services
                 if (db == null) return;
 
                 var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
-                var existing = col.FindOne(x => true);
-                var restoreDestroyed = existing?.RestoreDestroyed; // a later failure does not lift the restore stop
-
-                var status = new StateTreiStatus
-                {
-                    Id = 1,
-                    IsSynced = false,
-                    LastSyncedHeight = Globals.LastBlock?.Height ?? 0,
-                    LastSyncTime = DateTime.UtcNow,
-                    LastFailureReason = reason,
-                    RestoreDestroyed = restoreDestroyed,
-                    RebuildInProgress = existing?.RebuildInProgress,
-                    IncompleteApply = existing?.IncompleteApply, // a later failure does not repair the omitted writes
-                    BurnCutOff = existing?.BurnCutOff,
-                };
-
-                // One write replaces the record: a delete then an insert left no record (and no restore stop) if
-                // interrupted between them.
-                col.Upsert(status);
-                col.DeleteMany(x => x.Id != 1);
-                db.Checkpoint();
+                ReplaceRecord(db, col, FailedRecord(col.FindOne(x => true), reason));
 
                 LogUtility.Log(
                     $"[StateTreiStatusService] State trie marked as FAILED: {reason}",
@@ -174,6 +159,45 @@ namespace VerifiedXCore.Services
                 LogUtility.Log($"[StateTreiStatusService] Error setting failed status: {ex.Message}", "StateTreiStatusService.SetFailed");
             }
         }
+
+        /// <summary>
+        /// The record a failure writes: unsynced with <paramref name="reason"/>, keeping every stop the current record holds
+        /// (a restore stop, a rebuild in progress, missing writes, the outvoted mark, a burn cut off).
+        /// </summary>
+        private static StateTreiStatus FailedRecord(StateTreiStatus? existing, string reason) => new()
+        {
+            Id = 1,
+            IsSynced = false,
+            LastSyncedHeight = Globals.LastBlock?.Height ?? 0,
+            LastSyncTime = DateTime.UtcNow,
+            LastFailureReason = reason,
+            RestoreDestroyed = existing?.RestoreDestroyed, // a later failure does not lift the restore stop
+            RebuildInProgress = existing?.RebuildInProgress,
+            IncompleteApply = existing?.IncompleteApply, // a later failure does not repair the omitted writes
+            SlashDigestOutvoted = existing?.SlashDigestOutvoted, // nor make this node's slashing state the chain's
+            SlashDigestOutvotedAt = existing?.SlashDigestOutvotedAt,
+            BurnCutOff = existing?.BurnCutOff,
+        };
+
+        /// <summary>
+        /// One write replaces the record, made durable before it returns: a delete then an insert left no record (and no
+        /// restore stop) if interrupted between them.
+        /// </summary>
+        private static void ReplaceRecord(LiteDB.LiteDatabase db, LiteDB.ILiteCollection<StateTreiStatus> col, StateTreiStatus status)
+        {
+            col.Upsert(status);
+            col.DeleteMany(x => x.Id != 1);
+            db.Checkpoint();
+        }
+
+        /// <summary>
+        /// Whether the state waits for a rebuild or a restore before it may count as applied through any newer block: it is
+        /// missing writes (<see cref="StateTreiStatus.IncompleteApply"/>, a burn cut off among them), or this node was
+        /// outvoted on the slashing digest (durably, or in this process when that mark could not be written).
+        /// </summary>
+        public static bool HoldsStateAppliedThroughDown() =>
+            Volatile.Read(ref _outvotedInProcess) != null
+            || GetStatus() is { } status && (status.IncompleteApply == true || status.SlashDigestOutvoted != null);
 
         /// <summary>
         /// A block was committed with some of its state writes not applied: the state is marked failed, and
@@ -194,6 +218,7 @@ namespace VerifiedXCore.Services
 
         private static bool MarkIncomplete(string reason, bool burnCutOff)
         {
+            StateData.HoldStateAppliedThroughBelowTip(); // the tip's writes may be among the missing ones: its digest is not read
             SetFailed(reason);
             try
             {
@@ -219,6 +244,57 @@ namespace VerifiedXCore.Services
 
         /// <summary>Whether the state is missing writes that only a rebuild or a snapshot restore repairs.</summary>
         public static bool NeedsRepair() => GetStatus()?.IncompleteApply == true;
+
+        /// <summary>
+        /// Records, durably, that this node was outvoted on the slashing digest at block <paramref name="height"/>
+        /// (<see cref="StateTreiStatus.SlashDigestOutvoted"/>): in ONE write the state is marked failed with
+        /// <paramref name="reason"/> (so no snapshot is taken of it) together with the mark and its height, so a stop can
+        /// never leave the failure without the mark (a restart would then restore on its own, where only the operator may
+        /// recover). The mark is held in this process before the write and kept if the write fails, so the node judges no
+        /// block and signs nothing in any case; a failed write is logged as fatal. The mark stays until a rebuild or a
+        /// restore. False when the same mark was already there (nothing written or logged again), or when it could not be
+        /// written.
+        /// </summary>
+        public static bool SetSlashDigestOutvoted(long height, string reason)
+        {
+            var existing = GetStatus();
+            if (existing?.SlashDigestOutvoted == reason) return false;
+            Volatile.Write(ref _outvotedInProcess, reason); // no newer block raises the applied-through height from here on
+            try
+            {
+                var db = DbContext.DB_AccountStateTrei ?? throw new InvalidOperationException("the state database is not open");
+                var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
+                var status = FailedRecord(col.FindOne(x => true), reason);
+                status.SlashDigestOutvoted = reason;
+                status.SlashDigestOutvotedAt = height;
+                BeforeOutvotedWriteForTests?.Invoke(status);
+                ReplaceRecord(db, col, status);
+                Volatile.Write(ref _outvotedInProcess, null); // durable now: the record holds the mark
+                LogUtility.Log($"[StateTreiStatusService] State trie marked as FAILED: {reason}", "StateTreiStatusService.SetSlashDigestOutvoted");
+                ErrorLogUtility.LogError($"{reason} Until the state is rebuilt ('rebuildstate') or restored from a snapshot, this node judges no block, signs nothing and its caster sits out; nothing is rolled back.",
+                    "StateTreiStatusService.SetSlashDigestOutvoted");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"FATAL: could not record durably that this node was outvoted on the slashing digest ({ex.Message}). {reason} This process judges no block, signs nothing and its caster sits out; " +
+                    "a restart would forget the mark: rebuild the state ('rebuildstate') or restore a snapshot before running this node again.",
+                    "StateTreiStatusService.SetSlashDigestOutvoted");
+                return false;
+            }
+        }
+
+        /// <summary>The outvoted mark, held in this process while its write is made and after a write that failed.</summary>
+        private static string? _outvotedInProcess;
+
+        /// <summary>Test seam: runs with the record just before the outvoted write; a throw stands for a write that fails.</summary>
+        internal static Action<StateTreiStatus>? BeforeOutvotedWriteForTests;
+
+        /// <summary>
+        /// The outvoted mark (<see cref="StateTreiStatus.SlashDigestOutvoted"/>, or the one held in this process when it
+        /// could not be written), or null when this node's slashing state was never outvoted since its last rebuild or restore.
+        /// </summary>
+        public static string? SlashDigestOutvoted() => Volatile.Read(ref _outvotedInProcess) ?? GetStatus()?.SlashDigestOutvoted;
 
         /// <summary>
         /// A rebuild ended with replay failures. With a fault of this node's own storage among them the rebuilt state is

@@ -419,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -456,6 +456,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
             VerifiedXCore.Services.ValidatorSeats.EnsureIndexes(db); // and the seats, which are read from them
             VerifiedXCore.Services.SlashingEvidence.EnsureIndexes(db); // and the evidence recorded against validators
+            VerifiedXCore.Services.SlashDigest.EnsureIndexes(db); // and the slashing digest's entries, written with the evidence rows
             VerifiedXCore.Bitcoin.Services.BurnAttestations.EnsureIndexes(db); // and the burns the seats attested
             VerifiedXCore.Services.CommitteeSeed.EnsureIndexes(db); // and the seeds the committees are drawn with
             VerifiedXCore.Services.CheckpointCommitment.EnsureIndexes(db); // and the finality checkpoints' state commitments
@@ -735,8 +736,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// is stamped with its block's height, and some are made by a block that carries no transaction of this layer:
         /// at the start of a block an unpinned withdrawal or bridge exit past its window is closed, and at the start of
         /// an epoch the signer set is stored. A rollback that undoes blocks one transaction at a time would leave those
-        /// writes behind; it asks this first. The evidence table is not asked here: its rows are written only by the evidence
-        /// a block carries, and the rollback removes them itself (SlashingEvidence.UndoAbove).
+        /// writes behind; it asks this first. The evidence table and the slashing digest are not asked here: their rows are
+        /// written only by the evidence a block carries, and the rollback removes them itself (SlashingEvidence.UndoAbove).
         /// </summary>
         public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null)
         {

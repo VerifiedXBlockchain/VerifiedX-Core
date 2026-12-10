@@ -245,6 +245,11 @@ namespace VerifiedXCore.Services
             {
                 _cleanBlockStreak = 0;
             }
+            // Nor is a slashing state a quorum outvoted made the chain's by blocks applied on it.
+            else if (StateTreiStatusService.SlashDigestOutvoted() != null)
+            {
+                _cleanBlockStreak = 0;
+            }
             // A failed restore's stop is lifted only by a restore that succeeds or a rebuild, never by a
             // clean streak on the wiped state.
             else if (SnapshotRestoreUtility.StateDestroyedByFailedRestore || StateTreiStatusService.GetStatus() is { } st && (st.RestoreDestroyed == true || st.RebuildInProgress == true))
@@ -261,6 +266,47 @@ namespace VerifiedXCore.Services
                     "BlockValidatorService");
             }
         }
+
+        private static string? _lastOutvotedRefusal;
+
+        /// <summary>
+        /// Logs that a node outvoted on the slashing digest refused <paramref name="block"/>: once per block (a block delivered
+        /// again, by gossip or a download, says nothing more), with the outvoted mark that holds it.
+        /// </summary>
+        private static void NoteOutvotedRefusal(Block block, string outvoted, bool alreadyLogged = false)
+        {
+            var key = $"{block.Height}|{block.Hash}";
+            if (Interlocked.Exchange(ref _lastOutvotedRefusal, key) == key || alreadyLogged) return;
+            ErrorLogUtility.LogError($"Block {block.Height} ({block.Hash}) not judged: this node was outvoted on the slashing digest ({outvoted}). Rebuild the state ('rebuildstate') or restore a snapshot.",
+                "BlockValidatorService.ValidateBlock()-slashDigestOutvoted");
+        }
+
+        /// <summary>
+        /// For a block whose certificate was refused, from the evidence height: the outvoted fault's message when a quorum of
+        /// otherwise valid texts signed one digest other than this node's (ConsensusCertificateVerifier.TallyDigests), or null.
+        /// When it is not that, the digests the certificate's otherwise valid texts signed are logged once per block and tally,
+        /// so a split with no quorum is visible. A fault reading the table is logged and is not an outvote.
+        /// </summary>
+        private static string? DigestRefusal(Block block)
+        {
+            if (!SlashDigest.Active(block.Height)) return null;
+            ConsensusCertificateVerifier.DigestTally? tally;
+            try { tally = ConsensusCertificateVerifier.TallyDigests(block); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Block {block.Height}: the slashing digests its certificate signed could not be tallied: {ex.Message}", "BlockValidatorService.DigestRefusal()");
+                return null;
+            }
+            if (tally == null) return null;
+            if (tally.Outvoting is { } theirs)
+                return SlashDigest.OutvotedFault(block, tally.Local!, theirs.Digest, theirs.Count, tally.Need).Message;
+            var line = $"Block {block.Height} ({block.Hash}): certificate refused; otherwise valid texts by slashing digest: {tally.Describe()}.";
+            if (Interlocked.Exchange(ref _lastDigestTally, line) != line)
+                LogUtility.Log(line, "BlockValidatorService.ValidateBlock()-slashDigestTally");
+            return null;
+        }
+
+        private static string? _lastDigestTally;
 
         /// <summary>Test seam: forgets the probation streak and verdict.</summary>
         internal static void ResetProbationForTests()
@@ -784,6 +830,14 @@ namespace VerifiedXCore.Services
                 if (block?.Height <= Globals.LastBlock.Height)
                     return block.Hash == Globals.LastBlock.Hash;
 
+                // A node outvoted on the slashing digest judges no block until its state is rebuilt or restored (slashing
+                // design v1 §8): its slashing state is not the chain's. Said once per block, not on every delivery.
+                if (block != null && StateTreiStatusService.SlashDigestOutvoted() is { } outvoted)
+                {
+                    NoteOutvotedRefusal(block, outvoted);
+                    return false;
+                }
+
                 if (block?.Height % 150 == 0)
                 {
                     await DbContext.CheckPoint();
@@ -958,6 +1012,18 @@ namespace VerifiedXCore.Services
                 if (!validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null || DownloadNeedsCertificate(block))
                     && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                 {
+                    // From the evidence height: refused because a quorum signed a slashing digest other than this node's as of
+                    // the tip the block extends. This node is the odd one out: it stops here, naming both digests, records it
+                    // durably (it then judges no block and signs nothing until a rebuild or restore), bans no peer and rolls
+                    // nothing back (slashing design v1 §8). Any other refusal at the height logs the digests the texts signed,
+                    // so a split with no quorum is seen.
+                    if (DigestRefusal(block) is { } outvotedFault)
+                    {
+                        DbContext.Rollback("BlockValidatorService.ValidateBlock()-slashDigest", outvotedFault);
+                        StateTreiStatusService.SetSlashDigestOutvoted(block.Height, outvotedFault); // after the rollback: nothing undoes it
+                        NoteOutvotedRefusal(block, outvotedFault, alreadyLogged: true);
+                        return result;
+                    }
                     // The next block's certificate, refused on who may attest or how many must: the committee is this
                     // node's record's. A missing certificate, or one for another block, is refused under any record.
                     if (block.Height == Globals.LastBlock.Height + 1 && ConsensusCertificateVerifier.RefusalDependsOnCommittee(block))
