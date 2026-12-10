@@ -233,6 +233,25 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Why this node may not yet act on Bitcoin or Base for a VerifiedX record in the block at <paramref name="vfxHeight"/>
+        /// (sign a withdrawal's, an exit's or a sweep's payment, attest a lock's mint or a refund), or null. From the enforce
+        /// height the block must be final: a record a later rollback could remove must not be paid where no rollback reaches.
+        /// Every such act asks this one rule (a test lists them); a record with no known block (0) is judged by the others.
+        /// </summary>
+        public static string? BitcoinActRefusal(long vfxHeight, LiteDatabase? db = null)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            if (vfxHeight <= 0 || tip + 1 < Globals.FinalityEnforceHeight) return null;
+            if (IsFinal(vfxHeight, db)) return null;
+            var final = LastFinal(db);
+            return $"block {vfxHeight} is not final yet (the last final checkpoint is {(final == null ? "none" : FinalityVote.HeightOf(final.Epoch).ToString())}); nothing is paid or attested for it before it is";
+        }
+
+        /// <summary>The longest a node waits for a fresh block to be final: three checkpoints and the vote delay, with room.</summary>
+        public static int WaitSeconds =>
+            (int)Math.Min(int.MaxValue, (3 * Globals.FinalityEpochBlocks + Globals.FinalityVoteDelayBlocks) * Math.Max(1, Globals.BlockTime / 1000) + 300);
+
+        /// <summary>
         /// Why <paramref name="block"/>, with the chain stored below it, is not this network's, or null: from the enforce
         /// height every checkpoint pin at or below the block must be the block there (the block itself, its parent, or the
         /// stored block). Asked of every block validated and applied, so a rebuild stops at a stored block that parts from a
