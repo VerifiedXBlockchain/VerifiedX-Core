@@ -19,16 +19,21 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// A caster's attestation of the block at <paramref name="blockHeight"/>, in the form that height is signed and
-        /// verified in: from Globals.SlashableMessageV2Height it names the chain (<see cref="FormatAttestationV2"/>), below it
-        /// it is the V1 form. Every signer and every verifier reads the form from here, so they agree at every height.
+        /// A caster's attestation of the block at <paramref name="blockHeight"/> below Globals.SlashableMessageV2Height: the V1
+        /// form, which every signer and verifier below that height reads from here. From that height there is no such string:
+        /// a caster signs the text AttestationGuard.SignFor keeps, and a verifier reads the text its signer carried
+        /// (<see cref="AttestationV2"/>); none is rebuilt from these four values, so asking for one there is a fault.
         /// </summary>
         public static string FormatAttestation(long blockHeight, string blockHash, string winnerAddress, string prevHash) =>
             NamesTheChainAt(blockHeight)
-                ? FormatAttestationV2(blockHeight, blockHash, winnerAddress, prevHash)
+                ? throw new InvalidOperationException($"an attestation at height {blockHeight} is the V2 text its signer carried, never one rebuilt here")
                 : FormatAttestationV1(blockHeight, blockHash, winnerAddress, prevHash);
 
-        /// <summary>The attestation that names its chain (<see cref="ChainId"/>): a signature over it is valid on no other chain.</summary>
+        /// <summary>
+        /// The six-field form that names its chain (<see cref="ChainId"/>). Nothing signs it and no certificate counts it: from
+        /// Globals.SlashableMessageV2Height an attestation is the ten-field text of <see cref="AttestationV2"/>. Read only by
+        /// the attestation evidence check, which the text predicate replaces.
+        /// </summary>
         public static string FormatAttestationV2(long blockHeight, string blockHash, string winnerAddress, string prevHash) =>
             $"VFX_ATTEST_V2|{ChainId}|{blockHeight}|{NormalizeHash(blockHash)}|{winnerAddress}|{NormalizeHash(prevHash)}";
 

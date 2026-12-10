@@ -588,7 +588,7 @@ namespace VerifiedXCore.Services
             var key = $"{probe.Height}|{probe.Hash}|{probe.PrevHash}|{probe.Validator}|{probe.Version}";
             if (_verifiedTips.ContainsKey(key)) return true;
             var header = new Block { Height = probe.Height, Hash = probe.Hash, PrevHash = probe.PrevHash, Validator = probe.Validator, Version = probe.Version, ConsensusCertificate = probe.Certificate };
-            if (!ConsensusCertificateVerifier.HasValidCertificate(header)) return false;
+            if (!ConsensusCertificateVerifier.HasValidProbeCertificate(header)) return false;
             if (_verifiedTips.Count > 32) _verifiedTips.Clear();
             _verifiedTips[key] = 1;
             return true;

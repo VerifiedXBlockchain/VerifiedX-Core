@@ -17,7 +17,8 @@ namespace VerifiedXCore.Tests
     /// From Globals.SlashableMessageV2Height a caster's block attestation and an election record name their chain: the
     /// network and the hash of its genesis block. A signature made for one chain is then valid on no other, so it can never
     /// be shown as evidence against its signer on another chain. Below the height the V1 forms are signed and verified as
-    /// before. Every signer and verifier reads the form from ConsensusMessageFormatter.FormatAttestation, so the two agree.
+    /// before, every signer and verifier reading them from ConsensusMessageFormatter.FormatAttestation. From it a verifier
+    /// reads the text each signer carried (AttestationV2), and no text is rebuilt.
     /// </summary>
     [Collection("DbContextSequential")]
     public class ChainNamingMessageTests : IDisposable
@@ -89,7 +90,7 @@ namespace VerifiedXCore.Tests
             Validator = "xProducer", Timestamp = TimeUtil.GetTime(),
         };
 
-        private Block Certified(Func<Block, string> message)
+        private Block Certified(Func<Block, string> message, bool carried = false)
         {
             var block = NewBlock();
             block.ConsensusCertificate = new ConsensusCertificate
@@ -98,6 +99,7 @@ namespace VerifiedXCore.Tests
                 Attestations = _members.Select(m => new CasterAttestation
                 {
                     CasterAddress = m.Address, Timestamp = TimeUtil.GetTime(), Signature = SignatureService.CreateSignature(message(block), m.Key, m.Pub),
+                    Text = carried ? message(block) : null,
                 }).ToList(),
             };
             return block;
@@ -105,6 +107,10 @@ namespace VerifiedXCore.Tests
 
         private static string V1(Block b) => ConsensusMessageFormatter.FormatAttestationV1(b.Height, b.Hash, b.Validator, b.PrevHash);
         private static string V2(Block b) => ConsensusMessageFormatter.FormatAttestationV2(b.Height, b.Hash, b.Validator, b.PrevHash);
+
+        /// <summary>The ten-field text a caster signs for <paramref name="b"/> where no membership chain judges its height.</summary>
+        private static string Text(Block b) => AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(b.Height), b.Height, b.Hash,
+            b.Validator, b.PrevHash, b.Timestamp, AttestationV2.None, new List<GaveUpEntry>(), AttestationV2.None));
 
         [Fact]
         public void BelowTheHeight_TheAttestationIsTheV1Form_AndAV1CertificateVerifies()
@@ -117,14 +123,17 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void FromTheHeight_TheAttestationNamesTheChain_AndOnlyACertificateSignedSoVerifies()
+        public void FromTheHeight_TheAttestationNamesTheChain_AndOnlyACertificateCarryingItsSignedTextsVerifies()
         {
             Globals.SlashableMessageV2Height = Height;
             var b = NewBlock();
-            var message = ConsensusMessageFormatter.FormatAttestation(b.Height, b.Hash, b.Validator, b.PrevHash);
-            Assert.Equal(V2(b), message);
-            Assert.StartsWith("VFX_ATTEST_V2|mainnet:" + _genesis + "|" + Height + "|", message);
-            Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(Certified(V2)));
+            Assert.StartsWith("VFX_ATTEST_V2|mainnet:" + _genesis + ":0|" + Height + "|", Text(b));
+            Assert.True(ConsensusCertificateVerifier.VerifyOrNotRequired(Certified(Text, carried: true)));
+            // No text is rebuilt from the block: signatures without their text, or over the V1 or six-field forms, count for nothing.
+            Assert.Throws<InvalidOperationException>(() => ConsensusMessageFormatter.FormatAttestation(b.Height, b.Hash, b.Validator, b.PrevHash));
+            Assert.False(ConsensusCertificateVerifier.VerifyOrNotRequired(Certified(Text)));
+            Assert.False(ConsensusCertificateVerifier.VerifyOrNotRequired(Certified(V2)));
+            Assert.False(ConsensusCertificateVerifier.VerifyOrNotRequired(Certified(V2, carried: true)));
             Assert.False(ConsensusCertificateVerifier.VerifyOrNotRequired(Certified(V1)));
         }
 
@@ -156,7 +165,8 @@ namespace VerifiedXCore.Tests
             ConsensusMessageFormatter.ForgetGenesisForTests();
             BlockchainData.GetBlocks().DeleteMany(x => x.Height == 0);
             var b = NewBlock();
-            Assert.Throws<NodeStateFaultException>(() => ConsensusMessageFormatter.FormatAttestation(b.Height, b.Hash, b.Validator, b.PrevHash));
+            Assert.Throws<NodeStateFaultException>(() => AttestationV2.ExpectedFor(b));
+            Assert.Throws<NodeStateFaultException>(() => ConsensusCertificateVerifier.VerifyOrNotRequired(Certified(V1)));
             // Below the height nothing changes.
             Globals.SlashableMessageV2Height = Height + 1;
             Assert.Equal(V1(b), ConsensusMessageFormatter.FormatAttestation(b.Height, b.Hash, b.Validator, b.PrevHash));

@@ -183,7 +183,7 @@ namespace VerifiedXCore.Tests
         public async Task MajorityAttestations_NoCasters_False()
         {
             using var _ = WithCasters(enforceHeight: long.MaxValue /* no casters */);
-            var ok = await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(1000, "h", "w", "p", maxPollRounds: 0);
+            var ok = await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(new Block { Height = 1000, Hash = "h", Validator = "w", PrevHash = "p" }, maxPollRounds: 0);
             Assert.False(ok);
         }
     }
