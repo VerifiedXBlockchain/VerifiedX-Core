@@ -48,17 +48,19 @@ namespace VerifiedXCore.Services
     /// could choose among seeds. This seed is the hash of a Bitcoin block fixed before it was mined:
     /// <list type="bullet">
     /// <item>At each seat change point C from the gate, the term starting at the next change point gets the Bitcoin height
-    /// A + L: A is the newest attested Bitcoin height in state and L is <see cref="Globals.CommitteeSeedLagBitcoinBlocks"/>,
-    /// plus <see cref="Globals.CommitteeSeedLagBlocksPerStep"/> for every <see cref="Globals.CommitteeSeedLagStepSeconds"/>
-    /// that A's header time is behind C's block time. Bitcoin reports held back so the attested tip trails the real one only
-    /// move the seed's block further out, so it is not a block already mined when its height is fixed.</item>
+    /// A + L: A is the newest attested Bitcoin height in state and L is <see cref="Globals.CommitteeSeedLagBitcoinBlocks"/>.
+    /// Nothing a block's producer chooses enters it: a block's timestamp may be any time after its parent's, so a lag read
+    /// from it would let the producer pick among Bitcoin blocks already mined.</item>
     /// <item><see cref="Globals.CommitteeSeedDeadlineBlocks"/> before the term, the seed is fixed: SHA256 of the chain's name,
     /// the term and the hash of the attested block at that height, if that block and <see cref="BtcAttestRules.Depth"/> more
     /// are attested and active by then; otherwise the term has no seed, no rotation can be made for it, and the committee
     /// lapses into the emergency election. Fixed once, so a later Bitcoin reorganisation changes nothing.</item>
     /// </list>
     /// Bitcoin headers are attested by the report signers, not the committee: the committee can delay a seed by censoring
-    /// reports but cannot choose it, and a Bitcoin miner can re-roll it only by discarding a block. The rows are chain state,
+    /// reports but cannot choose it, and a Bitcoin miner can re-roll it only by discarding a block. A stated limit: when the
+    /// attested tip trails Bitcoin by more than the lag at C (reports censored for hours, or VerifiedX stalled for hours
+    /// just before C), the block at A + L is already mined, and whoever decides which report lands before C can choose
+    /// among a few known seeds. The chain has no clock it can trust to tell that case apart. The rows are chain state,
     /// stamped by height, copied by snapshots and rebuilt by replay.
     /// </summary>
     public static class CommitteeSeed
@@ -86,11 +88,6 @@ namespace VerifiedXCore.Services
             Rows(db).Exists(x => x.LastModifiedHeight > vfxHeight) || EmergencyRows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
 
         public static CommitteeSeedRow? Row(long termStartHeight, LiteDatabase? db = null) => Rows(db).FindById(termStartHeight);
-
-        /// <summary>Pure: the Bitcoin blocks between the attested tip and the seed's block, for an attested tip this many seconds behind.</summary>
-        public static long LagBlocks(long tipBehindSeconds) =>
-            Globals.CommitteeSeedLagBitcoinBlocks
-            + Globals.CommitteeSeedLagBlocksPerStep * (Math.Max(0, tipBehindSeconds) / Globals.CommitteeSeedLagStepSeconds);
 
         /// <summary>
         /// Before a block's transactions, after the seats' step: at a change point from the gate, fixes the Bitcoin height that
@@ -179,8 +176,8 @@ namespace VerifiedXCore.Services
         private static long CommittedBitcoinHeight(Block block, LiteDatabase? db)
         {
             var meta = BtcAttestStore.GetMeta(db);
-            if (meta != null && meta.TipHeight > 0 && BtcAttestStore.HeaderAt(meta.TipHeight, db) is { } tip)
-                return meta.TipHeight + LagBlocks(block.Timestamp - tip.Time);
+            if (meta != null && meta.TipHeight > 0 && BtcAttestStore.HeaderAt(meta.TipHeight, db) != null)
+                return meta.TipHeight + Globals.CommitteeSeedLagBitcoinBlocks;
             return 0;
         }
 

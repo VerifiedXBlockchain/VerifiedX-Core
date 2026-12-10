@@ -12,9 +12,9 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A bounded exhaustive check of finality's counting rules (trust model item 10, model pass M1), driven through the
     /// real Finality.Apply on two in-memory states, one per branch of a fork after checkpoint 60 (epoch 60 is final by
-    /// definition). Four seats, three needed. Honest seats follow the protocol: each stays on one branch, votes 60 to 61 and,
-    /// once 61 is justified there, 61 to 62. One byzantine seat casts any subset of the six links both branches have. In
-    /// every one of the 8,000 cases no two different checkpoints at one epoch are final, and honest votes never conflict;
+    /// definition). Four seats, three needed. Honest seats follow the protocol: each stays on one branch and votes each target once from the
+    /// newest source it holds justified (so 62 from 61, or from 60 when 61 was not justified when it voted). One byzantine seat casts any subset of the six links both branches have. In
+    /// every one of the 10,560 cases no two different checkpoints at one epoch are final, and honest votes never conflict;
     /// with every seat honest on one branch, checkpoints keep being finalized. A vote is applied only when it could be
     /// carried (its source justified on that branch, the voter's first for that target), as block validation demands.
     /// </summary>
@@ -84,28 +84,35 @@ namespace VerifiedXCore.Tests
             return db;
         }
 
-        /// <summary>An honest seat's whole behaviour: a branch and how far it gets (0, 1 or 2 votes).</summary>
-        private static IEnumerable<(char Branch, int Votes)> HonestChoices() =>
-            new[] { ('A', 0), ('A', 1), ('A', 2), ('B', 1), ('B', 2) };
-
-        private static IEnumerable<(string, Link)> HonestVotes(string voter, (char Branch, int Votes) c)
+        /// <summary>
+        /// An honest seat's whole behaviour on one branch, as the vote loop casts it: each target once, from the newest
+        /// source justified in its view when it votes, so 62 from 61 when 61 was justified by then, from 60 when it was not,
+        /// and 62 straight from 60 when it never voted for 61.
+        /// </summary>
+        private static readonly Link[][] HonestPatterns = new[] { 'A', 'B' }.SelectMany(b => new[]
         {
-            if (c.Votes >= 1) yield return (voter, new Link(c.Branch, 60, 61));
-            if (c.Votes >= 2) yield return (voter, new Link(c.Branch, 61, 62));
-        }
+            new[] { new Link(b, 60, 61) },
+            new[] { new Link(b, 60, 62) },
+            new[] { new Link(b, 60, 61), new Link(b, 61, 62) },
+            new[] { new Link(b, 60, 61), new Link(b, 60, 62) },
+        }).Prepend(Array.Empty<Link>()).ToArray();
+
+        private static IEnumerable<(string, Link)> HonestVotes(string voter, Link[] pattern) => pattern.Select(l => (voter, l));
 
         [Fact]
         public void NoTwoConflictingCheckpointsAreFinal_WithOneByzantineSeatOfFour_InEveryCase()
         {
             var honest = Voters.Take(3).ToArray();
             var byzantine = Voters[3];
-            var choices = HonestChoices().ToArray();
+            var n = HonestPatterns.Length;
             var cases = 0;
-            foreach (var c0 in choices)
-            foreach (var c1 in choices)
-            foreach (var c2 in choices)
+            // The honest seats are alike, so each combination of their patterns is taken once (in any order it counts alike).
+            for (var i0 = 0; i0 < n; i0++)
+            for (var i1 = i0; i1 < n; i1++)
+            for (var i2 = i1; i2 < n; i2++)
             for (var mask = 0; mask < 1 << AllLinks.Length; mask++)
             {
+                var (c0, c1, c2) = (HonestPatterns[i0], HonestPatterns[i1], HonestPatterns[i2]);
                 var cast = HonestVotes(honest[0], c0).Concat(HonestVotes(honest[1], c1)).Concat(HonestVotes(honest[2], c2))
                     .Concat(AllLinks.Where((_, i) => (mask & (1 << i)) != 0).Select(l => (byzantine, l))).ToList();
 
@@ -118,7 +125,7 @@ namespace VerifiedXCore.Tests
                 var finalA = a.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).Find(x => x.Final).ToDictionary(x => x.Epoch, x => x.Hash);
                 var finalB = b.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).Find(x => x.Final).ToDictionary(x => x.Epoch, x => x.Hash);
                 foreach (var (epoch, hash) in finalA)
-                    Assert.True(!finalB.TryGetValue(epoch, out var other) || other == hash, $"conflicting finality at epoch {epoch}: honest {c0},{c1},{c2}, byzantine mask {mask}");
+                    Assert.True(!finalB.TryGetValue(epoch, out var other) || other == hash, $"conflicting finality at epoch {epoch}: honest patterns {i0},{i1},{i2}, byzantine mask {mask}");
                 // A final checkpoint past the fork on one branch, and justification of the other branch past it, never both.
                 if (finalA.ContainsKey(61))
                     Assert.Null(b.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).FindOne(x => x.Epoch == 62 && x.Justified));
@@ -126,18 +133,19 @@ namespace VerifiedXCore.Tests
                     Assert.Null(a.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).FindOne(x => x.Epoch == 62 && x.Justified));
                 cases++;
             }
-            Assert.Equal(8_000, cases);
+            Assert.Equal(165 * 64, cases);
         }
 
         [Fact]
         public void WithEverySeatHonestOnOneBranch_CheckpointsAreFinalized()
         {
-            var cast = Voters.SelectMany(v => HonestVotes(v, ('A', 2))).ToList();
+            var full = HonestPatterns[3]; // A: 60 to 61, then 61 to 62
+            var cast = Voters.SelectMany(v => HonestVotes(v, full)).ToList();
             using var a = Run('A', cast);
             Assert.True(Finality.Checkpoint(61, a)!.Final);
             Assert.True(Finality.Checkpoint(62, a)!.Justified);
             // Three honest of four are enough, the fourth silent.
-            using var three = Run('A', Voters.Take(3).SelectMany(v => HonestVotes(v, ('A', 2))).ToList());
+            using var three = Run('A', Voters.Take(3).SelectMany(v => HonestVotes(v, full)).ToList());
             Assert.True(Finality.Checkpoint(61, three)!.Final);
         }
 

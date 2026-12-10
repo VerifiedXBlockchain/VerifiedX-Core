@@ -128,7 +128,9 @@ namespace VerifiedXCore.Services
                 foreach (var s in signed)
                 {
                     if (!FinalityVote.TryParse(s.Text, out var mine, out _)) continue;
-                    if (string.Equals(mine!.Text, vote.Text, StringComparison.Ordinal)) return (Sign(vote, key, publicKey), null);
+                    // The same vote again: its row may be on disk only in the log if the flush after it failed, so flush first.
+                    if (string.Equals(mine!.Text, vote.Text, StringComparison.Ordinal))
+                        return !_memory && !SigningRecord.Durable() ? (null, "the finality vote record could not be flushed to disk") : (Sign(vote, key, publicKey), null);
                     if (FinalityVote.Conflict(mine, vote))
                         return (null, $"it would conflict with this node's vote {mine.SourceEpoch}->{mine.TargetEpoch}");
                 }
@@ -185,8 +187,8 @@ namespace VerifiedXCore.Services
 
         private static readonly ConcurrentDictionary<(string Voter, long Target), List<Received>> Votes = new();
 
-        /// <summary>Whether <paramref name="voter"/> may vote at all (a seat at the target's height). Test seam.</summary>
-        internal static Func<string, long, bool> IsVoter = (voter, height) => ValidatorSeats.IsSeatAt(voter, height);
+        /// <summary>Whether <paramref name="voter"/> is a voter of a link from the source epoch given, as counting reads it. Test seam.</summary>
+        internal static Func<string, long, bool> IsVoter = (voter, sourceEpoch) => Finality.IsVoterOf(voter, sourceEpoch);
 
         /// <summary>Takes a received vote, or says why not. "known" when it is already held.</summary>
         public static string? Receive(string? text, string? signature)
@@ -198,17 +200,24 @@ namespace VerifiedXCore.Services
             if (vote!.TargetEpoch < current - Globals.FinalityVoteKeepEpochs || vote.TargetEpoch > current + 1) return "the target epoch is outside the votes kept";
             var targetHeight = FinalityVote.HeightOf(vote.TargetEpoch);
             if (!string.Equals(vote.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
-            if (!IsVoter(vote.Voter, targetHeight)) return "the voter is not a seat";
+            if (!IsVoter(vote.Voter, vote.SourceEpoch)) return "the voter is not one of its link's voters";
+            Prune(current);
             var key = (vote.Voter, vote.TargetEpoch);
+            if (Votes.TryGetValue(key, out var known))
+                lock (known)
+                {
+                    if (known.Any(r => r.Vote.Text == vote.Text)) return "known";
+                    if (known.Count >= 2) return "two votes of this voter for this target are held already";
+                }
+            // Verified before anything is kept: a refused vote leaves no entry behind.
+            if (string.IsNullOrEmpty(signature) || !SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
             var held = Votes.GetOrAdd(key, _ => new List<Received>());
             lock (held)
             {
                 if (held.Any(r => r.Vote.Text == vote.Text)) return "known";
                 if (held.Count >= 2) return "two votes of this voter for this target are held already";
-                if (string.IsNullOrEmpty(signature) || !SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
                 held.Add(new Received(vote, signature));
             }
-            Prune(current);
             return null;
         }
 
@@ -221,12 +230,17 @@ namespace VerifiedXCore.Services
         public static List<Received> Held(string voter, long targetEpoch) =>
             Votes.TryGetValue((voter, targetEpoch), out var l) ? l.ToList() : new List<Received>();
 
+        private static long _prunedAtEpoch = -1;
+
+        /// <summary>Drops the votes older than the epochs kept: once an epoch, not on every vote received.</summary>
         private static void Prune(long currentEpoch)
         {
+            if (Interlocked.Exchange(ref _prunedAtEpoch, currentEpoch) == currentEpoch) return;
             foreach (var key in Votes.Keys.Where(k => k.Target < currentEpoch - Globals.FinalityVoteKeepEpochs).ToList())
                 Votes.TryRemove(key, out _);
         }
 
-        internal static void ResetForTests() => Votes.Clear();
+        internal static void ResetForTests() { Votes.Clear(); Interlocked.Exchange(ref _prunedAtEpoch, -1); }
+        internal static int KeysForTests => Votes.Count;
     }
 }
