@@ -123,12 +123,24 @@ namespace VerifiedXCore.Services
         {
             ValidatorService.ClearOldValidator();
         }
+        /// <summary>The block store's tip as the databases open (-1: none, or unreadable).</summary>
+        private static long TipAtOpen()
+        {
+            try { return BlockchainData.GetHeight(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The tip could not be read as the databases opened ({ex.Message}); the restart floor counts from the synced tip only.", "StartupService.TipAtOpen");
+                return -1;
+            }
+        }
+
         internal static void StartupDatabase()
         {
             ConsoleWriterService.Output("Initializing VerifiedX Database...");
             DbContext.Initialize();
             // One writer for what this node signs, and a node whose record is missing signs nothing slashable for a while.
-            SigningRecord.OnStart(DbContext.ConfigExistedAtOpen, GetPathUtility.GetDatabasePath());
+            // Every start sets the restart floor pending, with the tip the block store opened at as part of its count tip.
+            SigningRecord.OnStart(DbContext.ConfigExistedAtOpen, GetPathUtility.GetDatabasePath(), TipAtOpen());
             // A stop left by a restore that failed after wiping the state holds from the first moment the node can take
             // a block, not only once the startup restore attempt runs.
             SnapshotRestoreUtility.RecallStateDestroyed();
@@ -1510,6 +1522,8 @@ namespace VerifiedXCore.Services
                 {
                     Globals.StopAllTimers = false;
                     Globals.IsChainSynced = true;
+                    // Counted now, not at the first signature: an elector is first asked when an election needs it.
+                    SigningRecord.OnSynced(Globals.LastBlock.Height);
 
                     // FRESH-SYNC BASELINE: a wallet that built its state by validating every block
                     // from genesis never runs ResetTreis, so no StateTreiStatus record exists.
