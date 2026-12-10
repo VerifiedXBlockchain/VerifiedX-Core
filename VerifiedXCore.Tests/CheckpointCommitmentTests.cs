@@ -192,7 +192,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains(StateSnapshotService.CommittedSources, s => s.Coll == DbContext.RSRV_ASTATE_TREI);
             // Only collections checked to hold nothing node-local: a withdrawal request's local signing state and the bridge
             // tables' local times are not chain state.
-            Assert.Equal(new[] { "astate", "btccoin", "btchdr", "btcmeta", "btcpay", "btcscript", "btcsigners", "btctotal", "btcwd", "burnatt", "scstate", "valbond", "valevid", "valseat", "valseatset", "vledger" },
+            Assert.Equal(new[] { "astate", "btccoin", "btchdr", "btcmeta", "btcpay", "btcscript", "btcsigners", "btctotal", "btcwd", "burnatt", "fnckpt", "fnvotes", "scstate", "valbond", "valevid", "valseat", "valseatset", "vledger" },
                 StateSnapshotService.CommittedSources.Select(s => s.Tag).OrderBy(t => t, StringComparer.Ordinal));
         }
     }

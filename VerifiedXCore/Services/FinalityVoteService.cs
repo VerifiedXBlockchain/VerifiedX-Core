@@ -45,7 +45,10 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(self) || key == null) return "no validator key";
             var targetEpoch = TargetEpochAt(tip);
             if (targetEpoch <= Finality.FirstEpoch) return "no checkpoint to vote for yet";
-            if (FinalityVoteRecord.Signed().Any(s => s.Id == targetEpoch)) return "voted already";
+            // A vote already signed for this target is sent again, the same text, until a block carries it: a send that
+            // failed, or a restart between saving and sending, must not lose it. Never a different vote.
+            if (FinalityVoteRecord.Signed().FirstOrDefault(s => s.Id == targetEpoch) is { } saved)
+                return await ResendAsync(saved, tip, self, key, publicKey);
             var source = Finality.LastJustified();
             if (source == null || source.Epoch >= targetEpoch) return "no justified source below the target";
             var targetHeight = FinalityVote.HeightOf(targetEpoch);
@@ -61,6 +64,31 @@ namespace VerifiedXCore.Services
             };
             var (signature, refusal) = FinalityVoteRecord.TrySign(vote, key, publicKey);
             if (signature == null) return $"not signed: {refusal}";
+            await SendAsync(vote, signature, tip, self);
+            return vote.Text;
+        }
+
+        /// <summary>Seconds between sends of a vote no block has carried yet.</summary>
+        public const int ResendSeconds = 60;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> LastSent = new();
+
+        private static async Task<string> ResendAsync(FinalityVoteRecord.SignedVote saved, long tip, string self, VerifiedXCore.EllipticCurve.PrivateKey key, string publicKey)
+        {
+            if (!FinalityVote.TryParse(saved.Text, out var vote, out _)) return "voted already";
+            if (Finality.VoteCarried(vote!.TargetEpoch, self)) return "voted already, and carried";
+            var now = TimeUtil.GetTime();
+            if (LastSent.TryGetValue(vote.TargetEpoch, out var at) && now - at < ResendSeconds) return "voted already, sent recently";
+            // The same text signed again (the record allows it, after a flush): the vote is unchanged.
+            var (signature, refusal) = FinalityVoteRecord.TrySign(vote, key, publicKey);
+            if (signature == null) return $"not resent: {refusal}";
+            await SendAsync(vote, signature, tip, self);
+            return "resent: " + vote.Text;
+        }
+
+        private static async Task SendAsync(FinalityVote vote, string signature, long tip, string self)
+        {
+            LastSent[vote.TargetEpoch] = TimeUtil.GetTime();
+            foreach (var old in LastSent.Keys.Where(e => e < vote.TargetEpoch - Globals.FinalityVoteKeepEpochs).ToList()) LastSent.TryRemove(old, out _);
             FinalityVotePool.Receive(vote.Text, signature);
             var json = Newtonsoft.Json.JsonConvert.SerializeObject(new FinalityVoteMessage { Text = vote.Text, Signature = signature });
             var seats = ValidatorSeats.SetInForceAt(tip + 1)?.Members ?? new List<string>();
@@ -68,8 +96,9 @@ namespace VerifiedXCore.Services
                 .Select(a => Globals.NetworkValidators.TryGetValue(a, out var nv) ? nv?.IPAddress : null)
                 .Where(ip => !string.IsNullOrEmpty(ip)).Select(ip => ip!.Replace("::ffff:", "")).Distinct().ToList();
             await Task.WhenAll(ips.Select(ip => Post(ip, json)));
-            return vote.Text;
         }
+
+        internal static void ResetForTests() => LastSent.Clear();
 
         /// <summary>On a caster: puts the votes a block can carry now into transactions. Returns how many were submitted.</summary>
         public static async Task<int> GatherOnceAsync()
