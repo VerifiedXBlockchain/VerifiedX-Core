@@ -26,7 +26,11 @@ operating mistakes, covered below.
    evidence of an offence.
 2. **Never restore an old image of a validator.** A machine restored from an old disk image or backup has
    forgotten what it signed since then. It can sign again at a height it already signed. The node cannot detect
-   this, because the restored chain and the restored signing record agree with each other.
+   this, because the restored chain and the restored signing record agree with each other. Know whether you or
+   your host can snapshot-restore your machine (a cloud volume snapshot, a VM backup, a hypervisor revert or clone
+   that includes memory): a restored disk with an old signing record is how an honest operator ends up making a
+   false resume statement and losing the bond. A revert that includes memory does not even restart the node, so
+   nothing in the node can notice it.
 3. **Moving a validator to a new machine:**
    1. stop the old node and wait for it to exit;
    2. copy its **current** data folder, including the config folder that holds the signing record;
@@ -43,7 +47,14 @@ operating mistakes, covered below.
    them only with the validator stopped and kept out of signing for at least a day. A planned change will make a
    cleared record start a waiting window in which the node signs nothing slashable; until that ships, the waiting is
    yours to keep. `ClearMembershipRecord` clears membership records only, not what the node signed.
-7. **Keep your validator key off machines you do not control.** A stolen key can sign anything, and a theft of the
+7. **After a restart, the node waits.** Each start (once slashable signing is live) the node signs nothing slashable
+   for 13 blocks above its synced tip. If every caster restarted at once and the chain cannot move, resume each one
+   with `/resumeafterrestart,not-restored-or-copied` in the console or the `ResumeAfterRestart` operator route of the
+   wallet API. By resuming you state that this node's disk was not restored from a snapshot or backup, and that no
+   other copy of its key or signing record exists that may have signed. Make it only when that is true: a false
+   statement can cost your bond. Restart casters one at a time, the next only once the previous one's Health shows
+   `Casting` true again.
+8. **Keep your validator key off machines you do not control.** A stolen key can sign anything, and a theft of the
    key looks the same as the validator's own act.
 
 ## Leaving

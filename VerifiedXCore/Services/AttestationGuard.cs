@@ -118,8 +118,17 @@ namespace VerifiedXCore.Services
                     var col = Col();
                     if (col == null) return false;
                     if (replace) col.Upsert(row);
+                    else if (col.FindById(row.Id) is { } held)
+                    {
+                        // A row this node wrote whose flush failed is still in the database but not in memory: the same claim
+                        // is flushed now, not inserted again (which would fail on the key and leave the height unsignable).
+                        if (!string.Equals(held.Hash, row.Hash, StringComparison.Ordinal)
+                            || !string.Equals(held.Claims?.LastOrDefault()?.Text, row.Claims?.LastOrDefault()?.Text, StringComparison.Ordinal))
+                            return false;
+                    }
                     else col.Insert(row.Id, row);
-                    return true;
+                    // On disk before anything is signed over it: a claim lost in a crash would let the height be signed again.
+                    return SigningRecord.Durable();
                 }
                 catch { return false; }
             }
@@ -354,6 +363,7 @@ namespace VerifiedXCore.Services
             }
             // Everything below makes a new signature.
             if (SigningRecord.Refusal(height) is { } notNow) { refusal = notNow; return null; }
+            if (RouteRefusal(block) is { } offTip) { refusal = offTip; return null; }
             if (VreeService.StandDownReason(height) is { } standDown) { refusal = standDown; return null; }
             if (MembershipChain.ActivationSigningRefusal(block) is { } activation) { refusal = activation; return null; }
 
@@ -409,6 +419,20 @@ namespace VerifiedXCore.Services
             else if (signed.Count > RetainHeights * 2)
                 Prune(signed, height);
             return SignStoredUnsafe(next, acc, out refusal);
+        }
+
+        /// <summary>
+        /// A new V2 attestation is made only for this node's committed tip (the publisher, after local acceptance) or a block
+        /// extending it (the judge): the restart floor bounds what a restored disk signed by the tip it syncs to, and a
+        /// signature at any other height would be outside that bound. Null when the block is one of the two.
+        /// </summary>
+        private static string? RouteRefusal(Block block)
+        {
+            var tip = Globals.LastBlock;
+            if (tip == null) return "this node has no tip";
+            if (block.Height == tip.Height && string.Equals(block.Hash, tip.Hash, StringComparison.Ordinal)) return null;
+            if (block.Height == tip.Height + 1 && string.Equals(block.PrevHash, tip.Hash, StringComparison.Ordinal)) return null;
+            return $"the block is neither this node's tip {tip.Height} nor on it";
         }
 
         /// <summary>The last claim's stored text and signature; the text is signed now, and the signature stored, when it has none.</summary>
