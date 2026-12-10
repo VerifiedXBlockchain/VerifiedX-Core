@@ -259,9 +259,13 @@ namespace VerifiedXCore.Services
                     return "no signing record at start; waiting to sync before the silence is counted";
                 var tip = Math.Max(height - 1, Globals.LastBlock?.Height ?? 0);
                 var through = tip > Globals.SigningRecordBlocks ? tip + Globals.SigningRecordBlocks : 0;
+                // Never narrower than a silence already stored: one with no epoch limit (an operator's) keeps none, and an
+                // earlier count keeps the later of the two epochs.
+                var counted = ChainEpochs.EpochAt(Globals.ChainEpochList, tip);
+                long? scope = row is { SilencedThrough: > 0 } prior ? (prior.CountedInEpoch is { } earlier ? Math.Max(earlier, counted) : null) : counted;
                 // One write sets the silence and ends the pending wait, so neither is ever without the other.
                 row = through > (row?.SilencedThrough ?? 0)
-                    ? SaveUnsafe(row, through, "no signing record at start", pendingNoRecord: false, ChainEpochs.EpochAt(Globals.ChainEpochList, tip))
+                    ? SaveUnsafe(row, through, "no signing record at start", pendingNoRecord: false, scope)
                     : SaveUnsafe(row, row?.SilencedThrough ?? 0, row?.Reason ?? "", pendingNoRecord: false, row?.CountedInEpoch);
                 if (row == null) return "the signing record cannot be written";
                 _noRecordAtStart = false;
@@ -360,9 +364,9 @@ namespace VerifiedXCore.Services
         /// The own-key alarm's silence (<see cref="OwnKeyAlarm"/>): nothing slashable through <paramref name="through"/> at
         /// heights of chain epoch <paramref name="epoch"/> or an earlier one, as the restart floor is limited to the epoch it
         /// was counted in. It is kept beside any other silence and never replaces it: an operator's or a missing record's
-        /// silence keeps its height, its reason and its epoch scope. Only raises: the alarm's silence is never shortened,
-        /// and while it is in force a later text's epoch is added to it. Nothing is written when a silence in force already
-        /// covers <paramref name="through"/> in that epoch, or while the missing-record wait is still to be counted (that
+        /// silence keeps its height, its reason and its epoch scope. Only raises: the alarm's saved height and epoch are never
+        /// lowered, even once the tip has passed them (a rollback can bring those heights back). Nothing is written when a
+        /// silence in force already covers <paramref name="through"/> in that epoch, or while the missing-record wait is still to be counted (that
         /// record is known to be incomplete, and its silence covers the whole window once counted). The operator's clear
         /// keeps <see cref="Silence"/>. The silence is held in this process before it is written and until a write covering
         /// it is on disk; while one is held nothing counts as already covered, so the next call writes it with its own.
@@ -373,16 +377,18 @@ namespace VerifiedXCore.Services
             {
                 var tip = Globals.LastBlock?.Height ?? -1;
                 _ = RecordRefusalUnsafe(tip + 1, textNamesEpoch: false);   // counts the missing-record wait once synced, as signing would
-                // Only a held silence still above the tip is carried, as only a stored one in force is.
-                var held = _alarmInProcess is { } h && h.Through > tip ? h : null;
+                // A silence held or stored is always carried, its height and epoch never lowered: a tip that passed it can be
+                // rolled back below it. Whether one is above the tip says only whether an alarm already waits for it.
+                var held = _alarmInProcess;
+                var heldInForce = held != null && held.Through > tip;
                 if (!TryRead(out var row))
                 {
                     HoldAlarmUnsafe(held, through, epoch, reason);
                     ErrorLogUtility.LogError($"SIGNING-RECORD: the own-key alarm's silence through height {through} could not be written (the record cannot be read); this process signs nothing slashable through it until it is written.", "SigningRecord.Extend");
-                    return new Extension(ExtendOutcome.Unwritable, -1, held != null);
+                    return new Extension(ExtendOutcome.Unwritable, -1, heldInForce);
                 }
                 var storedInForce = row != null && row.AlarmThrough > tip;
-                var inForce = storedInForce || held != null;
+                var inForce = storedInForce || heldInForce;
                 if (_noRecordAtStart || row?.PendingNoRecord == true) return new Extension(ExtendOutcome.RecordPending, row?.SilencedThrough ?? 0, inForce);
                 if (held == null)
                 {
@@ -397,8 +403,8 @@ namespace VerifiedXCore.Services
                 {
                     Id = 1, SilencedThrough = row?.SilencedThrough ?? 0, Reason = row?.Reason ?? "", SetAtUnix = row?.SetAtUnix ?? 0,
                     PendingNoRecord = false, CountedInEpoch = row?.CountedInEpoch,
-                    AlarmThrough = storedInForce ? Math.Max(row!.AlarmThrough, asked.Through) : asked.Through,
-                    AlarmEpoch = storedInForce ? Math.Max(row!.AlarmEpoch, asked.Epoch) : asked.Epoch,
+                    AlarmThrough = Math.Max(row?.AlarmThrough ?? 0, asked.Through),
+                    AlarmEpoch = Math.Max(row?.AlarmEpoch ?? 0, asked.Epoch),
                     AlarmReason = reason,
                 };
                 if (WriteUnsafe(next, next.AlarmThrough, reason) == null)

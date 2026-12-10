@@ -629,6 +629,90 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The alarm's silence is never lowered once the tip passes it: a text at h silences through h + 13; at tip h + 14 a
+        /// new text at h - 1 (silence through h + 12) keeps h + 13, so after a rollback to h + 12 height h + 13 is still
+        /// refused. The same holds for a silence held in this process because its write failed.
+        /// </summary>
+        [Fact]
+        public async Task AnOwnKeySilence_IsNeverLoweredAfterTheTipPassesIt_SoARollbackStillRefusesIt()
+        {
+            var realTip = Globals.LastBlock;
+            try
+            {
+                await StartTheChain(3);
+                await Advance(3);
+                var own = _members[0];
+                realTip = Globals.LastBlock;
+                VfxBlock TipAt(long height) => new() { Height = height, Hash = Hash(90 + (int)(height % 5)), PrevHash = Hash(89), Timestamp = realTip.Timestamp + 1 };
+
+                foreach (var failing in new[] { false, true })
+                {
+                    SignOwnKeyAs(own);
+                    Globals.LastBlock = realTip;
+                    if (failing) SigningRecord.BeforeWriteForTests = _ => throw new IOException("disk full");
+                    var h = Tip + 1;
+                    EvidenceWatcher.SawPolled(h, Att(own, Text(h, 7, 1_000)));
+                    Assert.Equal(h + SigningRecord.RestartFloorBlocks, SigningRecord.SilencedThrough());
+
+                    // The tip passes the silence; a new text one height lower asks only for h + 12.
+                    Globals.LastBlock = TipAt(h + SigningRecord.RestartFloorBlocks + 1);
+                    EvidenceWatcher.SawPolled(h - 1, Att(own, Text(h - 1, 8, 1_001)));
+                    Assert.Equal(h + SigningRecord.RestartFloorBlocks, SigningRecord.SilencedThrough());
+                    if (!failing) Assert.Equal(h + SigningRecord.RestartFloorBlocks, StoredSilence()!.AlarmThrough);
+
+                    // A rollback to h + 12: h + 13 is still refused.
+                    Globals.LastBlock = TipAt(h + SigningRecord.RestartFloorBlocks - 1);
+                    Assert.Contains("own-key alarm", SigningRecord.Refusal(h + SigningRecord.RestartFloorBlocks));
+                    Assert.Null(SigningRecord.Refusal(h + SigningRecord.RestartFloorBlocks + 1));
+                    SigningRecord.BeforeWriteForTests = null;
+                }
+            }
+            finally
+            {
+                SigningRecord.BeforeWriteForTests = null;
+                Globals.LastBlock = realTip;
+                ForgetOwnKey();
+            }
+        }
+
+        /// <summary>
+        /// The missing-record silence, counted after an operator's silence was set during the wait, keeps the operator's
+        /// scope (every chain epoch) as it lengthens it: counting never narrows a stored silence to one epoch.
+        /// </summary>
+        [Fact]
+        public async Task CountingTheMissingRecordSilence_NeverNarrowsAnOperatorsSilenceToOneEpoch()
+        {
+            var (priorWindow, priorSynced) = (Globals.SigningRecordBlocks, Globals.IsChainSynced);
+            try
+            {
+                await StartTheChain(3);
+                await Advance(3);
+                SignOwnKeyAs(_members[0]);
+                Globals.SigningRecordBlocks = 20;
+                WipedRecord();
+                Globals.IsChainSynced = false;
+                Assert.Equal(Tip + 5, SigningRecord.Silence(Tip + 5, "operator"));
+                Assert.Null(StoredSilence()!.CountedInEpoch);
+
+                Globals.IsChainSynced = true;
+                var countTip = Tip;
+                Assert.Contains("no signing record at start", SigningRecord.Refusal(countTip + 1));
+                var row = StoredSilence()!;
+                Assert.Equal((countTip + 20, (long?)null), (row.SilencedThrough, row.CountedInEpoch));
+                // A later chain epoch is still inside it.
+                Globals.ChainEpochList = ChainEpochs.Parse($"{countTip + 2}:1");
+                Assert.NotNull(SigningRecord.Refusal(countTip + 2));
+            }
+            finally
+            {
+                Globals.SigningRecordBlocks = priorWindow;
+                Globals.IsChainSynced = priorSynced;
+                Globals.ChainEpochList = _priorEpochs;
+                ForgetOwnKey();
+            }
+        }
+
         private static async Task<(HttpStatusCode Status, string Body)> SendOperator<TStartup>(string path, string from = "127.0.0.1", bool withToken = true) where TStartup : class
         {
             using var server = new TestServer(new WebHostBuilder().UseStartup<TStartup>());
