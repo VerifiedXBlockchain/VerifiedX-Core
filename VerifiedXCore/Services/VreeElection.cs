@@ -246,7 +246,8 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The candidates a probe found down at the tip: no answer, or an answer at another height. A member of a rung of this
+        /// The candidates a probe found down at the tip: no answer, an answer at another height, or one silenced past the tip
+        /// (it would sit seated and sign nothing, as a restarted node under its floor does). A member of a rung of this
         /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>).
         /// A candidate whose address was not probed is not found down.
         /// </summary>
@@ -257,7 +258,7 @@ namespace VerifiedXCore.Services
             foreach (var (address, ip, seated) in candidates)
             {
                 if (!byIp.TryGetValue(ip, out var reply)) continue;
-                if (reply.Height != tipHeight || (seated && !reply.Casting)) down.Add(address);
+                if (reply.Height != tipHeight || (seated && !reply.Casting) || reply.SilencedThrough > tipHeight) down.Add(address);
             }
             return down;
         }

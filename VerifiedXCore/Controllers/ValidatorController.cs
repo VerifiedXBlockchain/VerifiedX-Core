@@ -1650,6 +1650,10 @@ namespace VerifiedXCore.Controllers
                 IsBlockCaster = Globals.IsBlockCaster,
                 // SEAT-HEAL: casting right now (resumed, record current). Peers time a member's absence by this.
                 Casting = CasterSeatService.CastingNow,
+                // The height through which this node signs nothing slashable (a stored silence or the restart floor); 0 when
+                // none, long.MaxValue while unknown. Peers' absence timers allow a short one; an election counts a candidate
+                // silenced past the tip as down. Reported by every validator, caster or not.
+                SilencedThrough = SigningRecord.SilencedThroughReported(),
                 InBootstrap = Globals.IsBootstrapMode,
                 BootstrapState = BootstrapCoordinationService.State.ToString(),
                 StateTreiSynced = StateTreiStatusService.IsSynced(),
