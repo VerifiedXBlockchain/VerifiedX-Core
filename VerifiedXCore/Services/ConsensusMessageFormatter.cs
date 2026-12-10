@@ -47,6 +47,12 @@ namespace VerifiedXCore.Services
         /// <summary>The chain a signed message names: the network and the hash of its genesis block.</summary>
         public static string ChainId => $"{NetworkName}:{NormalizeHash(GenesisHash())}";
 
+        /// <summary>
+        /// The chain a V2 message for <paramref name="height"/> names: the network, its genesis and the chain epoch at that
+        /// height (<see cref="ChainEpochs"/>), so a signature made before a rollback is never evidence against one made after.
+        /// </summary>
+        public static string ChainIdAt(long height) => $"{ChainId}:{ChainEpochs.EpochAt(Globals.ChainEpochList, height)}";
+
         private static volatile string? _genesisHash;
 
         /// <summary>
@@ -65,6 +71,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>Tests that open another chain's database forget the genesis read from the previous one.</summary>
         internal static void ForgetGenesisForTests() => _genesisHash = null;
+
+        /// <summary>Tests that name a chain without a database.</summary>
+        internal static void UseGenesisForTests(string hash) => _genesisHash = hash;
 
         /// <summary>§12.2</summary>
         public static string FormatRequestBlockV1(long blockHeight, string casterAddress, string winnerAddress, long timestampUnix)
