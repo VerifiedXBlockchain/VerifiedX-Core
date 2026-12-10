@@ -137,6 +137,33 @@ namespace VerifiedXCore.Tests
             Assert.Null(ValidatorBond.SlashedRefusal(_members[0].Address, Tip + 1));
         }
 
+        /// <summary>
+        /// The rows a burn writes are the ones ValidatorBond.FundedBefore reads: a burned validator holds the validator balance
+        /// as its block's parent left it (what a re-key or vault creation in that block is judged against at validation and at
+        /// apply), and from the next block it does not. Below the gate the balance is read as it is.
+        /// </summary>
+        [Fact]
+        public async Task ABurnedValidator_IsFundedAsItsBlocksParentLeftIt()
+        {
+            await StartTheChain(4);
+            await Advance(3);
+            var culprit = _members[^1];
+            SetBalance(culprit, 7_500M);
+            var gate = Tip;
+            Globals.SlashBurnHeight = gate;
+            var asValidator = new[] { new VerifiedXCore.Bitcoin.Models.VBTCValidator { ValidatorAddress = culprit.Address } };
+            Assert.Single(ValidatorBond.FundedBefore(asValidator, Tip + 1));
+
+            Assert.True(await Take(Next(Offence(Signers[1], culprit, gate))));
+            Assert.Equal(5_000M, SlashingEvidence.BurnedInBlock(culprit.Address, Tip));
+            Assert.Equal(2_500M, Balance(culprit));
+            Assert.Empty(VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.FundedOnly(asValidator));
+            Assert.Single(ValidatorBond.FundedBefore(asValidator, Tip));                 // the burn's own block, as its parent left it
+            Assert.Empty(ValidatorBond.FundedBefore(asValidator, Tip + 1));              // the next block
+            Globals.SlashBurnHeight = long.MaxValue;
+            Assert.Empty(ValidatorBond.FundedBefore(asValidator, Tip));                  // below the gate: the balance now
+        }
+
         /// <summary>The gate is read from each offence's own message height and kind: an election offence burns only from its own gate.</summary>
         [Fact]
         public void WhetherAnOffenceBurns_IsReadFromItsMessageHeightAndKind()

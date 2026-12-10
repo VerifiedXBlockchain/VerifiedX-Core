@@ -129,6 +129,13 @@ namespace VerifiedXCore.Services
             : Rows(db).Find(x => x.Address == address).Where(r => string.Equals(r.Address, address, StringComparison.Ordinal))
                 .OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
 
+        /// <summary>
+        /// The VFX that evidence recorded by the block at <paramref name="height"/> burned from <paramref name="address"/>, its
+        /// debit landed: what the block's parent left on the balance beyond what it holds now. Zero for a block not yet applied.
+        /// </summary>
+        public static decimal BurnedInBlock(string? address, long height, LiteDatabase? db = null) =>
+            RowsFor(address, db).Where(r => r.RecordedAtHeight == height && !r.DebitPending).Sum(r => r.Burned);
+
         /// <summary>Every recorded evidence, for the read route.</summary>
         public static List<ValidatorEvidenceRow> AllRows(LiteDatabase? db = null) =>
             (db == null && Db == null) ? new List<ValidatorEvidenceRow>() : Rows(db).FindAll().OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
