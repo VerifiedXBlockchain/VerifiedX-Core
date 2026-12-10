@@ -516,8 +516,11 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Validates that <paramref name="candidate"/> correctly extends <paramref name="prev"/>:
         /// seq/prevHash chain, advancing effective height, correct RecordHash, and majority
-        /// signatures from prev's caster set (skipped for genesis, which is deterministic).
-        /// Pure — used by TryAppend, the signing endpoint, and chain verification.
+        /// signatures from prev's caster set (skipped for genesis, which is deterministic). From
+        /// Globals.SlashBurnHeight it seats no address slashed before the height it is judged at, and a signer so slashed counts
+        /// for nothing toward the majority, which stays that of the whole previous set: read from the bond rows' slash heights
+        /// (<see cref="JudgedAt"/>: the carrying block's, for a record a block carries).
+        /// Pure otherwise — used by TryAppend, the signing endpoint, and chain verification.
         /// </summary>
         /// <param name="termEnded">The election record that ends the candidate's committee's term is in hand, validated as
         /// the candidate's own successor (membership sync carried both): the term limit's handover window no longer
@@ -576,6 +579,8 @@ namespace VerifiedXCore.Services
             if (candidate.RecordSeq != prev.RecordSeq + 1) { reason = $"seq {candidate.RecordSeq} != {prev.RecordSeq + 1}"; return false; }
             if (!string.Equals(candidate.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase))
             { reason = "prevRecordHash mismatch"; return false; }
+            var judgedAt = JudgedAt(candidate, atHeight);
+            if (SeatsSlashedRefusal(prev, candidate, judgedAt) is { } seatsSlashed) { reason = seatsSlashed; return false; }
             // An election replaces a committee that is dead now, even if a rotation it had signed was still to take effect.
             if (VreeElection.IsElectionRecord(candidate))
                 return VreeElection.ValidateElection(prev, candidate, out reason, bySeq);
@@ -595,7 +600,7 @@ namespace VerifiedXCore.Services
             // BOOTSTRAP-RESET: a seed-majority-signed supersession — different signer rule, and
             // only acceptable while OUR tip is provably stale (see ValidateBootstrapReset).
             if (string.Equals(candidate.ChangeType, BootstrapResetChangeType, StringComparison.Ordinal))
-                return ValidateBootstrapReset(candidate, TipAgeSeconds(), out reason);
+                return ValidateBootstrapReset(candidate, TipAgeSeconds(), out reason, judgedAt);
 
             if (VreeElection.IsHoldRecord(candidate) && VreeElection.HoldShapeRefusal(prev, candidate) is { } notAHold)
             { reason = notAHold; return false; }
@@ -603,7 +608,10 @@ namespace VerifiedXCore.Services
             { reason = termOver; return false; }
 
             var prevSet = prev.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+            // The majority is of the whole previous set; from the burn height a member slashed before the height the record is
+            // judged at signs for nothing (as a certificate ignores it and keeps its count).
             var need = prevSet.Count / 2 + 1;
+            var slashedSigners = ValidatorBond.SlashedAmong(prevSet, judgedAt);
             var payload = CanonicalPayload(candidate);
             var validSigners = new HashSet<string>(StringComparer.Ordinal);
             if (RepeatedSignerRefusal(candidate) is { } repeated) { reason = repeated; return false; }
@@ -611,7 +619,7 @@ namespace VerifiedXCore.Services
             foreach (var sig in candidate.Signatures ?? new List<RecordSignature>())
             {
                 if (string.IsNullOrEmpty(sig.SignerAddress) || string.IsNullOrEmpty(sig.Signature)) continue;
-                if (!prevSet.Contains(sig.SignerAddress)) continue;
+                if (!prevSet.Contains(sig.SignerAddress) || slashedSigners.Contains(sig.SignerAddress)) continue;
                 if (validSigners.Contains(sig.SignerAddress) || !triedSigners.Add((sig.SignerAddress, sig.Signature))) continue;
                 if (!SignatureService.VerifySignature(sig.SignerAddress, payload, sig.Signature)) continue;
                 validSigners.Add(sig.SignerAddress);
@@ -620,6 +628,30 @@ namespace VerifiedXCore.Services
             { reason = $"signatures {validSigners.Count}/{need} from previous set"; return false; }
 
             return true;
+        }
+
+        /// <summary>
+        /// The height a record's seats and signatures are judged at for slashes: a record a block carries (the block's parent
+        /// at <paramref name="atHeight"/>) is judged at that block, the first whose committee it can govern, never at its
+        /// effective height alone, which is only the earliest a block may carry it (a run may be carried up to
+        /// MembershipChain.CarryWindowBlocks later). A record no block carries here (gossip, the signing endpoint, the
+        /// store's own chain) is judged at its effective height, so a slash made later never changes how it was judged.
+        /// </summary>
+        internal static long JudgedAt(CasterMembershipRecord candidate, long? atHeight) =>
+            atHeight is long parent ? Math.Max(candidate.EffectiveFromHeight, parent + 1) : candidate.EffectiveFromHeight;
+
+        /// <summary>
+        /// Why <paramref name="candidate"/> seats an address slashed by a block below <paramref name="judgedAt"/> (see
+        /// <see cref="JudgedAt"/>), or null: from Globals.SlashBurnHeight no record puts a slashed address on a committee (one it
+        /// does not remove is already there, and is removed by a demotion). Read from the slash heights on the bond rows, so
+        /// the block that carries it and a node checking that block later agree. Elections and seed resets included.
+        /// </summary>
+        internal static string? SeatsSlashedRefusal(CasterMembershipRecord prev, CasterMembershipRecord candidate, long judgedAt)
+        {
+            var before = (prev.Casters ?? new List<CasterInfo>()).Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+            var seated = (candidate.Casters ?? new List<CasterInfo>()).Select(c => c.Address).Where(a => !string.IsNullOrEmpty(a) && !before.Contains(a));
+            var slashed = ValidatorBond.SlashedAmong(seated, judgedAt);
+            return slashed.Count == 0 ? null : $"seats {string.Join(", ", slashed.OrderBy(a => a, StringComparer.Ordinal))}, slashed before block {judgedAt}";
         }
 
         /// <summary>The most entries one signer may have on a record. A proposer puts each signer on once.</summary>
@@ -689,7 +721,10 @@ namespace VerifiedXCore.Services
         /// The proposer-side survey (NetworkStallSurvey) decides whether to ATTEMPT one; this decides
         /// whether to ACCEPT one.
         /// </summary>
-        public static bool ValidateBootstrapReset(CasterMembershipRecord candidate, long tipAgeSeconds, out string reason)
+        /// <param name="judgedAt">The height slashes are read at (<see cref="JudgedAt"/>; the record's effective height when
+        /// null): from Globals.SlashBurnHeight a seed slashed below it signs for nothing, while two seed signatures are still
+        /// needed. Whether the reset seats a slashed seed is the caller's (<see cref="SeatsSlashedRefusal"/>), with the record before it.</param>
+        public static bool ValidateBootstrapReset(CasterMembershipRecord candidate, long tipAgeSeconds, out string reason, long? judgedAt = null)
         {
             reason = "";
             if (tipAgeSeconds < BootstrapResetMinStallSeconds)
@@ -718,11 +753,12 @@ namespace VerifiedXCore.Services
             var payload = CanonicalPayload(candidate);
             var seedSigners = new HashSet<string>(StringComparer.Ordinal);
             if (RepeatedSignerRefusal(candidate) is { } repeated) { reason = repeated; return false; }
+            var slashedSeeds = ValidatorBond.SlashedAmong(candidate.Signatures?.Select(sig => sig?.SignerAddress ?? ""), judgedAt ?? candidate.EffectiveFromHeight);
             var triedSigners = new HashSet<(string, string)>(); // an entry repeated, or a signer already counted, changes nothing: not verified again
             foreach (var sig in candidate.Signatures ?? new List<RecordSignature>())
             {
                 if (string.IsNullOrEmpty(sig.SignerAddress) || string.IsNullOrEmpty(sig.Signature)) continue;
-                if (!Globals.BootstrapCasterAddresses.Contains(sig.SignerAddress)) continue;
+                if (!Globals.BootstrapCasterAddresses.Contains(sig.SignerAddress) || slashedSeeds.Contains(sig.SignerAddress)) continue;
                 if (seedSigners.Contains(sig.SignerAddress) || !triedSigners.Add((sig.SignerAddress, sig.Signature))) continue;
                 if (!SignatureService.VerifySignature(sig.SignerAddress, payload, sig.Signature)) continue;
                 seedSigners.Add(sig.SignerAddress);

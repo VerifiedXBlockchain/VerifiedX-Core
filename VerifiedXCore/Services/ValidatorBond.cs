@@ -39,6 +39,12 @@ namespace VerifiedXCore.Services
         /// aged there must still read as aged there once the row has moved on.
         /// </summary>
         public List<BondSpan> ClosedSpans { get; set; } = new();
+        /// <summary>
+        /// The block whose evidence burned this bond and ejected the address for good (from Globals.SlashBurnHeight); null
+        /// while it has not. The bond then holds nothing (<see cref="ValidatorBond.Holds"/>), and the address does not
+        /// register, send a heartbeat, sit on a committee, elect or take part in a vault's funds from the next block.
+        /// </summary>
+        public long? SlashedAtHeight { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -147,9 +153,80 @@ namespace VerifiedXCore.Services
         /// <summary>The first block at which an exited validator's stake is free again; 0 while it has not exited.</summary>
         public static long UnlockHeight(ValidatorBondRow row) => row.ExitHeight == 0 ? 0 : row.ExitHeight + ExitWaitBlocks;
 
-        /// <summary>Whether the bond holds the stake for a transaction mined at <paramref name="height"/>.</summary>
+        /// <summary>
+        /// Whether the bond holds the stake for a transaction mined at <paramref name="height"/>. A bond slashed by a block
+        /// below the height holds nothing: its stake was burned.
+        /// </summary>
         public static bool Holds(ValidatorBondRow? row, long height) =>
-            row != null && !row.Released && (row.ExitHeight == 0 || height < row.ExitHeight + ExitWaitBlocks);
+            row != null && !row.Released && !SlashedBefore(row, height) && (row.ExitHeight == 0 || height < row.ExitHeight + ExitWaitBlocks);
+
+        // ── Ejection ────────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>Whether evidence mined at <paramref name="height"/> burns and ejects, and ejections are read there.</summary>
+        public static bool BurnActive(long height) => height >= Globals.SlashBurnHeight;
+
+        /// <summary>Whether the bond was slashed by a block below <paramref name="height"/>: as of the parent of a block at that height.</summary>
+        public static bool SlashedBefore(ValidatorBondRow? row, long height) => row?.SlashedAtHeight is long s && s < height;
+
+        /// <summary>
+        /// Whether its exit was recorded by a block below <paramref name="height"/>. A bond released at the start (it never held
+        /// a stake) is not an exit: nothing the address did ended a role.
+        /// </summary>
+        public static bool ExitedBefore(ValidatorBondRow? row, long height) =>
+            row != null && !row.Released && row.ExitHeight != 0 && row.ExitHeight < height;
+
+        /// <summary>
+        /// Whether <paramref name="address"/> was slashed as of the parent of a block at <paramref name="height"/>; never below
+        /// Globals.SlashBurnHeight. The same answer on any tip at or above that parent: the slash height stays on the row.
+        /// </summary>
+        public static bool SlashedBefore(string? address, long height, LiteDatabase? db = null) =>
+            BurnActive(height) && SlashedBefore(Row(address, db), height);
+
+        /// <summary>The addresses of <paramref name="addresses"/> slashed as of the parent of a block at <paramref name="height"/>.</summary>
+        public static HashSet<string> SlashedAmong(IEnumerable<string>? addresses, long height, LiteDatabase? db = null) =>
+            !BurnActive(height) || addresses == null ? new HashSet<string>(StringComparer.Ordinal)
+            : addresses.Where(a => SlashedBefore(Row(a, db), height)).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The addresses of <paramref name="addresses"/> slashed, or whose exit was recorded, as of the parent of a block at
+        /// <paramref name="height"/>; none below Globals.SlashBurnHeight. A committee member so read has ended its role: it is
+        /// removed with no grace, counts as unreachable for an election, and stops casting itself.
+        /// </summary>
+        public static HashSet<string> DepartedAmong(IEnumerable<string>? addresses, long height, LiteDatabase? db = null) =>
+            !BurnActive(height) || addresses == null ? new HashSet<string>(StringComparer.Ordinal)
+            : addresses.Where(a => Row(a, db) is { } row && (SlashedBefore(row, height) || ExitedBefore(row, height))).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>Why a registration or heartbeat mined at <paramref name="height"/> is refused because its sender was slashed, or null.</summary>
+        public static string? SlashedRefusal(string? address, long height) =>
+            SlashedBefore(address, height) ? $"{address} was slashed at block {Row(address)!.SlashedAtHeight}: it can never be a validator again." : null;
+
+        /// <summary>The stake the bond of <paramref name="address"/> holds for a block at <paramref name="height"/>: what a burn there takes at most.</summary>
+        internal static decimal StakeHeldAt(string address, long height, LiteDatabase? db) => Holds(Row(address, db), height) ? Stake : 0M;
+
+        /// <summary>
+        /// The burn's write to the bond (<see cref="SlashingEvidence"/>): the row is slashed at <paramref name="height"/>, for
+        /// good. Part of the evidence's one write; returns the row's height stamp before it, which an incomplete burn puts back.
+        /// </summary>
+        internal static long MarkSlashed(string address, long height, LiteDatabase? db)
+        {
+            var row = Row(address, db) ?? throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is gone at its burn in block {height}");
+            if (row.SlashedAtHeight != null) throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} is already slashed at block {row.SlashedAtHeight}");
+            var prior = row.LastModifiedHeight;
+            row.SlashedAtHeight = height;
+            Save(row, db);
+            if (Row(address, db)?.SlashedAtHeight != height) throw new VerifiedXCore.Data.NodeStateFaultException($"the bond of {address} was not marked slashed");
+            return prior;
+        }
+
+        /// <summary>A burn that did not complete: the mark it wrote is taken off again (its row's earlier height stamp put back).</summary>
+        internal static void UnmarkSlashed(string address, long height, long priorModifiedHeight, LiteDatabase? db)
+        {
+            var row = Row(address, db);
+            if (row == null || row.SlashedAtHeight != height) return;
+            row.SlashedAtHeight = null;
+            row.LastModifiedHeight = priorModifiedHeight;
+            Rows(db).Upsert(row);
+        }
 
         /// <summary>
         /// Whether the bond held the stake at block <paramref name="height"/>, read from its row on a tip at or above it: the
@@ -270,12 +347,14 @@ namespace VerifiedXCore.Services
                         Save(row, db);
                         return;
                     }
-                    // A new bond (or one after a full exit, which keeps the spans the old bond held).
+                    // A new bond (or one after a full exit, which keeps the spans the old bond held, and a slash for good: a
+                    // registration judged before the block's own evidence slashed it does not lift it).
                     var fresh = new ValidatorBondRow { Address = tx.FromAddress, BondedAtHeight = height };
                     if (row != null)
                     {
                         CloseSpan(row);
                         fresh.ClosedSpans = row.ClosedSpans;
+                        fresh.SlashedAtHeight = row.SlashedAtHeight;
                     }
                     Save(fresh, db);
                     return;
@@ -414,10 +493,14 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static List<VBTCValidator> SeatsOnly(List<VBTCValidator> validators, long height)
         {
-            if (height < Globals.SeatRolesHeight) return validators;
+            if (height < Globals.SeatRolesHeight) return WithoutSlashed(validators, height);
             var seats = new HashSet<string>(ValidatorSeats.SetInForceAt(height)?.Members ?? new List<string>(), StringComparer.Ordinal);
-            return validators.Where(v => v.IsS3C || seats.Contains(v.ValidatorAddress ?? "")).ToList();
+            return WithoutSlashed(validators.Where(v => v.IsS3C || seats.Contains(v.ValidatorAddress ?? "")).ToList(), height);
         }
+
+        /// <summary>From Globals.SlashBurnHeight a slashed address takes part in no key ceremony, from the block after its slash.</summary>
+        private static List<VBTCValidator> WithoutSlashed(List<VBTCValidator> validators, long height) =>
+            BurnActive(height) ? validators.Where(v => !SlashedBefore(Row(v.ValidatorAddress), height)).ToList() : validators;
 
         /// <summary>
         /// <see cref="CeremonyEligible"/> with an exit mined in the block at <paramref name="height"/> itself not counted
@@ -498,8 +581,10 @@ namespace VerifiedXCore.Services
                 CountsForKeyCeremoniesNow = IsAged(address, next),
                 // The same age: it is in the signer set taken at the first epoch start at or after this height (while active).
                 CountsForReportSignersFromHeight = row == null || row.ExitHeight != 0 || row.FundedSinceHeight == 0 ? (long?)null : row.FundedSinceHeight + CeremonyAgeBlocks,
+                SlashedAtHeight = row?.SlashedAtHeight,
                 Note = !Active(next) ? "The validator bond is not in force yet."
                     : row == null ? "This address has no validator bond."
+                    : row.SlashedAtHeight != null ? $"Slashed at block {row.SlashedAtHeight}: its stake was burned and the address is ejected for good."
                     : row.ExitHeight != 0 && held ? $"Exited: the stake unlocks at block {UnlockHeight(row)}."
                     : row.ExitHeight != 0 ? "Exited and unlocked."
                     : row.FundedSinceHeight == 0 ? $"Bonded, but not yet seen holding {Stake} VFX: it counts for nothing until it does."

@@ -362,6 +362,7 @@ namespace VerifiedXCore.Tests
             Globals.EvidenceRecordHeight = 9_200_000L;
             Globals.SlashBurnHeight = 9_150_000L;
             Globals.ElectionSlashBurnHeight = 9_000_000L;
+            Globals.MembershipChainHeight = 8_000_000L;
             Globals.ApplyNetworkHeights();
 
             Assert.Equal(9_100_000L, Globals.ReleaseProofHeight);
@@ -370,8 +371,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The release proof can be left off while the V2 text ships (the fallback), and the election burn later than the
-        /// attestation burn: the order rules only raise a height, never pull one down to its predecessor.
+        /// The release proof may come after the V2 text, and the election burn later than the attestation burn: the order
+        /// rules only raise a height, never pull one down to its predecessor.
         /// </summary>
         [Fact]
         public void TheSlashingGates_MayBeLaterThanWhatTheyFollow()
@@ -379,15 +380,56 @@ namespace VerifiedXCore.Tests
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
             Globals.SlashableMessageV2Height = 9_000_000L;
-            Globals.ReleaseProofHeight = long.MaxValue;
+            Globals.ReleaseProofHeight = 9_010_000L;
             Globals.EvidenceRecordHeight = 9_000_000L;
             Globals.SlashBurnHeight = 9_020_000L;
             Globals.ElectionSlashBurnHeight = long.MaxValue;
+            Globals.MembershipChainHeight = 8_000_000L;
             Globals.ApplyNetworkHeights();
 
-            Assert.Equal(long.MaxValue, Globals.ReleaseProofHeight);
+            Assert.Equal(9_010_000L, Globals.ReleaseProofHeight);
             Assert.Equal(9_020_000L, Globals.SlashBurnHeight);
             Assert.Equal(long.MaxValue, Globals.ElectionSlashBurnHeight);
+        }
+
+        /// <summary>
+        /// Nothing burns before the release proof judges released re-signs, nor at or below the block that starts the
+        /// membership chain, whose records the burn's seat and signer checks read: a burn set earlier is raised to the later
+        /// of the two (the block after the chain's start), and an unset proof or chain leaves the burn unset, on any network.
+        /// </summary>
+        [Fact]
+        public void TheBurn_IsNeverBeforeTheReleaseProof_NorAtOrBelowTheMembershipChainsStart()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SlashableMessageV2Height = 9_000_000L;
+            Globals.EvidenceRecordHeight = 9_000_000L;
+
+            Globals.ReleaseProofHeight = 9_050_000L;
+            Globals.MembershipChainHeight = 9_040_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ElectionSlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_050_000L, Globals.SlashBurnHeight);
+            Assert.Equal(9_050_000L, Globals.ElectionSlashBurnHeight);
+
+            Globals.ReleaseProofHeight = 9_010_000L;
+            Globals.MembershipChainHeight = 9_060_000L;
+            Globals.SlashBurnHeight = 9_060_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_060_001L, Globals.SlashBurnHeight);
+
+            Globals.ReleaseProofHeight = long.MaxValue;
+            Globals.MembershipChainHeight = 9_000_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.SlashBurnHeight);
+
+            Globals.ReleaseProofHeight = 9_010_000L;
+            Globals.MembershipChainHeight = long.MaxValue;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.SlashBurnHeight);   // no overflow past the unset chain
         }
 
         /// <summary>

@@ -768,7 +768,9 @@ namespace VerifiedXCore.Services
                 // rebuild held the lock and did not finish)
                 if (BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning
                     || SnapshotRestoreUtility.StateDestroyedByFailedRestore
-                    || VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks())
+                    || VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks()
+                    // Nor while a burn a stop cut off owes its debit and cannot be completed (no block is applied here now).
+                    || SlashingEvidence.HoldsBlocks())
                 {
                     return false;
                 }

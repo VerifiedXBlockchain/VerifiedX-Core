@@ -3484,6 +3484,10 @@ namespace VerifiedXCore.Services
                         if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerInWait)
                             return (txResult, registerInWait);
 
+                        // From the burn height a slashed address is ejected for good: no registration or heartbeat starts it again.
+                        if (ValidatorBond.SlashedRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } registerSlashed)
+                            return (txResult, registerSlashed);
+
                         if (txRequest.Fee != 0M)
                             return (txResult, "Validator registration must be a free transaction (Fee = 0).");
                         
@@ -3624,6 +3628,10 @@ namespace VerifiedXCore.Services
 
                         if (ValidatorBond.InExitWaitRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatInWait)
                             return (txResult, heartbeatInWait);
+
+                        // From the burn height a slashed address is ejected for good: no registration or heartbeat starts it again.
+                        if (ValidatorBond.SlashedRefusal(validatorAddress, blockHeight ?? (Globals.LastBlock.Height + 1)) is { } heartbeatSlashed)
+                            return (txResult, heartbeatSlashed);
 
                         if (txRequest.Fee != 0M)
                             return (txResult, "Validator heartbeat must be a free transaction (Fee = 0).");
@@ -4383,7 +4391,7 @@ namespace VerifiedXCore.Services
                         if (poolGateHeight >= Globals.BridgeIntraBlockGuardHeight)
                         {
                             var (shapeOk, shapeReason) = BridgeTxRules.CheckPoolUnlockShape(txRequest.FromAddress, vfxDestAddr, totalAmount.Value, totalAmountSats.Value,
-                                BridgeCasterConsensus.GetCommitteeForHeight(poolGateHeight));
+                                BridgeCasterConsensus.CountingCommitteeForHeight(poolGateHeight));
                             if (!shapeOk) return (txResult, shapeReason);
                         }
 
@@ -4550,7 +4558,7 @@ namespace VerifiedXCore.Services
                         // Submitter tightening (gated by BridgeIntraBlockGuardHeight): only the handler caster.
                         if (exitGateHeight >= Globals.BridgeIntraBlockGuardHeight)
                         {
-                            var (subOk, subReason) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.GetCommitteeForHeight(exitGateHeight));
+                            var (subOk, subReason) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(exitGateHeight));
                             if (!subOk) return (txResult, subReason);
                         }
 
@@ -4690,7 +4698,7 @@ namespace VerifiedXCore.Services
                     var closeGateHeight = blockHeight ?? (Globals.LastBlock.Height + 1);
                     if (closeGateHeight >= Globals.BridgeIntraBlockGuardHeight)
                     {
-                        var (subOk, subReason) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.GetCommitteeForHeight(closeGateHeight));
+                        var (subOk, subReason) = BridgeTxRules.CheckSubmitter(txRequest.FromAddress, BridgeCasterConsensus.CountingCommitteeForHeight(closeGateHeight));
                         if (!subOk) return (txResult, subReason);
 
                         if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE)

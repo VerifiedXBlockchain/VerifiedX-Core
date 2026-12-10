@@ -881,9 +881,9 @@ namespace VerifiedXCore.Data
                             VerifiedXCore.Bitcoin.Attestation.BtcSignerAttendance.OnHeartbeat(tx, block.Height);
                         }
 
-                        // Evidence of a validator's conflicting signatures: recorded, nothing else (TM-S3).
+                        // Evidence of a validator's conflicting signatures: recorded (TM-S3), and from the burn height burned and ejected.
                         if (tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE)
-                            VerifiedXCore.Services.SlashingEvidence.OnTransactionApplied(tx, block.Height);
+                            VerifiedXCore.Services.SlashingEvidence.OnTransactionApplied(tx, block.Height, stateRoot: block.StateRoot);
 
                         if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
                         {

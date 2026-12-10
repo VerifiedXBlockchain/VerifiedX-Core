@@ -73,9 +73,17 @@ namespace VerifiedXCore.Utilities
 
         internal static void ClearCacheForTests() => _eligibleCache = null;
 
-        /// <summary>Null when <paramref name="address"/> may produce at <paramref name="height"/>, else <see cref="IneligibleReason"/>. Below the height everyone may.</summary>
+        /// <summary>Why an address slashed by a block below the one it would produce may not produce it (Globals.SlashBurnHeight).</summary>
+        public const string SlashedReason = "slashed";
+
+        /// <summary>
+        /// Null when <paramref name="address"/> may produce at <paramref name="height"/>, else <see cref="IneligibleReason"/>. Below
+        /// the height everyone may. From Globals.SlashBurnHeight an address slashed by a block below the height never may
+        /// (<see cref="SlashedReason"/>), in any epoch: the proofs this node makes and those it accepts are both judged here.
+        /// </summary>
         public static string? Ineligibility(string? address, long height)
         {
+            if (VerifiedXCore.Services.ValidatorBond.SlashedBefore(address, height)) return SlashedReason;
             if (!Active(height))
                 return null;
             if (string.IsNullOrEmpty(address))

@@ -110,6 +110,49 @@ namespace VerifiedXCore.Tests
             Assert.True(BridgeCasterConsensus.RequiredVotesFor(committee) <= Casters);
         }
 
+        /// <summary>
+        /// From the burn height a caster slashed by a block below the one judged counts for nothing on the bridge: its vote is
+        /// not counted while the votes required stay the whole committee's, it submits no bridge transaction, and it is not of
+        /// the committee an exit elects, verifies or leads. In the block that slashed it, and below the gate, it counts as before.
+        /// </summary>
+        [Fact]
+        public void ASlashedCaster_CountsForNothingOnTheBridge_AndTheRequiredVotesStay()
+        {
+            var priorBurn = Globals.SlashBurnHeight;
+            try
+            {
+                var committee = BridgeCasterConsensus.GetCommitteeForHeight(Height);
+                var required = BridgeCasterConsensus.RequiredVotesFor(committee);
+                var slashed = _casters[0].Address;
+                DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
+                    .Upsert(new ValidatorBondRow { Address = slashed, BondedAtHeight = 1, SlashedAtHeight = Height - 1 });
+                var bound = Enumerable.Range(0, required).Select(i => BoundVote(i)).ToList();
+                var legacy = Enumerable.Range(0, required).Select(i => LegacyVote(i)).ToList();
+
+                Globals.SlashBurnHeight = long.MaxValue;
+                Assert.True(Bound(bound, admission: false).Ok);
+                Assert.True(Legacy(legacy, admission: false).Ok);
+                Assert.True(BridgeTxRules.CheckSubmitter(slashed, BridgeCasterConsensus.CountingCommitteeForHeight(Height)).Ok);
+
+                Globals.SlashBurnHeight = Height - 10;
+                Assert.Contains($"{required - 1}/{required}", Bound(bound, admission: false).Reason);
+                Assert.Contains($"{required - 1}/{required}", Legacy(legacy, admission: false).Reason);
+                Assert.True(BridgeCasterConsensus.VerifyBoundVotes(bound, Burn, "POOL_EXIT", Sats, Destination, Height - 1).Ok);   // the block that slashed it
+                var counting = BridgeCasterConsensus.CountingCommitteeForHeight(Height);
+                Assert.DoesNotContain(slashed, counting);
+                Assert.Equal(committee.Count - 1, counting.Count);
+                Assert.Equal((false, BridgeTxRules.SubmitterNotInCommitteeReason), BridgeTxRules.CheckSubmitter(slashed, counting));
+                Assert.True(BridgeTxRules.CheckSubmitter(_casters[1].Address, counting).Ok);
+                Assert.DoesNotContain(slashed, BurnExitConsensusService.ExitCommittee());                  // the next block's: Height
+                Assert.Equal(required, BurnExitConsensusService.RequiredCasterSignatures);
+
+                // With one more honest vote the required count is met without it.
+                if (required < Casters)
+                    Assert.True(Bound(Enumerable.Range(0, required + 1).Select(i => BoundVote(i)).ToList(), admission: false).Ok);
+            }
+            finally { Globals.SlashBurnHeight = priorBurn; }
+        }
+
         [Fact]
         public void OneVoteACaster_IsAcceptedAtAdmissionAndInABlock()
         {

@@ -511,6 +511,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 ? new HashSet<string>(VerifiedXCore.Services.ValidatorSeats.SetInForceAt(judgedAt!.Value)?.Members ?? new List<string>(), StringComparer.Ordinal)
                 : new HashSet<string>(activeAtPreviousBlock().Where(v => v != null && v.IsActive && v.IsS3C == feature.IsS3C && !string.IsNullOrEmpty(v.ValidatorAddress))
                     .Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+            // From the burn height a slashed address takes no part in a ceremony from the block after its slash: the re-key an
+            // ejection causes must not hand it a new share.
+            if (judgedAt.HasValue) eligible.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(eligible, judgedAt.Value));
             var notEligible = canonical.FirstOrDefault(p => !eligible.Contains(p));
             if (notEligible != null)
                 return $"vBTC V2 contract key ceremony participant {notEligible} is not an eligible validator.";

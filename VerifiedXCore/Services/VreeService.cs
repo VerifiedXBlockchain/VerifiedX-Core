@@ -218,11 +218,24 @@ namespace VerifiedXCore.Services
             var probed = known.Select(k => k.Ip).ToHashSet(StringComparer.Ordinal);
             known.AddRange(candidates.Where(c => c.Ip.Length > 0 && probed.Add(c.Ip)).Select(c => new NetworkStallSurvey.Node { Ip = c.Ip, Address = c.Address }));
             var replies = await NetworkStallSurvey.CollectAsync(known, HttpTimeoutSeconds);
-            var unreachable = committee == null
-                || VreeElection.CommitteeUnreachable(known, replies, view.TipHeight, ConsensusQuorum.Required(committee.Casters.Count));
+            var unreachable = CommitteeUnreachableAt(committee, known, replies, view.TipHeight);
             await VerifyClaimsAsync(view, replies);
-            _survey = new Survey(view.TipHash, TimeUtil.GetTime(), unreachable, VreeElection.DownAmong(candidates, replies, view.TipHeight));
+            // From the burn height a candidate slashed as of the next block is passed over as one found down: no record seats it.
+            var down = VreeElection.DownAmong(candidates, replies, view.TipHeight);
+            down.UnionWith(ValidatorBond.SlashedAmong(candidates.Select(c => c.Address), view.TipHeight + 1));
+            _survey = new Survey(view.TipHash, TimeUtil.GetTime(), unreachable, down);
         }
+
+        /// <summary>
+        /// Rule 3 from one sweep at <paramref name="tipHeight"/>: no record, or fewer than the record's quorum of its members
+        /// answering, casting and at the tip. A member slashed or exited as of the block after the tip (from
+        /// Globals.SlashBurnHeight) has ended its role and counts as unreachable whatever it answers; the quorum stays the
+        /// whole record's.
+        /// </summary>
+        internal static bool CommitteeUnreachableAt(CasterMembershipRecord? committee, IEnumerable<NetworkStallSurvey.Node> known, IEnumerable<NetworkStallSurvey.Reply> replies, long tipHeight) =>
+            committee == null
+            || VreeElection.CommitteeUnreachable(known, replies, tipHeight, ConsensusQuorum.Required(committee.Casters.Count),
+                ValidatorBond.DepartedAmong(committee.Casters.Select(c => c.Address), tipHeight + 1));
 
         /// <summary>
         /// The candidates a rung open by now could seat: the first five of the ranking and five more for each rung up to one
@@ -316,6 +329,9 @@ namespace VerifiedXCore.Services
             var record = view.Build(rung, replaced);
             if (record.Casters.Count < CasterMembershipStore.MinCommitteeSize)
                 return new VreeSignatureAnswer { SignerAddress = self, Refusal = "the rung has too few members" };
+            // A rung no block can carry is not signed: it would hold this elector's one signature for the rung.
+            if (CasterMembershipStore.SeatsSlashedRefusal(view.Prev, record, record.EffectiveFromHeight) is { } seatsSlashed)
+                return new VreeSignatureAnswer { SignerAddress = self, Refusal = $"the rung {seatsSlashed}" };
             if (_mySignatures.TryGetValue($"{self}|{record.RecordHash}", out var known))
                 return new VreeSignatureAnswer { SignerAddress = self, Signature = known, RecordHash = record.RecordHash };
 
@@ -460,6 +476,8 @@ namespace VerifiedXCore.Services
         {
             var record = view.Build(rung, replaced);
             if (string.IsNullOrEmpty(record.RecordHash) || record.Casters.Count < CasterMembershipStore.MinCommitteeSize) return;   // a rung this epoch cannot fill
+            if (CasterMembershipStore.SeatsSlashedRefusal(view.Prev, record, record.EffectiveFromHeight) != null) return;           // nor one that seats a slashed address
+            var counted = VreeElection.SignersCounted(view.Epoch, record.EffectiveFromHeight);
             var head = CasterMembershipStore.GetCurrent();
             if (head != null && string.Equals(head.RecordHash, record.RecordHash, StringComparison.OrdinalIgnoreCase))
                 return; // installed
@@ -471,7 +489,7 @@ namespace VerifiedXCore.Services
                 signatures[mine.SignerAddress] = mine.Signature;
 
             var payload = CasterMembershipStore.CanonicalPayload(record);
-            var missing = view.Epoch.Electors.Where(e => e.Key != self && !signatures.ContainsKey(e.Key) && ContactIp(e.Value) != null).ToList();
+            var missing = view.Epoch.Electors.Where(e => e.Key != self && counted.Contains(e.Key) && !signatures.ContainsKey(e.Key) && ContactIp(e.Value) != null).ToList();
             var path = $"GetElectionSignature/{view.TipHeight}/{rung}"
                 + (record.Replaced.Count > 0 ? $"?replaced={Uri.EscapeDataString(string.Join(",", record.Replaced))}" : "");
             await Task.WhenAll(missing.Select(async elector =>
@@ -487,9 +505,10 @@ namespace VerifiedXCore.Services
             }));
 
             var need = view.Epoch.RatifyNeeded;
-            if (signatures.Count < need)
+            var countable = signatures.Where(s => counted.Contains(s.Key)).ToList();
+            if (countable.Count < need)
                 return;
-            record.Signatures = signatures.OrderBy(s => s.Key, StringComparer.Ordinal).Take(need)
+            record.Signatures = countable.OrderBy(s => s.Key, StringComparer.Ordinal).Take(need)
                 .Select(s => new RecordSignature { SignerAddress = s.Key, Signature = s.Value }).ToList();
             await InstallAsync(record, view);
         }

@@ -273,6 +273,14 @@ namespace VerifiedXCore.Services
         internal static Func<long, Block?> BlockAt = BlockchainData.GetBlockByHeight;
 
         /// <summary>
+        /// Whether an address is no elector of an epoch whose bond height is <paramref name="bondHeight"/> because it was
+        /// slashed at or below that height (its bond row's slash height, which every node reads alike on any tip above it).
+        /// Never below Globals.SlashBurnHeight.
+        /// </summary>
+        private static bool SlashedBy(string address, long bondHeight) =>
+            bondHeight + 1 >= Globals.SlashBurnHeight && ValidatorBond.SlashedBefore(ValidatorBond.Row(address), bondHeight + 1);
+
+        /// <summary>
         /// One election: who votes, who stands, and the order they stand in. E (a stall at H) is seeded from the epoch's
         /// anchor block: the producer of H does not choose it and neither does whoever picks the moment of the stall.
         /// E' (the rotation ending an elected committee's term) is seeded from the anchor of the epoch before the stall,
@@ -416,7 +424,7 @@ namespace VerifiedXCore.Services
                     .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
                 foreach (var seat in ValidatorSeats.SetInForceAt(bondHeight)?.Members ?? new List<string>())
                 {
-                    if (excluded.Contains(seat)) continue;
+                    if (excluded.Contains(seat) || SlashedBy(seat, bondHeight)) continue;
                     // The epoch is consensus (its ranking and the record built from it are the same on every node), so a
                     // seat's address comes from the chain's registry only. A seat with none is never ranked; the service still
                     // asks it for its signature at the address this node's directory holds (VreeService.ContactIp).
@@ -431,7 +439,7 @@ namespace VerifiedXCore.Services
                 {
                     if (string.IsNullOrEmpty(v.ValidatorAddress) || v.RegistrationBlockHeight >= anchor || excluded.Contains(v.ValidatorAddress))
                         continue;
-                    if (!ElectorEligible(v.ValidatorAddress, bondHeight))
+                    if (!ElectorEligible(v.ValidatorAddress, bondHeight) || SlashedBy(v.ValidatorAddress, bondHeight))
                         continue;
                     electors[v.ValidatorAddress] = latest.TryGetValue(v.ValidatorAddress, out var current) && !string.IsNullOrEmpty(current.IPAddress) ? current : v;
                 }
@@ -655,10 +663,16 @@ namespace VerifiedXCore.Services
             return null;
         }
 
-        /// <summary>Pure: rule 3 from a sweep of Health. Reachable means answering, casting and at the tip: a hung round loop still answers HTTP.</summary>
-        public static bool CommitteeUnreachable(IEnumerable<NetworkStallSurvey.Node> known, IEnumerable<NetworkStallSurvey.Reply> replies, long tipHeight, int quorum)
+        /// <summary>
+        /// Pure: rule 3 from a sweep of Health. Reachable means answering, casting and at the tip: a hung round loop still answers
+        /// HTTP. A member in <paramref name="departed"/> (slashed or exited as of the block after the tip, from
+        /// Globals.SlashBurnHeight) is unreachable whatever it answers: it keeps its node up and reports casting, and would
+        /// otherwise keep the election from ever starting. The quorum stays the whole record's.
+        /// </summary>
+        public static bool CommitteeUnreachable(IEnumerable<NetworkStallSurvey.Node> known, IEnumerable<NetworkStallSurvey.Reply> replies, long tipHeight, int quorum,
+            IReadOnlySet<string>? departed = null)
         {
-            var committee = known.Where(k => k.IsCommittee).Select(k => k.Ip).ToHashSet(StringComparer.Ordinal);
+            var committee = known.Where(k => k.IsCommittee && !(departed?.Contains(k.Address) ?? false)).Select(k => k.Ip).ToHashSet(StringComparer.Ordinal);
             var casting = replies.Where(r => committee.Contains(r.Ip) && r.Casting && r.Height == tipHeight)
                 .Select(r => r.Ip).Distinct(StringComparer.Ordinal).Count();
             return casting < quorum;
@@ -763,7 +777,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether the set and the signatures are the ones this epoch gives: the record recomputes entry for entry, and two
-        /// thirds of the electorate signed its payload. Nothing here reads a clock.
+        /// thirds of the electorate signed its payload. Nothing here reads a clock. From Globals.SlashBurnHeight an elector
+        /// slashed by a block below the record's effective height (the block that carries it) signs for nothing, while the two
+        /// thirds stay those of the whole electorate (<see cref="SignersCounted"/>).
         /// </summary>
         internal static string? ContentRefusal(ElectionEpoch? epoch, CasterMembershipRecord prev, CasterMembershipRecord c)
         {
@@ -795,15 +811,31 @@ namespace VerifiedXCore.Services
             var signatures = c.Signatures ?? new List<RecordSignature>();
             if (signatures.Count > need) return $"{signatures.Count} signatures, more than the {need} that ratify";
             var payload = CasterMembershipStore.CanonicalPayload(c);
-            var valid = new HashSet<string>(StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var slashed = ValidatorBond.SlashedAmong(signatures.Select(sig => sig?.SignerAddress ?? ""), c.EffectiveFromHeight);
+            var valid = 0;
             foreach (var sig in signatures)
             {
                 if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature)) return "an empty signature";
                 if (!epoch.Electors.ContainsKey(sig.SignerAddress)) return $"a signature from {sig.SignerAddress}, which is not an elector";
-                if (!valid.Add(sig.SignerAddress)) return $"two signatures from {sig.SignerAddress}";
+                if (!seen.Add(sig.SignerAddress)) return $"two signatures from {sig.SignerAddress}";
+                if (slashed.Contains(sig.SignerAddress)) continue;
                 if (!SignatureService.VerifySignature(sig.SignerAddress, payload, sig.Signature)) return $"an invalid signature from {sig.SignerAddress}";
+                valid++;
             }
-            return valid.Count >= need ? null : $"signatures {valid.Count}/{need} from the electorate";
+            return valid >= need ? null : $"signatures {valid}/{need} from the electorate";
+        }
+
+        /// <summary>
+        /// The electors of <paramref name="epoch"/> whose signature counts on a record taking effect at
+        /// <paramref name="effectiveHeight"/>: all of them, less (from Globals.SlashBurnHeight) those slashed by a block below
+        /// it. A collector asks and keeps only these, as <see cref="ContentRefusal"/> counts only these.
+        /// </summary>
+        public static HashSet<string> SignersCounted(ElectionEpoch epoch, long effectiveHeight)
+        {
+            var counted = new HashSet<string>(epoch.Electors.Keys, StringComparer.Ordinal);
+            counted.ExceptWith(ValidatorBond.SlashedAmong(counted, effectiveHeight));
+            return counted;
         }
 
         /// <summary>
@@ -971,12 +1003,16 @@ namespace VerifiedXCore.Services
             var parent = BlockAt(block.Height - 1);
             if (parent == null || parent.Hash != block.PrevHash) return CarriedVerdict.CannotJudge;
             if (!string.Equals(r.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase)) return CarriedVerdict.Invalid;
+            // From the burn height a carried record, as any other, seats no address slashed below this block, and a signer so
+            // slashed counts for nothing (ContentRefusal, ValidateBootstrapReset). The electorate and its ranking stay as the
+            // epoch froze them: a slash after that changes who may sit and whose signature counts, never who was an elector.
+            if (CasterMembershipStore.SeatsSlashedRefusal(prev, r, block.Height) != null) return CarriedVerdict.Invalid;
             if (r.ChangeType == CasterMembershipStore.BootstrapResetChangeType)
             {
                 // The seeds' set as hard-coded, two seed signatures. Each seed checked the stall on its own clock before it
                 // signed (CasterMembershipStore.ValidateBootstrapReset at signing); a block reads no clock.
                 if (r.EffectiveFromHeight <= prev.EffectiveFromHeight) return CarriedVerdict.Invalid;
-                return CasterMembershipStore.ValidateBootstrapReset(r, long.MaxValue, out _) ? CarriedVerdict.Valid : CarriedVerdict.Invalid;
+                return CasterMembershipStore.ValidateBootstrapReset(r, long.MaxValue, out _, block.Height) ? CarriedVerdict.Valid : CarriedVerdict.Invalid;
             }
             // No check of the stall in block time: a validator crafts its next block once, just after the tip, so the block
             // that ends a stall is dated from before it. Two thirds of the electorate each checked the stall by their own clock.

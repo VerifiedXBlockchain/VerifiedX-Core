@@ -39,7 +39,7 @@ namespace VerifiedXCore.Services
             // that has not populated its bag yet is not handed an unsatisfiable quorum.
             var live = ConsensusCertificateVerifier.OperationalBlockCasterCount();
             if (live == 0)
-                live = ConsensusCertificateVerifier.AttestorSetForHeight(height).Count;
+                live = ConsensusCertificateVerifier.AttestorsForHeight(height).Count;
             return BlockcasterNode.LegacyQuorumDenominator(live);
         }
 

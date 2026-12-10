@@ -174,9 +174,13 @@ namespace VerifiedXCore
             Globals.SeatRolesHeight = Math.Max(Globals.SeatRolesHeight, Globals.SeatPopulationHeight);
             Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height);
             // A release proof is checked only on the text that carries it, nothing burns before it is recorded, and an
-            // election record burns only once an attestation does: on any network.
+            // election record burns only once an attestation does: on any network. Nothing burns before the release proof
+            // judges released re-signs either, nor where the membership chain does not judge the block: the record checks
+            // that keep a slashed address off a committee read the chain's records, so the burn is above the block that
+            // starts the chain.
             Globals.ReleaseProofHeight = Math.Max(Globals.ReleaseProofHeight, Globals.SlashableMessageV2Height);
-            Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight, Globals.EvidenceRecordHeight);
+            Globals.SlashBurnHeight = Math.Max(Math.Max(Globals.SlashBurnHeight, Globals.EvidenceRecordHeight), Math.Max(Globals.ReleaseProofHeight,
+                Globals.MembershipChainHeight == long.MaxValue ? long.MaxValue : Globals.MembershipChainHeight + 1));
             Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
         }
