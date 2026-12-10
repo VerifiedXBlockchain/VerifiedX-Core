@@ -70,6 +70,7 @@ namespace VerifiedXCore.Services
             "astate", "scstate", "vledger",
             "btchdr", "btcscript", "btccoin", "btctotal", "btcmeta", "btcsigners", "btcwd", "btcpay",
             "valbond", "valseat", "valseatset", "valevid", "burnatt",
+            "fnvotes", "fnckpt",
         };
 
         internal static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> CommittedSources =>
