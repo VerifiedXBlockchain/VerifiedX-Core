@@ -419,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -458,6 +458,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VerifiedXCore.Services.SlashingEvidence.EnsureIndexes(db); // and the evidence recorded against validators
             VerifiedXCore.Bitcoin.Services.BurnAttestations.EnsureIndexes(db); // and the burns the seats attested
             VerifiedXCore.Services.CommitteeSeed.EnsureIndexes(db); // and the seeds the committees are drawn with
+            VerifiedXCore.Services.CheckpointCommitment.EnsureIndexes(db); // and the finality checkpoints' state commitments
         }
 
         // ── Meta ────────────────────────────────────────────────────────────────────────────────────────────
@@ -751,7 +752,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 || VerifiedXCore.Services.ValidatorBond.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Bitcoin.Services.BurnAttestations.ChangedAbove(vfxHeight, d)
-                || VerifiedXCore.Services.CommitteeSeed.ChangedAbove(vfxHeight, d);
+                || VerifiedXCore.Services.CommitteeSeed.ChangedAbove(vfxHeight, d)
+                || VerifiedXCore.Services.CheckpointCommitment.ChangedAbove(vfxHeight, d);
         }
 
         /// <summary>Empties every table of this layer (state wipe before a replay; chain-reference migration).</summary>
