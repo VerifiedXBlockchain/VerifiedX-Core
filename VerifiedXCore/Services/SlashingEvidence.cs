@@ -38,8 +38,12 @@ namespace VerifiedXCore.Services
         public const string Collection = "validator_evidence";
         public const string AttestationKind = "Attestation";
         public const string ElectionKind = "Election";
-        /// <summary>The older message must be at most this many blocks below the block that carries the evidence.</summary>
-        public const long WindowBlocks = 14_400;
+        /// <summary>
+        /// The older message must be at most this many blocks below the block that carries the evidence: the heights a
+        /// validator's signing record covers (<see cref="Globals.SigningRecordBlocks"/>), one value per network that no node
+        /// configuration changes, so a validator always still holds the record of anything evidence can name.
+        /// </summary>
+        public static long WindowBlocks => Globals.SigningRecordBlocks;
         /// <summary>An evidence transaction's Data is at most this long: two records of a committee are a few kilobytes.</summary>
         public const int MaxDataChars = 32_768;
         /// <summary>A record with more casters than this is not a committee's: refused before any payload is built.</summary>

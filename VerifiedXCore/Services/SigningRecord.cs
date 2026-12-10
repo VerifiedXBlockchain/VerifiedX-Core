@@ -41,6 +41,18 @@ namespace VerifiedXCore.Services
         }
 
         private static readonly object Mut = new();
+
+        /// <summary>
+        /// Evidence can name any height inside <see cref="SlashingEvidence.WindowBlocks"/> of a block, so the attestation guard
+        /// must remember at least that many heights, or a node could sign again at a height it has forgotten while evidence of
+        /// the first signature still counts. Checked at every start: a build that breaks it does not run.
+        /// </summary>
+        internal static void AssertRetentionCoversEvidenceWindow()
+        {
+            if (AttestationGuard.RetainHeights < SlashingEvidence.WindowBlocks)
+                throw new InvalidOperationException(
+                    $"The attestation guard keeps {AttestationGuard.RetainHeights} heights, fewer than the evidence window of {SlashingEvidence.WindowBlocks}.");
+        }
         private static FileStream? _writerLock;
         private static bool _anotherWriter;
         /// <summary>The pending wait, when it could not be written at start: held for this process at least.</summary>
@@ -55,6 +67,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static void OnStart(bool recordExisted, string databasePath)
         {
+            AssertRetentionCoversEvidenceWindow();
             lock (Mut)
             {
                 _noRecordAtStart = false;

@@ -23,7 +23,7 @@ namespace VerifiedXCore.Services
     public static class AttestationGuard
     {
         /// <summary>Heights of claims kept below the newest: the signing record's window (<see cref="SigningRecord"/>).</summary>
-        private static long RetainHeights => Math.Max(200, Globals.SigningRecordBlocks);
+        internal static long RetainHeights => Math.Max(200, Globals.SigningRecordBlocks);
         /// <summary>How many heights below the newest claim a signed block's body is kept: only one not yet committed is ever asked for.</summary>
         private const long RetainBlockHeights = 2;
         private const string COLLECTION_NAME = "rsrv_attestation_signed";

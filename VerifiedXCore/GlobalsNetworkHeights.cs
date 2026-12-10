@@ -130,6 +130,11 @@ namespace VerifiedXCore
             Globals.CeremonyStartSignedHeight = Globals.IsTestNet ? Globals.CeremonyStartSignedTestnetHeight : Globals.CeremonyStartSignedHeight;
             Globals.SlashableMessageV2Height = Globals.IsTestNet ? Globals.SlashableMessageV2TestnetHeight : Globals.SlashableMessageV2Height;
             Globals.EvidenceRecordHeight = Globals.IsTestNet ? Globals.EvidenceRecordTestnetHeight : Globals.EvidenceRecordHeight;
+            Globals.ReleaseProofHeight = Globals.IsTestNet ? Globals.ReleaseProofTestnetHeight : Globals.ReleaseProofHeight;
+            Globals.SlashBurnHeight = Globals.IsTestNet ? Globals.SlashBurnTestnetHeight : Globals.SlashBurnHeight;
+            Globals.ElectionSlashBurnHeight = Globals.IsTestNet ? Globals.ElectionSlashBurnTestnetHeight : Globals.ElectionSlashBurnHeight;
+            // The evidence window: the same on mainnet and the live testnet, whatever a custom testnet set before.
+            Globals.SigningRecordBlocks = Globals.SigningRecordStandardBlocks;
             Globals.BaseBridgeV6Height = Globals.IsTestNet ? Globals.BaseBridgeV6TestnetHeight : Globals.BaseBridgeV6Height;
             Globals.SaleStartBidRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.SaleStartBidRulesHeight;
             Globals.SalePaymentSharesHeight = Globals.IsTestNet ? Globals.SalePaymentSharesTestnetHeight : Globals.SalePaymentSharesHeight;
@@ -167,6 +172,11 @@ namespace VerifiedXCore
             // the chain, and the Base list is the seats only once the roles read them: on any network.
             Globals.SeatRolesHeight = Math.Max(Globals.SeatRolesHeight, Globals.SeatPopulationHeight);
             Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height);
+            // A release proof is checked only on the text that carries it, nothing burns before it is recorded, and an
+            // election record burns only once an attestation does: on any network.
+            Globals.ReleaseProofHeight = Math.Max(Globals.ReleaseProofHeight, Globals.SlashableMessageV2Height);
+            Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight, Globals.EvidenceRecordHeight);
+            Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
         }
 
@@ -274,6 +284,13 @@ namespace VerifiedXCore
         public const long CustomTestNetSlashableMessageV2Height = long.MaxValue;
         public const long CustomTestNetEvidenceRecordHeight = long.MaxValue;
         public const long CustomTestNetBaseBridgeV6Height = long.MaxValue;
+        /// <summary>
+        /// Marigold's slashing heights (Globals.ReleaseProofHeight, SlashBurnHeight, ElectionSlashBurnHeight). Unset: each is
+        /// given a block above Marigold's tip on the day its step of the slashing plan is switched on there.
+        /// </summary>
+        public const long CustomTestNetReleaseProofHeight = long.MaxValue;
+        public const long CustomTestNetSlashBurnHeight = long.MaxValue;
+        public const long CustomTestNetElectionSlashBurnHeight = long.MaxValue;
 
         /// <summary>
         /// Marigold runs the seats on a short clock, so a seat's age, the join pace and the change points can be soaked in
@@ -407,6 +424,9 @@ namespace VerifiedXCore
             Globals.CeremonyStartSignedHeight = CustomTestNetCeremonyStartSignedHeight;
             Globals.SlashableMessageV2Height = CustomTestNetSlashableMessageV2Height;
             Globals.EvidenceRecordHeight = CustomTestNetEvidenceRecordHeight;
+            Globals.ReleaseProofHeight = CustomTestNetReleaseProofHeight;
+            Globals.SlashBurnHeight = CustomTestNetSlashBurnHeight;
+            Globals.ElectionSlashBurnHeight = CustomTestNetElectionSlashBurnHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
             Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;
