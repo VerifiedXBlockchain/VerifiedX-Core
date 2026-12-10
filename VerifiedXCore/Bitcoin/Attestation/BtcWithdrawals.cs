@@ -187,6 +187,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (pin == null) return (false, "Only the Bitcoin transaction fixed in state for this withdrawal may be signed");
             if (signingAtHeight != null && signingAtHeight.Value < pin.PinnedAtVfxHeight + BtcWithdrawalSigner.SettleBlocks)
                 return (false, $"This transaction was fixed at block {pin.PinnedAtVfxHeight}; it is signed from block {pin.PinnedAtVfxHeight + BtcWithdrawalSigner.SettleBlocks}, once the block that fixed it has settled");
+            if (signingAtHeight != null && VerifiedXCore.Services.Finality.BitcoinActRefusal(pin.PinnedAtVfxHeight) is { } notFinal)
+                return (false, notFinal);
             return (true, "");
         }
 

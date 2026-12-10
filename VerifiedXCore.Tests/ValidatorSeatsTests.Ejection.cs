@@ -175,5 +175,72 @@ namespace VerifiedXCore.Tests
                 return 0;
             });
         }
+
+        /// <summary>
+        /// A seat queued on its return from a suspension is in the reference, so its ejection lowers it at once, beside a paced
+        /// leave and a fresh join at the same change point: nine seats, the returning seat queued and a reference of ten; the
+        /// returning seat is slashed, one seat's leave is served and a newcomer enters, so P and the reference are both nine
+        /// (max(9, 10 - 1 + 1 - 1)). The returning row goes Out with Returning cleared and stays out, sign of life or not.
+        /// </summary>
+        [Fact]
+        public async Task AnEjectedReturningSeatInTheQueue_LeavesTheReference_BesideAPacedLeaveAndANewJoin()
+        {
+            await WithBurnHeight(620, async () =>
+            {
+                Globals.SeatLeaveWindowBlocks = 100;                   // one leave a change point at this size
+                await EightSeats();
+                var steady = _old.Take(6).Concat(_old.Skip(8).Take(2)).ToList();
+                await Apply(640, Heartbeats(_old.Take(10)));
+                await Apply(700);                                      // _old[8] and _old[9] queue; one enters a change point
+                await Apply(750, Heartbeats(steady));
+                await Apply(800);
+                Assert.Equal(10, Members(800).Count);
+                Assert.Equal(10, ValidatorSeats.SetAt(800)!.Reference);
+
+                // _old[6] and _old[7], silent since 640, are suspended at 1,000; both show life and queue on their return at
+                // 1,100, where one of them enters (one join a change point at this size) and the other waits, still counted.
+                await Apply(850, Heartbeats(steady));
+                await Apply(950, Heartbeats(steady));
+                await Apply(1_000);
+                Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(_old[6].Address)!.State);
+                Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(_old[7].Address)!.State);
+                await Apply(1_050, Heartbeats(_old.Take(10)));
+                await Apply(1_100);
+                var (back, returning) = ValidatorSeats.Row(_old[6].Address)!.State == SeatState.Seat ? (_old[6], _old[7]) : (_old[7], _old[6]);
+                Assert.Equal(SeatState.Seat, ValidatorSeats.Row(back.Address)!.State);
+                var queued = ValidatorSeats.Row(returning.Address)!;
+                Assert.Equal((SeatState.Queued, true), (queued.State, queued.Returning));
+                Assert.Equal(9, Members(1_100).Count);
+                Assert.Equal(10, ValidatorSeats.SetAt(1_100)!.Reference);
+
+                // A seat asks to leave, a newcomer shows life, the returning seat shows life too (it is ahead of the newcomer
+                // in the queue, aged earlier) and is slashed.
+                var (leaving, newcomer) = (_old[0], _late[0]);
+                var seats = steady.Skip(1).Append(back).ToList();
+                await Apply(1_120, Heartbeats(seats.Append(returning).Append(newcomer)).Append(LifecycleTx(leaving, TransactionType.VBTC_V2_VALIDATOR_EXIT)).ToArray());
+                await Apply(1_150, Heartbeats(seats.Append(returning).Append(newcomer)));
+                Slash(returning, 1_150);
+
+                await Apply(1_200);
+                var row = ValidatorSeats.Row(returning.Address)!;
+                Assert.Equal((SeatState.Out, false), (row.State, row.Returning));
+                Assert.DoesNotContain(leaving.Address, Members(1_200)); // served at the pace
+                Assert.Equal(1_200, ValidatorBond.Row(leaving.Address)!.ExitHeight);
+                Assert.Contains(newcomer.Address, Members(1_200));      // the join the returning seat would have taken
+                Assert.Equal(9, Members(1_200).Count);
+                Assert.Equal(9, ValidatorSeats.SetAt(1_200)!.Reference); // max(9, 10 - 1 + 1 - 1)
+                Assert.False(ValidatorSeats.CeremoniesStoppedAt(1_201));
+
+                // A sign of life does not bring it back: it is never queued again.
+                await Apply(1_250, Heartbeats(seats.Append(returning).Append(newcomer)));
+                await Apply(1_300);
+                row = ValidatorSeats.Row(returning.Address)!;
+                Assert.Equal((SeatState.Out, false), (row.State, row.Returning));
+                Assert.DoesNotContain(returning.Address, Members(1_300));
+                Assert.Equal(9, Members(1_300).Count);
+                Assert.Equal(9, ValidatorSeats.SetAt(1_300)!.Reference);
+                return 0;
+            });
+        }
     }
 }

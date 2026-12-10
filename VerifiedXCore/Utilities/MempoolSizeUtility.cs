@@ -23,8 +23,41 @@ namespace VerifiedXCore.Utilities
             TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED => 1,
             TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER => 2,
             TransactionType.RESERVE when IsRecover(tx) => 3,
+            // Taken ahead of the rest of the lane, at most MaxEvidencePerBlock (TakeEvidence).
+            TransactionType.VALIDATOR_EVIDENCE => 4,
             _ => null,
         };
+
+        /// <summary>
+        /// The most evidence (type 49) a block built here takes. Evidence is fee-free and rated A, so unbounded it could fill a
+        /// block for nothing; with none taken first it could wait behind the lane while its window runs. Four: a committee is
+        /// at most five casters (CasterDiscoveryService.MaxCasters), so the worst real case, a whole committee signing two
+        /// blocks at one height, clears in two blocks, and four a block clears 1,200 offences an hour against a window of
+        /// hours. Four of the largest evidence (the 30 KB transaction cap) are 120 KB, an eighth of the 1 MB block; four
+        /// attestation evidences (at most 4 KB each in the mempool) are 16 KB. Node-local: a block is judged as before.
+        /// </summary>
+        public const int MaxEvidencePerBlock = 4;
+
+        /// <summary>
+        /// The evidence a block built here takes, before anything else: oldest first, one per offence, at most
+        /// <see cref="MaxEvidencePerBlock"/>, within <paramref name="room"/> bytes. Evidence it leaves waits for the next block.
+        /// </summary>
+        private static List<Transaction> TakeEvidence(IEnumerable<Transaction> eligible, long room, out long bytes)
+        {
+            var taken = new List<Transaction>();
+            var offences = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bytes = 0;
+            foreach (var tx in eligible.Where(x => x.TransactionType == TransactionType.VALIDATOR_EVIDENCE).OrderBy(x => x.Timestamp))
+            {
+                if (taken.Count >= MaxEvidencePerBlock) break;
+                if (VerifiedXCore.Services.SlashingEvidence.PendingOf(tx) is not { } pending || !offences.Add(pending.Key)) continue;
+                var size = JsonConvert.SerializeObject(tx).Length;
+                if (bytes + size > room) continue;
+                taken.Add(tx);
+                bytes += size;
+            }
+            return taken;
+        }
 
         public static bool InPriorityLane(Transaction tx) => PriorityLaneRank(tx) != null;
 
@@ -46,8 +79,10 @@ namespace VerifiedXCore.Utilities
             // chooses its timestamp, so these could otherwise be kept out of blocks. One per sender (the Bitcoin
             // attestation's sender-less transactions are bounded by their one-per-block rules and validator signatures);
             // what the lane has no room for joins the rest of the pool.
-            var lane = new List<Transaction>();
-            long laneBytes = 0;
+            // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block, never joins the
+            // rest of the pool.
+            var lane = TakeEvidence(eligible, PriorityLaneBytes, out var laneBytes);
+            eligible = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
             var laneSenders = new HashSet<string>(StringComparer.Ordinal);
             foreach (var tx in eligible.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x)).ThenBy(x => x.Timestamp))
             {

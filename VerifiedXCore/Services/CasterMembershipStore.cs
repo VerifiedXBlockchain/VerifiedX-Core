@@ -182,9 +182,12 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// A validator signs one record per rung of an election: false when another record was signed for it, the store
-        /// cannot say, or the node's signing record holds it back at <paramref name="tipHeight"/> (<see cref="SigningRecord"/>).
+        /// cannot say, or the node's signing record holds it back (<see cref="SigningRecord.ElectionRefusal"/>: from
+        /// Globals.SlashableMessageV2Height, read at the record's <paramref name="effectiveHeight"/>, also the restart floor
+        /// against the election's <paramref name="firstSignableTip"/> and a <paramref name="tipHeight"/> that is not this
+        /// node's tip). The mark is on disk before the record is signed.
         /// </summary>
-        public static bool TryMarkElectionSigned(string epochHash, int rung, string recordHash, long tipHeight)
+        public static bool TryMarkElectionSigned(string epochHash, int rung, string recordHash, long tipHeight, long effectiveHeight, long firstSignableTip)
         {
             lock (Mut)
             {
@@ -192,14 +195,25 @@ namespace VerifiedXCore.Services
                 if (col == null) return false;
                 var id = $"{epochHash}|{rung}";
                 var existing = col.FindById(id);
-                if (existing != null) return string.Equals(existing.RecordHash, recordHash, StringComparison.OrdinalIgnoreCase);
-                if (SigningRecord.Refusal(tipHeight + 1) is { } refusal)
+                // The same record again: signed only once the mark is known to be on disk (an earlier flush may have failed).
+                if (existing != null) return string.Equals(existing.RecordHash, recordHash, StringComparison.OrdinalIgnoreCase) && SigningRecord.Durable();
+                if (SigningRecord.ElectionRefusal(tipHeight, effectiveHeight, firstSignableTip) is { } refusal)
                 {
                     CasterLogUtility.Log($"VREE: not signing rung {rung}: {refusal}.", "VREE");
                     return false;
                 }
                 col.Insert(id, new ElectionSignMark { Id = id, RecordHash = recordHash });
-                return true;
+                return SigningRecord.Durable();
+            }
+        }
+
+        /// <summary>The record hash this node marked as signed for one rung of one election, or null.</summary>
+        public static string? ElectionMarkFor(string epochHash, int rung)
+        {
+            lock (Mut)
+            {
+                try { return DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed").FindById($"{epochHash}|{rung}")?.RecordHash; }
+                catch { return null; }
             }
         }
 
@@ -606,6 +620,8 @@ namespace VerifiedXCore.Services
             { reason = notAHold; return false; }
             if (VreeElection.TermRefusal(prev, candidate, atHeight ?? Globals.LastBlock?.Height ?? -1, bySeq ?? GetBySeq, termEnded) is { } termOver)
             { reason = termOver; return false; }
+            if (VreeElection.DrawRefusal(prev, candidate, bySeq ?? GetBySeq) is { } notTheDraw)
+            { reason = notTheDraw; return false; }
 
             var prevSet = prev.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
             // The majority is of the whole previous set; from the burn height a member slashed, exited or holding no bond before

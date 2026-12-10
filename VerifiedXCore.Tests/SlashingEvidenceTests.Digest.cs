@@ -424,6 +424,7 @@ namespace VerifiedXCore.Tests
                 Assert.Null(AttestationGuard.SignFor(block, out var why));
                 Assert.Contains("outvoted", why);
                 Assert.Contains("outvoted", SigningRecord.Refusal(Tip + 1));
+                Assert.Contains("outvoted", SigningRecord.ElectionRefusal(Tip, Tip + 1, Tip + 1));
 
                 // No self-heal rolls it back, however long it stays stuck with peers ahead.
                 Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "test"));
@@ -436,7 +437,7 @@ namespace VerifiedXCore.Tests
                 AttestationGuard.ForgetMemoryForTests();
                 StateData.NoteStateAppliedThrough(-1);
                 StateData.SeedStateAppliedThroughAtStart();
-                Assert.Equal(Tip, StateData.StateAppliedThrough);
+                Assert.Equal(Tip - 1, StateData.StateAppliedThrough); // held below the tip: its digest is not read
                 Assert.Equal(mark, StateTreiStatusService.SlashDigestOutvoted());
                 Assert.False(await Take(block));
                 Assert.Null(AttestationGuard.SignFor(block, out _));
@@ -451,6 +452,150 @@ namespace VerifiedXCore.Tests
             {
                 AttestationGuard.ResetForTests();
                 ForkRecoveryUtility.ResetTracking();
+            }
+        }
+
+        /// <summary>
+        /// The outvoted mark is written in one write with the failure it brings (IsSynced=false, the reason, the mark and
+        /// its height): no stop can leave the failure without the mark, which a restart would restore on its own. A write
+        /// that fails changes nothing on disk, yet this process holds the mark: it judges no block, signs nothing and rolls
+        /// nothing back. Written later, the mark holds across a restart, and the state stays held below the tip.
+        /// </summary>
+        [Fact]
+        public async Task AnOutvotedMark_IsOneWrite_AndOneThatCannotBeWritten_StillStopsThisProcess()
+        {
+            await StartTheChain(3);
+            await Advance(2);
+            Assert.True(await Take(Next(Offence(Signers[0], _members[^1], Tip - 1))));
+            var chains = SlashDigest.AsOf(Tip);
+            var block = NextSigned(_ => chains);
+            SlashDigest.Append(DbContext.DB_BtcAttest, SlashingEvidence.AttestationKind, Signers[3].Address, Tip, 0M, "not-the-chains");
+            StateTreiStatusService.SetSynced(Tip);
+            SignAs(_members[0]);
+            AttestationGuard.ResetForTests();
+            var writes = new List<StateTreiStatus>();
+            try
+            {
+                // The write fails: nothing on disk changed (no failure written apart from the mark), and the process holds it.
+                StateTreiStatusService.BeforeOutvotedWriteForTests = s => { writes.Add(s); throw new IOException("disk gone"); };
+                var tip = Tip;
+                Assert.False(await Take(block));
+                var written = Assert.Single(writes);
+                var mark = StateTreiStatusService.SlashDigestOutvoted();
+                Assert.NotNull(mark);
+                Assert.Contains($"outvoted at block {block.Height}", mark);
+                Assert.True(StateTreiStatusService.GetStatus()!.IsSynced);
+                Assert.Null(StateTreiStatusService.GetStatus()!.SlashDigestOutvoted);
+                StateData.NoteStateAppliedThrough(Tip + 1);
+                Assert.Equal(Tip, StateData.StateAppliedThrough); // held: nothing raises it
+
+                // It judges no block, signs nothing and rolls nothing back in this process.
+                Assert.False(await Take(block));
+                Assert.Single(writes);
+                Assert.Null(AttestationGuard.SignFor(block, out var why));
+                Assert.Contains("outvoted", why);
+                Assert.Contains("outvoted", SigningRecord.Refusal(Tip + 1));
+                Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "test"));
+                Assert.Equal(tip, Tip);
+
+                // The one write carries the failure, the mark and its height together.
+                Assert.False(written.IsSynced);
+                Assert.Equal(mark, written.LastFailureReason);
+                Assert.Equal(mark, written.SlashDigestOutvoted);
+                Assert.Equal(block.Height, written.SlashDigestOutvotedAt);
+
+                // Written once the storage is back: the record holds the mark, and a restart keeps it, takes no restore
+                // (startup's first check is the mark) and holds the state below the tip.
+                writes.Clear();
+                StateTreiStatusService.BeforeOutvotedWriteForTests = s => writes.Add(s);
+                Assert.True(StateTreiStatusService.SetSlashDigestOutvoted(block.Height, mark!));
+                Assert.Single(writes);
+                var status = StateTreiStatusService.GetStatus()!;
+                Assert.False(status.IsSynced);
+                Assert.Equal((mark, block.Height), (status.SlashDigestOutvoted, status.SlashDigestOutvotedAt));
+                StateData.NoteStateAppliedThrough(-1);
+                StateData.SeedStateAppliedThroughAtStart();
+                Assert.Equal(Tip - 1, StateData.StateAppliedThrough);
+                Assert.Equal(mark, StateTreiStatusService.SlashDigestOutvoted());
+                Assert.False(await Take(block));
+                Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "test"));
+                Assert.Equal(tip, Tip);
+            }
+            finally
+            {
+                StateTreiStatusService.BeforeOutvotedWriteForTests = null;
+                StateTreiStatusService.SetSynced(Tip);
+                AttestationGuard.ResetForTests();
+                ForkRecoveryUtility.ResetTracking();
+            }
+        }
+
+        /// <summary>
+        /// A state missing writes (an apply that did not complete, or a burn a stop cut off) is applied through no block
+        /// from the one below the tip on: at once when it is marked, and at a restart, whatever blocks are applied on it
+        /// after. The next block's digest is then not settled: this node signs nothing for it and counts nothing of it.
+        /// A completed rebuild or restore (the state marked synced) settles it, and the same block is signed and taken.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AStateMissingWrites_SettlesNoDigest_AtOnceOrAfterARestart_UntilARepair(bool burnCutOff)
+        {
+            await StartTheChain(3);
+            await Advance(2);
+            Assert.True(await Take(Next(Offence(Signers[0], _members[^1], Tip - 1))));
+            SignAs(_members[0]);
+            AttestationGuard.ResetForTests();
+            var priorEnforce = Globals.CertEnforceHeight;
+            Globals.CertEnforceHeight = Tip + 1;
+            ConsensusAttestationStore.Prune(long.MaxValue);
+            try
+            {
+                var block = Next();
+                var chains = SlashDigest.AsOf(Tip);
+                Assert.Equal(Tip, StateData.StateAppliedThrough);
+                if (burnCutOff) Assert.True(StateTreiStatusService.SetBurnCutOff("a burn cut off by a stop"));
+                else StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {Tip}.");
+                Assert.Equal(Tip - 1, StateData.StateAppliedThrough);
+
+                void AssertUnsettled()
+                {
+                    Assert.Equal(SlashDigest.Unsettled, SlashDigest.ForBlock(block));
+                    Assert.Null(AttestationGuard.SignFor(block, out var why));
+                    Assert.Contains("not settled", why);
+                    Assert.False(ConsensusCertificateVerifier.VerifyOrNotRequired(Relayed(block)));
+                    ConsensusCertificateVerifier.ThrowIfDigestOutvoted(Relayed(block)); // counts nothing: never a stop
+                }
+                AssertUnsettled();
+
+                // A block applied in full on it does not lift it, nor does a restart.
+                StateData.NoteStateAppliedThrough(Tip);
+                Assert.Equal(Tip - 1, StateData.StateAppliedThrough);
+                StateData.NoteStateAppliedThrough(-1);
+                StateData.SeedStateAppliedThroughAtStart();
+                Assert.Equal(Tip - 1, StateData.StateAppliedThrough);
+                AssertUnsettled();
+                var tip = Tip;
+                Assert.False(await Take(block));
+                Assert.Equal(tip, Tip);
+                Assert.Null(StateTreiStatusService.SlashDigestOutvoted());
+
+                // Repaired: the state is marked synced at the tip, as a completed rebuild or restore marks it.
+                StateTreiStatusService.SetSynced(Tip);
+                Assert.Equal(Tip, StateData.StateAppliedThrough);
+                Assert.Equal(chains, SlashDigest.ForBlock(block));
+                var signed = AttestationGuard.SignFor(block, out var signWhy);
+                Assert.True(signed != null, signWhy);
+                Assert.True(AttestationV2.TryParse(signed!.Text, out var fields));
+                Assert.Equal(chains, fields!.Digest);
+                Assert.True(await Take(block));
+                Assert.Equal(Tip, StateData.StateAppliedThrough);
+            }
+            finally
+            {
+                Globals.CertEnforceHeight = priorEnforce;
+                ConsensusAttestationStore.Prune(long.MaxValue);
+                AttestationGuard.ResetForTests();
             }
         }
 

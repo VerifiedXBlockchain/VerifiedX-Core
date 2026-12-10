@@ -157,7 +157,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// such validators cost N x 5,000 held at once. At block validation, committed state is the state after the
         /// previous block, so the answer is the same on every node.
         /// </summary>
-        public static bool HoldsValidatorBalance(string? address)
+        public static bool HoldsValidatorBalance(string? address) => HoldsValidatorBalance(address, 0M);
+
+        /// <summary>
+        /// <see cref="HoldsValidatorBalance(string?)"/> with <paramref name="addedBack"/> counted on the balance: what the
+        /// current block's evidence burned from it, so the answer is the one the block's parent gives (ValidatorBond.FundedBefore).
+        /// </summary>
+        public static bool HoldsValidatorBalance(string? address, decimal addedBack)
         {
             if (string.IsNullOrEmpty(address)) return false;
             // No catch: this answer decides who is in a signer set and whose bond is funded. A database error read as
@@ -166,7 +172,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var account = StateData.GetSpecificAccountStateTrei(address);
             // Exact key: LiteDB lookups ignore case, so a case variant would read another address's balance.
             return account != null && string.Equals(account.Key, address, StringComparison.Ordinal)
-                && account.Balance >= VerifiedXCore.Services.ValidatorService.ValidatorRequiredAmount();
+                && account.Balance + addedBack >= VerifiedXCore.Services.ValidatorService.ValidatorRequiredAmount();
         }
 
         /// <summary>NEW-26 (follow-up): the validators that hold the validator balance now (see HoldsValidatorBalance).</summary>

@@ -91,8 +91,12 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>Test seam: called on each signature verification, to count what a path costs.</summary>
+        internal static Action? BeforeVerifyForTests;
+
         public static bool VerifySignature(string address, string message, string sigScript)
         {
+            BeforeVerifyForTests?.Invoke();
             try
             {
                 if (sigScript == null)

@@ -17,7 +17,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         public static bool IsAttestationType(TransactionType type) =>
             type == TransactionType.VBTC_V2_BTC_REPORT || type == TransactionType.VBTC_V2_BTC_REORG || type == TransactionType.VBTC_V2_VAULT_REKEY
-            || type == TransactionType.VBTC_V2_PAYMENT_BOOKED || type == TransactionType.VBTC_V2_BURN_ATTESTATION;
+            || type == TransactionType.VBTC_V2_PAYMENT_BOOKED || type == TransactionType.VBTC_V2_BURN_ATTESTATION
+            || type == TransactionType.FINALITY_VOTES;
     }
 
     /// <summary>
@@ -103,6 +104,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .Where(a => !string.IsNullOrEmpty(a))
                     .Distinct(StringComparer.Ordinal)
                     .ToList();
+            // From SlashBurnHeight an address slashed by a block below this one signs for no epoch: a seat is ejected from P only
+            // at its next change point, and until then it is left out here. Read from the bond rows as the block starts, which
+            // validation, a rebuild and a restore all carry.
+            var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(addresses, vfxHeight, db);
+            if (slashed.Count > 0) addresses = addresses.Where(a => !slashed.Contains(a)).ToList();
             // From SignerEndorsementHeight members that did not take part sit out (BtcSignerAttendance): judged before the
             // seats are drawn, so a validator that signs keeps its chance of a seat. Not from SeatRolesHeight: a report then
             // needs two thirds of P itself (a silent seat is suspended by the seats' own rule), and a bench of up to a third
