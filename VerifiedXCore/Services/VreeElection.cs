@@ -532,6 +532,80 @@ namespace VerifiedXCore.Services
             };
         }
 
+        // ── Fills from the draw (Globals.DrawnCommitteeHeight) ──────────────────────────────────────
+
+        /// <summary>
+        /// The records of a drawn term up to <paramref name="prev"/>, oldest first: the one that started it (or the oldest
+        /// held) and every change since.
+        /// </summary>
+        private static List<CasterMembershipRecord> TermRecords(CasterMembershipRecord term, CasterMembershipRecord prev, Func<long, CasterMembershipRecord?> bySeq)
+        {
+            var list = new List<CasterMembershipRecord>();
+            for (var r = prev; r != null && r.RecordSeq >= term.RecordSeq && list.Count < 4_096; r = bySeq(r.RecordSeq - 1)) list.Add(r);
+            list.Reverse();
+            return list;
+        }
+
+        /// <summary>
+        /// Pure: the order a drawn term's vacant seats are filled in: the seats in force at the term's start, ranked by the
+        /// seed of the change point it started under, or, for a term no seed drew (an emergency election's, the first after
+        /// the gate), by the hash of the record that started it. The committee chooses neither.
+        /// </summary>
+        public static List<string>? FillOrder(CasterMembershipRecord term, CasterMembershipRecord start)
+        {
+            var seats = ValidatorSeats.SetInForceAt(term.EffectiveFromHeight)?.Members;
+            if (seats == null) return null;
+            var seed = CommitteeSeed.For(ValidatorSeats.ChangePointAtOrBelow(term.EffectiveFromHeight))
+                ?? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("VFX_COMMITTEE_FILL_V1|" + start.RecordHash))).ToLowerInvariant();
+            return Ranked(seed, seats);
+        }
+
+        /// <summary>
+        /// The only address a record extending <paramref name="prev"/> may add in a drawn term: the first in the term's fill
+        /// order that has not sat on the committee this term. Null outside a drawn term, or when nobody is left.
+        /// </summary>
+        public static string? NextFill(CasterMembershipRecord prev, Func<long, CasterMembershipRecord?> bySeq)
+        {
+            if (TermOf(prev, bySeq) is not { ChangeType: DrawnTermChangeType } term) return null;
+            var records = TermRecords(term, prev, bySeq);
+            if (records.Count == 0 || FillOrder(term, records[0]) is not { } order) return null;
+            var sat = records.SelectMany(r => r.Casters ?? new List<CasterInfo>()).Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+            return order.FirstOrDefault(a => !sat.Contains(a));
+        }
+
+        /// <summary>
+        /// Why an ordinary record may not extend <paramref name="prev"/> in a drawn term, or null. It may add one member at
+        /// most, and only <see cref="NextFill"/>; and the term's records together may take out at most the members the
+        /// committee can lose and still reach its quorum (two of five), so a majority cannot work its way down the draw
+        /// order to members it prefers. Past that a seat stays empty until the next term or an election.
+        /// </summary>
+        internal static string? DrawRefusal(CasterMembershipRecord prev, CasterMembershipRecord candidate, Func<long, CasterMembershipRecord?> bySeq)
+        {
+            if (candidate.EffectiveFromHeight < Globals.DrawnCommitteeHeight) return null;
+            if (TermOf(prev, bySeq) is not { ChangeType: DrawnTermChangeType } term) return null;
+            var before = prev.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+            var after = (candidate.Casters ?? new List<CasterInfo>()).Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+            var added = after.Except(before).ToList();
+            if (added.Count > 1) return $"a drawn committee fills one seat at a time, and this record adds {added.Count}";
+            if (added.Count == 1)
+            {
+                var next = NextFill(prev, bySeq);
+                if (!string.Equals(added[0], next, StringComparison.Ordinal))
+                    return $"a seat in a drawn term is filled by the next address in its draw order ({next ?? "none is left"}), not {added[0]}";
+            }
+            var removed = before.Except(after).Count();
+            if (removed == 0) return null;
+            var records = TermRecords(term, prev, bySeq);
+            var taken = 0;
+            for (var i = 1; i < records.Count; i++)
+                taken += records[i - 1].Casters.Select(c => c.Address).Except(records[i].Casters.Select(c => c.Address)).Count();
+            var startSize = records.Count > 0 ? records[0].Casters.Count : before.Count;
+            var cap = startSize - (startSize / 2 + 1);
+            return taken + removed > cap
+                ? $"a drawn term takes out at most {cap} member(s); this one has taken {taken} and this record takes {removed} more"
+                : null;
+        }
+
         /// <summary>
         /// The block a term's rotation is for and from which it may be signed: the lapse for an elected committee's term; for a
         /// drawn term the block its seed is fixed at, Globals.CommitteeSeedDeadlineBlocks before the lapse, so the seats have

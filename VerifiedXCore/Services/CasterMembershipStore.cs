@@ -615,6 +615,8 @@ namespace VerifiedXCore.Services
             { reason = notAHold; return false; }
             if (VreeElection.TermRefusal(prev, candidate, atHeight ?? Globals.LastBlock?.Height ?? -1, bySeq ?? GetBySeq, termEnded) is { } termOver)
             { reason = termOver; return false; }
+            if (VreeElection.DrawRefusal(prev, candidate, bySeq ?? GetBySeq) is { } notTheDraw)
+            { reason = notTheDraw; return false; }
 
             var prevSet = prev.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
             var need = prevSet.Count / 2 + 1;
