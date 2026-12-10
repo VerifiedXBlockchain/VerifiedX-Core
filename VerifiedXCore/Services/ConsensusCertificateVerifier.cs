@@ -31,20 +31,22 @@ namespace VerifiedXCore.Services
         /// Wave 3: the set of addresses whose attestations COUNT for a block at this height —
         /// the membership committee when active, else the legacy BlockCasters ∪ KnownCasters view.
         /// Wave 4: during cooperative bootstrap the agreed seeds are always eligible attestors.
-        /// From Globals.SlashBurnHeight less the members slashed as of the block's parent (<see cref="WithoutSlashed"/>).
+        /// From Globals.SlashBurnHeight less the members slashed or exited as of the block's parent (<see cref="WithoutDeparted"/>).
         /// </summary>
-        public static HashSet<string> AttestorSetForHeight(long height) => WithoutSlashed(AttestorsForHeight(height), height);
+        public static HashSet<string> AttestorSetForHeight(long height) => WithoutDeparted(AttestorsForHeight(height), height);
 
         /// <summary>
-        /// From Globals.SlashBurnHeight the attestations of a member slashed as of the parent of <paramref name="height"/>
-        /// count for nothing, while the attestations needed stay the record's (<see cref="RequiredAttestationsFor"/>): with
-        /// one of five slashed a block needs three of the other four. <paramref name="set"/> itself is left as it is. The
-        /// release proof reads the slashed members it leaves out as the uncountable ones (ReleaseProof.JudgesFor).
+        /// From Globals.SlashBurnHeight the attestations of a member slashed, or whose bond's exit was recorded, as of the parent
+        /// of <paramref name="height"/> count for nothing (its roles ended at its slash or its exit height), while the
+        /// attestations needed stay the record's (<see cref="RequiredAttestationsFor"/>): with one of five gone a block needs
+        /// three of the other four. Read from the bond rows as of that parent on any tip (ValidatorBond.ExitAsOf).
+        /// <paramref name="set"/> itself is left as it is. The release proof reads the members it leaves out as the uncountable
+        /// ones (ReleaseProof.JudgesFor).
         /// </summary>
-        public static HashSet<string> WithoutSlashed(HashSet<string> set, long height)
+        public static HashSet<string> WithoutDeparted(HashSet<string> set, long height)
         {
-            var slashed = ValidatorBond.SlashedAmong(set, height);
-            return slashed.Count == 0 ? set : set.Where(a => !slashed.Contains(a)).ToHashSet(StringComparer.Ordinal);
+            var departed = ValidatorBond.DepartedAmong(set, height);
+            return departed.Count == 0 ? set : set.Where(a => !departed.Contains(a)).ToHashSet(StringComparer.Ordinal);
         }
 
         /// <summary><see cref="AttestorSetForHeight"/> with every member: what the legacy era's quorum is counted over.</summary>
@@ -65,12 +67,12 @@ namespace VerifiedXCore.Services
         /// The attestors of this block. A block carrying a valid election record is judged by that record's committee,
         /// whatever this node holds: the record is what a node reorging onto the branch, or one that missed the gossip,
         /// does not have yet. A block past an elected committee's term has no attestors. From Globals.SlashBurnHeight the
-        /// members slashed as of its parent are not among them (<see cref="WithoutSlashed"/>).
+        /// members slashed or exited as of its parent are not among them (<see cref="WithoutDeparted"/>).
         /// </summary>
         public static HashSet<string> AttestorSetFor(Block block)
         {
             var carried = VreeElection.CarriedCommittee(block);
-            if (carried != null) return WithoutSlashed(carried, block.Height);
+            if (carried != null) return WithoutDeparted(carried, block.Height);
             var bySeq = MembershipChain.ActiveAt(block.Height) ? MembershipChain.BySeqAt(block.Height) : CasterMembershipStore.GetBySeq;
             if (VreeElection.Lapsed(CasterMembershipStore.GetForHeight(block.Height), block.Height, bySeq))
                 return new HashSet<string>(StringComparer.Ordinal);

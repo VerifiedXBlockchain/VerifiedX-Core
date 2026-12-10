@@ -51,7 +51,8 @@ namespace VerifiedXCore.Services
     /// carries its first accepted evidence. From <see cref="Globals.SlashBurnHeight"/> an attestation offence at or above that
     /// height (an election one from <see cref="Globals.ElectionSlashBurnHeight"/>) also burns min(balance, the stake) from
     /// the signer, with nothing credited, and slashes its bond for good (<see cref="ValidatorBondRow.SlashedAtHeight"/>): the
-    /// address is ejected, and evidence against it is refused from then on. P is untouched until its next change point.
+    /// address is ejected, and evidence against it is refused from then on. P is untouched until its next change point. From
+    /// that height too an attestation signed above the signer's exit height is no offence: its roles ended there.
     /// </summary>
     public static class SlashingEvidence
     {
@@ -191,6 +192,11 @@ namespace VerifiedXCore.Services
             string NoBond(long? at) => $"{signer} held no validator bond{(at is { } h ? $" at block {h}" : "")}: there is no validator to record evidence against.";
             if (bond == null) return (NoBond(claim.BondHeightBeforeSeat), null);
             if (claim.BondHeightBeforeSeat is { } known && !ValidatorBond.HeldAt(bond, known)) return (NoBond(known), null);
+            // From the burn height a member's roles end at its exit height: the verifier counts nothing it signs above it, so
+            // such an attestation is no offence. Read at the message's own height, as the verifier read the member there (an
+            // act below the gate counted, and stays evidence).
+            if (kind == AttestationKind && ValidatorBond.BurnActive(claim.MessageHeight) && ValidatorBond.ExitAsOf(bond, claim.MessageHeight) is long exitedAt)
+                return ($"{signer} exited at block {exitedAt}: its role had ended before height {claim.MessageHeight}, so nothing it signed there counts.", null);
             BeforeChainReadForTests?.Invoke();
             var (seatRefusal, bondHeight) = claim.Seat();
             if (seatRefusal != null) return (seatRefusal, null);

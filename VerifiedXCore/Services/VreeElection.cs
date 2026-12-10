@@ -778,8 +778,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Whether the set and the signatures are the ones this epoch gives: the record recomputes entry for entry, and two
         /// thirds of the electorate signed its payload. Nothing here reads a clock. From Globals.SlashBurnHeight an elector
-        /// slashed by a block below the record's effective height (the block that carries it) signs for nothing, while the two
-        /// thirds stay those of the whole electorate (<see cref="SignersCounted"/>).
+        /// slashed, exited or holding no bond as of the record's effective height (the block that carries it) signs for
+        /// nothing, while the two thirds stay those of the whole electorate (<see cref="SignersCounted"/>).
         /// </summary>
         internal static string? ContentRefusal(ElectionEpoch? epoch, CasterMembershipRecord prev, CasterMembershipRecord c)
         {
@@ -812,7 +812,7 @@ namespace VerifiedXCore.Services
             if (signatures.Count > need) return $"{signatures.Count} signatures, more than the {need} that ratify";
             var payload = CasterMembershipStore.CanonicalPayload(c);
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            var slashed = ValidatorBond.SlashedAmong(signatures.Select(sig => sig?.SignerAddress ?? ""), c.EffectiveFromHeight);
+            var slashed = ValidatorBond.DepartedAmong(signatures.Select(sig => sig?.SignerAddress ?? ""), c.EffectiveFromHeight);
             var valid = 0;
             foreach (var sig in signatures)
             {
@@ -828,13 +828,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The electors of <paramref name="epoch"/> whose signature counts on a record taking effect at
-        /// <paramref name="effectiveHeight"/>: all of them, less (from Globals.SlashBurnHeight) those slashed by a block below
-        /// it. A collector asks and keeps only these, as <see cref="ContentRefusal"/> counts only these.
+        /// <paramref name="effectiveHeight"/>: all of them, less (from Globals.SlashBurnHeight) those slashed, exited or holding
+        /// no bond as of the block before it (<see cref="ValidatorBond.DepartedAmong"/>). A collector asks and keeps only these, as <see cref="ContentRefusal"/> counts only these.
         /// </summary>
         public static HashSet<string> SignersCounted(ElectionEpoch epoch, long effectiveHeight)
         {
             var counted = new HashSet<string>(epoch.Electors.Keys, StringComparer.Ordinal);
-            counted.ExceptWith(ValidatorBond.SlashedAmong(counted, effectiveHeight));
+            counted.ExceptWith(ValidatorBond.DepartedAmong(counted, effectiveHeight));
             return counted;
         }
 
@@ -1006,7 +1006,7 @@ namespace VerifiedXCore.Services
             // From the burn height a carried record, as any other, seats no address slashed below this block, and a signer so
             // slashed counts for nothing (ContentRefusal, ValidateBootstrapReset). The electorate and its ranking stay as the
             // epoch froze them: a slash after that changes who may sit and whose signature counts, never who was an elector.
-            if (CasterMembershipStore.SeatsSlashedRefusal(prev, r, block.Height) != null) return CarriedVerdict.Invalid;
+            if (CasterMembershipStore.SeatsDepartedRefusal(prev, r, block.Height) != null) return CarriedVerdict.Invalid;
             if (r.ChangeType == CasterMembershipStore.BootstrapResetChangeType)
             {
                 // The seeds' set as hard-coded, two seed signatures. Each seed checked the stall on its own clock before it

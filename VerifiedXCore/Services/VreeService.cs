@@ -220,9 +220,10 @@ namespace VerifiedXCore.Services
             var replies = await NetworkStallSurvey.CollectAsync(known, HttpTimeoutSeconds);
             var unreachable = CommitteeUnreachableAt(committee, known, replies, view.TipHeight);
             await VerifyClaimsAsync(view, replies);
-            // From the burn height a candidate slashed as of the next block is passed over as one found down: no record seats it.
+            // From the burn height a candidate slashed, exited or holding no bond as of the next block is passed over as one
+            // found down: no record seats it.
             var down = VreeElection.DownAmong(candidates, replies, view.TipHeight);
-            down.UnionWith(ValidatorBond.SlashedAmong(candidates.Select(c => c.Address), view.TipHeight + 1));
+            down.UnionWith(ValidatorBond.DepartedAmong(candidates.Select(c => c.Address), view.TipHeight + 1));
             _survey = new Survey(view.TipHash, TimeUtil.GetTime(), unreachable, down);
         }
 
@@ -330,7 +331,7 @@ namespace VerifiedXCore.Services
             if (record.Casters.Count < CasterMembershipStore.MinCommitteeSize)
                 return new VreeSignatureAnswer { SignerAddress = self, Refusal = "the rung has too few members" };
             // A rung no block can carry is not signed: it would hold this elector's one signature for the rung.
-            if (CasterMembershipStore.SeatsSlashedRefusal(view.Prev, record, record.EffectiveFromHeight) is { } seatsSlashed)
+            if (CasterMembershipStore.SeatsDepartedRefusal(view.Prev, record, record.EffectiveFromHeight) is { } seatsSlashed)
                 return new VreeSignatureAnswer { SignerAddress = self, Refusal = $"the rung {seatsSlashed}" };
             if (_mySignatures.TryGetValue($"{self}|{record.RecordHash}", out var known))
                 return new VreeSignatureAnswer { SignerAddress = self, Signature = known, RecordHash = record.RecordHash };
@@ -476,7 +477,7 @@ namespace VerifiedXCore.Services
         {
             var record = view.Build(rung, replaced);
             if (string.IsNullOrEmpty(record.RecordHash) || record.Casters.Count < CasterMembershipStore.MinCommitteeSize) return;   // a rung this epoch cannot fill
-            if (CasterMembershipStore.SeatsSlashedRefusal(view.Prev, record, record.EffectiveFromHeight) != null) return;           // nor one that seats a slashed address
+            if (CasterMembershipStore.SeatsDepartedRefusal(view.Prev, record, record.EffectiveFromHeight) != null) return;           // nor one that seats a departed address
             var counted = VreeElection.SignersCounted(view.Epoch, record.EffectiveFromHeight);
             var head = CasterMembershipStore.GetCurrent();
             if (head != null && string.Equals(head.RecordHash, record.RecordHash, StringComparison.OrdinalIgnoreCase))

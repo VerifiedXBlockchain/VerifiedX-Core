@@ -23,6 +23,15 @@ namespace VerifiedXCore.Tests
             DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
                 .Upsert(new ValidatorBondRow { Address = address, BondedAtHeight = 1, SlashedAtHeight = slashedAt, ExitHeight = exitHeight });
 
+        /// <summary>
+        /// Every member and elector holds a bond from block 1: from the gate an address no bond holds a stake for has no
+        /// committee role (ValidatorBond.DepartedAmong), so a test of one rule starts with every bond in place.
+        /// </summary>
+        private void BondEveryone()
+        {
+            foreach (var m in _committee.Concat(_electors)) BondOf(m.Address);
+        }
+
         private sealed class BurnGate : IDisposable
         {
             private readonly long _prior = Globals.SlashBurnHeight;
@@ -45,6 +54,7 @@ namespace VerifiedXCore.Tests
         public void TheElectionsSurvey_CountsSlashedAndExitedMembersUnreachable_AgainstTheRecordsQuorum(int size)
         {
             using var gate = new BurnGate(H - 1_000);
+            BondEveryone();
             var record = Ordinary(HeadSeq, 500, "prev", _committee.Take(size));
             var members = record.Casters.Select(c => c.Address).ToList();
             var quorum = ConsensusQuorum.Required(size);
@@ -71,6 +81,7 @@ namespace VerifiedXCore.Tests
         public void AnElectorSlashedAtOrBelowTheBondHeight_IsNoElector_SeatsOrNot()
         {
             using var gate = new BurnGate(long.MaxValue);
+            BondEveryone();
             BondOf(_electors[0].Address, slashedAt: H);          // slashed by the stall height
             BondOf(_electors[1].Address, slashedAt: H + 1);      // slashed after it: an elector of this epoch
 
@@ -100,6 +111,7 @@ namespace VerifiedXCore.Tests
         public void ASlashedOrExitedMember_IsRemovedWithNoGrace_AndHoldsNoProposerRole(int size)
         {
             using var gate = new BurnGate(H - 1_000);
+            BondEveryone();
             var head = Ordinary(HeadSeq + 1, 600, _head.RecordHash, _committee.Take(size));
             Store(head);
             var members = head.Casters.Select(c => c.Address).ToList();   // in address order
@@ -138,6 +150,7 @@ namespace VerifiedXCore.Tests
         public void ANodeThatFindsItselfSlashedOrExited_StopsCasting()
         {
             using var gate = new BurnGate(H - 1_000);
+            BondEveryone();
             Store(Ordinary(HeadSeq + 1, 600, _head.RecordHash, _committee));
             var (slashed, exited, honest) = (_committee[0].Address, _committee[1].Address, _committee[2].Address);
             BondOf(slashed, slashedAt: H - 5);
@@ -206,6 +219,7 @@ namespace VerifiedXCore.Tests
         public void ACarriedRotation_SeatsNoAddressSlashedBeforeItsBlock_AndASlashedElectorSignsForNothing()
         {
             using var gate = new BurnGate(long.MaxValue);
+            BondEveryone();
             var interim = InstallInterim();
             var L = interim.LapseHeight;
             StallAt(L, 5);
@@ -246,6 +260,54 @@ namespace VerifiedXCore.Tests
             // Below the gate the slashes are not read.
             Signed(rotation, electors.Take(need).Select(Of));
             BondOf(newcomer, slashedAt: L + 5);
+            gate.Set(long.MaxValue);
+            Assert.Equal(VreeElection.CarriedVerdict.Valid, Carried());
+        }
+
+        /// <summary>
+        /// An elector whose bond's exit was recorded after the lapse stays an elector of the frozen epoch, but from the gate its
+        /// signature counts for nothing in the carried rotation while two thirds of the whole electorate are still needed, as
+        /// a slashed elector's. Its signature counts if the exit is recorded by the carrying block itself, and below the gate.
+        /// </summary>
+        [Fact]
+        public void ACarriedRotation_DoesNotCountAnExitedElectorsSignature_AndTheNeedStays()
+        {
+            using var gate = new BurnGate(long.MaxValue);
+            BondEveryone();
+            var interim = InstallInterim();
+            var L = interim.LapseHeight;
+            StallAt(L, 5);
+            VreeElection.ClearCachesForTests();
+            var view = View();
+            Assert.True(view.IsRotation);
+            var need = view.Epoch.RatifyNeeded;
+            var electors = view.Epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var rotation = Signed(view.Build(0), electors.Take(need).Select(Of));
+            var signer = rotation.Signatures.Select(sig => sig.SignerAddress).First(a => rotation.Casters.All(c => c.Address != a));
+            var carriedAt = L + VreeElection.HandoverBlocks;
+            StallAt(carriedAt - 1, 5);
+            VreeElection.CarriedVerdict Carried()
+            {
+                VreeElection.ClearCachesForTests();
+                return VreeElection.JudgeCarried(BlockAt(carriedAt, Globals.LastBlock.Hash, 0, Members(rotation).Take(3), rotation));
+            }
+            Assert.Equal(VreeElection.CarriedVerdict.Valid, Carried());
+
+            gate.Set(L - 100);
+            Assert.Equal(VreeElection.CarriedVerdict.Valid, Carried());
+            BondOf(signer, exitHeight: carriedAt);                 // recorded by the carrying block: it still signs for it
+            Assert.Equal(VreeElection.CarriedVerdict.Valid, Carried());
+            BondOf(signer, exitHeight: carriedAt - 1);             // recorded below it
+            Assert.Contains(signer, VreeElection.EpochForRotation(interim, view.Prev)!.Electors.Keys);
+            Assert.DoesNotContain(signer, VreeElection.SignersCounted(view.Epoch, rotation.EffectiveFromHeight));
+            Assert.Equal(VreeElection.CarriedVerdict.Invalid, Carried());
+            Assert.Equal(need, view.Epoch.RatifyNeeded);
+            Signed(rotation, electors.Where(a => a != signer).Take(need).Select(Of));
+            Assert.Equal(VreeElection.CarriedVerdict.Valid, Carried());
+
+            // Below the gate the exit is not read.
+            Signed(rotation, electors.Take(need).Select(Of));
+            Assert.Equal(VreeElection.CarriedVerdict.Invalid, Carried());
             gate.Set(long.MaxValue);
             Assert.Equal(VreeElection.CarriedVerdict.Valid, Carried());
         }

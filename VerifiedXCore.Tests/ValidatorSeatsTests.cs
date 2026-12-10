@@ -26,7 +26,7 @@ namespace VerifiedXCore.Tests
     /// from block 600, a change point every 100 blocks, an age of 300 blocks, a sign of life within 200.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class ValidatorSeatsTests : IDisposable
+    public partial class ValidatorSeatsTests : IDisposable
     {
         private const long BondRule = 200;
         private const long Grandfather = 180;

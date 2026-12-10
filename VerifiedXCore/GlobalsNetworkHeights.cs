@@ -181,6 +181,11 @@ namespace VerifiedXCore
             Globals.ReleaseProofHeight = Math.Max(Globals.ReleaseProofHeight, Globals.SlashableMessageV2Height);
             Globals.SlashBurnHeight = Math.Max(Math.Max(Globals.SlashBurnHeight, Globals.EvidenceRecordHeight), Math.Max(Globals.ReleaseProofHeight,
                 Globals.MembershipChainHeight == long.MaxValue ? long.MaxValue : Globals.MembershipChainHeight + 1));
+            // Roles end for an address no bond held as of a block's parent, so the burn is at least two blocks above the one
+            // that seeds the bonds: at or below it every caster reads unbonded, and one block above it a bond released at its
+            // first look reads differently while the block is judged and when it is rebuilt.
+            Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight,
+                Globals.ValidatorBondHeight >= long.MaxValue - 2 ? long.MaxValue : Globals.ValidatorBondHeight + 2);
             Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
         }

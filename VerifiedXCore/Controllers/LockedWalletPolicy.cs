@@ -128,7 +128,7 @@ namespace VerifiedXCore.Controllers
             "VBTC.GetWithdrawalPin", "VBTC.GetVaultBitcoin", "VBTC.GetBitcoinAttestationStatus", "VBTC.GetSecurityFigures", "VBTC.GetBridgeExit",
             "VBTC.GetRawBumpWithdrawalFeeTxData", "VBTC.SendRawBumpWithdrawalFeeTx",
             "VBTC.GetRawReleaseWithdrawalTxData", "VBTC.SendRawReleaseWithdrawalTx",
-            "VBTC.GetValidatorBond",
+            "VBTC.GetValidatorBond", "VBTC.GetSlashGateReadout",
 
             // ── Browser wallet (reads) and explorer ─────────────────────────────────────────
             "Wallet.Index", "Wallet.GetAccounts", "Wallet.GetTransactions", "Wallet.GetNFTs", "Wallet.GetBitcoinAccounts",
