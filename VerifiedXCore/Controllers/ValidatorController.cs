@@ -649,7 +649,14 @@ namespace VerifiedXCore.Controllers
                 // Witnesses are kept only beside a text naming blocks given up at the height, and only as many as may be read.
                 ConsensusCertificateVerifier.KeepReadFields(att, body.BlockHeight);
 
-                if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, body.BlockHash, att, out var err))
+                // Where the block is in hand (the one this caster signed there, or one staged), a copy whose release proof passes
+                // replaces one kept first whose proof does not. The block is looked for only when two copies meet.
+                var proofCounts = new Lazy<Func<CasterAttestation, bool>?>(() => ConsensusCertificateVerifier.ProofCountsFor(
+                    AttestationGuard.SignedBlockAt(body.BlockHeight) is { } signedHere && string.Equals(signedHere.Hash, body.BlockHash, StringComparison.OrdinalIgnoreCase) ? signedHere
+                    : BlockDownloadService.BlockDict.TryGetValue(body.BlockHeight, out var staged)
+                        ? staged.ToList().Select(x => x.block).FirstOrDefault(b => string.Equals(b?.Hash, body.BlockHash, StringComparison.OrdinalIgnoreCase)) : null));
+                if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, body.BlockHash, att, out var err,
+                        text == null ? null : a => proofCounts.Value?.Invoke(a) ?? false))
                     return Conflict(err);
 
                 return Ok();
@@ -1668,6 +1675,10 @@ namespace VerifiedXCore.Controllers
                 IsBlockCaster = Globals.IsBlockCaster,
                 // SEAT-HEAL: casting right now (resumed, record current). Peers time a member's absence by this.
                 Casting = CasterSeatService.CastingNow,
+                // The height through which this node signs nothing slashable (a stored silence or the restart floor); 0 when
+                // none, long.MaxValue while unknown. Peers' absence timers allow a short one; an election counts a candidate
+                // silenced past the tip as down. Reported by every validator, caster or not.
+                SilencedThrough = SigningRecord.SilencedThroughReported(),
                 InBootstrap = Globals.IsBootstrapMode,
                 BootstrapState = BootstrapCoordinationService.State.ToString(),
                 StateTreiSynced = StateTreiStatusService.IsSynced(),
