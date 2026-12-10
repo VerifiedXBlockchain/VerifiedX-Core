@@ -247,6 +247,8 @@ namespace VerifiedXCore.Services
             public string Kind { get; set; } = "";
             public string Address { get; set; } = "";
             public long At { get; set; }
+            /// <summary>The hash of the block that reached it: a notice whose block a fork replaced is not given.</summary>
+            public string BlockHash { get; set; } = "";
         }
 
         private const string ReachedCollection = "rsrv_seat_key_notices";
@@ -255,14 +257,27 @@ namespace VerifiedXCore.Services
 
         private static void KeepReached(SeatEvent e)
         {
-            try { Reached()?.Upsert(new ReachedKeyNotice { Id = $"{e.Kind}|{e.Address}|{e.At}", Height = e.Height, Kind = e.Kind, Address = e.Address, At = e.At }); }
+            try
+            {
+                Reached()?.Upsert(new ReachedKeyNotice
+                {
+                    Id = $"{e.Kind}|{e.Address}|{e.At}", Height = e.Height, Kind = e.Kind, Address = e.Address, At = e.At,
+                    BlockHash = BlockchainData.GetBlockByHeight(e.Height)?.Hash ?? "",
+                });
+            }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices: keeping a key notice: {ex.Message}", "SeatNotices.KeepReached()"); }
         }
 
         /// <summary>The key steps this node saw reached, as feed events.</summary>
         private static IEnumerable<SeatEvent> ReachedKeyNotices()
         {
-            try { return Reached()?.FindAll().Select(r => new SeatEvent(r.Height, r.Kind, r.Address, r.At)).ToList() ?? new List<SeatEvent>(); }
+            // Only those whose block is still the chain's: a fork that replaced it may not have reached the step at all.
+            try
+            {
+                return Reached()?.FindAll()
+                    .Where(r => r.BlockHash.Length > 0 && string.Equals(BlockchainData.GetBlockByHeight(r.Height)?.Hash, r.BlockHash, StringComparison.Ordinal))
+                    .Select(r => new SeatEvent(r.Height, r.Kind, r.Address, r.At)).ToList() ?? new List<SeatEvent>();
+            }
             catch { return new List<SeatEvent>(); }
         }
 

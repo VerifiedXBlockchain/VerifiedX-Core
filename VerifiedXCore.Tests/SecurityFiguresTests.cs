@@ -8,6 +8,7 @@ using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Controllers;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using Xunit;
@@ -288,6 +289,8 @@ namespace VerifiedXCore.Tests
 
                 // The block is committed (the feed keeps the step it reached); then the key's coin is swept and the key
                 // replaced: the notice stays on the feed for a reader who had not read it yet.
+                Globals.LastBlock.Transactions = new List<Transaction>();
+                BlockchainData.GetBlocks().InsertSafe(Globals.LastBlock);
                 SeatNotices.AfterCommit(Globals.LastBlock.Height);
                 BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = "t1:0", SmartContractUID = "v1", ValueSats = 77_000, Status = VaultCoinStatus.Spent, ScriptHex = "bb", CreatedInHeight = 1 },
                     BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindById("t1:0"));
@@ -297,6 +300,11 @@ namespace VerifiedXCore.Tests
                 Globals.LastBlock = new Block { Height = 5_000 + 150_010, Hash = $"fig-{Guid.NewGuid():N}" };
                 Assert.Empty(JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!["KeysHeldPastExit"]!);
                 Assert.Single(SeatNotices.Events(5_000 + 150_000 - 1, Globals.LastBlock.Height), e => e.Kind == SeatNotices.KeyHeldPastExit);
+                // A fork replaced the block that reached it (and swept first): the kept notice is not given.
+                var blocks = BlockchainData.GetBlocks();
+                blocks.DeleteMany(b => b.Height == 5_000 + 150_000);
+                blocks.InsertSafe(new Block { Height = 5_000 + 150_000, Hash = $"fork-{Guid.NewGuid():N}", Transactions = new List<Transaction>() });
+                Assert.DoesNotContain(SeatNotices.Events(5_000 + 150_000 - 1, Globals.LastBlock.Height), e => e.Kind == SeatNotices.KeyHeldPastExit);
                 bb.RetiredAtVfxHeight = 0;                                   // back to the unswept key for the publish step
                 BtcAttestStore.SaveScript(bb);
                 BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = "t1:0", SmartContractUID = "v1", ValueSats = 77_000, Status = VaultCoinStatus.Unspent, ScriptHex = "bb", CreatedInHeight = 1 },
