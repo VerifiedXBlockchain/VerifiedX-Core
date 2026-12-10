@@ -115,6 +115,10 @@ namespace VerifiedXCore.Services
             LastFinal(db) is { } f && height <= FinalityVote.HeightOf(f.Epoch);
 
         /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats in force at the last final checkpoint at or below it.</summary>
+        /// <summary>Whether <paramref name="voter"/> is one of the voters of a link from <paramref name="sourceEpoch"/>.</summary>
+        public static bool IsVoterOf(string voter, long sourceEpoch, LiteDatabase? db = null) =>
+            VotersFor(sourceEpoch, db).BinarySearch(voter, StringComparer.Ordinal) >= 0;
+
         public static List<string> VotersFor(long sourceEpoch, LiteDatabase? db = null)
         {
             var final = Checkpoints(db).Find(x => x.Final && x.Epoch <= sourceEpoch).OrderByDescending(x => x.Epoch).FirstOrDefault();
@@ -140,11 +144,70 @@ namespace VerifiedXCore.Services
             var tip = Globals.LastBlock?.Height ?? 0;
             if (tip + 1 < Globals.FinalityEnforceHeight) return null;
             var final = LastFinal(db);
-            if (final == null) return null;
-            var finalHeight = FinalityVote.HeightOf(final.Epoch);
+            if (final != null) NoteFinal(FinalityVote.HeightOf(final.Epoch), final.Hash);
+            // The highest final checkpoint this node has accepted, not only the state's: a snapshot from before the votes
+            // that finalized a checkpoint would otherwise make it forgotten, and a later rollback could remove it.
+            // A mark that cannot be read may be the only record of a newer final checkpoint: nothing is removed then.
+            if (AcceptedFinalHeight() is not long accepted)
+                return "the node's mark of the final checkpoint it accepted cannot be read; nothing is rolled back until it can";
+            var finalHeight = Math.Max(final == null ? -1 : FinalityVote.HeightOf(final.Epoch), accepted);
+            if (finalHeight < 0) return null;
             if (targetHeight >= finalHeight) return null;
             if (PinOrders(targetHeight)) return null;
             return $"block {finalHeight} is final: nothing is rolled back below it (asked to keep blocks up to {targetHeight})";
+        }
+
+        /// <summary>This node's mark of the highest final checkpoint it accepted (its config database: outside the state a restore replaces).</summary>
+        public sealed class AcceptedFinalRow
+        {
+            public int Id { get; set; } = 1;
+            /// <summary>The chain's name at the checkpoint when it was accepted: a mark from another chain epoch (a chain reset) does not count.</summary>
+            public string ChainId { get; set; } = "";
+            public long Height { get; set; }
+            public string Hash { get; set; } = "";
+        }
+
+        private const string AcceptedFinalCollection = "rsrv_finality_accepted";
+        private static readonly object AcceptedLock = new();
+
+        /// <summary>Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.</summary>
+        internal static void NoteFinal(long height, string hash)
+        {
+            try
+            {
+                var col = DbContext.DB_Config?.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection);
+                if (col == null) return;
+                var chainId = ConsensusMessageFormatter.ChainIdAt(height);
+                lock (AcceptedLock)
+                {
+                    var row = col.FindById(1);
+                    if (row != null && row.ChainId == chainId && row.Height >= height) return;
+                    col.Upsert(new AcceptedFinalRow { ChainId = chainId, Height = height, Hash = hash ?? "" });
+                }
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint could not be noted: {ex.Message}", "Finality.NoteFinal"); }
+        }
+
+        /// <summary>Test seam: a failing read of the mark.</summary>
+        internal static bool AcceptedFinalReadFailsForTests;
+
+        /// <summary>The height of the highest final checkpoint this node accepted on this chain, -1 for none, or null when it cannot be read.</summary>
+        internal static long? AcceptedFinalHeight()
+        {
+            try
+            {
+                if (AcceptedFinalReadFailsForTests) throw new IOException("test");
+                var db = DbContext.DB_Config;
+                if (db == null) return null;
+                var row = db.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection).FindById(1);
+                if (row == null || row.Height <= 0) return -1;
+                return row.ChainId == ConsensusMessageFormatter.ChainIdAt(row.Height) ? row.Height : -1;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint cannot be read: {ex.Message}", "Finality.AcceptedFinalHeight");
+                return null;
+            }
         }
 
         /// <summary>Whether a pinned checkpoint above <paramref name="targetHeight"/> names another block than this node holds there.</summary>
@@ -238,6 +301,26 @@ namespace VerifiedXCore.Services
         public static int WaitSeconds =>
             (int)Math.Min(int.MaxValue, (3 * Globals.FinalityEpochBlocks + Globals.FinalityVoteDelayBlocks) * Math.Max(1, Globals.BlockTime / 1000) + 300);
 
+        /// <summary>
+        /// Why <paramref name="block"/>, with the chain stored below it, is not this network's, or null: from the enforce
+        /// height every checkpoint pin at or below the block must be the block there (the block itself, its parent, or the
+        /// stored block). Asked of every block validated and applied, so a rebuild stops at a stored block that parts from a
+        /// pin, and a node whose stored chain conflicts with a pin a release added below its tip goes no further.
+        /// </summary>
+        public static string? PinnedChainRefusal(Block block)
+        {
+            if (block == null || Globals.CheckpointPins.Count == 0) return null;
+            foreach (var pin in Globals.CheckpointPins)
+            {
+                if (pin.Height < Globals.FinalityEnforceHeight || pin.Height > block.Height) continue;
+                var hash = pin.Height == block.Height ? block.Hash
+                    : pin.Height == block.Height - 1 ? block.PrevHash
+                    : BlockchainData.GetBlockByHeight(pin.Height)?.Hash;
+                if (CheckpointPinRefusal(pin.Height, hash ?? "(not held)") is { } refusal) return refusal;
+            }
+            return null;
+        }
+
         /// <summary>Whether votes for <paramref name="targetEpoch"/> are pardoned by a pinned checkpoint (never finality evidence).</summary>
         public static bool Pardoned(long targetEpoch) =>
             Globals.PinnedCheckpoints.Any(p => targetEpoch >= p.FirstPardonedEpoch && targetEpoch <= p.LastPardonedEpoch);
@@ -248,8 +331,9 @@ namespace VerifiedXCore.Services
         public static void OnBlockStart(Block block, LiteDatabase? db = null)
         {
             if (block == null) return;
-            // A rebuild from stored blocks applies them without validating them again: the pinned block is checked here too.
-            if (block.Height > 0 && CheckpointPinRefusal(block.Height - 1, block.PrevHash) is { } notPinned)
+            // A rebuild from stored blocks applies them without validating them again: the pins are checked here too, the
+            // block's own hash included, and every pin below it against the stored chain.
+            if (PinnedChainRefusal(block) is { } notPinned)
                 throw new NodeStateFaultException($"{notPinned}; this node's stored chain must be replaced");
             if (FirstEpoch == long.MaxValue) return;
             var first = FinalityVote.HeightOf(FirstEpoch);
@@ -374,7 +458,12 @@ namespace VerifiedXCore.Services
             var mine = CheckpointCommitment.At(targetHeight, db)?.Commitment ?? "";
             var other = onLink.Where(r => !r.Counted).GroupBy(r => r.Commitment).OrderByDescending(g => g.Count()).FirstOrDefault();
             if (other != null && other.Count() >= need)
+            {
+                // A lasting stop: this node signs nothing slashable (attestations, election records, votes) from state two
+                // thirds of the seats rejected, until an operator restores or rebuilds it and clears the record.
+                SigningRecord.Silence(long.MaxValue / 4, $"finality: two thirds of the seats committed to another state at checkpoint {targetHeight}");
                 throw new NodeStateFaultException($"{other.Count()} of {voters.Count} seats committed to state {other.Key} at checkpoint {targetHeight}, and this node's state there is {(mine.Length > 0 ? mine : "not committed")}: it has diverged and must be restored or rebuilt");
+            }
 
             if (onLink.Count(r => r.Counted) < need) return;
             var targetRow = Checkpoints(db).FindById(target);
@@ -395,11 +484,12 @@ namespace VerifiedXCore.Services
                 sourceRow.FinalAtHeight = height;
                 sourceRow.LastModifiedHeight = StateWriteContext.StampHeight;
                 Checkpoints(db).Upsert(sourceRow);
+                if (db == null) NoteFinal(FinalityVote.HeightOf(sourceRow.Epoch), sourceRow.Hash);
             }
         }
 
-        /// <summary>The votes this node holds that a block at <paramref name="height"/> could carry now, in transactions of at most the votes a transaction holds.</summary>
-        public static List<List<FinalityVotePool.Received>> Includable(long height, LiteDatabase? db = null)
+        /// <summary>The votes this node holds that a block at <paramref name="height"/> could carry now.</summary>
+        public static List<FinalityVotePool.Received> Includable(long height, LiteDatabase? db = null)
         {
             var current = FinalityVote.EpochOf(height);
             var ready = new List<FinalityVotePool.Received>();
@@ -407,7 +497,26 @@ namespace VerifiedXCore.Services
             for (var epoch = current - Globals.FinalityVoteKeepEpochs; epoch <= current; epoch++)
                 foreach (var r in FinalityVotePool.ForTarget(epoch))
                     if (VoteRefusal(new Carried(r.Vote, r.Signature), height, db, cache) == null) ready.Add(r);
-            return ready.Select((r, i) => (r, i)).GroupBy(x => x.i / Globals.FinalityVotesPerTx).Select(g => g.Select(x => x.r).ToList()).ToList();
+            return ready;
+        }
+
+        /// <summary>
+        /// Pure: votes split into transactions a block accepts: each at most Globals.FinalityVotesPerTx votes and
+        /// Globals.FinalityTxMaxChars characters of data. A vote too long to go alone is left out.
+        /// </summary>
+        public static List<List<FinalityVotePool.Received>> Chunks(IEnumerable<FinalityVotePool.Received> votes)
+        {
+            var chunks = new List<List<FinalityVotePool.Received>>();
+            var current = new List<FinalityVotePool.Received>();
+            foreach (var v in votes)
+            {
+                var next = current.Append(v).ToList();
+                if (next.Count <= Globals.FinalityVotesPerTx && ToData(next).Length <= Globals.FinalityTxMaxChars) { current = next; continue; }
+                if (current.Count > 0) chunks.Add(current);
+                current = ToData(new[] { v }).Length <= Globals.FinalityTxMaxChars ? new List<FinalityVotePool.Received> { v } : new List<FinalityVotePool.Received>();
+            }
+            if (current.Count > 0) chunks.Add(current);
+            return chunks;
         }
     }
 }
