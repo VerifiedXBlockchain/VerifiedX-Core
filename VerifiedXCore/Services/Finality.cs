@@ -115,12 +115,35 @@ namespace VerifiedXCore.Services
             LastFinal(db) is { } f && height <= FinalityVote.HeightOf(f.Epoch);
 
         /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats in force at the last final checkpoint at or below it.</summary>
+        /// <remarks>
+        /// Less the seats suspended for a finality outage (ValidatorSeats.Step, from the enforce height): when finality has
+        /// stalled, the seats still voting must be able to finalize. This shrinks the set only on a chain whose blocks go
+        /// on (a change point must be reached), and only one side of a split network has a committee quorum to make blocks
+        /// or the electorate to elect one, so two sides cannot each shrink their voters and finalize apart.
+        /// </remarks>
         public static List<string> VotersFor(long sourceEpoch, LiteDatabase? db = null)
         {
             var final = Checkpoints(db).Find(x => x.Final && x.Epoch <= sourceEpoch).OrderByDescending(x => x.Epoch).FirstOrDefault();
             if (final == null) return new List<string>();
-            return ValidatorSeats.SetInForceAt(FinalityVote.HeightOf(final.Epoch), db)?.Members ?? new List<string>();
+            var members = ValidatorSeats.SetInForceAt(FinalityVote.HeightOf(final.Epoch), db)?.Members ?? new List<string>();
+            return members.Where(a => ValidatorSeats.Row(a, db) is not { State: SeatState.Suspended, SuspendedForFinality: true }).ToList();
         }
+
+        /// <summary>
+        /// From the enforce height, the last final checkpoint's epoch when finality has stalled for
+        /// Globals.FinalityOutageEpochs epochs at <paramref name="height"/>; null otherwise.
+        /// </summary>
+        public static long? OutageSince(long height, LiteDatabase? db = null)
+        {
+            if (height < Globals.FinalityEnforceHeight) return null;
+            var final = LastFinal(db);
+            if (final == null) return null;
+            return FinalityVote.EpochOf(height) - final.Epoch >= Globals.FinalityOutageEpochs ? final.Epoch : null;
+        }
+
+        /// <summary>Whether a counted vote of <paramref name="voter"/> targets a checkpoint after <paramref name="epoch"/>.</summary>
+        public static bool VotedSince(string voter, long epoch, LiteDatabase? db = null) =>
+            Votes(db).Exists(x => x.Voter == voter && x.TargetEpoch > epoch && x.Counted);
 
         /// <summary>Whether a voter's vote for a target counts: it is a voter of the link and its bond holds at the target.</summary>
         internal static bool Countable(string voter, List<string> voters, long targetHeight, LiteDatabase? db) =>
@@ -338,6 +361,8 @@ namespace VerifiedXCore.Services
                     IncludedAtHeight = height, LastModifiedHeight = StateWriteContext.StampHeight,
                 });
                 links.Add((v.SourceEpoch, v.TargetEpoch));
+                // From the enforce height a vote carried is a sign of life for the seat that cast it.
+                if (height >= Globals.FinalityEnforceHeight) ValidatorSeats.NoteSignOfLife(v.Voter, height, db);
             }
             foreach (var (source, target) in links.OrderBy(l => l.Item2).ThenBy(l => l.Item1))
                 Count(source, target, height, db);

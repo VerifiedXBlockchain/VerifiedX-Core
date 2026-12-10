@@ -54,6 +54,11 @@ namespace VerifiedXCore.Services
         public long ExitPointHeight { get; set; }
         /// <summary>The block it last declared itself public after being S3C: its age for a seat starts again there.</summary>
         public long PublicSinceHeight { get; set; }
+        /// <summary>
+        /// Its suspension was for a finality outage (no vote counted while finality stalled, Finality.OutageSince): while
+        /// suspended so it is not one of a finality link's voters.
+        /// </summary>
+        public bool SuspendedForFinality { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -112,6 +117,7 @@ namespace VerifiedXCore.Services
         public const string Collection = "validator_seats";
         public const string SetsCollection = "validator_seat_sets";
         private const string SeededMarker = "#seeded";
+        internal const string SeededMarkerForTests = SeededMarker;
 
         private static LiteDatabase Db => DbContext.DB_BtcAttest;
         private static ILiteCollection<ValidatorSeatRow> Rows(LiteDatabase? db) => (db ?? Db).GetCollection<ValidatorSeatRow>(Collection);
@@ -297,6 +303,8 @@ namespace VerifiedXCore.Services
         private static void Step(long height, LiteDatabase? db, bool admit)
         {
             var rows = Rows(db).FindAll().Where(r => r.Address != SeededMarker).OrderBy(r => r.Address, StringComparer.Ordinal).ToList();
+            // From the finality enforce height: when finality has stalled long enough, the last final checkpoint's epoch.
+            var outage = Finality.OutageSince(height, db);
             var n = rows.Count(r => r.State == SeatState.Seat);
 
             foreach (var row in rows)
@@ -318,6 +326,17 @@ namespace VerifiedXCore.Services
                         {
                             row.State = SeatState.Suspended;
                             row.SuspendedAtHeight = height;
+                            row.SuspendedForFinality = false;
+                            Save(row, db);
+                        }
+                        else if (row.State == SeatState.Seat && outage is long lastFinal && !Finality.VotedSince(row.Address, lastFinal, db))
+                        {
+                            // Finality has stalled and this seat has not voted since: out of the voters until it shows life
+                            // again, so the seats still voting can finalize (a third of P offline otherwise freezes it for
+                            // the three days of the plain suspension). Nothing is burned; a sign of life brings it back.
+                            row.State = SeatState.Suspended;
+                            row.SuspendedAtHeight = height;
+                            row.SuspendedForFinality = true;
                             Save(row, db);
                         }
                         else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0 && row.LastSignOfLifeHeight >= row.SuspendedAtHeight)
@@ -421,6 +440,16 @@ namespace VerifiedXCore.Services
             else ValidatorBond.RecordExitPoint(row.Address, height, db);
             row.LeaveRequestedAtHeight = 0;
             row.LeaveToS3C = false;
+            Save(row, db);
+        }
+
+        /// <summary>From the finality enforce height a carried finality vote is a sign of life for its voter (Finality.Apply).</summary>
+        public static void NoteSignOfLife(string address, long height, LiteDatabase? db = null)
+        {
+            if (!Active(height) || string.IsNullOrEmpty(address)) return;
+            var row = Row(address, db);
+            if (row == null || row.LastSignOfLifeHeight >= height) return;
+            row.LastSignOfLifeHeight = height;
             Save(row, db);
         }
 
