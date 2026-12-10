@@ -418,8 +418,10 @@ namespace VerifiedXCore.Data
             }
             try
             {
-                // Before this block's writes: the state through the block before, when it was a finality checkpoint, is committed.
+                // Before this block's writes: the state through the block before, when it was a finality checkpoint, is committed,
+                // and the first checkpoint from the gate is justified and final by definition.
                 VerifiedXCore.Services.CheckpointCommitment.OnBlockStart(block);
+                VerifiedXCore.Services.Finality.OnBlockStart(block);
             }
             catch (Exception ex)
             {
@@ -1041,6 +1043,8 @@ namespace VerifiedXCore.Data
                         VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Apply(tx, block.Height);
                     if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
                         VerifiedXCore.Bitcoin.Services.BurnAttestations.Apply(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.FINALITY_VOTES)
+                        VerifiedXCore.Services.Finality.Apply(tx, block.Height);
 
                     txTreiUpdateSuccessCount += 1;
                 }

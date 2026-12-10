@@ -419,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -459,6 +459,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VerifiedXCore.Bitcoin.Services.BurnAttestations.EnsureIndexes(db); // and the burns the seats attested
             VerifiedXCore.Services.CommitteeSeed.EnsureIndexes(db); // and the seeds the committees are drawn with
             VerifiedXCore.Services.CheckpointCommitment.EnsureIndexes(db); // and the finality checkpoints' state commitments
+            VerifiedXCore.Services.Finality.EnsureIndexes(db); // and the finality votes and checkpoints
         }
 
         // ── Meta ────────────────────────────────────────────────────────────────────────────────────────────
@@ -753,7 +754,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Bitcoin.Services.BurnAttestations.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Services.CommitteeSeed.ChangedAbove(vfxHeight, d)
-                || VerifiedXCore.Services.CheckpointCommitment.ChangedAbove(vfxHeight, d);
+                || VerifiedXCore.Services.CheckpointCommitment.ChangedAbove(vfxHeight, d)
+                || VerifiedXCore.Services.Finality.ChangedAbove(vfxHeight, d);
         }
 
         /// <summary>Empties every table of this layer (state wipe before a replay; chain-reference migration).</summary>

@@ -152,6 +152,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return (false, "An attestation of this burn is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
+                case TransactionType.FINALITY_VOTES:
+                {
+                    var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, height);
+                    if (VerifiedXCore.Services.Finality.Refusal(votes, height) is { } refusal)
+                        return (false, $"Finality votes refused: {refusal}");
+                    if (admission && FinalityVotesInMempool(votes!, tx.Hash))
+                        return (false, "A vote this transaction carries is already in the mempool.");
+                    return (true, "Transaction has been verified.");
+                }
                 default:
                     return (false, "This Bitcoin attestation transaction type is not enabled yet.");
             }
@@ -165,6 +174,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static string? FirstCopyRefusal(Transaction tx)
         {
+            // One copy of a finality vote waits in the mempool, in whichever transaction came first.
+            if (tx.TransactionType == TransactionType.FINALITY_VOTES)
+                return VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } votes && FinalityVotesInMempool(votes, tx.Hash)
+                    ? "A vote this transaction carries is already in the mempool." : null;
             // One attestation of a burn waits in the mempool: two copies arriving together both passed the check before it.
             if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
                 return VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } burn
@@ -308,6 +321,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return false;
         }
 
+        /// <summary>Whether a vote (voter and target) of <paramref name="votes"/> is already waiting in this node's mempool in another transaction.</summary>
+        public static bool FinalityVotesInMempool(List<VerifiedXCore.Services.Finality.Carried> votes, string? exceptHash = null)
+        {
+            try
+            {
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                var keys = votes.Select(v => $"{v.Vote.TargetEpoch}|{v.Vote.Voter}").ToHashSet(StringComparer.Ordinal);
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.FINALITY_VOTES).ToList())
+                    if (held.Hash != exceptHash && VerifiedXCore.Services.Finality.Parse(held.Data, next) is { } other
+                        && other.Any(v => keys.Contains($"{v.Vote.TargetEpoch}|{v.Vote.Voter}")))
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
         /// <summary>Whether a booking of this payment is already waiting in this node's mempool: one payment books one request.</summary>
         public static bool BookingInMempool(string paymentId, string? exceptHash = null)
         {
@@ -412,12 +441,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly HashSet<string> RequestParts = new(StringComparer.Ordinal);
             /// <summary>The burns a burn attestation of this block attests ("hash|kind").</summary>
             public readonly HashSet<string> AttestedBurns = new(StringComparer.Ordinal);
+            /// <summary>The finality votes this block carries ("target epoch|voter").</summary>
+            public readonly HashSet<string> FinalityVotes = new(StringComparer.Ordinal);
         }
 
         public const string OneReportReason = "A block carries at most one Bitcoin report or rewind.";
         public const string OneBumpReason = "A block carries at most one fee bump for a withdrawal.";
         public const string OneRekeyReason = "A block carries at most one re-key for a vault.";
         public const string OneBurnAttestationReason = "A block carries at most one attestation of a burn.";
+        public const string OneFinalityVoteReason = "A block carries a voter's vote for a checkpoint at most once.";
         public const string OneBookingReason = "A block books a payment at most once.";
         public const string RequestOnceReason = "A block mines or books a withdrawal request's part on a vault at most once.";
 
@@ -427,6 +459,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state)
         {
+            // Each votes transaction is judged against a state without this block's other votes: a voter and target once a block.
+            if (tx.TransactionType == TransactionType.FINALITY_VOTES)
+            {
+                var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1);
+                if (votes == null) return (true, "");
+                var keys = votes.Select(v => $"{v.Vote.TargetEpoch}|{v.Vote.Voter}").ToList();
+                if (keys.Any(state.FinalityVotes.Contains)) return (false, OneFinalityVoteReason);
+                foreach (var k in keys) state.FinalityVotes.Add(k);
+                return (true, "");
+            }
             // Each attestation is judged against a state with no row for its burn; a second would record nothing.
             if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
             {
