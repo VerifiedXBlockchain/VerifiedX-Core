@@ -247,6 +247,61 @@ namespace VerifiedXCore.Services
             return $"block {vfxHeight} is not final yet (the last final checkpoint is {(final == null ? "none" : FinalityVote.HeightOf(final.Epoch).ToString())}); nothing is paid or attested for it before it is";
         }
 
+        /// <summary>
+        /// This node's proof that the committee is keeping finality votes out of blocks, or null. From the enforce height:
+        /// no checkpoint has been justified for Globals.FinalityCensorshipEpochs epochs, and this node holds, from the newest
+        /// justified source, enough countable votes for a newer checkpoint of this chain to justify it, every one committing
+        /// to this node's own state there. Votes exist and agree, and no block carries them. An outage (too few votes) or a
+        /// split state (votes for other states) is no proof. With it a validator stops acknowledging the committee, which
+        /// then stands down, and the electors may replace it (VreeService, VreeElection rule 3).
+        /// </summary>
+        public static string? CommitteeCensorsVotes(long tipHeight, LiteDatabase? db = null)
+        {
+            if (tipHeight + 1 < Globals.FinalityEnforceHeight) return null;
+            var source = LastJustified(db);
+            if (source == null) return null;
+            var current = FinalityVote.EpochOf(tipHeight);
+            // The quorum is tracked from the first time it is held, before the stall is long enough to count, so the time
+            // spent waiting counts towards its grace.
+            var stalled = current - source.Epoch >= Globals.FinalityCensorshipEpochs;
+            List<string>? voters = null;
+            // Only the targets the pool can hold, newest first; the pool is asked before any stored state is read.
+            for (var target = current; target > source.Epoch && target >= current - Globals.FinalityVoteKeepEpochs; target--)
+            {
+                var held = FinalityVotePool.ForTarget(target).Where(r => r.Vote.SourceEpoch == source.Epoch
+                    && string.Equals(r.Vote.SourceHash, source.Hash, StringComparison.OrdinalIgnoreCase)).ToList();
+                voters ??= VotersFor(source.Epoch, db);
+                var need = Need(voters.Count);
+                if (held.Count == 0) { QuorumSeen.TryRemove(target, out _); continue; }
+                var targetHeight = FinalityVote.HeightOf(target);
+                var mine = CheckpointCommitment.At(targetHeight, db)?.Commitment;
+                var block = BlockchainData.GetBlockByHeight(targetHeight);
+                if (mine == null || block == null) continue;
+                // A held vote counts only while nothing of its voter for this target is carried: a voter whose other vote
+                // is in a block can add nothing, and the votes the link already counted are added from state.
+                var uncarried = held.Count(r => string.Equals(r.Vote.TargetHash, block.Hash, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(r.Vote.TargetCommitment, mine, StringComparison.Ordinal)
+                    && Votes(db).FindById($"{target}|{r.Vote.Voter}") == null
+                    && Countable(r.Vote.Voter, voters, targetHeight, db));
+                var counted = Votes(db).Find(x => x.TargetEpoch == target && x.SourceEpoch == source.Epoch && x.Counted).ToList()
+                    .Count(x => Countable(x.Voter, voters, targetHeight, db));
+                if (uncarried == 0 || uncarried + counted < need) { QuorumSeen.TryRemove(target, out _); continue; }
+                // The committee is given time to carry a quorum that has just formed (after an outage, say).
+                var since = QuorumSeen.GetOrAdd(target, tipHeight);
+                if (!stalled || tipHeight - since < CensorshipGraceBlocks) continue;
+                return $"no checkpoint justified since epoch {source.Epoch}, and for {tipHeight - since} blocks this node has held {uncarried} votes that with the {counted} carried would justify epoch {target}, which no block carries";
+            }
+            return null;
+        }
+
+        /// <summary>Blocks a quorum this node holds is given to be carried before its absence is taken as censorship: two checkpoints.</summary>
+        public static long CensorshipGraceBlocks => 2 * Globals.FinalityEpochBlocks;
+
+        /// <summary>Node-local: the tip at which this node first held an includable quorum for a target.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> QuorumSeen = new();
+
+        internal static void ResetCensorshipForTests() => QuorumSeen.Clear();
+
         /// <summary>The longest a node waits for a fresh block to be final: three checkpoints and the vote delay, with room.</summary>
         public static int WaitSeconds =>
             (int)Math.Min(int.MaxValue, (3 * Globals.FinalityEpochBlocks + Globals.FinalityVoteDelayBlocks) * Math.Max(1, Globals.BlockTime / 1000) + 300);
