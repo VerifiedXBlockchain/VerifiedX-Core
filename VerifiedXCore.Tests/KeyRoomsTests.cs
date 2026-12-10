@@ -146,6 +146,54 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From StaggerMoveOnHeight a picked key whose re-key has not come through within a full re-key budget no longer
+        /// holds the others back: the pick moves on to the next key, and the first stays due. Inside the budget the move is
+        /// still one at a time.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_AStuckPick_NoLongerBlocksTheNextKey_AndStaysDue()
+        {
+            var prior = Globals.StaggerMoveOnHeight;
+            try
+            {
+                Globals.StaggerMoveOnHeight = At;
+                Key("d:1", "dd", _seats.Take(55).ToList(), 29);           // 51% of 55: room 6, picked first
+                Key("e:1", "ee", _seats.Take(58).ToList(), 30);           // 51% of 58: room 8
+                Key("f:1", "ff", _seats.Take(59).ToList(), 30);           // 51% of 59: room 9
+                BtcVaultKeys.CheckHealth(At);
+                Assert.Equal(At, DueSince("dd"));
+                Assert.Equal(0, DueSince("ee"));
+
+                BtcVaultKeys.CheckHealth(At + 100);                        // half the budget: still one at a time
+                Assert.Equal(0, DueSince("ee"));
+
+                BtcVaultKeys.CheckHealth(At + Globals.RekeyBudgetBlocks);  // dd's re-key is stuck a full budget
+                Assert.Equal(At, DueSince("dd"));                          // still due
+                Assert.Equal(At + Globals.RekeyBudgetBlocks, DueSince("ee"));
+                Assert.Equal(0, DueSince("ff"));                           // ee is inside its budget: ff waits
+
+                BtcVaultKeys.CheckHealth(At + 2 * Globals.RekeyBudgetBlocks);
+                Assert.Equal(At + 2 * Globals.RekeyBudgetBlocks, DueSince("ff"));
+                Assert.Equal(At, DueSince("dd"));
+                Assert.Equal(At + Globals.RekeyBudgetBlocks, DueSince("ee"));
+            }
+            finally { Globals.StaggerMoveOnHeight = prior; }
+        }
+
+        /// <summary>Below StaggerMoveOnHeight a stuck pick holds the others back however long it is due, as before.</summary>
+        [Fact]
+        public void BelowTheHeight_AStuckPick_StillHoldsTheNextKeyBack()
+        {
+            Assert.Equal(long.MaxValue, Globals.StaggerMoveOnHeight);
+            Key("d:1", "dd", _seats.Take(55).ToList(), 29);
+            Key("e:1", "ee", _seats.Take(58).ToList(), 30);
+            BtcVaultKeys.CheckHealth(At);
+            BtcVaultKeys.CheckHealth(At + 2 * Globals.RekeyBudgetBlocks);   // two budgets (the seats still within their watch)
+            Assert.Equal(At, DueSince("dd"));
+            Assert.Equal(0, DueSince("ee"));
+        }
+
+        /// <summary>
         /// With the key floor and the pair in force, keys below the floor (51% keys, under the pair's 55%) still move one at a
         /// time: the floor no longer makes them all due at once once the rooms judge the keys.
         /// </summary>

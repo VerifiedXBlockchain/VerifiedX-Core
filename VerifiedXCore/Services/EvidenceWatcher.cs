@@ -16,7 +16,8 @@ namespace VerifiedXCore.Services
     /// at each height and each pair <see cref="SlashingEvidence.Check"/> would take, and sends the pair as evidence from this
     /// node's validator account, again every <see cref="ResubmitInterval"/> (plus a little), until the offence is recorded or
     /// its window has passed. Node-local and never a consensus input: what it keeps and sends is judged by every node as any
-    /// evidence is. Below the evidence height it reads, keeps and sends nothing.
+    /// evidence is. Below the evidence height it reads, keeps and sends nothing. It never keeps or sends a pair against this
+    /// node's own key: each text it is shown goes first to <see cref="OwnKeyAlarm"/>, which silences the node instead.
     /// </summary>
     public static class EvidenceWatcher
     {
@@ -258,12 +259,16 @@ namespace VerifiedXCore.Services
         /// The attestation store kept <paramref name="arrived"/>, by <paramref name="signer"/> at <paramref name="height"/>;
         /// <paramref name="kept"/> are its other blocks there. The store keeps only texts whose signature it verified.
         /// </summary>
-        public static void SawAttestation(long height, string signer, CasterAttestation arrived, IReadOnlyList<CasterAttestation> kept) =>
+        public static void SawAttestation(long height, string signer, CasterAttestation arrived, IReadOnlyList<CasterAttestation> kept)
+        {
+            OwnKeyAlarm.SawAttestation(height, signer, arrived, verified: true);
             SawText(height, signer, arrived, kept, verified: true, "EvidenceWatcher.SawAttestation()");
+        }
 
         /// <summary>The attestation store already held <paramref name="kept"/> for the block <paramref name="arrived"/> names.</summary>
         public static void SawSameBlock(long height, string signer, CasterAttestation kept, CasterAttestation arrived)
         {
+            OwnKeyAlarm.SawAttestation(height, signer, arrived, verified: true);
             if (!Watching) return;
             try { Compare(height, signer, arrived, kept); }
             catch (Exception ex) { ErrorLogUtility.LogError($"Comparing {signer}'s attestations at {height}: {ex.Message}", "EvidenceWatcher.SawSameBlock()"); }
@@ -275,7 +280,9 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static void SawPolled(long height, CasterAttestation polled)
         {
-            if (!Watching || polled == null) return;
+            if (polled == null) return;
+            OwnKeyAlarm.SawAttestation(height, polled.CasterAddress, polled, verified: true);
+            if (!Watching) return;
             SawText(height, polled.CasterAddress, polled, ConsensusAttestationStore.GetForCaster(height, polled.CasterAddress), verified: true, "EvidenceWatcher.SawPolled()");
         }
 
@@ -283,7 +290,11 @@ namespace VerifiedXCore.Services
         public static void SawBlock(Block? block)
         {
             SawCarriedFinalityVotes(block);
-            if (!Watching || block?.ConsensusCertificate?.Attestations is not { Count: > 0 } entries) return;
+            if (block?.ConsensusCertificate?.Attestations is not { Count: > 0 } entries) return;
+            // This node's own key's texts first, from the V2 height (each verified before it alarms), whether or not the watcher works.
+            foreach (var own in entries.Where(e => e?.Text != null && OwnKeyAlarm.IsOwn(e.CasterAddress)).Take(ConsensusAttestationStore.MaxPerHeight))
+                OwnKeyAlarm.SawAttestation(block.Height, own.CasterAddress, own, verified: false);
+            if (!Watching) return;
             // A certificate's entries are outside the block's hash: anyone who passes the block on can add some, so each is
             // verified before it is kept (at most the store's count per height).
             foreach (var entry in entries.Where(e => e?.Text != null && !string.IsNullOrEmpty(e.CasterAddress)).Take(ConsensusAttestationStore.MaxPerHeight))
@@ -321,6 +332,8 @@ namespace VerifiedXCore.Services
         internal static bool Compare(long height, string signer, CasterAttestation x, CasterAttestation y)
         {
             if (string.IsNullOrEmpty(signer) || x?.Text == null || y?.Text == null || string.Equals(x.Text, y.Text, StringComparison.Ordinal)) return false;
+            // Never evidence against this node's own key: it would burn its own operator. The own-key alarm silences it instead.
+            if (OwnKeyAlarm.IsOwn(signer)) return false;
             if (!AttestationV2.TryParse(x.Text, out var fx) || !AttestationV2.TryParse(y.Text, out var fy)) return false;
             if (fx!.Height != height || fy!.Height != height || !InWindow(height)) return false;
             if (fx.Block == fy.Block)
@@ -369,6 +382,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static void SawElectionRecord(VreeElection.ElectionEpoch? epoch, CasterMembershipRecord? record, string payload, IReadOnlyList<RecordSignature> verified)
         {
+            OwnKeyAlarm.SawElectionRecord(epoch, record, verified);
             if (!Watching || epoch == null || record == null || verified.Count == 0) return;
             var elections = Elections();
             if (elections == null) return;
@@ -382,6 +396,7 @@ namespace VerifiedXCore.Services
                 foreach (var sig in verified.Take(epoch.RatifyNeeded))
                 {
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
+                    if (OwnKeyAlarm.IsOwn(sig.SignerAddress)) continue;   // never evidence against this node's own key: the own-key alarm instead
                     var key = SlashingEvidence.OffenceKey(sig.SignerAddress, SlashingEvidence.ElectionKind, epochHash, record.Rung);
                     WatchedElection? first;
                     lock (ElectionLock)
@@ -628,7 +643,7 @@ namespace VerifiedXCore.Services
         private static bool Keep(string key, string signer, string kind, long messageHeight, long dueFromHeight, JObject evidence, string? refusedFor = null)
         {
             var pairs = Pairs();
-            if (pairs == null) return false;
+            if (pairs == null || OwnKeyAlarm.IsOwn(signer)) return false;
             lock (PairLock)
             {
                 if (pairs.FindById(key) != null) return true;
@@ -777,7 +792,8 @@ namespace VerifiedXCore.Services
                 return null;
             // The store gives a time back in local time: compared in UTC.
             var next = Tip + 1;
-            var due = HeldPairs().FirstOrDefault(p => !p.Recorded && p.DueFromHeight <= next && (p.NextSubmitUtc is not { } at || nowUtc >= at.ToUniversalTime()));
+            // A pair against this node's own key (kept before its key was this one) is never sent.
+            var due = HeldPairs().FirstOrDefault(p => !p.Recorded && !OwnKeyAlarm.IsOwn(p.Signer) && p.DueFromHeight <= next && (p.NextSubmitUtc is not { } at || nowUtc >= at.ToUniversalTime()));
             return due == null ? null : await SubmitAsync(pairs, due, account, nowUtc);
         }
 

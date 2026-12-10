@@ -322,6 +322,12 @@ namespace VerifiedXCore.Bitcoin.Services
             /// removal was proposed at eta less this, unless the delay was changed since.
             /// </summary>
             public BigInteger Delay { get; init; } = BaseRemovalProposal.MinDelaySeconds;
+
+            /// <summary>
+            /// The finalized Base blocks it was read at: the lowest and the highest among the providers that gave this
+            /// answer (each reads at its own finalized block). Null when not read from Base.
+            /// </summary>
+            public (long Lowest, long Highest)? ReadAtBaseBlocks { get; init; }
         }
 
         private const string PENDING_REMOVAL_ABI = @"[
@@ -347,28 +353,44 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!IsBridgeConfigured) return null;
             // V6 (Globals.BaseBridgeV6Height) has no casters: its pending removal names validators only, with its nonce.
             var v6 = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == VbtcbTypedData.MessageVersionV6;
+            var readAt = new System.Collections.Concurrent.ConcurrentBag<(string Key, long Block)>();
             var pending = await BaseRpc.AuthorizingAgreedAsync(async (web3, at) =>
             {
-                var c = web3.Eth.GetContract(PENDING_REMOVAL_ABI, ContractAddress);
-                var eta = await c.GetFunction("pendingRemovalEta").CallAsync<BigInteger>(at);
-                if (eta == 0) return new PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0);
-                var validators = await c.GetFunction("getPendingRemovals").CallAsync<List<string>>(at);
-                // Every version has upgradeDelay(): the veto's turns run from eta less it (BaseValidatorSyncService.CancelTurnCame).
-                var delay = await c.GetFunction("upgradeDelay").CallAsync<BigInteger>(at);
-                if (v6)
-                    return new PendingRemoval(validators, Array.Empty<string>(), eta, await c.GetFunction("pendingRemovalHeight").CallAsync<BigInteger>(at))
-                        { Nonce = await c.GetFunction("pendingRemovalNonce").CallAsync<BigInteger>(at), Delay = delay };
-                var casters = await c.GetFunction("getPendingCasterRemovals").CallAsync<List<string>>(at);
-                // The VFX block height it was proposed with: part of what tells this proposal from another (BaseRemovalOverride).
-                var height = await c.GetFunction("pendingRemovalHeight").CallAsync<BigInteger>(at);
-                var pending = new PendingRemoval(validators, casters, eta, height) { Delay = delay };
-                BigInteger nonce;
-                try { nonce = await c.GetFunction("pendingRemovalNonce").CallAsync<BigInteger>(at); }
-                catch (Exception ex) when (SaysTheContractReverted(ex)) { return pending; } // V4: no seat nonces and no caster replacement
-                return pending with { Nonce = nonce, CasterAdds = await c.GetFunction("getPendingCasterAdds").CallAsync<List<string>>(at) };
-            }, p => p.Eta + "|" + p.VfxBlockHeight + "|" + p.Nonce + "|" + p.Delay + "|" + string.Join(",", p.Validators.Select(a => (a ?? "").ToLowerInvariant())) + "|" + string.Join(",", p.Casters.Select(a => (a ?? "").ToLowerInvariant()))
-                + "|" + string.Join(",", p.CasterAdds.Select(a => (a ?? "").ToLowerInvariant())));
-            return pending.Answered ? pending.Value : null;
+                var read = await ReadPendingRemovalAtAsync(web3, at, v6);
+                if (at.BlockNumber?.Value is { } block) readAt.Add((PendingRemovalKey(read), (long)block));
+                return read;
+            }, PendingRemovalKey);
+            if (!pending.Answered) return null;
+            var agreed = PendingRemovalKey(pending.Value!);
+            var blocks = readAt.Where(r => r.Key == agreed).Select(r => r.Block).ToList();
+            return blocks.Count == 0 ? pending.Value : pending.Value! with { ReadAtBaseBlocks = (blocks.Min(), blocks.Max()) };
+        }
+
+        /// <summary>What makes two providers' pending removals the same one: every field, not the block it was read at.</summary>
+        private static string PendingRemovalKey(PendingRemoval p) =>
+            p.Eta + "|" + p.VfxBlockHeight + "|" + p.Nonce + "|" + p.Delay + "|" + string.Join(",", p.Validators.Select(a => (a ?? "").ToLowerInvariant())) + "|" + string.Join(",", p.Casters.Select(a => (a ?? "").ToLowerInvariant()))
+            + "|" + string.Join(",", p.CasterAdds.Select(a => (a ?? "").ToLowerInvariant()));
+
+        /// <summary>One provider's pending removal at <paramref name="at"/>, its finalized block.</summary>
+        private static async Task<PendingRemoval> ReadPendingRemovalAtAsync(Web3 web3, Nethereum.RPC.Eth.DTOs.BlockParameter at, bool v6)
+        {
+            var c = web3.Eth.GetContract(PENDING_REMOVAL_ABI, ContractAddress);
+            var eta = await c.GetFunction("pendingRemovalEta").CallAsync<BigInteger>(at);
+            if (eta == 0) return new PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0);
+            var validators = await c.GetFunction("getPendingRemovals").CallAsync<List<string>>(at);
+            // Every version has upgradeDelay(): the veto's turns run from eta less it (BaseValidatorSyncService.CancelTurnCame).
+            var delay = await c.GetFunction("upgradeDelay").CallAsync<BigInteger>(at);
+            if (v6)
+                return new PendingRemoval(validators, Array.Empty<string>(), eta, await c.GetFunction("pendingRemovalHeight").CallAsync<BigInteger>(at))
+                    { Nonce = await c.GetFunction("pendingRemovalNonce").CallAsync<BigInteger>(at), Delay = delay };
+            var casters = await c.GetFunction("getPendingCasterRemovals").CallAsync<List<string>>(at);
+            // The VFX block height it was proposed with: part of what tells this proposal from another (BaseRemovalOverride).
+            var height = await c.GetFunction("pendingRemovalHeight").CallAsync<BigInteger>(at);
+            var pending = new PendingRemoval(validators, casters, eta, height) { Delay = delay };
+            BigInteger nonce;
+            try { nonce = await c.GetFunction("pendingRemovalNonce").CallAsync<BigInteger>(at); }
+            catch (Exception ex) when (SaysTheContractReverted(ex)) { return pending; } // V4: no seat nonces and no caster replacement
+            return pending with { Nonce = nonce, CasterAdds = await c.GetFunction("getPendingCasterAdds").CallAsync<List<string>>(at) };
         }
 
         public sealed class BurnEventInfo
