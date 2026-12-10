@@ -226,7 +226,11 @@ namespace VerifiedXCore.Tests
                 var tip = AddBlock(100);
                 Globals.LastBlock = new Block { Height = -1 };
                 Globals.IsChainSynced = false;
-                DbContext.CloseDB();
+                    // Transactions an earlier test left to the finalizer are finalized while their database is still open: LiteDB's
+                // finalizer throws on a disposed engine and takes the test process down.
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            DbContext.CloseDB();
                 StartupService.StartupDatabase();
                 Globals.LastBlock = tip;
                 Globals.IsChainSynced = true;

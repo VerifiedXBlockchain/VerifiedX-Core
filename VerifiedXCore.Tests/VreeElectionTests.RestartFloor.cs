@@ -25,6 +25,10 @@ namespace VerifiedXCore.Tests
                 BlockchainData.GetBlocks().InsertSafe(tip);
             Globals.LastBlock = new Block { Height = -1 };
             Globals.IsChainSynced = false;
+            // Transactions an earlier test left to the finalizer are finalized while their database is still open: LiteDB's
+            // finalizer throws on a disposed engine and takes the test process down.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
             DbContext.CloseDB();
             StartupService.StartupDatabase();
             CasterMembershipStore.InvalidateCache();
