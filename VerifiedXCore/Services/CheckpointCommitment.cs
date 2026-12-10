@@ -92,8 +92,11 @@ namespace VerifiedXCore.Services
                 var db = sourceDb();
                 if (db == null)
                     throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
+                // Accounts and contracts are numbered by the order a node inserted them (an auto id), which differs between
+                // nodes that applied the same blocks: they are keyed by their address and UID, and the number is left out.
+                var natural = NaturalKeys.TryGetValue(tag, out var field) ? field : null;
                 var all = db.GetCollection(coll).FindAll()
-                    .Select(doc => (Key: Canonical(doc["_id"]), Row: CanonicalRow(doc)))
+                    .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null)))
                     .OrderBy(r => r.Key, StringComparer.Ordinal);
                 Add(tag);
                 foreach (var (key, row) in all)
@@ -106,11 +109,18 @@ namespace VerifiedXCore.Services
             return (Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant(), rows);
         }
 
-        /// <summary>A row in canonical form: its fields by name, the write height left out.</summary>
-        internal static string CanonicalRow(BsonDocument doc)
+        /// <summary>The collections whose rows are keyed by a field of their own rather than their auto-numbered id.</summary>
+        private static readonly Dictionary<string, string> NaturalKeys = new(StringComparer.Ordinal)
+        {
+            ["astate"] = "Key",
+            ["scstate"] = "SmartContractUID",
+        };
+
+        /// <summary>A row in canonical form: its fields by name, the write height left out (and the auto id, when the row has a key of its own).</summary>
+        internal static string CanonicalRow(BsonDocument doc, bool dropId = false)
         {
             var sb = new StringBuilder("{");
-            foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight").OrderBy(k => k, StringComparer.Ordinal))
+            foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight" && !(dropId && k == "_id")).OrderBy(k => k, StringComparer.Ordinal))
                 sb.Append(Quote(key)).Append(':').Append(Canonical(doc[key])).Append(',');
             return sb.Append('}').ToString();
         }

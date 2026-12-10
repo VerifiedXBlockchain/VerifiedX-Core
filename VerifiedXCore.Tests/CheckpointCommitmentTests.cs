@@ -128,6 +128,36 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(first.Commitment, CheckpointCommitment.Compute(610, "another").Commitment);
         }
 
+        /// <summary>
+        /// Accounts are numbered by the order a node inserted them: two nodes holding the same accounts inserted in another
+        /// order commit to the same value.
+        /// </summary>
+        [Fact]
+        public void TheCommitment_DoesNotDependOnTheOrderAccountsWereInserted()
+        {
+            Write("xA", 1M, 100);
+            Write("xB", 2M, 101);
+            var (first, _) = CheckpointCommitment.Compute(610, "p");
+            var col = StateData.GetAccountStateTrei();
+            foreach (var row in col.FindAll().ToList()) col.Delete(row.Id);
+            Write("xB", 2M, 101);
+            Write("xA", 1M, 100);
+            Assert.NotEqual(1, StateData.GetAccountStateTrei().FindOne(x => x.Key == "xA")!.Id);
+            Assert.Equal(first, CheckpointCommitment.Compute(610, "p").Commitment);
+        }
+
+        /// <summary>The checkpoint is committed before anything the next block changes, whatever its other block-start steps write.</summary>
+        [Fact]
+        public async Task TheCommitment_IsTakenBeforeTheNextBlocksOwnWrites()
+        {
+            await Apply(610);
+            var (expected, _) = CheckpointCommitment.Compute(610, "");
+            StateData.BlockStartStepForTests = h => { if (h == 611) Write("xWrittenAtTheStartOf611", 9M, 611); };
+            try { await Apply(611); }
+            finally { StateData.BlockStartStepForTests = null; }
+            Assert.Equal(expected, CheckpointCommitment.At(610)!.Commitment);
+        }
+
         [Fact]
         public async Task BelowTheGate_NothingIsCommitted()
         {
@@ -160,6 +190,10 @@ namespace VerifiedXCore.Tests
             Assert.Contains(CheckpointCommitment.Collection, StateSnapshotService.SourceCollectionNames);
             Assert.DoesNotContain(StateSnapshotService.CommittedSources, s => s.Coll == CheckpointCommitment.Collection);
             Assert.Contains(StateSnapshotService.CommittedSources, s => s.Coll == DbContext.RSRV_ASTATE_TREI);
+            // Only collections checked to hold nothing node-local: a withdrawal request's local signing state and the bridge
+            // tables' local times are not chain state.
+            Assert.Equal(new[] { "astate", "btccoin", "btchdr", "btcmeta", "btcpay", "btcscript", "btcsigners", "btctotal", "btcwd", "burnatt", "scstate", "valbond", "valevid", "valseat", "valseatset", "vledger" },
+                StateSnapshotService.CommittedSources.Select(s => s.Tag).OrderBy(t => t, StringComparer.Ordinal));
         }
     }
 }
