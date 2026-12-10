@@ -116,6 +116,38 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// From the height a suspended seat's request is still served at the next change point, holding a key or not: held
+        /// back it would stay in the reference and could keep the ceremonies that move its keys stopped. Its keys fall due
+        /// without it all the same.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ASuspendedSeatsRequest_IsServedAtOnce_AndItsKeysFallDueWithoutIt()
+        {
+            var prior = Globals.MigrateFirstHeight;
+            try
+            {
+                Globals.MigrateFirstHeight = Seats;
+                Globals.SeatLeaveWindowBlocks = 100;
+                await EightSeats();
+                var silent = _old[7];
+                HeldKey("aa", new[] { _old[0], _old[1], silent });
+                await Apply(850, Heartbeats(_old.Take(7)));
+                await Apply(900);                                         // _old[7] suspended
+                Assert.Equal(SeatState.Suspended, ValidatorSeats.Row(silent.Address)!.State);
+                await Apply(950, LifecycleTx(silent, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+                Assert.Contains(silent.Address, ValidatorSeats.Leaving(951));    // its keys move without it
+
+                await Apply(1_000, Heartbeats(_old.Take(7)));
+                Assert.Equal(1_000, ValidatorBond.Row(silent.Address)!.ExitHeight);
+                Assert.Equal(1_000, ValidatorSeats.Row(silent.Address)!.ExitPointHeight);
+            }
+            finally
+            {
+                Globals.MigrateFirstHeight = prior;
+            }
+        }
+
         /// <summary>Below the height a seat's request is served at its turn whatever keys it holds, as before.</summary>
         [Fact]
         public async Task BelowTheHeight_ASeatHoldingAKey_IsServedAtItsTurn()

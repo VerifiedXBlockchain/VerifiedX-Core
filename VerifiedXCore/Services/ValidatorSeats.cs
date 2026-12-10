@@ -410,7 +410,9 @@ namespace VerifiedXCore.Services
             // Requests to leave: a suspended seat's at once, the seats' in the order they were made, at the pace. From
             // Globals.MigrateFirstHeight a seat's request waits its turn until the seat holds no share of a key not yet swept
             // (its keys fell due without it), or MigrateFirstMaxBlocks after it asked; a request still migrating takes no
-            // place in the pace.
+            // place in the pace. A suspended seat's request is still served at once, holding keys or not: held back, it would
+            // stay in the reference (InReference) for up to MigrateFirstMaxBlocks and could keep ceremonies stopped, the very
+            // re-keys that move its shares. It is gone from its keys already (Leaving, SeatRooms), and the bond's hold covers it.
             foreach (var row in rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Suspended).ToList())
                 Leave(row, height, db);
             var asking = rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Seat).ToList();
