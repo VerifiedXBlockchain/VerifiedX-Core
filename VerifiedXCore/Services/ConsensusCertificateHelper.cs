@@ -159,8 +159,16 @@ namespace VerifiedXCore.Services
                 return false;
             }
 
+            // From the V2 height the guard signs and keeps the bytes it signed (AttestationGuard.SignFor); it logs a refusal.
+            var stored = default(AttestationGuard.SignedAttestation);
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+            {
+                stored = AttestationGuard.SignFor(block, out _);
+                if (stored == null)
+                    return false;
+            }
             // One block per height: never sign a second, different block at a height this node already signed.
-            if (!AttestationGuard.TryClaim(block))
+            else if (!AttestationGuard.TryClaim(block))
             {
                 var signed = AttestationGuard.SignedAt(block.Height) ?? "";
                 var why = signed.Length > 0
@@ -170,8 +178,9 @@ namespace VerifiedXCore.Services
                 return false;
             }
 
+            // What the peers' attestations are counted against; below the V2 height, also what this node signs.
             var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
-            var sig = SignatureService.CreateSignature(msg, acc.GetPrivKey, acc.PublicKey);
+            var sig = stored?.Signature ?? SignatureService.CreateSignature(msg, acc.GetPrivKey, acc.PublicKey);
             if (sig == "ERROR")
                 return false;
 
@@ -191,7 +200,9 @@ namespace VerifiedXCore.Services
                 WinnerAddress = block.Validator,
                 PrevHash = block.PrevHash,
                 CasterAddress = acc.Address,
-                Signature = sig
+                Signature = sig,
+                Text = stored?.Text,
+                Proof = stored?.Proof
             };
             var json = JsonConvert.SerializeObject(submit);
 

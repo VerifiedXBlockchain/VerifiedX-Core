@@ -8,6 +8,20 @@ namespace VerifiedXCore.Models
         public string PrevHash { get; set; } = "";
         public string CasterAddress { get; set; } = "";
         public string Signature { get; set; } = "";
+        /// <summary>From Globals.SlashableMessageV2Height: the exact V2 text signed (Services.AttestationV2). Absent below it.</summary>
+        [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        [VerifiedXCore.Utilities.JsonBound(Bytes = 1024)] public string? Text { get; set; }
+        /// <summary>The witnesses carried with a text that names blocks given up at the height. Absent when there are none.</summary>
+        [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        public List<AttestationWitness>? Proof { get; set; }
+    }
+
+    /// <summary>One member's signed V2 attestation text at a height, carried as proof that a block given up there can never be certified.</summary>
+    public class AttestationWitness
+    {
+        [VerifiedXCore.Utilities.JsonBound(Bytes = 64)] public string CasterAddress { get; set; } = "";
+        [VerifiedXCore.Utilities.JsonBound(Bytes = 1024)] public string Text { get; set; } = "";
+        [VerifiedXCore.Utilities.JsonBound(Bytes = 1024)] public string Signature { get; set; } = "";
     }
 
     public class RequestBlockRequest

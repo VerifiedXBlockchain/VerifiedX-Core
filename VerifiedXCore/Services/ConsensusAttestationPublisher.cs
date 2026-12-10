@@ -36,13 +36,27 @@ namespace VerifiedXCore.Services
                 if (MembershipChain.ActivationSigningRefusal(block) != null)
                     return;
 
+                // From the V2 height the guard signs and keeps the bytes it signed (AttestationGuard.SignFor).
+                var stored = default(AttestationGuard.SignedAttestation);
+                if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+                {
+                    stored = AttestationGuard.SignFor(block, out _);
+                    if (stored == null)
+                        return;
+                }
                 // One block per height (AttestationGuard): a block accepted after this node signed another one at the
                 // height — e.g. the majority block adopted by fork resolution — is already certified without us.
-                if (!AttestationGuard.TryClaim(block))
+                else if (!AttestationGuard.TryClaim(block))
                     return;
 
-                var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
-                var sig = SignatureService.CreateSignature(msg, acc.GetPrivKey, acc.PublicKey);
+                string sig;
+                if (stored != null)
+                    sig = stored.Signature;
+                else
+                {
+                    var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
+                    sig = SignatureService.CreateSignature(msg, acc.GetPrivKey, acc.PublicKey);
+                }
                 if (sig == "ERROR")
                     return;
 
@@ -53,7 +67,9 @@ namespace VerifiedXCore.Services
                     WinnerAddress = block.Validator,
                     PrevHash = block.PrevHash,
                     CasterAddress = myAddr,
-                    Signature = sig
+                    Signature = sig,
+                    Text = stored?.Text,
+                    Proof = stored?.Proof
                 };
 
                 var json = JsonConvert.SerializeObject(body);
