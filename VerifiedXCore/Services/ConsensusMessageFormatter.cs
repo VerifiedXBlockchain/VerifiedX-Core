@@ -29,14 +29,6 @@ namespace VerifiedXCore.Services
                 ? throw new InvalidOperationException($"an attestation at height {blockHeight} is the V2 text its signer carried, never one rebuilt here")
                 : FormatAttestationV1(blockHeight, blockHash, winnerAddress, prevHash);
 
-        /// <summary>
-        /// The six-field form that names its chain (<see cref="ChainId"/>). Nothing signs it and no certificate counts it: from
-        /// Globals.SlashableMessageV2Height an attestation is the ten-field text of <see cref="AttestationV2"/>. Read only by
-        /// the attestation evidence check, which the text predicate replaces.
-        /// </summary>
-        public static string FormatAttestationV2(long blockHeight, string blockHash, string winnerAddress, string prevHash) =>
-            $"VFX_ATTEST_V2|{ChainId}|{blockHeight}|{NormalizeHash(blockHash)}|{winnerAddress}|{NormalizeHash(prevHash)}";
-
         /// <summary>Whether a message for <paramref name="height"/> is signed in the form that names its chain.</summary>
         public static bool NamesTheChainAt(long height) => height >= Globals.SlashableMessageV2Height;
 

@@ -8,10 +8,13 @@ using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Services
 {
-    /// <summary>A validator's recorded equivocation (TM-S3), as chain state holds it. The id is the validator's address.</summary>
+    /// <summary>A validator's recorded equivocation (TM-S3), as chain state holds it: one row per offence.</summary>
     public sealed class ValidatorEvidenceRow
     {
-        [BsonId] public string Address { get; set; } = "";
+        /// <summary>The offence (<see cref="SlashingEvidence.OffenceKey"/>): <c>signer|Attestation|height</c> or <c>signer|Election|epochHash|rung</c>.</summary>
+        [BsonId] public string Key { get; set; } = "";
+        /// <summary>The validator whose key signed both messages.</summary>
+        public string Address { get; set; } = "";
         /// <summary><see cref="SlashingEvidence.AttestationKind"/> or <see cref="SlashingEvidence.ElectionKind"/>.</summary>
         public string Kind { get; set; } = "";
         /// <summary>The height of the older of the two messages (an attestation's height, a record's effective height).</summary>
@@ -21,17 +24,19 @@ namespace VerifiedXCore.Services
         public long RecordedAtHeight { get; set; }
         /// <summary>The evidence as it was sent: both messages and both signatures, for anyone to check again.</summary>
         public string Evidence { get; set; } = "";
+        /// <summary>Whether this evidence burned the signer's bond. False while evidence is only recorded.</summary>
+        public bool Burned { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
     /// <summary>
-    /// Evidence that one validator key signed two conflicting messages (trust model of 3 December 2026, TM-S3): two block
-    /// attestations for one chain and height with different hashes, or two emergency election records for one chain,
-    /// epoch and rung. From <see cref="Globals.EvidenceRecordHeight"/> any account may send it as an ordinary transaction
-    /// with the normal fee; nothing is paid for it. Every node checks it from the evidence and the bond row alone:
-    /// both messages must be in the form that names this chain (an old-format message is never taken), the older of the
-    /// two inside <see cref="WindowBlocks"/> of the block, and the signer bonded. The first accepted evidence against an
-    /// address is recorded in chain state; nothing else changes. Nobody is burned or ejected, and P is untouched.
+    /// Evidence that one validator key signed two conflicting messages (trust model of 3 December 2026, TM-S3): two V2 block
+    /// attestations at one height of different blocks that are not a released re-sign, or two V2 election texts for one
+    /// epoch and rung. From <see cref="Globals.EvidenceRecordHeight"/> any account may send it, with no fee and nothing paid
+    /// for it. Every node checks it from the two signed messages and chain data alone: the membership chain (the signer sat
+    /// on the committee the text names, or was an elector of the election), the bond row (held at the message height), this
+    /// chain's id and epoch at that height, and the evidence table. Each offence is recorded once, from the block that
+    /// carries its first accepted evidence; nothing else changes. Nobody is burned or ejected, and P is untouched.
     /// </summary>
     public static class SlashingEvidence
     {
@@ -48,41 +53,80 @@ namespace VerifiedXCore.Services
         public const int MaxDataChars = 32_768;
         /// <summary>A record with more casters than this is not a committee's: refused before any payload is built.</summary>
         public const int MaxRecordCasters = 256;
+        /// <summary>The most offences recorded against one signer while evidence burns nothing.</summary>
+        public const int MaxRowsPerSigner = 16;
 
         private static LiteDatabase Db => DbContext.DB_BtcAttest;
         private static ILiteCollection<ValidatorEvidenceRow> Rows(LiteDatabase? db) => (db ?? Db).GetCollection<ValidatorEvidenceRow>(Collection);
 
         public static bool Active(long height) => height >= Globals.EvidenceRecordHeight;
 
-        public static void EnsureIndexes(LiteDatabase db) => db.GetCollection<ValidatorEvidenceRow>(Collection).EnsureIndex(x => x.LastModifiedHeight);
+        public static void EnsureIndexes(LiteDatabase db)
+        {
+            var rows = db.GetCollection<ValidatorEvidenceRow>(Collection);
+            rows.EnsureIndex(x => x.LastModifiedHeight);
+            rows.EnsureIndex(x => x.Address);
+        }
 
         /// <summary>Whether a row of this table was written by a block above <paramref name="vfxHeight"/> (the rollback guard).</summary>
         public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) => Rows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
 
-        /// <summary>The evidence recorded against an address, or null. (The store's lookups ignore case; an address is matched exactly.)</summary>
-        public static ValidatorEvidenceRow? Row(string? address, LiteDatabase? db = null)
+        /// <summary>The key of one offence: the signer, the kind, and the height (an attestation) or the epoch and rung (an election).</summary>
+        public static string OffenceKey(string signer, string kind, params object[] at) => string.Join("|", new object[] { signer, kind }.Concat(at));
+
+        /// <summary>The evidence recorded for an offence, or null. (The store's lookups ignore case; a key is matched exactly.)</summary>
+        public static ValidatorEvidenceRow? Row(string? key, LiteDatabase? db = null)
         {
-            if (string.IsNullOrEmpty(address) || (db == null && Db == null)) return null;
-            var row = Rows(db).FindById(address);
-            return row != null && string.Equals(row.Address, address, StringComparison.Ordinal) ? row : null;
+            if (string.IsNullOrEmpty(key) || (db == null && Db == null)) return null;
+            var row = Rows(db).FindById(key);
+            return row != null && string.Equals(row.Key, key, StringComparison.Ordinal) ? row : null;
         }
+
+        /// <summary>Every offence recorded against an address, oldest first. (An address is matched exactly.)</summary>
+        public static List<ValidatorEvidenceRow> RowsFor(string? address, LiteDatabase? db = null) =>
+            string.IsNullOrEmpty(address) || (db == null && Db == null) ? new List<ValidatorEvidenceRow>()
+            : Rows(db).Find(x => x.Address == address).Where(r => string.Equals(r.Address, address, StringComparison.Ordinal))
+                .OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
 
         /// <summary>Every recorded evidence, for the read route.</summary>
         public static List<ValidatorEvidenceRow> AllRows(LiteDatabase? db = null) =>
-            (db == null && Db == null) ? new List<ValidatorEvidenceRow>() : Rows(db).FindAll().OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList();
+            (db == null && Db == null) ? new List<ValidatorEvidenceRow>() : Rows(db).FindAll().OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
 
-        /// <summary>What a checked evidence says: whose key, which kind, and the older message's height.</summary>
-        public sealed record Finding(string Signer, string Kind, long MessageHeight);
+        /// <summary>
+        /// Whether the address has already lost its bond to evidence. Nothing is slashed while evidence is only recorded, so
+        /// never; the burn (Globals.SlashBurnHeight) answers it from the bond row, and evidence against a slashed address is
+        /// then refused.
+        /// </summary>
+        public static bool AlreadySlashed(string address, LiteDatabase? db = null) => false;
+
+        /// <summary>What a checked evidence says: whose key, which kind, the older message's height, and the offence.</summary>
+        public sealed record Finding(string Signer, string Kind, long MessageHeight, string Key);
+
+        /// <summary>
+        /// One offence as its messages state it, from their structure alone: the key, the older message's height, the check
+        /// of the two signatures, and the read that places the signer on the chain (the committee or the electorate), which
+        /// gives the height its bond is judged at or why it is refused. An attestation's bond height is its own, known
+        /// before that read (<c>BondHeightBeforeSeat</c>); an election's is the election's.
+        /// </summary>
+        private sealed record Claim(string Key, long MessageHeight, long? BondHeightBeforeSeat, Func<bool> SignaturesHold, Func<(string? Refusal, long BondHeight)> Seat);
+
+        /// <summary>Test seam: called before each read of the membership chain or an election's epoch that a check makes.</summary>
+        internal static Action? BeforeChainReadForTests;
 
         /// <summary>
         /// Why an evidence transaction mined at <paramref name="height"/> is refused, or null with what it proves. The same
-        /// answer on every node at a given height: it reads the transaction, this chain's id, the bond row and the
-        /// evidence table only.
+        /// answer on every node at a given height: it reads the transaction, this chain's id, its membership chain and
+        /// blocks below the height, the bond row and the evidence table only. In order of cost: the structure of the two
+        /// messages (heights, window, chain, epoch hash and rung) first, then the two signatures against the signer they
+        /// name, then the evidence table and the bond row, and only then the membership chain or the election's epoch, which
+        /// read blocks. Judged against the state before the block: a second evidence for one offence in the same block passes
+        /// here and changes nothing when applied (<see cref="OnTransactionApplied"/>), and in any later block it is refused.
         /// </summary>
         public static (string? Refusal, Finding? Finding) Check(Transaction tx, long height, LiteDatabase? db = null)
         {
             if (!Active(height)) return ("Evidence of a validator's conflicting signatures is taken only from the evidence height.", null);
             if (tx.Amount != 0M) return ("An evidence transaction carries no amount.", null);
+            if (tx.Fee != 0M) return ("An evidence transaction pays no fee.", null);
             if (tx.ToAddress != tx.FromAddress) return ("An evidence transaction is sent to its own sender.", null);
             if (string.IsNullOrEmpty(tx.Data) || tx.Data.Length > MaxDataChars) return ($"An evidence transaction's data is 1 to {MaxDataChars} characters.", null);
             JObject data;
@@ -91,75 +135,183 @@ namespace VerifiedXCore.Services
 
             var signer = data["Signer"]?.Type == JTokenType.String ? data["Signer"]!.Value<string>() : null;
             if (string.IsNullOrEmpty(signer)) return ("The evidence names no signer.", null);
-            if (ValidatorBond.Row(signer, db) == null) return ($"{signer} has no validator bond: there is no validator to record evidence against.", null);
-            if (Row(signer, db) != null) return ($"Evidence against {signer} is already recorded.", null);
-
             var kind = data["Kind"]?.Type == JTokenType.String ? data["Kind"]!.Value<string>() : null;
-            var (refusal, messageHeight) = kind switch
+            (string? refusal, Claim? claim) = kind switch
             {
-                AttestationKind => CheckAttestations(data, signer!),
-                ElectionKind => CheckElectionRecords(data, signer!),
-                _ => ($"The evidence's kind is {AttestationKind} or {ElectionKind}.", 0L),
+                AttestationKind => CheckAttestations(data, signer!, height),
+                ElectionKind => CheckElectionRecords(data, signer!, height),
+                _ => ($"The evidence's kind is {AttestationKind} or {ElectionKind}.", (Claim?)null),
             };
             if (refusal != null) return (refusal, null);
-            if (messageHeight < height - WindowBlocks)
-                return ($"The older message (height {messageHeight}) is more than {WindowBlocks} blocks below this one: it is too old to be taken.", null);
-            return (null, new Finding(signer!, kind!, messageHeight));
-        }
 
-        /// <summary>Two attestations by <paramref name="signer"/> at one height, of different blocks, each in the form that names this chain.</summary>
-        private static (string?, long) CheckAttestations(JObject data, string signer)
-        {
-            if (data["Height"]?.Type != JTokenType.Integer) return ("The evidence names no height.", 0);
-            var h = data["Height"]!.Value<long>();
-            if (!ConsensusMessageFormatter.NamesTheChainAt(h)) return ("An attestation below the height its form names the chain is never taken as evidence.", 0);
-            var a = Attestation(data["A"]);
-            var b = Attestation(data["B"]);
-            if (a == null || b == null) return ("The evidence needs two attestations, each with a block hash, a winner, a previous hash and a signature.", 0);
-            if (string.Equals(ConsensusMessageFormatter.NormalizeHash(a.Value.Hash), ConsensusMessageFormatter.NormalizeHash(b.Value.Hash), StringComparison.Ordinal))
-                return ("The two attestations are of the same block.", 0);
-            foreach (var x in new[] { a.Value, b.Value })
-                if (!SignatureService.VerifySignature(signer, ConsensusMessageFormatter.FormatAttestationV2(h, x.Hash, x.Winner, x.Prev), x.Signature))
-                    return ($"An attestation in the evidence is not signed by {signer} in the form that names this chain.", 0);
-            return (null, h);
-        }
-
-        private static (string Hash, string Winner, string Prev, string Signature)? Attestation(JToken? t)
-        {
-            if (t is not JObject o) return null;
-            string? S(string name) => o[name]?.Type == JTokenType.String ? o[name]!.Value<string>() : null;
-            var (hash, winner, prev, sig) = (S("BlockHash"), S("Winner"), S("PrevHash"), S("Signature"));
-            return string.IsNullOrEmpty(hash) || string.IsNullOrEmpty(winner) || string.IsNullOrEmpty(prev) || string.IsNullOrEmpty(sig)
-                ? null : (hash!, winner!, prev!, sig!);
+            if (!claim!.SignaturesHold()) return ($"A message in the evidence is not signed by {signer}.", null);
+            if (AlreadySlashed(signer!, db)) return ($"{signer} is already slashed.", null);
+            if (Row(claim.Key, db) != null) return ($"Evidence of this offence by {signer} is already recorded.", null);
+            if (RowsFor(signer, db).Count >= MaxRowsPerSigner) return ($"{MaxRowsPerSigner} offences by {signer} are already recorded.", null);
+            // The bond before any block is read, where its height is known (an attestation's): no validator signed otherwise.
+            var bond = ValidatorBond.Row(signer, db);
+            string NoBond(long? at) => $"{signer} held no validator bond{(at is { } h ? $" at block {h}" : "")}: there is no validator to record evidence against.";
+            if (bond == null) return (NoBond(claim.BondHeightBeforeSeat), null);
+            if (claim.BondHeightBeforeSeat is { } known && !ValidatorBond.HeldAt(bond, known)) return (NoBond(known), null);
+            BeforeChainReadForTests?.Invoke();
+            var (seatRefusal, bondHeight) = claim.Seat();
+            if (seatRefusal != null) return (seatRefusal, null);
+            if (!ValidatorBond.HeldAt(bond, bondHeight)) return (NoBond(bondHeight), null);
+            return (null, new Finding(signer!, kind!, claim.MessageHeight, claim.Key));
         }
 
         /// <summary>
-        /// Two election records by <paramref name="signer"/> for one epoch and rung, naming different caster sets, each signed as
-        /// the V2 election text of this chain. Two texts that differ in any other field but seat the same casters are not an
-        /// offence: the offence is two committees for one rung, compared by address, never by IP, key or payload bytes.
+        /// Two V2 attestation texts by <paramref name="signer"/> at one height h of different blocks (rule D spec 4.1): each
+        /// parses, names this chain at its epoch at h, h is inside the window and at or below the carrying block, one text
+        /// names a committee of this chain at h with the signer on it, A's block hash is below B's, and neither is a released
+        /// re-sign of the other (<see cref="Exempt"/>). The texts are read as carried and never rebuilt.
         /// </summary>
-        private static (string?, long) CheckElectionRecords(JObject data, string signer)
+        private static (string?, Claim?) CheckAttestations(JObject data, string signer, long height)
+        {
+            var a = SignedText(data["A"]);
+            var b = SignedText(data["B"]);
+            if (a == null || b == null) return ("The evidence needs two attestations, each a text and its signature.", null);
+            if (!AttestationV2.TryParse(a.Value.Text, out var ta) || !AttestationV2.TryParse(b.Value.Text, out var tb))
+                return ("An attestation in the evidence is not a V2 attestation text.", null);
+            var h = ta!.Height;
+            if (tb!.Height != h) return ("The two attestations are not at one height.", null);
+            if (!ConsensusMessageFormatter.NamesTheChainAt(h)) return ("An attestation below the height its form names the chain is never taken as evidence.", null);
+            if (WindowRefusal(h, h, height) is { } window) return (window, null);
+            var chain = ConsensusMessageFormatter.ChainIdAt(h);
+            if (ta.Chain != chain || tb.Chain != chain) return ($"An attestation names another chain, or another epoch of this one, than {chain}.", null);
+            // Two texts over one block are never evidence: an honest caster keeps one text per block, and this release
+            // punishes only two blocks.
+            if (ta.Block == tb.Block) return ("The two attestations are of the same block.", null);
+            if (string.CompareOrdinal(ta.Block, tb.Block) > 0) return ("The attestations are in canonical order: A's block hash is below B's.", null);
+            if (Exempt(ta, tb)) return ("One attestation names the other at its time, with one parent and one committee: a released re-sign, not an offence.", null);
+            return (null, new Claim(OffenceKey(signer, AttestationKind, h), h, h,
+                () => SignatureService.VerifySignature(signer, a.Value.Text, a.Value.Signature) && SignatureService.VerifySignature(signer, b.Value.Text, b.Value.Signature),
+                () => (CommitteeRefusal(signer, h, height, ta.Committee, tb.Committee), h)));
+        }
+
+        /// <summary>
+        /// The evidence with its two attestations in the order a block takes them (A's block hash below B's), for a sender
+        /// that gave them the other way round; anything else as given. The order is part of the transaction's hash, so the
+        /// local route sorts before it builds and signs.
+        /// </summary>
+        public static JObject InCanonicalOrder(JObject evidence)
+        {
+            if (evidence["Kind"]?.Type != JTokenType.String || evidence["Kind"]!.Value<string>() != AttestationKind) return evidence;
+            var (a, b) = (SignedText(evidence["A"]), SignedText(evidence["B"]));
+            if (a == null || b == null || !AttestationV2.TryParse(a.Value.Text, out var ta) || !AttestationV2.TryParse(b.Value.Text, out var tb)
+                || string.CompareOrdinal(ta!.Block, tb!.Block) <= 0)
+                return evidence;
+            var sorted = (JObject)evidence.DeepClone();
+            (sorted["A"], sorted["B"]) = (evidence["B"]!.DeepClone(), evidence["A"]!.DeepClone());
+            return sorted;
+        }
+
+        private static (string Text, string Signature)? SignedText(JToken? t)
+        {
+            if (t is not JObject o || o["Text"]?.Type != JTokenType.String || o["Signature"]?.Type != JTokenType.String) return null;
+            var (text, sig) = (o["Text"]!.Value<string>(), o["Signature"]!.Value<string>());
+            return string.IsNullOrEmpty(text) || text!.Length > AttestationV2.MaxTextBytes || string.IsNullOrEmpty(sig) ? null : (text, sig!);
+        }
+
+        /// <summary>
+        /// Why neither committee field is a committee of this chain at <paramref name="h"/> with <paramref name="signer"/> on
+        /// it, or null (rule D spec 5, E5). The committees are G_h, the chain's last record before h, and E_h, the election or
+        /// reset this chain's block at h carried; E_h is read only below the carrying block, whose parent holds that block.
+        /// Refused outright where the membership chain does not judge h.
+        /// </summary>
+        private static string? CommitteeRefusal(string signer, long h, long height, params string[] fields)
+        {
+            var (governing, seated) = CommitteesAt(h, height);
+            if (governing == null) return $"The membership chain does not judge height {h}: no committee holds a signer to it.";
+            bool Seats(string field, CasterMembershipRecord? r) =>
+                r != null && field == (r.RecordHash ?? "").ToLowerInvariant() && (r.Casters?.Any(c => c.Address == signer) ?? false);
+            return fields.Any(f => Seats(f, governing) || Seats(f, seated)) ? null
+                : $"Neither attestation names a committee of this chain at height {h} with {signer} on it.";
+        }
+
+        /// <summary>
+        /// G_h and E_h for evidence carried by a block at <paramref name="height"/> (G_h null where the chain does not judge h;
+        /// E_h null unless this chain's block at h seated another record, and read only below the carrying block). The same
+        /// answers as <see cref="MembershipChain.ChainBefore"/> and <see cref="MembershipChain.ChainAt"/> at h, read through
+        /// fewer of their cached keys: the records before h are those of the blocks below h that carried any, so they are the
+        /// records before t for every t above the last such block and at or below h. t is taken one above the last height
+        /// in the window at which the record in force changes (<see cref="MembershipChain.ChangeHeights"/>; a block that
+        /// carried records changes it at its own height or the next), so the evidence one block judges reads one chain per
+        /// change in its window, not one per height it names. E_h differs from G_h only where the block at h carried an
+        /// election or reset, which is a change at h.
+        /// </summary>
+        internal static (CasterMembershipRecord? Governing, CasterMembershipRecord? Seated) CommitteesAt(long h, long height)
+        {
+            var from = height - WindowBlocks - 1;
+            var changes = h > from ? MembershipChain.ChangeHeights(from, h) : new List<long>();
+            var t = h <= Globals.MembershipChainHeight ? h
+                : Math.Min(h, Math.Max(changes.Count == 0 ? Math.Min(h, from + 1) : changes.Max() + 1, Globals.MembershipChainHeight + 1));
+            var before = MembershipChain.ChainBefore(t);
+            if (before == null || before.Count == 0) return (null, null);
+            var governing = before[^1];
+            var seated = h < height && changes.Contains(h) && MembershipChain.ChainAt(h) is { Count: > 0 } at
+                && !string.Equals(at[^1].RecordHash, governing.RecordHash, StringComparison.OrdinalIgnoreCase) ? at[^1] : null;
+            return (governing, seated);
+        }
+
+        /// <summary>
+        /// Whether two attestations at one height are a released re-sign (rule D spec E7): one parent and one committee field
+        /// that is not '-', at least one text names the other's block among those it gave up, and every such naming carries
+        /// the named text's own time. An entry's time is below its own text's (the parse rule), so only the later text can
+        /// name the earlier one validly.
+        /// </summary>
+        internal static bool Exempt(AttestationV2Fields a, AttestationV2Fields b)
+        {
+            if (a.Prev != b.Prev || a.Committee != b.Committee || a.Committee == AttestationV2.None) return false;
+            var aNamesB = a.GaveUp.Where(e => e.Hash == b.Block).ToList();
+            var bNamesA = b.GaveUp.Where(e => e.Hash == a.Block).ToList();
+            if (aNamesB.Count == 0 && bNamesA.Count == 0) return false;
+            return aNamesB.All(e => e.Time == b.Time) && bNamesA.All(e => e.Time == a.Time);
+        }
+
+        /// <summary>Why messages at <paramref name="oldest"/> to <paramref name="newest"/> are not taken by a block at <paramref name="height"/>, or null.</summary>
+        private static string? WindowRefusal(long oldest, long newest, long height)
+        {
+            if (newest > height) return $"A message in the evidence is at height {newest}, above this block's.";
+            if (oldest < height - WindowBlocks) return $"The older message (height {oldest}) is more than {WindowBlocks} blocks below this one: it is too old to be taken.";
+            return null;
+        }
+
+        /// <summary>
+        /// Two election records by <paramref name="signer"/> for one epoch and rung, each signed as the V2 election text of
+        /// this chain, whose texts differ, from an elector of that election as this chain gives it
+        /// (<see cref="VreeElection.EpochOnChain"/>), the bond judged at the election's bond height. Two texts that differ
+        /// only in caster IPs or keys are one text: the offence is two texts for one rung, never two payloads.
+        /// </summary>
+        private static (string?, Claim?) CheckElectionRecords(JObject data, string signer, long height)
         {
             var a = ElectionRecord(data["A"]);
             var b = ElectionRecord(data["B"]);
-            if (a == null || b == null) return ("The evidence needs two election records, each with its signature.", 0);
+            if (a == null || b == null) return ("The evidence needs two election records, each with its signature.", null);
             var (ra, sa) = a.Value;
             var (rb, sb) = b.Value;
             if (!string.Equals(ConsensusMessageFormatter.NormalizeHash(ra.EpochHash), ConsensusMessageFormatter.NormalizeHash(rb.EpochHash), StringComparison.Ordinal) || ra.Rung != rb.Rung)
-                return ("The two records are not for one epoch and rung.", 0);
+                return ("The two records are not for one epoch and rung.", null);
             if (!ConsensusMessageFormatter.NamesTheChainAt(ra.EffectiveFromHeight) || !ConsensusMessageFormatter.NamesTheChainAt(rb.EffectiveFromHeight))
-                return ("A record below the height its form names the chain is never taken as evidence.", 0);
+                return ("A record below the height its form names the chain is never taken as evidence.", null);
+            var messageHeight = Math.Min(ra.EffectiveFromHeight, rb.EffectiveFromHeight);
+            if (WindowRefusal(messageHeight, Math.Max(ra.EffectiveFromHeight, rb.EffectiveFromHeight), height) is { } window) return (window, null);
             string pa, pb;
             try { (pa, pb) = (CasterMembershipStore.CanonicalPayload(ra), CasterMembershipStore.CanonicalPayload(rb)); }
-            catch { return ("A record in the evidence cannot be read.", 0); }
+            catch { return ("A record in the evidence cannot be read.", null); }
             // The V2 text holds every field the chain acts on and no IP, key or probe result, so an honest elector, which signs
             // one record per epoch and rung, never signs two texts there: any two different texts are the offence, the same
             // caster set on two forks included.
             if (string.Equals(pa, pb, StringComparison.Ordinal))
-                return ("The two records are the same record.", 0);
-            if (!SignatureService.VerifySignature(signer, pa, sa) || !SignatureService.VerifySignature(signer, pb, sb))
-                return ($"A record in the evidence is not signed by {signer}.", 0);
-            return (null, Math.Min(ra.EffectiveFromHeight, rb.EffectiveFromHeight));
+                return ("The two records are the same record.", null);
+            return (null, new Claim(OffenceKey(signer, ElectionKind, ra.EpochHash, ra.Rung), messageHeight, null,
+                () => SignatureService.VerifySignature(signer, pa, sa) && SignatureService.VerifySignature(signer, pb, sb),
+                () =>
+                {
+                    // One record of this chain's election is enough, as one committee field is for attestations.
+                    var epoch = new[] { ra, rb }.Select(VreeElection.EpochOnChainUncached).FirstOrDefault(e => e != null && e.Electors.ContainsKey(signer));
+                    return epoch == null ? ($"{signer} is not an elector of this chain's election for that epoch.", 0L) : (null, epoch.BondHeight);
+                }));
         }
 
         private static (CasterMembershipRecord Record, string Signature)? ElectionRecord(JToken? t)
@@ -177,20 +329,22 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Block application: the first accepted evidence against an address is recorded, from the block it is in. A second
-        /// one against the same address in the same block changes nothing (each was judged against the state before it).
+        /// Block application: the first accepted evidence of an offence is recorded, from the block it is in. A second one for
+        /// the same offence in the same block changes nothing (each was judged against the state before it), and neither does
+        /// one past the signer's cap.
         /// </summary>
         public static void OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null)
         {
             if (tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE || !Active(height)) return;
-            // What is recorded is what the check read: the same signer, kind and message height, never a second reading of
-            // the data (a record's fields are matched without regard to case there, and would be here only by luck).
+            // What is recorded is what the check read: the same signer, kind, message height and offence, never a second
+            // reading of the data (a record's fields are matched without regard to case there, and would be here only by luck).
             Finding? finding;
             try { finding = Check(tx, height, db).Finding; }
             catch { return; }
-            if (finding == null) return;   // a second evidence against the same address in this block
+            if (finding == null) return;   // a second evidence for the same offence in this block
             Rows(db).Upsert(new ValidatorEvidenceRow
             {
+                Key = finding.Key,
                 Address = finding.Signer,
                 Kind = finding.Kind,
                 MessageHeight = finding.MessageHeight,
@@ -198,14 +352,15 @@ namespace VerifiedXCore.Services
                 SubmittedBy = tx.FromAddress ?? "",
                 RecordedAtHeight = height,
                 Evidence = tx.Data ?? "",
+                Burned = false,
                 LastModifiedHeight = StateWriteContext.StampHeight,
             });
         }
 
         /// <summary>
         /// The unsigned evidence transaction from <paramref name="fromAddress"/> carrying <paramref name="evidence"/> (the
-        /// Kind, the Signer and the two messages). Shared by the wallet route, which signs it with a key this node holds,
-        /// and by the raw route, whose caller signs the hash.
+        /// Kind, the Signer and the two messages), with no fee. Shared by the wallet route, which signs it with a key this
+        /// node holds, and by the raw route, whose caller signs the hash.
         /// </summary>
         public static Transaction BuildTransaction(string fromAddress, JObject evidence)
         {
@@ -221,9 +376,6 @@ namespace VerifiedXCore.Services
                 TransactionType = TransactionType.VALIDATOR_EVIDENCE,
                 Data = evidence.ToString(Formatting.None),
             };
-            // Spelled without trailing zeros: the raw route reads numbers back as doubles, and a fee spelled 0.00001860 there
-            // hashes as 0.0000186, so a transaction built here and sent raw would not match its own hash.
-            tx.Fee = FeeCalcService.CalculateTXFee(tx) / 1.000000000000000000000000000000000m;
             tx.Build();
             return tx;
         }

@@ -539,6 +539,58 @@ namespace VerifiedXCore.Tests
             Assert.False((await Verify(Send(late, _friend, 1M), 14_701)).Ok);
         }
 
+        /// <summary>
+        /// Whether a bond held the stake at a height (what evidence of a validator's conflicting signatures is judged
+        /// against), read from the row long after: from the block that started the bond to the end of its exit wait, whether
+        /// or not the stake was seen funded by then, through the wait and after it, and after the address registers again.
+        /// </summary>
+        [Fact]
+        public async Task ABondHeldTheStake_FromItsBlockToTheEndOfItsWait_AfterItRegistersAgain()
+        {
+            await StartTheRule();
+            // Two new validators register in one block. One exits before its stake is first looked at (block 300), so it is
+            // never seen funded; the other is seen funded at that look and exits after it.
+            var (brief, seen) = (NewKey(), NewKey());
+            Fund(brief, Stake);
+            Fund(seen, Stake);
+            await Apply(250, LifecycleTx(brief, TransactionType.VBTC_V2_VALIDATOR_REGISTER), LifecycleTx(seen, TransactionType.VBTC_V2_VALIDATOR_REGISTER));
+            await Apply(260, LifecycleTx(brief, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            await Apply(300);
+            await Apply(350, LifecycleTx(seen, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+            Assert.Equal(0, ValidatorBond.Row(brief.Address)!.FundedSinceHeight);
+            Assert.Equal(300, ValidatorBond.Row(seen.Address)!.FundedSinceHeight);
+
+            void Held(V v, long from, long until)
+            {
+                var row = ValidatorBond.Row(v.Address);
+                Assert.False(ValidatorBond.HeldAt(row, from - 1));
+                Assert.True(ValidatorBond.HeldAt(row, from));
+                Assert.True(ValidatorBond.HeldAt(row, until - 1));
+                Assert.False(ValidatorBond.HeldAt(row, until));
+            }
+
+            // During the wait, and after it.
+            Held(brief, 250, 260 + ValidatorBond.ExitWaitBlocks);
+            Held(seen, 250, 350 + ValidatorBond.ExitWaitBlocks);
+            await Apply(2_000);
+            Held(brief, 250, 260 + ValidatorBond.ExitWaitBlocks);
+            Held(seen, 250, 350 + ValidatorBond.ExitWaitBlocks);
+
+            // Both register again: each old bond is a span from its own block, and the new bond holds from its block.
+            await Apply(2_100, LifecycleTx(brief, TransactionType.VBTC_V2_VALIDATOR_REGISTER), LifecycleTx(seen, TransactionType.VBTC_V2_VALIDATOR_REGISTER));
+            Held(brief, 250, 260 + ValidatorBond.ExitWaitBlocks);
+            Held(seen, 250, 350 + ValidatorBond.ExitWaitBlocks);
+            foreach (var v in new[] { brief, seen })
+            {
+                var row = ValidatorBond.Row(v.Address)!;
+                Assert.False(ValidatorBond.HeldAt(row, 2_099));
+                Assert.True(ValidatorBond.HeldAt(row, 2_100));
+                Assert.Single(row.ClosedSpans);
+            }
+            // The span never seen funded counts for no age.
+            Assert.False(ValidatorBond.AgedAt(ValidatorBond.Row(brief.Address), 259));
+        }
+
         // ── Minimum age for the Bitcoin report signers ──────────────────────────────────────────────────────
 
         private static List<string> SignerSet(long vfxHeight) => BtcAttestStore.SignerSet(BtcAttestRules.EpochOf(vfxHeight))!.Addresses;

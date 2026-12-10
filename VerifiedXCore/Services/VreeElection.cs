@@ -354,7 +354,7 @@ namespace VerifiedXCore.Services
             var cached = _anchorCache;
             if (cached != null && cached.Anchor == anchor && cached.Hash == hash) return cached.Active;
             var active = VrfSeed.ActiveAt(anchor);
-            _anchorCache = new CachedAnchor(anchor, hash, active);
+            if (!VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.IsReadingAside) _anchorCache = new CachedAnchor(anchor, hash, active);
             return active;
         }
 
@@ -441,7 +441,7 @@ namespace VerifiedXCore.Services
                 ChangeType = changeType, EpochHash = epochHash, Seed = seed!, Anchor = anchor, BondHeight = bondHeight, Excluded = excluded, Electors = electors,
                 Ranked = Ranked(seed!, electors.Where(e => IsDialable(e.Value.IPAddress)).Select(e => e.Key)),
             };
-            _epochCache = new CachedEpoch(key, now, epoch);
+            if (!VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.IsReadingAside) _epochCache = new CachedEpoch(key, now, epoch);
             return epoch;
         }
 
@@ -860,6 +860,41 @@ namespace VerifiedXCore.Services
             c.ChangeType == EmergencyElectionChangeType
                 ? EpochForStall(c.EffectiveFromHeight - 1, c.EpochHash)
                 : TermOf(prev, bySeq) is { } term ? EpochForRotation(term, prev) : null;
+
+        /// <summary>
+        /// The electorate this chain gives an election or rotation record, from chain data only: the record it extends is
+        /// the chain's last before its effective height, an emergency election replaces the chain's committee at the block
+        /// before its effective height (its stall), and a rotation's term and lapse are the chain's. The record's own epoch
+        /// hash is not compared with this chain's stall or lapse block, as <see cref="JudgeCarried"/> compares it: an
+        /// election for a block of another branch at that height has the same electorate here (it is drawn from the anchor
+        /// and the bond height, below the branch), and two texts an elector signed for it are evidence like any other.
+        /// Whose signatures it takes and the height their bonds are judged at (SlashingEvidence). Null where the chain does
+        /// not judge the height, or a rotation follows no term.
+        /// </summary>
+        internal static ElectionEpoch? EpochOnChain(CasterMembershipRecord r)
+        {
+            if (!IsElectionRecord(r)) return null;
+            var prev = MembershipChain.ChainBefore(r.EffectiveFromHeight)?.LastOrDefault();
+            if (prev == null) return null;
+            if (r.ChangeType == EmergencyElectionChangeType)
+            {
+                var replaced = MembershipChain.RecordFor(r.EffectiveFromHeight - 1) ?? prev;
+                return EpochForStall(r.EffectiveFromHeight - 1, r.EpochHash, replaced.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal));
+            }
+            return TermOf(prev, MembershipChain.BySeqAt(r.EffectiveFromHeight)) is { } term ? EpochForRotation(term, prev) : null;
+        }
+
+        /// <summary>
+        /// <see cref="EpochOnChain"/> read off the live election's caches: evidence names past elections at any height in its
+        /// window, and each of the single-entry caches the live election keeps (the epoch, the active set at its anchor, the
+        /// registry's active set at one height) would otherwise be replaced by that election's, and read again from blocks at
+        /// the next live read. A cached entry that matches is still used; nothing is stored.
+        /// </summary>
+        internal static ElectionEpoch? EpochOnChainUncached(CasterMembershipRecord r)
+        {
+            using (VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.ReadingAside())
+                return EpochOnChain(r);
+        }
 
         /// <summary>Pure: the own-tip and own-stall binding of a live append.</summary>
         internal static string? BindingRefusal(CasterMembershipRecord prev, CasterMembershipRecord c, long tipHeight, string? tipHash, long tipAgeSeconds, Func<long, string?> hashAt, Func<long, CasterMembershipRecord?> bySeq)

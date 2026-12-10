@@ -1387,8 +1387,8 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
-        /// Evidence recorded against validators (TM-S3): for each, the kind (two attestations at one height, or two
-        /// election records for one rung), the older message's height, the transaction and the evidence itself, which
+        /// Evidence recorded against validators (TM-S3), one row per offence: the kind (two attestations at one height, or
+        /// two election records for one rung), the older message's height, the transaction and the evidence itself, which
         /// anyone can check again. Chain state only. With <paramref name="address"/>, that validator's alone.
         /// </summary>
         [HttpGet]
@@ -1397,13 +1397,13 @@ namespace VerifiedXCore.Controllers
         {
             var rows = string.IsNullOrEmpty(address)
                 ? SlashingEvidence.AllRows()
-                : (SlashingEvidence.Row(address) is { } row ? new List<ValidatorEvidenceRow> { row } : new List<ValidatorEvidenceRow>());
+                : SlashingEvidence.RowsFor(address);
             return Ok(JsonConvert.SerializeObject(new { Success = true, Evidence = rows }));
         }
 
         /// <summary>
         /// LOCALHOST ONLY: sends evidence that one validator key signed two conflicting messages (TM-S3), from an account
-        /// of this node's wallet, with the normal fee. The body is { FromAddress, Evidence }: the Kind, the Signer and the
+        /// of this node's wallet, with no fee. The body is { FromAddress, Evidence }: the Kind, the Signer and the
         /// two messages, as <see cref="SlashingEvidence"/> reads them. The same rules hold for a pre-signed transaction
         /// sent to TXV1/SendRawTransaction.
         /// </summary>
@@ -1421,7 +1421,8 @@ namespace VerifiedXCore.Controllers
                 var key = account?.GetPrivKey;
                 if (account == null || key == null)
                     return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = $"No key for {from} in this node's wallet." }));
-                var tx = SlashingEvidence.BuildTransaction(from, evidence);
+                // Two attestations are sent in one order (A's block hash below B's): sorted here for the caller.
+                var tx = SlashingEvidence.BuildTransaction(from, SlashingEvidence.InCanonicalOrder(evidence));
                 tx.Signature = SignatureService.CreateSignature(tx.Hash, key, account.PublicKey);
                 var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
                 if (!ok)

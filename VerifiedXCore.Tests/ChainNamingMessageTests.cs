@@ -106,7 +106,8 @@ namespace VerifiedXCore.Tests
         }
 
         private static string V1(Block b) => ConsensusMessageFormatter.FormatAttestationV1(b.Height, b.Hash, b.Validator, b.PrevHash);
-        private static string V2(Block b) => ConsensusMessageFormatter.FormatAttestationV2(b.Height, b.Hash, b.Validator, b.PrevHash);
+        /// <summary>The six-field form that named the chain before the ten-field text; nothing in the node builds it any more.</summary>
+        private static string V2(Block b) => $"VFX_ATTEST_V2|{ConsensusMessageFormatter.ChainId}|{b.Height}|{b.Hash.ToLowerInvariant()}|{b.Validator}|{b.PrevHash.ToLowerInvariant()}";
 
         /// <summary>The ten-field text a caster signs for <paramref name="b"/> where no membership chain judges its height.</summary>
         private static string Text(Block b) => AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(b.Height), b.Height, b.Hash,

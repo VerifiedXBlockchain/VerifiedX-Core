@@ -359,6 +359,7 @@ namespace VerifiedXCore.Utilities
             TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE,
             TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
             TransactionType.VBTC_V2_BRIDGE_BURN_REFUND,
+            TransactionType.VALIDATOR_EVIDENCE,
             TransactionType.ADNR,
             TransactionType.VOTE_TOPIC,
             TransactionType.DSTR,

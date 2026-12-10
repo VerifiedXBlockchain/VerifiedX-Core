@@ -42,11 +42,16 @@ namespace VerifiedXCore.Services
         public long LastModifiedHeight { get; set; }
     }
 
-    /// <summary>A span during which a stake was seen funded under the bond, from its first funded look to the exit that closed it.</summary>
+    /// <summary>
+    /// A span of a bond an exit closed: from the block that started it, and from its first funded look (0 when it was never
+    /// seen funded), to the exit.
+    /// </summary>
     public sealed class BondSpan
     {
         public long FundedSinceHeight { get; set; }
         public long ExitHeight { get; set; }
+        /// <summary>The block whose registration or heartbeat started the bond; 0 on a span closed by a build that did not note it.</summary>
+        public long BondedAtHeight { get; set; }
     }
 
     /// <summary>
@@ -145,6 +150,21 @@ namespace VerifiedXCore.Services
         /// <summary>Whether the bond holds the stake for a transaction mined at <paramref name="height"/>.</summary>
         public static bool Holds(ValidatorBondRow? row, long height) =>
             row != null && !row.Released && (row.ExitHeight == 0 || height < row.ExitHeight + ExitWaitBlocks);
+
+        /// <summary>
+        /// Whether the bond held the stake at block <paramref name="height"/>, read from its row on a tip at or above it: the
+        /// current bond, or a span an earlier exit closed (<see cref="ValidatorBondRow.ClosedSpans"/>), from the block that
+        /// started it to the end of its exit wait, as <see cref="Holds"/> judged each block then. Whether or when the stake
+        /// was first seen funded does not count: a registration or heartbeat needs the balance, and the bond holds it from
+        /// that block. A later exit, or a later bond, does not change the answer for an earlier height. A span closed by a
+        /// build that did not note its start is read from its first funded look, and one never seen funded was not kept.
+        /// </summary>
+        public static bool HeldAt(ValidatorBondRow? row, long height) =>
+            row != null
+            && ((!row.Released && row.BondedAtHeight <= height && (row.ExitHeight == 0 || height < row.ExitHeight + ExitWaitBlocks))
+                || (row.ClosedSpans?.Any(s => SpanStart(s) is > 0 and var start && start <= height && height < s.ExitHeight + ExitWaitBlocks) ?? false));
+
+        private static long SpanStart(BondSpan s) => s.BondedAtHeight != 0 ? s.BondedAtHeight : s.FundedSinceHeight;
 
         /// <summary>The VFX of an address that a transaction mined at <paramref name="height"/> may not touch.</summary>
         public static decimal LockedAmount(string? address, long height, LiteDatabase? db = null) =>
@@ -364,12 +384,16 @@ namespace VerifiedXCore.Services
         private static bool AgedIn(long fundedSinceHeight, long exitHeight, long height) =>
             fundedSinceHeight != 0 && height - fundedSinceHeight >= CeremonyAgeBlocks && (exitHeight == 0 || exitHeight > height);
 
-        /// <summary>Keeps the funded span an exit closed on the row, before the bond moves on from it.</summary>
+        /// <summary>
+        /// Keeps the span an exit closed on the row, before the bond moves on from it: a funded span for the ages read at
+        /// heights inside it (<see cref="AgedAt"/>, which skip a span never seen funded), and any span for whether the bond
+        /// held the stake at those heights (<see cref="HeldAt"/>). A released bond held nothing and is not kept.
+        /// </summary>
         private static void CloseSpan(ValidatorBondRow row)
         {
-            if (row.Released || row.FundedSinceHeight == 0 || row.ExitHeight == 0) return;
+            if (row.Released || row.ExitHeight == 0) return;
             row.ClosedSpans ??= new List<BondSpan>();
-            row.ClosedSpans.Add(new BondSpan { FundedSinceHeight = row.FundedSinceHeight, ExitHeight = row.ExitHeight });
+            row.ClosedSpans.Add(new BondSpan { FundedSinceHeight = row.FundedSinceHeight, ExitHeight = row.ExitHeight, BondedAtHeight = row.BondedAtHeight });
         }
 
         /// <summary>
