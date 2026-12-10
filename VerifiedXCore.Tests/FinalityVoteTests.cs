@@ -169,6 +169,30 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void ARefusedVote_LeavesNothingInThePool()
+        {
+            var v = Vote(22, 24);
+            Assert.NotNull(FinalityVotePool.Receive(v.Text, ""));
+            Assert.NotNull(FinalityVotePool.Receive(v.Text, Signed(Vote(22, 25)).Signature));
+            Assert.Empty(FinalityVotePool.Held(_me, 24));
+            Assert.Equal(0, FinalityVotePool.KeysForTests);
+        }
+
+        [Fact]
+        public void SigningTheSameVoteAgain_FlushesTheRecordFirst()
+        {
+            FinalityVoteRecord.UseMemoryForTests(false);
+            SigningRecord.DurableForTests = () => true;
+            try
+            {
+                Assert.NotNull(FinalityVoteRecord.TrySign(Vote(20, 22), _key, _pub).Signature);
+                SigningRecord.DurableForTests = () => false;
+                Assert.Contains("flushed", FinalityVoteRecord.TrySign(Vote(20, 22), _key, _pub).Refusal);
+            }
+            finally { SigningRecord.DurableForTests = null; FinalityVoteRecord.UseMemoryForTests(true); }
+        }
+
+        [Fact]
         public void ThePool_DropsVotesOlderThanTheEpochsKept_OnceTheEpochMovesOn()
         {
             Assert.Null(FinalityVotePool.Receive(Signed(Vote(17, 18)).Text, Signed(Vote(17, 18)).Signature)); // epoch 24 now: 18 is kept

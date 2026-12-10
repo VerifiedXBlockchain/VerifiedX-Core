@@ -128,7 +128,9 @@ namespace VerifiedXCore.Services
                 foreach (var s in signed)
                 {
                     if (!FinalityVote.TryParse(s.Text, out var mine, out _)) continue;
-                    if (string.Equals(mine!.Text, vote.Text, StringComparison.Ordinal)) return (Sign(vote, key, publicKey), null);
+                    // The same vote again: its row may be on disk only in the log if the flush after it failed, so flush first.
+                    if (string.Equals(mine!.Text, vote.Text, StringComparison.Ordinal))
+                        return !_memory && !SigningRecord.Durable() ? (null, "the finality vote record could not be flushed to disk") : (Sign(vote, key, publicKey), null);
                     if (FinalityVote.Conflict(mine, vote))
                         return (null, $"it would conflict with this node's vote {mine.SourceEpoch}->{mine.TargetEpoch}");
                 }
@@ -199,16 +201,23 @@ namespace VerifiedXCore.Services
             var targetHeight = FinalityVote.HeightOf(vote.TargetEpoch);
             if (!string.Equals(vote.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
             if (!IsVoter(vote.Voter, targetHeight)) return "the voter is not a seat";
+            Prune(current);
             var key = (vote.Voter, vote.TargetEpoch);
+            if (Votes.TryGetValue(key, out var known))
+                lock (known)
+                {
+                    if (known.Any(r => r.Vote.Text == vote.Text)) return "known";
+                    if (known.Count >= 2) return "two votes of this voter for this target are held already";
+                }
+            // Verified before anything is kept: a refused vote leaves no entry behind.
+            if (string.IsNullOrEmpty(signature) || !SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
             var held = Votes.GetOrAdd(key, _ => new List<Received>());
             lock (held)
             {
                 if (held.Any(r => r.Vote.Text == vote.Text)) return "known";
                 if (held.Count >= 2) return "two votes of this voter for this target are held already";
-                if (string.IsNullOrEmpty(signature) || !SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
                 held.Add(new Received(vote, signature));
             }
-            Prune(current);
             return null;
         }
 
@@ -232,5 +241,6 @@ namespace VerifiedXCore.Services
         }
 
         internal static void ResetForTests() { Votes.Clear(); Interlocked.Exchange(ref _prunedAtEpoch, -1); }
+        internal static int KeysForTests => Votes.Count;
     }
 }
