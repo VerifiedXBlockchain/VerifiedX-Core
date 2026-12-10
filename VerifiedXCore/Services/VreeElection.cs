@@ -93,7 +93,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The election's fields, appended to the signed payload of a record that has them. A record in force from
         /// Globals.SlashableMessageV2Height names its chain (ConsensusMessageFormatter.ChainId: the network and its genesis);
-        /// earlier records keep the network word they were signed with.
+        /// earlier records keep the network word they were signed with. From that height an election or rotation record is
+        /// signed as the V2 election text instead (<see cref="ElectionTextV2"/>), so only a hold reads this there.
         /// </summary>
         public static string PayloadSuffix(CasterMembershipRecord r) =>
             $"|{(ConsensusMessageFormatter.NamesTheChainAt(r.EffectiveFromHeight) ? "VREE-V2|" + ConsensusMessageFormatter.ChainId : "VREE-V1|" + NetworkId)}|{ConsensusMessageFormatter.NormalizeHash(r.EpochHash)}|{r.Rung}|{r.SchemeVersion}|{r.LapseHeight}|{r.HoldSeconds}"
@@ -317,7 +318,9 @@ namespace VerifiedXCore.Services
                     LapseHeight = ChangeType == EmergencyElectionChangeType ? effective + TermBlocks : 0,
                     Replaced = scheme >= SchemeVersionV2 ? (replaced ?? Array.Empty<string>()).ToList() : new List<string>(),
                 };
-                record.RecordHash = CasterMembershipStore.ComputeRecordHash(record);
+                // A rung this epoch cannot fill (no ranked candidate with a dialable registry entry) has no V2 text: it gets no
+                // hash, so every caller refuses it as "too few members" or "not the rung this chain gives" instead of throwing.
+                record.RecordHash = CasterMembershipStore.FieldHoldingTheSeparator(record) == null ? CasterMembershipStore.ComputeRecordHash(record) : "";
                 return record;
             }
 
@@ -777,7 +780,12 @@ namespace VerifiedXCore.Services
             else if (c.Replaced is { Count: > 0 }) return "a rung of scheme 1 replaces nobody";
             if (!string.Equals(c.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase)) return "prevRecordHash mismatch";
             if (!string.Equals(c.EpochHash, epoch.EpochHash, StringComparison.OrdinalIgnoreCase)) return "epoch hash mismatch";
-            if (epoch.Build(prev, c.Rung, c.EffectiveFromHeight, c.Replaced).RecordHash != c.RecordHash || CasterMembershipStore.ComputeRecordHash(c) != c.RecordHash)
+            var built = epoch.Build(prev, c.Rung, c.EffectiveFromHeight, c.Replaced);
+            if (built.RecordHash != c.RecordHash || CasterMembershipStore.ComputeRecordHash(c) != c.RecordHash)
+                return "record is not the rung this chain gives";
+            // From the V2 height the hash covers the casters' addresses only: their IPs and keys are the chain registry's, as
+            // the epoch reads them, and a copy carrying any other is not this rung. Below it the hash has covered them already.
+            if (CasterMembershipStore.ComputeCasterEntriesHash(built) != CasterMembershipStore.ComputeCasterEntriesHash(c))
                 return "record is not the rung this chain gives";
 
             // A collector puts on the record exactly the signatures it verified (CollectRungAsync), so an honest record
@@ -838,7 +846,9 @@ namespace VerifiedXCore.Services
         {
             var block = BlockAt(c.EffectiveFromHeight);
             if (block == null) return false;
-            if (block.MembershipRecord?.RecordHash == c.RecordHash) return true;
+            // From the V2 height one record hash allows other caster IPs and keys, so the entries must be the block's too.
+            if (block.MembershipRecord?.RecordHash == c.RecordHash && (!ElectionTextV2.AppliesTo(c)
+                || CasterMembershipStore.ComputeCasterEntriesHash(block.MembershipRecord) == CasterMembershipStore.ComputeCasterEntriesHash(c))) return true;
             var withRecord = new Block
             {
                 Height = block.Height, Hash = block.Hash, PrevHash = block.PrevHash, Validator = block.Validator, Version = block.Version,
@@ -882,12 +892,13 @@ namespace VerifiedXCore.Services
         private static string CarriedKey(Block block, CasterMembershipRecord r, CasterMembershipRecord prev)
         {
             // The signatures are outside the record's hash, so they are part of the key: a copy with junk ones is its own question.
+            // So are the casters' IPs and keys, from the V2 height: a copy carrying others is its own question too.
             // So is the record this node holds below it: a verdict against one predecessor says nothing about the sibling the
             // store may hold there next (a canonical sibling, a rung over a seed reset, a put-back), and the chain of hashes
             // below that one is bound through it.
             using var sha = SHA256.Create();
             var signatures = string.Join(",", (r.Signatures ?? new()).Select(s => $"{s?.SignerAddress}:{s?.Signature}"));
-            return $"{block.Hash}|{r.RecordHash}|{prev.RecordHash}|{Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(signatures)))}";
+            return $"{block.Hash}|{r.RecordHash}|{prev.RecordHash}|{Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(signatures)))}|{CasterMembershipStore.ComputeCasterEntriesHash(r)}";
         }
 
         /// <summary>
