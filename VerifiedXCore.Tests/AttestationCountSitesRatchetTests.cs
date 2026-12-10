@@ -58,7 +58,7 @@ namespace VerifiedXCore.Tests
             ("Utilities/ForkChoiceUtility.cs", "VerifySignature(", 1, "the pre-bound V1 loop, after the V2 return"),
             ("Controllers/ValidatorController.cs", "VerifySignature(", 2, "SubmitAttestation over the carried text from the V2 height; RequestBlock's request"),
             ("Services/HeldClaimResolver.cs", "VerifySignature(", 1, "SignedBy below the V2 height; CountV2 above it"),
-            ("Services/SlashingEvidence.cs", "VerifySignature(", 4, "evidence: each of its two messages against the signer it names (an attestation pair, an election pair), not a certificate count"),
+            ("Services/SlashingEvidence.cs", "VerifySignature(", 6, "evidence: each of its two messages against the signer it names (an attestation pair, an election pair, a finality vote pair), not a certificate count"),
             ("Services/EvidenceWatcher.cs", "VerifySignature(", 1, "the evidence watcher: a text against the signer it names before it or a pair is kept, not a certificate count"),
             ("Services/OwnKeyAlarm.cs", "VerifySignature(", 1, "the own-key alarm: a block certificate's entry by this node's own key, before it silences the node, not a certificate count"),
             ("Services/ReleaseProof.cs", "VerifySignature(", 1, "IsAgainst: a release proof's witness, another member's signed text at the height read against a given-up block; it counts no entry of a certificate"),
