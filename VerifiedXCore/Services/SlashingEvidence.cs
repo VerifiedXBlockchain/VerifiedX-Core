@@ -38,6 +38,15 @@ namespace VerifiedXCore.Services
         public bool DebitPending { get; set; }
         /// <summary>The signer's balance as the burn read it, before its debit: what tells, after a stop, whether the debit landed.</summary>
         public decimal BalanceBeforeDebit { get; set; }
+        /// <summary>
+        /// The block whose correction (Globals.SlashCorrections) credited back this row's burn and lifted its slash; null while
+        /// none has. The row itself, its amount and its digest entry stay as recorded: the correction is an entry of its own.
+        /// </summary>
+        public long? CorrectedAtHeight { get; set; }
+        /// <summary>As <see cref="DebitPending"/>, for a correction's credit: set while the correction is written and its credit not known to have landed.</summary>
+        public bool CreditPending { get; set; }
+        /// <summary>The signer's balance as the correction read it, before its credit.</summary>
+        public decimal BalanceBeforeCredit { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -54,7 +63,7 @@ namespace VerifiedXCore.Services
     /// address is ejected, and evidence against it is refused from then on. P is untouched until its next change point. From
     /// that height too an attestation signed above the signer's exit height is no offence: its roles ended there.
     /// </summary>
-    public static class SlashingEvidence
+    public static partial class SlashingEvidence
     {
         public const string Collection = "validator_evidence";
         public const string AttestationKind = "Attestation";
@@ -83,6 +92,7 @@ namespace VerifiedXCore.Services
             rows.EnsureIndex(x => x.LastModifiedHeight);
             rows.EnsureIndex(x => x.Address);
             rows.EnsureIndex(x => x.DebitPending);
+            rows.EnsureIndex(x => x.CreditPending);
         }
 
         /// <summary>The key of one offence: the signer, the kind, and the height (an attestation) or the epoch and rung (an election).</summary>
@@ -159,7 +169,8 @@ namespace VerifiedXCore.Services
         private static (string? Refusal, Finding? Finding) CheckAgainst(Transaction tx, long height, LiteDatabase? db, bool sameBlock)
         {
             bool Counts(ValidatorEvidenceRow r) => sameBlock ? r.RecordedAtHeight <= height : r.RecordedAtHeight < height;
-            bool Slashed(ValidatorBondRow? r) => ValidatorBond.BurnActive(height) && r?.SlashedAtHeight is long s && (sameBlock ? s <= height : s < height);
+            // Slashed as of the block's parent, or (the apply) by the block itself so far: a corrected slash reads to its lift.
+            bool Slashed(ValidatorBondRow? r) => ValidatorBond.BurnActive(height) && (sameBlock ? ValidatorBond.SlashedAsOfThisBlock(r, height) : ValidatorBond.SlashedBefore(r, height));
             if (!Active(height)) return ("Evidence of a validator's conflicting signatures is taken only from the evidence height.", null);
             if (tx.Amount != 0M) return ("An evidence transaction carries no amount.", null);
             if (tx.Fee != 0M) return ("An evidence transaction pays no fee.", null);
@@ -183,6 +194,9 @@ namespace VerifiedXCore.Services
             if (!claim!.SignaturesHold()) return ($"A message in the evidence is not signed by {signer}.", null);
             // Slashed as the table is read: by a block below this one, or (the apply, so far) by this block's earlier evidence.
             if (Slashed(ValidatorBond.Row(signer, db))) return ($"{signer} is already slashed.", null);
+            // A correction answered for everything the address signed below its block: none of it burns the address again.
+            if (ValidatorBond.ForgivenByCorrection(ValidatorBond.Row(signer, db), claim.MessageHeight, height, sameBlock))
+                return ($"{signer}'s slash was corrected at block {ValidatorBond.Row(signer, db)!.SlashCorrectedAtHeight}: nothing it signed below that block is evidence.", null);
             if (Row(claim.Key, db) is { } recorded && Counts(recorded)) return ($"Evidence of this offence by {signer} is already recorded.", null);
             // The cap bounds rows that burn nothing; it never shields a burn.
             if (!Burns(kind!, claim.MessageHeight) && RowsFor(signer, db).Count(Counts) >= MaxRowsPerSigner)
@@ -467,7 +481,7 @@ namespace VerifiedXCore.Services
                 // the mark comes off once the debit has landed: a node that stops between any two of these writes holds a marked
                 // row, and judges no block until the debit is completed once (or found landed) from those two numbers, or its
                 // state is restored or rebuilt (CompletePendingBurns). A replay of the block finds the row and never debits twice.
-                var priorBondStamp = 0L;
+                ValidatorBond.SlashMarkPrior priorBondStamp = default;
                 var writes = new List<Action>
                 {
                     () =>
@@ -509,7 +523,7 @@ namespace VerifiedXCore.Services
         /// The burn's debit of <paramref name="burned"/> from the signer's balance, after the row, the slash and the digest entry
         /// are written. A debit that fails takes the three off again, in one write, and faults this node either way.
         /// </summary>
-        private static void Debit(AccountStateTrei account, decimal burned, Transaction tx, long height, ValidatorEvidenceRow row, bool slashed, long priorBondStamp, LiteDatabase d, string? stateRoot)
+        private static void Debit(AccountStateTrei account, decimal burned, Transaction tx, long height, ValidatorEvidenceRow row, bool slashed, ValidatorBond.SlashMarkPrior priorBondStamp, LiteDatabase d, string? stateRoot)
         {
             try
             {
@@ -547,11 +561,14 @@ namespace VerifiedXCore.Services
                 throw new NodeStateFaultException($"the debit of offence {key} landed and was not marked on its row");
         }
 
-        /// <summary>Whether a burn's row still owes its debit (<see cref="ValidatorEvidenceRow.DebitPending"/>).</summary>
+        /// <summary>
+        /// Whether a burn's row still owes its debit (<see cref="ValidatorEvidenceRow.DebitPending"/>), or a correction its
+        /// credit (<see cref="ValidatorEvidenceRow.CreditPending"/>).
+        /// </summary>
         public static bool AnyDebitPending(LiteDatabase? db = null)
         {
             var d = db ?? Db;
-            return d != null && Rows(d).Exists(x => x.DebitPending);
+            return d != null && (Rows(d).Exists(x => x.DebitPending) || Rows(d).Exists(x => x.CreditPending));
         }
 
         /// <summary>
@@ -603,7 +620,7 @@ namespace VerifiedXCore.Services
                 }
                 StateTreiStatusService.SetIncompleteApply($"Block {row.RecordedAtHeight} was cut off in the burn of offence {row.Key} ({done}); the rest of that block's writes may be missing.");
             }
-            return owed;
+            return owed + CompletePendingCredits(d);
         }
 
         /// <summary>
@@ -658,6 +675,8 @@ namespace VerifiedXCore.Services
             if (burned != null) return $"The evidence {burned.Key}, recorded at block {burned.RecordedAtHeight}, burned {burned.Burned} VFX above block {vfxHeight}.";
             var slashed = ValidatorBond.AllRows(d).FirstOrDefault(r => r.SlashedAtHeight > vfxHeight);
             if (slashed != null) return $"The bond of {slashed.Address} was slashed at block {slashed.SlashedAtHeight}, above block {vfxHeight}.";
+            var corrected = ValidatorBond.AllRows(d).FirstOrDefault(r => r.SlashCorrectedAtHeight > vfxHeight);
+            if (corrected != null) return $"The slash of {corrected.Address} was corrected at block {corrected.SlashCorrectedAtHeight}, above block {vfxHeight}.";
             return SlashDigest.WhyNotUndoableAbove(vfxHeight, d);
         }
 

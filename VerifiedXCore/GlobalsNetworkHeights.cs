@@ -164,6 +164,7 @@ namespace VerifiedXCore
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.IsTestNet ? Globals.ChainEpochsTestnet : Globals.ChainEpochsMainnet);
+            Globals.SlashCorrections = Globals.IsTestNet ? Globals.SlashCorrectionsTestnet : Globals.SlashCorrectionsMainnet;
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
             // A bridge exit names the Base address that burned only from ExitPartRefundHeight, and from
             // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
@@ -188,6 +189,9 @@ namespace VerifiedXCore
                 Globals.ValidatorBondHeight >= long.MaxValue - 2 ? long.MaxValue : Globals.ValidatorBondHeight + 2);
             Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
+            // A correction list this node cannot apply as every node does (a malformed entry, one at or below the burn height)
+            // stops it here, as unreadable chain epochs do.
+            Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
         }
 
         /// <summary>
@@ -301,6 +305,11 @@ namespace VerifiedXCore
         public const long CustomTestNetReleaseProofHeight = long.MaxValue;
         public const long CustomTestNetSlashBurnHeight = long.MaxValue;
         public const long CustomTestNetElectionSlashBurnHeight = long.MaxValue;
+        /// <summary>
+        /// Marigold's corrections (Globals.SlashCorrections), for the drill: pinned in the release that runs it, above its
+        /// SlashBurnHeight. Empty. Set only here (and by the tests).
+        /// </summary>
+        public static IReadOnlyList<Services.SlashCorrection> CustomTestNetSlashCorrections { get; internal set; } = Array.Empty<Services.SlashCorrection>();
 
         /// <summary>
         /// Marigold runs the seats on a short clock, so a seat's age, the join pace and the change points can be soaked in
@@ -449,6 +458,7 @@ namespace VerifiedXCore
             Globals.SigningRecordBlocks = CustomTestNetSigningRecordBlocks;
             // A custom testnet's epochs come from its configuration: the farm raises the epoch when it rolls the chain back.
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.CustomTestNetChainEpochs);
+            Globals.SlashCorrections = CustomTestNetSlashCorrections;
         }
     }
 }

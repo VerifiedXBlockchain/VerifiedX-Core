@@ -72,6 +72,61 @@ namespace VerifiedXCore.Tests
                 .Where(f => f.Name.EndsWith("Height", StringComparison.Ordinal) || f.Name.StartsWith("TXHeightRule", StringComparison.Ordinal))
                 .Where(f => !NotRuleHeights.Contains(f.Name));
 
+        /// <summary>
+        /// The slash corrections are empty on every network, Marigold's drill list included, and a list a node cannot apply
+        /// as every node does stops it where the heights are applied: a malformed entry, one at or below the burn height (or
+        /// with no burn height), an amount not above 0 or above the stake a burn takes at most, heights out of order, an
+        /// offence corrected twice, one address corrected twice in one block. One address corrected at two blocks (a second
+        /// burn after a correction) is a list a node applies.
+        /// </summary>
+        [Fact]
+        public void SlashCorrections_AreEmptyEverywhere_AndAListANodeCannotApplyStopsIt()
+        {
+            Assert.Empty(Globals.SlashCorrectionsMainnet);
+            Assert.Empty(Globals.SlashCorrectionsTestnet);
+            Assert.Empty(Globals.CustomTestNetSlashCorrections);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Empty(Globals.SlashCorrections);
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Empty(Globals.SlashCorrections);
+
+            const string a = "RAddressOfTheCorrectedValidator000";
+            string Key(long h) => Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.AttestationKind, h);
+            Services.SlashCorrection At(string key, long height, decimal amount = 5_000M, string address = a) => new(address, key, height, amount);
+            var good = new[] { At(Key(1_000), 2_000), At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.ElectionKind, "e", 1), 2_100, 0.5M) };
+            Services.SlashCorrections.Validate(good, 1_500);
+            Services.SlashCorrections.Validate(Array.Empty<Services.SlashCorrection>(), long.MaxValue);
+            foreach (var bad in new[]
+            {
+                new[] { At(Key(1_000), 2_000, address: "") },
+                new[] { At("", 2_000) },
+                new[] { At(Services.SlashingEvidence.OffenceKey("ROther", Services.SlashingEvidence.AttestationKind, 1_000), 2_000) },
+                new[] { At($"{a}|Downtime|1000", 2_000) },
+                new[] { At(Key(1_000), 1_500) },
+                new[] { At(Key(1_000), 2_000, 0M) },
+                new[] { At(Key(1_000), 2_000, -1M) },
+                new[] { At(Key(1_000), 2_000, 5_000.00000001M) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_100), 1_900) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_000), 2_100) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_100), 2_000) },
+            })
+                Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(bad, 1_500));
+            Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(good, long.MaxValue));
+
+            // A custom testnet's list is applied with its heights: with the burn height unset there, any entry stops the node.
+            var priorCustom = Globals.CustomTestNetSlashCorrections;
+            try
+            {
+                Globals.CustomTestNetSlashCorrections = new[] { At(Key(1_000), 2_000) };
+                Globals.IsTestNet = true;
+                Globals.IsCustomTestNet = true;
+                Assert.Throws<FormatException>(() => Globals.ApplyNetworkHeights());
+            }
+            finally { Globals.CustomTestNetSlashCorrections = priorCustom; }
+        }
+
         [Fact]
         public void Marigold_EveryRuleIsActiveBy401_ExceptRulesAddedWhileItRuns()
         {
