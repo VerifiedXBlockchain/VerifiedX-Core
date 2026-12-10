@@ -335,13 +335,16 @@ namespace VerifiedXCore.Services
             if (_mySignatures.TryGetValue($"{self}|{record.RecordHash}", out var known))
                 return new VreeSignatureAnswer { SignerAddress = self, Signature = known, RecordHash = record.RecordHash };
 
-            if (!CasterMembershipStore.TryMarkElectionSigned(view.Epoch.EpochHash, rung, record.RecordHash, view.TipHeight))
+            var firstSignableTip = view.IsRotation ? view.LapseHeight : view.TipHeight;
+            if (!CasterMembershipStore.TryMarkElectionSigned(view.Epoch.EpochHash, rung, record.RecordHash, view.TipHeight, record.EffectiveFromHeight, firstSignableTip))
                 return new VreeSignatureAnswer
                 {
                     SignerAddress = self,
-                    Refusal = SigningRecord.Refusal(view.TipHeight + 1) is { } held
+                    Refusal = SigningRecord.ElectionRefusal(view.TipHeight, record.EffectiveFromHeight, firstSignableTip) is { } held
                         ? $"the signing record holds this node back: {held}"
-                        : "rule 7: another record was signed for this rung",
+                        : CasterMembershipStore.ElectionMarkFor(view.Epoch.EpochHash, rung) is { } mark && !string.Equals(mark, record.RecordHash, StringComparison.OrdinalIgnoreCase)
+                            ? "rule 7: another record was signed for this rung"
+                            : "the signing record could not be written to disk",
                 };
             var signature = SignatureService.CreateSignature(CasterMembershipStore.CanonicalPayload(record), key, publicKey);
             if (signature == "ERROR")

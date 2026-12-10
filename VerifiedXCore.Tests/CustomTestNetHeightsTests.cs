@@ -340,6 +340,7 @@ namespace VerifiedXCore.Tests
             Globals.SlashableMessageV2Height = 9_100_000L;
             Globals.EvidenceRecordHeight = 8_100_000L;
             Globals.BaseBridgeV6Height = 8_200_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
             Globals.ApplyNetworkHeights();
 
             Assert.Equal(9_000_000L, Globals.SeatPopulationHeight);
@@ -350,7 +351,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Slashing's gates keep their order whatever heights a release gives them: a release proof only on the text that
-        /// carries it, a burn only once evidence is recorded, an election record burned only once an attestation is.
+        /// carries it, evidence only once data keeps its dates as text and signatures have one spelling, a burn only once
+        /// evidence is recorded, an election record burned only once an attestation is.
         /// </summary>
         [Fact]
         public void TheSlashingGates_KeepTheirOrder_WhenAReleaseSetsThemOutOfOrder()
@@ -363,11 +365,26 @@ namespace VerifiedXCore.Tests
             Globals.SlashBurnHeight = 9_150_000L;
             Globals.ElectionSlashBurnHeight = 9_000_000L;
             Globals.MembershipChainHeight = 8_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
             Globals.ApplyNetworkHeights();
 
             Assert.Equal(9_100_000L, Globals.ReleaseProofHeight);
+            Assert.Equal(9_200_000L, Globals.EvidenceRecordHeight);
             Assert.Equal(9_200_000L, Globals.SlashBurnHeight);
             Assert.Equal(9_200_000L, Globals.ElectionSlashBurnHeight);
+
+            // Evidence set below either data rule moves up to the later of the two, and the burns with it; neither rule moves.
+            Globals.EvidenceRecordHeight = 9_200_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (9_250_000L, 9_300_000L);
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_300_000L, Globals.EvidenceRecordHeight);
+            Assert.Equal((9_250_000L, 9_300_000L), (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight));
+            Assert.Equal(9_300_000L, Globals.SlashBurnHeight);
+            Assert.Equal(9_300_000L, Globals.ElectionSlashBurnHeight);
+            Globals.EvidenceRecordHeight = 9_200_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (9_350_000L, 9_300_000L);
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_350_000L, Globals.EvidenceRecordHeight);
         }
 
         /// <summary>
@@ -385,6 +402,7 @@ namespace VerifiedXCore.Tests
             Globals.SlashBurnHeight = 9_020_000L;
             Globals.ElectionSlashBurnHeight = long.MaxValue;
             Globals.MembershipChainHeight = 8_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
             Globals.ApplyNetworkHeights();
 
             Assert.Equal(9_010_000L, Globals.ReleaseProofHeight);
@@ -404,6 +422,7 @@ namespace VerifiedXCore.Tests
             Globals.IsCustomTestNet = false;
             Globals.SlashableMessageV2Height = 9_000_000L;
             Globals.EvidenceRecordHeight = 9_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
 
             Globals.ReleaseProofHeight = 9_050_000L;
             Globals.MembershipChainHeight = 9_040_000L;

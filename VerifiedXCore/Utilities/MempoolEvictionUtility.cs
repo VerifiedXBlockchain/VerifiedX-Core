@@ -176,7 +176,58 @@ namespace VerifiedXCore.Utilities
             }
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FirstCopyRefusal(tx) is { } copy)
                 return copy;
+            if (EvidencePendingRefusal(tx) is { } evidence)
+                return evidence;
             return null;
+        }
+
+        /// <summary>
+        /// Evidence waiting in the mempool: one per offence, and at most <see cref="VerifiedXCore.Services.SlashingEvidence.MaxRowsPerSigner"/>
+        /// per signer (no more can be recorded against one while evidence burns nothing). A second evidence for an offence
+        /// already waiting is refused, never swapped in: every valid evidence of one offence records the same row, so none is
+        /// better than the one waiting, and if that one is dropped the watchers send theirs again. Fee-free evidence therefore
+        /// takes pool room only for offences that are real (the full check ran first) and not yet recorded. A waiting evidence
+        /// whose nonce is below its sender's (another of the sender's transactions took that nonce) is stale: it is dropped
+        /// here and holds neither the offence nor a place under the cap (<see cref="DropStaleEvidence"/>). Node-local.
+        /// </summary>
+        internal static string? EvidencePendingRefusal(Transaction tx)
+        {
+            if (tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE) return null;
+            var pending = VerifiedXCore.Services.SlashingEvidence.PendingOf(tx);
+            if (pending == null) return "The evidence names no offence that can be read.";
+            var pool = TransactionData.GetPool();
+            if (pool == null) return null;
+            var waiting = DropStaleEvidence(pool, pool.Find(x => x.TransactionType == TransactionType.VALIDATOR_EVIDENCE)
+                    .Where(x => x.TransactionType == TransactionType.VALIDATOR_EVIDENCE && x.Hash != tx.Hash).ToList())
+                .Select(VerifiedXCore.Services.SlashingEvidence.PendingOf).Where(p => p != null).ToList();
+            if (waiting.Any(p => string.Equals(p!.Key, pending.Key, StringComparison.OrdinalIgnoreCase)))
+                return "Evidence of this offence is already waiting to be mined.";
+            if (waiting.Count(p => string.Equals(p!.Signer, pending.Signer, StringComparison.Ordinal)) >= VerifiedXCore.Services.SlashingEvidence.MaxRowsPerSigner)
+                return $"{VerifiedXCore.Services.SlashingEvidence.MaxRowsPerSigner} pieces of evidence against {pending.Signer} are already waiting to be mined.";
+            return null;
+        }
+
+        /// <summary>
+        /// Drops from the pool each evidence of <paramref name="waiting"/> whose nonce is below its sender's state nonce, and
+        /// returns the rest. Such an evidence can never be its sender's next transaction (another took the nonce: a fee-paying
+        /// one sent beside it, or the sender's own), so it would otherwise hold its offence's place and its sender's pending
+        /// transactions until the pool's age rule removed it, an hour later. Every node that holds the pair sends it again.
+        /// Node-local.
+        /// </summary>
+        internal static List<Transaction> DropStaleEvidence(LiteDB.ILiteCollection<Transaction> pool, IEnumerable<Transaction> waiting)
+        {
+            var live = new List<Transaction>();
+            foreach (var w in waiting)
+            {
+                if (w.TransactionType != TransactionType.VALIDATOR_EVIDENCE || w.Nonce >= (StateData.GetSpecificAccountStateTrei(w.FromAddress)?.Nonce ?? 0))
+                {
+                    live.Add(w);
+                    continue;
+                }
+                pool.DeleteManySafe(x => x.Hash == w.Hash);
+                LogUtility.Log($"Evidence {w.Hash} from {w.FromAddress} is stale (nonce {w.Nonce} is below its sender's): dropped from the pool.", "MempoolEvictionUtility.DropStaleEvidence()");
+            }
+            return live;
         }
 
         /// <summary>
