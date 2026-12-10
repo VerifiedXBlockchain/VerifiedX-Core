@@ -159,14 +159,19 @@ namespace VerifiedXCore.Tests
                 served.Remove("Operators"); direct.Remove("Operators");
                 Assert.True(JToken.DeepEquals(direct, served), $"route {served} direct {direct}");
 
-                await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();   // the next block is being applied
+                // The next block is in hand as block application has it: made the tip, then its state applied under the lock.
+                var tipBefore = Globals.LastBlock;
+                await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
                 try
                 {
+                    Globals.LastBlock = new Block { Height = 2_001, Hash = $"fig-{Guid.NewGuid():N}", PrevHash = tipBefore.Hash };
+                    Coin("t2:0", "bb", 3_000, VaultCoinStatus.Unspent);
                     var watch = System.Diagnostics.Stopwatch.StartNew();
                     var during = JObject.Parse(await new VBTCController().GetSecurityFigures());
                     Assert.True(during["Success"]!.Value<bool>(), during.ToString());
                     Assert.True(watch.ElapsedMilliseconds < 2_000, $"{watch.ElapsedMilliseconds} ms");
-                    Assert.True(JToken.DeepEquals(first["Figures"], during["Figures"]));
+                    Assert.True(JToken.DeepEquals(first["Figures"], during["Figures"]));   // the tip before it, as its state is
+                    Assert.Equal(2_000, during["Figures"]!["AsOfHeight"]!.Value<long>());
                 }
                 finally
                 {
@@ -174,9 +179,7 @@ namespace VerifiedXCore.Tests
                 }
                 Assert.Equal(1, reads);                                            // one read for the tip
 
-                Coin("t2:0", "bb", 3_000, VaultCoinStatus.Unspent);               // the next block landed
-                Globals.LastBlock = new Block { Height = 2_001, Hash = $"fig-{Guid.NewGuid():N}" };
-                var next = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
+                var next = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;   // the block landed
                 Assert.Equal(2, reads);
                 Assert.Equal(2_001, next["AsOfHeight"]!.Value<long>());
                 Assert.Equal(80_000, next["PublicVaultSats"]!.Value<long>());

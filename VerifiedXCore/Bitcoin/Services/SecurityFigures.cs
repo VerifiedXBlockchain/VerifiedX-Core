@@ -97,12 +97,19 @@ namespace VerifiedXCore.Bitcoin.Services
             Task<Figures?> read;
             lock (CacheLock)
             {
-                if (_cached is { } c && Same(c.Key, key)) return c.Figures;
-                if (_reading is { } r && Same(r.Key, key) && !r.Read.IsCompleted) read = r.Read;   // one read a tip, shared
+                if (_cached is { } c && ReferenceEquals(c.Key.Db, key.Db))
+                {
+                    if (Same(c.Key, key)) return c.Figures;
+                    // A block is made the tip before its state is applied (BlockchainData.AddBlock, then ApplyStateAsync): while
+                    // it is in hand the state is still that of the tip before it, whose figures these are.
+                    if (BlockBusy && c.Key.Height == key.Height - 1 && c.Key.Hash == (tip?.PrevHash ?? "")) return c.Figures;
+                }
+                // One read at a time, shared by every caller until it is done: it reads again at a newer tip by itself.
+                if (_reading is { } r && ReferenceEquals(r.Db, key.Db) && !r.Read.IsCompleted) read = r.Read;
                 else
                 {
                     read = Task.Run(() => ReadAsync(wait));
-                    _reading = (key, read);
+                    _reading = (key.Db, read);
                 }
             }
             return await read;
@@ -110,7 +117,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private static readonly object CacheLock = new();
         private static ((long Height, string Hash, object Db) Key, Figures Figures)? _cached;
-        private static ((long Height, string Hash, object Db) Key, Task<Figures?> Read)? _reading;
+        private static (object Db, Task<Figures?> Read)? _reading;
 
         /// <summary>The same tip of the same state store (a restore or a test opens another).</summary>
         private static bool Same((long Height, string Hash, object Db) a, (long Height, string Hash, object Db) b) =>
