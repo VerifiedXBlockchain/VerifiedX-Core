@@ -452,9 +452,16 @@ namespace VerifiedXCore.Services
             // judged is judged by the chain's record and the election or reset it carries itself, never by one this node
             // happens to hold: two nodes, one holding a rotation and one not, would give the same block two verdicts.
             if (MembershipChain.RecordFor(height) is { } onChain)
-                return MembershipChain.IsJudging
-                    ? MembershipChain.CarriedByJudgedBlock(height, onChain) ?? onChain
-                    : StartingAtNextBlock(height, onChain) ?? onChain;
+            {
+                if (!MembershipChain.IsJudging) return StartingAtNextBlock(height, onChain) ?? onChain;
+                // From the V2 height a block is judged at its own height by the record before it on its parent's chain (rule D
+                // spec 2.2), as its committee field is: never by an election or reset another block this node stored at that
+                // height carried, which a node without that block does not read.
+                if (MembershipChain.JudgedHeight == height && ConsensusMessageFormatter.NamesTheChainAt(height)
+                    && MembershipChain.ChainBefore(height) is { Count: > 0 } before)
+                    onChain = before[^1];
+                return MembershipChain.CarriedByJudgedBlock(height, onChain) ?? onChain;
+            }
             return HeldForHeight(height);
         }
 
