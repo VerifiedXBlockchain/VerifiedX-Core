@@ -34,6 +34,13 @@ namespace VerifiedXCore.Services
     /// </summary>
     public sealed record PinnedCheckpoint(long Height, string Hash, long FirstPardonedEpoch, long LastPardonedEpoch);
 
+    /// <summary>
+    /// A recent final checkpoint a release carries (Globals.CheckpointPins): the block of the real chain at
+    /// <paramref name="Height"/>. A node catching up, rebuilding or restoring cannot tell a fabricated chain with its own
+    /// seats from the real one by votes alone; a chain without this block is not this network's.
+    /// </summary>
+    public sealed record CheckpointPin(long Height, string Hash);
+
     /// <summary>A checkpoint of this chain that is justified (and perhaps final). The id is its epoch.</summary>
     public sealed class FinalityCheckpointRow
     {
@@ -211,6 +218,40 @@ namespace VerifiedXCore.Services
             Globals.PinnedCheckpoints.Any(p => p.Height > targetHeight
                 && BlockchainData.GetBlockByHeight(p.Height)?.Hash is { } mine && !string.Equals(mine, p.Hash, StringComparison.OrdinalIgnoreCase));
 
+        /// <summary>
+        /// Why a block at <paramref name="height"/> with <paramref name="hash"/> is not this network's, or null: from the
+        /// enforce height, a release's checkpoint pin names another block at that height. Block validation asks it of every
+        /// block (live, downloaded or fetched in a fork recovery); block application asks it again, so a rebuild from stored
+        /// blocks stops where they part from the pinned chain.
+        /// </summary>
+        public static string? CheckpointPinRefusal(long height, string? hash)
+        {
+            if (height < Globals.FinalityEnforceHeight) return null;
+            var pin = Globals.CheckpointPins.FirstOrDefault(p => p.Height == height);
+            return pin == null || string.Equals(pin.Hash, hash, StringComparison.OrdinalIgnoreCase) ? null
+                : $"block {height} is pinned by this release as {pin.Hash}, not {hash}: this chain is not this network's";
+        }
+
+        /// <summary>
+        /// Why <paramref name="block"/>, with the chain stored below it, is not this network's, or null: from the enforce
+        /// height every checkpoint pin at or below the block must be the block there (the block itself, its parent, or the
+        /// stored block). Asked of every block validated and applied, so a rebuild stops at a stored block that parts from a
+        /// pin, and a node whose stored chain conflicts with a pin a release added below its tip goes no further.
+        /// </summary>
+        public static string? PinnedChainRefusal(Block block)
+        {
+            if (block == null || Globals.CheckpointPins.Count == 0) return null;
+            foreach (var pin in Globals.CheckpointPins)
+            {
+                if (pin.Height < Globals.FinalityEnforceHeight || pin.Height > block.Height) continue;
+                var hash = pin.Height == block.Height ? block.Hash
+                    : pin.Height == block.Height - 1 ? block.PrevHash
+                    : BlockchainData.GetBlockByHeight(pin.Height)?.Hash;
+                if (CheckpointPinRefusal(pin.Height, hash ?? "(not held)") is { } refusal) return refusal;
+            }
+            return null;
+        }
+
         /// <summary>Whether votes for <paramref name="targetEpoch"/> are pardoned by a pinned checkpoint (never finality evidence).</summary>
         public static bool Pardoned(long targetEpoch) =>
             Globals.PinnedCheckpoints.Any(p => targetEpoch >= p.FirstPardonedEpoch && targetEpoch <= p.LastPardonedEpoch);
@@ -220,7 +261,12 @@ namespace VerifiedXCore.Services
         /// <summary>As the block after the first checkpoint from the gate starts: that checkpoint is justified and final.</summary>
         public static void OnBlockStart(Block block, LiteDatabase? db = null)
         {
-            if (block == null || FirstEpoch == long.MaxValue) return;
+            if (block == null) return;
+            // A rebuild from stored blocks applies them without validating them again: the pins are checked here too, the
+            // block's own hash included, and every pin below it against the stored chain.
+            if (PinnedChainRefusal(block) is { } notPinned)
+                throw new NodeStateFaultException($"{notPinned}; this node's stored chain must be replaced");
+            if (FirstEpoch == long.MaxValue) return;
             var first = FinalityVote.HeightOf(FirstEpoch);
             if (block.Height != first + 1 || Checkpoints(db).FindById(FirstEpoch) != null) return;
             Checkpoints(db).Upsert(new FinalityCheckpointRow
