@@ -390,6 +390,16 @@ namespace VerifiedXCore.Services
                     .ThenBy(x => x.Validator.Address ?? "", StringComparer.Ordinal)
                     .ToList();
 
+                // From the draw's gate a vacant seat goes to the next address in the term's draw order and nobody else
+                // (VreeElection.DrawRefusal): the committee may fill the seat or leave it empty, not choose who fills it.
+                if (seatHead != null && currentHeight + 1 >= Globals.DrawnCommitteeHeight
+                    && VreeElection.NextFill(seatHead, CasterMembershipStore.GetBySeq) is var drawn
+                    && VreeElection.TermOf(seatHead, CasterMembershipStore.GetBySeq)?.ChangeType == VreeElection.DrawnTermChangeType)
+                {
+                    rankedCandidates = rankedCandidates.Where(x => string.Equals(x.Validator.Address, drawn, StringComparison.Ordinal)).ToList();
+                    CasterLogUtility.Log($"EvalTick — drawn term: the next seat goes to {drawn ?? "nobody (the draw order is used up)"}; {(rankedCandidates.Count == 0 ? "not an eligible candidate here, the seat stays empty" : "eligible")}", "CasterFlow");
+                }
+
                 int slotsAvailable = seatHead != null ? 1 : MaxCasters - currentCasters.Count;
                 // FIX A: Iterate ALL ranked candidates (not .Take(slotsAvailable)) so that
                 // cooldown-blocked candidates don't waste promotion slots. We promote up to

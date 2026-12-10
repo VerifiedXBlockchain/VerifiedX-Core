@@ -40,6 +40,11 @@ namespace VerifiedXCore.Utilities
             {
                 var height = Globals.LastBlock.Height;
                 var newHeight = height - (long)numBlocksRollback;
+                if (VerifiedXCore.Services.Finality.RollbackRefusal(newHeight) is { } belowFinal)
+                {
+                    ErrorLogUtility.LogError($"[RollbackBlocks] Refused: {belowFinal}.", "BlockRollbackUtility.RollbackBlocks");
+                    return false;
+                }
 
                 // Snapshot restore performs the block deletion itself (only after a verified slot
                 // is found), so nothing is destroyed unless recovery to the target is possible.
@@ -253,6 +258,11 @@ namespace VerifiedXCore.Utilities
             {
                 var currentHeight = Globals.LastBlock.Height;
                 var targetHeight = currentHeight - (long)numBlocksRollback;
+                if (VerifiedXCore.Services.Finality.RollbackRefusal(targetHeight) is { } belowFinal)
+                {
+                    ErrorLogUtility.LogError($"[RollbackBlocksFast] Refused: {belowFinal}.", "BlockRollbackUtility.RollbackBlocksFast");
+                    return false;
+                }
 
                 if (targetHeight < 0)
                 {
