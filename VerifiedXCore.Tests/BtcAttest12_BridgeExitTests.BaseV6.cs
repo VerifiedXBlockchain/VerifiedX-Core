@@ -31,8 +31,12 @@ namespace VerifiedXCore.Tests
         private sealed class AsValidator : IDisposable
         {
             private readonly (string, bool, bool, bool, string) _prior = (Globals.ValidatorAddress, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers, BaseBridgeService.ContractAddress);
+            private readonly Func<Task<BaseBridgeService.PendingRemoval?>>? _priorPending = BaseBridgeService.ReadPendingRemovalForTests;
             public AsValidator(V validator, string contract)
             {
+                // No removal pending unless a test says otherwise: a V6 change is judged beside it.
+                BaseBridgeService.ReadPendingRemovalForTests ??= () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0));
                 AccountData.GetAccounts().InsertSafe(new Account { Address = validator.Address, PublicKey = validator.Pub, PrivateKey = "0" + validator.Key.secret.ToString("x") });
                 Globals.ValidatorAddress = validator.Address;
                 Globals.IsChainSynced = true;
@@ -44,6 +48,7 @@ namespace VerifiedXCore.Tests
             {
                 (Globals.ValidatorAddress, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers, BaseBridgeService.ContractAddress) = _prior;
                 BaseBridgeService.ReadSignerViewForTests = null;
+                BaseBridgeService.ReadPendingRemovalForTests = _priorPending;
             }
         }
 
@@ -411,6 +416,47 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("No pending removal names a seat", (await BaseValidatorSyncService.AuthorizeAsync(Cancel())).Reason);
                 await BaseValidatorSyncService.CancelHostileRemovalAsync();
                 Assert.Empty(sent);
+            }
+            finally
+            {
+                Globals.BaseBridgeV4Height = priorV4;
+                BaseBridgeService.ReadPendingRemovalForTests = priorPending;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.PendingCache = null;
+            }
+        }
+
+        /// <summary>
+        /// A chain whose Base contract starts at V6 never sets the V4 height. The veto loop still runs from the V6 height there:
+        /// a pending removal of a seat is vetoed with the V4 height left unset.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_TheVetoRuns_WithTheV4HeightUnset()
+        {
+            await Start();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
+            using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
+            using var v6 = new V6From(1);
+            var me = Signers[0];
+            var contract = ContractFor(nameof(FromTheV6Height_TheVetoRuns_WithTheV4HeightUnset));
+            using var asValidator = new AsValidator(me, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var priorV4 = Globals.BaseBridgeV4Height;
+            var priorPending = BaseBridgeService.ReadPendingRemovalForTests;
+            var priorSubmit = BaseValidatorSyncService.SubmitForTests;
+            Globals.BaseBridgeV4Height = long.MaxValue;
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(me) }, VbtcbTypedData.MessageVersionV6, 1, 5));
+            var sent = new List<(string Function, object[] Args)>();
+            BaseValidatorSyncService.SubmitForTests = (f, args) => { sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            try
+            {
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(new[] { Base(Signers[1]) }, Array.Empty<string>(), 1_000) { Nonce = 3 });
+                BaseValidatorSyncService.PendingCache = null;
+                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                var veto = Assert.Single(sent);
+                Assert.Equal("cancelPendingKinds", veto.Function);
             }
             finally
             {
