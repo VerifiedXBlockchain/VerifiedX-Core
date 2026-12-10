@@ -898,5 +898,67 @@ namespace VerifiedXCore.Tests
             var both = new[] { old.Base, recent.Base }.OrderBy(a => a, StringComparer.Ordinal).ToArray();
             await Signed(Ejecting(at, both));
         }
+
+        /// <summary>
+        /// A corrected slash ejects a Base address only up to its lift (ValidatorBond.SlashLiftHeight: the block after both the
+        /// correction and the first change point above the slash), as every other read of the slash: until then it is ejected
+        /// as any slashed address is, and from then on it is not, so its seat is no longer proposed for removal on Base. A slash
+        /// not corrected beside it stays ejected.
+        /// </summary>
+        [Fact]
+        public void ACorrectedSlash_EjectsOnlyUntilItsLift()
+        {
+            Globals.SeatChangePointBlocks = 100;                       // change points 101 and 201: the slash at 150 is ejected at 201
+            var (corrected, burned) = (_v[1], _v[2]);
+            var row = Bonds().FindById(corrected.Address);
+            (row.SlashedAtHeight, row.SlashCorrectedAtHeight) = (Slash, Slash + 10);
+            Bonds().Upsert(row);
+            Slashed(burned, Slash);
+            var lift = ValidatorBond.SlashLiftHeight(row);
+            Assert.Equal(202L, lift);
+
+            // Corrected, not yet lifted: ejected, as the seats and the funds paths still read it slashed.
+            At(lift - 2);
+            var before = BaseSignerSetPolicy.EjectionsAt(lift - 2);
+            Assert.Equal(Slash, before[corrected.Base]);
+            Assert.Equal(Slash, before[burned.Base]);
+
+            // The tip whose next block is the lift: the corrected address is no longer ejected; the other still is.
+            At(lift - 1);
+            var after = BaseSignerSetPolicy.EjectionsAt(lift - 1);
+            Assert.DoesNotContain(corrected.Base, after.Keys);
+            Assert.Equal(Slash, after[burned.Base]);
+        }
+
+        /// <summary>
+        /// The same for a slashed address whose last registration or heartbeat has left the window, read back from the block
+        /// that slashed it: a corrected slash ejects it only up to its lift; one not corrected stays ejected.
+        /// </summary>
+        [Fact]
+        public void ACorrectedSlashPastItsLastContact_EjectsOnlyUntilItsLift()
+        {
+            var (corrected, burned) = (_v[1], _v[2]);
+            Slashed(burned, Slash);
+            FarPast(corrected, burned);
+            var row = Bonds().FindById(corrected.Address);
+            (row.SlashedAtHeight, row.SlashCorrectedAtHeight) = (Slash, FarTip - 1);
+            Bonds().Upsert(row);
+            Assert.Equal(FarTip, ValidatorBond.SlashLiftHeight(row));
+
+            // Corrected, not yet lifted: read back from its slashing block, ejected as any slashed address is.
+            At(FarTip - 2);
+            BaseSignerSetPolicy.ForgetEjections();
+            Assert.DoesNotContain(corrected.Address, BaseSignerSetPolicy.SeatContactsV6(FarTip - 2).Keys);
+            var before = BaseSignerSetPolicy.EjectionsAt(FarTip - 2);
+            Assert.Equal(Slash, before[corrected.Base]);
+            Assert.Equal(Slash, before[burned.Base]);
+
+            // The tip whose next block is past the lift: no longer ejected, so no removal of its seat is proposed; the other still is.
+            At(FarTip);
+            var after = BaseSignerSetPolicy.EjectionsAt(FarTip);
+            Assert.DoesNotContain(corrected.Base, after.Keys);
+            Assert.Equal(Slash, after[burned.Base]);
+            Assert.DoesNotContain(corrected.Base, BaseSignerSetPolicy.EjectedForRemovalAt(FarTip).Keys);
+        }
     }
 }

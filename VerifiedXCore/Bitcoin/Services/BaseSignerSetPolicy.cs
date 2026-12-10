@@ -437,10 +437,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The Base addresses ejected on this node's chain as of <paramref name="tip"/>, each with the block that ejected it:
         /// an address whose bond was slashed (ValidatorBondRow.SlashedAtHeight, read from Globals.SlashBurnHeight) at or below
-        /// the tip, by the Base address of the key its latest registration or heartbeat gives (<see cref="SeatContactsV6"/>)
-        /// when that key is its own. A slashed address with no registration or heartbeat in that window is read back from the
-        /// block that slashed it (<see cref="SlashedBaseAddressOf"/>), so an ejection does not end when its last contact ages
-        /// out. A Base address that another, unslashed VFX address also gives is not ejected. Chain data only; any depth.
+        /// the tip and still reads slashed there (ValidatorBond.SlashedBefore: a corrected slash no longer from its lift), by
+        /// the Base address of the key its latest registration or heartbeat gives (<see cref="SeatContactsV6"/>) when that key
+        /// is its own. A slashed address with no registration or heartbeat in that window is read back from the block that
+        /// slashed it (<see cref="SlashedBaseAddressOf"/>), so an ejection does not end when its last contact ages out (a
+        /// corrected one still ends at its lift). A Base address that another, unslashed VFX address also gives is not
+        /// ejected. Chain data only; any depth.
         /// </summary>
         public static IReadOnlyDictionary<string, long> EjectionsAt(long tip)
         {
@@ -472,8 +474,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private static IReadOnlyDictionary<string, long> ScanEjections(long tip)
         {
+            // Read as of the tip through SlashedBefore, as every other read of a slash: a corrected slash ejects only up to its lift.
             var slashed = VerifiedXCore.Services.ValidatorBond.AllRows()
-                .Where(r => r.SlashedAtHeight is long s && s <= tip && VerifiedXCore.Services.ValidatorBond.BurnActive(s))
+                .Where(r => r.SlashedAtHeight is long s && s <= tip && VerifiedXCore.Services.ValidatorBond.BurnActive(s)
+                    && VerifiedXCore.Services.ValidatorBond.SlashedBefore(r, tip + 1))
                 .ToDictionary(r => r.Address, r => r.SlashedAtHeight!.Value, StringComparer.Ordinal);
             var ejected = new Dictionary<string, long>(StringComparer.Ordinal);
             if (slashed.Count == 0) return ejected;
