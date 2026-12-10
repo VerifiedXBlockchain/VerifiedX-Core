@@ -180,8 +180,17 @@ namespace VerifiedXCore.Tests
             await Apply(622, VotesTx(Vote(_seats[0], 60, 61, commitment: other), Vote(_seats[1], 60, 61, commitment: other), Vote(_seats[2], 60, 61)));
             Assert.Null(Finality.Checkpoint(61)); // one counts here, two are kept for another state: below the bar either way
             Assert.Equal(2, DbContext.DB_BtcAttest.GetCollection<FinalityVoteRow>(Finality.VotesCollection).Count(x => !x.Counted));
-            // A third seat for that other state: two thirds committed to a state this node does not have.
-            Assert.Throws<NodeStateFaultException>(() => Finality.Apply(VotesTx(Vote(_seats[3], 60, 61, commitment: other)), 623));
+            // A third seat for that other state: two thirds committed to a state this node does not have. It stops for good:
+            // its signing record is silenced, so it signs nothing slashable from that state until an operator acts.
+            SigningRecord.UseMemoryForTests(true);
+            SigningRecord.ResetForTests();
+            try
+            {
+                Assert.Throws<NodeStateFaultException>(() => Finality.Apply(VotesTx(Vote(_seats[3], 60, 61, commitment: other)), 623));
+                Assert.True(SigningRecord.SilencedThrough() > 1_000_000_000L);
+                Assert.Contains("silenced", SigningRecord.Refusal(700));
+            }
+            finally { SigningRecord.UseMemoryForTests(false); }
         }
 
         [Fact]
@@ -228,6 +237,66 @@ namespace VerifiedXCore.Tests
                 FinalityVoteRecord.UseMemoryForTests(false);
                 SigningRecord.UseMemoryForTests(false);
             }
+        }
+    
+        /// <summary>Mainnet-sized votes are split into transactions a block accepts, by size as well as count.</summary>
+        [Fact]
+        public void Votes_AreSplitByCharactersAsWellAsCount()
+        {
+            var realSignature = SignatureService.CreateSignature("a vote", _seats[0].Key, _seats[0].Pub);
+            var votes = Enumerable.Range(0, 64).Select(i =>
+            {
+                var v = new FinalityVote
+                {
+                    ChainId = "mainnet:" + new string('a', 64) + ":0", SourceEpoch = 152_300, SourceHash = Hex(1), TargetEpoch = 152_301,
+                    TargetHash = Hex(2), TargetCommitment = Hex(3), Voter = "R" + i.ToString("D33"),
+                };
+                return new FinalityVotePool.Received(v, realSignature);
+            }).ToList();
+            Assert.True(Finality.ToData(votes).Length > Globals.FinalityTxMaxChars);
+            var chunks = Finality.Chunks(votes);
+            Assert.True(chunks.Count >= 2);
+            Assert.All(chunks, c => Assert.True(c.Count <= Globals.FinalityVotesPerTx && Finality.ToData(c).Length <= Globals.FinalityTxMaxChars));
+            Assert.Equal(64, chunks.Sum(c => c.Count));
+        }
+
+        /// <summary>A seat that is not one of the link's voters (counting's own test) does not vote.</summary>
+        [Fact]
+        public async Task ASeatOutsideTheLinksVoters_DoesNotVote()
+        {
+            var priorKey = FinalityVoteService.LocalKey;
+            var priorSynced = Globals.IsChainSynced;
+            try
+            {
+                var stranger = NewSeat();
+                Globals.IsChainSynced = true;
+                FinalityVoteService.LocalKey = () => (stranger.Address, stranger.Key, stranger.Pub);
+                await ApplyThrough(622);
+                Assert.Equal("not a voter of this link", await FinalityVoteService.VoteOnceAsync());
+            }
+            finally { FinalityVoteService.LocalKey = priorKey; Globals.IsChainSynced = priorSynced; }
+        }
+
+        /// <summary>A vote already waiting in the mempool does not hold back the others: they are gathered without it.</summary>
+        [Fact]
+        public async Task AVotePendingInTheMempool_DoesNotHoldBackNewOnes()
+        {
+            var priorSubmit = FinalityVoteService.Submit;
+            var priorCaster = Globals.IsBlockCaster;
+            var submitted = new List<Transaction>();
+            try
+            {
+                await ApplyThrough(622);
+                var votes = _seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray();
+                foreach (var v in votes) Assert.Null(FinalityVotePool.Receive(v.Vote.Text, v.Signature));
+                TransactionData.GetPool().InsertSafe(VotesTx(votes[0]));
+                Globals.IsBlockCaster = true;
+                FinalityVoteService.Submit = tx => { submitted.Add(tx); return Task.FromResult((true, "")); };
+                Assert.Equal(1, await FinalityVoteService.GatherOnceAsync());
+                var carried = Finality.Parse(submitted.Single().Data, 623)!;
+                Assert.Equal(new[] { _seats[1].Address, _seats[2].Address }.OrderBy(a => a, StringComparer.Ordinal), carried.Select(c => c.Vote.Voter).OrderBy(a => a, StringComparer.Ordinal));
+            }
+            finally { FinalityVoteService.Submit = priorSubmit; Globals.IsBlockCaster = priorCaster; }
         }
     }
 }

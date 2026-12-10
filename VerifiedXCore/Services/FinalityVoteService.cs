@@ -43,13 +43,14 @@ namespace VerifiedXCore.Services
             if (!Globals.IsChainSynced || !Finality.Active(tip)) return "not synced, or finality is not active";
             var (self, key, publicKey) = LocalKey();
             if (string.IsNullOrEmpty(self) || key == null) return "no validator key";
-            if (!ValidatorSeats.IsSeatAt(self, tip + 1)) return "not a seat";
             var targetEpoch = TargetEpochAt(tip);
             if (targetEpoch <= Finality.FirstEpoch) return "no checkpoint to vote for yet";
             if (FinalityVoteRecord.Signed().Any(s => s.Id == targetEpoch)) return "voted already";
             var source = Finality.LastJustified();
             if (source == null || source.Epoch >= targetEpoch) return "no justified source below the target";
             var targetHeight = FinalityVote.HeightOf(targetEpoch);
+            // The same test counting applies: a voter of the link, its bond held at the target.
+            if (!Finality.Countable(self, Finality.VotersFor(source.Epoch), targetHeight, null)) return "not a voter of this link";
             var target = BlockchainData.GetBlockByHeight(targetHeight);
             var commitment = CheckpointCommitment.At(targetHeight)?.Commitment;
             if (target == null || string.IsNullOrEmpty(commitment)) return "the checkpoint or its commitment is not held";
@@ -76,10 +77,11 @@ namespace VerifiedXCore.Services
             var tip = Globals.LastBlock?.Height ?? 0;
             if (!Globals.IsBlockCaster || !Finality.Active(tip + 1)) return 0;
             var submitted = 0;
-            foreach (var chunk in Finality.Includable(tip + 1))
+            // Votes already waiting in the mempool are left out first, so new ones are not held back behind them.
+            var pending = BtcAttestTxValidator.FinalityVoteKeysInMempool();
+            var fresh = Finality.Includable(tip + 1).Where(r => !pending.Contains($"{r.Vote.TargetEpoch}|{r.Vote.Voter}"));
+            foreach (var chunk in Finality.Chunks(fresh))
             {
-                var votes = Finality.Parse(Finality.ToData(chunk), tip + 1);
-                if (votes == null || BtcAttestTxValidator.FinalityVotesInMempool(votes)) continue;
                 var (ok, _) = await Submit(BtcAttestTxValidator.Create(Models.TransactionType.FINALITY_VOTES, Finality.ToData(chunk)));
                 if (ok) submitted++;
             }

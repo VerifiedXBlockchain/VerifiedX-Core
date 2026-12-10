@@ -321,6 +321,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return false;
         }
 
+        /// <summary>Every vote (target epoch and voter) waiting in this node's mempool.</summary>
+        public static HashSet<string> FinalityVoteKeysInMempool()
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.FINALITY_VOTES).ToList())
+                    foreach (var v in VerifiedXCore.Services.Finality.Parse(held.Data, next) ?? new List<VerifiedXCore.Services.Finality.Carried>())
+                        keys.Add($"{v.Vote.TargetEpoch}|{v.Vote.Voter}");
+            }
+            catch { }
+            return keys;
+        }
+
         /// <summary>Whether a vote (voter and target) of <paramref name="votes"/> is already waiting in this node's mempool in another transaction.</summary>
         public static bool FinalityVotesInMempool(List<VerifiedXCore.Services.Finality.Carried> votes, string? exceptHash = null)
         {
