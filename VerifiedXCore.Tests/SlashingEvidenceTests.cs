@@ -1116,10 +1116,11 @@ namespace VerifiedXCore.Tests
             var below = Tip;
             Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
             var older = Tip;
+            var olderBlock = Globals.LastBlock;
             Assert.True(await Take(Next(Sent(Signers[2], Pair(other, Text(Tip - 2, 1, 1_000), Text(Tip - 2, 2, 1_001))))));
             Assert.Equal(2, SlashingEvidence.AllRows().Count);
 
-            Assert.Equal(2, SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock).Count);
+            Assert.Equal(2, SlashingEvidence.UndoAbove(below, tip: Globals.LastBlock, removing: new[] { Globals.LastBlock, olderBlock }).Count);
             VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > older);
             BlockRollbackUtility.RefreshInMemoryTip(older);
 
@@ -1128,6 +1129,34 @@ namespace VerifiedXCore.Tests
             Assert.Equal(older, back.LastModifiedHeight);
             Assert.Null(SlashingEvidence.RollbackPending());
             Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>
+        /// A finished rollback whose pending row was left behind, with a replacement block taken since at a removed height below
+        /// the old tip: that block is another branch's (its hash differs), so none of the removed evidence comes back.
+        /// </summary>
+        [Fact]
+        public async Task AReplacementBlockAtARemovedHeight_GetsNoneOfTheRemovedEvidence()
+        {
+            await StartTheChain(3);
+            await Advance(4);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var below = Tip;
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
+            var first = Globals.LastBlock;
+            Assert.True(await Take(Next()));
+            var second = Globals.LastBlock;
+            Assert.Single(SlashingEvidence.UndoAbove(below, tip: second, removing: new[] { second, first }));
+            VfxBlock.GetBlocks().DeleteManySafe(x => x.Height > below);
+            BlockRollbackUtility.RefreshInMemoryTip(below);
+            Assert.True(await Take(Next()));                       // another block at the first removed height
+            Assert.NotEqual(first.Hash, Globals.LastBlock.Hash);
+
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.Null(SlashingEvidence.RollbackPending());
+            Assert.False(StateTreiStatusService.NeedsRepair());
         }
 
         /// <summary>

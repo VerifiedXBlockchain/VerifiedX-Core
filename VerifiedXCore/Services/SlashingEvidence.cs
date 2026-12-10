@@ -42,6 +42,8 @@ namespace VerifiedXCore.Services
         /// <summary>The tip the rollback started from, and its hash: while that block is still stored, the blocks above the target are.</summary>
         public long TipHeight { get; set; }
         public string TipHash { get; set; } = "";
+        /// <summary>Each block the rollback was removing, by height, with its hash: only a block still stored with its own hash is one of them.</summary>
+        public Dictionary<long, string> BlockHashes { get; set; } = new();
         /// <summary>The rows removed, as they were.</summary>
         public List<ValidatorEvidenceRow> Rows { get; set; } = new();
     }
@@ -499,7 +501,7 @@ namespace VerifiedXCore.Services
         /// row, all in one write; returns them as they were, for <see cref="PutBack"/> when the rollback does not complete.
         /// With no row to remove nothing is written. Only for rows <see cref="WhyNotUndoableAbove"/> passes.
         /// </summary>
-        public static List<ValidatorEvidenceRow> UndoAbove(long vfxHeight, LiteDatabase? db = null, Block? tip = null)
+        public static List<ValidatorEvidenceRow> UndoAbove(long vfxHeight, LiteDatabase? db = null, Block? tip = null, IReadOnlyList<Block>? removing = null)
         {
             var d = db ?? Db;
             if (d == null) return new List<ValidatorEvidenceRow>();
@@ -508,6 +510,8 @@ namespace VerifiedXCore.Services
             if (rows.Count == 0) return rows;
             tip ??= Globals.LastBlock;
             var pending = new EvidenceRollbackPending { TargetHeight = vfxHeight, TipHeight = tip?.Height ?? vfxHeight, TipHash = tip?.Hash ?? "", Rows = rows.ToList() };
+            foreach (var b in removing ?? (tip != null ? new[] { tip } : Array.Empty<Block>()))
+                if (b != null && b.Height > vfxHeight) pending.BlockHashes[b.Height] = b.Hash;
             var writes = rows.Select(r => (Action)(() =>
             {
                 if (!Rows(d).Delete(r.Key)) throw new InvalidOperationException($"the evidence row {r.Key} was not removed");

@@ -111,7 +111,13 @@ namespace VerifiedXCore.Utilities
         private static void ClearEvidenceRollbackPending()
         {
             try { SlashingEvidence.ClearRollbackPending(); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Could not clear the pending evidence rollback: {ex.Message}", "BlockRollbackUtility.ClearEvidenceRollbackPending"); }
+            catch (Exception ex)
+            {
+                // The start-up repair matches blocks by hash, so a row left behind can't restore evidence onto another branch;
+                // the node is flagged all the same, since its own record of the rollback is now stale.
+                ErrorLogUtility.LogError($"Could not clear the pending evidence rollback: {ex.Message}", "BlockRollbackUtility.ClearEvidenceRollbackPending");
+                StateTreiStatusService.SetIncompleteApply($"The pending evidence rollback could not be cleared after it finished ({ex.Message}).");
+            }
         }
 
         /// <summary>
@@ -137,11 +143,14 @@ namespace VerifiedXCore.Utilities
             var stillStored = new HashSet<long>();
             try
             {
-                // Another block at the old tip's height: the rollback completed and the chain has moved on since.
-                var atTip = BlockchainData.GetBlockByHeight(pending.TipHeight);
-                if (atTip == null || string.Equals(atTip.Hash, pending.TipHash, StringComparison.Ordinal))
-                    for (var h = pending.TargetHeight + 1; h <= pending.TipHeight; h++)
-                        if (BlockchainData.GetBlockByHeight(h) != null) stillStored.Add(h);
+                // A height counts only while the block stored there is the very one the rollback was removing (by hash): a
+                // replacement block taken since is another branch, and the rows of the removed one stay out.
+                for (var h = pending.TargetHeight + 1; h <= pending.TipHeight; h++)
+                {
+                    var original = pending.BlockHashes.TryGetValue(h, out var hash) ? hash : h == pending.TipHeight ? pending.TipHash : null;
+                    if (string.IsNullOrEmpty(original)) continue;   // not known: never put back on a guess
+                    if (BlockchainData.GetBlockByHeight(h)?.Hash is { } stored && string.Equals(stored, original, StringComparison.Ordinal)) stillStored.Add(h);
+                }
             }
             catch (Exception ex)
             {
@@ -261,7 +270,7 @@ namespace VerifiedXCore.Utilities
                 try
                 {
                     undoTip = currentHeight;
-                    removedEvidence = SlashingEvidence.UndoAbove(targetHeight, tip: blocksToRemove[0]);
+                    removedEvidence = SlashingEvidence.UndoAbove(targetHeight, tip: blocksToRemove[0], removing: blocksToRemove);
                     if (removedEvidence.Count > 0)
                         LogUtility.Log($"[RollbackFast] Removed {removedEvidence.Count} evidence row(s) recorded above block {targetHeight}.", "BlockRollback");
                 }
