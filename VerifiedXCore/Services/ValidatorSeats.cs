@@ -65,8 +65,8 @@ namespace VerifiedXCore.Services
         public List<string> Members { get; set; } = new();
         /// <summary>
         /// The reference count the ceremony stop compares P with: the seats, the suspended seats and those queued on their
-        /// return. It falls only when one of them leaves for good (an exit by request, an S3C declaration, or silence past
-        /// Globals.SeatSuspendedExitBlocks), never by a suspension.
+        /// return. It falls only when one of them leaves for good (an exit by request, an S3C declaration, silence past
+        /// Globals.SeatSuspendedExitBlocks, or from Globals.SlashBurnHeight an ejection), never by a suspension.
         /// </summary>
         public int Reference { get; set; }
         public long LastModifiedHeight { get; set; }
@@ -103,6 +103,10 @@ namespace VerifiedXCore.Services
     /// validator that declares itself public joins through the queue, its age started again.</item>
     /// <item>A seat or a place in the queue belongs to the bond it was taken with: if that bond exits and a new one is
     /// funded between two change points, the new one starts again from the queue once it is aged.</item>
+    /// <item><b>Ejection</b> (from Globals.SlashBurnHeight): an address whose bond was slashed by a block below a change point
+    /// is out at that change point, the first after its slash, without waiting for the leave pace, and never a seat or queued
+    /// again. The reference drops by it there too: previous - <see cref="LeavesAt"/>(n) + new seats - ejected. Until that
+    /// change point it is still in the set stored, which the funds paths filter from the block after the slash.</item>
     /// </list>
     ///
     /// Nothing reads P for a decision before <see cref="Globals.SeatRolesHeight"/>. The rows live with the other
@@ -294,11 +298,18 @@ namespace VerifiedXCore.Services
             LogUtility.Log($"Seats start at block {height}: {seated} seat(s) from the bonds funded by block {Globals.SeatAnchorHeight}, out of {seen.Count} validator(s) seen in the {Globals.SeatSignOfLifeBlocks} blocks before it.", "ValidatorSeats.Seed()");
         }
 
-        /// <summary>One change point: seats that left are out, qualified addresses queue, the queue's head enters, P is stored.</summary>
+        /// <summary>
+        /// One change point: seats that left are out, qualified addresses queue, the queue's head enters, P is stored. From
+        /// Globals.SlashBurnHeight an address whose bond was slashed by a block below the change point is ejected here, at the
+        /// first change point after its slash: out of P and out of the queue, outside the leave pace, and the reference drops
+        /// by it at once.
+        /// </summary>
         private static void Step(long height, LiteDatabase? db, bool admit)
         {
             var rows = Rows(db).FindAll().Where(r => r.Address != SeededMarker).OrderBy(r => r.Address, StringComparer.Ordinal).ToList();
             var n = rows.Count(r => r.State == SeatState.Seat);
+            // Those in the reference count (a seat, a suspended seat, or one queued on its return) ejected here.
+            var ejected = 0;
 
             foreach (var row in rows)
             {
@@ -308,9 +319,10 @@ namespace VerifiedXCore.Services
                     case SeatState.Seat:
                     case SeatState.Queued:
                     case SeatState.Suspended:
-                        if (!Holds(bond, row) || bond!.FundedSinceHeight != row.BondFundedSinceHeight)
+                        if (!Holds(bond, row, height) || bond!.FundedSinceHeight != row.BondFundedSinceHeight)
                         {
-                            // It left for good (its bond exited, or it declared S3C): out, and off the reference.
+                            if (Ejected(bond, height) && InReference(row)) ejected++;
+                            // It left for good (its bond exited or was slashed, or it declared S3C): out, and off the reference.
                             row.State = SeatState.Out;
                             row.Returning = false;
                             Save(row, db);
@@ -403,9 +415,10 @@ namespace VerifiedXCore.Services
             // The reference falls only at the pace: by at most LeavesAt(n) a change point from the last set's, whatever took the
             // seats out (a request served, a suspended seat's exit served at once, a long silence, a bond gone). Exits are still
             // served at once; only the count the ceremony stop compares against keeps them until their turn. A new seat raises it
-            // at once, the carried count too, so a join does not hide an exit still waiting its turn.
-            var counted = rows.Count(r => r.State == SeatState.Seat || r.State == SeatState.Suspended || (r.State == SeatState.Queued && r.Returning));
-            var reference = Math.Max(counted, (SetInForceAt(height, db)?.Reference ?? 0) - LeavesAt(n) + newSeats);
+            // at once, the carried count too, so a join does not hide an exit still waiting its turn. An ejection lowers it at
+            // once, outside the pace (0 below Globals.SlashBurnHeight): previous - LeavesAt(n) + new seats - ejected.
+            var counted = rows.Count(InReference);
+            var reference = Math.Max(counted, (SetInForceAt(height, db)?.Reference ?? 0) - LeavesAt(n) + newSeats - ejected);
             Sets(db).Upsert(new SeatSetRow { ChangePointHeight = height, Members = members, Reference = reference, LastModifiedHeight = StateWriteContext.StampHeight });
         }
 
@@ -473,13 +486,27 @@ namespace VerifiedXCore.Services
         /// <summary>The block from which a bond's stake is aged for a seat.</summary>
         private static long AgedAt(ValidatorBondRow bond) => bond.FundedSinceHeight + Globals.SeatAgeBlocks;
 
-        /// <summary>A bond that still holds a seat or a place in the queue: funded, unexited, public.</summary>
-        private static bool Holds(ValidatorBondRow? bond, ValidatorSeatRow row) =>
-            bond != null && !bond.Released && bond.ExitHeight == 0 && bond.FundedSinceHeight != 0 && !row.IsS3C;
+        /// <summary>
+        /// A bond that still holds a seat or a place in the queue at the change point <paramref name="height"/>: funded,
+        /// unexited, public, and (from Globals.SlashBurnHeight) not slashed by a block below it.
+        /// </summary>
+        private static bool Holds(ValidatorBondRow? bond, ValidatorSeatRow row, long height) =>
+            bond != null && !bond.Released && bond.ExitHeight == 0 && bond.FundedSinceHeight != 0 && !row.IsS3C && !Ejected(bond, height);
+
+        /// <summary>
+        /// Whether the bond was slashed by a block below the change point <paramref name="height"/>, read from
+        /// Globals.SlashBurnHeight: the address is ejected for good, never a seat or queued again.
+        /// </summary>
+        private static bool Ejected(ValidatorBondRow? bond, long height) =>
+            ValidatorBond.BurnActive(height) && ValidatorBond.SlashedBefore(bond, height);
+
+        /// <summary>Whether a row counts towards the reference: a seat, a suspended seat, or one queued on its return.</summary>
+        private static bool InReference(ValidatorSeatRow row) =>
+            row.State == SeatState.Seat || row.State == SeatState.Suspended || (row.State == SeatState.Queued && row.Returning);
 
         /// <summary>A bond that may take a seat at <paramref name="height"/>: as <see cref="Holds"/>, and aged.</summary>
         private static bool Qualifies(ValidatorBondRow? bond, ValidatorSeatRow row, long height) =>
-            Holds(bond, row) && height >= AgedAt(bond!, row);
+            Holds(bond, row, height) && height >= AgedAt(bond!, row);
 
         /// <summary>The block from which a bond's stake is aged for a seat, counting from a return to public if that is later.</summary>
         private static long AgedAt(ValidatorBondRow bond, ValidatorSeatRow row) =>
