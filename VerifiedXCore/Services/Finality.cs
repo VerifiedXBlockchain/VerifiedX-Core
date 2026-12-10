@@ -261,7 +261,9 @@ namespace VerifiedXCore.Services
             var source = LastJustified(db);
             if (source == null) return null;
             var current = FinalityVote.EpochOf(tipHeight);
-            if (current - source.Epoch < Globals.FinalityCensorshipEpochs) return null;
+            // The quorum is tracked from the first time it is held, before the stall is long enough to count, so the time
+            // spent waiting counts towards its grace.
+            var stalled = current - source.Epoch >= Globals.FinalityCensorshipEpochs;
             List<string>? voters = null;
             // Only the targets the pool can hold, newest first; the pool is asked before any stored state is read.
             for (var target = current; target > source.Epoch && target >= current - Globals.FinalityVoteKeepEpochs; target--)
@@ -286,7 +288,7 @@ namespace VerifiedXCore.Services
                 if (uncarried == 0 || uncarried + counted < need) { QuorumSeen.TryRemove(target, out _); continue; }
                 // The committee is given time to carry a quorum that has just formed (after an outage, say).
                 var since = QuorumSeen.GetOrAdd(target, tipHeight);
-                if (tipHeight - since < CensorshipGraceBlocks) continue;
+                if (!stalled || tipHeight - since < CensorshipGraceBlocks) continue;
                 return $"no checkpoint justified since epoch {source.Epoch}, and for {tipHeight - since} blocks this node has held {uncarried} votes that with the {counted} carried would justify epoch {target}, which no block carries";
             }
             return null;
