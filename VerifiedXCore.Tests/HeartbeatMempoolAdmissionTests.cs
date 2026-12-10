@@ -178,7 +178,11 @@ namespace VerifiedXCore.Tests
             Assert.Equal(3, TransactionData.GetPool().Count());
 
             var pool = TransactionData.GetPool();
-            const int Rows = 50;
+            // Each row's text is over a megabyte, so LiteDB writes and reads it through a buffer of its own size. Its shared
+            // buffer pool serves texts up to 1 MB, and once more of one size class are out at a time than the pool keeps, it
+            // keeps buffers of the size first asked for and later lends one to a longer text, whose write then throws: a row
+            // of that size class could be left unwritten, depending on what earlier tests in the process wrote.
+            const int Rows = 40;
             var remaining = Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes - 300;
             for (var i = 0; i < Rows; i++)
             {
@@ -192,7 +196,7 @@ namespace VerifiedXCore.Tests
                 var share = remaining / (Rows - i);
                 row.Data = new string('d', (int)(share - MempoolEvictionUtility.CalculateTransactionSize(row)));
                 remaining -= MempoolEvictionUtility.CalculateTransactionSize(row);
-                pool.UpdateSafe(row);
+                Assert.True(pool.UpdateSafe(row), $"free row {i} was not written");
             }
             MempoolEvictionUtility.InvalidateAdmissionStats();
             long Remaining() => Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes;

@@ -123,12 +123,24 @@ namespace VerifiedXCore.Services
         {
             ValidatorService.ClearOldValidator();
         }
+        /// <summary>The block store's tip as the databases open (-1: none, or unreadable).</summary>
+        private static long TipAtOpen()
+        {
+            try { return BlockchainData.GetHeight(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The tip could not be read as the databases opened ({ex.Message}); the restart floor counts from the synced tip only.", "StartupService.TipAtOpen");
+                return -1;
+            }
+        }
+
         internal static void StartupDatabase()
         {
             ConsoleWriterService.Output("Initializing VerifiedX Database...");
             DbContext.Initialize();
             // One writer for what this node signs, and a node whose record is missing signs nothing slashable for a while.
-            SigningRecord.OnStart(DbContext.ConfigExistedAtOpen, GetPathUtility.GetDatabasePath());
+            // Every start sets the restart floor pending, with the tip the block store opened at as part of its count tip.
+            SigningRecord.OnStart(DbContext.ConfigExistedAtOpen, GetPathUtility.GetDatabasePath(), TipAtOpen());
             // A stop left by a restore that failed after wiping the state holds from the first moment the node can take
             // a block, not only once the startup restore attempt runs.
             SnapshotRestoreUtility.RecallStateDestroyed();
@@ -612,6 +624,9 @@ namespace VerifiedXCore.Services
             {
                 Globals.LastBlock = BlockchainData.GetLastBlock();
             }
+            // The state on disk was applied through the stored tip when the node stopped (a rebuild or restore that did not
+            // finish says otherwise, and keeps the node from judging blocks): what the slashing digest is read against.
+            StateData.SeedStateAppliedThroughAtStart();
         }
 
         internal static void SetLastBlockchainPoint() => VerifiedXCore.Utilities.SafeTask.Forget(SetLastBlockchainPointAsync(), "StartupService.SetLastBlockchainPoint");
@@ -1283,8 +1298,19 @@ namespace VerifiedXCore.Services
                     // A burn a stop cut off between its writes is completed once, or the state flagged for a restore or rebuild.
                     if (SlashingEvidence.AnyDebitPending()) SlashingEvidence.CompletePendingBurns();
 
+                    // The slashing digest's table must be the one the evidence rows give (a table written by a build without
+                    // it, or restored from a slot without it, is not): otherwise the state is flagged for a restore or rebuild.
+                    SlashDigest.CheckAgainstEvidence("at startup");
+
                     var treiStatus = StateTreiStatusService.GetStatus();
-                    if (treiStatus == null || !treiStatus.IsSynced)
+                    if (treiStatus?.SlashDigestOutvoted is { } outvoted)
+                    {
+                        // Outvoted on the slashing digest: the mark holds across the restart. No restore is chosen here; the
+                        // operator rebuilds the state or restores a snapshot, and the node judges no block until then.
+                        ConsoleWriterService.Output($"[STARTUP] ERROR: {outvoted} This node judges no block and signs nothing until the state is rebuilt ('rebuildstate') or restored ('revertblock=<height>').");
+                        ErrorLogUtility.LogError($"[STARTUP] Outvoted on the slashing digest, not restored automatically: {outvoted}", "StartupService.DownloadBlocksOnStart");
+                    }
+                    else if (treiStatus == null || !treiStatus.IsSynced)
                     {
                         // Check if ResetTreis is already running (triggered by TX failure counter)
                         // If so, wait for it to finish instead of trying to start another one.
@@ -1513,6 +1539,8 @@ namespace VerifiedXCore.Services
                 {
                     Globals.StopAllTimers = false;
                     Globals.IsChainSynced = true;
+                    // Counted now, not at the first signature: an elector is first asked when an election needs it.
+                    SigningRecord.OnSynced(Globals.LastBlock.Height);
 
                     // FRESH-SYNC BASELINE: a wallet that built its state by validating every block
                     // from genesis never runs ResetTreis, so no StateTreiStatus record exists.

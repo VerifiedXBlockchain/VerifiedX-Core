@@ -9,6 +9,7 @@ using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Extensions;
 using Xunit;
 using Answer = VerifiedXCore.Services.HeldClaimResolver.Answer;
 
@@ -66,7 +67,7 @@ namespace VerifiedXCore.Tests
             // The claim row on disk holds the text and the signature, and none of the fields it does not use.
             var row = DbContext.DB_Config!.GetCollection("rsrv_attestation_signed").FindById(H);
             var claim = row["Claims"].AsArray.Single().AsDocument;
-            Assert.Equal(new[] { "Committee", "Hash", "PrevHash", "Released", "Signature", "Text", "Time" }, claim.Keys.OrderBy(k => k, System.StringComparer.Ordinal));
+            Assert.Equal(new[] { "Committee", "Hash", "PrevHash", "Released", "Signature", "Signer", "Text", "Time" }, claim.Keys.OrderBy(k => k, System.StringComparer.Ordinal));
             Assert.Equal((text, signature), (claim["Text"].AsString, claim["Signature"].AsString));
 
             // A restart: the publisher, the route and the attach serve the same bytes; nothing is signed again.
@@ -179,6 +180,35 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = _tip;
             Assert.Null(AttestationGuard.SignFor(NextBlock(4, 2_000), out why));
             Assert.Contains("waiting to sync", why);
+        }
+
+        /// <summary>
+        /// A stored signature belongs to the key that made it: after the operator switches this data folder to another
+        /// validator key, the old key's signature is neither served under the new address nor built on.
+        /// </summary>
+        [Fact]
+        public async Task AStoredSignature_IsNotServedUnderAnotherValidatorKey()
+        {
+            using var state = new SigningRecordState();
+            using var gate = AtTheV2Height();
+            AttestationGuard.UseDatabaseStoreForTests();
+            Globals.HttpClientFactory = new SubmitCapture(_storedByIp);
+            var a = NextBlock(3, 1_000);
+            await ConsensusCertificateHelper.TryAttachCertificateAsync(a, a.Validator, maxPollRounds: 1);
+            Assert.True(SignedBySelf(AnsweredByTheRoute().Text, AnsweredByTheRoute().Signature));
+
+            var accounts = AccountData.GetAccounts();
+            var oldAddress = _casters[0].Address;
+            var old = accounts.FindOne(x => x.Address == oldAddress);
+            old.IsValidating = false;
+            accounts.UpdateSafe(old);
+            var other = _casters[1];
+            accounts.InsertSafe(new Account { Address = other.Address, PublicKey = other.Pub, PrivateKey = other.Key.secret.ToString("x"), IsValidating = true });
+            Globals.ValidatorAddress = other.Address;
+
+            Assert.Null(AttestationGuard.SignFor(a, out var why));
+            Assert.Contains("another validator key", why);
+            Assert.Null(AnsweredByTheRoute().Signature);
         }
 
         [Fact]

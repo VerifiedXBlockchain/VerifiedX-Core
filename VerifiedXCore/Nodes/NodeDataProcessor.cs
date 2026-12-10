@@ -93,6 +93,8 @@ namespace VerifiedXCore.Nodes
 
                     // A peer's transaction: only validators check vBTC owner deposits against Electrum.
                     using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);
+                    // Evidence refused for good costs its relayer (EvidenceAdmission).
+                    using var evidenceVerdict = EvidenceAdmission.Watch();
                     var transaction = JsonConvert.DeserializeObject<Transaction>(data);
                     if (transaction != null)
                     {
@@ -130,6 +132,8 @@ namespace VerifiedXCore.Nodes
                                             VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // verified but not pooled: claims nothing (round 32)
                                         }
                                     }
+                                    else
+                                        EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "NodeDataProcessor.ProcessData()");
 
                                 }
                                 else
@@ -170,6 +174,8 @@ namespace VerifiedXCore.Nodes
                                         VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // verified but not pooled: claims nothing (round 32)
                                     }
                                 }
+                                else
+                                    EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "NodeDataProcessor.ProcessData()");
                             }
                         }
 

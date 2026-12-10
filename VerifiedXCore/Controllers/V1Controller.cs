@@ -2127,6 +2127,21 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// The operator's resume statement after a restart (SigningRecord.ResumeAfterRestart): lifts this node's restart floor
+        /// once synced. <paramref name="statement"/> must be the phrase "not-restored-or-copied", by which the operator states
+        /// that this node's disk was not restored from a snapshot or backup, and that no other copy of its key or signing
+        /// record exists that may have signed. Never lifts a missing-record silence or the operator's clear. The operator's
+        /// route on this machine only, never on the validator port peers reach.
+        /// </summary>
+        [HttpPost("ResumeAfterRestart/{statement}")]
+        [OperatorRoute]
+        public string ResumeAfterRestart(string statement)
+        {
+            var (resumed, message) = SigningRecord.ResumeAfterRestart(statement);
+            return JsonConvert.SerializeObject(new { Success = resumed, Message = message, Statement = SigningRecord.ResumeStatement });
+        }
+
+        /// <summary>
         /// Dumps out CLI version
         /// </summary>
         /// <returns></returns>
