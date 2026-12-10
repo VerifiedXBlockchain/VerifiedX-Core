@@ -242,13 +242,16 @@ namespace VerifiedXCore.Services
                 _ = RecordRefusalUnsafe(tip + 1, textNamesEpoch: false);   // counts the missing-record wait once synced, as signing would
                 if (_anotherWriter || !TryRead(out var row)) return long.MaxValue;
                 if (_noRecordAtStart || row?.PendingNoRecord == true) return long.MaxValue;
-                var through = row?.SilencedThrough ?? 0;
+                // Only what still holds back the next block: a silence or floor counted in an earlier chain epoch does not, once
+                // the next height is in a later one.
+                var next = tip + 1;
+                var through = row != null && !(row.CountedInEpoch is { } epoch && LaterEpoch(next, epoch)) ? row.SilencedThrough : 0;
                 CountFloorUnsafe(tip);
                 if (_floorPending)
                 {
                     if (Globals.SlashableMessageV2Height != long.MaxValue) return long.MaxValue;
                 }
-                else if (_floorThrough >= Globals.SlashableMessageV2Height)
+                else if (_floorThrough >= Globals.SlashableMessageV2Height && !LaterEpoch(next, _floorEpoch))
                     through = Math.Max(through, _floorThrough);
                 return through > tip ? through : 0;
             }
@@ -294,7 +297,11 @@ namespace VerifiedXCore.Services
             lock (Mut)
             {
                 if (!TryRead(out var row)) return -1;
-                if (row != null && row.SilencedThrough >= through) return row.SilencedThrough;
+                // An operator's silence holds in every chain epoch: a stored height that is already long enough keeps it, but
+                // loses any epoch limit it carried.
+                if (row != null && row.SilencedThrough >= through)
+                    return row.CountedInEpoch == null ? row.SilencedThrough
+                        : SaveUnsafe(row.SilencedThrough, reason, row.PendingNoRecord)?.SilencedThrough ?? -1;
                 return SaveUnsafe(through, reason, row?.PendingNoRecord == true)?.SilencedThrough ?? -1;
             }
         }

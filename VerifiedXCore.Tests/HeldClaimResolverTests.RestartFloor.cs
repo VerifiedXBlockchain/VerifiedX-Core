@@ -557,6 +557,30 @@ namespace VerifiedXCore.Tests
             Assert.Null(SigningRecord.Refusal(Tip + 7));
             // An election record names no epoch: the silence still holds it.
             Assert.Contains("silenced through", SigningRecord.ElectionRefusal(Tip + 6, Tip + 7, Tip + 6));
+
+            // The operator clears the guard at the same tip: its silence is no longer long enough to need a new height, but it
+            // now holds in every epoch.
+            var stored = SigningRecord.SilencedThrough();
+            Assert.Equal(stored, SigningRecord.Silence(stored, "the operator cleared the attestation guard"));
+            Assert.Contains("silenced through", SigningRecord.Refusal(Tip + 7));
+        }
+
+        /// <summary>
+        /// Health reports only what still holds back the next block: once the next height is in a later chain epoch than the
+        /// one a floor was counted in, the floor is not reported, so electors don't pass over a node that can sign.
+        /// </summary>
+        [Fact]
+        public void TheReportedSilence_IsOnlyWhatHoldsTheNextBlock_AcrossAnEpoch()
+        {
+            using var state = new SigningRecordState();
+            using var restart = new RestartState();
+            using var gate = new V2Gate(1);
+            StartWithStoredTip(HexBlock(Tip));
+            SyncedAtTheTip();
+            Assert.Equal(Tip + 13, SigningRecord.SilencedThroughReported());
+            Globals.ChainEpochList = ChainEpochs.Parse($"{Tip + 1}:1");
+            Assert.Equal(0, SigningRecord.SilencedThroughReported());
+            Assert.Null(SigningRecord.Refusal(Tip + 1));
         }
     }
 }
