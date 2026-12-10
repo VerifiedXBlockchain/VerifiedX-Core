@@ -68,6 +68,7 @@ namespace VerifiedXCore.Tests
             Globals.ChainEpochList = _priorEpochs;
             BlockRollbackUtility.ReverseTxForTests = null;
             StateData.TxApplyForTests = null;
+            RestoreFinalityGlobals();
             base.Dispose();
         }
 
