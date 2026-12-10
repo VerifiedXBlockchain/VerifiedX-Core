@@ -434,16 +434,30 @@ namespace VerifiedXCore.Bitcoin.Services
             }, 60_000, "BaseValidatorSyncService.ValidatorSyncLoop");
 
         /// <summary>
-        /// Minutes each member waits after the one before it, in an order drawn from the proposal, before it gathers the
-        /// veto and sends the cancellation itself: one sender at a time inside the proposal's 48 hours, the next stepping in when
-        /// one is down or has no gas.
+        /// The most minutes each member waits after the one before it, in an order drawn from the proposal, before it gathers
+        /// the veto and sends the cancellation itself: one sender at a time inside the proposal's delay, the next stepping in
+        /// when one is down or has no gas. With more members than the delay holds turns of this length, the turns are shorter
+        /// (<see cref="CancelTurnCame"/>).
         /// </summary>
         public const int CancelTurnMinutes = 10;
 
         /// <summary>The clock the cancel turns run on (tests move it).</summary>
         internal static Func<DateTime> Clock = () => DateTime.UtcNow;
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> FirstSeenPending = new();
+        /// <summary>
+        /// Whether the member at <paramref name="turn"/> of <paramref name="members"/> may send the veto at
+        /// <paramref name="now"/>. The turns run from the proposal's time on the contract, eta less the delay, which every
+        /// member reads alike and a restart does not move, and are min(<see cref="CancelTurnMinutes"/>, delay / members) apart,
+        /// so the last one still comes before eta. A delay changed after the proposal moves the start, and with it every turn,
+        /// alike for every member; the turns still end before eta.
+        /// </summary>
+        internal static bool CancelTurnCame(System.Numerics.BigInteger eta, System.Numerics.BigInteger delay, int turn, int members, DateTime now)
+        {
+            if (delay <= 0) delay = BaseRemovalProposal.MinDelaySeconds;
+            var spacing = System.Numerics.BigInteger.Min(CancelTurnMinutes * 60, delay / Math.Max(1, members));
+            var nowSeconds = (long)Math.Floor((DateTime.SpecifyKind(now, DateTimeKind.Utc) - DateTime.UnixEpoch).TotalSeconds);
+            return nowSeconds >= eta - delay + Math.Max(0, turn) * spacing;
+        }
 
         /// <summary>
         /// A pending proposeRemoval that names a member this node sees live (a caster still in the committee, a validator
@@ -476,9 +490,8 @@ namespace VerifiedXCore.Bitcoin.Services
             if (LiveTargetOf(pending, tip, view.AdminNonce) is not { } live) return;
 
             var seed = pending.Eta.ToString();
-            var first = FirstSeenPending.GetOrAdd(BaseBridgeService.ContractAddress + ":" + seed, Clock());
             var turn = members.OrderBy(m => BaseSignerSetPolicy.RankOf(seed, m), StringComparer.Ordinal).ToList().IndexOf(myBase.ToLowerInvariant());
-            if (Clock() < first.AddMinutes((double)turn * CancelTurnMinutes)) return;
+            if (!CancelTurnCame(pending.Eta, pending.Delay, turn, members.Count, Clock())) return;
 
             var ipOf = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
                 .Select(v => (Base: BaseSignerSetPolicy.BaseAddressOf(v.FrostPublicKey).ToLowerInvariant(), v.IPAddress))

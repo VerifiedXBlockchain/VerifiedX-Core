@@ -421,6 +421,92 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The veto's turns run from the proposal's time on the contract (eta less the delay). With 512 members every turn
+        /// comes before eta; with a few, the turns are ten minutes apart. Each comes at its second, not before.
+        /// </summary>
+        [Fact]
+        public void TheVetoTurns_FitInsideTheDelay_ForFiveHundredTwelveMembers()
+        {
+            var delay = new System.Numerics.BigInteger(BaseRemovalProposal.MinDelaySeconds);
+            var proposedAt = new DateTime(2027, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var eta = new System.Numerics.BigInteger((long)(proposedAt - DateTime.UnixEpoch).TotalSeconds) + delay;
+            var beforeEta = proposedAt.AddSeconds((double)delay - 1);
+            for (var turn = 0; turn < 512; turn++)
+                Assert.True(BaseValidatorSyncService.CancelTurnCame(eta, delay, turn, 512, beforeEta), $"turn {turn} of 512 comes before eta");
+            var spacing = (long)(delay / 512);
+            Assert.False(BaseValidatorSyncService.CancelTurnCame(eta, delay, 511, 512, proposedAt.AddSeconds(511 * spacing - 1)));
+            Assert.True(BaseValidatorSyncService.CancelTurnCame(eta, delay, 511, 512, proposedAt.AddSeconds(511 * spacing)));
+
+            Assert.True(BaseValidatorSyncService.CancelTurnCame(eta, delay, 0, 3, proposedAt));
+            Assert.False(BaseValidatorSyncService.CancelTurnCame(eta, delay, 2, 3, proposedAt.AddMinutes(20).AddSeconds(-1)));
+            Assert.True(BaseValidatorSyncService.CancelTurnCame(eta, delay, 2, 3, proposedAt.AddMinutes(20)));
+
+            // A longer delay set by the contract: the turns run from eta less it.
+            var week = new System.Numerics.BigInteger(7 * 24 * 3600);
+            Assert.False(BaseValidatorSyncService.CancelTurnCame(eta, week, 0, 3, proposedAt.AddSeconds((double)(delay - week) - 1)));
+            Assert.True(BaseValidatorSyncService.CancelTurnCame(eta, week, 0, 3, proposedAt.AddSeconds((double)(delay - week))));
+        }
+
+        /// <summary>
+        /// A member whose turn is not the first, running the loop for the first time once its turn has come (as after a
+        /// restart), sends the veto at once: its turn is read from the contract, not from when this node first saw the
+        /// removal. A second earlier, it waits.
+        /// </summary>
+        [Fact]
+        public async Task AVetoTurn_IsKeptAcrossARestart()
+        {
+            await Start();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
+            using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
+            using var v6 = new V6From(1);
+            var me = Signers[0];
+            var contract = ContractFor(nameof(AVetoTurn_IsKeptAcrossARestart));
+            using var asValidator = new AsValidator(me, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var members = Signers.Take(3).Select(Base).ToArray();
+            var priorPending = BaseBridgeService.ReadPendingRemovalForTests;
+            var priorSubmit = BaseValidatorSyncService.SubmitForTests;
+            var priorClock = BaseValidatorSyncService.Clock;
+            var priorV4 = Globals.BaseBridgeV4Height;
+            Globals.BaseBridgeV4Height = 0;
+            // Three validators, all three needed to mint: one veto is enough, and this node's own is it.
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(members, VbtcbTypedData.MessageVersionV6, 3, 5));
+            var sent = new List<string>();
+            BaseValidatorSyncService.SubmitForTests = (f, _) => { sent.Add(f); return Task.FromResult<string?>("0xtx"); };
+            try
+            {
+                var proposedAt = new DateTime(2027, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                var start = (long)(proposedAt - DateTime.UnixEpoch).TotalSeconds;
+                // An eta that puts this node at the second or third turn.
+                var (eta, turn) = Enumerable.Range(0, 100).Select(k => new System.Numerics.BigInteger(start + BaseRemovalProposal.MinDelaySeconds + k))
+                    .Select(e => (e, members.OrderBy(m => BaseSignerSetPolicy.RankOf(e.ToString(), m), StringComparer.Ordinal).ToList().IndexOf(Base(me))))
+                    .First(x => x.Item2 > 0);
+                var turnAt = proposedAt.AddSeconds((double)(eta - start - BaseRemovalProposal.MinDelaySeconds) + turn * BaseValidatorSyncService.CancelTurnMinutes * 60);
+                BaseBridgeService.ReadPendingRemovalForTests = () => Task.FromResult<BaseBridgeService.PendingRemoval?>(
+                    new BaseBridgeService.PendingRemoval(new[] { Base(Signers[1]) }, Array.Empty<string>(), eta) { Nonce = 3 });
+
+                BaseValidatorSyncService.PendingCache = null;
+                BaseValidatorSyncService.Clock = () => turnAt.AddSeconds(-1);
+                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                Assert.Empty(sent);
+
+                BaseValidatorSyncService.PendingCache = null;
+                BaseValidatorSyncService.Clock = () => turnAt;
+                await BaseValidatorSyncService.CancelHostileRemovalAsync();
+                Assert.Equal(new[] { "cancelPendingKinds" }, sent);
+            }
+            finally
+            {
+                BaseBridgeService.ReadPendingRemovalForTests = priorPending;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.Clock = priorClock;
+                Globals.BaseBridgeV4Height = priorV4;
+                BaseValidatorSyncService.PendingCache = null;
+            }
+        }
+
         /// <summary>A V6 change waits for its delay, then runs; one past the contract's grace period has lapsed, and a new one is proposed.</summary>
         [Fact]
         public void APendingV6Change_IsRunAfterItsDelay_AndReplacedOnceItLapses()

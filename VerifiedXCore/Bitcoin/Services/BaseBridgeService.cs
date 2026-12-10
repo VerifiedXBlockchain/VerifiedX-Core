@@ -317,6 +317,11 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             public IReadOnlyList<string> CasterAdds { get; init; } = Array.Empty<string>();
             public BigInteger Nonce { get; init; } = -1;
+            /// <summary>
+            /// The contract's upgradeDelay() when this was read, in seconds (the contract's least, 48 hours, until read): the
+            /// removal was proposed at eta less this, unless the delay was changed since.
+            /// </summary>
+            public BigInteger Delay { get; init; } = BaseRemovalProposal.MinDelaySeconds;
         }
 
         private const string PENDING_REMOVAL_ABI = @"[
@@ -325,7 +330,8 @@ namespace VerifiedXCore.Bitcoin.Services
             {""inputs"":[],""name"":""pendingRemovalEta"",""outputs"":[{""internalType"":""uint256"",""name"":"""",""type"":""uint256""}],""stateMutability"":""view"",""type"":""function""},
             {""inputs"":[],""name"":""pendingRemovalHeight"",""outputs"":[{""internalType"":""uint256"",""name"":"""",""type"":""uint256""}],""stateMutability"":""view"",""type"":""function""},
             {""inputs"":[],""name"":""getPendingCasterAdds"",""outputs"":[{""internalType"":""address[]"",""name"":"""",""type"":""address[]""}],""stateMutability"":""view"",""type"":""function""},
-            {""inputs"":[],""name"":""pendingRemovalNonce"",""outputs"":[{""internalType"":""uint256"",""name"":"""",""type"":""uint256""}],""stateMutability"":""view"",""type"":""function""}
+            {""inputs"":[],""name"":""pendingRemovalNonce"",""outputs"":[{""internalType"":""uint256"",""name"":"""",""type"":""uint256""}],""stateMutability"":""view"",""type"":""function""},
+            {""inputs"":[],""name"":""upgradeDelay"",""outputs"":[{""internalType"":""uint256"",""name"":"""",""type"":""uint256""}],""stateMutability"":""view"",""type"":""function""}
         ]";
 
         /// <summary>Stands in for the Base RPC in tests.</summary>
@@ -347,18 +353,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 var eta = await c.GetFunction("pendingRemovalEta").CallAsync<BigInteger>(at);
                 if (eta == 0) return new PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0);
                 var validators = await c.GetFunction("getPendingRemovals").CallAsync<List<string>>(at);
+                // Every version has upgradeDelay(): the veto's turns run from eta less it (BaseValidatorSyncService.CancelTurnCame).
+                var delay = await c.GetFunction("upgradeDelay").CallAsync<BigInteger>(at);
                 if (v6)
                     return new PendingRemoval(validators, Array.Empty<string>(), eta, await c.GetFunction("pendingRemovalHeight").CallAsync<BigInteger>(at))
-                        { Nonce = await c.GetFunction("pendingRemovalNonce").CallAsync<BigInteger>(at) };
+                        { Nonce = await c.GetFunction("pendingRemovalNonce").CallAsync<BigInteger>(at), Delay = delay };
                 var casters = await c.GetFunction("getPendingCasterRemovals").CallAsync<List<string>>(at);
                 // The VFX block height it was proposed with: part of what tells this proposal from another (BaseRemovalOverride).
                 var height = await c.GetFunction("pendingRemovalHeight").CallAsync<BigInteger>(at);
-                var pending = new PendingRemoval(validators, casters, eta, height);
+                var pending = new PendingRemoval(validators, casters, eta, height) { Delay = delay };
                 BigInteger nonce;
                 try { nonce = await c.GetFunction("pendingRemovalNonce").CallAsync<BigInteger>(at); }
                 catch (Exception ex) when (SaysTheContractReverted(ex)) { return pending; } // V4: no seat nonces and no caster replacement
                 return pending with { Nonce = nonce, CasterAdds = await c.GetFunction("getPendingCasterAdds").CallAsync<List<string>>(at) };
-            }, p => p.Eta + "|" + p.VfxBlockHeight + "|" + p.Nonce + "|" + string.Join(",", p.Validators.Select(a => (a ?? "").ToLowerInvariant())) + "|" + string.Join(",", p.Casters.Select(a => (a ?? "").ToLowerInvariant()))
+            }, p => p.Eta + "|" + p.VfxBlockHeight + "|" + p.Nonce + "|" + p.Delay + "|" + string.Join(",", p.Validators.Select(a => (a ?? "").ToLowerInvariant())) + "|" + string.Join(",", p.Casters.Select(a => (a ?? "").ToLowerInvariant()))
                 + "|" + string.Join(",", p.CasterAdds.Select(a => (a ?? "").ToLowerInvariant())));
             return pending.Answered ? pending.Value : null;
         }
