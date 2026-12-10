@@ -457,12 +457,13 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(Globals.ValidatorAddress) || !BaseBridgeService.IsBridgeConfigured) return;
             var tip = Globals.LastBlock?.Height ?? -1;
             var epoch = BaseSignerSetPolicy.EpochAt(tip);
-            if (epoch < 0 || epoch < Globals.BaseBridgeV4Height || tip - epoch < BaseSignerSetPolicy.SettleBlocks) return;
+            // V4/V5 before Globals.BaseBridgeV6Height, V6 from it (TM-B2; V6 has no casters, so only validators veto). The V4
+            // height gates the V4/V5 veto only: a chain whose contract starts at V6 leaves it unset, and its veto runs from V6.
+            var v6 = VbtcbTypedData.ExpectedVersion(tip + 1) == VbtcbTypedData.MessageVersionV6;
+            if (epoch < 0 || (!v6 && epoch < Globals.BaseBridgeV4Height) || tip - epoch < BaseSignerSetPolicy.SettleBlocks) return;
             if (BaseBridgeAttestationService.NotReadyToAttest() != null) return;
 
             var view = await BaseBridgeService.ReadSignerViewAsync();
-            // V4/V5 before Globals.BaseBridgeV6Height, V6 from it (TM-B2; V6 has no casters, so only validators veto).
-            var v6 = VbtcbTypedData.ExpectedVersion(tip + 1) == VbtcbTypedData.MessageVersionV6;
             if (view == null || view.MessageVersion != VbtcbTypedData.ExpectedVersion(tip + 1)) return;
             var myBase = ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress);
             var members = view.Validators.Concat(view.CasterList).Select(m => m.ToLowerInvariant()).Distinct().ToList();
