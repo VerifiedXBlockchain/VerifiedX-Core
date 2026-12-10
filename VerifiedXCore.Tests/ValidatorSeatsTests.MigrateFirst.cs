@@ -64,6 +64,10 @@ namespace VerifiedXCore.Tests
                 await Apply(700, Heartbeats(_old.Take(8)));
                 Assert.Contains(holder.Address, Members(700));            // holds a share of a current key: waits
                 Assert.DoesNotContain(other.Address, Members(700));       // asked later, holds nothing: served in its place
+                // Served at 700, its request is cleared, yet the set in force for block 700 still holds it: it is leaving for
+                // that block after apply as validation saw it before, and from the next block it is out of the set.
+                Assert.Contains(other.Address, ValidatorSeats.Leaving(700));
+                Assert.DoesNotContain(other.Address, ValidatorSeats.Leaving(701));
                 Assert.Equal(0, ValidatorBond.Row(holder.Address)!.ExitHeight);
 
                 // The key is replaced without it; Bitcoin is still under the retired key.

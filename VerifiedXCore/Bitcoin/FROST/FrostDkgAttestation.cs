@@ -411,8 +411,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             // stay in the set until the next change point but take no part.
             var basis = isS3C ? s3cPoolSize
                 : bySeats ? (VerifiedXCore.Services.ValidatorSeats.SetInForceAt(next)?.Members is { } seats
-                    ? seats.Count - VerifiedXCore.Services.ValidatorBond.SlashedAmong(seats, next).Count
-                        - seats.Count(VerifiedXCore.Services.ValidatorSeats.Leaving(next).Contains) : 0)
+                    ? seats.Except(VerifiedXCore.Services.ValidatorBond.SlashedAmong(seats, next))
+                        .Except(VerifiedXCore.Services.ValidatorSeats.Leaving(next)).Count() : 0)
                 : EligibleAtTip().Count(v => v.IsActive && !v.IsS3C);
             var need = isS3C ? Math.Max(MinParticipants, s3cPoolSize) : RequiredParticipants(basis, share);
             // A key may have at most MaxParticipants holders. A ceremony that would need more is refused before it runs,

@@ -206,6 +206,11 @@ namespace VerifiedXCore.Services
             if (!MigratesFirst(height)) return leaving;
             foreach (var row in Rows(db).Find(r => r.State == SeatState.Seat || r.State == SeatState.Suspended))
                 if (row.LeaveRequestedAtHeight > 0 && row.LeaveRequestedAtHeight < height) leaving.Add(row.Address);
+            // A request served at this change point (OnBlockStart, before the block's transactions) is cleared by then, while
+            // the set in force for the block still holds the seat: it is still leaving for this block, as block validation saw
+            // it from the parent's state, so a ceremony judged here is judged alike at both.
+            foreach (var row in Rows(db).Find(r => r.ExitPointHeight == height))
+                leaving.Add(row.Address);
             return leaving;
         }
 
