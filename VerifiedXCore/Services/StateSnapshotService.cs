@@ -96,7 +96,8 @@ namespace VerifiedXCore.Services
             // The seats and the sets taken at their change points: small, rows never deleted.
             new SnapColl { Tag = "valseat", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = ValidatorSeats.Collection, DiffTracked = true },
             new SnapColl { Tag = "valseatset", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = ValidatorSeats.SetsCollection, DiffTracked = true },
-            // Evidence recorded against validators: small, rows never deleted.
+            // Evidence recorded against validators: small. A row is deleted only by a fast rollback, which removes the rows
+            // recorded above its target and marks every slot above it unusable, so no slot's diff misses a deletion.
             new SnapColl { Tag = "valevid", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = SlashingEvidence.Collection, DiffTracked = true },
             // Burns the seats attested: small, rows never deleted.
             new SnapColl { Tag = "burnatt", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, DiffTracked = true },

@@ -68,9 +68,6 @@ namespace VerifiedXCore.Services
             rows.EnsureIndex(x => x.Address);
         }
 
-        /// <summary>Whether a row of this table was written by a block above <paramref name="vfxHeight"/> (the rollback guard).</summary>
-        public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) => Rows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
-
         /// <summary>The key of one offence: the signer, the kind, and the height (an attestation) or the epoch and rung (an election).</summary>
         public static string OffenceKey(string signer, string kind, params object[] at) => string.Join("|", new object[] { signer, kind }.Concat(at));
 
@@ -122,8 +119,17 @@ namespace VerifiedXCore.Services
         /// read blocks. Judged against the state before the block: a second evidence for one offence in the same block passes
         /// here and changes nothing when applied (<see cref="OnTransactionApplied"/>), and in any later block it is refused.
         /// </summary>
-        public static (string? Refusal, Finding? Finding) Check(Transaction tx, long height, LiteDatabase? db = null)
+        public static (string? Refusal, Finding? Finding) Check(Transaction tx, long height, LiteDatabase? db = null) =>
+            CheckAgainst(tx, height, db, null);
+
+        /// <summary>
+        /// <see cref="Check"/>, reading only the rows of the evidence table that <paramref name="counts"/> takes (all when
+        /// null). The apply reads the table as the block's parent left it this way, to tell a refusal the block's own earlier
+        /// evidence caused from any other.
+        /// </summary>
+        private static (string? Refusal, Finding? Finding) CheckAgainst(Transaction tx, long height, LiteDatabase? db, Func<ValidatorEvidenceRow, bool>? counts)
         {
+            bool Counts(ValidatorEvidenceRow r) => counts == null || counts(r);
             if (!Active(height)) return ("Evidence of a validator's conflicting signatures is taken only from the evidence height.", null);
             if (tx.Amount != 0M) return ("An evidence transaction carries no amount.", null);
             if (tx.Fee != 0M) return ("An evidence transaction pays no fee.", null);
@@ -146,8 +152,8 @@ namespace VerifiedXCore.Services
 
             if (!claim!.SignaturesHold()) return ($"A message in the evidence is not signed by {signer}.", null);
             if (AlreadySlashed(signer!, db)) return ($"{signer} is already slashed.", null);
-            if (Row(claim.Key, db) != null) return ($"Evidence of this offence by {signer} is already recorded.", null);
-            if (RowsFor(signer, db).Count >= MaxRowsPerSigner) return ($"{MaxRowsPerSigner} offences by {signer} are already recorded.", null);
+            if (Row(claim.Key, db) is { } recorded && Counts(recorded)) return ($"Evidence of this offence by {signer} is already recorded.", null);
+            if (RowsFor(signer, db).Count(Counts) >= MaxRowsPerSigner) return ($"{MaxRowsPerSigner} offences by {signer} are already recorded.", null);
             // The bond before any block is read, where its height is known (an attestation's): no validator signed otherwise.
             var bond = ValidatorBond.Row(signer, db);
             string NoBond(long? at) => $"{signer} held no validator bond{(at is { } h ? $" at block {h}" : "")}: there is no validator to record evidence against.";
@@ -328,33 +334,177 @@ namespace VerifiedXCore.Services
                 ? null : (record, sig!);
         }
 
+        /// <summary>What applying one transaction did to the evidence table.</summary>
+        public enum ApplyOutcome
+        {
+            /// <summary>Not an evidence transaction, or below the evidence height: nothing read, nothing written.</summary>
+            NotEvidence,
+            /// <summary>The offence's row was written, with everything else the evidence writes, in one write.</summary>
+            Recorded,
+            /// <summary>
+            /// Nothing written, the same on every node: the check, run against the state the block has left so far, refuses it
+            /// only because of what this block's earlier evidence recorded (the same offence, or the signer's cap reached by
+            /// those rows); the check throws on what the transaction carries; or the table already holds the offence under a
+            /// key spelled otherwise. Any other refusal at apply is a fault of this node (<see cref="NodeStateFaultException"/>).
+            /// </summary>
+            NoOp,
+        }
+
+        /// <summary>Test seam: called after each write of an evidence's apply or undo (its index from 0), before the writes are committed together.</summary>
+        internal static Action<int>? AfterEachWriteForTests;
+
         /// <summary>
         /// Block application: the first accepted evidence of an offence is recorded, from the block it is in. A second one for
         /// the same offence in the same block changes nothing (each was judged against the state before it), and neither does
-        /// one past the signer's cap.
+        /// one past the signer's cap reached by rows this block recorded. The block passed the same check against its parent,
+        /// so a refusal for any other reason means this node's state is not the parent's the block was judged against: a fault
+        /// of this node (<see cref="NodeStateFaultException"/>), as are a check or a write that fails on this node's storage
+        /// (<see cref="StateData.IsNodeLocalFault"/>). The block is then flagged as not applied here, and nothing of the
+        /// evidence is left written. A check that throws on what the transaction carries throws on every node alike: nothing
+        /// is recorded and no node is marked.
         /// </summary>
-        public static void OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null)
+        public static ApplyOutcome OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null)
         {
-            if (tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE || !Active(height)) return;
+            if (tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE || !Active(height)) return ApplyOutcome.NotEvidence;
             // What is recorded is what the check read: the same signer, kind, message height and offence, never a second
             // reading of the data (a record's fields are matched without regard to case there, and would be here only by luck).
-            Finding? finding;
-            try { finding = Check(tx, height, db).Finding; }
-            catch { return; }
-            if (finding == null) return;   // a second evidence for the same offence in this block
-            Rows(db).Upsert(new ValidatorEvidenceRow
+            (string? Refusal, Finding? Finding) judged, asParent = default;
+            try
             {
-                Key = finding.Key,
-                Address = finding.Signer,
-                Kind = finding.Kind,
-                MessageHeight = finding.MessageHeight,
-                TransactionHash = tx.Hash ?? "",
-                SubmittedBy = tx.FromAddress ?? "",
-                RecordedAtHeight = height,
-                Evidence = tx.Data ?? "",
-                Burned = false,
-                LastModifiedHeight = StateWriteContext.StampHeight,
-            });
+                judged = Check(tx, height, db);
+                // The table as the block's parent left it: every row but those this block recorded.
+                if (judged.Finding == null) asParent = CheckAgainst(tx, height, db, r => r.RecordedAtHeight != height);
+            }
+            catch (Exception ex) when (StateData.IsNodeLocalFault(ex)) { throw Fault(tx, height, "could not be checked", ex); }
+            catch (Exception ex)
+            {
+                // Thrown by what the transaction carries: the same on every node, and block validation runs this check first.
+                LogUtility.Log($"Evidence {tx.Hash} in block {height} records nothing: its check failed on its data ({ex.Message}).", "SlashingEvidence.OnTransactionApplied()");
+                return ApplyOutcome.NoOp;
+            }
+            if (judged.Finding is not { } finding)
+            {
+                if (asParent.Finding == null)
+                    throw new NodeStateFaultException($"evidence {tx.Hash} in block {height} is refused on this node against the state its block was judged on ({asParent.Refusal ?? judged.Refusal}): this node's state is not the chain's");
+                LogUtility.Log($"Evidence {tx.Hash} in block {height} records nothing, because of evidence earlier in the block: {judged.Refusal}", "SlashingEvidence.OnTransactionApplied()");
+                return ApplyOutcome.NoOp;
+            }
+            var d = db ?? Db;
+            try
+            {
+                // The store finds an id whatever its case, and the check matches a key exactly: a row under the same key spelled
+                // otherwise is the same offence, and is never written over.
+                if (Rows(d).FindById(finding.Key) is { } held)
+                {
+                    LogUtility.Log($"Evidence {tx.Hash} in block {height} records nothing: the offence is recorded as {held.Key}.", "SlashingEvidence.OnTransactionApplied()");
+                    return ApplyOutcome.NoOp;
+                }
+                var row = new ValidatorEvidenceRow
+                {
+                    Key = finding.Key,
+                    Address = finding.Signer,
+                    Kind = finding.Kind,
+                    MessageHeight = finding.MessageHeight,
+                    TransactionHash = tx.Hash ?? "",
+                    SubmittedBy = tx.FromAddress ?? "",
+                    RecordedAtHeight = height,
+                    Evidence = tx.Data ?? "",
+                    Burned = false,
+                    LastModifiedHeight = StateWriteContext.StampHeight,
+                };
+                // Every write the evidence makes, in order, landed together or not at all. The burn adds its writes here.
+                WriteTogether(d, new Action[]
+                {
+                    () =>
+                    {
+                        Rows(d).Insert(row);
+                        if (Row(row.Key, d) == null) throw new NodeStateFaultException($"the row of offence {row.Key} was not written");
+                    },
+                });
+                return ApplyOutcome.Recorded;
+            }
+            catch (Exception ex) when (StateData.IsNodeLocalFault(ex)) { throw Fault(tx, height, "could not be recorded", ex); }
+            catch (Exception ex)
+            {
+                // Rolled back with the rest of the evidence's writes; thrown by what the transaction carries, on every node alike.
+                LogUtility.Log($"Evidence {tx.Hash} in block {height} records nothing: its row could not be written from its data ({ex.Message}).", "SlashingEvidence.OnTransactionApplied()");
+                return ApplyOutcome.NoOp;
+            }
+        }
+
+        /// <summary>
+        /// Runs <paramref name="writes"/> as one write to <paramref name="db"/>: each in turn, then committed together, or
+        /// rolled back on any throw. Synchronous, as LiteDB's transactions belong to a thread.
+        /// </summary>
+        private static void WriteTogether(LiteDatabase db, IReadOnlyList<Action> writes)
+        {
+            var began = db.BeginTrans();
+            try
+            {
+                for (var i = 0; i < writes.Count; i++)
+                {
+                    writes[i]();
+                    AfterEachWriteForTests?.Invoke(i);
+                }
+                if (began && !db.Commit()) throw new NodeStateFaultException("the evidence's writes were not committed");
+            }
+            catch
+            {
+                if (began) db.Rollback();
+                throw;
+            }
+        }
+
+        /// <summary>A fault of this node's storage or state (<see cref="StateData.IsNodeLocalFault"/>) at an evidence's apply, as one.</summary>
+        private static NodeStateFaultException Fault(Transaction tx, long height, string what, Exception ex) =>
+            ex as NodeStateFaultException ?? new NodeStateFaultException($"evidence {tx.Hash} in block {height} {what} on this node: {ex.Message}", ex);
+
+        /// <summary>
+        /// Why the evidence rows written above <paramref name="vfxHeight"/> cannot be undone by removing them, or null. A row is
+        /// written once, by the block whose evidence recorded its offence, and stamped with that block's height; removing the
+        /// rows recorded above the height undoes exactly those blocks. A row recorded at or below it and changed above it
+        /// would need its earlier image, which is not kept.
+        /// </summary>
+        public static string? WhyNotUndoableAbove(long vfxHeight, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            if (d == null) return null;
+            var changed = Rows(d).Find(x => x.LastModifiedHeight > vfxHeight).FirstOrDefault(r => r.RecordedAtHeight <= vfxHeight);
+            return changed == null ? null : $"The evidence row {changed.Key}, recorded at block {changed.RecordedAtHeight}, was changed above block {vfxHeight}.";
+        }
+
+        /// <summary>
+        /// Rollback: removes the evidence rows written above <paramref name="vfxHeight"/>, all in one write, and returns them
+        /// as they were, for <see cref="PutBack"/> when the rollback does not complete. Only for rows
+        /// <see cref="WhyNotUndoableAbove"/> passes.
+        /// </summary>
+        public static List<ValidatorEvidenceRow> UndoAbove(long vfxHeight, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            if (d == null) return new List<ValidatorEvidenceRow>();
+            if (WhyNotUndoableAbove(vfxHeight, d) is { } why) throw new InvalidOperationException(why);
+            var rows = Rows(d).Find(x => x.LastModifiedHeight > vfxHeight).ToList();
+            if (rows.Count == 0) return rows;
+            WriteTogether(d, rows.Select(r => (Action)(() =>
+            {
+                if (!Rows(d).Delete(r.Key)) throw new InvalidOperationException($"the evidence row {r.Key} was not removed");
+            })).ToList());
+            return rows;
+        }
+
+        /// <summary>
+        /// A rollback that removed <paramref name="rows"/> (<see cref="UndoAbove"/>) and then did not complete left the blocks
+        /// that recorded them in place: the rows go back, field for field, all in one write. Throws when they cannot.
+        /// </summary>
+        public static void PutBack(IReadOnlyList<ValidatorEvidenceRow> rows, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            if (d == null || rows.Count == 0) return;
+            WriteTogether(d, rows.Select(r => (Action)(() =>
+            {
+                Rows(d).Insert(r);
+                if (Row(r.Key, d) == null) throw new NodeStateFaultException($"the evidence row {r.Key} was not put back");
+            })).ToList());
         }
 
         /// <summary>

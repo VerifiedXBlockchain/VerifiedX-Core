@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
@@ -55,6 +56,10 @@ namespace VerifiedXCore.Tests
             VreeElection.ElectorEligible = _priorEligible;
             VreeElection.ClearCachesForTests();
             ConsensusMessageFormatter.ForgetGenesisForTests();
+            SlashingEvidence.AfterEachWriteForTests = null;
+            SlashingEvidence.BeforeChainReadForTests = null;
+            BlockRollbackUtility.ReverseTxForTests = null;
+            StateData.TxApplyForTests = null;
             base.Dispose();
         }
 
@@ -639,6 +644,390 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorBondHeight = priorBondHeight;
                 Globals.SigningRecordBlocks = priorWindow;
             }
+        }
+
+        // ── Apply and rollback ──────────────────────────────────────────────────────────────────────
+
+        /// <summary>The evidence table, every field of every row.</summary>
+        private static string Image() => JsonConvert.SerializeObject(SlashingEvidence.AllRows());
+
+        private static LiteDB.ILiteCollection<ValidatorEvidenceRow> EvidenceRows => DbContext.DB_BtcAttest.GetCollection<ValidatorEvidenceRow>(SlashingEvidence.Collection);
+
+        /// <summary>
+        /// A reorg across a block that recorded evidence undoes it in place: the fast rollback removes exactly the rows that
+        /// block wrote and gives the senders their nonces back, with no restore. The same block again records the same rows,
+        /// field for field; a block at that height without the evidence records none, and a later block may carry it.
+        /// </summary>
+        [Theory]
+        [InlineData(3)]
+        [InlineData(5)]
+        public async Task AnEvidenceBlock_IsUndoneByTheFastRollback_AndItsReplayRecordsTheSameRows(int size)
+        {
+            await StartTheChain(size);
+            await Advance(3);
+            var culprit = _members[^1];
+            var h = Tip - 1;
+            var first = Sent(Signers[0], Pair(culprit, Text(h, 1, 1_000), Text(h, 2, 1_001)));
+            var second = Sent(Signers[2], Pair(culprit, Text(h - 1, 1, 1_000), Text(h - 1, 2, 1_001)));
+            var below = Tip;
+            List<long?> Nonces() => Signers.Select(s => StateData.GetSpecificAccountStateTrei(s.Address)?.Nonce).ToList();
+            var nonces = Nonces();
+            var carrying = Next(first, second);
+            Assert.True(await Take(carrying));
+            var recorded = Image();
+            Assert.Equal(2, SlashingEvidence.AllRows().Count);
+            Assert.All(SlashingEvidence.AllRows(), r => Assert.Equal((below + 1, below + 1), (r.RecordedAtHeight, r.LastModifiedHeight)));
+            Assert.Null(BlockRollbackUtility.WhyNotIncremental(new[] { carrying }, below));
+
+            // No snapshot slot exists here: the rollback succeeds only by undoing the block in place.
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(below, Tip);
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.Equal(nonces, Nonces());
+
+            Assert.True(await Take(carrying));
+            Assert.Equal(recorded, Image());
+
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.True(await Take(Next()));
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.True(await Take(Next(first)));
+            var row = Assert.Single(SlashingEvidence.AllRows());
+            Assert.Equal((Key(culprit, h), below + 2, below + 2), (row.Key, row.RecordedAtHeight, row.LastModifiedHeight));
+        }
+
+        /// <summary>
+        /// The rollback removes the rows recorded above its target and no other, in one write: a failure between its writes
+        /// leaves every row in place. A row recorded at or below the target and changed above it has no earlier image, so such
+        /// a range is not undone in place (it goes to a restore).
+        /// </summary>
+        [Fact]
+        public async Task TheUndoRemovesExactlyTheRowsRecordedAboveItsTarget_AllOrNothing()
+        {
+            await Start();
+            foreach (var at in new long[] { H1 + 10, H1 + 20, H1 + 30, H1 + 31 })
+                EvidenceRows.Insert(new ValidatorEvidenceRow { Key = $"k|{at}", Address = "a", Kind = "K", MessageHeight = at - 1, TransactionHash = $"t{at}", SubmittedBy = "s", Evidence = "e", RecordedAtHeight = at, LastModifiedHeight = at });
+            var target = H1 + 20;
+            Assert.Null(SlashingEvidence.WhyNotUndoableAbove(target));
+
+            var writes = 0;
+            SlashingEvidence.AfterEachWriteForTests = i => { writes++; if (i == 1) throw new IOException("injected"); };
+            try { Assert.Throws<IOException>(() => SlashingEvidence.UndoAbove(target)); }
+            finally { SlashingEvidence.AfterEachWriteForTests = null; }
+            Assert.Equal(2, writes);
+            Assert.Equal(4, EvidenceRows.Count());
+
+            // It hands back the rows it removed, field for field, and they can be put back in one write.
+            var all = Image();
+            var removed = SlashingEvidence.UndoAbove(target);
+            Assert.Equal(new[] { $"k|{H1 + 30}", $"k|{H1 + 31}" }, removed.Select(r => r.Key).OrderBy(k => k, StringComparer.Ordinal));
+            Assert.Equal(new[] { $"k|{H1 + 10}", $"k|{H1 + 20}" }, SlashingEvidence.AllRows().Select(r => r.Key));
+            SlashingEvidence.PutBack(removed);
+            Assert.Equal(all, Image());
+            Assert.Equal(2, SlashingEvidence.UndoAbove(target).Count);
+            Assert.Equal(new[] { $"k|{H1 + 10}", $"k|{H1 + 20}" }, SlashingEvidence.AllRows().Select(r => r.Key));
+            Assert.Empty(SlashingEvidence.UndoAbove(target));
+
+            var changed = EvidenceRows.FindById($"k|{H1 + 10}");
+            changed.LastModifiedHeight = H1 + 25;
+            EvidenceRows.Update(changed);
+            Assert.Contains($"was changed above block {target}", SlashingEvidence.WhyNotUndoableAbove(target));
+            Assert.Contains($"was changed above block {target}",
+                BlockRollbackUtility.WhyNotIncremental(new[] { new VfxBlock { Height = target + 1, Transactions = new List<Transaction>() } }, target));
+            Assert.Throws<InvalidOperationException>(() => SlashingEvidence.UndoAbove(target));
+            Assert.Equal(2, EvidenceRows.Count());
+            Assert.Null(SlashingEvidence.WhyNotUndoableAbove(H1 + 25));
+        }
+
+        /// <summary>
+        /// From the evidence height, a check that throws or a write that fails at apply is a fault of this node: the block's
+        /// apply is flagged incomplete, and nothing of the evidence is left written. It is never taken for a refusal.
+        /// </summary>
+        [Fact]
+        public async Task ApplyFaults_WhenTheCheckOrAWriteFails_AndLeavesNothingWritten()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            var culprit = _members[^1];
+            var h = Tip - 1;
+            var evidence = Sent(Signers[0], Pair(culprit, Text(h, 1, 1_000), Text(h, 2, 1_001)));
+            try
+            {
+                SlashingEvidence.AfterEachWriteForTests = _ => throw new IOException("injected");
+                Assert.False(await StateData.UpdateTreis(Next(evidence)));
+                Assert.True(StateData.LastApplyHadNodeLocalFault);
+                Assert.Empty(SlashingEvidence.AllRows());
+                var writeFault = Assert.Throws<NodeStateFaultException>(() => SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+                Assert.IsType<IOException>(writeFault.InnerException);
+                Assert.Empty(SlashingEvidence.AllRows());
+
+                SlashingEvidence.AfterEachWriteForTests = null;
+                SlashingEvidence.BeforeChainReadForTests = () => throw new IOException("injected read");
+                var readFault = Assert.Throws<NodeStateFaultException>(() => SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+                Assert.IsType<IOException>(readFault.InnerException);
+                Assert.Empty(SlashingEvidence.AllRows());
+            }
+            finally
+            {
+                SlashingEvidence.AfterEachWriteForTests = null;
+                SlashingEvidence.BeforeChainReadForTests = null;
+            }
+
+            Assert.Equal(SlashingEvidence.ApplyOutcome.Recorded, SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+            Assert.Equal(SlashingEvidence.ApplyOutcome.NoOp, SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+            Assert.Equal(Key(culprit, h), Assert.Single(SlashingEvidence.AllRows()).Key);
+        }
+
+        /// <summary>
+        /// The apply's deterministic outcomes: below the evidence height nothing is read or written; a row held under the
+        /// offence's key spelled otherwise (the store finds ids whatever their case) is the same offence and is never written
+        /// over; the offence is recorded once, and again it is a no-op.
+        /// </summary>
+        [Fact]
+        public async Task ApplyOutcomes_BelowTheGateNothingIsRead_AndAHeldOffenceIsNeverWrittenOver()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            var culprit = _members[^1];
+            var h = Tip - 1;
+            var evidence = Sent(Signers[0], Pair(culprit, Text(h, 1, 1_000), Text(h, 2, 1_001)));
+            var reads = 0;
+            SlashingEvidence.BeforeChainReadForTests = () => reads++;
+            try
+            {
+                Globals.EvidenceRecordHeight = Tip + 2;
+                Assert.Equal(SlashingEvidence.ApplyOutcome.NotEvidence, SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+                Assert.Equal(0, reads);
+                Assert.Empty(SlashingEvidence.AllRows());
+                Globals.EvidenceRecordHeight = H1;
+                Assert.Equal(SlashingEvidence.ApplyOutcome.NotEvidence,
+                    SlashingEvidence.OnTransactionApplied(new Transaction { TransactionType = TransactionType.TX, FromAddress = Signers[0].Address }, Tip + 1));
+
+                var spelledOtherwise = Key(culprit, h).ToUpperInvariant();
+                Assert.NotEqual(Key(culprit, h), spelledOtherwise);
+                EvidenceRows.Insert(new ValidatorEvidenceRow { Key = spelledOtherwise, Address = "held", RecordedAtHeight = 7, LastModifiedHeight = 7 });
+                Assert.Equal(SlashingEvidence.ApplyOutcome.NoOp, SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+                var held = Assert.Single(SlashingEvidence.AllRows());
+                Assert.Equal((spelledOtherwise, "held", 7L), (held.Key, held.Address, held.LastModifiedHeight));
+                Assert.NotEqual(evidence.Hash, held.TransactionHash);
+                EvidenceRows.Delete(spelledOtherwise);
+
+                Assert.Equal(SlashingEvidence.ApplyOutcome.Recorded, SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+                Assert.True(reads > 0);
+                Assert.Equal(SlashingEvidence.ApplyOutcome.NoOp, SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+                Assert.Equal(evidence.Hash, Assert.Single(SlashingEvidence.AllRows()).TransactionHash);
+            }
+            finally { SlashingEvidence.BeforeChainReadForTests = null; }
+        }
+
+        /// <summary>
+        /// When the undo fails between its writes, the fast rollback leaves the rows as they were and goes to a snapshot
+        /// restore below the evidence block, which drops them; the replay of the same block records the same rows.
+        /// </summary>
+        [Fact]
+        public async Task AFailedUndo_GoesToTheRestore_AndTheReplayRecordsTheSameRows()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            StateTreiStatusService.SetSynced(Tip);
+            var slot = Tip;
+            await StateSnapshotService.UpdateCycleAsync(slot, Globals.LastBlock.Hash);
+            Assert.Equal(slot, StateSnapshotService.PickVerifiedSlotForRestore(slot)?.Height);
+            var culprit = _members[^1];
+            var carrying = Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))));
+            Assert.True(await Take(carrying));
+            var recorded = Image();
+            Assert.Single(SlashingEvidence.AllRows());
+
+            var undoFailed = false;
+            SlashingEvidence.AfterEachWriteForTests = _ => { undoFailed = true; throw new IOException("injected"); };
+            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            finally { SlashingEvidence.AfterEachWriteForTests = null; }
+            Assert.True(undoFailed);
+            Assert.Equal(slot, Tip);
+            Assert.Empty(SlashingEvidence.AllRows());
+
+            Assert.True(await Take(carrying));
+            Assert.Equal(recorded, Image());
+        }
+
+        /// <summary>
+        /// A fast rollback that removed an evidence block's rows and then failed (here at the balance step), with no snapshot
+        /// to restore, leaves the block as the tip: its rows go back, field for field, and the node is not flagged. If they
+        /// cannot go back, the node is flagged for repair instead of carrying on without them.
+        /// </summary>
+        [Fact]
+        public async Task AFastRollbackThatFailsAfterTheUndo_PutsTheRowsBack_OrFlagsTheNode()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001))))));
+            var (tip, recorded) = (Tip, Image());
+            Assert.Single(SlashingEvidence.AllRows());
+
+            var balanceStepFailed = false;
+            BlockRollbackUtility.ReverseTxForTests = _ => { balanceStepFailed = true; throw new IOException("injected balance step"); };
+            try
+            {
+                Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1));
+                Assert.True(balanceStepFailed);
+                Assert.Equal(tip, Tip);
+                Assert.Equal(recorded, Image());
+                Assert.False(StateTreiStatusService.NeedsRepair());
+
+                // The rows cannot go back: the node is flagged.
+                balanceStepFailed = false;
+                SlashingEvidence.AfterEachWriteForTests = _ => { if (balanceStepFailed) throw new IOException("injected put back"); };
+                Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1));
+                Assert.True(balanceStepFailed);
+                Assert.Equal(tip, Tip);
+                Assert.Empty(SlashingEvidence.AllRows());
+                Assert.True(StateTreiStatusService.NeedsRepair());
+            }
+            finally
+            {
+                BlockRollbackUtility.ReverseTxForTests = null;
+                SlashingEvidence.AfterEachWriteForTests = null;
+            }
+        }
+
+        /// <summary>
+        /// At apply, a refusal is a no-op only when the block's own earlier evidence caused it: the same offence recorded at
+        /// this height, or the signer's cap reached with rows of this height. The block passed the check against its parent,
+        /// so the same refusal from rows below this height is a fault of this node, never a silent no-op.
+        /// </summary>
+        [Fact]
+        public async Task ARefusalAtApply_IsANoOpOnlyWhenThisBlocksEvidenceCausedIt()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            var culprit = _members[^1];
+            var h = Tip - 1;
+            var at = Tip + 1;
+            var evidence = Sent(Signers[0], Pair(culprit, Text(h, 1, 1_000), Text(h, 2, 1_001)));
+            ValidatorEvidenceRow Held(string key, long recordedAt) =>
+                new() { Key = key, Address = culprit.Address, RecordedAtHeight = recordedAt, LastModifiedHeight = recordedAt };
+
+            // The same offence recorded earlier in this block: a no-op. Recorded below it: this node's state is not the chain's.
+            EvidenceRows.Insert(Held(Key(culprit, h), at));
+            Assert.Equal(SlashingEvidence.ApplyOutcome.NoOp, SlashingEvidence.OnTransactionApplied(evidence, at));
+            EvidenceRows.DeleteAll();
+            EvidenceRows.Insert(Held(Key(culprit, h), at - 1));
+            Assert.Throws<NodeStateFaultException>(() => SlashingEvidence.OnTransactionApplied(evidence, at));
+            Assert.Single(SlashingEvidence.AllRows());
+            EvidenceRows.DeleteAll();
+
+            // The cap reached with a row of this block: a no-op. Reached by rows below it: a fault.
+            for (var i = 0; i < SlashingEvidence.MaxRowsPerSigner - 1; i++) EvidenceRows.Insert(Held($"{culprit.Address}|x|{i}", at - 1));
+            EvidenceRows.Insert(Held($"{culprit.Address}|x|this", at));
+            Assert.Equal(SlashingEvidence.ApplyOutcome.NoOp, SlashingEvidence.OnTransactionApplied(evidence, at));
+            var row = EvidenceRows.FindById($"{culprit.Address}|x|this");
+            EvidenceRows.Delete(row.Key);
+            EvidenceRows.Insert(Held(row.Key, at - 1));
+            Assert.Throws<NodeStateFaultException>(() => SlashingEvidence.OnTransactionApplied(evidence, at));
+            Assert.Equal(SlashingEvidence.MaxRowsPerSigner, SlashingEvidence.AllRows().Count);
+        }
+
+        /// <summary>
+        /// A block whose evidence is refused at apply for a reason its parent's state did not give (here the culprit's bond row
+        /// is gone from this node's state mid-block) is flagged through block validation: the apply is incomplete, the node
+        /// needs repair, and no row is written.
+        /// </summary>
+        [Fact]
+        public async Task ARefusalAtApplyThatValidationDidNotGive_FlagsTheNodeThroughValidateBlock()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var evidence = Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001)));
+            var tip = Tip;
+            StateData.TxApplyForTests = tx =>
+            {
+                if (tx.Hash == evidence.Hash) DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection).Delete(culprit.Address);
+            };
+            try { await Take(Next(evidence)); }
+            finally { StateData.TxApplyForTests = null; }
+            Assert.Equal(tip + 1, Tip);
+            Assert.True(StateData.LastApplyHadNodeLocalFault);
+            Assert.True(StateTreiStatusService.NeedsRepair());
+            Assert.Empty(SlashingEvidence.AllRows());
+        }
+
+        /// <summary>
+        /// A check that throws on what the transaction carries throws on every node alike: at apply nothing is recorded and
+        /// the node is not marked. Only a fault of this node's storage is one.
+        /// </summary>
+        [Fact]
+        public async Task ACheckThrowOnTheTransactionsData_DoesNotMarkTheNode()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            var culprit = _members[^1];
+            var evidence = Sent(Signers[0], Pair(culprit, Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001)));
+            SlashingEvidence.BeforeChainReadForTests = () => throw new FormatException("malformed field");
+            try
+            {
+                Assert.Equal(SlashingEvidence.ApplyOutcome.NoOp, SlashingEvidence.OnTransactionApplied(evidence, Tip + 1));
+                Assert.True(await StateData.UpdateTreis(Next(evidence)));
+                Assert.False(StateData.LastApplyHadNodeLocalFault);
+                Assert.Empty(SlashingEvidence.AllRows());
+            }
+            finally { SlashingEvidence.BeforeChainReadForTests = null; }
+        }
+
+        /// <summary>
+        /// Two evidence blocks, the newer rolled back: only its rows go, the older's stay as they were, and the newer's replay
+        /// records the same rows again.
+        /// </summary>
+        [Fact]
+        public async Task RollingBackTheNewerOfTwoEvidenceBlocks_RemovesOnlyItsRows()
+        {
+            await StartTheChain(3);
+            await Advance(4);
+            var culprit = _members[^1];
+            var h = Tip - 1;
+            Assert.True(await Take(Next(Sent(Signers[0], Pair(culprit, Text(h, 1, 1_000), Text(h, 2, 1_001))))));
+            var older = Image();
+            var newer = Next(Sent(Signers[2], Pair(culprit, Text(h - 1, 1, 1_000), Text(h - 1, 2, 1_001))));
+            Assert.True(await Take(newer));
+            var both = Image();
+            Assert.Equal(2, SlashingEvidence.AllRows().Count);
+
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(older, Image());
+            Assert.True(await Take(newer));
+            Assert.Equal(both, Image());
+        }
+
+        /// <summary>
+        /// Two evidences of one offence in one block record one row (the first); rolling the block back removes it, and the
+        /// replay records the same row again, the second still a no-op that flags nothing.
+        /// </summary>
+        [Fact]
+        public async Task AnInBlockDuplicate_RolledBackAndReplayed_RecordsTheSameRow()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            StateTreiStatusService.SetSynced(Tip);
+            var culprit = _members[^1];
+            var h = Tip - 1;
+            var carrying = Next(
+                Sent(Signers[0], Pair(culprit, Text(h, 1, 1_000), Text(h, 2, 1_001))),
+                Sent(Signers[2], Pair(culprit, Text(h, 3, 1_002), Text(h, 4, 1_003))));
+            Assert.True(await Take(carrying));
+            Assert.False(StateData.LastApplyHadNodeLocalFault);
+            var recorded = Image();
+            Assert.Equal(carrying.Transactions.First(t => t.FromAddress == Signers[0].Address).Hash, Assert.Single(SlashingEvidence.AllRows()).TransactionHash);
+
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Empty(SlashingEvidence.AllRows());
+            Assert.True(await Take(carrying));
+            Assert.False(StateData.LastApplyHadNodeLocalFault);
+            Assert.Equal(recorded, Image());
+            Assert.False(StateTreiStatusService.NeedsRepair());
         }
 
         // ── Election records ────────────────────────────────────────────────────────────────────────

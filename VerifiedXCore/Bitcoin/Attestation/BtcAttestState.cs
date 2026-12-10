@@ -732,7 +732,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// is stamped with its block's height, and some are made by a block that carries no transaction of this layer:
         /// at the start of a block an unpinned withdrawal or bridge exit past its window is closed, and at the start of
         /// an epoch the signer set is stored. A rollback that undoes blocks one transaction at a time would leave those
-        /// writes behind; it asks this first.
+        /// writes behind; it asks this first. The evidence table is not asked here: its rows are written only by the evidence
+        /// a block carries, and the rollback removes them itself (SlashingEvidence.UndoAbove).
         /// </summary>
         public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null)
         {
@@ -748,7 +749,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 || d.GetCollection<AttestedHeaderRow>(Headers).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || VerifiedXCore.Services.ValidatorBond.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d)
-                || VerifiedXCore.Services.SlashingEvidence.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Bitcoin.Services.BurnAttestations.ChangedAbove(vfxHeight, d);
         }
 

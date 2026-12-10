@@ -77,6 +77,36 @@ namespace VerifiedXCore.Utilities
             }
         }
 
+        /// <summary>Test seam: runs as the fast rollback starts to reverse each transaction.</summary>
+        internal static Action<Transaction>? ReverseTxForTests;
+
+        /// <summary>
+        /// A fast rollback removed <paramref name="rows"/> from the evidence table and then did not complete, and no restore
+        /// replaced the state. While the blocks that recorded them are still the chain's (block <paramref name="tip"/> still
+        /// stored), the rows go back in one write; if they cannot, or the blocks are gone, the state no longer matches the
+        /// chain and is flagged for repair, as other incomplete paths are.
+        /// </summary>
+        private static void PutBackEvidence(List<ValidatorEvidenceRow> rows, long tip)
+        {
+            if (rows.Count == 0 || SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
+            var rowsCopy = rows.ToList();
+            rows.Clear(); // once, whichever path gets here first
+            string? why;
+            try
+            {
+                if (BlockchainData.GetBlockByHeight(tip) == null)
+                    why = $"the blocks above {rowsCopy.Min(r => r.RecordedAtHeight) - 1} that recorded them are no longer stored";
+                else
+                {
+                    SlashingEvidence.PutBack(rowsCopy);
+                    LogUtility.Log($"[RollbackFast] The rollback did not complete: put back the {rowsCopy.Count} evidence row(s) it removed.", "BlockRollback");
+                    return;
+                }
+            }
+            catch (Exception ex) { why = $"they could not be put back ({ex.Message})"; }
+            StateTreiStatusService.SetIncompleteApply($"A fast rollback that did not complete removed {rowsCopy.Count} evidence row(s) and {why}.");
+        }
+
         /// <summary>
         /// FORK-RECOVERY FAST PATH: Incremental rollback that undoes state changes for
         /// only the removed block(s) rather than replaying the entire chain from genesis.
@@ -99,6 +129,16 @@ namespace VerifiedXCore.Utilities
             {
                 Globals.IsResyncing = true;
                 Globals.StopAllTimers = true;
+            }
+
+            // The evidence rows this rollback removed, put back if it then does not complete (FallBackAfterUndo).
+            var removedEvidence = new List<ValidatorEvidenceRow>();
+            var undoTip = 0L;
+            async Task<bool> FallBackAfterUndo()
+            {
+                var restored = await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                if (!restored) PutBackEvidence(removedEvidence, undoTip);
+                return restored;
             }
 
             try
@@ -135,6 +175,22 @@ namespace VerifiedXCore.Utilities
                     return await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
                 }
 
+                // Step 2b: Remove the evidence rows the removed blocks recorded, before any balance is touched, so a failure
+                // here leaves the state as it was for the full rollback. A later step that fails puts them back unless the
+                // full rollback then restores a snapshot below the blocks (FallBackAfterUndo).
+                try
+                {
+                    undoTip = currentHeight;
+                    removedEvidence = SlashingEvidence.UndoAbove(targetHeight);
+                    if (removedEvidence.Count > 0)
+                        LogUtility.Log($"[RollbackFast] Removed {removedEvidence.Count} evidence row(s) recorded above block {targetHeight}.", "BlockRollback");
+                }
+                catch (Exception ex)
+                {
+                    LogUtility.Log($"[RollbackFast] Could not remove the evidence rows above block {targetHeight}: {ex.Message}. Falling back to full rollback.", "BlockRollback");
+                    return await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                }
+
                 // Step 3: Reverse state changes for each block (newest first)
                 var accStTrei = StateData.GetAccountStateTrei();
                 var txDataStore = TransactionData.GetAll();
@@ -149,6 +205,8 @@ namespace VerifiedXCore.Utilities
                     {
                         try
                         {
+                            ReverseTxForTests?.Invoke(tx);
+
                             // Reverse From address: restore balance (add back amount + fee), decrement nonce
                             if (tx.FromAddress != "Coinbase_TrxFees" && tx.FromAddress != "Coinbase_BlkRwd")
                             {
@@ -201,7 +259,7 @@ namespace VerifiedXCore.Utilities
                             LogUtility.Log(
                                 $"[RollbackFast] Error reversing tx {tx.Hash?[..Math.Min(12, tx.Hash?.Length ?? 0)]}: {ex.Message}. Falling back to full rollback.",
                                 "BlockRollback");
-                            return await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                            return await FallBackAfterUndo();
                         }
                     }
                 }
@@ -232,10 +290,11 @@ namespace VerifiedXCore.Utilities
                 LogUtility.Log($"[RollbackFast] Exception: {ex.Message}. Falling back to full rollback.", "BlockRollback");
                 try
                 {
-                    return await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                    return await FallBackAfterUndo();
                 }
                 catch
                 {
+                    PutBackEvidence(removedEvidence, undoTip);
                     return false;
                 }
             }
@@ -344,6 +403,14 @@ namespace VerifiedXCore.Utilities
             if (attestationChanged)
                 return $"Bitcoin attestation state was written above block {targetHeight}.";
 
+            // Evidence rows the removed blocks recorded are removed by the rollback; one they changed is not undone that way.
+            try
+            {
+                if (SlashingEvidence.WhyNotUndoableAbove(targetHeight) is { } evidence)
+                    return evidence;
+            }
+            catch { return "The evidence rows above the target could not be read."; }
+
             // The forged-VFX burn is not undone by reversing the removed blocks' transactions, and re-applying the block
             // that carried it burns again; a snapshot restore brings back the balances and the burn marker together.
             // The ledgers' move is not undone by putting balances back: a removed range that holds it is rebuilt instead.
@@ -411,6 +478,11 @@ namespace VerifiedXCore.Utilities
                 case TransactionType.VBTC_V2_VALIDATOR_REGISTER:
                 case TransactionType.VBTC_V2_VALIDATOR_EXIT:
                 case TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT:
+                    return true;
+
+                // Evidence moves no balance and pays no fee: its nonce is reversed here, and the row it recorded is removed
+                // with the others above the target (SlashingEvidence.UndoAbove).
+                case TransactionType.VALIDATOR_EVIDENCE:
                     return true;
 
                 default:
