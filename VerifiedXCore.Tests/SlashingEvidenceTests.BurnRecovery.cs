@@ -54,6 +54,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal(afterTheDebit ? 2_500M : 7_500M, Balance(culprit));
             Assert.True(SlashingEvidence.AnyDebitPending());
             Assert.False(StateTreiStatusService.NeedsRepair());
+            // The row's slashing digest entry was written with it: the amount burned, at the block that recorded it.
+            var entry = Assert.Single(SlashDigest.AllEntries());
+            Assert.Equal((row.Key, row.RecordedAtHeight, 5_000M), (entry.Source, entry.Height, entry.Amount));
+            Assert.Null(SlashDigest.MismatchWithEvidence());
 
             // The next block judged first completes it: debited once in all, the mark off, and the state flagged as missing
             // the rest of the block the stop cut off.
@@ -67,6 +71,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, SlashingEvidence.CompletePendingBurns());
             Assert.True(await Take(Next()));
             Assert.Equal(2_500M, Balance(culprit));
+
+            // Completing it left the one entry as it was: the table still matches the rows and chains from D_0.
+            Assert.Equal(entry.Digest, Assert.Single(SlashDigest.AllEntries()).Digest);
+            Assert.Null(SlashDigest.MismatchWithEvidence());
         }
 
         [Fact]

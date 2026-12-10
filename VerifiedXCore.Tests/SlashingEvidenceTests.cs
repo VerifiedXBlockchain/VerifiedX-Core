@@ -100,8 +100,9 @@ namespace VerifiedXCore.Tests
                 block.Hash = block.GetBlockHash();
                 block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producer.Key, Producer.Pub);
             }
+            // Field 10 as every caster signs it: this chain's slashing digest as of the block's parent.
             var text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(block.Height), block.Height, block.Hash, block.Validator,
-                block.PrevHash, block.Timestamp, Committee, new List<GaveUpEntry>(), AttestationV2.None));
+                block.PrevHash, block.Timestamp, Committee, new List<GaveUpEntry>(), SlashDigest.ForBlock(block)!));
             block.ConsensusCertificate = new ConsensusCertificate
             {
                 BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
@@ -724,13 +725,13 @@ namespace VerifiedXCore.Tests
             // It hands back the rows it removed, field for field, and they can be put back in one write.
             var all = Image();
             var removed = SlashingEvidence.UndoAbove(target);
-            Assert.Equal(new[] { $"k|{H1 + 30}", $"k|{H1 + 31}" }, removed.Select(r => r.Key).OrderBy(k => k, StringComparer.Ordinal));
+            Assert.Equal(new[] { $"k|{H1 + 30}", $"k|{H1 + 31}" }, removed.Rows.Select(r => r.Key).OrderBy(k => k, StringComparer.Ordinal));
             Assert.Equal(new[] { $"k|{H1 + 10}", $"k|{H1 + 20}" }, SlashingEvidence.AllRows().Select(r => r.Key));
             SlashingEvidence.PutBack(removed);
             Assert.Equal(all, Image());
             Assert.Equal(2, SlashingEvidence.UndoAbove(target).Count);
             Assert.Equal(new[] { $"k|{H1 + 10}", $"k|{H1 + 20}" }, SlashingEvidence.AllRows().Select(r => r.Key));
-            Assert.Empty(SlashingEvidence.UndoAbove(target));
+            Assert.Equal(0, SlashingEvidence.UndoAbove(target).Count);
 
             var changed = EvidenceRows.FindById($"k|{H1 + 10}");
             changed.LastModifiedHeight = H1 + 25;

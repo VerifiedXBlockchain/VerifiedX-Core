@@ -154,6 +154,8 @@ namespace VerifiedXCore.Services
                     RestoreDestroyed = restoreDestroyed,
                     RebuildInProgress = existing?.RebuildInProgress,
                     IncompleteApply = existing?.IncompleteApply, // a later failure does not repair the omitted writes
+                    SlashDigestOutvoted = existing?.SlashDigestOutvoted, // nor make this node's slashing state the chain's
+                    SlashDigestOutvotedAt = existing?.SlashDigestOutvotedAt,
                 };
 
                 // One write replaces the record: a delete then an insert left no record (and no restore stop) if
@@ -203,6 +205,42 @@ namespace VerifiedXCore.Services
 
         /// <summary>Whether the state is missing writes that only a rebuild or a snapshot restore repairs.</summary>
         public static bool NeedsRepair() => GetStatus()?.IncompleteApply == true;
+
+        /// <summary>
+        /// Records, durably, that this node was outvoted on the slashing digest at block <paramref name="height"/>
+        /// (<see cref="StateTreiStatus.SlashDigestOutvoted"/>): the state is marked failed with <paramref name="reason"/>, so
+        /// no snapshot is taken of it and a restart restores it, and the mark stays until a rebuild or a restore. False when
+        /// the same mark was already there (nothing written or logged again), or when it could not be written.
+        /// </summary>
+        public static bool SetSlashDigestOutvoted(long height, string reason)
+        {
+            var existing = GetStatus();
+            if (existing?.SlashDigestOutvoted == reason) return false;
+            SetFailed(reason);
+            try
+            {
+                var db = DbContext.DB_AccountStateTrei;
+                if (db == null) return false;
+                var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
+                var status = col.FindOne(x => true);
+                if (status == null) return false;
+                status.SlashDigestOutvoted = reason;
+                status.SlashDigestOutvotedAt = height;
+                col.Upsert(status);
+                db.Checkpoint();
+                ErrorLogUtility.LogError($"{reason} Until the state is rebuilt ('rebuildstate') or restored from a snapshot, this node judges no block, signs nothing and its caster sits out; nothing is rolled back.",
+                    "StateTreiStatusService.SetSlashDigestOutvoted");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not record that this node was outvoted on the slashing digest: {ex.Message}", "StateTreiStatusService.SetSlashDigestOutvoted");
+                return false;
+            }
+        }
+
+        /// <summary>The outvoted mark (<see cref="StateTreiStatus.SlashDigestOutvoted"/>), or null when this node's slashing state was never outvoted since its last rebuild or restore.</summary>
+        public static string? SlashDigestOutvoted() => GetStatus()?.SlashDigestOutvoted;
 
         /// <summary>
         /// A rebuild ended with replay failures. With a fault of this node's own storage among them the rebuilt state is

@@ -16,6 +16,8 @@ namespace VerifiedXCore.Services
     /// synced it signs nothing slashable for the window, counted from its tip. On a chain younger than the window
     /// nothing is waited, or a new network could never start: every height it may have signed is at or below that tip,
     /// and a block there is already certified.</item>
+    /// <item>the node was outvoted on the slashing digest (StateTreiStatusService.SetSlashDigestOutvoted): its slashing
+    /// state is not the chain's, and it signs nothing until a rebuild or a snapshot restore clears the mark.</item>
     /// </list>
     /// Node-local: nothing here changes what a block or a record means to anyone else. Heartbeats are not slashable and
     /// are never held back here.
@@ -95,6 +97,8 @@ namespace VerifiedXCore.Services
         /// <summary>Why this node may not make a slashable signature at <paramref name="height"/>; null when it may.</summary>
         public static string? Refusal(long height)
         {
+            if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted)
+                return $"this node was outvoted on the slashing digest until its state is rebuilt or restored: {outvoted}";
             lock (Mut)
             {
                 if (_anotherWriter)
