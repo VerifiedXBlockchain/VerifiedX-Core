@@ -944,9 +944,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// of the validators' signatures, each given by the signer's own judgment (<see cref="AuthorizeEjectedRemovalV6Async"/>),
         /// in ascending signer order; never below the contract's minimum, counting a validator change pending beside it (the
         /// highest addresses wait: <see cref="BaseSignerSetPolicy.EjectedRemovalOf"/>). While a removal stands it proposes
-        /// none; once one that names only ejected seats is due, the validators in turn (by minutes since it fell due,
-        /// <see cref="CancelTurnMinutes"/> apart) carry it out. A removal that names anyone else is left to its proposer and
-        /// the veto. A removal of the same seats that went away without being carried out (vetoed, or lapsed) is proposed
+        /// none; once one that names only ejected seats (or validators already off the contract) is due, the validators in
+        /// turn (by minutes since it fell due, <see cref="CancelTurnMinutes"/> apart) carry it out. A removal that names anyone
+        /// else is left to its proposer and the veto. A removal of the same seats that went away without being carried out (vetoed, or lapsed) is proposed
         /// again only after a wait that doubles each time (<see cref="EjectedRetryFirstWait"/>), and never once a change point
         /// above the ejection has passed: the change removes them then. Nothing is read from Base while no seat on this node's
         /// chain is ready for removal.
@@ -970,7 +970,10 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 // Gone only from a finalized block past the newest one it was read pending at.
                 if (pending.VfxBlockHeight is { } proposedAt) EjectedProposalSeen(pending.Validators, proposedAt, pending.ReadAtBaseBlocks?.Highest + 1);
-                var ofEjectedOnly = pending.Validators.Count > 0 && pending.Validators.All(v => ejected.ContainsKey((v ?? "").Trim().ToLowerInvariant()));
+                // A validator already off the contract (a validator change removed it) is left out by executeRemoval
+                // (vBTCb.sol _stillSeated): it does not stop the rest being carried out, or the removal being cleared.
+                var ofEjectedOnly = pending.Validators.Count > 0 && pending.Validators.All(v =>
+                    ejected.ContainsKey((v ?? "").Trim().ToLowerInvariant()) || !members.Contains((v ?? "").Trim().ToLowerInvariant()));
                 if (!ofEjectedOnly || now < pending.Eta) return;
                 var dueSeed = pending.Eta.ToString();
                 var executeTurn = members.OrderBy(m => BaseSignerSetPolicy.RankOf(dueSeed, m), StringComparer.Ordinal).ToList().IndexOf(myBase);

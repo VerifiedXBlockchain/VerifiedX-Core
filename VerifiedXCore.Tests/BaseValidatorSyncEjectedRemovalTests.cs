@@ -41,6 +41,7 @@ namespace VerifiedXCore.Tests
         private readonly System.Net.Http.IHttpClientFactory? _priorFactory = Globals.HttpClientFactory;
         private readonly Func<Block, bool> _priorCertified = BaseSignerSetPolicy.HasValidV2Certificate;
         private readonly Func<DateTime> _priorClock = BaseValidatorSyncService.Clock;
+        private readonly long _priorSigningRecord = Globals.SigningRecordBlocks;
 
         private readonly List<V> _v = Enumerable.Range(0, 5).Select(_ => NewKey()).ToList();
         private readonly HashSet<long> _certified = new();
@@ -139,6 +140,7 @@ namespace VerifiedXCore.Tests
             (BaseBridgeService.ContractAddress, BaseBridgeService.BaseChainId) = _priorContract;
             (Globals.SlashBurnHeight, Globals.BaseBridgeV6Height, Globals.SeatPopulationHeight, Globals.SeatChangePointBlocks, Globals.SeatRolesHeight, Globals.SeatSignOfLifeBlocks) = _priorHeights;
             (Globals.ValidatorAddress, Globals.LastBlock, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers) = _priorNode;
+            Globals.SigningRecordBlocks = _priorSigningRecord;
             VBTCValidatorRegistry.InvalidateCache();
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
@@ -754,6 +756,147 @@ namespace VerifiedXCore.Tests
             Slashed(owner, null);
             At(201);
             Assert.DoesNotContain(owner.Base, BaseSignerSetPolicy.EjectionsAt(201).Keys);
+        }
+
+        // ── A removal carried out after the ejected seat's last contact left the window ─────────────────────────────
+
+        /// <summary>The tip <see cref="FarPast"/> moves to: the contact window (3,200 blocks there) no longer reaches the registrations at block 10.</summary>
+        private const long FarTip = 4_000;
+
+        /// <summary>
+        /// Change points every 1,000 blocks and a 1,200-block hold, so the contact window is 3,200 blocks; the chain runs on to
+        /// <see cref="FarTip"/> with every seat in P at its change point and a heartbeat at <see cref="FarTip"/> - 10 from each
+        /// validator but <paramref name="quiet"/>, whose last contact is its registration at block 10.
+        /// </summary>
+        private void FarPast(params V[] quiet)
+        {
+            Globals.SeatChangePointBlocks = 1_000;
+            Globals.SigningRecordBlocks = 600;
+            DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(new SeatSetRow
+            {
+                ChangePointHeight = ValidatorSeats.ChangePointAtOrBelow(FarTip), Members = _v.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = _v.Count,
+            });
+            for (var h = FarTip - 100; h <= FarTip + 1; h++)
+                BlockchainData.GetBlocks().InsertSafe(h == FarTip - 10
+                    ? new Block
+                    {
+                        Height = h, Hash = $"hb-{Guid.NewGuid():N}",
+                        Transactions = _v.Select((v, i) => (v, i)).Where(x => !quiet.Contains(x.v)).Select(x => new Transaction
+                        {
+                            TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, FromAddress = x.v.Address, ToAddress = x.v.Address, Hash = "far" + x.i,
+                            Data = JsonConvert.SerializeObject(new { FrostPublicKey = x.v.Pub, IPAddress = IpOf(x.i) }),
+                        }).ToList(),
+                    }
+                    : new Block { Height = h, Hash = $"b{h}-{Guid.NewGuid():N}", Transactions = new List<Transaction>() });
+            VBTCValidatorRegistry.InvalidateCache();
+            At(FarTip);
+            foreach (var v in quiet) Assert.DoesNotContain(v.Address, BaseSignerSetPolicy.SeatContactsV6(FarTip).Keys);
+            Assert.Contains(_v.First(v => !quiet.Contains(v)).Address, BaseSignerSetPolicy.SeatContactsV6(FarTip).Keys);
+        }
+
+        private async Task<List<(string Function, object[] Args)>> RemoveEjectedPass(long tip)
+        {
+            lock (_sent) _sent.Clear();
+            await BaseValidatorSyncService.RemoveEjectedV6Async(tip);
+            lock (_sent) return _sent.ToList();
+        }
+
+        /// <summary>
+        /// The contract's delay (up to 30 days) can outlast the window of contacts (about six days by default): a seat ejected
+        /// by evidence stays ejected once its last registration or heartbeat leaves it, so the removal proposed for it is
+        /// carried out when due, and the veto leaves it alone.
+        /// </summary>
+        [Fact]
+        public async Task ARemovalDueAfterTheEjectedSeatsLastContactLeftTheWindow_IsCarriedOut_AndNotVetoed()
+        {
+            var ejected = _v[3];
+            Slashed(ejected, Slash);
+            _certified.Add(Slash + 1);
+            FarPast(ejected);
+
+            Assert.Equal(Slash, BaseSignerSetPolicy.EjectionsAt(FarTip)[ejected.Base]);
+            Assert.Equal(Slash, BaseSignerSetPolicy.EjectedForRemovalAt(FarTip)[ejected.Base]);
+            var now = TimeUtil.GetTime();
+            _pending = Pending(new[] { ejected.Base }, now + 3_600, Slash);
+            Assert.Null(BaseValidatorSyncService.LiveTargetOf(_pending, FarTip, Nonce));
+            Assert.Empty(await RemoveEjectedPass(FarTip));                                    // not yet due
+
+            _pending = Pending(new[] { ejected.Base }, now - (long)_v.Count * BaseValidatorSyncService.CancelTurnMinutes * 60, Slash);
+            Assert.Null(BaseValidatorSyncService.LiveTargetOf(_pending, FarTip, Nonce));
+            Assert.Equal("executeRemoval", Assert.Single(await RemoveEjectedPass(FarTip)).Function);
+
+            // One that also names a seat in P with a fresh heartbeat is still vetoed on that seat's account, and not carried out.
+            _pending = Pending(new[] { ejected.Base, _v[1].Base }.OrderBy(a => a, StringComparer.Ordinal), now - 3_600 * 5, Slash);
+            Assert.Equal(_v[1].Base, BaseValidatorSyncService.LiveTargetOf(_pending, FarTip, Nonce));
+            Assert.Empty(await RemoveEjectedPass(FarTip));
+
+            // The slash undone by a reorganisation below it: the seat is not ejected, whatever was read before.
+            Slashed(ejected, null);
+            BaseSignerSetPolicy.ForgetEjections();
+            Assert.DoesNotContain(ejected.Base, BaseSignerSetPolicy.EjectionsAt(FarTip).Keys);
+        }
+
+        /// <summary>
+        /// A validator the contract no longer holds (a validator change took it off) is left out by executeRemoval: a due
+        /// removal naming it beside ejected seats, or only it, is carried out (the contract clears it) rather than left to lapse
+        /// and hold back the next removal.
+        /// </summary>
+        [Fact]
+        public async Task ADueRemovalWhoseTargetsAValidatorChangeAlreadyTookOff_IsCarriedOut_AndNotVetoed()
+        {
+            var (ejected, gone) = (_v[3], _v[4]);
+            Slashed(ejected, Slash);
+            _certified.Add(Slash + 1);
+            FarPast(ejected);
+            var due = TimeUtil.GetTime() - (long)_v.Count * BaseValidatorSyncService.CancelTurnMinutes * 60;
+
+            // The ejected seat itself taken off by a change, its last contact out of the window: cleared.
+            _onContract = _v.Where(v => v != ejected).Select(v => v.Base).ToArray();
+            _pending = Pending(new[] { ejected.Base }, due, Slash);
+            Assert.Null(BaseValidatorSyncService.LiveTargetOf(_pending, FarTip, Nonce));
+            Assert.Equal("executeRemoval", Assert.Single(await RemoveEjectedPass(FarTip)).Function);
+
+            // An ejected seat still on the contract beside one a change took off that this node does not see ejected.
+            _onContract = _v.Where(v => v != gone).Select(v => v.Base).ToArray();
+            _pending = Pending(new[] { ejected.Base, gone.Base }.OrderBy(a => a, StringComparer.Ordinal), due, Slash);
+            Assert.Equal("executeRemoval", Assert.Single(await RemoveEjectedPass(FarTip)).Function);
+
+            // Every target gone from the contract: carried out, so the contract clears it.
+            _onContract = _v.Where(v => v != gone && v != ejected).Select(v => v.Base).ToArray();
+            Assert.Equal("executeRemoval", Assert.Single(await RemoveEjectedPass(FarTip)).Function);
+
+            // A target still on the contract and not ejected: left to its proposer and the veto.
+            _onContract = _v.Select(v => v.Base).ToArray();
+            Assert.Empty(await RemoveEjectedPass(FarTip));
+        }
+
+        /// <summary>
+        /// Signing a new removal of a seat whose last contact left the window keeps its rules: a block with a valid V2
+        /// certificate above the ejection, and 30 blocks on top of it.
+        /// </summary>
+        [Fact]
+        public async Task ANewRemovalOfASeatPastItsLastContact_IsSignedOnly30DeepBelowACertifiedBlock()
+        {
+            var (old, recent) = (_v[3], _v[2]);
+            Slashed(old, Slash);
+            FarPast(old);
+
+            // No certified block above the old ejection: refused, though it is ejected.
+            Assert.Contains(old.Base, BaseSignerSetPolicy.EjectionsAt(FarTip).Keys);
+            Assert.Contains("is not ejected on this node's chain", await Refusal(Ejecting(Slash, old.Base)));
+            _certified.Add(Slash + 1);
+            await Signed(Ejecting(Slash, old.Base));
+
+            // A seat ejected 29 blocks below the tip waits for the 30th; then the two go together, at the later ejection.
+            var at = FarTip - BaseSignerSetPolicy.EjectionRemovalDepth + 1;
+            Slashed(recent, at);
+            _certified.Add(at + 1);
+            At(FarTip);
+            BaseSignerSetPolicy.ForgetEjections();
+            Assert.Contains("is not ejected on this node's chain", await Refusal(Ejecting(at, recent.Base)));
+            At(FarTip + 1);
+            var both = new[] { old.Base, recent.Base }.OrderBy(a => a, StringComparer.Ordinal).ToArray();
+            await Signed(Ejecting(at, both));
         }
     }
 }

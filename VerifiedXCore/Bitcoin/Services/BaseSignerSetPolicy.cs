@@ -438,8 +438,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The Base addresses ejected on this node's chain as of <paramref name="tip"/>, each with the block that ejected it:
         /// an address whose bond was slashed (ValidatorBondRow.SlashedAtHeight, read from Globals.SlashBurnHeight) at or below
         /// the tip, by the Base address of the key its latest registration or heartbeat gives (<see cref="SeatContactsV6"/>)
-        /// when that key is its own. A Base address that another, unslashed VFX address also gives is not ejected. Chain data
-        /// only; any depth.
+        /// when that key is its own. A slashed address with no registration or heartbeat in that window is read back from the
+        /// block that slashed it (<see cref="SlashedBaseAddressOf"/>), so an ejection does not end when its last contact ages
+        /// out. A Base address that another, unslashed VFX address also gives is not ejected. Chain data only; any depth.
         /// </summary>
         public static IReadOnlyDictionary<string, long> EjectionsAt(long tip)
         {
@@ -463,7 +464,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>How many times <see cref="EjectionsAt"/> read the bonds and contacts rather than its memo. Tests.</summary>
         internal static long EjectionScans => System.Threading.Interlocked.Read(ref _ejectionScans[0]);
 
-        internal static void ForgetEjections() => _ejections = null;
+        internal static void ForgetEjections()
+        {
+            _ejections = null;
+            _slashedBase.Clear();
+        }
 
         private static IReadOnlyDictionary<string, long> ScanEjections(long tip)
         {
@@ -473,7 +478,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var ejected = new Dictionary<string, long>(StringComparer.Ordinal);
             if (slashed.Count == 0) return ejected;
             var notEjected = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var (address, contact) in SeatContactsV6(tip))
+            var contacts = SeatContactsV6(tip);
+            foreach (var (address, contact) in contacts)
             {
                 var b = BaseAddressOf(contact.PublicKey).ToLowerInvariant();
                 if (!IsAddress(b)) continue;
@@ -483,8 +489,61 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!VerifiedXCore.Bitcoin.FROST.FrostShareCrypto.IsOwnKey(contact.PublicKey, address)) continue;
                 ejected[b] = Math.Max(at, ejected.TryGetValue(b, out var known) ? known : 0);
             }
+            // A slashed address whose last registration or heartbeat is older than the window stays ejected: a removal of its
+            // seat proposed while it was in the window is carried out after the contract's delay, which can outlast it.
+            foreach (var (address, at) in slashed)
+            {
+                if (contacts.ContainsKey(address)) continue;
+                var b = SlashedBaseAddressOf(address, at);
+                if (!IsAddress(b)) continue;
+                ejected[b] = Math.Max(at, ejected.TryGetValue(b, out var known) ? known : 0);
+            }
             foreach (var b in notEjected) ejected.Remove(b);
             return ejected;
+        }
+
+        /// <summary>The Base address found for a slashed address at its slashing block, by that block's hash.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Address, long At), (string Hash, string Base)> _slashedBase = new();
+
+        /// <summary>
+        /// The Base address of the key <paramref name="address"/>'s latest registration or heartbeat gives, as of the block
+        /// that slashed it (<paramref name="slashedAt"/>), when that key is its own; "" otherwise. From the next block a slashed
+        /// address sends neither, so this is its latest at any tip above. Searched back from that block over the window
+        /// <see cref="SeatContactsV6"/> reads there, and kept by that block's hash: a reorganisation below it searches again.
+        /// Chain data only.
+        /// </summary>
+        internal static string SlashedBaseAddressOf(string address, long slashedAt)
+        {
+            var hash = BlockchainData.GetBlockByHeight(slashedAt)?.Hash;
+            if (string.IsNullOrEmpty(hash)) return "";
+            if (_slashedBase.TryGetValue((address, slashedAt), out var known) && known.Hash == hash) return known.Base;
+            var window = Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + VerifiedXCore.Services.ValidatorBond.WaitAfter(slashedAt);
+            var found = "";
+            for (var h = slashedAt; h >= Math.Max(0, slashedAt - window); h--)
+            {
+                var txs = BlockchainData.GetBlockByHeight(h)?.Transactions;
+                if (txs == null) continue;
+                var key = txs.AsEnumerable().Reverse().Select(tx => ContactKeyOf(tx, address, h)).FirstOrDefault(k => k != null);
+                if (key == null) continue;
+                if (VerifiedXCore.Bitcoin.FROST.FrostShareCrypto.IsOwnKey(key, address)) found = BaseAddressOf(key).ToLowerInvariant();
+                break;
+            }
+            _slashedBase[(address, slashedAt)] = (hash, found);
+            return found;
+        }
+
+        /// <summary>The key a registration or heartbeat of <paramref name="address"/> gives, as <see cref="SeatContactsV6"/> reads it; null if none.</summary>
+        private static string? ContactKeyOf(VerifiedXCore.Models.Transaction tx, string address, long height)
+        {
+            if (tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_REGISTER
+                && tx.TransactionType != VerifiedXCore.Models.TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return null;
+            if (tx.FromAddress != address) return null;
+            Newtonsoft.Json.Linq.JObject data;
+            // Data that does not parse gives no key, as the contact window reads it.
+            try { data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height); }
+            catch (Exception) { return null; }
+            var pub = data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null;
+            return string.IsNullOrEmpty(pub) ? null : pub;
         }
 
         /// <summary>
