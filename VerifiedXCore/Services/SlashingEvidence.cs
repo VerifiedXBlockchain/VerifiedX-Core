@@ -591,9 +591,11 @@ namespace VerifiedXCore.Services
         internal static bool MayHaveCounted(string signer, long sourceEpoch, long targetEpoch, long height, LiteDatabase? db = null)
         {
             var earliestCarry = FinalityVote.HeightOf(targetEpoch) + Globals.FinalityVoteDelayBlocks;
-            var finals = (db ?? Db).GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection)
-                .Find(x => x.Final && x.Epoch <= sourceEpoch).Where(x => x.FinalAtHeight < height)
-                .OrderByDescending(x => x.Epoch).ToList();
+            // Newest first along the key's index, read lazily: the loop stops at the cutoff below, so a recent link reads only
+            // the few newest checkpoints, not the whole history.
+            var finals = (db ?? Db).GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection).Query()
+                .Where(x => x.Epoch <= sourceEpoch).OrderByDescending(x => x.Epoch).ToEnumerable()
+                .Where(x => x.Final && x.FinalAtHeight < height);
             var changePoints = new HashSet<long>();
             foreach (var checkpoint in finals)
             {
