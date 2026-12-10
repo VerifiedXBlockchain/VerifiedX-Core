@@ -8,6 +8,7 @@ using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Controllers;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using Xunit;
@@ -241,6 +242,80 @@ namespace VerifiedXCore.Tests
             {
                 (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = prior;
             }
+        }
+
+        /// <summary>
+        /// From UnsweptResponseHeight a key not yet swept that a holder who left still has a share of is named in the figures
+        /// and the node's feed 150,000 blocks after that holder's exit, with the Bitcoin under it; from 204,000 it is marked
+        /// published. A retired key that is swept is not named; nor is anything below the height.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_AKeyADepartedHolderStillHasAShareOf_IsNamedAndThenPublished(bool responds)
+        {
+            var prior = Globals.UnsweptResponseHeight;
+            try
+            {
+                Globals.UnsweptResponseHeight = responds ? 0 : long.MaxValue;
+                Bond("xHolder000", exitHeight: 5_000);                          // left at 5,000
+                Key("v1", "aa", 0, retired: true, holders: 5, threshold: 3);     // retired, swept
+                Key("v1", "bb", 1, retired: false, holders: 5, threshold: 3);    // current
+                // Saved as block application saves coins (BtcAttestStore.SaveCoin indexes an unspent coin by its vault).
+                BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = "t1:0", SmartContractUID = "v1", ValueSats = 77_000, Status = VaultCoinStatus.Unspent, ScriptHex = "bb", CreatedInHeight = 1 }, null);
+                BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = "t0:0", SmartContractUID = "v1", ValueSats = 9_000, Status = VaultCoinStatus.Spent, ScriptHex = "aa", CreatedInHeight = 1 }, null);
+
+                Globals.LastBlock = new Block { Height = 5_000 + 150_000 - 2, Hash = $"fig-{Guid.NewGuid():N}" };
+                var before = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
+                if (responds) Assert.Empty(before["KeysHeldPastExit"]!);
+                else Assert.Equal(JTokenType.Null, before["KeysHeldPastExit"]!.Type);
+
+                Globals.LastBlock = new Block { Height = 5_000 + 150_000, Hash = $"fig-{Guid.NewGuid():N}" };
+                var at = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
+                var events = SeatNotices.Events(0, Globals.LastBlock.Height);
+                if (!responds)
+                {
+                    Assert.Equal(JTokenType.Null, at["KeysHeldPastExit"]!.Type);
+                    Assert.DoesNotContain(events, e => e.Kind == SeatNotices.KeyHeldPastExit);
+                    return;
+                }
+                var key = Assert.Single(at["KeysHeldPastExit"]!);
+                Assert.Equal("bb", key["ScriptHex"]!.Value<string>());
+                Assert.Equal("xHolder000", key["Holder"]!.Value<string>());
+                Assert.Equal(77_000, key["BitcoinSats"]!.Value<long>());
+                Assert.False(key["Published"]!.Value<bool>());
+                var told = Assert.Single(events, e => e.Kind == SeatNotices.KeyHeldPastExit);
+                Assert.Equal((5_000 + 150_000L, "bc1qbb", 5_000L), (told.Height, told.Address, told.At));
+
+                // The block is committed (the feed keeps the step it reached); then the key's coin is swept and the key
+                // replaced: the notice stays on the feed for a reader who had not read it yet.
+                Globals.LastBlock.Transactions = new List<Transaction>();
+                BlockchainData.GetBlocks().InsertSafe(Globals.LastBlock);
+                SeatNotices.AfterCommit(Globals.LastBlock.Height);
+                BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = "t1:0", SmartContractUID = "v1", ValueSats = 77_000, Status = VaultCoinStatus.Spent, ScriptHex = "bb", CreatedInHeight = 1 },
+                    BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindById("t1:0"));
+                var bb = BtcAttestStore.ScriptRow("bb")!;
+                bb.RetiredAtVfxHeight = 155_001;
+                BtcAttestStore.SaveScript(bb);
+                Globals.LastBlock = new Block { Height = 5_000 + 150_010, Hash = $"fig-{Guid.NewGuid():N}" };
+                Assert.Empty(JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!["KeysHeldPastExit"]!);
+                Assert.Single(SeatNotices.Events(5_000 + 150_000 - 1, Globals.LastBlock.Height), e => e.Kind == SeatNotices.KeyHeldPastExit);
+                // A fork replaced the block that reached it (and swept first): the kept notice is not given.
+                var blocks = BlockchainData.GetBlocks();
+                blocks.DeleteMany(b => b.Height == 5_000 + 150_000);
+                blocks.InsertSafe(new Block { Height = 5_000 + 150_000, Hash = $"fork-{Guid.NewGuid():N}", Transactions = new List<Transaction>() });
+                Assert.DoesNotContain(SeatNotices.Events(5_000 + 150_000 - 1, Globals.LastBlock.Height), e => e.Kind == SeatNotices.KeyHeldPastExit);
+                bb.RetiredAtVfxHeight = 0;                                   // back to the unswept key for the publish step
+                BtcAttestStore.SaveScript(bb);
+                BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = "t1:0", SmartContractUID = "v1", ValueSats = 77_000, Status = VaultCoinStatus.Unspent, ScriptHex = "bb", CreatedInHeight = 1 },
+                    BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindById("t1:0"));
+
+                Globals.LastBlock = new Block { Height = 5_000 + 204_000, Hash = $"fig-{Guid.NewGuid():N}" };
+                var later = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
+                Assert.True(Assert.Single(later["KeysHeldPastExit"]!)["Published"]!.Value<bool>());
+                Assert.Contains(SeatNotices.Events(0, Globals.LastBlock.Height), e => e.Kind == SeatNotices.KeyPublished && e.Height == 5_000 + 204_000);
+            }
+            finally { Globals.UnsweptResponseHeight = prior; }
         }
 
         [Fact]

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
@@ -191,6 +192,44 @@ namespace VerifiedXCore.Tests
             BtcVaultKeys.CheckHealth(At + 2 * Globals.RekeyBudgetBlocks);   // two budgets (the seats still within their watch)
             Assert.Equal(At, DueSince("dd"));
             Assert.Equal(0, DueSince("ee"));
+        }
+
+        /// <summary>
+        /// From UnsweptResponseHeight a due key that a holder who left still has a share of, 150,000 blocks after its exit, is
+        /// re-keyed first, ahead of another due key the loop would take before it; below the height the usual order holds.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FromTheHeight_TheReKeyOfAKeyHeldPastAnExit_GoesFirst(bool responds)
+        {
+            var prior = (Globals.UnsweptResponseHeight, BtcVaultKeyService.LeadRekey, BtcVaultKeyService.Eligible);
+            try
+            {
+                Globals.UnsweptResponseHeight = responds ? 0 : long.MaxValue;
+                Key("first:1", "aa", _seats.Take(55).ToList(), 31);          // taken first by script, all else equal
+                Key("gone:1", "zz", _seats.Skip(5).Take(54).Append("xLeft").ToList(), 31);
+                foreach (var script in new[] { "aa", "zz" })
+                {
+                    var row = BtcAttestStore.ScriptRow(script)!;
+                    row.RekeyDueSinceVfxHeight = At;
+                    BtcAttestStore.SaveScript(row);
+                }
+                DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
+                    .Upsert(new ValidatorBondRow { Address = "xLeft", BondedAtHeight = 10, FundedSinceHeight = 20, ExitHeight = 500 });
+                var led = new List<string>();
+                BtcVaultKeyService.LeadRekey = (vault, key, me) => { led.Add(vault); return Task.FromResult((true, "stub")); };
+                BtcVaultKeyService.Eligible = _ => new List<string> { _seats[0] };
+                BtcVaultKeyService.ForgetAttempts();
+
+                await BtcVaultKeyService.TickAsync(_seats[0], 500 + BtcVaultKeys.UnsweptResponseBlocks);
+                Assert.Equal(new[] { responds ? "gone:1" : "first:1" }, led);
+            }
+            finally
+            {
+                (Globals.UnsweptResponseHeight, BtcVaultKeyService.LeadRekey, BtcVaultKeyService.Eligible) = prior;
+                BtcVaultKeyService.ForgetAttempts();
+            }
         }
 
         /// <summary>

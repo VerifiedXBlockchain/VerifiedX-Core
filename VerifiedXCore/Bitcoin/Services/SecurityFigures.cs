@@ -79,6 +79,12 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>The ceiling on the Bitcoin locked for vBTC.b, from SeatRolesHeight (null before), and how far the pool is above it.</summary>
             public long? BridgeCeilingSats { get; set; }
             public long? BridgeExcessSats { get; set; }
+            /// <summary>
+            /// From Globals.UnsweptResponseHeight (null before): keys not yet swept that a holder who left still has a share
+            /// of, 150,000 blocks or more after its exit; from 204,000 blocks each is marked published, its Bitcoin counted
+            /// as held by an adversary's share. Their addresses stay watched.
+            /// </summary>
+            public List<VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyPastExit>? KeysHeldPastExit { get; set; }
         }
 
         /// <summary>
@@ -223,6 +229,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 Seats = seatSet == null ? null : Seats(seatSet, bondRows, next, db),
                 BridgeCeilingSats = ceiling,
                 BridgeExcessSats = ceiling == null ? null : Math.Max(0L, locked - ceiling.Value),
+                KeysHeldPastExit = next >= Globals.UnsweptResponseHeight ? BtcVaultKeys.HeldPastExit(next, db) : null,
             };
         }
 

@@ -21,6 +21,10 @@ namespace VerifiedXCore.Services
         public const string SeatAged = "SeatAged";
         public const string SeatQueued = "SeatQueued";
         public const string EnteredP = "EnteredP";
+        /// <summary>From Globals.UnsweptResponseHeight: a key not yet swept that a departed holder still has a share of, 150,000 blocks after its exit (Address: the key's deposit address; At: the exit).</summary>
+        public const string KeyHeldPastExit = "KeyHeldPastExit";
+        /// <summary>The same key, 204,000 blocks after the exit: published with the Bitcoin it holds.</summary>
+        public const string KeyPublished = "KeyPublished";
 
         /// <summary>
         /// One step, at the <paramref name="Height"/> the chain recorded it (the cursor pages by it), and <paramref name="At"/>,
@@ -77,6 +81,13 @@ namespace VerifiedXCore.Services
                 if (seat.AgedAtHeight > 0) events.Add(new SeatEvent(Math.Max(seat.AgedAtHeight, seat.QueuedAtHeight), SeatAged, seat.Address, seat.AgedAtHeight));
                 if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address, seat.QueuedAtHeight));
                 if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address, seat.EnteredAtHeight));
+            }
+            events.AddRange(ReachedKeyNotices());
+            foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(tip, db))
+            {
+                events.Add(new SeatEvent(key.HolderExitHeight + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks, KeyHeldPastExit, key.DepositAddress, key.HolderExitHeight));
+                if (key.Published)
+                    events.Add(new SeatEvent(key.HolderExitHeight + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks, KeyPublished, key.DepositAddress, key.HolderExitHeight));
             }
             var ordered = events.Where(e => e.Height > sinceHeight && e.Height <= tip).Distinct()
                 .OrderBy(e => e.Height).ThenBy(e => e.Kind, StringComparer.Ordinal).ThenBy(e => e.Address, StringComparer.Ordinal).ToList();
@@ -200,6 +211,21 @@ namespace VerifiedXCore.Services
                             lines.Add($"[SEATS] ALARM: operator {op.Operator} has {op.Waiting} waiting to join, {op.WaitingPercentOfN}% of {(alarm.PInForce ? "P" : "the eligible set")}: at least a {op.Level} (it holds {op.Seats} seats).");
                         _lastOperatorLevel[op.Operator] = op.Level;
                     }
+                    // From Globals.UnsweptResponseHeight: a key a departed holder still has a share of, told on the block 150,000
+                    // after the exit and again at 204,000, when it is published. The keys are read only on such a block.
+                    // Each step reached is kept (ReachedKeyNotices), so the feed still gives it once the key is swept.
+                    if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(height, db))
+                        foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(height, db))
+                        {
+                            var since = height - key.HolderExitHeight;
+                            if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks) KeepReached(new SeatEvent(height, KeyHeldPastExit, key.DepositAddress, key.HolderExitHeight));
+                            else if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks) KeepReached(new SeatEvent(height, KeyPublished, key.DepositAddress, key.HolderExitHeight));
+                            if (!tell) continue;
+                            if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks)
+                                lines.Add($"[SEATS] ALARM: vault {key.SmartContractUID}'s key {key.DepositAddress} (generation {key.Generation}) is not swept {since} blocks after its holder {key.Holder} left; it holds {key.BitcoinSats} sats. Its re-key goes first; deposits to the vault are not offered.");
+                            else if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks)
+                                lines.Add($"[SEATS] ALARM: vault {key.SmartContractUID}'s key {key.DepositAddress} is still not swept {since} blocks after its holder {key.Holder} left: published with the {key.BitcoinSats} sats it holds, its share counted as an adversary's.");
+                        }
                     _primed = true;
                 }
                 LastLinesForTests = lines;
@@ -211,6 +237,48 @@ namespace VerifiedXCore.Services
                 VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices at block {height}: {ex.Message}", "SeatNotices.AfterCommit()");
             }
             return lines;
+        }
+
+        /// <summary>A key step this node saw reached (node-local, display only): kept so a later sweep does not take it off the feed.</summary>
+        public sealed class ReachedKeyNotice
+        {
+            [BsonId] public string Id { get; set; } = "";
+            public long Height { get; set; }
+            public string Kind { get; set; } = "";
+            public string Address { get; set; } = "";
+            public long At { get; set; }
+            /// <summary>The hash of the block that reached it: a notice whose block a fork replaced is not given.</summary>
+            public string BlockHash { get; set; } = "";
+        }
+
+        private const string ReachedCollection = "rsrv_seat_key_notices";
+
+        private static ILiteCollection<ReachedKeyNotice>? Reached() => DbContext.DB_Settings?.GetCollection<ReachedKeyNotice>(ReachedCollection);
+
+        private static void KeepReached(SeatEvent e)
+        {
+            try
+            {
+                Reached()?.Upsert(new ReachedKeyNotice
+                {
+                    Id = $"{e.Kind}|{e.Address}|{e.At}", Height = e.Height, Kind = e.Kind, Address = e.Address, At = e.At,
+                    BlockHash = BlockchainData.GetBlockByHeight(e.Height)?.Hash ?? "",
+                });
+            }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices: keeping a key notice: {ex.Message}", "SeatNotices.KeepReached()"); }
+        }
+
+        /// <summary>The key steps this node saw reached, as feed events.</summary>
+        private static IEnumerable<SeatEvent> ReachedKeyNotices()
+        {
+            // Only those whose block is still the chain's: a fork that replaced it may not have reached the step at all.
+            try
+            {
+                return Reached()?.FindAll()
+                    .Where(r => r.BlockHash.Length > 0 && string.Equals(BlockchainData.GetBlockByHeight(r.Height)?.Hash, r.BlockHash, StringComparison.Ordinal))
+                    .Select(r => new SeatEvent(r.Height, r.Kind, r.Address, r.At)).ToList() ?? new List<SeatEvent>();
+            }
+            catch { return new List<SeatEvent>(); }
         }
 
         /// <summary>What the bond and seat rows say now, by address.</summary>

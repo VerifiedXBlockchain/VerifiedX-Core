@@ -1353,6 +1353,18 @@ namespace VerifiedXCore
         public const long FinalitySlashBurnTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a key not yet swept that a holder who left still has a share of gets the set response once
+        /// <see cref="VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks"/> have passed since that holder's
+        /// exit (trust model of 3 December 2026, section 7): its re-key goes first, the node's feed and the published figures
+        /// name it, the deposit-address route stops giving its vault's address, and from
+        /// <see cref="VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks"/> it is published with the Bitcoin it
+        /// holds. Node-local: nothing here changes what a block means.
+        /// </summary>
+        public static long UnsweptResponseHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long UnsweptResponseTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a key off the pair that has been due for a full <see cref="RekeyBudgetBlocks"/> without being
         /// replaced no longer holds the stagger back: the pick moves on to the next key, and the first stays due
         /// (BtcVaultKeys.SeatRooms.StaggerPick).
