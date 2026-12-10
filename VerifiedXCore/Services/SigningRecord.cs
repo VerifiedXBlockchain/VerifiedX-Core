@@ -21,6 +21,8 @@ namespace VerifiedXCore.Services
     /// databases opened and its tip when it synced. A disk restored by up to 12 blocks, or a record that lost its last
     /// writes, cannot then sign a height again. Kept in memory only: every start sets it again. Only the operator's resume
     /// statement (<see cref="ResumeAfterRestart"/>) lifts it early.</item>
+    /// <item>the node was outvoted on the slashing digest (StateTreiStatusService.SetSlashDigestOutvoted): its slashing
+    /// state is not the chain's, and it signs nothing until a rebuild or a snapshot restore clears the mark.</item>
     /// <item>the node saw a text by its own key that the record lacks (<see cref="OwnKeyAlarm"/>): it signs nothing slashable
     /// through that height + <see cref="RestartFloorBlocks"/> in that height's chain epoch (<see cref="Extend"/>), stored beside
     /// any other silence and never in place of it.</item>
@@ -192,20 +194,25 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static string? Refusal(long height)
         {
+            if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted)
+                return $"this node was outvoted on the slashing digest until its state is rebuilt or restored: {outvoted}";
             lock (Mut)
                 return RecordRefusalUnsafe(height, textNamesEpoch: true) ?? FloorRefusalUnsafe(height);
         }
 
         /// <summary>
-        /// Why this node may not sign an election record (keyed by its epoch and rung, not a height); null when it may. The
-        /// record's reasons at <paramref name="tipHeight"/> + 1 as before; then, when the record takes effect
-        /// (<paramref name="effectiveHeight"/>) from the V2 height, the restart floor: refused while the election's first
+        /// Why this node may not sign an election record (keyed by its epoch and rung, not a height); null when it may. A node
+        /// outvoted on the slashing digest signs none, as it makes no attestation (<see cref="Refusal"/>). The record's reasons
+        /// at <paramref name="tipHeight"/> + 1 as before; then, when the record takes effect (<paramref name="effectiveHeight"/>)
+        /// from the V2 height, the restart floor: refused while the election's first
         /// signable tip (<paramref name="firstSignableTip"/>: the stalled tip, or a rotation's lapse) is at or below it, and
         /// whenever <paramref name="tipHeight"/> is not this node's committed tip (an election is signed at the node's own tip).
         /// An election text does not name the chain epoch, so no later epoch is outside either.
         /// </summary>
         public static string? ElectionRefusal(long tipHeight, long effectiveHeight, long firstSignableTip)
         {
+            if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted)
+                return $"this node was outvoted on the slashing digest until its state is rebuilt or restored: {outvoted}";
             lock (Mut)
             {
                 if (RecordRefusalUnsafe(tipHeight + 1, textNamesEpoch: false) is { } refusal) return refusal;

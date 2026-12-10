@@ -532,6 +532,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (requestHeight <= 0 || SigningDepthOverride == 0) return null;
             if (tipHeight - requestHeight < (SigningDepthOverride ?? WithdrawalSigningDepth))
                 return $"Withdrawal request is in block {requestHeight}, {Math.Max(0, tipHeight - requestHeight)} below the tip; signing starts at {WithdrawalSigningDepth} blocks";
+            if (VerifiedXCore.Services.Finality.BitcoinActRefusal(requestHeight) is { } notFinal) return notFinal;
             return blockHoldsRequest(requestHeight, wrh) ? null : $"Withdrawal request is no longer in block {requestHeight} of this chain";
         }
 
@@ -542,10 +543,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static async Task WaitForRequestToSettleAsync(long requestHeight, int maxSeconds = 300)
         {
+            // From the finality enforce height the signers wait for the request's block to be final, which takes longer.
+            if ((Globals.LastBlock?.Height ?? 0) + 1 >= Globals.FinalityEnforceHeight) maxSeconds = Math.Max(maxSeconds, VerifiedXCore.Services.Finality.WaitSeconds);
             for (var waited = 0; waited < maxSeconds; waited += 2)
             {
                 var tip = Globals.LastBlock?.Height ?? -1;
-                if (requestHeight <= 0 || tip < requestHeight || tip - requestHeight >= WithdrawalSigningDepth) return;
+                if (requestHeight <= 0 || tip < requestHeight
+                    || (tip - requestHeight >= WithdrawalSigningDepth && VerifiedXCore.Services.Finality.BitcoinActRefusal(requestHeight) == null)) return;
                 await Task.Delay(TimeSpan.FromSeconds(2));
             }
         }
@@ -897,7 +901,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static bool IsCommitteeCaster(string? address) =>
             !string.IsNullOrEmpty(address)
-            && BridgeCasterConsensus.GetCommitteeForHeight((Globals.LastBlock?.Height ?? 0) + 1).Contains(address);
+            && BridgeCasterConsensus.CountingCommitteeForHeight((Globals.LastBlock?.Height ?? 0) + 1).Contains(address); // a slashed, exited or unbonded caster leads nothing
 
         internal static bool IsKnownCaster(string address)
         {

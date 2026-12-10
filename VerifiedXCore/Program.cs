@@ -446,6 +446,10 @@ namespace VerifiedXCore
 
             await DbContext.CheckPoint(); //checkpoints db log files
 
+            // A fast rollback that stopped after removing evidence rows and before removing its blocks: the rows go back and
+            // the node is flagged, before a revert or rebuild below and before any block is taken or made.
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+
             // STARTUP REVERT: If revertblock=N was passed, revert chain + state to height N.
             // Snapshot restore handles block deletion itself, so nothing is destroyed unless
             // recovery to the target is actually possible. A revert below every snapshot slot is
@@ -681,6 +685,7 @@ namespace VerifiedXCore
             //await StartupService.GetAdjudicatorPool();
             StartupService.DisplayValidatorAddress();
             StartupService.CheckForDuplicateBlocks();
+            SlashBurnGateReadout.LogAtStartup(); // who would hold no role from SlashBurnHeight, as of the stored tip
 
 
             await StartupService.SetSelfBeacon();
@@ -748,6 +753,9 @@ namespace VerifiedXCore
 
             // vBTC.b: contract validators keep the Base contract's validator set in step with VFX (from BaseBridgeV4Height)
             _ = Task.Run(Bitcoin.Services.BaseValidatorSyncService.ValidatorSyncLoop);
+
+            // Finality (from FinalityVoteHeight): seats vote on checkpoints; casters gather the votes into blocks.
+            _ = Task.Run(Services.FinalityVoteService.VoteLoop);
 
             // V2 Bridge: Caster consensus for burn exits
             _ = Task.Run(() => Bitcoin.Services.BurnExitConsensusService.ConsensusLoop(CancellationToken.None));

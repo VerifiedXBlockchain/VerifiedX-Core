@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
                 "its definition; Count's V1 branch; CountAttestationsAsAt and VerifyOrNotRequired after their CountV2 returns"),
             ("Utilities/ForkChoiceUtility.cs", "CountAttestations(", 1, "CountValidCertWeight after its V2 return"),
 
-            ("Services/ConsensusCertificateVerifier.cs", "CountV2(", 4, "its definition; Count's V2 branch; CountAttestationsAsAt and VerifyOrNotRequired at a V2 height"),
+            ("Services/ConsensusCertificateVerifier.cs", "CountV2(", 6, "its definition; Count's V2 branch; CountAttestationsAsAt and VerifyOrNotRequired at a V2 height; TallyDigests (twice: any digest but '-', then '-'), the slashing digest's tally and odd-one-out check, at a V2 height"),
             ("Services/HeldClaimResolver.cs", "CountV2(", 1, "SignedBy at a V2 height: a caster's answer judged as a certificate entry"),
 
             ("Services/ConsensusCertificateVerifier.cs", "CountAttestationsAsAt(", 1, "its definition: CountV2 under the block's judging at a V2 height"),

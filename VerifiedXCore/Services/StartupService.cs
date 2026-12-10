@@ -624,6 +624,9 @@ namespace VerifiedXCore.Services
             {
                 Globals.LastBlock = BlockchainData.GetLastBlock();
             }
+            // The state on disk was applied through the stored tip when the node stopped (a rebuild or restore that did not
+            // finish says otherwise, and keeps the node from judging blocks): what the slashing digest is read against.
+            StateData.SeedStateAppliedThroughAtStart();
         }
 
         internal static void SetLastBlockchainPoint() => VerifiedXCore.Utilities.SafeTask.Forget(SetLastBlockchainPointAsync(), "StartupService.SetLastBlockchainPoint");
@@ -1292,8 +1295,22 @@ namespace VerifiedXCore.Services
                     if (storedTip != null)
                         StateSnapshotService.DropDeletionRecordsAbove(storedTip.Value);
 
+                    // A burn a stop cut off between its writes is completed once, or the state flagged for a restore or rebuild.
+                    if (SlashingEvidence.AnyDebitPending()) SlashingEvidence.CompletePendingBurns();
+
+                    // The slashing digest's table must be the one the evidence rows give (a table written by a build without
+                    // it, or restored from a slot without it, is not): otherwise the state is flagged for a restore or rebuild.
+                    SlashDigest.CheckAgainstEvidence("at startup");
+
                     var treiStatus = StateTreiStatusService.GetStatus();
-                    if (treiStatus == null || !treiStatus.IsSynced)
+                    if (treiStatus?.SlashDigestOutvoted is { } outvoted)
+                    {
+                        // Outvoted on the slashing digest: the mark holds across the restart. No restore is chosen here; the
+                        // operator rebuilds the state or restores a snapshot, and the node judges no block until then.
+                        ConsoleWriterService.Output($"[STARTUP] ERROR: {outvoted} This node judges no block and signs nothing until the state is rebuilt ('rebuildstate') or restored ('revertblock=<height>').");
+                        ErrorLogUtility.LogError($"[STARTUP] Outvoted on the slashing digest, not restored automatically: {outvoted}", "StartupService.DownloadBlocksOnStart");
+                    }
+                    else if (treiStatus == null || !treiStatus.IsSynced)
                     {
                         // Check if ResetTreis is already running (triggered by TX failure counter)
                         // If so, wait for it to finish instead of trying to start another one.

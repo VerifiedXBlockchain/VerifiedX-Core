@@ -53,6 +53,29 @@ namespace VerifiedXCore.Services
         /// Local/secret collections (wallets, keys, FROST material, arbiter shares, bridge
         /// mint tracking, shielded wallets, reserve account keys) are deliberately absent.
         /// </summary>
+        /// <summary>The collections every snapshot copies (tests).</summary>
+        internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
+
+        private const string CheckpointCommitmentTag = "fncommit";
+
+        /// <summary>
+        /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): only those whose every
+        /// field is the chain's, the same on every node that applied the same blocks. Several snapshot collections carry a
+        /// node's own fields beside chain data (a withdrawal request's local signing attempts and sessions, a consumed
+        /// burn's local clock time), and hashing those would split honest nodes. A collection joins this list only once
+        /// it is checked to hold nothing node-local; a test names the list.
+        /// </summary>
+        internal static readonly string[] CommittedTags =
+        {
+            "astate", "scstate", "vledger",
+            "btchdr", "btcscript", "btccoin", "btctotal", "btcmeta", "btcsigners", "btcwd", "btcpay",
+            "valbond", "valseat", "valseatset", "valevid", "burnatt",
+            "fnvotes", "fnckpt",
+        };
+
+        internal static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> CommittedSources =>
+            Specs.Where(s => CommittedTags.Contains(s.Tag)).Select(s => (s.Tag, s.SourceDb, s.SourceColl));
+
         private static readonly SnapColl[] Specs =
         {
             new SnapColl { Tag = "astate", SourceDb = () => DbContext.DB_AccountStateTrei, SourceColl = DbContext.RSRV_ASTATE_TREI, DiffTracked = true, KeyField = "Key", TombstoneTag = StateTombstone.COLL_ASTATE },
@@ -99,8 +122,19 @@ namespace VerifiedXCore.Services
             // Evidence recorded against validators: small. A row is deleted only by a fast rollback, which removes the rows
             // recorded above its target and marks every slot above it unusable, so no slot's diff misses a deletion.
             new SnapColl { Tag = "valevid", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = SlashingEvidence.Collection, DiffTracked = true },
+            // The slashing digest's entries, written and removed with the evidence rows (and, from B5, the corrections): the
+            // same rule. Without them a restored node would sign D_0 and its certificates would count for nothing.
+            new SnapColl { Tag = "slashdig", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = SlashDigest.Collection, DiffTracked = true },
             // Burns the seats attested: small, rows never deleted.
             new SnapColl { Tag = "burnatt", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, DiffTracked = true },
+            // The seeds the committees are drawn with: one small row a change point, never deleted.
+            new SnapColl { Tag = "cmseed", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CommitteeSeed.Collection, DiffTracked = true },
+            new SnapColl { Tag = "cmemseed", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CommitteeSeed.EmergencyCollection, DiffTracked = true },
+            // The finality checkpoints' state commitments: one small row a checkpoint, never deleted.
+            new SnapColl { Tag = CheckpointCommitmentTag, SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CheckpointCommitment.Collection, DiffTracked = true },
+            // Finality's votes and checkpoints: rows never deleted. In the state commitment like any other chain state.
+            new SnapColl { Tag = "fnvotes", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = Finality.VotesCollection, DiffTracked = true },
+            new SnapColl { Tag = "fnckpt", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = Finality.CheckpointsCollection, DiffTracked = true },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so
             // full-copy is required for correctness anyway; promote to diff-tracking if the pool
             // ever grows into the tens of MB.

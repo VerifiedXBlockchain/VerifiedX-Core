@@ -68,6 +68,28 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// The members of <see cref="GetCommitteeForHeight"/> whose votes, submissions and signing roles count for a block at
+        /// <paramref name="height"/>: all of them, less (from Globals.SlashBurnHeight) any slashed, whose bond's exit was
+        /// recorded, or that held no bond, as of the block's parent (<see cref="WithoutDeparted"/>). A required count is always
+        /// the whole committee's (<see cref="RequiredVotesFor"/>), as a certificate's is.
+        /// </summary>
+        public static HashSet<string> CountingCommitteeForHeight(long height) => WithoutDeparted(GetCommitteeForHeight(height), height);
+
+        /// <summary>
+        /// <paramref name="committee"/> less the members slashed, exited or holding no bond as of the parent of a block at
+        /// <paramref name="height"/> (VerifiedXCore.Services.ValidatorBond.DepartedAmong; none below Globals.SlashBurnHeight),
+        /// as a certificate leaves them out: evidence could not burn their stake, so their votes count for nothing.
+        /// </summary>
+        public static HashSet<string> WithoutDeparted(HashSet<string> committee, long height)
+        {
+            var departed = VerifiedXCore.Services.ValidatorBond.DepartedAmong(committee, height);
+            if (departed.Count == 0) return committee;
+            var counting = new HashSet<string>(committee, StringComparer.Ordinal);
+            counting.ExceptWith(departed);
+            return counting;
+        }
+
+        /// <summary>
         /// The hard-coded seed allowlist holds both networks' casters (mainnet addresses begin with
         /// 'R', testnet with 'x'). The fallback committee must be THIS network's seeds only, or the
         /// majority threshold would count casters that cannot exist on this chain.
@@ -282,9 +304,10 @@ namespace VerifiedXCore.Bitcoin.Services
         public static (bool Ok, string Reason) TryVerifyVotesFromCommittee(IEnumerable<CasterConsensusVote>? votes, string baseBurnTxHash, string burnType, long height, bool eachCasterOnce = false)
         {
             if (votes == null) return (false, "no votes");
-            var committee = GetCommitteeForHeight(height);
-            if (committee.Count == 0) return (false, CommitteeUnavailableReason);
-            var required = RequiredVotesFor(committee);
+            var whole = GetCommitteeForHeight(height);
+            if (whole.Count == 0) return (false, CommitteeUnavailableReason);
+            var required = RequiredVotesFor(whole);
+            var committee = WithoutDeparted(whole, height); // a departed caster's vote counts for nothing; the required count stays the whole committee's
 
             var ok = new HashSet<string>(StringComparer.Ordinal);
             var listed = eachCasterOnce ? new HashSet<string>(StringComparer.Ordinal) : null;
@@ -391,9 +414,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (amountSats <= 0) return (false, "amount must be positive");
             if (string.IsNullOrWhiteSpace(destination)) return (false, "destination required");
 
-            var committee = GetCommitteeForHeight(height);
-            if (committee.Count == 0) return (false, CommitteeUnavailableReason);
-            var required = RequiredVotesFor(committee);
+            var whole = GetCommitteeForHeight(height);
+            if (whole.Count == 0) return (false, CommitteeUnavailableReason);
+            var required = RequiredVotesFor(whole);
+            var committee = WithoutDeparted(whole, height); // a departed caster's vote counts for nothing; the required count stays the whole committee's
 
             var ok = new HashSet<string>(StringComparer.Ordinal);
             var listed = eachCasterOnce ? new HashSet<string>(StringComparer.Ordinal) : null;

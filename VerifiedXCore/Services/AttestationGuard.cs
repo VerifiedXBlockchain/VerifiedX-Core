@@ -346,7 +346,10 @@ namespace VerifiedXCore.Services
         /// claim and its signature). Another block is signed only when its time is bound by its hash, and, when the height
         /// holds a claim, only when that claim was released, the block is later than it, has the same parent and the same
         /// committee (never '-'), at most <see cref="AttestationV2.MaxGaveUp"/> blocks were given up there, and the node is
-        /// not in bootstrap. Its text then names every block given up at the height, at its time.
+        /// not in bootstrap. Its text then names every block given up at the height, at its time. Field 10 is '-' below
+        /// <see cref="Globals.EvidenceRecordHeight"/>, and from it this node's slashing digest as of the block's parent
+        /// (<see cref="SlashDigest.ForBlock"/>); a block whose parent this node does not hold, or holds with its state not yet
+        /// applied through it, is not signed. A node outvoted on the digest signs nothing (<see cref="SigningRecord.Refusal"/>).
         /// </summary>
         public static SignedAttestation? SignFor(Block block, out string refusal)
         {
@@ -428,12 +431,21 @@ namespace VerifiedXCore.Services
                 if (proof.Count == 0) proof = null;
             }
 
+            // Field 10: '-' below the evidence height; from it this node's slashing digest as of the block's parent, which it
+            // must hold, with its state applied through it (not while the parent's own state is being applied, nor while a
+            // rebuild, restore or rollback has the table below it: its entries may be part-written or taken back).
+            string? digest;
+            try { digest = SlashDigest.ForBlock(block); }
+            catch (Exception ex) { refusal = $"the slashing digest could not be read: {ex.Message}"; return null; }
+            if (digest == null) { refusal = "this node does not hold the block's parent: its slashing digest is not known here"; return null; }
+            if (digest == SlashDigest.Unsettled) { refusal = $"this node's state is applied through block {StateData.StateAppliedThrough}, not the block's parent: its slashing digest is not settled"; return null; }
+
             string text;
             AttestationV2Fields fields;
             try
             {
                 fields = new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(height), height, block.Hash, block.Validator,
-                    block.PrevHash, block.Timestamp, committee, gaveUp, AttestationV2.None);
+                    block.PrevHash, block.Timestamp, committee, gaveUp, digest);
                 text = AttestationV2.Build(fields);
             }
             catch (ArgumentException ex) { refusal = ex.Message; return null; }

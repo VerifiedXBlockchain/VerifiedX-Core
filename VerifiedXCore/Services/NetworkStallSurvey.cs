@@ -84,21 +84,24 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Pure verdict over a survey. <paramref name="committeeQuorum"/> is how many committee
         /// members must have answered (majority of the committee) for the "committee stalled"
-        /// gate to be decidable.
+        /// gate to be decidable. A member in <paramref name="uncountable"/> (one whose attestations
+        /// count for nothing: slashed or exited, from Globals.SlashBurnHeight) is out of that gate: it
+        /// cannot certify, so neither its silence nor its answer can hide a partition (<see cref="CommitteeQuorum"/>).
         /// </summary>
         public static Result Evaluate(
             IReadOnlyList<Node> known,
             IReadOnlyList<Reply> replies,
             long ourHeight,
             string ourHash,
-            int committeeQuorum)
+            int committeeQuorum,
+            IReadOnlySet<string>? uncountable = null)
         {
             var knownIps = known.Select(k => k.Ip).Where(ip => ip.Length > 0).Distinct(StringComparer.Ordinal).ToList();
             var replyByIp = replies.Where(r => r.Height >= 0).GroupBy(r => r.Ip).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             var responded = knownIps.Count(ip => replyByIp.ContainsKey(ip));
             var silent = knownIps.Where(ip => !replyByIp.ContainsKey(ip)).ToList();
 
-            var committeeIps = known.Where(k => k.IsCommittee).Select(k => k.Ip).Distinct(StringComparer.Ordinal).ToList();
+            var committeeIps = known.Where(k => k.IsCommittee && !(uncountable?.Contains(k.Address) ?? false)).Select(k => k.Ip).Distinct(StringComparer.Ordinal).ToList();
             var committeeResponded = committeeIps.Count(ip => replyByIp.ContainsKey(ip));
 
             var ahead = replyByIp.Values.Where(r => r.Height > ourHeight).Select(r => $"{r.Ip}@{r.Height}").ToList();
@@ -205,14 +208,38 @@ namespace VerifiedXCore.Services
             return (await Task.WhenAll(tasks)).ToList();
         }
 
+        /// <summary>
+        /// How many of the committee's countable members must answer for the committee gate: a majority of the record while
+        /// every member counts (as before the burn height). With <paramref name="uncountable"/> members, enough that those
+        /// still silent are fewer than the record's quorum, so they cannot certify a block out of sight: the record's quorum
+        /// stays, as it does for a certificate.
+        /// </summary>
+        public static int CommitteeQuorum(int recordSize, int uncountable)
+        {
+            var quorum = ConsensusQuorum.Required(recordSize);
+            return uncountable <= 0 ? quorum : Math.Max(0, recordSize - uncountable - quorum + 1);
+        }
+
+        /// <summary>
+        /// The committee gate of a survey at <paramref name="tipHeight"/>: the members of <paramref name="committee"/> that cannot
+        /// certify the block after the tip, slashed or exited as of it (from Globals.SlashBurnHeight; as the certificate verifier
+        /// leaves them out), and how many of the others must answer (<see cref="CommitteeQuorum"/>). No record: no gate.
+        /// </summary>
+        public static (HashSet<string> Uncountable, int Quorum) CommitteeGate(CasterMembershipRecord? committee, long tipHeight)
+        {
+            if (committee == null) return (new HashSet<string>(StringComparer.Ordinal), 0);
+            var departed = ValidatorBond.DepartedAmong(committee.Casters.Select(c => c.Address), tipHeight + 1);
+            return (departed, CommitteeQuorum(committee.Casters.Count, departed.Count));
+        }
+
         /// <summary>One full survey against the current tip.</summary>
         public static async Task<Result> RunAsync(CasterMembershipRecord? committee)
         {
             var known = AssembleKnownSet(committee);
             var replies = await CollectAsync(known);
             var tip = Globals.LastBlock;
-            var quorum = committee != null ? ConsensusQuorum.Required(committee.Casters.Count) : 0;
-            var result = Evaluate(known, replies, tip?.Height ?? -1, tip?.Hash ?? "", quorum);
+            var (uncountable, quorum) = CommitteeGate(committee, tip?.Height ?? -1);
+            var result = Evaluate(known, replies, tip?.Height ?? -1, tip?.Hash ?? "", quorum, uncountable);
             LogUtility.Log($"STALL-SURVEY: {result.Verdict} — {result.Detail}; silent={result.Silent.Count} [{string.Join(",", result.Silent.Take(8))}]", "NetworkStallSurvey");
             return result;
         }

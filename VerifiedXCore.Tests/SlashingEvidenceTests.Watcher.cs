@@ -437,7 +437,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A text kept on disk pairs with one that arrives after a restart, when the attestation store holds nothing; the disk
-        /// keeps the first two distinct texts per signer per height.
+        /// keeps each distinct text of the signer's there, up to its cap.
         /// </summary>
         [Fact]
         public async Task ATextArrivingAfterARestart_PairsWithTheOneKeptOnDisk()
@@ -464,7 +464,112 @@ namespace VerifiedXCore.Tests
             var (ok, why) = await TransactionValidatorService.VerifyTX(Sent(Signers[0], JObject.Parse(pair.Evidence)));
             Assert.True(ok, why);
             Assert.True(ConsensusAttestationStore.TryAdd(h, k.Address, Hash(3), Att(k, Text(h, 3, 1_002)), out _));
+            Assert.Equal(3, KeptTexts(h, k.Address));
+        }
+
+        /// <summary>
+        /// A signer re-signs twice at a height (A, then B giving up A, then C giving up A and B: no pair among them), and after
+        /// a restart signs D giving up only A and B, which conflicts with C alone. The disk kept C, so D pairs with it. A signer
+        /// keeps at most <see cref="EvidenceWatcher.MaxTextsPerSigner"/> texts there (one more than an honest signer can sign),
+        /// and a height at most <see cref="EvidenceWatcher.MaxTextsPerHeight"/>.
+        /// </summary>
+        [Fact]
+        public async Task AConflictWithALaterReSign_IsFoundAfterARestart_AndTheTextBoundsHold()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            EvidenceWatcher.ForgetForTests();
+            var k = _members[1];
+            var h = Tip + 1; // no block holds it yet, so no certificate text of k's is kept there
+            var c = Text(h, 3, 1_002, gaveUp: new[] { (1, 1_000), (2, 1_001) });
+            Assert.True(ConsensusAttestationStore.TryAdd(h, k.Address, Hash(1), Att(k, Text(h, 1, 1_000)), out _));
+            Assert.True(ConsensusAttestationStore.TryAdd(h, k.Address, Hash(2), Att(k, Text(h, 2, 1_001, gaveUp: new[] { (1, 1_000) })), out _));
+            Assert.True(ConsensusAttestationStore.TryAdd(h, k.Address, Hash(3), Att(k, c), out _));
+            Assert.Empty(EvidenceWatcher.HeldPairs());
+            Assert.Equal(3, KeptTexts(h, k.Address));
+
+            ConsensusAttestationStore.Prune(long.MaxValue);
+            EvidenceWatcher.ForgetForTests();
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            Assert.Empty(ConsensusAttestationStore.GetForCaster(h, k.Address));
+
+            var d = Text(h, 4, 1_003, gaveUp: new[] { (1, 1_000), (2, 1_001) });
+            Assert.True(ConsensusAttestationStore.TryAdd(h, k.Address, Hash(4), Att(k, d), out _));
+            var pair = Assert.Single(EvidenceWatcher.HeldPairs());
+            Assert.Equal(Key(k, h), pair.Key);
+            var evidence = JObject.Parse(pair.Evidence);
+            Assert.Equal(new[] { c, d }.OrderBy(t => t, StringComparer.Ordinal), new[] { (string)evidence["A"]!["Text"]!, (string)evidence["B"]!["Text"]! }.OrderBy(t => t, StringComparer.Ordinal));
+            var (ok, why) = await TransactionValidatorService.VerifyTX(Sent(Signers[0], evidence));
+            Assert.True(ok, why);
+
+            // The signer's cap: one text more than an honest signer signs at a height, however many it sends.
+            Assert.Equal(AttestationV2.MaxGaveUp + 2, EvidenceWatcher.MaxTextsPerSigner);
+            for (var block = 5; block < 5 + 2 * EvidenceWatcher.MaxTextsPerSigner; block++)
+                ConsensusAttestationStore.TryAdd(h, k.Address, Hash(block), Att(k, Text(h, block, 1_000 + block)), out _);
             Assert.Equal(EvidenceWatcher.MaxTextsPerSigner, KeptTexts(h, k.Address));
+
+            // The height's cap: a height holding its most texts keeps no more, from any signer.
+            Assert.Equal(EvidenceWatcher.MaxTextsPerSigner * ConsensusAttestationStore.MaxPerHeight, EvidenceWatcher.MaxTextsPerHeight);
+            var full = h - 1;
+            var texts = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedText>(EvidenceWatcher.TextCollection);
+            for (var i = KeptTexts(full); i < EvidenceWatcher.MaxTextsPerHeight; i++)
+                texts.Insert(new EvidenceWatcher.WatchedText { Id = $"{full}|xFiller{i}|{i}", Signer = $"xFiller{i}", Height = full, Text = $"filler{i}", Signature = "" });
+            var j = _members[0];
+            var before = KeptTexts(full, j.Address);
+            Assert.True(ConsensusAttestationStore.TryAdd(full, j.Address, Hash(40), Att(j, Text(full, 40, 1_000)), out _));
+            Assert.Equal(before, KeptTexts(full, j.Address));
+            Assert.Equal(EvidenceWatcher.MaxTextsPerHeight, KeptTexts(full));
+        }
+
+        /// <summary>
+        /// An elector's first election text is kept on disk: after a restart, its record with another text for the same epoch
+        /// and rung still makes the pair. The kept text is forgotten once its window passes.
+        /// </summary>
+        [Fact]
+        public async Task AnElectorsConflictingRecordAfterARestart_PairsWithTheFirstKeptOnDisk()
+        {
+            var priorWindow = Globals.SigningRecordBlocks;
+            try
+            {
+                await StartTheChain(3);
+                await Advance(12);
+                EvidenceWatcher.ForgetForTests();
+                var stall = Tip - 2;
+                ElectionsFrom(stall);
+                var effective = stall + 1;
+                var culprit = Signers[1];
+                var (epoch, prev) = Electorate(effective);
+                var a = epoch.Build(prev, 0, effective);
+                var b = epoch.Build(prev, 0, effective + 1);
+                VreeElection.ContentRefusal(epoch, prev, SignedBy(a, culprit));
+                Assert.Equal(1, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Empty(EvidenceWatcher.HeldPairs());
+
+                // A restart: what the node held in memory is gone, the disk is not.
+                EvidenceWatcher.ForgetForTests();
+                DbContext.CloseDB();
+                DbContext.Initialize();
+                Assert.Equal(1, EvidenceWatcher.ElectionTextsHeldForTests());
+
+                VreeElection.ContentRefusal(epoch, prev, SignedBy(b, culprit));
+                var pair = Assert.Single(EvidenceWatcher.HeldPairs());
+                Assert.Equal(SlashingEvidence.OffenceKey(culprit.Address, SlashingEvidence.ElectionKind, Epoch1, 0), pair.Key);
+                Assert.Equal((effective, effective + 1), (pair.MessageHeight, pair.DueFromHeight));
+                var (ok, why) = await TransactionValidatorService.VerifyTX(Sent(Signers[0], JObject.Parse(pair.Evidence)));
+                Assert.True(ok, why);
+
+                // Once the window passes the first text is forgotten with the pair.
+                Globals.SigningRecordBlocks = Tip - effective;
+                await EvidenceWatcher.TickAsync(DateTime.UtcNow);
+                Assert.Equal(0, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Empty(EvidenceWatcher.HeldPairs());
+            }
+            finally
+            {
+                Globals.SigningRecordBlocks = priorWindow;
+                EvidenceWatcher.ForgetForTests();
+            }
         }
 
         /// <summary>

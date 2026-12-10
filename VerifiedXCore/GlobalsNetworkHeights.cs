@@ -135,6 +135,16 @@ namespace VerifiedXCore
             Globals.ElectionSlashBurnHeight = Globals.IsTestNet ? Globals.ElectionSlashBurnTestnetHeight : Globals.ElectionSlashBurnHeight;
             // The evidence window: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.SigningRecordBlocks = Globals.SigningRecordStandardBlocks;
+            Globals.DrawnCommitteeHeight = Globals.IsTestNet ? Globals.DrawnCommitteeTestnetHeight : Globals.DrawnCommitteeHeight;
+            Globals.FinalityVoteHeight = Globals.IsTestNet ? Globals.FinalityVoteTestnetHeight : Globals.FinalityVoteHeight;
+            Globals.FinalityEnforceHeight = Globals.IsTestNet ? Globals.FinalityEnforceTestnetHeight : Globals.FinalityEnforceHeight;
+            Globals.FinalitySlashBurnHeight = Globals.IsTestNet ? Globals.FinalitySlashBurnTestnetHeight : Globals.FinalitySlashBurnHeight;
+            // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
+            Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
+            Globals.CommitteeSeedDeadlineBlocks = Globals.CommitteeSeedDeadlineStandardBlocks;
+            Globals.FinalityEpochBlocks = Globals.FinalityEpochStandardBlocks;
+            Globals.PinnedCheckpoints = (Globals.IsTestNet ? Globals.PinnedCheckpointsTestnet : Globals.PinnedCheckpointsMainnet).ToList();
+            Globals.CheckpointPins = (Globals.IsTestNet ? Globals.CheckpointPinsTestnet : Globals.CheckpointPinsMainnet).ToList();
             Globals.BaseBridgeV6Height = Globals.IsTestNet ? Globals.BaseBridgeV6TestnetHeight : Globals.BaseBridgeV6Height;
             Globals.SaleStartBidRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.SaleStartBidRulesHeight;
             Globals.SalePaymentSharesHeight = Globals.IsTestNet ? Globals.SalePaymentSharesTestnetHeight : Globals.SalePaymentSharesHeight;
@@ -177,10 +187,26 @@ namespace VerifiedXCore
             Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.CanonicalSignatureHeight);
             Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.DataDatesAsTextHeight);
             // A release proof is checked only on the text that carries it, nothing burns before it is recorded, and an
-            // election record burns only once an attestation does: on any network.
+            // election record burns only once an attestation does: on any network. Nothing burns before the release proof
+            // judges released re-signs either, nor where the membership chain does not judge the block: the record checks
+            // that keep a slashed address off a committee read the chain's records, so the burn is above the block that
+            // starts the chain.
             Globals.ReleaseProofHeight = Math.Max(Globals.ReleaseProofHeight, Globals.SlashableMessageV2Height);
-            Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight, Globals.EvidenceRecordHeight);
+            Globals.SlashBurnHeight = Math.Max(Math.Max(Globals.SlashBurnHeight, Globals.EvidenceRecordHeight), Math.Max(Globals.ReleaseProofHeight,
+                Globals.MembershipChainHeight == long.MaxValue ? long.MaxValue : Globals.MembershipChainHeight + 1));
+            // Roles end for an address no bond held as of a block's parent, so the burn is at least two blocks above the one
+            // that seeds the bonds: at or below it every caster reads unbonded, and one block above it a bond released at its
+            // first look reads differently while the block is judged and when it is rebuilt.
+            Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight,
+                Globals.ValidatorBondHeight >= long.MaxValue - 2 ? long.MaxValue : Globals.ValidatorBondHeight + 2);
             Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
+            // A committee is drawn only from seats the roles read, under the membership chain and the election that ratifies
+            // it; votes are cast by the seats, name the chain and can be evidence; nothing acts on finality before it is
+            // recorded, and a finality vote burns only once an attestation does: on any network.
+            Globals.DrawnCommitteeHeight = Math.Max(Globals.DrawnCommitteeHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.MembershipChainHeight, Globals.VreeActivationHeight)));
+            Globals.FinalityVoteHeight = Math.Max(Globals.FinalityVoteHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.SlashableMessageV2Height, Globals.EvidenceRecordHeight)));
+            Globals.FinalityEnforceHeight = Math.Max(Globals.FinalityEnforceHeight, Globals.FinalityVoteHeight);
+            Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
         }
 
@@ -295,6 +321,22 @@ namespace VerifiedXCore
         public const long CustomTestNetReleaseProofHeight = long.MaxValue;
         public const long CustomTestNetSlashBurnHeight = long.MaxValue;
         public const long CustomTestNetElectionSlashBurnHeight = long.MaxValue;
+        /// <summary>
+        /// Marigold's heights for drawn committees and finality (Globals.DrawnCommitteeHeight, FinalityVoteHeight,
+        /// FinalityEnforceHeight, FinalitySlashBurnHeight). Unset: each is given a block above Marigold's tip on the day its
+        /// step is switched on there.
+        /// </summary>
+        public const long CustomTestNetDrawnCommitteeHeight = long.MaxValue;
+        public const long CustomTestNetFinalityVoteHeight = long.MaxValue;
+        public const long CustomTestNetFinalityEnforceHeight = long.MaxValue;
+        public const long CustomTestNetFinalitySlashBurnHeight = long.MaxValue;
+        /// <summary>
+        /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
+        /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
+        /// </summary>
+        public const long CustomTestNetCommitteeSeedLagBitcoinBlocks = 2L;
+        public const long CustomTestNetCommitteeSeedDeadlineBlocks = 60L;
+        public const long CustomTestNetFinalityEpochBlocks = 10L;
 
         /// <summary>
         /// Marigold runs the seats on a short clock, so a seat's age, the join pace and the change points can be soaked in
@@ -431,6 +473,10 @@ namespace VerifiedXCore
             Globals.ReleaseProofHeight = CustomTestNetReleaseProofHeight;
             Globals.SlashBurnHeight = CustomTestNetSlashBurnHeight;
             Globals.ElectionSlashBurnHeight = CustomTestNetElectionSlashBurnHeight;
+            Globals.DrawnCommitteeHeight = CustomTestNetDrawnCommitteeHeight;
+            Globals.FinalityVoteHeight = CustomTestNetFinalityVoteHeight;
+            Globals.FinalityEnforceHeight = CustomTestNetFinalityEnforceHeight;
+            Globals.FinalitySlashBurnHeight = CustomTestNetFinalitySlashBurnHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
             Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;
@@ -441,6 +487,11 @@ namespace VerifiedXCore
             Globals.RekeyBudgetBlocks = CustomTestNetRekeyBudgetBlocks;
             Globals.PairMoveLastBlocks = CustomTestNetPairMoveLastBlocks;
             Globals.SigningRecordBlocks = CustomTestNetSigningRecordBlocks;
+            Globals.CommitteeSeedLagBitcoinBlocks = CustomTestNetCommitteeSeedLagBitcoinBlocks;
+            Globals.CommitteeSeedDeadlineBlocks = CustomTestNetCommitteeSeedDeadlineBlocks;
+            Globals.FinalityEpochBlocks = CustomTestNetFinalityEpochBlocks;
+            Globals.PinnedCheckpoints = new List<Services.PinnedCheckpoint>(); // a custom testnet's own pins, if ever, come with its release
+            Globals.CheckpointPins = new List<Services.CheckpointPin>();
             // A custom testnet's epochs come from its configuration: the farm raises the epoch when it rolls the chain back.
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.CustomTestNetChainEpochs);
         }

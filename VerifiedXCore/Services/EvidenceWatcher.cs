@@ -61,25 +61,52 @@ namespace VerifiedXCore.Services
             public string Signature { get; set; } = "";
         }
 
+        /// <summary>
+        /// An elector's first signed election text for an epoch and rung, kept so a later record with another text pairs with
+        /// it, across restarts too.
+        /// </summary>
+        public sealed class WatchedElection
+        {
+            /// <summary>The offence the pair would be (<see cref="SlashingEvidence.OffenceKey"/>): elector, epoch, rung.</summary>
+            [BsonId] public string Key { get; set; } = "";
+            public string Signer { get; set; } = "";
+            /// <summary>The record's effective height: the text is forgotten once it is outside the window.</summary>
+            public long EffectiveFromHeight { get; set; }
+            /// <summary>The record without signatures, as JSON, as the evidence carries it.</summary>
+            public string Record { get; set; } = "";
+            public string Signature { get; set; } = "";
+            /// <summary>The text the signature was verified over.</summary>
+            public string Payload { get; set; } = "";
+        }
+
         /// <summary>Kept in the node's config database, which no snapshot restore or rollback touches.</summary>
         public const string Collection = "evidence_watcher_pairs";
         public const string TextCollection = "evidence_watcher_texts";
+        public const string ElectionCollection = "evidence_watcher_elections";
         /// <summary>
         /// Pairs kept at once. A pair is two texts a bonded signer signed where it was seated, both verified, that the check
         /// would take, so only real offences fill it, at most <see cref="SlashingEvidence.MaxRowsPerSigner"/> per signer; this
         /// bounds the disk if many signers offend at once.
         /// </summary>
         public const int MaxPairs = 1_024;
-        /// <summary>Texts kept per signer per height: the first two distinct ones, which is all evidence needs.</summary>
-        public const int MaxTextsPerSigner = 2;
         /// <summary>
-        /// Texts kept per height: two for each caster the attestation store keeps there
+        /// Distinct texts kept per signer per height: <see cref="AttestationV2.MaxGaveUp"/> + 2. A given-up block's time is
+        /// below the text naming it, so of two exempt texts only the later names the other, and in a set of pairwise exempt
+        /// texts the latest names all the rest: an honest signer signs at most MaxGaveUp + 1 texts at a height (the guard's
+        /// cap), and the disk keeps every one of them. A later text that conflicts with any of them then pairs with one kept,
+        /// after a restart too. Of MaxGaveUp + 2 texts at least two are not exempt, and were compared when the later of them
+        /// arrived (both kept): an offence held, or two texts for one block. Past that the signer is no honest one, and
+        /// keeping more would only let it fill the disk.
+        /// </summary>
+        public const int MaxTextsPerSigner = AttestationV2.MaxGaveUp + 2;
+        /// <summary>
+        /// Texts kept per height: <see cref="MaxTextsPerSigner"/> for each caster the attestation store keeps there
         /// (<see cref="ConsensusAttestationStore.MaxPerHeight"/>). Only verified texts of bonded signers naming this chain
-        /// are kept, nothing outside the window: at most 24 × the window (14,400 heights on mainnet) rows, about 5 per height
+        /// are kept, nothing outside the window: at most 72 × the window (14,400 heights on mainnet) rows, about 5 per height
         /// in practice (one per committee member).
         /// </summary>
         public const int MaxTextsPerHeight = MaxTextsPerSigner * ConsensusAttestationStore.MaxPerHeight;
-        /// <summary>First election texts remembered, one per elector, epoch and rung, inside the window.</summary>
+        /// <summary>First election texts kept on disk, one per elector, epoch and rung, inside the window.</summary>
         public const int MaxElectionTexts = 4_096;
         /// <summary>Same-block alarms remembered (so each is counted once) inside the window; past it, a new one is not raised.</summary>
         public const int MaxAlarms = 4_096;
@@ -90,11 +117,23 @@ namespace VerifiedXCore.Services
         private static readonly object ElectionLock = new();
         private static long _sameHashAlarms, _pairsFound, _submissions;
         private static readonly HashSet<string> AlarmsRaised = new(StringComparer.Ordinal);
-        private static readonly Dictionary<string, ElectionText> FirstElectionTexts = new(StringComparer.Ordinal);
-
-        private sealed record ElectionText(CasterMembershipRecord Record, string Signature, string Payload);
 
         private static ILiteCollection<WatchedPair>? Pairs() => DbContext.DB_Config?.GetCollection<WatchedPair>(Collection);
+
+        private static LiteDatabase? _electionsIndexedIn;
+
+        private static ILiteCollection<WatchedElection>? Elections()
+        {
+            var db = DbContext.DB_Config;
+            if (db == null) return null;
+            var elections = db.GetCollection<WatchedElection>(ElectionCollection);
+            if (!ReferenceEquals(_electionsIndexedIn, db))
+            {
+                elections.EnsureIndex(x => x.EffectiveFromHeight);
+                _electionsIndexedIn = db;
+            }
+            return elections;
+        }
 
         private static LiteDatabase? _textsIndexedIn;
 
@@ -257,8 +296,9 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// An election record this node judged up to its signatures (<see cref="VreeElection.ContentRefusal"/>), with
         /// <paramref name="verified"/>, the signatures that judgement verified over <paramref name="payload"/>, each an
-        /// elector's of <paramref name="epoch"/>, at most its ratifying count. Each is remembered as that elector's first text
-        /// for the epoch and rung; a later record with another text for one of them makes a pair. Nothing is verified here:
+        /// elector's of <paramref name="epoch"/>, at most its ratifying count. Each is kept on disk as that elector's first text
+        /// for the epoch and rung (at most <see cref="MaxElectionTexts"/>, until its window passes), so a later record with
+        /// another text for one of them makes a pair, after a restart too. Nothing is verified here:
         /// a record whose content is not the rung, or whose signatures do not verify, leaves nothing, and costs nothing more.
         /// Only records of the V2 election text, inside the window or announced ahead of it, are read.
         /// </summary>
@@ -266,6 +306,8 @@ namespace VerifiedXCore.Services
         {
             OwnKeyAlarm.SawElectionRecord(epoch, record, verified);
             if (!Watching || epoch == null || record == null || verified.Count == 0) return;
+            var elections = Elections();
+            if (elections == null) return;
             try
             {
                 if (!ElectionTextV2.AppliesTo(record) || string.IsNullOrWhiteSpace(record.EpochHash) || !InElectionWindow(record.EffectiveFromHeight)
@@ -278,26 +320,34 @@ namespace VerifiedXCore.Services
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
                     if (OwnKeyAlarm.IsOwn(sig.SignerAddress)) continue;   // never evidence against this node's own key: the own-key alarm instead
                     var key = SlashingEvidence.OffenceKey(sig.SignerAddress, SlashingEvidence.ElectionKind, epochHash, record.Rung);
-                    ElectionText? first;
+                    WatchedElection? first;
                     lock (ElectionLock)
                     {
-                        if (!FirstElectionTexts.TryGetValue(key, out first))
+                        first = elections.FindById(key);
+                        if (first == null)
                         {
-                            if (FirstElectionTexts.Count < MaxElectionTexts)
-                                FirstElectionTexts[key] = new ElectionText(bare, sig.Signature, payload);
+                            if (elections.Count() < MaxElectionTexts)
+                                elections.Insert(new WatchedElection
+                                {
+                                    Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
+                                    Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload,
+                                });
                             continue;
                         }
                     }
                     if (string.Equals(first.Payload, payload, StringComparison.Ordinal) || Held(key)) continue;
                     if (!Room(sig.SignerAddress) || ValidatorBond.Row(sig.SignerAddress) == null) continue;
+                    // The text is this node's copy of a peer's record, read back as any peer's text is: bounded.
+                    var firstRecord = BoundedJson.Parse(first.Record, BoundedJson.ValidatorApi).ToObject<CasterMembershipRecord>();
+                    if (firstRecord == null) continue;
                     var evidence = new JObject
                     {
                         ["Kind"] = SlashingEvidence.ElectionKind, ["Signer"] = sig.SignerAddress,
-                        ["A"] = new JObject { ["Record"] = JObject.FromObject(first.Record), ["Signature"] = first.Signature },
+                        ["A"] = new JObject { ["Record"] = JObject.FromObject(firstRecord), ["Signature"] = first.Signature },
                         ["B"] = new JObject { ["Record"] = JObject.FromObject(bare), ["Signature"] = sig.Signature },
                     };
                     Keep(key, sig.SignerAddress, SlashingEvidence.ElectionKind,
-                        Math.Min(first.Record.EffectiveFromHeight, record.EffectiveFromHeight), Math.Max(first.Record.EffectiveFromHeight, record.EffectiveFromHeight), evidence);
+                        Math.Min(first.EffectiveFromHeight, record.EffectiveFromHeight), Math.Max(first.EffectiveFromHeight, record.EffectiveFromHeight), evidence);
                 }
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reading election record {record.RecordHash}: {ex.Message}", "EvidenceWatcher.SawElectionRecord()"); }
@@ -432,9 +482,10 @@ namespace VerifiedXCore.Services
             if (texts != null)
                 lock (TextLock)
                     texts.DeleteMany(x => x.Height < floor);
-            lock (ElectionLock)
-                foreach (var key in FirstElectionTexts.Where(kv => kv.Value.Record.EffectiveFromHeight < floor).Select(kv => kv.Key).ToList())
-                    FirstElectionTexts.Remove(key);
+            var elections = Elections();
+            if (elections != null)
+                lock (ElectionLock)
+                    elections.DeleteMany(x => x.EffectiveFromHeight < floor);
             lock (AlarmsRaised)
                 AlarmsRaised.RemoveWhere(a => long.TryParse(a.Split('|')[0], out var h) && h < floor);
         }
@@ -534,14 +585,13 @@ namespace VerifiedXCore.Services
         /// <summary>Test seam: forgets what the watcher holds in memory (the disk store goes with its database).</summary>
         internal static void ForgetForTests()
         {
-            lock (ElectionLock) FirstElectionTexts.Clear();
             lock (AlarmsRaised) AlarmsRaised.Clear();
             Interlocked.Exchange(ref _sameHashAlarms, 0);
             Interlocked.Exchange(ref _pairsFound, 0);
             Interlocked.Exchange(ref _submissions, 0);
         }
 
-        /// <summary>Test seam: how many first election texts are remembered.</summary>
-        internal static int ElectionTextsHeldForTests() { lock (ElectionLock) return FirstElectionTexts.Count; }
+        /// <summary>Test seam: how many first election texts are kept on disk.</summary>
+        internal static int ElectionTextsHeldForTests() { lock (ElectionLock) return Elections()?.Count() ?? 0; }
     }
 }

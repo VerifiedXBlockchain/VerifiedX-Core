@@ -510,7 +510,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The signatures: distinct members of the stored signer set of the report's epoch (the current epoch or the one
-        /// before it), every one valid over the report hash, and at least two thirds of the set.
+        /// before it), every one valid over the report hash, and at least two thirds of the set. From SlashBurnHeight a member
+        /// slashed by a block below <paramref name="vfxHeight"/> (as of the block's parent) counts for nothing, while the two
+        /// thirds stay those of the whole stored set: a slash never lowers the count a report needs.
         /// </summary>
         public static string? CheckSignatures(BtcReport report, string reportHash, long vfxHeight, LiteDatabase? db = null)
         {
@@ -534,7 +536,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!SignatureService.VerifySignature(s.ValidatorAddress, message, s.Signature)) return $"the signature of {s.ValidatorAddress} is not valid";
             }
             var required = BtcAttestRules.RequiredSignatures(set.Addresses.Count);
-            return seen.Count >= required ? null : $"{seen.Count} signature(s); {required} of {set.Addresses.Count} are required";
+            var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(seen, vfxHeight, db);
+            var counted = seen.Count - slashed.Count;
+            if (counted >= required) return null;
+            return slashed.Count == 0
+                ? $"{seen.Count} signature(s); {required} of {set.Addresses.Count} are required"
+                : $"{counted} signature(s) count, and {slashed.Count} more from slashed signers count for nothing; {required} of {set.Addresses.Count} are required";
         }
     }
 }

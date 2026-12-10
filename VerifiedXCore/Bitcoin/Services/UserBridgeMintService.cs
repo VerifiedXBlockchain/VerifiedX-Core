@@ -283,7 +283,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Waits (bounded) until the lock's block is deep enough that validators will sign for it.</summary>
         private static async Task WaitPastReorgWindow(string? lockId)
         {
-            var limit = DateTime.UtcNow.AddSeconds((BaseBridgeAttestationService.MintAttestationDepth + 5) * Math.Max(1, Globals.BlockTime / 1000) + 60);
+            // From the finality enforce height the validators attest a lock only once its block is final, which takes longer.
+            var waitSeconds = (BaseBridgeAttestationService.MintAttestationDepth + 5) * Math.Max(1, Globals.BlockTime / 1000) + 60;
+            if ((Globals.LastBlock?.Height ?? 0) + 1 >= Globals.FinalityEnforceHeight) waitSeconds = Math.Max(waitSeconds, VerifiedXCore.Services.Finality.WaitSeconds);
+            var limit = DateTime.UtcNow.AddSeconds(waitSeconds);
             while (DateTime.UtcNow < limit)
             {
                 var row = string.IsNullOrEmpty(lockId) ? null : VBTCBridgeLockState.GetByLockId(lockId);

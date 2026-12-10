@@ -135,7 +135,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Why an attestation transaction mined at <paramref name="height"/> is refused, or null: from the roles height, a burn
         /// not yet attested, of a known kind, named at the epoch of P in force for the block, signed by at least ceil(2N/3)
-        /// distinct seats of that P, every signature valid. The same answer on every node at a height.
+        /// distinct seats of that P, every signature valid. From Globals.SlashBurnHeight a seat slashed before the block
+        /// counts for nothing (its signature is not read) and N stays P's. The same answer on every node at a height.
         /// </summary>
         public static string? Refusal(Parsed? a, long height, LiteDatabase? db = null)
         {
@@ -156,16 +157,21 @@ namespace VerifiedXCore.Bitcoin.Services
             if (a.Epoch != set.ChangePointHeight) return $"The attestation is by the seats of change point {a.Epoch}; the seats in force are those of {set.ChangePointHeight}.";
             if (a.Signatures.Count > set.Members.Count) return "The attestation carries more signatures than there are seats.";
             var members = new HashSet<string>(set.Members, StringComparer.Ordinal);
+            // From the burn height a seat slashed before this block signs for nothing, and the seats needed stay those of P.
+            var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(members, height, db);
             var seen = new HashSet<string>(StringComparer.Ordinal);
+            var counted = 0;
             var message = Message(c, a.Epoch);
             foreach (var s in a.Signatures)
             {
                 if (!members.Contains(s.Signer)) return $"{s.Signer} is not a seat of change point {a.Epoch}.";
                 if (!seen.Add(s.Signer)) return $"{s.Signer} signs the attestation twice.";
+                if (slashed.Contains(s.Signer)) continue;
                 if (!VerifiedXCore.Services.SignatureService.VerifySignature(s.Signer, message, s.Signature)) return $"{s.Signer}'s signature is not over this burn.";
+                counted++;
             }
             var need = Need(set.Members.Count);
-            return seen.Count < need ? $"The burn is attested by {seen.Count} seats; it needs {need} of {set.Members.Count}." : null;
+            return counted < need ? $"The burn is attested by {counted} seats{(slashed.Count > 0 ? " that are not slashed" : "")}; it needs {need} of {set.Members.Count}." : null;
         }
 
         /// <summary>Block application: the attestation is recorded, once per burn and kind.</summary>
@@ -388,8 +394,10 @@ namespace VerifiedXCore.Bitcoin.Services
             var epoch = set.ChangePointHeight;
             var message = Message(c, epoch);
             var signed = new ConcurrentDictionary<string, SeatSignature>(StringComparer.Ordinal);
+            // A seat slashed before the next block signs for nothing there (Refusal): it is not asked.
+            var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(set.Members, next);
             using var asking = new SemaphoreSlim(32, 32);
-            await Task.WhenAll(set.Members.Select(async seat =>
+            await Task.WhenAll(set.Members.Where(seat => !slashed.Contains(seat)).Select(async seat =>
             {
                 await asking.WaitAsync();
                 try

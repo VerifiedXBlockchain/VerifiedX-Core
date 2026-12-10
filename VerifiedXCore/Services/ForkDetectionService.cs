@@ -245,6 +245,12 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static string? CrossingRefusalAt(long divergenceHeight, long tipHeight, Block? remote)
         {
+            // From the finality enforce height a branch that parts from this one at or below its last final checkpoint loses
+            // before anything else is compared: taking it would undo a final block (Finality.RollbackRefusal; a release's
+            // pinned checkpoint is the one way past). Another branch's own finality is a peer's claim this node cannot
+            // check without its votes, so only this node's final checkpoint decides here.
+            if (Finality.RollbackRefusal(divergenceHeight - 1) is { } belowFinal)
+                return belowFinal;
             var chain = MembershipChain.ChainAt(tipHeight + 1);
             if (chain == null || chain.Count == 0)
                 return VreeElection.CrossingRefusal(CasterMembershipStore.GetCurrent(), divergenceHeight, tipHeight, remote, CasterMembershipStore.GetBySeq);

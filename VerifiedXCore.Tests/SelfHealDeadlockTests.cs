@@ -70,7 +70,8 @@ namespace VerifiedXCore.Tests
         {
             var prev = Rec(14, 1000, "p", "Promotion", CasterDiscoveryService.MaxCasters - 1);
             var atCap = Rec(15, 1001, prev.RecordHash, "Promotion", CasterDiscoveryService.MaxCasters);
-            CasterMembershipStore.ValidateSuccessor(prev, atCap, out var reason);
+            // The records before prev are this test's (none), not whatever the node's record store holds when the test runs.
+            CasterMembershipStore.ValidateSuccessor(prev, atCap, out var reason, bySeq: _ => null);
             Assert.DoesNotContain("exceeds pool cap", reason); // fails later on signatures, never on the cap
         }
 

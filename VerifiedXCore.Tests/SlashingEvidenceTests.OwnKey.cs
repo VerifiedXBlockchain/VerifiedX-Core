@@ -29,7 +29,7 @@ namespace VerifiedXCore.Tests
     public partial class SlashingEvidenceTests
     {
         /// <summary>This node signs with <paramref name="key"/>, its record on the config database as production keeps it, empty.</summary>
-        private static void SignAs(V key)
+        private static void SignOwnKeyAs(V key)
         {
             AccountData.GetAccounts().InsertSafe(new Account { Address = key.Address, PublicKey = key.Pub, PrivateKey = key.Key.secret.ToString("x"), IsValidating = true });
             Globals.ValidatorAddress = key.Address;
@@ -64,7 +64,7 @@ namespace VerifiedXCore.Tests
                 await StartTheChain(3);
                 await Advance(3);
                 var (own, other) = (_members[0], _members[1]);
-                SignAs(own);
+                SignOwnKeyAs(own);
 
                 // The record holds it: the node signs the next block, the store keeps its text, the block's certificate carries it.
                 var block = Next();
@@ -147,7 +147,7 @@ namespace VerifiedXCore.Tests
                 await StartTheChain(3);
                 await Advance(3);
                 var own = _members[0];
-                SignAs(own);
+                SignOwnKeyAs(own);
                 realTip = Globals.LastBlock;
 
                 // Replayed when the tip is far past it: below the record's range.
@@ -201,7 +201,7 @@ namespace VerifiedXCore.Tests
                 var own = Signers[1];
                 var (epoch, prev) = Electorate(effective);
                 Assert.Contains(own.Address, epoch.Electors.Keys);
-                SignAs(own);
+                SignOwnKeyAs(own);
                 var a = epoch.Build(prev, 0, effective);
                 var b = epoch.Build(prev, 0, effective + 1);
 
@@ -260,7 +260,7 @@ namespace VerifiedXCore.Tests
                 await StartTheChain(3);
                 await Advance(3);
                 var own = _members[0];
-                SignAs(own);
+                SignOwnKeyAs(own);
                 Globals.SigningRecordBlocks = 20;
                 WipedRecord();
                 Globals.IsChainSynced = true;
@@ -323,7 +323,7 @@ namespace VerifiedXCore.Tests
                 await StartTheChain(3);
                 await Advance(3);
                 var own = _members[0];
-                SignAs(own);
+                SignOwnKeyAs(own);
                 Globals.SigningRecordBlocks = 20;
                 WipedRecord();
                 SigningRecord.DurableForTests = () => { flushes++; return true; };
@@ -371,7 +371,7 @@ namespace VerifiedXCore.Tests
                 await StartTheChain(3);
                 await Advance(3);
                 var own = _members[0];
-                SignAs(own);
+                SignOwnKeyAs(own);
                 realTip = Globals.LastBlock;
                 v2 = Globals.SlashableMessageV2Height;
                 SigningRecord.DurableForTests = () => true;
@@ -512,7 +512,7 @@ namespace VerifiedXCore.Tests
                 await StartTheChain(3);
                 await Advance(3);
                 var own = _members[0];
-                SignAs(own);
+                SignOwnKeyAs(own);
                 Startup.APIEnabled = true;
                 Globals.APIToken = null;
                 const string route = "/api/V1/AcknowledgeOwnKeyAlarm";
