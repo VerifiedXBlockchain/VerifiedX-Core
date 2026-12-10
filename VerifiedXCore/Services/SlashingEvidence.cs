@@ -30,6 +30,25 @@ namespace VerifiedXCore.Services
     }
 
     /// <summary>
+    /// A fast rollback is removing the evidence rows recorded above <see cref="TargetHeight"/> (<see cref="SlashingEvidence.UndoAbove"/>):
+    /// written in the same write as the removal and deleted once the blocks above the target are gone, so a node that stops in
+    /// between finds at its next start the rows the blocks it still holds recorded (<see cref="SlashingEvidence.RollbackPending"/>).
+    /// Local to this node: no snapshot carries it and no state hash reads it.
+    /// </summary>
+    public sealed class EvidenceRollbackPending
+    {
+        [BsonId] public int Id { get; set; } = 1;
+        public long TargetHeight { get; set; }
+        /// <summary>The tip the rollback started from, and its hash: while that block is still stored, the blocks above the target are.</summary>
+        public long TipHeight { get; set; }
+        public string TipHash { get; set; } = "";
+        /// <summary>Each block the rollback was removing, by height, with its hash: only a block still stored with its own hash is one of them.</summary>
+        public Dictionary<long, string> BlockHashes { get; set; } = new();
+        /// <summary>The rows removed, as they were.</summary>
+        public List<ValidatorEvidenceRow> Rows { get; set; } = new();
+    }
+
+    /// <summary>
     /// Evidence that one validator key signed two conflicting messages (trust model of 3 December 2026, TM-S3): two V2 block
     /// attestations at one height of different blocks that are not a released re-sign, or two V2 election texts for one
     /// epoch and rung. From <see cref="Globals.EvidenceRecordHeight"/> any account may send it, with no fee and nothing paid
@@ -41,6 +60,8 @@ namespace VerifiedXCore.Services
     public static class SlashingEvidence
     {
         public const string Collection = "validator_evidence";
+        /// <summary>The one <see cref="EvidenceRollbackPending"/> row, while a fast rollback has removed rows and not yet its blocks.</summary>
+        public const string RollbackPendingCollection = "evidence_rollback_pending";
         public const string AttestationKind = "Attestation";
         public const string ElectionKind = "Election";
         /// <summary>
@@ -58,6 +79,7 @@ namespace VerifiedXCore.Services
 
         private static LiteDatabase Db => DbContext.DB_BtcAttest;
         private static ILiteCollection<ValidatorEvidenceRow> Rows(LiteDatabase? db) => (db ?? Db).GetCollection<ValidatorEvidenceRow>(Collection);
+        private static ILiteCollection<EvidenceRollbackPending> RollbackPendingRows(LiteDatabase? db) => (db ?? Db).GetCollection<EvidenceRollbackPending>(RollbackPendingCollection);
 
         public static bool Active(long height) => height >= Globals.EvidenceRecordHeight;
 
@@ -521,37 +543,61 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Rollback: removes the evidence rows written above <paramref name="vfxHeight"/>, all in one write, and returns them
-        /// as they were, for <see cref="PutBack"/> when the rollback does not complete. Only for rows
-        /// <see cref="WhyNotUndoableAbove"/> passes.
+        /// Rollback: removes the evidence rows written above <paramref name="vfxHeight"/> and records them, with the target
+        /// and the rollback's <paramref name="tip"/> (the stored tip when null), in the <see cref="EvidenceRollbackPending"/>
+        /// row, all in one write; returns them as they were, for <see cref="PutBack"/> when the rollback does not complete.
+        /// With no row to remove nothing is written. Only for rows <see cref="WhyNotUndoableAbove"/> passes.
         /// </summary>
-        public static List<ValidatorEvidenceRow> UndoAbove(long vfxHeight, LiteDatabase? db = null)
+        public static List<ValidatorEvidenceRow> UndoAbove(long vfxHeight, LiteDatabase? db = null, Block? tip = null, IReadOnlyList<Block>? removing = null)
         {
             var d = db ?? Db;
             if (d == null) return new List<ValidatorEvidenceRow>();
             if (WhyNotUndoableAbove(vfxHeight, d) is { } why) throw new InvalidOperationException(why);
             var rows = Rows(d).Find(x => x.LastModifiedHeight > vfxHeight).ToList();
             if (rows.Count == 0) return rows;
-            WriteTogether(d, rows.Select(r => (Action)(() =>
+            tip ??= Globals.LastBlock;
+            var pending = new EvidenceRollbackPending { TargetHeight = vfxHeight, TipHeight = tip?.Height ?? vfxHeight, TipHash = tip?.Hash ?? "", Rows = rows.ToList() };
+            foreach (var b in removing ?? (tip != null ? new[] { tip } : Array.Empty<Block>()))
+                if (b != null && b.Height > vfxHeight) pending.BlockHashes[b.Height] = b.Hash;
+            var writes = rows.Select(r => (Action)(() =>
             {
                 if (!Rows(d).Delete(r.Key)) throw new InvalidOperationException($"the evidence row {r.Key} was not removed");
-            })).ToList());
+            })).ToList();
+            writes.Add(() => RollbackPendingRows(d).Upsert(pending));
+            WriteTogether(d, writes);
             return rows;
         }
 
         /// <summary>
         /// A rollback that removed <paramref name="rows"/> (<see cref="UndoAbove"/>) and then did not complete left the blocks
-        /// that recorded them in place: the rows go back, field for field, all in one write. Throws when they cannot.
+        /// that recorded them in place: the rows go back, field for field, and the <see cref="EvidenceRollbackPending"/> row is
+        /// deleted, all in one write. Throws when they cannot.
         /// </summary>
         public static void PutBack(IReadOnlyList<ValidatorEvidenceRow> rows, LiteDatabase? db = null)
         {
             var d = db ?? Db;
             if (d == null || rows.Count == 0) return;
-            WriteTogether(d, rows.Select(r => (Action)(() =>
+            var writes = rows.Select(r => (Action)(() =>
             {
                 Rows(d).Insert(r);
                 if (Row(r.Key, d) == null) throw new NodeStateFaultException($"the evidence row {r.Key} was not put back");
-            })).ToList());
+            })).ToList();
+            writes.Add(() => RollbackPendingRows(d).Delete(1));
+            WriteTogether(d, writes);
+        }
+
+        /// <summary>The rows a fast rollback removed and whose blocks it has not yet removed (<see cref="EvidenceRollbackPending"/>), or null.</summary>
+        public static EvidenceRollbackPending? RollbackPending(LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            return d == null ? null : RollbackPendingRows(d).FindById(1);
+        }
+
+        /// <summary>The fast rollback completed, or its rows were put back or replaced by a restore: the pending row goes.</summary>
+        public static void ClearRollbackPending(LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            if (d != null) RollbackPendingRows(d).Delete(1);
         }
 
         // ── The mempool (node-local: what a block may hold is judged by Check alone) ──────────────────────────────────

@@ -174,6 +174,9 @@ namespace VerifiedXCore
 
             app.UseRouting();
 
+            // An action marked [OperatorRoute] answers the operator at the machine only, before its body is read.
+            OperatorRoutes.UseOperatorRoutes(app);
+
             // Runs after UseRouting so the password-window exemption can check which action was selected.
             app.Use((context, func) =>
             {

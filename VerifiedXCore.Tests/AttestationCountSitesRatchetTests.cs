@@ -60,6 +60,7 @@ namespace VerifiedXCore.Tests
             ("Services/HeldClaimResolver.cs", "VerifySignature(", 1, "SignedBy below the V2 height; CountV2 above it"),
             ("Services/SlashingEvidence.cs", "VerifySignature(", 4, "evidence: each of its two messages against the signer it names (an attestation pair, an election pair), not a certificate count"),
             ("Services/EvidenceWatcher.cs", "VerifySignature(", 1, "the evidence watcher: a text against the signer it names before it or a pair is kept, not a certificate count"),
+            ("Services/ReleaseProof.cs", "VerifySignature(", 1, "IsAgainst: a release proof's witness, another member's signed text at the height read against a given-up block; it counts no entry of a certificate"),
             ("Services/BlockStaging.cs", "VerifySignature(", 1, "the producer's block signature"),
             ("Services/VreeService.cs", "VerifySignature(", 2, "electors' and validators' answers, not attestations"),
         };

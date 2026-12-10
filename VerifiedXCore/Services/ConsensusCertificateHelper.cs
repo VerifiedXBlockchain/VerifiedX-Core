@@ -219,7 +219,7 @@ namespace VerifiedXCore.Services
                 Timestamp = TimeUtil.GetTime(),
                 Text = stored?.Text,
                 Proof = stored?.Proof
-            }, out _);
+            }, out _, ConsensusCertificateVerifier.ProofCountsFor(block));
 
             var submit = new SubmitAttestationRequest
             {
