@@ -133,11 +133,57 @@ namespace VerifiedXCore.Services
             var tip = Globals.LastBlock?.Height ?? 0;
             if (tip + 1 < Globals.FinalityEnforceHeight) return null;
             var final = LastFinal(db);
-            if (final == null) return null;
-            var finalHeight = FinalityVote.HeightOf(final.Epoch);
+            if (final != null) NoteFinal(FinalityVote.HeightOf(final.Epoch), final.Hash);
+            // The highest final checkpoint this node has accepted, not only the state's: a snapshot from before the votes
+            // that finalized a checkpoint would otherwise make it forgotten, and a later rollback could remove it.
+            var finalHeight = Math.Max(final == null ? -1 : FinalityVote.HeightOf(final.Epoch), AcceptedFinalHeight());
+            if (finalHeight < 0) return null;
             if (targetHeight >= finalHeight) return null;
             if (PinOrders(targetHeight)) return null;
             return $"block {finalHeight} is final: nothing is rolled back below it (asked to keep blocks up to {targetHeight})";
+        }
+
+        /// <summary>This node's mark of the highest final checkpoint it accepted (its config database: outside the state a restore replaces).</summary>
+        public sealed class AcceptedFinalRow
+        {
+            public int Id { get; set; } = 1;
+            /// <summary>The chain's name at the checkpoint when it was accepted: a mark from another chain epoch (a chain reset) does not count.</summary>
+            public string ChainId { get; set; } = "";
+            public long Height { get; set; }
+            public string Hash { get; set; } = "";
+        }
+
+        private const string AcceptedFinalCollection = "rsrv_finality_accepted";
+        private static readonly object AcceptedLock = new();
+
+        /// <summary>Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.</summary>
+        internal static void NoteFinal(long height, string hash)
+        {
+            try
+            {
+                var col = DbContext.DB_Config?.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection);
+                if (col == null) return;
+                var chainId = ConsensusMessageFormatter.ChainIdAt(height);
+                lock (AcceptedLock)
+                {
+                    var row = col.FindById(1);
+                    if (row != null && row.ChainId == chainId && row.Height >= height) return;
+                    col.Upsert(new AcceptedFinalRow { ChainId = chainId, Height = height, Hash = hash ?? "" });
+                }
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint could not be noted: {ex.Message}", "Finality.NoteFinal"); }
+        }
+
+        /// <summary>The height of the highest final checkpoint this node accepted on this chain, or -1.</summary>
+        internal static long AcceptedFinalHeight()
+        {
+            try
+            {
+                var row = DbContext.DB_Config?.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection).FindById(1);
+                if (row == null || row.Height <= 0) return -1;
+                return row.ChainId == ConsensusMessageFormatter.ChainIdAt(row.Height) ? row.Height : -1;
+            }
+            catch { return -1; }
         }
 
         /// <summary>Whether a pinned checkpoint above <paramref name="targetHeight"/> names another block than this node holds there.</summary>
@@ -298,6 +344,7 @@ namespace VerifiedXCore.Services
                 sourceRow.FinalAtHeight = height;
                 sourceRow.LastModifiedHeight = StateWriteContext.StampHeight;
                 Checkpoints(db).Upsert(sourceRow);
+                if (db == null) NoteFinal(FinalityVote.HeightOf(sourceRow.Epoch), sourceRow.Hash);
             }
         }
 
