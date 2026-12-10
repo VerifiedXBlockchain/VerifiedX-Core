@@ -286,6 +286,22 @@ namespace VerifiedXCore.Tests
                 var told = Assert.Single(events, e => e.Kind == SeatNotices.KeyHeldPastExit);
                 Assert.Equal((5_000 + 150_000L, "bc1qbb", 5_000L), (told.Height, told.Address, told.At));
 
+                // The block is committed (the feed keeps the step it reached); then the key's coin is swept and the key
+                // replaced: the notice stays on the feed for a reader who had not read it yet.
+                SeatNotices.AfterCommit(Globals.LastBlock.Height);
+                BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = "t1:0", SmartContractUID = "v1", ValueSats = 77_000, Status = VaultCoinStatus.Spent, ScriptHex = "bb", CreatedInHeight = 1 },
+                    BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindById("t1:0"));
+                var bb = BtcAttestStore.ScriptRow("bb")!;
+                bb.RetiredAtVfxHeight = 155_001;
+                BtcAttestStore.SaveScript(bb);
+                Globals.LastBlock = new Block { Height = 5_000 + 150_010, Hash = $"fig-{Guid.NewGuid():N}" };
+                Assert.Empty(JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!["KeysHeldPastExit"]!);
+                Assert.Single(SeatNotices.Events(5_000 + 150_000 - 1, Globals.LastBlock.Height), e => e.Kind == SeatNotices.KeyHeldPastExit);
+                bb.RetiredAtVfxHeight = 0;                                   // back to the unswept key for the publish step
+                BtcAttestStore.SaveScript(bb);
+                BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = "t1:0", SmartContractUID = "v1", ValueSats = 77_000, Status = VaultCoinStatus.Unspent, ScriptHex = "bb", CreatedInHeight = 1 },
+                    BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindById("t1:0"));
+
                 Globals.LastBlock = new Block { Height = 5_000 + 204_000, Hash = $"fig-{Guid.NewGuid():N}" };
                 var later = JObject.Parse(await new VBTCController().GetSecurityFigures())["Figures"]!;
                 Assert.True(Assert.Single(later["KeysHeldPastExit"]!)["Published"]!.Value<bool>());

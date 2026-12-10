@@ -82,6 +82,7 @@ namespace VerifiedXCore.Services
                 if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address, seat.QueuedAtHeight));
                 if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address, seat.EnteredAtHeight));
             }
+            events.AddRange(ReachedKeyNotices());
             foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(tip, db))
             {
                 events.Add(new SeatEvent(key.HolderExitHeight + VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks, KeyHeldPastExit, key.DepositAddress, key.HolderExitHeight));
@@ -212,10 +213,14 @@ namespace VerifiedXCore.Services
                     }
                     // From Globals.UnsweptResponseHeight: a key a departed holder still has a share of, told on the block 150,000
                     // after the exit and again at 204,000, when it is published. The keys are read only on such a block.
-                    if (tell && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(height, db))
+                    // Each step reached is kept (ReachedKeyNotices), so the feed still gives it once the key is swept.
+                    if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyMayReachAStepAt(height, db))
                         foreach (var key in VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit(height, db))
                         {
                             var since = height - key.HolderExitHeight;
+                            if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks) KeepReached(new SeatEvent(height, KeyHeldPastExit, key.DepositAddress, key.HolderExitHeight));
+                            else if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks) KeepReached(new SeatEvent(height, KeyPublished, key.DepositAddress, key.HolderExitHeight));
+                            if (!tell) continue;
                             if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptResponseBlocks)
                                 lines.Add($"[SEATS] ALARM: vault {key.SmartContractUID}'s key {key.DepositAddress} (generation {key.Generation}) is not swept {since} blocks after its holder {key.Holder} left; it holds {key.BitcoinSats} sats. Its re-key goes first; deposits to the vault are not offered.");
                             else if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks)
@@ -232,6 +237,33 @@ namespace VerifiedXCore.Services
                 VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices at block {height}: {ex.Message}", "SeatNotices.AfterCommit()");
             }
             return lines;
+        }
+
+        /// <summary>A key step this node saw reached (node-local, display only): kept so a later sweep does not take it off the feed.</summary>
+        public sealed class ReachedKeyNotice
+        {
+            [BsonId] public string Id { get; set; } = "";
+            public long Height { get; set; }
+            public string Kind { get; set; } = "";
+            public string Address { get; set; } = "";
+            public long At { get; set; }
+        }
+
+        private const string ReachedCollection = "rsrv_seat_key_notices";
+
+        private static ILiteCollection<ReachedKeyNotice>? Reached() => DbContext.DB_Settings?.GetCollection<ReachedKeyNotice>(ReachedCollection);
+
+        private static void KeepReached(SeatEvent e)
+        {
+            try { Reached()?.Upsert(new ReachedKeyNotice { Id = $"{e.Kind}|{e.Address}|{e.At}", Height = e.Height, Kind = e.Kind, Address = e.Address, At = e.At }); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices: keeping a key notice: {ex.Message}", "SeatNotices.KeepReached()"); }
+        }
+
+        /// <summary>The key steps this node saw reached, as feed events.</summary>
+        private static IEnumerable<SeatEvent> ReachedKeyNotices()
+        {
+            try { return Reached()?.FindAll().Select(r => new SeatEvent(r.Height, r.Kind, r.Address, r.At)).ToList() ?? new List<SeatEvent>(); }
+            catch { return new List<SeatEvent>(); }
         }
 
         /// <summary>What the bond and seat rows say now, by address.</summary>
