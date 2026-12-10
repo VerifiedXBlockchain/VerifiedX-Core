@@ -535,13 +535,21 @@ namespace VerifiedXCore.Services
         // ── Fills from the draw (Globals.DrawnCommitteeHeight) ──────────────────────────────────────
 
         /// <summary>
-        /// The records of a drawn term up to <paramref name="prev"/>, oldest first: the one that started it (or the oldest
-        /// held) and every change since.
+        /// The records of a drawn term up to <paramref name="prev"/>, oldest first: the record in force when the term began
+        /// (for the first term from the gate, the one in force at the gate, so no change from before it counts against the
+        /// term) and every change since. Null when the history cannot be read whole: records advance a height each, so a
+        /// term holds at most a change point's worth, and a longer or broken walk is refused rather than cut short.
         /// </summary>
-        private static List<CasterMembershipRecord> TermRecords(CasterMembershipRecord term, CasterMembershipRecord prev, Func<long, CasterMembershipRecord?> bySeq)
+        private static List<CasterMembershipRecord>? TermRecords(CasterMembershipRecord term, CasterMembershipRecord prev, Func<long, CasterMembershipRecord?> bySeq)
         {
             var list = new List<CasterMembershipRecord>();
-            for (var r = prev; r != null && r.RecordSeq >= term.RecordSeq && list.Count < 4_096; r = bySeq(r.RecordSeq - 1)) list.Add(r);
+            var cap = Math.Max(1L, Globals.SeatChangePointBlocks) + 2;
+            for (var r = prev; ; r = bySeq(r.RecordSeq - 1))
+            {
+                if (r == null || list.Count > cap) return null;
+                list.Add(r);
+                if (r.EffectiveFromHeight <= term.EffectiveFromHeight || r.RecordSeq <= term.RecordSeq) break;
+            }
             list.Reverse();
             return list;
         }
@@ -568,7 +576,7 @@ namespace VerifiedXCore.Services
         {
             if (TermOf(prev, bySeq) is not { ChangeType: DrawnTermChangeType } term) return null;
             var records = TermRecords(term, prev, bySeq);
-            if (records.Count == 0 || FillOrder(term, records[0]) is not { } order) return null;
+            if (records == null || records.Count == 0 || FillOrder(term, records[0]) is not { } order) return null;
             var sat = records.SelectMany(r => r.Casters ?? new List<CasterInfo>()).Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
             return order.FirstOrDefault(a => !sat.Contains(a));
         }
@@ -596,6 +604,7 @@ namespace VerifiedXCore.Services
             var removed = before.Except(after).Count();
             if (removed == 0) return null;
             var records = TermRecords(term, prev, bySeq);
+            if (records == null) return "this term's membership history cannot be read whole here";
             var taken = 0;
             for (var i = 1; i < records.Count; i++)
                 taken += records[i - 1].Casters.Select(c => c.Address).Except(records[i].Casters.Select(c => c.Address)).Count();
