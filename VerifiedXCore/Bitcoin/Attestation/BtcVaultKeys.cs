@@ -140,7 +140,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static int SpareBeforeRekey(int holders, int minSigners) => Math.Max(1, (holders - minSigners + 1) / 2);
 
-        /// <summary>A holder that counts: an active validator now, its stake bonded and no exit sent.</summary>
+        /// <summary>
+        /// A holder that counts: an active validator now, its stake bonded and no exit sent. A bond slashed by a block below the
+        /// height holds nothing (ValidatorBond.Holds), so from the block after a slash the share counts as gone.
+        /// </summary>
         private static bool IsHealthy(string address, HashSet<string> active, long height, LiteDatabase? db)
         {
             if (!active.Contains(address)) return false;
@@ -231,8 +234,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// When a public vault's key is due from Globals.SeatRolesHeight (trust model of 3 December 2026, section 5.3): judged
         /// against the seats, by how much more it can lose.
         /// <list type="bullet">
-        /// <item><b>Gone:</b> holders that are not seats in force (past their exit point, suspended or ejected), and seats among
-        /// them with no sign of life for <see cref="Globals.SeatWatchBlocks"/>.</item>
+        /// <item><b>Gone:</b> holders that are not seats in force (past their exit point, suspended or ejected), seats among
+        /// them with no sign of life for <see cref="Globals.SeatWatchBlocks"/>, and from Globals.SlashBurnHeight seats slashed by
+        /// a block below the height (gone from the block after the slash, before the change point that ejects them).</item>
         /// <item><b>Theft room:</b> the threshold, less one, less gone, less the dishonest bound b of P (the largest whole number
         /// below N/3) or the holders not gone if fewer. <b>Signing room:</b> the holders not gone, less N/3 rounded down, less the
         /// threshold.</item>
@@ -251,17 +255,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             private readonly long _height;
             private readonly HashSet<string> _seats;
-            private readonly HashSet<string> _silent;
+            /// <summary>Seats in force whose share no longer counts: silent past the watch, or slashed.</summary>
+            private readonly HashSet<string> _goneSeats;
             public int N => _seats.Count;
             public int B => N <= 0 ? 0 : (N - 1) / 3;
             public int F => N / 3;
             public int Spare { get; }
 
-            private SeatRooms(long height, HashSet<string> seats, HashSet<string> silent)
+            private SeatRooms(long height, HashSet<string> seats, HashSet<string> goneSeats)
             {
                 _height = height;
                 _seats = seats;
-                _silent = silent;
+                _goneSeats = goneSeats;
                 var points = Globals.SeatChangePointBlocks <= 0 ? 1 : (int)Math.Max(1, (Globals.RekeyBudgetBlocks + Globals.SeatChangePointBlocks - 1) / Globals.SeatChangePointBlocks);
                 var leaves = VerifiedXCore.Services.ValidatorSeats.LeavesAt(N) * points;
                 var joins = VerifiedXCore.Services.ValidatorSeats.JoinsAt(N) * points;
@@ -279,13 +284,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var set = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(height, db);
                 if (set == null || set.Members.Count < RoomsFloorSeats) return null;
                 var seats = new HashSet<string>(set.Members, StringComparer.Ordinal);
-                var silent = new HashSet<string>((db ?? BtcAttestStore.Db).GetCollection<VerifiedXCore.Services.ValidatorSeatRow>(VerifiedXCore.Services.ValidatorSeats.Collection).FindAll()
+                var goneSeats = new HashSet<string>((db ?? BtcAttestStore.Db).GetCollection<VerifiedXCore.Services.ValidatorSeatRow>(VerifiedXCore.Services.ValidatorSeats.Collection).FindAll()
                     .Where(r => seats.Contains(r.Address) && height - r.LastSignOfLifeHeight > Globals.SeatWatchBlocks)
                     .Select(r => r.Address), StringComparer.Ordinal);
-                return new SeatRooms(height, seats, silent);
+                // From Globals.SlashBurnHeight a seat slashed by a block below the height is gone too, before the change point
+                // that ejects it: its share no longer counts. N, b, f and the spare stay those of the set in force until then.
+                goneSeats.UnionWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(seats, height, db));
+                return new SeatRooms(height, seats, goneSeats);
             }
 
-            public int Gone(IEnumerable<string> holders) => holders.Count(h => !_seats.Contains(h) || _silent.Contains(h));
+            public int Gone(IEnumerable<string> holders) => holders.Count(h => !_seats.Contains(h) || _goneSeats.Contains(h));
 
             public int TheftRoom(List<string> holders, int threshold)
             {
