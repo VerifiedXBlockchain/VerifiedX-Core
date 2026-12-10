@@ -319,7 +319,7 @@ namespace VerifiedXCore.Services
             if (_mySignatures.TryGetValue($"{self}|{record.RecordHash}", out var known))
                 return new VreeSignatureAnswer { SignerAddress = self, Signature = known, RecordHash = record.RecordHash };
 
-            var firstSignableTip = view.IsRotation ? view.LapseHeight : view.TipHeight;
+            var firstSignableTip = view.IsRotation ? (view.OpensAt > 0 ? view.OpensAt : view.LapseHeight) : view.TipHeight;
             if (!CasterMembershipStore.TryMarkElectionSigned(view.Epoch.EpochHash, rung, record.RecordHash, view.TipHeight, record.EffectiveFromHeight, firstSignableTip))
                 return new VreeSignatureAnswer
                 {

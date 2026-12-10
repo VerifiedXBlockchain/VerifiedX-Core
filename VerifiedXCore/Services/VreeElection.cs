@@ -30,6 +30,11 @@ namespace VerifiedXCore.Services
         public const string EmergencyElectionChangeType = "EmergencyElection";
         public const string ScheduledRotationChangeType = "ScheduledRotation";
         public const string MaintenanceHoldChangeType = "MaintenanceHold";
+        /// <summary>
+        /// Not a record: the term every committee serves from Globals.DrawnCommitteeHeight (<see cref="TermOf"/>), ending at
+        /// the next seat change point, which the rotation drawn from the seats with the term's seed (CommitteeSeed) ends.
+        /// </summary>
+        public const string DrawnTermChangeType = "DrawnTerm";
         public const int SchemeVersionV1 = 1;
         /// <summary>A later rung keeps the members of the one before and replaces only those found unreachable (<see cref="Composition"/>).</summary>
         public const int SchemeVersionV2 = 2;
@@ -463,6 +468,22 @@ namespace VerifiedXCore.Services
         /// <summary>E': the rotation ending the term <paramref name="term"/> started, replacing the committee of <paramref name="current"/>.</summary>
         public static ElectionEpoch? EpochForRotation(CasterMembershipRecord term, CasterMembershipRecord current)
         {
+            if (term.ChangeType == DrawnTermChangeType)
+            {
+                // A drawn term: the next committee is drawn from the seats in force at the term's end, with the seed fixed
+                // from a Bitcoin block before it (CommitteeSeed), less the outgoing committee. No seed, no rotation: the term
+                // lapses and the emergency election runs.
+                var seed = CommitteeSeed.For(term.LapseHeight);
+                var opensAt = RotationOpensAt(term);
+                var opensHash = RotationEpochHash(term, VrfSeed.BlockHashAt);
+                if (seed == null || string.IsNullOrEmpty(opensHash))
+                    return null;
+                var outgoing = current.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+                // Read at the block the rotation opens at, already in every signer's chain: a read at the lapse, still ahead,
+                // would change as the window's blocks arrive (a heartbeat in them could rank a seat) and the same rotation
+                // would give another committee mid-signing. The seats in force there are the ones in force at the lapse.
+                return BuildEpoch(ScheduledRotationChangeType, opensHash!, seed, VrfSeed.AnchorHeight(opensAt), opensAt, outgoing);
+            }
             if (term.ChangeType != EmergencyElectionChangeType || term.LapseHeight <= 0)
                 return null;
             var stall = term.EffectiveFromHeight - 1;
@@ -481,14 +502,69 @@ namespace VerifiedXCore.Services
         /// an elected committee's ordinary rotations and holds stay under it. Otherwise one ordinary demotion, which has no
         /// lapse of its own, would end the term limit for a captured committee. A rotation or a seed reset ends the term.
         /// </summary>
+        /// <remarks>
+        /// From Globals.DrawnCommitteeHeight every committee has a term (<see cref="DrawnTermChangeType"/>): from the record
+        /// that started it (an election, a rotation, a seed reset, the genesis), or from the gate when it started earlier, to
+        /// the next seat change point. An elected committee whose own term ended below the gate keeps that term.
+        /// </remarks>
         public static CasterMembershipRecord? TermOf(CasterMembershipRecord? record, Func<long, CasterMembershipRecord?> bySeq)
         {
+            CasterMembershipRecord? oldest = null;
             for (var r = record; r != null; r = bySeq(r.RecordSeq - 1))
             {
-                if (r.ChangeType == EmergencyElectionChangeType) return r.LapseHeight > 0 ? r : null;
-                if (r.ChangeType is ScheduledRotationChangeType or CasterMembershipStore.BootstrapResetChangeType or "Genesis") return null;
+                if (r.ChangeType == EmergencyElectionChangeType)
+                    return r.LapseHeight > 0 && r.LapseHeight < Globals.DrawnCommitteeHeight ? r : DrawnTerm(r) ?? (r.LapseHeight > 0 ? r : null);
+                if (r.ChangeType is ScheduledRotationChangeType or CasterMembershipStore.BootstrapResetChangeType or "Genesis") return DrawnTerm(r);
+                oldest = r;
             }
-            return null;
+            // The record that started the term is not held (a pruned store): from the gate the term is counted from the
+            // oldest record held, so a committee is never without one.
+            return oldest != null ? DrawnTerm(oldest) : null;
+        }
+
+        /// <summary>
+        /// The record governing <paramref name="height"/>: the newest at or below <paramref name="head"/> in effect there. An
+        /// election ratified but not yet in effect is not it: the committee stalled at the tip is the one below.
+        /// </summary>
+        private static CasterMembershipRecord? GoverningAt(CasterMembershipRecord? head, long height, Func<long, CasterMembershipRecord?> bySeq)
+        {
+            var r = head;
+            for (var hops = 0; r != null && r.EffectiveFromHeight > height && hops < 64; hops++) r = bySeq(r.RecordSeq - 1);
+            return r;
+        }
+
+        /// <summary>The drawn term a committee started by <paramref name="start"/> serves, or null below the gate.</summary>
+        private static CasterMembershipRecord? DrawnTerm(CasterMembershipRecord start)
+        {
+            if (Globals.DrawnCommitteeHeight == long.MaxValue) return null;
+            var from = Math.Max(start.EffectiveFromHeight, Globals.DrawnCommitteeHeight);
+            if (!ValidatorSeats.Active(from) || Globals.SeatChangePointBlocks <= 0) return null;
+            return new CasterMembershipRecord
+            {
+                ChangeType = DrawnTermChangeType, RecordSeq = start.RecordSeq, EffectiveFromHeight = from,
+                LapseHeight = ValidatorSeats.ChangePointAtOrBelow(from) + Globals.SeatChangePointBlocks,
+            };
+        }
+
+        /// <summary>
+        /// The block a term's rotation is for and from which it may be signed: the lapse for an elected committee's term; for a
+        /// drawn term the block its seed is fixed at, Globals.CommitteeSeedDeadlineBlocks before the lapse, so the seats have
+        /// that long to ratify the next committee before the handover instead of the handover alone.
+        /// </summary>
+        public static long RotationOpensAt(CasterMembershipRecord term) =>
+            term.ChangeType == DrawnTermChangeType ? term.LapseHeight - Globals.CommitteeSeedDeadlineBlocks : term.LapseHeight;
+
+        /// <summary>
+        /// The epoch hash a term's rotation is signed under: the lapse block's hash for an elected committee's term; for a
+        /// drawn term, a hash derived from its opening block's, never any block's own. An emergency election for a stall at
+        /// that very block is signed under the block's hash, and an elector's signing record keys a signature by epoch hash
+        /// and rung: with one hash for both, a validator that signed the rotation could not sign the emergency.
+        /// </summary>
+        public static string? RotationEpochHash(CasterMembershipRecord term, Func<long, string?> hashAt)
+        {
+            var at = hashAt(RotationOpensAt(term));
+            if (term.ChangeType != DrawnTermChangeType || string.IsNullOrEmpty(at)) return at;
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("VFX_DRAWN_ROTATION|" + at.ToLowerInvariant()))).ToLowerInvariant();
         }
 
         /// <summary>The reach set of a caster: the eligible set minus its own committee, as of its tip.</summary>
@@ -526,6 +602,13 @@ namespace VerifiedXCore.Services
             public bool IsRotation => Epoch.ChangeType == ScheduledRotationChangeType;
             /// <summary>The height the term ends, for a rotation.</summary>
             public long LapseHeight { get; init; }
+            /// <summary>The block a rotation is for, and the first tip it may be signed at (<see cref="RotationOpensAt"/>).</summary>
+            public long OpensAt { get; init; }
+            /// <summary>
+            /// The committee this emergency election would replace is past its term (<see cref="Lapsed"/>): its certificates no
+            /// longer count however reachable it is, so the election needs no unreachable committee (rule 3).
+            /// </summary>
+            public bool GoverningLapsed { get; init; }
 
             public long EffectiveFor(int rung) => IsRotation && rung == 0 ? LapseHeight + HandoverBlocks : TipHeight + 1;
 
@@ -534,6 +617,7 @@ namespace VerifiedXCore.Services
             {
                 if (rung < 0) return "no such rung";
                 if (IsRotation && rung == 0 && TipHeight >= LapseHeight + HandoverBlocks) return "rung 0 of the rotation would take effect at or below the tip";
+                if (IsRotation && rung > 0 && TipHeight < LapseHeight) return "a rotation's later rungs open at the lapse";
                 if ((!IsRotation || rung > 0) && TipAgeSeconds < ElectSeconds) return $"tip is only {TipAgeSeconds}s old";
                 return null;
             }
@@ -568,15 +652,21 @@ namespace VerifiedXCore.Services
             // A rotation not in force yet leaves the record below it governing: its later rungs are its siblings.
             var governing = head.ChangeType == ScheduledRotationChangeType && head.EffectiveFromHeight > tipHeight ? bySeq(head.RecordSeq - 1) : head;
             var term = TermOf(governing, bySeq);
-            if (term != null && tipHeight >= term.LapseHeight)
+            // A drawn term's rotation is signed from its seed's block, a deadline before the lapse; a stall in that window is
+            // an emergency (its later rungs, taking effect at the tip, would come before the lapse no block could carry).
+            var stalledBeforeLapse = term?.ChangeType == DrawnTermChangeType && tipHeight < term.LapseHeight && tipAgeSeconds >= ElectSeconds;
+            if (term != null && tipHeight >= RotationOpensAt(term) && !stalledBeforeLapse)
             {
                 var rotation = EpochForRotation(term, governing!);
-                if (rotation == null) return null;
-                return new ElectionView
-                {
-                    Epoch = rotation, Prev = governing!, TipHeight = tipHeight, TipHash = tipHash!, TipAgeSeconds = tipAgeSeconds, LapseHeight = term.LapseHeight,
-                    ClockRung = ClockRungAt(tipAgeSeconds, rotation: true), TimestampRung = ClockRungAt(tipTimestampAgeSeconds, rotation: true),
-                };
+                if (rotation != null)
+                    return new ElectionView
+                    {
+                        Epoch = rotation, Prev = governing!, TipHeight = tipHeight, TipHash = tipHash!, TipAgeSeconds = tipAgeSeconds, LapseHeight = term.LapseHeight,
+                        OpensAt = RotationOpensAt(term),
+                        ClockRung = ClockRungAt(tipAgeSeconds, rotation: true), TimestampRung = ClockRungAt(tipTimestampAgeSeconds, rotation: true),
+                    };
+                // A drawn term with no seed has no rotation: it lapses into the emergency election below.
+                if (term!.ChangeType != DrawnTermChangeType) return null;
             }
 
             if (tipAgeSeconds < ElectSeconds)
@@ -591,6 +681,7 @@ namespace VerifiedXCore.Services
             return new ElectionView
             {
                 Epoch = epoch, Prev = prev, TipHeight = tipHeight, TipHash = tipHash!, TipAgeSeconds = tipAgeSeconds,
+                GoverningLapsed = Lapsed(GoverningAt(head, tipHeight, bySeq), tipHeight + 1, bySeq),
                 ClockRung = ClockRungAt(tipAgeSeconds, rotation: false), TimestampRung = ClockRungAt(tipTimestampAgeSeconds, rotation: false),
             };
         }
@@ -633,7 +724,7 @@ namespace VerifiedXCore.Services
                 return "rule 8: survey of the network is not fresh yet";
             if (facts.VerifiedEvidenceAgainstTip)
                 return "rule 2: a certified block above or beside this tip was verified";
-            if (!view.IsRotation && !facts.CommitteeUnreachable)
+            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed)
                 return "rule 3: the committee is reachable";
             if (facts.HoldActive)
                 return "rule 4: a maintenance hold is active";
@@ -728,7 +819,7 @@ namespace VerifiedXCore.Services
             // which cannot judge the rotation's own block without it. The window refusal guards the rotation's ratification, and
             // the ratified rotation in hand, chained on the candidate, is proof that it is done.
             if (termEnded) return null;
-            return tipHeight >= term.LapseHeight && tipHeight <= term.LapseHeight + HandoverBlocks ? $"this committee's term ended at {term.LapseHeight}" : null;
+            return tipHeight >= RotationOpensAt(term) && tipHeight <= term.LapseHeight + HandoverBlocks ? $"this committee's term ended at {term.LapseHeight}" : null;
         }
 
         /// <summary>
@@ -915,8 +1006,8 @@ namespace VerifiedXCore.Services
             }
 
             if (TermOf(prev, bySeq) is not { } term) return "a rotation follows an elected committee only";
-            if (tipHeight < term.LapseHeight) return $"our tip {tipHeight} has not reached the lapse at {term.LapseHeight}";
-            if (!string.Equals(c.EpochHash, hashAt(term.LapseHeight), StringComparison.OrdinalIgnoreCase)) return "the rotation is for another block than this chain's lapse block";
+            if (tipHeight < RotationOpensAt(term)) return $"our tip {tipHeight} has not reached the rotation's block at {RotationOpensAt(term)}";
+            if (!string.Equals(c.EpochHash, RotationEpochHash(term, hashAt), StringComparison.OrdinalIgnoreCase)) return "the rotation is for another block than this chain's lapse block";
             if (c.Rung == 0)
                 return c.EffectiveFromHeight == term.LapseHeight + HandoverBlocks ? null : "rung 0 of a rotation takes effect at the lapse + the handover";
             if (c.EffectiveFromHeight != tipHeight + 1) return $"effective height {c.EffectiveFromHeight} is not our tip + 1 ({tipHeight + 1})";
@@ -995,7 +1086,7 @@ namespace VerifiedXCore.Services
             {
                 var term = TermOf(prev, bySeq);
                 if (term == null || block.Height <= term.LapseHeight) return CarriedVerdict.Invalid;
-                if (!string.Equals(r.EpochHash, VrfSeed.BlockHashAt(term.LapseHeight), StringComparison.OrdinalIgnoreCase)) return CarriedVerdict.Invalid;
+                if (!string.Equals(r.EpochHash, RotationEpochHash(term, VrfSeed.BlockHashAt), StringComparison.OrdinalIgnoreCase)) return CarriedVerdict.Invalid;
                 if (r.Rung == 0 && block.Height != term.LapseHeight + HandoverBlocks) return CarriedVerdict.Invalid;
             }
             return ContentRefusal(EpochFor(prev, r, bySeq), prev, r) == null ? CarriedVerdict.Valid : CarriedVerdict.Invalid;
@@ -1028,7 +1119,7 @@ namespace VerifiedXCore.Services
             {
                 var term = TermOf(prev, bySeq);
                 if (term == null || r.EffectiveFromHeight <= term.LapseHeight) return "a rotation follows an elected committee only";
-                if (!string.Equals(r.EpochHash, VrfSeed.BlockHashAt(term.LapseHeight), StringComparison.OrdinalIgnoreCase)) return "the rotation is for another block than this chain's lapse block";
+                if (!string.Equals(r.EpochHash, RotationEpochHash(term, VrfSeed.BlockHashAt), StringComparison.OrdinalIgnoreCase)) return "the rotation is for another block than this chain's lapse block";
                 if (r.Rung == 0 && r.EffectiveFromHeight != term.LapseHeight + HandoverBlocks) return "rung 0 of a rotation takes effect at the lapse + the handover";
                 epoch = EpochForRotation(term, prev);
             }
