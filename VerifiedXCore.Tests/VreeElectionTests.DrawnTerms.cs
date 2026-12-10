@@ -86,7 +86,9 @@ namespace VerifiedXCore.Tests
             var view = View();
             Assert.True(view.IsRotation);
             Assert.Equal(DrawnOpens, view.OpensAt);
-            Assert.Equal(VrfSeed.BlockHashAt(DrawnOpens), view.Epoch.EpochHash);
+            // Under its own epoch hash, never a block's: an emergency at this very block keys its signatures apart.
+            Assert.NotEqual(VrfSeed.BlockHashAt(DrawnOpens), view.Epoch.EpochHash);
+            Assert.Equal(VreeElection.RotationEpochHash(VreeElection.TermOf(_head, CasterMembershipStore.GetBySeq)!, VrfSeed.BlockHashAt), view.Epoch.EpochHash);
             Assert.Equal(DrawnLapse + VreeElection.HandoverBlocks, view.EffectiveFor(0));
             Assert.Null(view.RungClosed(0));
             // The candidates are the seats in force less the outgoing committee, in the seed's order.
@@ -180,6 +182,15 @@ namespace VerifiedXCore.Tests
             var stalled = View();
             Assert.False(stalled.IsRotation);
             Assert.Equal(VreeElection.EmergencyElectionChangeType, stalled.Epoch.ChangeType);
+
+            // A stall at the opening block itself: the emergency is keyed apart from the rotation some electors signed.
+            StallAt(DrawnOpens, 5);
+            var rotationAtOpening = View();
+            StallAt(DrawnOpens, 400);
+            var emergencyAtOpening = View();
+            Assert.True(rotationAtOpening.IsRotation);
+            Assert.False(emergencyAtOpening.IsRotation);
+            Assert.NotEqual(rotationAtOpening.Epoch.EpochHash, emergencyAtOpening.Epoch.EpochHash);
         }
 
         /// <summary>

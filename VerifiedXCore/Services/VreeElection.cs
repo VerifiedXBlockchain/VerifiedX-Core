@@ -475,7 +475,7 @@ namespace VerifiedXCore.Services
                 // lapses and the emergency election runs.
                 var seed = CommitteeSeed.For(term.LapseHeight);
                 var opensAt = RotationOpensAt(term);
-                var opensHash = VrfSeed.BlockHashAt(opensAt);
+                var opensHash = RotationEpochHash(term, VrfSeed.BlockHashAt);
                 if (seed == null || string.IsNullOrEmpty(opensHash))
                     return null;
                 var outgoing = current.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
@@ -553,6 +553,19 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static long RotationOpensAt(CasterMembershipRecord term) =>
             term.ChangeType == DrawnTermChangeType ? term.LapseHeight - Globals.CommitteeSeedDeadlineBlocks : term.LapseHeight;
+
+        /// <summary>
+        /// The epoch hash a term's rotation is signed under: the lapse block's hash for an elected committee's term; for a
+        /// drawn term, a hash derived from its opening block's, never any block's own. An emergency election for a stall at
+        /// that very block is signed under the block's hash, and an elector's signing record keys a signature by epoch hash
+        /// and rung: with one hash for both, a validator that signed the rotation could not sign the emergency.
+        /// </summary>
+        public static string? RotationEpochHash(CasterMembershipRecord term, Func<long, string?> hashAt)
+        {
+            var at = hashAt(RotationOpensAt(term));
+            if (term.ChangeType != DrawnTermChangeType || string.IsNullOrEmpty(at)) return at;
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("VFX_DRAWN_ROTATION|" + at.ToLowerInvariant()))).ToLowerInvariant();
+        }
 
         /// <summary>The reach set of a caster: the eligible set minus its own committee, as of its tip.</summary>
         public static ElectionEpoch? ReachSetFor(long tipHeight, string tipHash, HashSet<string> committee)
@@ -994,7 +1007,7 @@ namespace VerifiedXCore.Services
 
             if (TermOf(prev, bySeq) is not { } term) return "a rotation follows an elected committee only";
             if (tipHeight < RotationOpensAt(term)) return $"our tip {tipHeight} has not reached the rotation's block at {RotationOpensAt(term)}";
-            if (!string.Equals(c.EpochHash, hashAt(RotationOpensAt(term)), StringComparison.OrdinalIgnoreCase)) return "the rotation is for another block than this chain's lapse block";
+            if (!string.Equals(c.EpochHash, RotationEpochHash(term, hashAt), StringComparison.OrdinalIgnoreCase)) return "the rotation is for another block than this chain's lapse block";
             if (c.Rung == 0)
                 return c.EffectiveFromHeight == term.LapseHeight + HandoverBlocks ? null : "rung 0 of a rotation takes effect at the lapse + the handover";
             if (c.EffectiveFromHeight != tipHeight + 1) return $"effective height {c.EffectiveFromHeight} is not our tip + 1 ({tipHeight + 1})";
@@ -1073,7 +1086,7 @@ namespace VerifiedXCore.Services
             {
                 var term = TermOf(prev, bySeq);
                 if (term == null || block.Height <= term.LapseHeight) return CarriedVerdict.Invalid;
-                if (!string.Equals(r.EpochHash, VrfSeed.BlockHashAt(RotationOpensAt(term)), StringComparison.OrdinalIgnoreCase)) return CarriedVerdict.Invalid;
+                if (!string.Equals(r.EpochHash, RotationEpochHash(term, VrfSeed.BlockHashAt), StringComparison.OrdinalIgnoreCase)) return CarriedVerdict.Invalid;
                 if (r.Rung == 0 && block.Height != term.LapseHeight + HandoverBlocks) return CarriedVerdict.Invalid;
             }
             return ContentRefusal(EpochFor(prev, r, bySeq), prev, r) == null ? CarriedVerdict.Valid : CarriedVerdict.Invalid;
@@ -1106,7 +1119,7 @@ namespace VerifiedXCore.Services
             {
                 var term = TermOf(prev, bySeq);
                 if (term == null || r.EffectiveFromHeight <= term.LapseHeight) return "a rotation follows an elected committee only";
-                if (!string.Equals(r.EpochHash, VrfSeed.BlockHashAt(RotationOpensAt(term)), StringComparison.OrdinalIgnoreCase)) return "the rotation is for another block than this chain's lapse block";
+                if (!string.Equals(r.EpochHash, RotationEpochHash(term, VrfSeed.BlockHashAt), StringComparison.OrdinalIgnoreCase)) return "the rotation is for another block than this chain's lapse block";
                 if (r.Rung == 0 && r.EffectiveFromHeight != term.LapseHeight + HandoverBlocks) return "rung 0 of a rotation takes effect at the lapse + the handover";
                 epoch = EpochForRotation(term, prev);
             }
