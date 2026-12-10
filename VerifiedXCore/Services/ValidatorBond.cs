@@ -563,14 +563,28 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The validators that count for a vault's key ceremony judged at <paramref name="height"/>, out of those given
-        /// (the active set): holding the validator balance now and, from the bond height, with a stake locked for the
-        /// minimum age. The list a ceremony is checked against, and the list a coordinator picks from.
+        /// (the active set): holding the validator balance as the block's parent left it (<see cref="FundedBefore"/>) and,
+        /// from the bond height, with a stake locked for the minimum age. The list a ceremony is checked against, and the
+        /// list a coordinator picks from.
         /// </summary>
         public static List<VBTCValidator> CeremonyEligible(IEnumerable<VBTCValidator> active, long height)
         {
-            var funded = SeatsOnly(VBTCValidatorRegistry.FundedOnly(active), height);
+            var funded = SeatsOnly(FundedBefore(active, height), height);
             return Active(height) ? funded.Where(v => IsAged(v.ValidatorAddress, height)).ToList() : funded;
         }
+
+        /// <summary>
+        /// The validators of <paramref name="validators"/> that held the validator balance as the parent of the block at
+        /// <paramref name="height"/> left it: the balance now, with what evidence recorded earlier in that block burned from it
+        /// added back (SlashingEvidence.BurnedInBlock). Block validation judges a ceremony against the parent and apply judges
+        /// it again after the block's earlier transactions; a burn placed before a re-key took a participant below the
+        /// balance at apply only, and the re-key validation accepted was skipped. The bond keeps a send from going below
+        /// the stake, so within a block only a burn does. Below Globals.SlashBurnHeight nothing burns and this is
+        /// <see cref="VBTCValidatorRegistry.FundedOnly"/>, as it is for the next block (no evidence recorded there yet).
+        /// </summary>
+        internal static List<VBTCValidator> FundedBefore(IEnumerable<VBTCValidator> validators, long height, LiteDatabase? db = null) =>
+            !BurnActive(height) ? VBTCValidatorRegistry.FundedOnly(validators)
+            : validators.Where(v => v != null && VBTCValidatorRegistry.HoldsValidatorBalance(v.ValidatorAddress, SlashingEvidence.BurnedInBlock(v.ValidatorAddress, height, db))).ToList();
 
         /// <summary>
         /// From Globals.SeatRolesHeight a public validator counts for a key ceremony only as a seat in force at
@@ -596,11 +610,12 @@ namespace VerifiedXCore.Services
         /// against a validator: aged at that height, as <see cref="IsAged"/> judges it (so the validators a ceremony picks
         /// for the next block are the ones it accepts), and not exited before it. A transaction judged in block validation
         /// against the state before the block, and again at apply after the block's earlier transactions, then gets the
-        /// same answer both times. (The stake is held by the bond, so within a block only an exit changes who is eligible.)
+        /// same answer both times. (The stake is held by the bond, so within a block only an exit, and a burn, which
+        /// <see cref="FundedBefore"/> adds back, change who is eligible.)
         /// </summary>
         public static List<VBTCValidator> CeremonyEligibleBefore(IEnumerable<VBTCValidator> active, long height, LiteDatabase? db = null)
         {
-            var funded = SeatsOnly(VBTCValidatorRegistry.FundedOnly(active), height);
+            var funded = SeatsOnly(FundedBefore(active, height, db), height);
             return Active(height) ? funded.Where(v => AgedNotExitedBefore(Row(v.ValidatorAddress, db), height)).ToList() : funded;
         }
 

@@ -143,6 +143,8 @@ namespace VerifiedXCore
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
             Globals.CommitteeSeedDeadlineBlocks = Globals.CommitteeSeedDeadlineStandardBlocks;
             Globals.FinalityEpochBlocks = Globals.FinalityEpochStandardBlocks;
+            Globals.PinnedCheckpoints = (Globals.IsTestNet ? Globals.PinnedCheckpointsTestnet : Globals.PinnedCheckpointsMainnet).ToList();
+            Globals.CheckpointPins = (Globals.IsTestNet ? Globals.CheckpointPinsTestnet : Globals.CheckpointPinsMainnet).ToList();
             Globals.BaseBridgeV6Height = Globals.IsTestNet ? Globals.BaseBridgeV6TestnetHeight : Globals.BaseBridgeV6Height;
             Globals.SaleStartBidRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.SaleStartBidRulesHeight;
             Globals.SalePaymentSharesHeight = Globals.IsTestNet ? Globals.SalePaymentSharesTestnetHeight : Globals.SalePaymentSharesHeight;
@@ -488,6 +490,8 @@ namespace VerifiedXCore
             Globals.CommitteeSeedLagBitcoinBlocks = CustomTestNetCommitteeSeedLagBitcoinBlocks;
             Globals.CommitteeSeedDeadlineBlocks = CustomTestNetCommitteeSeedDeadlineBlocks;
             Globals.FinalityEpochBlocks = CustomTestNetFinalityEpochBlocks;
+            Globals.PinnedCheckpoints = new List<Services.PinnedCheckpoint>(); // a custom testnet's own pins, if ever, come with its release
+            Globals.CheckpointPins = new List<Services.CheckpointPin>();
             // A custom testnet's epochs come from its configuration: the farm raises the epoch when it rolls the chain back.
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.CustomTestNetChainEpochs);
         }
