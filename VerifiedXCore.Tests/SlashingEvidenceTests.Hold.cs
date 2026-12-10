@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -123,6 +125,80 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(CertStep, StepsSince(since));
                 Assert.True(await Take(NextBy(others.Take(need), null)));
                 Assert.Contains(leaver.Address, CasterSeatService.Departed(CasterMembershipStore.GetForHeight(Tip + 1)!));
+            }
+            finally { Globals.ValidatorBondHeight = priorBondHeight; }
+        }
+
+        /// <summary>
+        /// Where the seats are off, from the gate a heartbeat in the exit's wait is refused at admission and in a block: a mined
+        /// exit ends the leaver's roles for good. From the next block its attestation counts for nothing, the seat proposer
+        /// reads it departed, the bridge leaves it out of the counting committee and an election out of its signers. Evidence of
+        /// an offence below its exit still burns the stake the hold keeps. Below the gate the heartbeat is admitted, as before.
+        /// </summary>
+        [Theory]
+        [InlineData(3)]
+        [InlineData(5)]
+        public async Task AHeartbeatInTheExitWait_IsRefusedFromTheGate_SoTheLeaverStaysDepartedAndItsStakeBurns(int size)
+        {
+            await StartTheChain(size);
+            await Advance(3);
+            var priorBondHeight = Globals.ValidatorBondHeight;
+            try
+            {
+                DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
+                    .Upsert(new ValidatorBondRow { Address = "#seeded", BondedAtHeight = 1, FundedSinceHeight = 1 });
+                Globals.ValidatorBondHeight = 1;
+                var gate = Tip;                     // the block before the exit's: an act there burns
+                Globals.SlashBurnHeight = gate;
+                var leaver = _members[^1];
+                var others = _members.Take(size - 1).ToList();
+                var need = ConsensusQuorum.Required(size);
+                var withLeaver = new[] { leaver }.Concat(others.Take(need - 1)).ToList();
+                SetBalance(leaver, 6_000M);
+
+                var exit = ExitTx(leaver);
+                var (admitted, why) = await TransactionValidatorService.VerifyTX(exit);
+                Assert.True(admitted, why);
+                Assert.True(await Take(NextBy(withLeaver, null, exit)));
+                var exitedAt = Tip;
+
+                // Below the gate the heartbeat is admitted, as before.
+                Globals.SlashBurnHeight = long.MaxValue;
+                var (belowOk, belowWhy) = await TransactionValidatorService.VerifyTX(Heartbeat(leaver));
+                Assert.True(belowOk, belowWhy);
+                Globals.SlashBurnHeight = gate;
+
+                // From the gate it is refused at admission, and no block carries it.
+                var heartbeat = Heartbeat(leaver);
+                var (heartbeatOk, heartbeatWhy) = await TransactionValidatorService.VerifyTX(heartbeat);
+                Assert.False(heartbeatOk);
+                Assert.Contains($"exited at block {exitedAt}: an exit cannot be withdrawn", heartbeatWhy);
+                Assert.False(await Take(NextBy(others.Take(need), null, heartbeat)));
+                Assert.Equal(exitedAt, ValidatorBond.Row(leaver.Address)!.ExitHeight);
+
+                // The next block still reads it departed.
+                Assert.False(await Take(NextBy(withLeaver, null)));
+                Assert.True(await Take(NextBy(others.Take(need), null)));
+                var at = Tip + 1;
+                Assert.Contains(leaver.Address, CasterSeatService.Departed(CasterMembershipStore.GetForHeight(at)!));
+                Assert.Contains(leaver.Address, BridgeCasterConsensus.GetCommitteeForHeight(at));
+                Assert.DoesNotContain(leaver.Address, BridgeCasterConsensus.CountingCommitteeForHeight(at));
+                var epoch = new VreeElection.ElectionEpoch
+                {
+                    Electors = _members.ToDictionary(m => m.Address, m => new VBTCValidator { ValidatorAddress = m.Address }, StringComparer.Ordinal),
+                };
+                var signers = VreeElection.SignersCounted(epoch, at);
+                Assert.DoesNotContain(leaver.Address, signers);
+                Assert.Equal(size - 1, signers.Count);
+
+                // An offence below its exit still burns the stake the hold keeps.
+                var burn = Sent(Signers[0], Pair(leaver, Text(exitedAt - 1, 1, 1_000), Text(exitedAt - 1, 2, 1_001)));
+                var (burnOk, burnWhy) = await TransactionValidatorService.VerifyTX(burn);
+                Assert.True(burnOk, burnWhy);
+                Assert.True(await Take(NextBy(others.Take(need), null, burn)));
+                Assert.Equal(5_000M, SlashingEvidence.Row(Key(leaver, exitedAt - 1))!.Burned);
+                Assert.Equal(1_000M, Balance(leaver));
+                Assert.Equal(Tip, ValidatorBond.Row(leaver.Address)!.SlashedAtHeight);
             }
             finally { Globals.ValidatorBondHeight = priorBondHeight; }
         }

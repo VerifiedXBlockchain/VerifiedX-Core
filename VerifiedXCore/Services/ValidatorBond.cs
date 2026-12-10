@@ -77,8 +77,9 @@ namespace VerifiedXCore.Services
     /// <item><b>Exit.</b> A mined exit starts the wait. The stake unlocks <see cref="ExitWaitBlocks"/> blocks later:
     /// two signer epochs, the longest a report signed under a set the validator was in is still accepted. From
     /// Globals.SlashBurnHeight a bond still locked there is held through the evidence window (<see cref="WaitAfter"/>), and
-    /// its roles end at its exit height. Going quiet unlocks nothing; only the exit does. A registration or heartbeat during
-    /// the wait resumes the bond.</item>
+    /// its roles end at its exit height. Going quiet unlocks nothing; only the exit does. Below that height and the seats'
+    /// height a registration or heartbeat during the wait resumes the bond; from either it is refused, and the address
+    /// registers again once its stake unlocks.</item>
     /// <item><b>Age.</b> A validator counts for a key ceremony, and for an epoch's Bitcoin report signers, once its
     /// stake has been locked for <see cref="CeremonyAgeBlocks"/> blocks (two days), and only while it is still active
     /// (<see cref="CeremonyEligible"/>, <see cref="SignerEligible"/>).</item>
@@ -108,9 +109,10 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The design's K: where the seats are off, an exit mined at a height is recorded K blocks above it, and the address's
-        /// roles end there (from Globals.SlashBurnHeight). It is 0, so one mined exit ends a caster's role at once, even when
-        /// the caster's own heartbeat would cancel the exit, and three exits in one block of a five-member committee halt
-        /// certification until an election. The value is Aaron's call, still open (B2 review S3). A K above 0 records an exit
+        /// roles end there (from Globals.SlashBurnHeight). It is 0, so one mined exit ends a caster's role at once, and three
+        /// exits in one block of a five-member committee halt certification until an election. From that height the caster's
+        /// own heartbeat or registration in the wait is refused (InExitWaitRefusal): it does not cancel the exit, and the
+        /// address comes back only by registering once its stake unlocks. The value is Aaron's call, still open (B2 review S3). A K above 0 records an exit
         /// height above the mined one: every reader of ExitHeight (Holds, ExitAsOf, the wait refusals, the seats) must be
         /// checked for that before it changes. Where the seats are active the exit is their paced change point and K does not apply.
         /// </summary>
@@ -410,9 +412,10 @@ namespace VerifiedXCore.Services
                 {
                     var row = Row(tx.FromAddress, db);
                     if (row != null && row.ExitHeight == 0) return;          // bonded already: nothing changes
-                    // From the seats' height an exit cannot be withdrawn: a registration or heartbeat in the wait (which
-                    // admission and blocks refuse) changes nothing.
-                    if (row != null && Holds(row, height) && ValidatorSeats.Active(height)) return;
+                    // From the seats' height, and from the burn height, an exit cannot be withdrawn: a registration or heartbeat
+                    // in the wait (which admission and blocks refuse; one after the exit in the exit's own block reaches here)
+                    // changes nothing. A mined exit ends the address's roles for good, and its stake is held through the wait.
+                    if (row != null && Holds(row, height) && ExitIsFinal(height)) return;
                     if (row != null && Holds(row, height))
                     {
                         // ... but its age starts again (from the path-audit rules): a validator could leave in the middle of
@@ -422,10 +425,6 @@ namespace VerifiedXCore.Services
                         {
                             CloseSpan(row);
                             row.FundedSinceHeight = 0;
-                            // From the burn height the resumed bond starts here, after the span it closed: the heights between
-                            // the exit and this block read as exited (ExitAsOf), as the verifier read them then. The span holds
-                            // the stake until its own wait ends, past this block, so whether the bond held it reads the same.
-                            if (BurnActive(height)) row.BondedAtHeight = height;
                         }
                         row.ExitHeight = 0;                                    // in its exit wait: the bond resumes, the stake never left
                         Save(row, db);
@@ -478,12 +477,20 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Whether an exit mined before <paramref name="height"/> stands for good: from the seats' height (where it is a paced
+        /// leave) and from Globals.SlashBurnHeight (where it ends the address's roles at once). A registration or heartbeat in
+        /// its wait is then refused, and resumes nothing. Read from the height alone.
+        /// </summary>
+        private static bool ExitIsFinal(long height) => ValidatorSeats.Active(height) || BurnActive(height);
+
+        /// <summary>
         /// Why a registration or heartbeat mined at <paramref name="height"/> is refused by the bond, or null: from the seats'
-        /// height an exit cannot be withdrawn, so an address in its exit wait registers again only once its stake is free.
+        /// height, and from Globals.SlashBurnHeight, an exit cannot be withdrawn, so an address in its exit wait registers again
+        /// only once its stake is free. Below both a registration or heartbeat in the wait resumes the bond, as before.
         /// </summary>
         public static string? InExitWaitRefusal(string? address, long height)
         {
-            if (!ValidatorSeats.Active(height)) return null;
+            if (!ExitIsFinal(height)) return null;
             var row = Row(address);
             return row != null && row.ExitHeight != 0 && Holds(row, height)
                 ? $"This validator exited at block {row.ExitHeight}: an exit cannot be withdrawn, and it can register again from block {UnlockHeight(row)}, when its stake unlocks."
