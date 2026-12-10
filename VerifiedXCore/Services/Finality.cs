@@ -166,6 +166,25 @@ namespace VerifiedXCore.Services
                 : $"block {height} is pinned by this release as {pin.Hash}, not {hash}: this chain is not this network's";
         }
 
+        /// <summary>
+        /// Why this node may not yet act on Bitcoin or Base for a VerifiedX record in the block at <paramref name="vfxHeight"/>
+        /// (sign a withdrawal's, an exit's or a sweep's payment, attest a lock's mint or a refund), or null. From the enforce
+        /// height the block must be final: a record a later rollback could remove must not be paid where no rollback reaches.
+        /// Every such act asks this one rule (a test lists them); a record with no known block (0) is judged by the others.
+        /// </summary>
+        public static string? BitcoinActRefusal(long vfxHeight, LiteDatabase? db = null)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            if (vfxHeight <= 0 || tip + 1 < Globals.FinalityEnforceHeight) return null;
+            if (IsFinal(vfxHeight, db)) return null;
+            var final = LastFinal(db);
+            return $"block {vfxHeight} is not final yet (the last final checkpoint is {(final == null ? "none" : FinalityVote.HeightOf(final.Epoch).ToString())}); nothing is paid or attested for it before it is";
+        }
+
+        /// <summary>The longest a node waits for a fresh block to be final: three checkpoints and the vote delay, with room.</summary>
+        public static int WaitSeconds =>
+            (int)Math.Min(int.MaxValue, (3 * Globals.FinalityEpochBlocks + Globals.FinalityVoteDelayBlocks) * Math.Max(1, Globals.BlockTime / 1000) + 300);
+
         /// <summary>Whether votes for <paramref name="targetEpoch"/> are pardoned by a pinned checkpoint (never finality evidence).</summary>
         public static bool Pardoned(long targetEpoch) =>
             Globals.PinnedCheckpoints.Any(p => targetEpoch >= p.FirstPardonedEpoch && targetEpoch <= p.LastPardonedEpoch);

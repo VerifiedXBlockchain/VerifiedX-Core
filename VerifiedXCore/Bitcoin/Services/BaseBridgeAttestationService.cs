@@ -87,7 +87,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static bool InsideReorgWindow(VBTCBridgeLockState chainLock) =>
             chainLock.LockBlockHeight > 0
-            && (Globals.LastBlock?.Height ?? 0) - chainLock.LockBlockHeight < MintAttestationDepth;
+            && ((Globals.LastBlock?.Height ?? 0) - chainLock.LockBlockHeight < MintAttestationDepth
+                || VerifiedXCore.Services.Finality.BitcoinActRefusal(chainLock.LockBlockHeight) != null);
 
         public static Task<(bool success, string? signatureHex, string? error)> HandleMintAttestationRequest(MintAttestationRequest request)
         {
@@ -259,7 +260,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[BridgeAttest] REJECT refund: {request.RefundId} not found in consensus state.", TAG);
                     return (false, null, RefundNotFoundReason);
                 }
-                if (refund.VfxHeight > 0 && (Globals.LastBlock?.Height ?? 0) - refund.VfxHeight < MintAttestationDepth)
+                if (refund.VfxHeight > 0 && ((Globals.LastBlock?.Height ?? 0) - refund.VfxHeight < MintAttestationDepth
+                    || VerifiedXCore.Services.Finality.BitcoinActRefusal(refund.VfxHeight) != null))
                     return (false, null, RefundInsideReorgWindowReason);
                 if (!string.Equals(refund.BaseBurner, (request.To ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
                     return (false, null, "Refund recipient mismatch");
