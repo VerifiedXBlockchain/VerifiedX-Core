@@ -53,6 +53,9 @@ namespace VerifiedXCore.Services
         /// Local/secret collections (wallets, keys, FROST material, arbiter shares, bridge
         /// mint tracking, shielded wallets, reserve account keys) are deliberately absent.
         /// </summary>
+        /// <summary>The collections every snapshot copies (tests).</summary>
+        internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
+
         private static readonly SnapColl[] Specs =
         {
             new SnapColl { Tag = "astate", SourceDb = () => DbContext.DB_AccountStateTrei, SourceColl = DbContext.RSRV_ASTATE_TREI, DiffTracked = true, KeyField = "Key", TombstoneTag = StateTombstone.COLL_ASTATE },
@@ -101,6 +104,8 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "valevid", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = SlashingEvidence.Collection, DiffTracked = true },
             // Burns the seats attested: small, rows never deleted.
             new SnapColl { Tag = "burnatt", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, DiffTracked = true },
+            // The seeds the committees are drawn with: one small row a change point, never deleted.
+            new SnapColl { Tag = "cmseed", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CommitteeSeed.Collection, DiffTracked = true },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so
             // full-copy is required for correctness anyway; promote to diff-tracking if the pool
             // ever grows into the tens of MB.
