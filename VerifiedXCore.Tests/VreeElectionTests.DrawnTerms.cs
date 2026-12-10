@@ -216,6 +216,36 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void FromTheGate_TheEmergencyElection_DrawsWithTheBitcoinSeedFixedAnEpochAhead()
+        {
+            using var gates = new DrawnGates(H);
+            SeatsInForceAt(H, _electors.Concat(_committee).Select(m => m.Address));
+            DbContext.DB_BtcAttest.GetCollection<EmergencySeedRow>(CommitteeSeed.EmergencyCollection).Upsert(new EmergencySeedRow
+            {
+                Epoch = VrfSeed.Epoch(H), Seed = DrawnSeed, SeedFixedAtHeight = 1,
+            });
+            VreeElection.ClearCachesForTests();
+            var drawn = VreeElection.EpochForStall(H, "h")!;
+            Assert.Equal(DrawnSeed, drawn.Seed);
+            Assert.Equal(VreeElection.Ranked(DrawnSeed, _electors.Select(m => m.Address)), drawn.Ranked);
+
+            // Below the gate the anchor's material, as before.
+            Globals.DrawnCommitteeHeight = long.MaxValue;
+            VreeElection.ClearCachesForTests();
+            var anchorMaterial = VreeElection.EpochForStall(H, "h")!.Seed;
+            Assert.NotEqual(DrawnSeed, anchorMaterial);
+
+            // From the gate, an epoch whose Bitcoin seed was not ready at its anchor draws with the anchor's material too.
+            Globals.DrawnCommitteeHeight = H;
+            DbContext.DB_BtcAttest.GetCollection<EmergencySeedRow>(CommitteeSeed.EmergencyCollection).Upsert(new EmergencySeedRow
+            {
+                Epoch = VrfSeed.Epoch(H), Seed = "", SeedFixedAtHeight = 1,
+            });
+            VreeElection.ClearCachesForTests();
+            Assert.Equal(anchorMaterial, VreeElection.EpochForStall(H, "h")!.Seed);
+        }
+
+        [Fact]
         public void BeforeItsTermEnds_AReachableCommitteeIsNotReplaced()
         {
             using var gates = new DrawnGates(H);

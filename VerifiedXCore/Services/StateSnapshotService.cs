@@ -106,6 +106,7 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "burnatt", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, DiffTracked = true },
             // The seeds the committees are drawn with: one small row a change point, never deleted.
             new SnapColl { Tag = "cmseed", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CommitteeSeed.Collection, DiffTracked = true },
+            new SnapColl { Tag = "cmemseed", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = CommitteeSeed.EmergencyCollection, DiffTracked = true },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so
             // full-copy is required for correctness anyway; promote to diff-tracking if the pool
             // ever grows into the tens of MB.

@@ -28,6 +28,21 @@ namespace VerifiedXCore.Services
     }
 
     /// <summary>
+    /// One VRF epoch's emergency-election seed: the Bitcoin height fixed at the anchor of the epoch before, and the seed
+    /// fixed at this epoch's anchor once that block is attested deep enough.
+    /// </summary>
+    public sealed class EmergencySeedRow
+    {
+        /// <summary>The VRF epoch (Utilities.VrfSeed.Epoch) whose stalls the seed elects for.</summary>
+        [BsonId(false)] public long Epoch { get; set; }
+        public long CommittedAtHeight { get; set; }
+        public long BitcoinHeight { get; set; }
+        public string Seed { get; set; } = "";
+        public long SeedFixedAtHeight { get; set; }
+        public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>
     /// The seed a term's committee is drawn with (<see cref="Globals.DrawnCommitteeHeight"/>). The emergency election's and
     /// the rotation's seed was a VFX block's VRF mix, and the committee chooses which block at a height is certified, so it
     /// could choose among seeds. This seed is the hash of a Bitcoin block fixed before it was mined:
@@ -51,17 +66,26 @@ namespace VerifiedXCore.Services
     public static class CommitteeSeed
     {
         public const string Collection = "committee_seeds";
+        public const string EmergencyCollection = "committee_emergency_seeds";
         private const string SeedDomain = "VFX_COMMITTEE_SEED_V1";
+        private const string EmergencyDomain = "VFX_EMERGENCY_SEED_V1";
 
         private static ILiteCollection<CommitteeSeedRow> Rows(LiteDatabase? db) =>
             (db ?? BtcAttestStore.Db).GetCollection<CommitteeSeedRow>(Collection);
+        private static ILiteCollection<EmergencySeedRow> EmergencyRows(LiteDatabase? db) =>
+            (db ?? BtcAttestStore.Db).GetCollection<EmergencySeedRow>(EmergencyCollection);
 
         public static bool Active(long height) => height >= Globals.DrawnCommitteeHeight;
 
-        public static void EnsureIndexes(LiteDatabase db) => db.GetCollection<CommitteeSeedRow>(Collection).EnsureIndex(x => x.LastModifiedHeight);
+        public static void EnsureIndexes(LiteDatabase db)
+        {
+            db.GetCollection<CommitteeSeedRow>(Collection).EnsureIndex(x => x.LastModifiedHeight);
+            db.GetCollection<EmergencySeedRow>(EmergencyCollection).EnsureIndex(x => x.LastModifiedHeight);
+        }
 
-        /// <summary>Whether a row of this table was written by a block above <paramref name="vfxHeight"/> (the rollback guard).</summary>
-        public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) => Rows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
+        /// <summary>Whether a row of these tables was written by a block above <paramref name="vfxHeight"/> (the rollback guard).</summary>
+        public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) =>
+            Rows(db).Exists(x => x.LastModifiedHeight > vfxHeight) || EmergencyRows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
 
         public static CommitteeSeedRow? Row(long termStartHeight, LiteDatabase? db = null) => Rows(db).FindById(termStartHeight);
 
@@ -78,23 +102,83 @@ namespace VerifiedXCore.Services
             var termStart = block.Height + Globals.CommitteeSeedDeadlineBlocks;
             if (ValidatorSeats.IsChangePoint(termStart))
                 FixSeed(termStart, block.Height, db);
+            if (IsVrfAnchor(block.Height))
+                AtVrfAnchor(block, db);
+        }
+
+        // ── The emergency election's seed ─────────────────────────────────────────────────────────
+
+        /// <summary>Whether <paramref name="height"/> is the anchor block of a VRF epoch (Utilities.VrfSeed.AnchorHeight).</summary>
+        private static bool IsVrfAnchor(long height)
+        {
+            var start = height + Globals.VrfAnchorLagBlocks;
+            return VerifiedXCore.Utilities.VrfSeed.Active(start) && (start - Globals.VrfSeedHeight) % Globals.VrfEpochBlocks == 0;
+        }
+
+        /// <summary>
+        /// At the anchor of VRF epoch e: fixes the seed of epoch e from the Bitcoin height committed at the anchor before (a
+        /// day earlier, so the block is long attested), and commits the Bitcoin height for epoch e + 1.
+        /// </summary>
+        private static void AtVrfAnchor(Block block, LiteDatabase? db)
+        {
+            var epoch = VerifiedXCore.Utilities.VrfSeed.Epoch(block.Height + Globals.VrfAnchorLagBlocks);
+            var row = EmergencyRows(db).FindById(epoch);
+            if (row != null && row.SeedFixedAtHeight == 0)
+            {
+                row.Seed = ReadyHash(row.BitcoinHeight, db) is { } hash ? EmergencySeedOf(epoch, hash) : "";
+                row.SeedFixedAtHeight = block.Height;
+                row.LastModifiedHeight = StateWriteContext.StampHeight;
+                EmergencyRows(db).Upsert(row);
+            }
+            if (EmergencyRows(db).FindById(epoch + 1) == null)
+                EmergencyRows(db).Upsert(new EmergencySeedRow
+                {
+                    Epoch = epoch + 1, CommittedAtHeight = block.Height, BitcoinHeight = CommittedBitcoinHeight(block, db),
+                    LastModifiedHeight = StateWriteContext.StampHeight,
+                });
+        }
+
+        /// <summary>
+        /// The seed an emergency election for a stall at <paramref name="stallHeight"/> draws with, from the draw's gate: the
+        /// hash of a Bitcoin block fixed a VRF epoch before, which no committee at the stall can steer, where one was attested
+        /// in time; null otherwise (the election then draws with the VFX anchor's material, as below the gate).
+        /// </summary>
+        public static string? EmergencyFor(long stallHeight, LiteDatabase? db = null)
+        {
+            if (!Active(stallHeight) || !VerifiedXCore.Utilities.VrfSeed.Active(stallHeight)) return null;
+            var seed = EmergencyRows(db).FindById(VerifiedXCore.Utilities.VrfSeed.Epoch(stallHeight))?.Seed;
+            return string.IsNullOrEmpty(seed) ? null : seed;
+        }
+
+        public static EmergencySeedRow? EmergencyRow(long epoch, LiteDatabase? db = null) => EmergencyRows(db).FindById(epoch);
+
+        /// <summary>Pure: an emergency seed from a VRF epoch and its Bitcoin block's hash, under this chain's name.</summary>
+        public static string EmergencySeedOf(long epoch, string bitcoinBlockHash)
+        {
+            var text = $"{EmergencyDomain}|{ConsensusMessageFormatter.ChainId}|{epoch}|{bitcoinBlockHash.ToLowerInvariant()}";
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
         }
 
         private static void Commit(Block block, LiteDatabase? db)
         {
             var termStart = block.Height + Globals.SeatChangePointBlocks;
             if (Rows(db).FindById(termStart) != null) return;
-            var meta = BtcAttestStore.GetMeta(db);
-            long bitcoinHeight = 0;
-            if (meta != null && meta.TipHeight > 0 && BtcAttestStore.HeaderAt(meta.TipHeight, db) != null)
-                bitcoinHeight = meta.TipHeight + Globals.CommitteeSeedLagBitcoinBlocks;
             Rows(db).Upsert(new CommitteeSeedRow
             {
                 TermStartHeight = termStart,
                 CommittedAtHeight = block.Height,
-                BitcoinHeight = bitcoinHeight,
+                BitcoinHeight = CommittedBitcoinHeight(block, db),
                 LastModifiedHeight = StateWriteContext.StampHeight,
             });
+        }
+
+        /// <summary>The Bitcoin height a block commits a seed to: the attested tip plus the lag; 0 with nothing attested.</summary>
+        private static long CommittedBitcoinHeight(Block block, LiteDatabase? db)
+        {
+            var meta = BtcAttestStore.GetMeta(db);
+            if (meta != null && meta.TipHeight > 0 && BtcAttestStore.HeaderAt(meta.TipHeight, db) != null)
+                return meta.TipHeight + Globals.CommitteeSeedLagBitcoinBlocks;
+            return 0;
         }
 
         private static void FixSeed(long termStart, long height, LiteDatabase? db)
@@ -108,14 +192,18 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The seed from the attested headers now, or null when its block and the depth above it are not all attested and active.</summary>
-        private static string? ReadySeed(CommitteeSeedRow row, LiteDatabase? db)
+        private static string? ReadySeed(CommitteeSeedRow row, LiteDatabase? db) =>
+            ReadyHash(row.BitcoinHeight, db) is { } hash ? SeedOf(row.TermStartHeight, hash) : null;
+
+        /// <summary>The hash of the attested block at a Bitcoin height, once it and the depth above it are attested and active; null otherwise.</summary>
+        private static string? ReadyHash(long bitcoinHeight, LiteDatabase? db)
         {
-            if (row.BitcoinHeight <= 0) return null;
-            var block = BtcAttestStore.HeaderAt(row.BitcoinHeight, db);
+            if (bitcoinHeight <= 0) return null;
+            var block = BtcAttestStore.HeaderAt(bitcoinHeight, db);
             if (block == null) return null;
-            for (var h = row.BitcoinHeight + 1; h <= row.BitcoinHeight + BtcAttestRules.Depth; h++)
+            for (var h = bitcoinHeight + 1; h <= bitcoinHeight + BtcAttestRules.Depth; h++)
                 if (BtcAttestStore.HeaderAt(h, db) == null) return null;
-            return SeedOf(row.TermStartHeight, block.Hash);
+            return block.Hash;
         }
 
         /// <summary>The seed of the term starting at <paramref name="termStartHeight"/>, from state; null when the term has none (yet).</summary>
