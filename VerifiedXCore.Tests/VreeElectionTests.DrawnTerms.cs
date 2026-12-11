@@ -336,6 +336,38 @@ namespace VerifiedXCore.Tests
             Assert.Equal(anchorMaterial, VreeElection.EpochForStall(H, "h")!.Seed);
         }
 
+        /// <summary>
+        /// The first drawn term starts at the gate. Where that is also the seats' first change point, no set is in force at
+        /// the term's start (the set taken there governs the blocks after it). From the repair height the fill order reads the
+        /// first set there, so a vacant seat in the first term can be filled; below it the term has no fill order.
+        /// </summary>
+        [Fact]
+        public void TheFirstTermFromTheSeatsFirstChangePoint_HasAFillOrder_FromTheRepairHeight()
+        {
+            using var gates = new DrawnGates(H);
+            var prior = Globals.SeatPopulationHeight;
+            try
+            {
+                Globals.SeatPopulationHeight = H;
+                var seats = _electors.Concat(_committee).Select(m => m.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Upsert(new SeatSetRow { ChangePointHeight = H, Members = seats });
+                VreeElection.ClearCachesForTests();
+                var term = VreeElection.TermOf(_head, CasterMembershipStore.GetBySeq)!;
+                Assert.Equal(H, term.EffectiveFromHeight);
+                Assert.Null(ValidatorSeats.SetInForceAt(H));
+
+                Globals.TrustModelRepairHeight = H;
+                var order = VreeElection.FillOrder(term, _head)!;
+                Assert.Equal(seats.Count, order.Count);
+                Assert.Contains(VreeElection.NextFill(_head, CasterMembershipStore.GetBySeq), seats);
+
+                Globals.TrustModelRepairHeight = H + 1;
+                Assert.Null(VreeElection.FillOrder(term, _head));
+                Assert.Null(VreeElection.NextFill(_head, CasterMembershipStore.GetBySeq));
+            }
+            finally { Globals.SeatPopulationHeight = prior; }
+        }
+
         [Fact]
         public void BeforeItsTermEnds_AReachableCommitteeIsNotReplaced()
         {
