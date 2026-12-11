@@ -89,17 +89,37 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// address cost something: a registration alone does not. Throws when the registry cannot be read: the scan
         /// used is the one that reports a failed read instead of answering "nobody".
         /// </summary>
+        /// <remarks>
+        /// A validator's address has the room only once it has held it for <see cref="AddressSettleBlocks"/> blocks: a
+        /// validator the registry named then under another address is not given the room at its new one until that many
+        /// blocks have passed. Moving its registered address every few seconds, one funded validator could otherwise hold
+        /// the validator room from many addresses in turn. A validator the registry did not name then (a new one) has it
+        /// at once.
+        /// </remarks>
         internal static IReadOnlyCollection<string>? FundedValidatorAddresses()
         {
             if (!Globals.IsChainSynced || Globals.LastBlock == null) return null;
+            var height = Globals.LastBlock.Height;
+            Dictionary<string, string?> earlier;
+            using (VBTCValidatorRegistry.ReadingAside())
+                earlier = VBTCValidatorRegistry.GetActiveValidatorsAt(height - AddressSettleBlocks)
+                    .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.First().IPAddress, StringComparer.Ordinal);
             var addresses = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var validator in VBTCValidatorRegistry.FundedOnly(VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock.Height)))
+            foreach (var validator in VBTCValidatorRegistry.FundedOnly(VBTCValidatorRegistry.GetActiveValidatorsAt(height)))
             {
+                if (earlier.TryGetValue(validator.ValidatorAddress, out var before) && !SameAddress(before, validator.IPAddress)) continue;
                 if (IPAddress.TryParse(validator.IPAddress, out var ip))
                     addresses.Add(RemoteIp.Text(ip)!);
             }
             return addresses;
         }
+
+        /// <summary>Blocks a validator's registered address must have been its own before it has the validator room (about 20 minutes).</summary>
+        public const long AddressSettleBlocks = 100;
+
+        private static bool SameAddress(string? a, string? b) =>
+            IPAddress.TryParse(a, out var x) && IPAddress.TryParse(b, out var y) && RemoteIp.Text(x) == RemoteIp.Text(y);
 
         /// <summary>
         /// Kestrel connection middleware: a connection its source has no room for ends here, before TLS and before a
