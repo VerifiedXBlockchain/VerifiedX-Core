@@ -1386,7 +1386,7 @@ namespace VerifiedXCore
         /// its holders, and for at least <see cref="Services.ValidatorBond.KeyShareMinHoldBlocks"/> after its exit point; it is
         /// released <see cref="Services.ValidatorBond.KeyShareMaxHoldBlocks"/> after its exit point whatever is unswept (trust
         /// model of 3 December 2026, section 7, step 5). The evidence-window hold of <see cref="SlashBurnHeight"/> stays the
-        /// floor. It applies to every bond still locked here. Never before <see cref="SlashBurnHeight"/>.
+        /// floor. It applies to every bond still locked here. Never before <see cref="SlashBurnHeight"/> or <see cref="MigrateFirstHeight"/>.
         /// </summary>
         public static long KeyShareHoldHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>

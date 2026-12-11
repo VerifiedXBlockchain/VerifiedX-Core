@@ -101,7 +101,9 @@ namespace VerifiedXCore.Services
         public static AlarmFigures AlarmAt(long tip, LiteDatabase? db = null)
         {
             var next = tip + 1;
-            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight > 0 && ValidatorBond.Holds(b, next, db)).Select(b => b.Address).ToList();
+            // A bond that has exited is leaving, not joining, though it stays held through its wait (and, from
+            // Globals.KeyShareHoldHeight, while a current key lists it): it is neither waiting nor in the eligible set.
+            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight > 0 && b.ExitHeight == 0 && ValidatorBond.Holds(b, next, db)).Select(b => b.Address).ToList();
             var set = ValidatorSeats.SetInForceAt(next, db);
             var members = new HashSet<string>(set?.Members ?? new List<string>(), StringComparer.Ordinal);
             // S3C validators are not waiting to join. The seat rows say who is S3C once the seats are kept; before then their

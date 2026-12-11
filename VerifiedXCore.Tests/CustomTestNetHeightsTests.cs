@@ -492,6 +492,7 @@ namespace VerifiedXCore.Tests
             Globals.ElectionSlashBurnHeight = 9_000_000L;
             Globals.MembershipChainHeight = 8_000_000L;
             Globals.KeyShareHoldHeight = 9_000_000L;
+            Globals.MigrateFirstHeight = 9_000_000L;
             (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
             Globals.ApplyNetworkHeights();
 
@@ -500,6 +501,21 @@ namespace VerifiedXCore.Tests
             Assert.Equal(9_200_000L, Globals.SlashBurnHeight);
             Assert.Equal(9_200_000L, Globals.ElectionSlashBurnHeight);
             Assert.Equal(9_200_000L, Globals.KeyShareHoldHeight);       // the key-share hold never before the burn
+
+            // Nor before a leaving seat migrates first (unset there, unset here); the migrate-first height does not move.
+            Globals.MigrateFirstHeight = 9_400_000L;
+            Globals.KeyShareHoldHeight = 9_250_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_400_000L, Globals.KeyShareHoldHeight);
+            Assert.Equal(9_400_000L, Globals.MigrateFirstHeight);
+            Globals.MigrateFirstHeight = 9_000_000L;
+            Globals.KeyShareHoldHeight = 9_250_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_250_000L, Globals.KeyShareHoldHeight);
+            Assert.Equal(9_000_000L, Globals.MigrateFirstHeight);
+            Globals.MigrateFirstHeight = long.MaxValue;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.KeyShareHoldHeight);
 
             // Evidence set below either data rule moves up to the later of the two, and the burns with it; neither rule moves.
             Globals.EvidenceRecordHeight = 9_200_000L;

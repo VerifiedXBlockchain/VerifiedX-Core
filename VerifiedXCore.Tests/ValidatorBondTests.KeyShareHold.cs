@@ -41,10 +41,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A vault key recorded by the block at <paramref name="createdAt"/>, held by these validators, current or retired at <paramref name="retiredAt"/>.</summary>
-        private static void Key(string script, IEnumerable<V> holders, long createdAt, long retiredAt = 0) =>
+        private static void Key(string script, IEnumerable<V> holders, long createdAt, long retiredAt = 0, string vault = "vKeyHold") =>
             BtcAttestStore.SaveScript(new VaultDepositScriptRow
             {
-                ScriptHex = script, SmartContractUID = "vKeyHold", KeyUID = "vKeyHold-" + script, DepositAddress = "bc1q" + script, Generation = 0,
+                ScriptHex = script, SmartContractUID = vault, KeyUID = vault + "-" + script, DepositAddress = "bc1q" + script, Generation = 0,
                 Holders = holders.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), MinSigners = 2,
                 CreatedAtVfxHeight = createdAt, RetiredAtVfxHeight = retiredAt,
             });
@@ -308,6 +308,118 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(applied.Holds, rebuilt.Holds);
                 Assert.Equal(applied.HeldAt, rebuilt.HeldAt);
                 Assert.Equal(applied.Locked, rebuilt.Locked);
+            }
+            finally
+            {
+                Globals.IsResyncing = false;
+                Globals.StopAllTimers = false;
+            }
+        }
+
+        /// <summary>
+        /// Keys that follow one another without a gap hold the stake as one: a re-key that retires one key listing the address
+        /// and records another listing it in the same block, then another vault's key recorded before that one is retired,
+        /// hold it to the block after the last retirement. A key recorded after a gap does not reach back over it.
+        /// </summary>
+        [Fact]
+        public async Task ChainedKeysListingTheAddress_HoldTheStakeUntilTheLastIsRetired()
+        {
+            await StartTheRule();
+            using var gates = new KeyShareGates(Gate, Gate);
+            var holder = _old[1];
+            const long k1Retired = 40_000, k3Created = 55_000, k2Retired = 60_000, k3Retired = 70_000;
+            InBlocks(new Dictionary<long, Action>
+            {
+                [220] = () => Key("ba01", new[] { holder, _old[3], _old[4] }, createdAt: 220),
+                // K1 -> K2 in one re-key's block, the address in both.
+                [k1Retired] = () => { Retire("ba01", k1Retired); Key("ba02", new[] { holder, _old[3], _old[5] }, createdAt: k1Retired); },
+                [k3Created] = () => Key("bb01", new[] { holder, _old[6], _old[7] }, createdAt: k3Created, vault: "vKeyHoldOther"),
+                [k2Retired] = () => { Retire("ba02", k2Retired); Key("ba03", new[] { _old[3], _old[5], _old[6] }, createdAt: k2Retired); },
+                [k3Retired] = () => Retire("bb01", k3Retired),
+                // After the stake is free: a new key listing it does not take it back.
+                [k3Retired + 5] = () => Key("ba04", new[] { holder, _old[3], _old[5] }, createdAt: k3Retired + 5),
+            });
+            await Apply(220);
+            await Apply(ExitAt, ExitOf(holder));
+
+            await Apply(k1Retired);
+            Assert.Equal(ExitAt + 204_000, ValidatorBond.UnlockHeight(BondOf(holder)));      // K2 lists it, not retired
+            Assert.False((await Verify(Send(holder, _friend, 5_000M), k1Retired + 1)).Ok);  // not freed between K1 and K2
+            await Apply(k3Created);
+            await Apply(k2Retired);
+            Assert.Equal(ExitAt + 204_000, ValidatorBond.UnlockHeight(BondOf(holder)));      // the other vault's key still lists it
+            Assert.False((await Verify(Send(holder, _friend, 5_000M), k2Retired + 1)).Ok);
+            await Apply(k3Retired);
+            Assert.Equal(k3Retired + 1, ValidatorBond.UnlockHeight(BondOf(holder)));
+            Assert.False((await Verify(Send(holder, _friend, 5_000M), k3Retired)).Ok);
+            Assert.True((await Verify(Send(holder, _friend, 5_000M), k3Retired + 1)).Ok);
+
+            await Apply(k3Retired + 5);
+            var row = BondOf(holder);
+            Assert.Equal(k3Retired + 1, ValidatorBond.UnlockHeight(row));
+            Assert.False(ValidatorBond.Holds(row, k3Retired + 6));
+            Assert.True((await Verify(Send(holder, _friend, 5_000M), k3Retired + 6)).Ok);
+        }
+
+        /// <summary>
+        /// A rollback of the re-key's block takes the retirement back with it (the fast rollback finds Bitcoin attestation
+        /// state written above its target and restores a snapshot instead): the stake reads held at the latest again. The
+        /// same block replayed gives the same unlock, and the same reads at every height, as the first apply.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RollingBackTheReKeysBlock_AndReplayingIt_GivesTheSameUnlock(bool fast)
+        {
+            using var gates = new KeyShareGates(Gate, Gate);
+            var holder = _old[1];
+            const long retiredAt = 40_000;
+            InBlocks(new Dictionary<long, Action>
+            {
+                [220] = () => Key("bc01", new[] { holder, _old[3], _old[4] }, createdAt: 220),
+                [retiredAt] = () => { Retire("bc01", retiredAt); Key("bc02", new[] { _old[3], _old[4], _old[5] }, createdAt: retiredAt); },
+            });
+            var heights = new[] { ExitAt + 29_400, retiredAt - 1, retiredAt, retiredAt + 1, ExitAt + 204_000 };
+            (long Unlock, bool[] Holds, bool[] HeldAt, decimal[] Locked) Read()
+            {
+                var row = BondOf(holder);
+                return (ValidatorBond.UnlockHeight(row), heights.Select(h => ValidatorBond.Holds(row, h)).ToArray(),
+                    heights.Select(h => ValidatorBond.HeldAt(row, h)).ToArray(), heights.Select(h => ValidatorBond.LockedAmount(holder.Address, h)).ToArray());
+            }
+            try
+            {
+                await StartTheRule();
+                await Apply(220);
+                await Apply(ExitAt, ExitOf(holder));
+                await Apply(retiredAt - 1);
+                var before = Read();
+                Assert.Equal(ExitAt + 204_000, before.Unlock);
+                await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+
+                await Apply(retiredAt);
+                var applied = Read();
+                Assert.Equal(retiredAt + 1, applied.Unlock);
+                Assert.Equal(new[] { true, true, true, false, false }, applied.Holds);
+                Assert.NotNull(BlockRollbackUtility.WhyNotIncremental(new[] { Globals.LastBlock }, retiredAt - 1));
+
+                Assert.True(fast ? await BlockRollbackUtility.RollbackBlocksFast(1) : await BlockRollbackUtility.RollbackBlocks(1));
+                Assert.Equal(retiredAt - 1, Tip);
+                Assert.Equal(0, BtcAttestStore.ScriptRow("bc01")!.RetiredAtVfxHeight);
+                Assert.Null(BtcAttestStore.ScriptRow("bc02"));
+                var rolledBack = Read();
+                Assert.Equal(before.Unlock, rolledBack.Unlock);
+                Assert.Equal(before.Holds, rolledBack.Holds);
+                Assert.Equal(before.HeldAt, rolledBack.HeldAt);
+                Assert.Equal(before.Locked, rolledBack.Locked);
+                Assert.False((await Verify(Send(holder, _friend, 5_000M), retiredAt + 1)).Ok);
+
+                await Apply(retiredAt);
+                var replayed = Read();
+                Assert.Equal(applied.Unlock, replayed.Unlock);
+                Assert.Equal(applied.Holds, replayed.Holds);
+                Assert.Equal(applied.HeldAt, replayed.HeldAt);
+                Assert.Equal(applied.Locked, replayed.Locked);
+                Assert.True((await Verify(Send(holder, _friend, 5_000M), retiredAt + 1)).Ok);
             }
             finally
             {

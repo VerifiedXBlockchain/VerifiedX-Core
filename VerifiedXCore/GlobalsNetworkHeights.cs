@@ -205,8 +205,9 @@ namespace VerifiedXCore
             Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight,
                 Globals.ValidatorBondHeight >= long.MaxValue - 2 ? long.MaxValue : Globals.ValidatorBondHeight + 2);
             Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
-            // The key-share hold lengthens the evidence-window hold, so it starts no earlier: on any network.
-            Globals.KeyShareHoldHeight = Math.Max(Globals.KeyShareHoldHeight, Globals.SlashBurnHeight);
+            // The key-share hold lengthens the evidence-window hold, so it starts no earlier; and it holds a leaving seat only
+            // while its keys move, so it starts no earlier than a leaving seat migrating first: on any network.
+            Globals.KeyShareHoldHeight = Math.Max(Globals.KeyShareHoldHeight, Math.Max(Globals.SlashBurnHeight, Globals.MigrateFirstHeight));
             // A committee is drawn only from seats the roles read, under the membership chain and the election that ratifies
             // it; votes are cast by the seats, name the chain and can be evidence; nothing acts on finality before it is
             // recorded, and a finality vote burns only once an attestation does: on any network.
