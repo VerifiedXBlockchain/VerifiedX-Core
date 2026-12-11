@@ -37,9 +37,16 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         /// more of it: sixty full validator answers, about a megabyte, for one source's turn only.
         /// </summary>
         public const int MaxPendingBranchHeaders = 12_000;
+        /// <summary>
+        /// Seconds after which no further request starts in one source's turn of a header pass. With the last request's
+        /// own 30 seconds, a turn ends within a minute and a half, and the next source is asked; what was not served yet
+        /// is asked for on the next pass.
+        /// </summary>
+        public const int HeaderTurnSeconds = 60;
         /// <summary>Tests shorten these.</summary>
         internal TimeSpan StaleAfter = TimeSpan.FromSeconds(StaleTipSeconds);
         internal TimeSpan ValidatorRound = TimeSpan.FromSeconds(ValidatorRoundSeconds);
+        internal TimeSpan HeaderTurn = TimeSpan.FromSeconds(HeaderTurnSeconds);
         private readonly DateTime _createdAt = DateTime.UtcNow;
         /// <summary>
         /// Blocks kept on disk below the tip: two quiet ranges, which is everything report building can ask for again
@@ -320,13 +327,29 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                 // Its headers are kept for the rest of this source's turn, the source is asked to go on from the last
                 // of them, and the branch so far is offered again with what comes next. Never kept past the turn, and
                 // never more than MaxPendingBranchHeaders.
+                //
+                // A turn goes on only while each answer moves it forward: the best chain grows, the branch kept grows,
+                // or an answer of headers already held ends higher on the best chain than the last such answer (the
+                // source started further back than where its branch leaves this one, and is asked on from there). And
+                // no request starts once the turn has run HeaderTurn.
                 List<BtcHeader>? pending = null;
+                string? askOnFrom = null;
+                long heldUpTo = -1;
+                var moved = false;
+                var ranOut = false;
+                var turn = System.Diagnostics.Stopwatch.StartNew();
                 for (var round = 0; round < 60 && !ct.IsCancellationRequested; round++)
                 {
+                    if (turn.Elapsed >= HeaderTurn)
+                    {
+                        ranOut = true;
+                        break;
+                    }
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(30));
                     var locator = _chain.Locator();
                     if (pending != null) locator.Insert(0, pending[^1].Hash);
+                    else if (askOnFrom != null) locator.Insert(0, askOnFrom);
                     var headers = await source.GetHeadersAsync(locator, timeout.Token);
                     if (headers == null)
                     {
@@ -342,20 +365,43 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                         break;
                     }
                     if (headers.Count == 0) break;
-                    var run = pending != null && headers[0].PrevHash == pending[^1].Hash ? pending.Concat(headers).ToList() : headers;
+                    var hadPending = pending != null;
+                    var extendsPending = pending != null && headers[0].PrevHash == pending[^1].Hash;
+                    var run = extendsPending ? pending!.Concat(headers).ToList() : headers;
                     pending = null;
+                    askOnFrom = null;
 
                     BtcHeaderAdd outcome;
                     string? reason;
                     lock (_viewLock) outcome = _chain.Add(run, out reason);
                     if (outcome == BtcHeaderAdd.SideBranch)
                     {
+                        // An answer that does not go on from the branch kept adds nothing to it: the turn ends.
+                        if (hadPending && !extendsPending) break;
+                        // Nor is a header timed too far ahead followed yet, or anything after it (BtcHeaderChain.Add):
+                        // asking on past it adds nothing that is checked.
+                        var notAfter = BtcHeaderChain.Now() + BtcHeaderChain.MaxFutureSeconds;
+                        if (run.Any(h => h.Time > notAfter)) break;
                         if (run.Count > MaxPendingBranchHeaders) break;
                         pending = run;
                         continue;
                     }
+                    if (outcome == BtcHeaderAdd.Nothing && !hadPending)
+                    {
+                        // Every header already held, the last below the tip and above where the last such answer
+                        // ended: the source may have a branch that leaves this one further on.
+                        var lastHeld = _chain.HeightOf(headers[^1].Hash);
+                        if (lastHeld is long at && at > heldUpTo && at < _chain.TipHeight)
+                        {
+                            heldUpTo = at;
+                            askOnFrom = headers[^1].Hash;
+                            continue;
+                        }
+                        break;
+                    }
                     if (outcome == BtcHeaderAdd.Extended || outcome == BtcHeaderAdd.Reorganised)
                     {
+                        moved = true;
                         LastHeaderAtUtc = DateTime.UtcNow;
                         if (outcome == BtcHeaderAdd.Reorganised)
                             LogUtility.Log($"Bitcoin view: {reason} (now at {_chain.TipHeight} {_chain.Tip.Hash}).", "BtcLightClient.SyncHeadersAsync()");
@@ -369,6 +415,14 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                         break;
                     }
                     if (outcome != BtcHeaderAdd.Extended || headers.Count < 2000) break;
+                }
+
+                // A turn that ran its whole time and never moved the best chain held the pass for nothing: the source
+                // is left alone for a while, so that it cannot do so pass after pass.
+                if (ranOut && !moved)
+                {
+                    if (IsPeer(source)) Drop(source, "held its header turn without the best chain moving", TimeSpan.FromHours(1));
+                    else if (fromValidators.Contains(source)) _avoidUntil[source.Name] = DateTime.UtcNow + TimeSpan.FromMinutes(10);
                 }
             }
         }
