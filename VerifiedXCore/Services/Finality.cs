@@ -158,6 +158,10 @@ namespace VerifiedXCore.Services
             return FinalityVote.EpochOf(height) - final.Epoch >= Globals.FinalityOutageEpochs ? final.Epoch : null;
         }
 
+        /// <summary>Whether any counted vote targets a checkpoint after <paramref name="epoch"/>: some seat is voting.</summary>
+        public static bool SomeVoteCountedSince(long epoch, LiteDatabase? db = null) =>
+            Votes(db).Exists(x => x.TargetEpoch > epoch && x.Counted);
+
         /// <summary>Whether a counted vote of <paramref name="voter"/> targets a checkpoint after <paramref name="epoch"/>.</summary>
         public static bool VotedSince(string voter, long epoch, LiteDatabase? db = null) =>
             Votes(db).Exists(x => x.Voter == voter && x.TargetEpoch > epoch && x.Counted);
