@@ -1,0 +1,111 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// Per-vault reads that block validation and application make are answered from the vault's own rows, not by stepping
+    /// through every vault's: the same rows as the full read, through an index seek.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class VaultFigureReadsTests : IDisposable
+    {
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath;
+
+        public VaultFigureReadsTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"vault_figure_reads_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            _priorCustomPath = Globals.CustomPath;
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+        }
+
+        public void Dispose()
+        {
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static readonly string LongVault = new string('v', 300) + ":1";
+        private static readonly string[] Vaults = { "vault:1", "VAULT:1", "vault:2", "vault", "va‍ult:1", LongVault, LongVault.ToUpperInvariant(), "" };
+        private static readonly string[] Asked = Vaults.Concat(new[] { " vault:1", "vault:3", LongVault + "x", "|long", "|none", "‍" }).ToArray();
+
+        private static LiteDB.ILiteCollection<VaultWithdrawalRow> Rows => BtcAttestStore.Db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals);
+
+        // ── Shares still owed back ────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The read as it was: every row with a share-return height above 0, any vault, then the vault's kept.</summary>
+        private static List<string> OwedFullRead(string scUID)
+        {
+            var collation = BtcAttestStore.Db.Collation;
+            return Rows.Find(LiteDB.Query.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
+                .Where(x => x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
+                    && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
+                .Select(r => r.Ref).OrderBy(r => r, StringComparer.Ordinal).ToList();
+        }
+
+        private static List<string> Owed(string scUID)
+        {
+            var refs = BtcAttestStore.SharesStillOwed(scUID).Select(r => r.Ref).ToList();
+            Assert.Equal(refs.Count, refs.Distinct(StringComparer.Ordinal).Count());
+            return refs.OrderBy(r => r, StringComparer.Ordinal).ToList();
+        }
+
+        [Fact]
+        public void AVaultsOwedShares_AreTheRowsTheFullReadFound()
+        {
+            var n = 0;
+            foreach (var vault in Vaults)
+                for (var i = 0; i < 6; i++)
+                    BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                    {
+                        Ref = $"r{n++}", SmartContractUID = vault, RequestHash = $"h{n}", AmountSats = 1_000, FeeRate = 1, RequestVfxHeight = 100,
+                        State = i == 5 ? VaultWithdrawalState.Pinned : VaultWithdrawalState.Settled,
+                        ShareReturnSats = i == 4 ? 0 : 50,
+                        ShareReturnDueBitcoinHeight = i == 0 ? 0 : 800 + i,
+                        ShareReturnedAtVfxHeight = i == 3 ? 7 : 0,
+                    });
+            // Shares change as they are paid back: the field goes back to 0 and the row leaves the index's vault key.
+            foreach (var row in Rows.FindAll().ToList().Where((_, i) => i % 5 == 1))
+            {
+                row.ShareReturnDueBitcoinHeight = 0;
+                BtcAttestStore.SaveWithdrawal(row);
+            }
+
+            var found = 0;
+            foreach (var vault in Asked)
+            {
+                var expected = OwedFullRead(vault);
+                Assert.Equal(expected, Owed(vault));
+                found += expected.Count;
+            }
+            Assert.True(found > 0);
+            Assert.Equal(OwedFullRead(null!), Owed(null!));
+        }
+
+        [Fact]
+        public void AVaultsOwedShares_AreReadThroughTheirIndex_WithoutOtherVaultsRows()
+        {
+            for (var i = 0; i < 2_000; i++)
+                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                {
+                    Ref = $"other{i}", SmartContractUID = $"other:{i}", RequestHash = $"o{i}", AmountSats = 1_000, FeeRate = 1, RequestVfxHeight = 100,
+                    State = VaultWithdrawalState.Settled, ShareReturnSats = 50, ShareReturnDueBitcoinHeight = 900,
+                });
+            var plan = BtcAttestStore.Db.GetCollection(BtcAttestStore.Withdrawals).Query()
+                .Where(LiteDB.Query.EQ(BtcAttestStore.OwedShareIndexExpression, "vault:1")).GetPlan();
+            Assert.Equal(BtcAttestStore.OwedShareIndexName, plan["index"]["name"].AsString);
+            Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
+            Assert.False(plan.ContainsKey("filters"));
+            Assert.Empty(BtcAttestStore.SharesStillOwed("vault:1"));
+        }
+    }
+}

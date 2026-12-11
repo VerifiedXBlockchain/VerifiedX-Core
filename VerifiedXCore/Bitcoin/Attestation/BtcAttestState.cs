@@ -449,6 +449,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A vault's rows in one state are read without its rows in every other state, which are never deleted.
             try { withdrawals.EnsureIndex(VaultStateIndexName, VaultStateIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal vault and state index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // A vault's shares still owed are read without every other vault's.
+            try { withdrawals.EnsureIndex(OwedShareIndexName, OwedShareIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal owed-share index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var payments = db.GetCollection<VaultPaymentRow>(Payments);
             payments.EnsureIndex(x => x.SmartContractUID);
             payments.EnsureIndex(x => x.BitcoinHeight);
@@ -694,17 +697,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The vault's settled withdrawals whose share is still owed back (recorded, not yet paid back). Read through the
-        /// index on <see cref="VaultWithdrawalRow.ShareReturnDueBitcoinHeight"/>, which is above 0 exactly while a share is
-        /// owed: settled rows with nothing owed (nearly all of them) are never loaded.
+        /// The index on a withdrawal whose share is still owed back (<see cref="VaultWithdrawalRow.ShareReturnDueBitcoinHeight"/>
+        /// above 0): its vault UID when that is at most 200 characters, '|long' for a longer one; every row with nothing
+        /// owed under '|none'. A vault's owed shares are then read without stepping through every other row.
+        /// </summary>
+        internal const string OwedShareIndexExpression = "IIF($.ShareReturnDueBitcoinHeight > 0, IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long'), '|none')";
+        internal const string OwedShareIndexName = "OwedShareVault";
+
+        /// <summary>
+        /// The vault's settled withdrawals whose share is still owed back (recorded, not yet paid back). Read through
+        /// <see cref="OwedShareIndexExpression"/>: the rows keyed under the vault, and those of a UID too long to key, each
+        /// checked against the vault. Rows with nothing owed (nearly all of them) and other vaults' owed rows are never
+        /// loaded. A UID asked for that the index does not key (empty, or over 200 characters) is read as before.
         /// </summary>
         public static List<VaultWithdrawalRow> SharesStillOwed(string scUID, LiteDatabase? db = null)
         {
             var d = db ?? Db;
             var collation = d.Collation;
-            return d.GetCollection<VaultWithdrawalRow>(Withdrawals)
-                .Find(LiteDB.Query.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
-                .Where(x => x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
+            var col = d.GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var candidates = string.IsNullOrEmpty(scUID) || scUID.Length > 200
+                ? col.Find(LiteDB.Query.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
+                : col.Find(LiteDB.Query.EQ(OwedShareIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(OwedShareIndexExpression, "|long")));
+            return candidates
+                .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
+                .Where(x => x.ShareReturnDueBitcoinHeight > 0 && x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
                     && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
                 .ToList();
         }
