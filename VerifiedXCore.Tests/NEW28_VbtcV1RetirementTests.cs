@@ -288,6 +288,105 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        // ── the answer is kept with the height it was read at ──
+
+        /// <summary>
+        /// A contract that declares the V1 Tokenization feature and evolves with the chain's height, whose code fails when
+        /// it is handed <paramref name="failsAt"/>: read at that height it is no V1 contract (its code does not run), read
+        /// at any other it is one.
+        /// </summary>
+        private string HeightDependentV1(string uid, long failsAt)
+        {
+            var evolving = new SmartContractFeatures
+            {
+                FeatureName = FeatureName.Evolving,
+                FeatureFeatures = Newtonsoft.Json.Linq.JArray.FromObject(new[]
+                {
+                    new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first", IsDynamic = true, EvolveBlockHeight = 1 },
+                    new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second", IsDynamic = true, EvolveBlockHeight = 2 },
+                }),
+            };
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, _owner.Address, new List<SmartContractFeatures> { evolving, V1Feature() }, name: "Evolving"));
+            const string head = "function DynamicEvolve(evoDate : int, evoBlock : int) : int";
+            var at = source.IndexOf(head, StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            at = source.IndexOf('{', at) + 1;
+            source = source.Insert(at, Environment.NewLine + "   var fails = 1 / (evoBlock - " + failsAt + ")" + Environment.NewLine);
+            // Written by hand, as anyone can: the conversions the writer's evolve functions use are not timeless built-ins.
+            source = System.Text.RegularExpressions.Regex.Replace(source, @"\bstring\(\w+\)", "\"0\"");
+            source = System.Text.RegularExpressions.Regex.Replace(source, @"\bint\(\w+\)", "0");
+            var body = NEW29_ContractCodeTests.Body(source);
+            Assert.Null(LedgerIntegrityRules.NotTimelessBecause(body));
+            Save(uid, body);
+            return body;
+        }
+
+        /// <summary>
+        /// A node read a contract at its own tip while judging a transaction that was then refused, and kept the answer.
+        /// Later, judging a block, it answered from what it had kept instead of reading the contract at the block's height
+        /// as every other node did, so it alone refused the block. The answer is kept with the height it was read at, and
+        /// a block is judged by the contract as it reads at the block's height, whatever this node judged before.
+        /// </summary>
+        [Fact]
+        public async Task ARefusedTransaction_DoesNotChangeHowALaterBlockReadsTheContract()
+        {
+            var priorRule = Globals.PathAuditRulesHeight;
+            Globals.PathAuditRulesHeight = _gate; // in a block the contract is handed the block before it
+            try
+            {
+                var uid = Guid.NewGuid().ToString("N") + ":1790700005";
+                var block = Globals.LastBlock.Height + 10;                                    // read at the block before it
+                var body = HeightDependentV1(uid, failsAt: block - 1);
+                var transfer = Tx(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = _other.Address, Data = body } }, TransactionType.TKNZ_TX);
+                var blockTime = TimeUtil.GetTime();
+
+                // Every node reading the block: at the block's height the contract is no V1 contract.
+                var before = await TransactionValidatorService.VerifyTX(transfer, false, true, false, null, false, block, blockTime);
+                Assert.True(before.Item1, before.Item2);
+
+                // This node is sent the transaction now: at its tip the contract reads as V1, and the transaction is refused.
+                var admission = await TransactionValidatorService.VerifyTX(transfer);
+                Assert.False(admission.Item1);
+                Assert.Equal(LedgerIntegrityRules.VbtcV1RetiredMessage, admission.Item2);
+
+                // The block reads as it did before, live and in a download.
+                Assert.Equal(before, await TransactionValidatorService.VerifyTX(transfer, false, true, false, null, false, block, blockTime));
+                Assert.Equal(before, await TransactionValidatorService.VerifyTX(transfer, true, true, false, null, false, block, blockTime));
+
+                // A block at a height where the contract reads as V1 still refuses it.
+                var atTip = await TransactionValidatorService.VerifyTX(transfer, false, true, false, null, false, Globals.LastBlock.Height + 1, blockTime);
+                Assert.False(atTip.Item1);
+                Assert.Equal(LedgerIntegrityRules.VbtcV1RetiredMessage, atTip.Item2);
+            }
+            finally { Globals.PathAuditRulesHeight = priorRule; }
+        }
+
+        /// <summary>A contract whose reading does not depend on the height is read once, at any height, as before.</summary>
+        [Fact]
+        public void AContractThatDoesNotEvolve_IsReadOnce_AtAnyHeight()
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1736000002";
+            var body = V1Body(uid);
+            Save(uid, body);
+            var reads = 0;
+            var priorTip = Globals.LastBlock;
+            try
+            {
+                SmartContractMain.DecompileForTests = text => { if (text == body) reads++; };
+                Assert.True(VBTCService.IsVbtcV1Contract(SmartContractStateTrei.GetSmartContractState(uid)));
+                Globals.LastBlock = new Block { Height = priorTip.Height + 5 };
+                Assert.True(VBTCService.IsVbtcV1Contract(SmartContractStateTrei.GetSmartContractState(uid)));
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), priorTip.Height + 50))
+                    Assert.True(VBTCService.IsVbtcV1Contract(SmartContractStateTrei.GetSmartContractState(uid)));
+                Assert.Equal(1, reads);
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                Globals.LastBlock = priorTip;
+            }
+        }
+
         private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
     }
 }
