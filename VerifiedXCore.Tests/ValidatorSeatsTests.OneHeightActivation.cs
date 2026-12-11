@@ -128,25 +128,35 @@ namespace VerifiedXCore.Tests
                 foreach (var cp in new[] { Gate + 100, Gate + 200, Gate + 300 })
                     Assert.Equal(seats, Members(cp));
 
-                // No term has its Bitcoin seed, and every one rotates: the anchor material, the seats as electors.
+                // No term has its Bitcoin seed, and every one rotates with the anchor material. Each committee is the one the
+                // rotation before it drew (its rung 0), so from the second term on the outgoing committee is five seats, left
+                // out of the next draw: the electorate is the other seats, never dark, and each committee hands over to new
+                // members. (A rotation signed by the electors and appended is VreeElectionTests'
+                // FromTheRepairHeight_ATermWithNoBitcoinSeed_RotatesWithTheEmergencySeed_AndIsRatified.)
                 var anchorMaterial = Utilities.VrfSeed.SeedMaterialAt(Utilities.VrfSeed.AnchorHeight(Gate + 100 - Deadline));
                 Assert.NotNull(anchorMaterial);
-                var records = new[]
+                var current = Committee(0, 1, "Genesis");                                           // the gate's term, lapsing at 700
+                for (var i = 0; i < 3; i++)
                 {
-                    Committee(0, 1, "Genesis"),                                                     // the gate's term, lapsing at 700
-                    Committee(1, Gate + 112, VreeElection.ScheduledRotationChangeType),             // lapsing at 800
-                    Committee(2, Gate + 212, VreeElection.ScheduledRotationChangeType),             // lapsing at 900
-                };
-                for (var i = 0; i < records.Length; i++)
-                {
-                    var term = VreeElection.TermOf(records[i], _ => null)!;
+                    var term = VreeElection.TermOf(current, _ => null)!;
                     Assert.Equal(Gate + 100 * (i + 1), term.LapseHeight);
                     Assert.Null(CommitteeSeed.For(term.LapseHeight));
                     Assert.Equal(VreeElection.RotationSeedSource.Anchor, VreeElection.RotationSeed(term).Source);
-                    var epoch = VreeElection.EpochForRotation(term, records[i]);
+                    var epoch = VreeElection.EpochForRotation(term, current);
                     Assert.NotNull(epoch);
                     Assert.False(epoch!.Dark);
-                    Assert.Equal(seats, epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal).ToList());
+                    var outgoing = current.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+                    Assert.Equal(seats.Where(a => !outgoing.Contains(a)), epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal));
+
+                    var next = VreeElection.RungMembers(epoch.Ranked, 0);
+                    Assert.Equal(VreeElection.RungSize, next.Count);
+                    Assert.All(next, a => Assert.Contains(a, seats));
+                    Assert.Empty(next.Intersect(outgoing));
+                    current = new CasterMembershipRecord
+                    {
+                        RecordSeq = i + 1, EffectiveFromHeight = term.LapseHeight + VreeElection.HandoverBlocks, ChangeType = VreeElection.ScheduledRotationChangeType,
+                        Casters = next.Select(a => new CasterInfo { Address = a }).ToList(),
+                    };
                 }
 
                 // And it is shown: three rotations in a row without the Bitcoin seed.
