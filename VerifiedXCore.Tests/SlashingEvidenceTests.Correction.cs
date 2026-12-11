@@ -186,6 +186,46 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A correction's credit at its block is not spendable there, on a node with the correction as on one without: the
+        /// block's transactions are judged on the balance its parent left, so a send of the credit is refused at the
+        /// correction's block on every node, for the same reason, and taken at the next, whose texts sign a digest that covers
+        /// the correction's entry.
+        /// </summary>
+        [Fact]
+        public async Task ACorrectionsCredit_IsNotSpendableInItsOwnBlock_OnAnyNode_AndIsFromTheNext()
+        {
+            await StartTheChain(5);
+            await Advance(3);
+            var culprit = _members[^1];
+            Bond(new ValidatorBondRow { Address = culprit.Address, BondedAtHeight = 1, FundedSinceHeight = 1 });
+            var (key, _) = await BurnAtTip(culprit, 7_500M, Signers[0]);
+            Assert.Equal(2_500M, Balance(culprit));
+            var correctAt = Tip + 1;
+            var correction = new SlashCorrection(culprit.Address, key, correctAt, 5_000M);
+            var send = Transfer(culprit, Signers[0], 5_000.0M);                    // spelled as a relayed block spells it, so its hash survives the trip
+
+            var without = await Verify(send, correctAt);
+            Pin(correction);
+            var with = await Verify(send, correctAt);
+            Assert.False(with.Ok);
+            Assert.Equal(without, with);
+            var since = DateTime.UtcNow.AddSeconds(-1);
+            Assert.False(await Take(Next(send)));
+            Assert.Contains(RollbacksSince(since), r => r.Message.Contains(with.Why));
+            Assert.Equal(correctAt - 1, Tip);
+
+            Assert.True(await Take(Next()));
+            Assert.Equal(correctAt, Tip);
+            Assert.Equal(7_500M, Balance(culprit));
+            var again = Transfer(culprit, Signers[0], 5_000.0M);                   // the same send, built afresh
+            var taken = await Verify(again, Tip + 1);
+            Assert.True(taken.Ok, taken.Why);
+            Assert.True(await Take(Next(again)));
+            Assert.Equal(2_500M - again.Fee, Balance(culprit));
+            Assert.Null(SlashDigest.MismatchWithEvidence());
+        }
+
+        /// <summary>
         /// A correction that finds no slash to correct (an offence only recorded, none recorded, another address's, one
         /// corrected already) writes nothing at its block; neither does a list with nothing at the block, nor any list below
         /// the burn height. Every table and balance is as it was, byte for byte.

@@ -1301,7 +1301,7 @@ namespace VerifiedXCore
         /// <see cref="SigningRecordBlocks"/> blocks, N the seats in force at the block (Services.SlashingEvidence.EjectionCap).
         /// The offence past the cap is recorded, burns nothing and is held (its signer's bond frozen, its stake locked past any
         /// exit), and from it burning pauses on the whole chain: every later offence is recorded and held, until a release
-        /// resumes it at a block of <see cref="SlashResumes"/>, from which the window's count starts again.
+        /// resumes it with a block of <see cref="SlashResumes"/>; from the block after it the window's count starts again.
         /// No burn height is ever below it (<see cref="SlashBurnHeight"/>, <see cref="ElectionSlashBurnHeight"/>,
         /// <see cref="FinalitySlashBurnHeight"/>), so nothing burns without the cap.
         /// </summary>
@@ -1310,8 +1310,8 @@ namespace VerifiedXCore
         public const long SlashEjectionCapTestnetHeight = long.MaxValue;
 
         /// <summary>
-        /// The resumes in force (Services.SlashResumes): at each one's block burning resumes, and the held offences it lists
-        /// burn there, once. Set from <see cref="SlashResumesMainnet"/>, <see cref="SlashResumesTestnet"/> or the custom
+        /// The resumes in force (Services.SlashResumes): each one's block writes only its digest entry; from the next block,
+        /// whose texts sign a digest covering it, burning resumes and the held offences it lists burn there, once. Set from <see cref="SlashResumesMainnet"/>, <see cref="SlashResumesTestnet"/> or the custom
         /// testnet's list (GlobalsNetworkHeights) when the heights are applied, and checked there: a list a node cannot apply
         /// stops it. A consensus value, never read from node configuration.
         /// </summary>

@@ -40,9 +40,9 @@ namespace VerifiedXCore.Services
     /// <item>An entry for every evidence row recorded from the evidence height (amount 0 for a row that burned nothing, the
     /// burned amount for one that burned), written in the same write as its row and undone with it; and, from B5, one for
     /// every correction (<see cref="CorrectionKind"/>, through <see cref="Append"/>); from the ejection cap, one more for every
-    /// held offence (<see cref="HeldKind"/>, amount 0, after the row's own of amount 0), one for every held offence a
-    /// resume burned (<see cref="HeldBurnKind"/>, the amount burned, at the resume's block) and one for every resume
-    /// (<see cref="ResumeKind"/>, amount 0, after its burns).</item>
+    /// held offence (<see cref="HeldKind"/>, amount 0, after the row's own of amount 0), one for every resume
+    /// (<see cref="ResumeKind"/>, amount 0, at its block, the only thing its block writes) and one for every held offence a
+    /// resume burned (<see cref="HeldBurnKind"/>, the amount burned, at the block after the resume's, where it takes effect).</item>
     /// <item>The digest a text at h signs is the last D_k applied at or below h − 1 (D_0 when none): the parent's.</item>
     /// </list>
     /// Below the evidence height field 10 is '-', on every node, and nothing here is read or written.
@@ -58,12 +58,13 @@ namespace VerifiedXCore.Services
         /// in the same write, so the hold, and with it the pause, is part of what the digest covers.
         /// </summary>
         public const string HeldKind = "Held";
-        /// <summary>The kind of the entry a resume's burn of a held offence appends (Globals.SlashResumes): the VFX it burned.</summary>
+        /// <summary>The kind of the entry a resume's burn of a held offence appends (Globals.SlashResumes), at the block after the resume's: the VFX it burned.</summary>
         public const string HeldBurnKind = "HeldBurn";
 
         /// <summary>
-        /// The kind of the entry every resume (Globals.SlashResumes) appends at its block, after its held burns: no address
-        /// (<see cref="ResumeAddress"/>), amount 0. A node without the resume signs another digest from that block.
+        /// The kind of the entry every resume (Globals.SlashResumes) appends at its block, the only write of that block: no
+        /// address (<see cref="ResumeAddress"/>), amount 0. A node without the resume signs another digest from the next
+        /// block, where the resume takes effect, and is outvoted there before any of that block's transactions is judged.
         /// </summary>
         public const string ResumeKind = "Resume";
         /// <summary>The address field of a resume's entry, which names none (the digest's own spelling of an empty field).</summary>
@@ -336,10 +337,11 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The ejection cap's part of <see cref="MismatchWithEvidence"/>: every held row has its one Held entry (the block that
         /// recorded it, the signer, amount 0) and, until a resume burns it, burned nothing; every row a resume burned has its
-        /// one HeldBurn entry (that block, the signer, the amount the row burned) and is a held burn a pinned resume lists at
-        /// that block; every Held and HeldBurn entry is such a row's; every pinned resume at or below the block this state is
-        /// applied through has its one Resume entry at its block, and every Resume entry is a pinned resume's; and no pinned held
-        /// burn there should have burned and did not (a state that crossed it on a build without it).
+        /// one HeldBurn entry (that block, the signer, the amount the row burned) and is a held burn of the pinned resume that
+        /// takes effect at that block (pinned at the block below); every Held and HeldBurn entry is such a row's; every pinned
+        /// resume at or below the block this state is applied through has its one Resume entry at its block, and every Resume
+        /// entry is a pinned resume's; and no held burn of a resume that took effect at or below that block should have burned
+        /// and did not (a state that crossed it on a build without it).
         /// </summary>
         private static string? HeldMismatch(List<SlashDigestEntry> entries, List<ValidatorEvidenceRow> rows, LiteDatabase d)
         {
@@ -369,8 +371,8 @@ namespace VerifiedXCore.Services
                     return $"the evidence row {row.Key} burned by a resume at block {burnedAt} has {(burn?.Count ?? 0)} held burn entries, not one.";
                 if (burn[0].Height != burnedAt || burn[0].Address != row.Address || burn[0].Amount != row.Burned)
                     return $"the held burn entry {burn[0].Id} is not the one the evidence row {row.Key} gives (block {burn[0].Height}/{burnedAt}, amount {burn[0].Amount}/{row.Burned}).";
-                if (SlashResumes.At(burnedAt)?.HeldBurns.Any(h => h.OffenceKey == row.Key && h.Address == row.Address) != true)
-                    return $"the evidence row {row.Key} was burned by a resume at block {burnedAt}, which no resume this node holds lists.";
+                if (SlashResumes.TakingEffectAt(burnedAt)?.HeldBurns.Any(h => h.OffenceKey == row.Key && h.Address == row.Address) != true)
+                    return $"the evidence row {row.Key} was burned by a resume at block {burnedAt}, which no resume this node holds lists to take effect there.";
             }
             var held = rows.Where(r => r.Held == true).Select(r => SlashResumes.HeldSourceOf(r.Key)).ToHashSet(StringComparer.Ordinal);
             if (entries.FirstOrDefault(e => e.Kind == HeldKind && !held.Contains(e.Source)) is { } strayHold)
@@ -385,16 +387,18 @@ namespace VerifiedXCore.Services
             var through = StateData.StateAppliedThrough;
             foreach (var resume in ResumesCrossed())
             {
-                foreach (var h in resume.HeldBurns)
-                    if (SlashingEvidence.HeldBurnNoOp(h, resume.Height, d) == null)
-                        return $"the held burn of {h.OffenceKey} at block {resume.Height} was not applied to this state (applied through block {through}).";
+                var effective = SlashResumes.EffectiveFrom(resume.Height);
+                if (effective <= through)
+                    foreach (var h in resume.HeldBurns)
+                        if (SlashingEvidence.HeldBurnNoOp(h, effective, d) == null)
+                            return $"the held burn of {h.OffenceKey} at block {effective} (the resume of block {resume.Height}) was not applied to this state (applied through block {through}).";
                 if (!resumes.TryGetValue(SlashResumes.ResumeSourceOf(resume.Height), out var mine) || mine.Count != 1 || mine[0].Height != resume.Height)
                     return $"the resume at block {resume.Height} has {(mine?.Count ?? 0)} resume entries at its block, not one (applied through block {through}).";
             }
             return null;
         }
 
-        /// <summary>The pinned resumes at or below the block this state is applied through, from the cap height: each wrote its entry.</summary>
+        /// <summary>The pinned resumes at or below the block this state is applied through, from the cap height: each wrote its entry at its block (and its held burns at the next).</summary>
         private static IEnumerable<SlashResume> ResumesCrossed()
         {
             var through = StateData.StateAppliedThrough;

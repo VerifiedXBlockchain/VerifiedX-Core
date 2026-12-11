@@ -64,7 +64,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         public bool? Held { get; set; }
         /// <summary>
-        /// The block whose resume (Globals.SlashResumes) burned this held offence and slashed its bond; null while none has.
+        /// The block at which a resume (Globals.SlashResumes) burned this held offence and slashed its bond (the block after the
+        /// resume's own, where it takes effect); null while none has.
         /// <see cref="Burned"/>, <see cref="DebitPending"/> and <see cref="BalanceBeforeDebit"/> then describe that burn.
         /// </summary>
         public long? HeldBurnedAtHeight { get; set; }

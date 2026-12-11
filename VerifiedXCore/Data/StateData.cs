@@ -484,8 +484,9 @@ namespace VerifiedXCore.Data
             }
             try
             {
-                // After the corrections, before the transactions: a resume pinned at this block ends a pause of burning, and the
-                // held offences it lists burn here, before any evidence of the block (Globals.SlashEjectionCapHeight).
+                // After the corrections, before the transactions: a resume pinned at the block below ends a pause of burning
+                // from here, and the held offences it lists burn here, before any evidence of the block; a resume pinned at this
+                // block writes only its digest entry (Globals.SlashEjectionCapHeight).
                 VerifiedXCore.Services.SlashingEvidence.ApplyResumes(block.Height, block.StateRoot);
             }
             catch (Exception ex)

@@ -18,8 +18,8 @@ namespace VerifiedXCore.Tests
     /// The ejection cap (Globals.SlashEjectionCapHeight): in any window of Globals.SigningRecordBlocks blocks evidence ejects
     /// at most max(2, floor(N / 10)) addresses, N the seats in force at the block. The offence past it is recorded, burns
     /// nothing, ejects nobody and is held, with a Held digest entry after its own; burning then pauses on the whole chain,
-    /// whatever the window, until a pinned resume (Globals.SlashResumes) ends it at its block and burns the held offences it
-    /// lists there, once. Corrections and every kind (attestation, finality) count alike. Below the cap height nothing changes.
+    /// whatever the window, until a pinned resume (Globals.SlashResumes): its block writes only its digest entry, and from
+    /// the next block, whose texts sign a digest covering it, the pause ends and the held offences it lists burn, once. Corrections and every kind (attestation, finality) count alike. Below the cap height nothing changes.
     /// Driven through VerifyTX at a height, ValidateBlock and UpdateTreis, the fast rollback, a snapshot restore and a
     /// rebuild, with seat sets of three to 512 and ValidatorSeats.MaxSeats.
     /// </summary>
@@ -221,9 +221,10 @@ namespace VerifiedXCore.Tests
         // ── The resume ──────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// A resume ends the pause at its block and burns the held offences it lists there, before the block's transactions,
-        /// once: the stake, the bond slashed at the resume's block, the row marked, a HeldBurn entry. A held offence it does
-        /// not list stays held. Burning resumes from its block, and its burns are a release's, not counted against the cap.
+        /// A resume's block writes its digest entry and nothing else: burning is still paused there. From the next block the
+        /// pause is over, and the held offences it lists burn there, before the block's transactions, once: the stake, the
+        /// bond slashed at that block, the row marked, a HeldBurn entry. A held offence it does not list stays held. Its burns
+        /// are a release's, not counted against the cap.
         /// </summary>
         [Fact]
         public async Task AResume_EndsThePause_BurnsTheHeldOffencesItListsOnce_AndBurningResumesFromIt()
@@ -248,25 +249,34 @@ namespace VerifiedXCore.Tests
             var before = (Image(), DigestImage(), BondImage(voters[2]), BalanceOf(voters[2]));
             Assert.True(await Take(Next()));
             Assert.Equal(before, (Image(), DigestImage(), BondImage(voters[2]), BalanceOf(voters[2])));
-            Assert.True(SlashingEvidence.BurnPaused(Tip + 1, sameBlock: false) == false);   // the resume applies at the next block's start
-            Assert.True(SlashingEvidence.BurnPaused(Tip, sameBlock: true));
+            Assert.True(SlashingEvidence.BurnPaused(at, sameBlock: false));
+            Assert.Contains("burning is paused", SlashingEvidence.HoldReason(at, DbContext.DB_BtcAttest));   // evidence in the resume's block is held
 
-            // At its block: the listed offence burns, before the block's evidence, which burns too.
+            // At its block: its entry, chained on the last, and nothing else; burning is still paused there.
             var parent = SlashDigest.AsOf(Tip);
-            Assert.True(await Take(Next(Sent(Signers[1], DoubleVote(voters[4], F, NewestTarget(Tip + 1))))));
+            Assert.True(await Take(Next()));
             Assert.Equal(at, Tip);
+            Assert.Equal(before.Item1, Image());
+            Assert.Equal((before.Item3, before.Item4), (BondImage(voters[2]), BalanceOf(voters[2])));
+            var resumeEntry = Assert.Single(SlashDigest.AllEntries(), e => e.Height == at);
+            Assert.Equal((SlashDigest.ResumeKind, SlashDigest.ResumeAddress, 0M, SlashResumes.ResumeSourceOf(at)), (resumeEntry.Kind, resumeEntry.Address, resumeEntry.Amount, resumeEntry.Source));
+            Assert.Equal(SlashDigest.Next(parent, SlashDigest.ResumeKind, SlashDigest.ResumeAddress, at, 0M), resumeEntry.Digest);
+            Assert.True(SlashingEvidence.BurnPaused(at, sameBlock: true));
+            Assert.False(SlashingEvidence.BurnPaused(at + 1));
+
+            // From the next block: the listed offence burns, before the block's evidence, which burns too.
+            var effect = at + 1;
+            Assert.True(await Take(Next(Sent(Signers[1], DoubleVote(voters[4], F, NewestTarget(Tip + 1))))));
+            Assert.Equal(effect, Tip);
             var row = SlashingEvidence.Row(heldKey)!;
-            Assert.Equal((true, 5_000M, (long?)at, false), (row.Held, row.Burned, row.HeldBurnedAtHeight, row.DebitPending));
-            Assert.Equal(at, ValidatorBond.Row(voters[2].Address)!.SlashedAtHeight);
+            Assert.Equal((true, 5_000M, (long?)effect, false), (row.Held, row.Burned, row.HeldBurnedAtHeight, row.DebitPending));
+            Assert.Equal(effect, ValidatorBond.Row(voters[2].Address)!.SlashedAtHeight);
             Assert.Equal(3_000M, BalanceOf(voters[2]));
-            Assert.Equal(5_000M, SlashingEvidence.BurnedInBlock(voters[2].Address, at));
-            var entries = SlashDigest.AllEntries().Where(e => e.Height == at).ToList();
+            Assert.Equal(5_000M, SlashingEvidence.BurnedInBlock(voters[2].Address, effect));
+            var entries = SlashDigest.AllEntries().Where(e => e.Height == effect).ToList();
             Assert.Equal((SlashDigest.HeldBurnKind, voters[2].Address, 5_000M, SlashResumes.HeldBurnSourceOf(heldKey)), (entries[0].Kind, entries[0].Address, entries[0].Amount, entries[0].Source));
-            Assert.Equal(SlashDigest.Next(parent, SlashDigest.HeldBurnKind, voters[2].Address, at, 5_000M), entries[0].Digest);
-            // The resume's own entry, after its burns and before the block's evidence.
-            Assert.Equal((SlashDigest.ResumeKind, SlashDigest.ResumeAddress, 0M, SlashResumes.ResumeSourceOf(at)), (entries[1].Kind, entries[1].Address, entries[1].Amount, entries[1].Source));
-            Assert.Equal(SlashDigest.Next(entries[0].Digest, SlashDigest.ResumeKind, SlashDigest.ResumeAddress, at, 0M), entries[1].Digest);
-            Assert.Equal((SlashingEvidence.FinalityDoubleKind, voters[4].Address, 5_000M), (entries[2].Kind, entries[2].Address, entries[2].Amount));
+            Assert.Equal(SlashDigest.Next(resumeEntry.Digest, SlashDigest.HeldBurnKind, voters[2].Address, effect, 5_000M), entries[0].Digest);
+            Assert.Equal((SlashingEvidence.FinalityDoubleKind, voters[4].Address, 5_000M), (entries[1].Kind, entries[1].Address, entries[1].Amount));
             Assert.Equal(3_000M, BalanceOf(voters[4]));
             AssertHeld(voters[3], otherKey, at - 2, 8_000M);                          // not listed: still held
             Assert.False(SlashingEvidence.BurnPaused(Tip + 1));
@@ -279,12 +289,13 @@ namespace VerifiedXCore.Tests
             Assert.Equal(burned, (Image(), DigestImage(), BondImage(voters[2]), BalanceOf(voters[2])));
             Assert.Contains("already slashed", await Refusal(DoubleVote(voters[2], F, NewestTarget(Tip + 1))));
             Assert.Equal(0, SlashingEvidence.ApplyResumes(at, "root"));
+            Assert.Equal(0, SlashingEvidence.ApplyResumes(effect, "root"));
 
-            // A correction gives a resume's burn back as any other: the pinned amount, the bond's slash at the resume's block.
+            // A correction gives a resume's burn back as any other: the pinned amount, the bond's slash at the block it burned.
             Pin(new SlashCorrection(voters[2].Address, heldKey, Tip + 1, 5_000M));
             Assert.True(await Take(Next()));
             Assert.Equal(8_000M, BalanceOf(voters[2]));
-            Assert.Equal(((long?)at, (long?)Tip), (ValidatorBond.Row(voters[2].Address)!.SlashedAtHeight, ValidatorBond.Row(voters[2].Address)!.SlashCorrectedAtHeight));
+            Assert.Equal(((long?)effect, (long?)Tip), (ValidatorBond.Row(voters[2].Address)!.SlashedAtHeight, ValidatorBond.Row(voters[2].Address)!.SlashCorrectedAtHeight));
             Assert.Equal(Tip, SlashingEvidence.Row(heldKey)!.CorrectedAtHeight);
             Assert.Null(SlashDigest.MismatchWithEvidence());
 
@@ -294,7 +305,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// When the pause came from a bug the release corrects the burns and resumes with no held burns: the corrected burns
-        /// leave the count, so the next offence burns, while the held one stays held and burns nothing.
+        /// leave the count, so the next offence after the resume's block burns, while the held one stays held and burns nothing.
         /// </summary>
         [Fact]
         public async Task ACorrectionAndAResumeWithNoHeldBurns_ResumeBurning_AndTheCorrectedBurnsLeaveTheCount()
@@ -308,9 +319,11 @@ namespace VerifiedXCore.Tests
             Resume(ResumeAt(at));
             SlashResumes.Validate(Globals.SlashResumes, Globals.SlashBurnHeight);
 
-            Assert.True(await Take(Next(Sent(Signers[1], DoubleVote(voters[3], F, F + 3)))));
+            Assert.True(await Take(Next()));
             Assert.Equal(at, Tip);
             Assert.Equal((8_000M, 8_000M), (BalanceOf(voters[0]), BalanceOf(voters[1])));
+            Assert.True(SlashingEvidence.BurnPaused(at, sameBlock: true));         // the resume takes effect at the next block
+            Assert.True(await Take(Next(Sent(Signers[1], DoubleVote(voters[3], F, F + 3)))));
             Assert.Equal(1, SlashingEvidence.EjectionsInWindow(Tip + 1));             // the corrected burns are not counted
             Assert.Equal(5_000M, SlashingEvidence.Row(DoubleKey(voters[3], F + 3))!.Burned);
             Assert.Equal(3_000M, BalanceOf(voters[3]));
@@ -319,8 +332,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Attestation offences count with the rest: two burn, the third and fourth are held. A resume's burn moves VFX and
-        /// changes a row recorded below it, so the fast rollback restores the snapshot below it and the replay burns again;
+        /// Attestation offences count with the rest: two burn, the third and fourth are held. A resume's burn (the block after
+        /// its own) moves VFX and changes a row recorded below it, so the fast rollback restores the snapshot below it and the
+        /// replay burns again;
         /// a snapshot restore and a rebuild from the chain give the same rows, entries, bonds and balances.
         /// </summary>
         [Fact]
@@ -349,16 +363,21 @@ namespace VerifiedXCore.Tests
             var atSlot = State();
 
             Resume(ResumeAt(slot + 1, (c3, held3)));
+            var resuming = Next();
+            Assert.True(await Take(resuming));
+            Assert.Equal((10M, (long?)null), (BalanceOf(c3), ValidatorBond.Row(c3.Address)!.SlashedAtHeight));   // its block burns nothing
             var carrying = Next();
             Assert.True(await Take(carrying));
-            Assert.Equal((0M, (long?)(slot + 1)), (BalanceOf(c3), ValidatorBond.Row(c3.Address)!.SlashedAtHeight));
+            Assert.Equal((0M, (long?)(slot + 2)), (BalanceOf(c3), ValidatorBond.Row(c3.Address)!.SlashedAtHeight));
             var burned = State();
             Assert.Contains("was changed above block", SlashingEvidence.WhyNotUndoableAbove(slot));
 
-            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(2));
             Assert.Equal(slot, Tip);
             Assert.Equal(atSlot, State());
-            Assert.True(SlashingEvidence.BurnPaused(Tip + 1, sameBlock: false) == false);   // the resume is pinned at the next block
+            Assert.True(SlashingEvidence.BurnPaused(slot + 1, sameBlock: false));    // the resume is pinned at the next block, in effect at the one after
+            Assert.False(SlashingEvidence.BurnPaused(slot + 2, sameBlock: false));
+            Assert.True(await Take(resuming));
             Assert.True(await Take(carrying));
             Assert.Equal(burned, State());
             Assert.Null(SlashDigest.MismatchWithEvidence());
@@ -386,8 +405,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A held burn that finds nothing to burn (an offence not held, one another address's, one already burned, an address
-        /// already slashed) writes nothing at its block but the resume's own entry, so the digest from the resume's block is
-        /// not the one a node without the resume signs; and the node's own check finds a resume or a held burn crossed unapplied.
+        /// already slashed) writes nothing where the resume takes effect; the resume's own block writes its entry, so the
+        /// digest from that block is not the one a node without the resume signs; and the node's own check finds a resume or a
+        /// held burn crossed unapplied.
         /// </summary>
         [Fact]
         public async Task AHeldBurnThatFindsNothingToBurn_ChangesNothing_ButTheResumesEntry_AndOneCrossedUnappliedIsFound()
@@ -400,26 +420,35 @@ namespace VerifiedXCore.Tests
             string State() => string.Join("\n", Image(), string.Join(",", voters.Select(BondImage)), string.Join(",", voters.Select(BalanceOf)));
             var (before, entriesBefore) = (State(), SlashDigest.AllEntries().Count);
 
-            // Crossed on a build without it: the held burn, and a resume with none.
-            Resume(ResumeAt(Tip, (voters[2], heldKey)));
-            Assert.Contains("was not applied to this state", SlashDigest.MismatchWithEvidence());
+            // Crossed on a build without it: the held burn of a resume in effect at the tip, and a resume with none.
+            Resume(ResumeAt(Tip - 1, (voters[2], heldKey)));
+            Assert.Contains($"the held burn of {heldKey} at block {Tip}", SlashDigest.MismatchWithEvidence());
             Resume(ResumeAt(Tip));
             Assert.Contains($"the resume at block {Tip} has 0 resume entries", SlashDigest.MismatchWithEvidence());
 
-            Resume(ResumeAt(Tip + 1, (voters[0], DoubleKey(voters[0], F + 2)), (voters[3], heldKey), (voters[1], DoubleKey(voters[3], F + 2))));
+            var at = Tip + 1;
+            Resume(ResumeAt(at, (voters[0], DoubleKey(voters[0], F + 2)), (voters[3], heldKey), (voters[1], DoubleKey(voters[3], F + 2))));
             var withoutResume = SlashDigest.AsOf(Tip);                             // what a node without the resume holds at its block
             Assert.True(await Take(Next()));
+            Assert.Equal(at, Tip);
             Assert.Equal(before, State());
             var entry = Assert.Single(SlashDigest.AllEntries().Skip(entriesBefore));
-            Assert.Equal((SlashDigest.ResumeKind, SlashDigest.ResumeAddress, Tip, 0M, SlashResumes.ResumeSourceOf(Tip)), (entry.Kind, entry.Address, entry.Height, entry.Amount, entry.Source));
-            Assert.Equal(SlashDigest.Next(withoutResume, SlashDigest.ResumeKind, SlashDigest.ResumeAddress, Tip, 0M), SlashDigest.AsOf(Tip));
-            Assert.NotEqual(withoutResume, SlashDigest.AsOf(Tip));
+            Assert.Equal((SlashDigest.ResumeKind, SlashDigest.ResumeAddress, at, 0M, SlashResumes.ResumeSourceOf(at)), (entry.Kind, entry.Address, entry.Height, entry.Amount, entry.Source));
+            Assert.Equal(SlashDigest.Next(withoutResume, SlashDigest.ResumeKind, SlashDigest.ResumeAddress, at, 0M), SlashDigest.AsOf(at));
+            Assert.NotEqual(withoutResume, SlashDigest.AsOf(at));
             Assert.Null(SlashDigest.MismatchWithEvidence());
-            Assert.Equal(0, SlashingEvidence.ApplyResumes(Tip, "root"));          // once: no second entry
+
+            // Where it takes effect: nothing to burn, nothing written.
+            Assert.True(await Take(Next()));
+            Assert.Equal(before, State());
             Assert.Equal(entriesBefore + 1, SlashDigest.AllEntries().Count);
-            Assert.Equal("it was not held", SlashingEvidence.HeldBurnNoOp(new SlashHeldBurn(voters[0].Address, DoubleKey(voters[0], F + 2)), Tip + 1, DbContext.DB_BtcAttest));
-            Assert.Equal($"the offence is {voters[2].Address}'s", SlashingEvidence.HeldBurnNoOp(new SlashHeldBurn(voters[3].Address, heldKey), Tip + 1, DbContext.DB_BtcAttest));
-            Assert.Equal("no such offence is recorded", SlashingEvidence.HeldBurnNoOp(new SlashHeldBurn(voters[1].Address, DoubleKey(voters[3], F + 2)), Tip + 1, DbContext.DB_BtcAttest));
+            Assert.Null(SlashDigest.MismatchWithEvidence());
+            Assert.Equal(0, SlashingEvidence.ApplyResumes(at, "root"));           // once: no second entry
+            Assert.Equal(0, SlashingEvidence.ApplyResumes(at + 1, "root"));
+            Assert.Equal(entriesBefore + 1, SlashDigest.AllEntries().Count);
+            Assert.Equal("it was not held", SlashingEvidence.HeldBurnNoOp(new SlashHeldBurn(voters[0].Address, DoubleKey(voters[0], F + 2)), at + 1, DbContext.DB_BtcAttest));
+            Assert.Equal($"the offence is {voters[2].Address}'s", SlashingEvidence.HeldBurnNoOp(new SlashHeldBurn(voters[3].Address, heldKey), at + 1, DbContext.DB_BtcAttest));
+            Assert.Equal("no such offence is recorded", SlashingEvidence.HeldBurnNoOp(new SlashHeldBurn(voters[1].Address, DoubleKey(voters[3], F + 2)), at + 1, DbContext.DB_BtcAttest));
             Assert.False(SlashingEvidence.BurnPaused(Tip + 1));                   // the resume ended the pause, though it burned nothing
         }
 
@@ -436,28 +465,29 @@ namespace VerifiedXCore.Tests
             var heldKey = DoubleKey(voters[2], F + 2);
             AssertHeld(voters[2], heldKey, Tip, 8_000M);
             var at = Tip + 1;
+            var effect = at + 1;                                                  // the held burn is made where the resume takes effect
             Resume(ResumeAt(at, (voters[2], heldKey)));
             var before = (Image(), DigestImage(), BondImage(voters[2]), BalanceOf(voters[2]));
 
             SlashingEvidence.BurnDebitForTests = _ => false;
-            try { Assert.Throws<NodeStateFaultException>(() => SlashingEvidence.ApplyResumes(at, "root")); }
+            try { Assert.Throws<NodeStateFaultException>(() => SlashingEvidence.ApplyResumes(effect, "root")); }
             finally { SlashingEvidence.BurnDebitForTests = null; }
             Assert.Equal(before, (Image(), DigestImage(), BondImage(voters[2]), BalanceOf(voters[2])));
 
             SlashingEvidence.StopAfterRowForTests = () => throw Stopped;
-            try { Assert.Throws<InvalidOperationException>(() => SlashingEvidence.ApplyResumes(at, "root")); }
+            try { Assert.Throws<InvalidOperationException>(() => SlashingEvidence.ApplyResumes(effect, "root")); }
             finally { SlashingEvidence.StopAfterRowForTests = null; }
             var row = SlashingEvidence.Row(heldKey)!;
-            Assert.Equal((true, (long?)at, 5_000M, 8_000M), (row.DebitPending, row.HeldBurnedAtHeight, row.Burned, row.BalanceBeforeDebit));
+            Assert.Equal((true, (long?)effect, 5_000M, 8_000M), (row.DebitPending, row.HeldBurnedAtHeight, row.Burned, row.BalanceBeforeDebit));
             Assert.Equal(8_000M, BalanceOf(voters[2]));
-            Assert.Equal(0M, SlashingEvidence.BurnedInBlock(voters[2].Address, at));   // not landed yet
+            Assert.Equal(0M, SlashingEvidence.BurnedInBlock(voters[2].Address, effect));   // not landed yet
 
             Assert.Equal(0, SlashingEvidence.CompletePendingBurns());
             Assert.Equal(3_000M, BalanceOf(voters[2]));
             Assert.False(SlashingEvidence.Row(heldKey)!.DebitPending);
             Assert.True(StateTreiStatusService.HeldForBurnRepair());
             Assert.Equal(0, SlashingEvidence.CompletePendingBurns());
-            Assert.Equal(0, SlashingEvidence.ApplyResumes(at, "root"));            // burned already
+            Assert.Equal(0, SlashingEvidence.ApplyResumes(effect, "root"));        // burned already
             Assert.Equal(3_000M, BalanceOf(voters[2]));
             StateTreiStatusService.SetSynced(Tip);
         }
@@ -480,9 +510,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A held offender's bond is frozen: it exits by a mined exit (UpdateTreis writes the exit height), and past its exit's
-        /// hold its stake is still locked (VerifyTX at that height refuses the send and a registration, and says why). A resume
-        /// that lists its offence keeps it frozen through its block and burns the whole stake there; a held offender the resume
-        /// does not list is free from that block and may send it.
+        /// hold its stake is still locked (VerifyTX at that height refuses the send and a registration, and says why). In the
+        /// resume's own block every held offender is still frozen, with or without the resume, so a send of the stake there is
+        /// refused on every node. Where it takes effect (the next block) an offender it lists stays frozen through that block
+        /// and its whole stake burns there; one it does not list is free from that block and may send it.
         /// </summary>
         [Fact]
         public async Task AHeldOffendersBond_StaysFrozenPastItsExitsHold_AResumeListingItBurnsTheStake_AndAnUnlistedOneIsFreeFromIt()
@@ -513,8 +544,11 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(exitedAt, ValidatorBond.Row(unlisted.Address)!.ExitHeight);
 
                 // In the exit's wait a send of the stake is refused in a block, as any bonded stake's.
-                var send = Transfer(listed, Signers[0], 6_000M);
+                var send = Transfer(listed, Signers[0], 6_000.0M);                       // spelled as a relayed block spells it
+                var inWait = (await Verify(send, Tip + 1)).Why;
+                var since = DateTime.UtcNow.AddSeconds(-1);
                 Assert.False(await Take(Next(send)));
+                Assert.Contains(RollbacksSince(since), r => r.Message.Contains(inWait));
 
                 // Past the hold the stake is still held, frozen while burning is paused: a send is refused at that height (the
                 // harness cannot mine 1,200 blocks inside the 60-second clock allowance, so it is judged by VerifyTX there).
@@ -532,24 +566,43 @@ namespace VerifiedXCore.Tests
                     Assert.Contains("frozen by a held offence", ValidatorBond.InExitWaitRefusal(v.Address, past));
                 }
 
-                // The resume lists one. Through its block that one stays frozen, and the resume burns its whole stake there; the
-                // other is free from that block.
+                // The resume lists one. In its own block both stay frozen, on a node with the resume as on one without it: the
+                // send of the stake is refused there on every node, for the same reason.
                 var at = past + 1;
+                var effect = at + 1;
+                var freedSend = Transfer(unlisted, Signers[0], 6_000M);
+                var withoutResume = await Verify(freedSend, at);
                 Resume(ResumeAt(at, (listed, listedKey)));
                 SlashResumes.Validate(Globals.SlashResumes, Globals.SlashBurnHeight);
-                Assert.True(ValidatorBond.FrozenByHeldOffence(ValidatorBond.Row(listed.Address), at));
-                Assert.False((await Verify(Transfer(listed, Signers[0], 6_000M), at)).Ok);
-                Assert.False(ValidatorBond.Holds(ValidatorBond.Row(unlisted.Address), at));
-                Assert.Equal(0M, ValidatorBond.LockedAmount(unlisted.Address, at));
-                Assert.True((await Verify(Transfer(unlisted, Signers[0], 6_000M), at)).Ok);
-                Assert.True(ValidatorBond.Holds(ValidatorBond.Row(unlisted.Address), at - 1));            // paused until then
+                foreach (var v in new[] { listed, unlisted })
+                {
+                    Assert.True(ValidatorBond.FrozenByHeldOffence(ValidatorBond.Row(v.Address), at));
+                    Assert.Equal(5_000M, ValidatorBond.LockedAmount(v.Address, at));
+                }
+                var withResume = await Verify(freedSend, at);
+                Assert.False(withResume.Ok);
+                Assert.Contains("frozen by a held offence", withResume.Why);
+                Assert.Equal(withoutResume, withResume);
 
-                Assert.Equal(1, SlashingEvidence.ApplyResumes(at, "root"));
+                // Where it takes effect: the listed one stays frozen through that block, and the resume burns its whole stake
+                // there; the other is free from that block, and the same send is taken.
+                Assert.True(ValidatorBond.FrozenByHeldOffence(ValidatorBond.Row(listed.Address), effect));
+                Assert.False((await Verify(Transfer(listed, Signers[0], 6_000M), effect)).Ok);
+                Assert.False(ValidatorBond.Holds(ValidatorBond.Row(unlisted.Address), effect));
+                Assert.Equal(0M, ValidatorBond.LockedAmount(unlisted.Address, effect));
+                Assert.True((await Verify(freedSend, effect)).Ok);
+
+                // The resume's block writes its entry only; the burn is made where it takes effect.
+                var beforeResume = (Image(), BondImage(listed), BalanceOf(listed));
+                Assert.Equal(0, SlashingEvidence.ApplyResumes(at, "root"));
+                Assert.Equal(beforeResume, (Image(), BondImage(listed), BalanceOf(listed)));
+                Assert.Equal(SlashDigest.ResumeKind, SlashDigest.AllEntries()[^1].Kind);
+                Assert.Equal(1, SlashingEvidence.ApplyResumes(effect, "root"));
                 var row = SlashingEvidence.Row(listedKey)!;
-                Assert.Equal((true, 5_000M, (long?)at), (row.Held, row.Burned, row.HeldBurnedAtHeight));
+                Assert.Equal((true, 5_000M, (long?)effect), (row.Held, row.Burned, row.HeldBurnedAtHeight));
                 Assert.Equal(3_000M, BalanceOf(listed));
-                Assert.Equal(at, ValidatorBond.Row(listed.Address)!.SlashedAtHeight);
-                Assert.False(ValidatorBond.Holds(ValidatorBond.Row(listed.Address), at + 1));
+                Assert.Equal(effect, ValidatorBond.Row(listed.Address)!.SlashedAtHeight);
+                Assert.False(ValidatorBond.Holds(ValidatorBond.Row(listed.Address), effect + 1));
                 AssertHeld(unlisted, unlistedKey, heldAt, 8_000M);                       // still held, and burned nothing
                 Assert.Null(SlashDigest.MismatchWithEvidence());
             }
@@ -601,8 +654,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A resume starts the cap's count again: an offence right after it burns although the burns before the pause are still
-        /// in the window, and the cap applies from the resume, so the offence past it is held and pauses burning again.
+        /// A resume starts the cap's count again where it takes effect (the block after its own): an offence there burns
+        /// although the burns before the pause are still in the window, and the cap applies from it, so the offence past it is
+        /// held and pauses burning again.
         /// </summary>
         [Fact]
         public async Task AResumeStartsTheWindowsCountAgain_TheNextOffencesBurn_AndTheCapAppliesFromIt()
@@ -617,8 +671,9 @@ namespace VerifiedXCore.Tests
             SlashResumes.Validate(Globals.SlashResumes, Globals.SlashBurnHeight);
             Assert.True(await Take(Next()));
             Assert.Equal(at, Tip);
-            Assert.Equal(2, SlashingEvidence.EjectionsInWindow(at - 1));             // the pre-pause burns are still in the window
-            Assert.Equal(0, SlashingEvidence.EjectionsInWindow(Tip + 1));            // but counted only from the resume
+            Assert.Equal(2, SlashingEvidence.EjectionsInWindow(at));                 // the pre-pause burns are still in the window, and counted at the resume's block
+            Assert.True(SlashingEvidence.BurnPaused(at, sameBlock: true));
+            Assert.Equal(0, SlashingEvidence.EjectionsInWindow(Tip + 1));            // but counted only from where it takes effect
 
             Assert.True(await Take(Next(Sent(Signers[0], DoubleVote(voters[3], F, F + 3)))));
             Assert.Equal((5_000M, (bool?)null), (SlashingEvidence.Row(DoubleKey(voters[3], F + 3))!.Burned, SlashingEvidence.Row(DoubleKey(voters[3], F + 3))!.Held));
@@ -631,6 +686,80 @@ namespace VerifiedXCore.Tests
             Assert.True(await Take(Next(Sent(Signers[0], DoubleVote(voters[5], F, F + 3)))));
             AssertHeld(voters[5], DoubleKey(voters[5], F + 3), Tip, 8_000M);
             Assert.True(SlashingEvidence.BurnPaused(Tip + 1));
+            Assert.Null(SlashDigest.MismatchWithEvidence());
+        }
+
+        /// <summary>
+        /// A resume changes nothing a block's transactions are judged on until the digest that block is signed with covers it.
+        /// In the resume's own block every reading (the pause, the hold reason, the window's count, a held signer's rows, the
+        /// stake a held offender's bond holds) is the same with the resume as without it, and the block writes only the
+        /// resume's entry. At the next block, where it takes effect, a node without the resume is outvoted on the digest before
+        /// any transaction is judged, and nothing else of its state differs; a node with it burns the listed offence there.
+        /// </summary>
+        [Fact]
+        public async Task AResumesOwnBlock_ChangesNoVerdict_AndANodeWithoutItIsOutvotedWhereItTakesEffect()
+        {
+            var voters = await StartCap(5, 4);
+            Assert.True(await Take(Next(DoubleVotes(Signers[0], voters.Take(3), F + 2))));
+            var heldKey = DoubleKey(voters[2], F + 2);
+            AssertHeld(voters[2], heldKey, Tip, 8_000M);
+            var at = Tip + 1;
+            var resume = ResumeAt(at, (voters[2], heldKey));
+            var culprit = voters[3];
+            var evidence = Sent(Signers[1], DoubleVote(culprit, F, NewestTarget(at + 1)));
+
+            // Every reading for the resume's block, with and without the resume pinned.
+            async Task<string> Readings(long h)
+            {
+                var d = DbContext.DB_BtcAttest;
+                var verdict = await Verify(evidence, h);
+                return string.Join("|", SlashingEvidence.BurnPaused(h), SlashingEvidence.HoldReason(h, d), SlashingEvidence.EjectionsInWindow(h, sameBlock: false),
+                    SlashingEvidence.HeldInPause(voters[2].Address, h, d, sameBlock: false), ValidatorBond.StakeHeldAt(voters[2].Address, h, d),
+                    ValidatorBond.LockedAmount(voters[2].Address, h), verdict.Ok, verdict.Why);
+            }
+            var without = await Readings(at);
+            Resume(resume);
+            SlashResumes.Validate(Globals.SlashResumes, Globals.SlashBurnHeight);
+            Assert.Equal(without, await Readings(at));
+            Assert.NotEqual(without, await Readings(at + 1));                     // where it takes effect, the pause is over
+
+            // Its block writes its entry and nothing else.
+            string State() => string.Join("\n", Image(), string.Join(",", voters.Select(BondImage)), string.Join(",", voters.Select(BalanceOf)));
+            var (before, entriesBefore, withoutDigest) = (State(), SlashDigest.AllEntries().Count, SlashDigest.AsOf(Tip));
+            Assert.True(await Take(Next()));
+            Assert.Equal(at, Tip);
+            Assert.Equal(before, State());
+            var entry = Assert.Single(SlashDigest.AllEntries().Skip(entriesBefore));
+            Assert.Equal((SlashDigest.ResumeKind, at), (entry.Kind, entry.Height));
+            var chains = SlashDigest.AsOf(at);
+            Assert.NotEqual(withoutDigest, chains);
+
+            // The next block, as the chain signs it: a node without the resume (its entry not in its table) is outvoted on it,
+            // with both digests named, before its evidence is judged; nothing else of its state moved.
+            var next = NextSigned(_ => chains, evidence);
+            var entries = DbContext.DB_BtcAttest.GetCollection<SlashDigestEntry>(SlashDigest.Collection);
+            Resume();
+            Assert.True(entries.Delete(entry.Id));
+            Assert.Equal(withoutDigest, SlashDigest.AsOf(at));
+            var since = DateTime.UtcNow;
+            Assert.False(await Take(next));
+            var stop = Assert.Single(RollbacksSince(since), r => r.Location == DigestStep);
+            Assert.Contains(chains, stop.Message);
+            Assert.Contains(withoutDigest, stop.Message);
+            Assert.Contains(chains, StateTreiStatusService.SlashDigestOutvoted());
+            Assert.Equal(at, Tip);
+            Assert.Equal(before, State());
+
+            // With the resume (the entry back, the mark lifted as a restore lifts it) the same block is taken: the listed offence
+            // burns at its start, before the block's evidence, which burns as burning has resumed.
+            Resume(resume);
+            Assert.Equal(entry.Digest, SlashDigest.Append(DbContext.DB_BtcAttest, SlashDigest.ResumeKind, SlashDigest.ResumeAddress, at, 0M, SlashResumes.ResumeSourceOf(at)).Digest);
+            StateTreiStatusService.SetSynced(Tip);
+            Assert.True(await Take(next));
+            Assert.Equal(at + 1, Tip);
+            Assert.Equal((5_000M, (long?)(at + 1)), (SlashingEvidence.Row(heldKey)!.Burned, SlashingEvidence.Row(heldKey)!.HeldBurnedAtHeight));
+            Assert.Equal((3_000M, 3_000M), (BalanceOf(voters[2]), BalanceOf(culprit)));
+            Assert.Equal(new[] { SlashDigest.HeldBurnKind, SlashingEvidence.FinalityDoubleKind }, SlashDigest.AllEntries().Where(e => e.Height == at + 1).Select(e => e.Kind));
             Assert.Null(SlashDigest.MismatchWithEvidence());
         }
 
