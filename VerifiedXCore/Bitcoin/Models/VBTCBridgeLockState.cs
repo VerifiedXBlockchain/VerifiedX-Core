@@ -70,7 +70,32 @@ namespace VerifiedXCore.Bitcoin.Models
             c.EnsureIndex(x => x.ExitBurnTxHash, false); // the locks an exit drew: whether a burn was used reads only these
             c.EnsureIndex(OpenLockIndexName, OpenLockIndexExpression, false); // a vault's open locks: unlocked ones are never read
             c.EnsureIndex(x => x.IsUnlocked, false); // the Bitcoin still locked for vBTC.b (BridgeLockCeiling) reads only these
+            c.EnsureIndex(LockVaultIndexName, LockVaultIndexExpression, false); // whether a vault UID has any lock, open or closed
             return c;
+        }
+
+        /// <summary>
+        /// The index on a lock's vault UID, open or closed: the UID when it is at most 200 characters, '|long' for a longer
+        /// one (LiteDB refuses a key over 1,023 bytes, which is why the plain index on the field was dropped in round 34).
+        /// </summary>
+        internal const string LockVaultIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long')";
+        internal const string LockVaultIndexName = "LockVault";
+
+        /// <summary>
+        /// Whether any lock, open or closed, names a vault UID equal to <paramref name="scUID"/> as the database compares
+        /// it. Read through <see cref="LockVaultIndexExpression"/>: the locks keyed under the UID, and those of a UID too
+        /// long to key, each checked against it. A UID the index does not key (empty, or over 200 characters) is read as
+        /// before. The same answer as reading every lock.
+        /// </summary>
+        public static bool AnyOfVault(string? scUID)
+        {
+            var col = GetCollection();
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200)
+                return col.Exists(x => x.SmartContractUID == scUID);
+            var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
+            // Each lock found is checked against the UID: the key '|long' is also a UID anyone could ask about.
+            return col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, "|long")))
+                .Any(x => !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0);
         }
 
         /// <summary>

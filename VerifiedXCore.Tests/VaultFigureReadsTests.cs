@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
 using Xunit;
 
@@ -106,6 +107,35 @@ namespace VerifiedXCore.Tests
             Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
             Assert.False(plan.ContainsKey("filters"));
             Assert.Empty(BtcAttestStore.SharesStillOwed("vault:1"));
+        }
+
+        // ── Whether a vault UID has any bridge lock ───────────────────────────────────────────────────────
+
+        [Fact]
+        public void WhetherAUidHasALock_IsWhatReadingEveryLockFound()
+        {
+            var locks = VBTCBridgeLockState.GetCollection();
+            var n = 0;
+            foreach (var vault in Vaults.Where(v => v != "vault:2"))
+                for (var i = 0; i < 3; i++)
+                    locks.Insert(new VBTCBridgeLockState { LockId = $"lock{n++}", SmartContractUID = vault, OwnerAddress = $"x{n}", IsUnlocked = i == 1, IsBlacklisted = i == 2 });
+            locks.Insert(new VBTCBridgeLockState { LockId = "lock-null", SmartContractUID = null!, OwnerAddress = "xnull" });
+
+            foreach (var vault in Asked.Concat(new[] { "vault:2" }))
+                Assert.Equal(locks.Exists(x => x.SmartContractUID == vault), VBTCBridgeLockState.AnyOfVault(vault));
+            Assert.True(VBTCBridgeLockState.AnyOfVault("VAULT:1"));
+            Assert.False(VBTCBridgeLockState.AnyOfVault("vault:2"));
+        }
+
+        [Fact]
+        public void WhetherAUidHasALock_IsAnIndexSeek()
+        {
+            VBTCBridgeLockState.GetCollection(); // the store's indexes are made when it is opened
+            var plan = DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName).Query()
+                .Where(LiteDB.Query.EQ(VBTCBridgeLockState.LockVaultIndexExpression, "vault:1")).GetPlan();
+            Assert.Equal(VBTCBridgeLockState.LockVaultIndexName, plan["index"]["name"].AsString);
+            Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
+            Assert.False(plan.ContainsKey("filters"));
         }
     }
 }
