@@ -74,6 +74,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public long RedemptionSeenAtBlock { get; set; }
             /// <summary>The VFX height at which the chain was first found without that redemption (0 while it holds it).</summary>
             public long RedemptionMissingSinceBlock { get; set; }
+            /// <summary>Whether the burn was paid back by a refund (Globals.BridgeBurnRefundHeight) this node sent or found on chain: that refund is watched for a reorganisation as a pool unlock is.</summary>
+            public bool IsRefund { get; set; }
             public string BtcTxHash { get; set; } = "";
             /// <summary>Serialized BtcExitWithdrawalRecord list for stuck exit COMPLETE retry.</summary>
             public string BtcWithdrawalsJson { get; set; } = "";
@@ -231,12 +233,14 @@ namespace VerifiedXCore.Bitcoin.Services
                                 if (!_processedBurns.ContainsKey(burnTxHash))
                                 {
                                     var unlock = tx.TransactionType is TransactionType.VBTC_V2_BRIDGE_UNLOCK or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK;
+                                    var refund = tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_BURN_REFUND;
                                     _processedBurns.TryAdd(burnTxHash, new ProcessedBurnRecord
                                     {
                                         BaseBurnTxHash = burnTxHash,
                                         ExitType = unlock ? BurnExitType.VfxPoolUnlock : BurnExitType.BtcExit,
-                                        // A pool unlock read from a recent block can still be removed by a reorganisation.
-                                        RedemptionSeenAtBlock = tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK ? block.Height : 0,
+                                        // A pool unlock or a refund read from a recent block can still be removed by a reorganisation.
+                                        RedemptionSeenAtBlock = tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK || refund ? block.Height : 0,
+                                        IsRefund = refund,
                                         Status = BurnExitStatus.Complete,
                                         CompletionVfxTxHash = tx.Hash,
                                         DetectedAt = DateTime.UtcNow.AddHours(-12),
@@ -344,10 +348,10 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The burns of a sweep that still need a round. A pending burn this node has sent nothing for, and whose
-        /// redemption the chain has completed (the pool unlock is applied, or Bitcoin has paid the exit), was paid through
-        /// another caster's round: it is not put to rounds nobody else joins. A pool unlock is held as complete and
-        /// watched like any other seen on chain, so that this caster still knows the burn, and votes on it, if a
-        /// reorganisation removes the payment; any other is dropped. An exit the chain still holds open is kept as it
+        /// redemption the chain has completed (the pool unlock is applied, the refund is recorded, or Bitcoin has paid the
+        /// exit), was paid through another caster's round: it is not put to rounds nobody else joins. A pool unlock or a
+        /// refund is held as complete and watched like any other seen on chain, so that this caster still knows the burn,
+        /// and votes on it, if a reorganisation removes the payment; any other is dropped. An exit the chain still holds open is kept as it
         /// is: it may fail and need a new round.
         /// </summary>
         internal static List<ProcessedBurnRecord> WithoutRedeemed(List<ProcessedBurnRecord> sweep, Func<string, bool>? redeemed = null)
@@ -361,9 +365,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     paid = record.Status == BurnExitStatus.Pending && record.CompletionVfxTxHash.Length == 0 && record.BtcTxHash.Length == 0
                         && (redeemed ?? RedemptionIsComplete)(record.BaseBurnTxHash);
-                    if (paid && record.ExitType == BurnExitType.VfxPoolUnlock)
+                    var refunded = paid && record.ExitType == BurnExitType.BtcExit && IsBurnRefundedOnChain(record.BaseBurnTxHash);
+                    if (paid && (record.ExitType == BurnExitType.VfxPoolUnlock || refunded))
                     {
                         record.Status = BurnExitStatus.Complete;
+                        record.IsRefund = refunded;
                         record.RedemptionSeenAtBlock = Math.Max(1, tip);
                         record.RedemptionMissingSinceBlock = 0;
                         // The chain paying the burn shows it is one: a record a caster's alert made is no longer an alert
@@ -386,6 +392,9 @@ namespace VerifiedXCore.Bitcoin.Services
             try { return VBTCBridgeConsumedBurn.IsConsumed(baseBurnTxHash); }
             catch { return false; }
         }
+
+        /// <summary>Whether the chain holds a refund of the whole burn (Globals.BridgeBurnRefundHeight).</summary>
+        private static bool IsBurnRefundedOnChain(string baseBurnTxHash) => VBTCBridgeRefundState.IsBurnRefunded(baseBurnTxHash);
 
         /// <summary>
         /// How many burns' rounds run at once. A round mostly waits (for proposals, then confirmations), and one at a time
@@ -1145,12 +1154,16 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (NotSentIsRetried(record, result.TxHashOrError, "Refund"))
                     return;
+                // Another caster's refund is already on chain: held as complete and watched, not given up.
+                if (FollowRedemptionOnChain(record, Globals.LastBlock?.Height ?? 0))
+                    return;
                 record.Status = BurnExitStatus.Failed;
                 ErrorLogUtility.LogError($"[BurnExitConsensus] Refund for burn {record.BaseBurnTxHash} not sent: {result.TxHashOrError}", "BurnExitConsensusService.ExecuteBurnRefund()");
                 return;
             }
             record.CompletionVfxTxHash = result.TxHashOrError;
             record.CompletionBroadcastAtBlock = Globals.LastBlock?.Height ?? 0;
+            record.IsRefund = true;
             record.Status = BurnExitStatus.Complete;
             LogUtility.Log($"[BurnExitConsensus] Refund for burn {record.BaseBurnTxHash} sent ({reason}): {result.TxHashOrError}", "BurnExitConsensusService.ExecuteBurnRefund()");
         }
@@ -1824,13 +1837,16 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const long RedemptionMissingBlocks = 3;
 
         /// <summary>
-        /// Pool unlocks this node holds as complete whose redemption the chain no longer has: a reorganisation removed
-        /// the block that paid them. Each goes back to pending, to be voted on and paid again from the burn as Base has
-        /// it. Only a pool unlock (a Bitcoin exit may already have paid on Bitcoin), only while this node is not itself
-        /// waiting for the unlock it sent to be mined, only within <see cref="RedemptionWatchBlocks"/> of having seen
-        /// it. Never while the node is restoring or replaying its state (the record of redeemed burns is emptied and
-        /// refilled then), never on a read that failed, and only when the redemption is found missing again
-        /// <see cref="RedemptionMissingBlocks"/> blocks after it was first. Returns how many were reopened.
+        /// Pool unlocks and refunds this node holds as complete whose redemption the chain no longer has: a
+        /// reorganisation removed the block that paid them. Each goes back to pending, to be voted on and paid again from
+        /// the burn as Base has it. Only a pool unlock or a refund (a Bitcoin exit may already have paid on Bitcoin), only
+        /// while this node is not itself waiting for the transaction it sent to be mined. Watched for
+        /// <see cref="RedemptionWatchBlocks"/> from having seen it, and then until one last read finds the chain still
+        /// holds it: a node whose tip passed the end of the watch while it caught up, after a stall, still reads the
+        /// chain it caught up to before it lets the record go. Never while the node is restoring or replaying its state
+        /// (the record of redeemed burns is emptied and refilled then), never on a read that failed, and only when the
+        /// redemption is found missing again <see cref="RedemptionMissingBlocks"/> blocks after it was first. Returns how
+        /// many were reopened.
         /// </summary>
         internal static int ReopenUnlocksTheChainLost(long currentBlock, Func<string, bool?>? redeemed = null, Func<string, bool>? inMempool = null, Func<bool>? stateIsSettled = null)
         {
@@ -1838,25 +1854,28 @@ namespace VerifiedXCore.Bitcoin.Services
             var reopened = 0;
             foreach (var record in _processedBurns.Values.ToList())
             {
-                if (record.ExitType != BurnExitType.VfxPoolUnlock || record.Status != BurnExitStatus.Complete
+                if (!(record.ExitType == BurnExitType.VfxPoolUnlock || record.IsRefund) || record.Status != BurnExitStatus.Complete
                     || record.CompletionBroadcastAtBlock > 0 || record.RedemptionSeenAtBlock <= 0)
                     continue;
-                if (currentBlock - record.RedemptionSeenAtBlock > RedemptionWatchBlocks) { record.RedemptionSeenAtBlock = 0; continue; } // settled
+                var watchOver = currentBlock - record.RedemptionSeenAtBlock > RedemptionWatchBlocks;
                 var has = (redeemed ?? RedeemedOrUnknown)(record.BaseBurnTxHash);
                 if (has == null) continue; // not read: nothing is concluded
                 if (has == true || (inMempool ?? InThisMempool)(record.CompletionVfxTxHash)) // held, or back in the mempool to be mined again
                 {
                     record.RedemptionMissingSinceBlock = 0;
+                    if (watchOver && has == true) record.RedemptionSeenAtBlock = 0; // settled: held on the last read
                     continue;
                 }
                 if (record.RedemptionMissingSinceBlock <= 0) { record.RedemptionMissingSinceBlock = currentBlock; continue; }
                 if (currentBlock - record.RedemptionMissingSinceBlock < RedemptionMissingBlocks) continue;
+                var wasRefund = record.IsRefund;
                 lock (record.Sync)
                 {
                     if (record.Status != BurnExitStatus.Complete) continue;
                     record.Status = BurnExitStatus.Pending;
                     record.RedemptionSeenAtBlock = 0;
                     record.RedemptionMissingSinceBlock = 0;
+                    record.IsRefund = false; // the round decides again whether the burn is refunded or paid
                     record.CompletionVfxTxHash = "";
                     record.HandlerCasterAddress = "";
                     record.ConsensusVotes.Clear();
@@ -1867,7 +1886,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     record.FailedRounds = 0;
                 }
                 reopened++;
-                LogUtility.Log($"[BurnExitConsensus] The chain no longer holds the pool unlock for burn {record.BaseBurnTxHash}; it is voted on again.", "BurnExitConsensusService");
+                LogUtility.Log($"[BurnExitConsensus] The chain no longer holds the {(wasRefund ? "refund" : "pool unlock")} for burn {record.BaseBurnTxHash}; it is voted on again.", "BurnExitConsensusService");
             }
             return reopened;
         }
@@ -1895,7 +1914,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 record.Status = BurnExitStatus.Complete;
                 record.FoundOnBase = true; // the chain paid it: no longer an alert this node could not verify
-                if (record.ExitType == BurnExitType.VfxPoolUnlock) record.RedemptionSeenAtBlock = currentBlock;
+                // Only a refund is watched as a pool unlock is: a Bitcoin exit may already have paid on Bitcoin.
+                record.IsRefund = record.ExitType == BurnExitType.BtcExit && IsBurnRefundedOnChain(record.BaseBurnTxHash);
+                if (record.ExitType == BurnExitType.VfxPoolUnlock || record.IsRefund) record.RedemptionSeenAtBlock = currentBlock;
             }
             LogUtility.Log($"[BurnExitConsensus] {record.BaseBurnTxHash} is redeemed on chain; this caster's record of it is complete.", "BurnExitConsensusService");
             return true;
@@ -1903,13 +1924,13 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Whether the chain has finished paying this record's burn. A pool unlock: the burn is in the record of redeemed
-        /// burns. A Bitcoin exit: its exit on chain is complete; a burn is recorded as redeemed once Bitcoin has paid
-        /// the first vault's part, while the exit stays open until every part is paid.
+        /// burns. A Bitcoin exit: its exit on chain is complete, or the whole burn is refunded; a burn is recorded as
+        /// redeemed once Bitcoin has paid the first vault's part, while the exit stays open until every part is paid.
         /// </summary>
         private static bool RedemptionIsCompleteFor(ProcessedBurnRecord record)
         {
             if (record.ExitType != BurnExitType.BtcExit) return RedemptionIsComplete(record.BaseBurnTxHash);
-            try { return VBTCBridgeBtcExitState.GetByBurnHash(record.BaseBurnTxHash) is { IsComplete: true, IsFailedRecord: false }; }
+            try { return VBTCBridgeBtcExitState.GetByBurnHash(record.BaseBurnTxHash) is { IsComplete: true, IsFailedRecord: false } || IsBurnRefundedOnChain(record.BaseBurnTxHash); }
             catch { return false; }
         }
 
@@ -1921,6 +1942,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 LogUtility.Log($"[BurnExitConsensus] Pool unlock {record.CompletionVfxTxHash} for burn {record.BaseBurnTxHash} was not mined ({currentBlock - record.CompletionBroadcastAtBlock} blocks, still in the mempool: {InThisMempool(record.CompletionVfxTxHash)}); made again.", "BurnExitConsensusService.RetryUnminedPoolUnlocks()");
                 record.CompletionBroadcastAtBlock = 0;
                 record.Status = BurnExitStatus.Pending;
+                record.IsRefund = false; // the round decides again whether the burn is refunded or paid
                 record.DetectedAtBlock = currentBlock;
                 record.HandlerCasterAddress = "";
                 record.ConsensusVotes.Clear();
