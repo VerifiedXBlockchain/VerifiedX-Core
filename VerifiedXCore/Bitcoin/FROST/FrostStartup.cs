@@ -2422,6 +2422,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // A vault or a key is named by its UID as the chain records it. The look-ups below take other
+                            // spellings of it for it, and what is recorded for a payment is filed under the UID as sent.
+                            if (!FrostSigningAuthorization.IsUidAsRecorded(request.SmartContractUID))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "The vault's UID is not spelled as the chain records it." }));
+                                return;
+                            }
+
                             // SECURITY: a validator must never produce a share over a sighash it cannot
                             // tie to an authorized spend. Rebuild the sighash from the unsigned tx +
                             // prevouts, require the inputs to be the contract vault, the outputs to be

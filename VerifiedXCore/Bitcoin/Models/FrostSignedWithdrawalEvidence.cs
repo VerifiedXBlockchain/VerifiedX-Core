@@ -85,9 +85,24 @@ namespace VerifiedXCore.Bitcoin.Models
                 var c = Coll();
                 if (c == null)
                     return throwIfUnreadable ? throw new System.IO.IOException("the signing evidence store is not open") : new();
-                return c.Find(x => x.ScUID == scUID).Where(x => SamePayment(x.WithdrawalRequestHash, reference)).ToList();
+                // A share is recorded under the UID its signing was started with: the vault's for coins of its first key,
+                // a later key's own for coins of that key. A payment of the vault is the same payment under each of them.
+                return UidsOfVault(scUID).SelectMany(uid => c.Find(x => x.ScUID == uid))
+                    .Where(x => SamePayment(x.WithdrawalRequestHash, reference)).GroupBy(x => x.Id).Select(g => g.First()).ToList();
             }
             catch when (!throwIfUnreadable) { return new(); }
+        }
+
+        /// <summary>Every UID shares for a vault's payments are recorded under: the one given, its vault's, and each of the vault's keys'.</summary>
+        internal static List<string> UidsOfVault(string scUID)
+        {
+            var uids = new List<string> { scUID };
+            var vault = Attestation.BtcVaultKeys.VaultOf(scUID);
+            if (vault == null) return uids; // not a vault the chain watches: it has the one UID
+            if (!uids.Contains(vault, StringComparer.Ordinal)) uids.Add(vault);
+            foreach (var key in Attestation.BtcAttestStore.ScriptRowsForVault(vault))
+                if (Attestation.BtcVaultKeys.KeyUidOf(key) is var uid && !uids.Contains(uid, StringComparer.Ordinal)) uids.Add(uid);
+            return uids;
         }
 
         /// <summary>
