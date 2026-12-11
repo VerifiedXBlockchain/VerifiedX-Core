@@ -101,5 +101,30 @@ namespace VerifiedXCore.Tests
             StallAt(H + 81, 5);
             Assert.Contains("\"LastSource\":\"Bitcoin\"", JsonConvert.SerializeObject(VreeService.Electorate()));
         }
+
+        /// <summary>
+        /// A read while a block is validated or applied (the tip is already set, its state not yet in) is served but not kept:
+        /// the next read at the same tip, once the block is in, gives the state the block left.
+        /// </summary>
+        [Fact]
+        public void AReadWhileABlockIsApplied_IsNotKeptForTheTip()
+        {
+            using var gates = new DrawnGates(H);
+            Globals.TrustModelRepairHeight = H;
+            SeatsForTheDrawnTerm();
+            EmergencySeedFor(H + 70, new string('e', 64));
+            StallAt(H + 80, 5);
+            VreeService.ForgetRotationSeedsForTests();
+
+            BlockValidatorService.ValidateBlockSemaphore.Wait();
+            try
+            {
+                Assert.Contains("\"LastSource\":\"Emergency\"", JsonConvert.SerializeObject(VreeService.Electorate()));
+                SeedFor(H + 100, BitcoinTermSeed); // the block's state lands
+            }
+            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+
+            Assert.Contains("\"LastSource\":\"Bitcoin\"", JsonConvert.SerializeObject(VreeService.Electorate()));
+        }
     }
 }
