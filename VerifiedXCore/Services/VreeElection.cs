@@ -487,13 +487,61 @@ namespace VerifiedXCore.Services
         /// anchor material. Those are the seeds the chain reached anyway once the term lapsed into the emergency election;
         /// only the stall is gone. Below that height, no term seed is no rotation (None).
         /// </summary>
-        public static (string? Seed, RotationSeedSource Source) RotationSeed(CasterMembershipRecord term)
+        public static (string? Seed, RotationSeedSource Source) RotationSeed(CasterMembershipRecord term) => RotationSeedAt(term.LapseHeight);
+
+        /// <summary>
+        /// <see cref="RotationSeed"/> for the drawn term that lapses at <paramref name="lapseHeight"/>, from chain state alone:
+        /// the term's seed row, the emergency seed of the opening block's VRF epoch, the anchor material. Decided once the
+        /// block the rotation opens at (lapse - Globals.CommitteeSeedDeadlineBlocks) is in the chain.
+        /// </summary>
+        public static (string? Seed, RotationSeedSource Source) RotationSeedAt(long lapseHeight, LiteDB.LiteDatabase? db = null)
         {
-            if (CommitteeSeed.For(term.LapseHeight) is { } bitcoin) return (bitcoin, RotationSeedSource.Bitcoin);
-            var opensAt = RotationOpensAt(term);
+            if (CommitteeSeed.For(lapseHeight, db) is { } bitcoin) return (bitcoin, RotationSeedSource.Bitcoin);
+            var opensAt = lapseHeight - Globals.CommitteeSeedDeadlineBlocks;
             if (opensAt < Globals.TrustModelRepairHeight) return (null, RotationSeedSource.None);
-            if (CommitteeSeed.EmergencyFor(opensAt) is { } emergency) return (emergency, RotationSeedSource.Emergency);
+            if (CommitteeSeed.EmergencyFor(opensAt, db) is { } emergency) return (emergency, RotationSeedSource.Emergency);
             return VrfSeed.SeedMaterialAt(VrfSeed.AnchorHeight(opensAt)) is { } anchor ? (anchor, RotationSeedSource.Anchor) : (null, RotationSeedSource.None);
+        }
+
+        /// <summary>
+        /// The drawn terms' rotations as seen from <paramref name="tip"/> (null before the drawn committees): the last one whose
+        /// seed is decided and its source, the next one's lapse, and how many decided rotations in a row, newest first, drew
+        /// without their Bitcoin seed. A run of them means the attested Bitcoin tip is not moving in time: no vault events,
+        /// or reports held back.
+        /// </summary>
+        public static RotationSeedReadout? RotationSeeds(long tip, LiteDB.LiteDatabase? db = null)
+        {
+            var next = tip + 1;
+            var step = Globals.SeatChangePointBlocks;
+            if (next < Globals.DrawnCommitteeHeight || !ValidatorSeats.Active(next) || step <= 0) return null;
+            var firstLapse = ValidatorSeats.ChangePointAtOrBelow(Math.Max(Globals.DrawnCommitteeHeight, Globals.SeatPopulationHeight)) + step;
+            var lastLapse = ValidatorSeats.ChangePointAtOrBelow(tip + Globals.CommitteeSeedDeadlineBlocks);
+            var readout = new RotationSeedReadout { NextLapseHeight = Math.Max(firstLapse, lastLapse + step) };
+            if (lastLapse < firstLapse) return readout;
+            readout.LastLapseHeight = lastLapse;
+            readout.LastSource = RotationSeedAt(lastLapse, db).Source.ToString();
+            // Only whether each term had its Bitcoin seed: one row read a term, no block read for the fallback's material.
+            for (var lapse = lastLapse; lapse >= firstLapse && readout.MissedBitcoinInARow < MaxMissedCounted; lapse -= step)
+            {
+                if (CommitteeSeed.For(lapse, db) != null) break;
+                readout.MissedBitcoinInARow++;
+            }
+            return readout;
+        }
+
+        /// <summary>How far back <see cref="RotationSeeds"/> counts rotations without their Bitcoin seed.</summary>
+        public const int MaxMissedCounted = 1_000;
+
+        public sealed class RotationSeedReadout
+        {
+            /// <summary>The lapse of the last drawn term whose rotation seed is decided (its rotation has opened), or null.</summary>
+            public long? LastLapseHeight { get; set; }
+            /// <summary>Where that rotation's seed came from: Bitcoin, Emergency, Anchor, or None (no seed: no rotation).</summary>
+            public string? LastSource { get; set; }
+            /// <summary>The lapse of the next drawn term, whose rotation seed is not decided yet.</summary>
+            public long NextLapseHeight { get; set; }
+            /// <summary>Decided rotations in a row, newest first, that drew without their Bitcoin seed (at most MaxMissedCounted).</summary>
+            public int MissedBitcoinInARow { get; set; }
         }
 
         /// <summary>E': the rotation ending the term <paramref name="term"/> started, replacing the committee of <paramref name="current"/>.</summary>

@@ -921,7 +921,30 @@ namespace VerifiedXCore.Services
                 Dark = epoch.Dark,
                 Rung0 = VreeElection.RungMembers(epoch.Ranked, 0),
                 Addresses = epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal).ToList(),
+                // The committee rotations' seeds: the last decided one's source and how many in a row missed the Bitcoin seed.
+                RotationSeeds = RotationSeedsAtTip(tip),
             };
         }
+
+        private static (long Height, string Hash, VreeElection.RotationSeedReadout? Readout)? _rotationSeeds;
+
+        /// <summary>
+        /// The rotation-seed readout for this committed tip: read once a tip, so polling the electorate repeats no reads. The
+        /// tip is set before its block's state is applied (BlockchainData.AddBlock, then ApplyStateAsync), so a read while a
+        /// block is validated or applied may show the state before it: it is served but not kept, and only a read with no
+        /// block in hand from start to end, at a tip that did not move, is kept for that tip.
+        /// </summary>
+        private static VreeElection.RotationSeedReadout? RotationSeedsAtTip(Block tip)
+        {
+            if (_rotationSeeds is { } cached && cached.Height == tip.Height && cached.Hash == tip.Hash) return cached.Readout;
+            var quietBefore = BlockValidatorService.ValidateBlockSemaphore.CurrentCount != 0;
+            var readout = VreeElection.RotationSeeds(tip.Height);
+            var quietAfter = BlockValidatorService.ValidateBlockSemaphore.CurrentCount != 0;
+            if (quietBefore && quietAfter && Globals.LastBlock is { } now && now.Height == tip.Height && now.Hash == tip.Hash)
+                _rotationSeeds = (tip.Height, tip.Hash ?? "", readout);
+            return readout;
+        }
+
+        internal static void ForgetRotationSeedsForTests() => _rotationSeeds = null;
     }
 }
