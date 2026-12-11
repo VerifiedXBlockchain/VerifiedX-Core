@@ -14,8 +14,8 @@ namespace VerifiedXCore.Tests
     /// Drawn committees (trust model item 11), from Globals.DrawnCommitteeHeight: every committee's term ends at the next
     /// seat change point, the next committee is drawn from the seats in force with the term's seed (CommitteeSeed) and
     /// ratified by them, and the rotation may be signed from the block the seed is fixed at, so the seats have the whole
-    /// deadline to ratify it. A term with no seed has no rotation: the committee lapses and the emergency election
-    /// replaces it, reachable or not. Here change points come every 100 blocks, the gate is at H (a change point), so the
+    /// deadline to ratify it. Below Globals.TrustModelRepairHeight a term with no seed has no rotation: the committee lapses
+    /// and the emergency election replaces it, reachable or not. From it the rotation draws as the emergency election would. Here change points come every 100 blocks, the gate is at H (a change point), so the
     /// first drawn term ends at H + 100, its rotation opens 30 blocks before and takes effect 12 after.
     /// </summary>
     public partial class VreeElectionTests
@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
         private sealed class DrawnGates : IDisposable
         {
             private readonly SeatGates _seats;
-            private readonly (long, long) _prior = (Globals.DrawnCommitteeHeight, Globals.CommitteeSeedDeadlineBlocks);
+            private readonly (long, long, long) _prior = (Globals.DrawnCommitteeHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.TrustModelRepairHeight);
             public DrawnGates(long drawn)
             {
                 _seats = new SeatGates(roles: 0);
@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
             }
             public void Dispose()
             {
-                (Globals.DrawnCommitteeHeight, Globals.CommitteeSeedDeadlineBlocks) = _prior;
+                (Globals.DrawnCommitteeHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.TrustModelRepairHeight) = _prior;
                 _seats.Dispose();
             }
         }
@@ -136,9 +136,10 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void ATermWithNoSeed_LapsesIntoTheEmergencyElection_ReachableOrNot()
+        public void BelowTheRepairHeight_ATermWithNoSeed_LapsesIntoTheEmergencyElection_ReachableOrNot()
         {
             using var gates = new DrawnGates(H);
+            Globals.TrustModelRepairHeight = long.MaxValue;
             SeatsForTheDrawnTerm();
             VreeElection.ClearCachesForTests();
 
@@ -157,6 +158,95 @@ namespace VerifiedXCore.Tests
             Assert.True(view.GoverningLapsed);
             var facts = new VreeElection.SignFacts { IsElector = true, CommitteeUnreachable = false, SurveyFresh = true };
             Assert.Null(VreeElection.SignRefusal(view, 0, facts));
+        }
+
+        private static void EmergencySeedFor(long height, string seed) =>
+            DbContext.DB_BtcAttest.GetCollection<EmergencySeedRow>(CommitteeSeed.EmergencyCollection).Upsert(new EmergencySeedRow
+            {
+                Epoch = VrfSeed.Epoch(height), Seed = seed, SeedFixedAtHeight = 1,
+            });
+
+        /// <summary>
+        /// From the repair height a term with no Bitcoin seed (no vault event moved the attested tip in time) still rotates:
+        /// it draws with the emergency seed of its opening block's VRF epoch, the rotation is ratified and appended like any
+        /// other, and the committee hands over at the lapse with no stall.
+        /// </summary>
+        [Fact]
+        public void FromTheRepairHeight_ATermWithNoBitcoinSeed_RotatesWithTheEmergencySeed_AndIsRatified()
+        {
+            using var gates = new DrawnGates(H);
+            Globals.TrustModelRepairHeight = H;
+            SeatsForTheDrawnTerm();
+            const string emergency = "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3";
+            EmergencySeedFor(DrawnOpens, emergency);
+            VreeElection.ClearCachesForTests();
+
+            var term = VreeElection.TermOf(_head, CasterMembershipStore.GetBySeq)!;
+            Assert.Equal((emergency, VreeElection.RotationSeedSource.Emergency), VreeElection.RotationSeed(term));
+
+            StallAt(DrawnOpens, 5);
+            var view = View();
+            Assert.True(view.IsRotation);
+            Assert.Equal(VreeElection.Ranked(emergency, _electors.Select(m => m.Address)), view.Epoch.Ranked);
+
+            StallAt(DrawnOpens + 10, 5);
+            var rotation = Ratified(0);
+            Assert.True(CasterMembershipStore.TryAppend(rotation, out var why), why);
+            Assert.Equal(DrawnLapse + VreeElection.HandoverBlocks, rotation.EffectiveFromHeight);
+            Assert.Equal(VreeElection.Ranked(emergency, _electors.Select(m => m.Address)).Take(VreeElection.RungSize).OrderBy(a => a, StringComparer.Ordinal),
+                rotation.Casters.Select(c => c.Address));
+        }
+
+        /// <summary>
+        /// With neither the term's Bitcoin seed nor its epoch's emergency seed, the rotation draws with the VFX anchor material
+        /// of its opening block, the last step of the emergency election's order, which every chain has.
+        /// </summary>
+        [Fact]
+        public void FromTheRepairHeight_WithNoBitcoinOrEmergencySeed_TheRotationDrawsWithTheAnchorMaterial()
+        {
+            using var gates = new DrawnGates(H);
+            Globals.TrustModelRepairHeight = H;
+            SeatsForTheDrawnTerm();
+            EmergencySeedFor(DrawnOpens, "");
+            VreeElection.ClearCachesForTests();
+
+            var term = VreeElection.TermOf(_head, CasterMembershipStore.GetBySeq)!;
+            var (seed, source) = VreeElection.RotationSeed(term);
+            Assert.Equal(VreeElection.RotationSeedSource.Anchor, source);
+            Assert.Equal(VrfSeed.SeedMaterialAt(VrfSeed.AnchorHeight(DrawnOpens)), seed);
+
+            StallAt(DrawnOpens, 5);
+            Assert.True(View().IsRotation);
+            Assert.Equal(VreeElection.Ranked(seed!, _electors.Select(m => m.Address)), View().Epoch.Ranked);
+        }
+
+        /// <summary>
+        /// The term's own Bitcoin seed, when fixed, comes first whatever the repair height; and the fallback is judged at the
+        /// block the rotation opens at, so a rotation that opened below the repair height has none.
+        /// </summary>
+        [Fact]
+        public void TheBitcoinSeedComesFirst_AndTheFallbackIsJudgedAtTheOpeningBlock()
+        {
+            using var gates = new DrawnGates(H);
+            Globals.TrustModelRepairHeight = H;
+            SeatsForTheDrawnTerm();
+            EmergencySeedFor(DrawnOpens, new string('e', 64));
+            SeedFor(DrawnLapse, DrawnSeed);
+            VreeElection.ClearCachesForTests();
+            var term = VreeElection.TermOf(_head, CasterMembershipStore.GetBySeq)!;
+            Assert.Equal((DrawnSeed, VreeElection.RotationSeedSource.Bitcoin), VreeElection.RotationSeed(term));
+
+            DbContext.DB_BtcAttest.GetCollection<CommitteeSeedRow>(CommitteeSeed.Collection).Delete(DrawnLapse);
+            Globals.TrustModelRepairHeight = DrawnOpens + 1;
+            VreeElection.ClearCachesForTests();
+            Assert.Equal(((string?)null, VreeElection.RotationSeedSource.None), VreeElection.RotationSeed(term));
+            StallAt(DrawnOpens, 5);
+            Assert.Null(View());
+
+            Globals.TrustModelRepairHeight = DrawnOpens;
+            VreeElection.ClearCachesForTests();
+            Assert.Equal(VreeElection.RotationSeedSource.Emergency, VreeElection.RotationSeed(term).Source);
+            Assert.True(View().IsRotation);
         }
 
         /// <summary>
@@ -194,13 +284,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// After a seedless term lapses, a ratified emergency rung not yet in effect does not hide the lapse: the committee
-        /// stalled at the tip is still the lapsed one, so the electors may sign the next rung.
+        /// Below the repair height, after a seedless term lapses, a ratified emergency rung not yet in effect does not hide the
+        /// lapse: the committee stalled at the tip is still the lapsed one, so the electors may sign the next rung.
         /// </summary>
         [Fact]
         public void APendingEmergencyRung_DoesNotHideTheLapsedCommitteeAtTheTip()
         {
             using var gates = new DrawnGates(H);
+            Globals.TrustModelRepairHeight = long.MaxValue;
             SeatsForTheDrawnTerm();
             VreeElection.ClearCachesForTests();
             StallAt(DrawnLapse + VreeElection.HandoverBlocks, 400);
