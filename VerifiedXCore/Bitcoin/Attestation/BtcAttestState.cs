@@ -519,8 +519,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
             row.LastModifiedHeight = StateWriteContext.StampHeight;
-            (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row);
+            try { (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row); }
+            finally { NoteScriptsWritten(); }
         }
+
+        /// <summary>
+        /// Moves on after every write that can change the vault key rows of any database: a key saved (<see cref="SaveScript"/>),
+        /// the tables wiped (<see cref="WipeAll"/>), a snapshot slot copied back (StateSnapshotService.RestoreSlotToLive) and
+        /// a rollback of the databases' open writes (DbContext.Rollback). The holder index of the keys
+        /// (BtcVaultKeys.FirstBlockNotListing) is built again from the rows once it has moved. Node-local; never stored.
+        /// </summary>
+        public static long ScriptsVersion => Interlocked.Read(ref _scriptsVersion);
+        private static long _scriptsVersion;
+
+        /// <summary>The vault key rows may have changed: read after the write, so a reader that saw the old number reads the rows again.</summary>
+        internal static void NoteScriptsWritten() => Interlocked.Increment(ref _scriptsVersion);
 
         // ── Coins and totals ────────────────────────────────────────────────────────────────────────────────
 
@@ -817,8 +830,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             if (d == null) return;
-            foreach (var name in AllCollections)
-                d.GetCollection(name).DeleteAll();
+            try
+            {
+                foreach (var name in AllCollections)
+                    d.GetCollection(name).DeleteAll();
+            }
+            finally { NoteScriptsWritten(); }
         }
     }
 }

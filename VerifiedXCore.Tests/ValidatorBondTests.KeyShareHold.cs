@@ -294,9 +294,11 @@ namespace VerifiedXCore.Tests
                 var applied = Read();
                 Assert.Equal(retiredAt + 1, applied.Unlock);
                 Assert.Equal(new[] { true, true, true, true, false, false }, applied.Holds);
+                KeyHolderIndexOracle.AssertMatchesTheScan();
 
                 Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(retiredAt));
                 var restored = Read();
+                KeyHolderIndexOracle.AssertMatchesTheScan();
                 Assert.Equal(applied.Unlock, restored.Unlock);
                 Assert.Equal(applied.Holds, restored.Holds);
                 Assert.Equal(applied.HeldAt, restored.HeldAt);
@@ -304,6 +306,7 @@ namespace VerifiedXCore.Tests
 
                 Assert.True(await BlockRollbackUtility.ResetTreis());
                 var rebuilt = Read();
+                KeyHolderIndexOracle.AssertMatchesTheScan();
                 Assert.Equal(applied.Unlock, rebuilt.Unlock);
                 Assert.Equal(applied.Holds, rebuilt.Holds);
                 Assert.Equal(applied.HeldAt, rebuilt.HeldAt);
@@ -347,6 +350,7 @@ namespace VerifiedXCore.Tests
             Assert.False((await Verify(Send(holder, _friend, 5_000M), k1Retired + 1)).Ok);  // not freed between K1 and K2
             await Apply(k3Created);
             await Apply(k2Retired);
+            KeyHolderIndexOracle.AssertMatchesTheScan();
             Assert.Equal(ExitAt + 204_000, ValidatorBond.UnlockHeight(BondOf(holder)));      // the other vault's key still lists it
             Assert.False((await Verify(Send(holder, _friend, 5_000M), k2Retired + 1)).Ok);
             await Apply(k3Retired);
@@ -355,6 +359,7 @@ namespace VerifiedXCore.Tests
             Assert.True((await Verify(Send(holder, _friend, 5_000M), k3Retired + 1)).Ok);
 
             await Apply(k3Retired + 5);
+            KeyHolderIndexOracle.AssertMatchesTheScan();
             var row = BondOf(holder);
             Assert.Equal(k3Retired + 1, ValidatorBond.UnlockHeight(row));
             Assert.False(ValidatorBond.Holds(row, k3Retired + 6));
@@ -400,6 +405,7 @@ namespace VerifiedXCore.Tests
                 var applied = Read();
                 Assert.Equal(retiredAt + 1, applied.Unlock);
                 Assert.Equal(new[] { true, true, true, false, false }, applied.Holds);
+                KeyHolderIndexOracle.AssertMatchesTheScan();
                 Assert.NotNull(BlockRollbackUtility.WhyNotIncremental(new[] { Globals.LastBlock }, retiredAt - 1));
 
                 Assert.True(fast ? await BlockRollbackUtility.RollbackBlocksFast(1) : await BlockRollbackUtility.RollbackBlocks(1));
@@ -407,6 +413,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(0, BtcAttestStore.ScriptRow("bc01")!.RetiredAtVfxHeight);
                 Assert.Null(BtcAttestStore.ScriptRow("bc02"));
                 var rolledBack = Read();
+                KeyHolderIndexOracle.AssertMatchesTheScan();
                 Assert.Equal(before.Unlock, rolledBack.Unlock);
                 Assert.Equal(before.Holds, rolledBack.Holds);
                 Assert.Equal(before.HeldAt, rolledBack.HeldAt);
@@ -415,6 +422,7 @@ namespace VerifiedXCore.Tests
 
                 await Apply(retiredAt);
                 var replayed = Read();
+                KeyHolderIndexOracle.AssertMatchesTheScan();
                 Assert.Equal(applied.Unlock, replayed.Unlock);
                 Assert.Equal(applied.Holds, replayed.Holds);
                 Assert.Equal(applied.HeldAt, replayed.HeldAt);

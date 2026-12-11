@@ -95,6 +95,7 @@ namespace VerifiedXCore.Tests
             var keys = BtcAttestStore.ScriptRowsForVault(vault.Uid);
             Assert.Equal(block, keys[0].RetiredAtVfxHeight);
             Assert.Equal(ceremony.KeyUid, keys[1].KeyUID);
+            KeyHolderIndexOracle.AssertMatchesTheScan();
 
             // Judged with the re-key applied, the block is still judged as of its parent: the key was current there.
             var (late, lateWhy) = await Verify(SendOf(gone, Minter, 1M), block);
@@ -151,10 +152,12 @@ namespace VerifiedXCore.Tests
             Assert.Contains(onlyOther.Address, sibling.Holders!);
             Assert.DoesNotContain(onlyOther.Address, BtcAttestStore.ScriptRowForVault(vault.Uid)!.Holders!);
             Assert.Equal(current.KeyUid, BtcAttestStore.ScriptRowForVault(vault.Uid)!.KeyUID);
+            KeyHolderIndexOracle.AssertMatchesTheScan();
 
             var exitAt = Tip + 1;
             await Apply(exitAt, Lifecycle(onlyOther, TransactionType.VBTC_V2_VALIDATOR_EXIT, exitAt), Lifecycle(inBoth, TransactionType.VBTC_V2_VALIDATOR_EXIT, exitAt));
             var least = exitAt + ValidatorBond.KeyShareMinHoldBlocks;
+            KeyHolderIndexOracle.AssertMatchesTheScan();
             Assert.Equal(least, ValidatorBond.UnlockHeight(ValidatorBond.Row(onlyOther.Address)!));
             Assert.Equal(exitAt + ValidatorBond.KeyShareMaxHoldBlocks, ValidatorBond.UnlockHeight(ValidatorBond.Row(inBoth.Address)!));
             Assert.False((await Verify(SendOf(onlyOther, Minter, 1M), least - 1)).Ok);

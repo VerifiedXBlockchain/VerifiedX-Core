@@ -570,7 +570,12 @@ namespace VerifiedXCore.Services
         public static bool RestoreSlotToLive(int slotId)
         {
             if (DbContext.DB_Snapshot == null) return false;
+            try { return CopySlotToLive(slotId); }
+            finally { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); } // the vault keys are among the rows copied
+        }
 
+        private static bool CopySlotToLive(int slotId)
+        {
             foreach (var spec in Specs)
             {
                 var sourceDb = spec.SourceDb();
