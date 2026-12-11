@@ -1877,7 +1877,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         return false;
                     }
                 });
-                var postResults = await Task.WhenAll(postTasks);
+                // A holder whose answer to Round 2 does not arrive may have made its share all the same: the answers are
+                // waited for only until the first request for missing shares is due, and holders are then asked for their
+                // shares while their answers are still awaited, within the same window.
+                var posted = Task.WhenAll(postTasks);
+                await Task.WhenAny(posted, Task.Delay(2000));
 
                 LogUtility.Log($"[FROST MPC] Sign Round 2 broadcast: {postSuccessCount}/{validators.Count} accepted, {shares.Count} shares extracted from POST responses",
                     "FrostMPCService.CollectSigningRound2Shares");
@@ -1887,6 +1891,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     LogUtility.Log($"[FROST MPC] All {shares.Count} signature shares collected from POST responses — skipping GET polling",
                         "FrostMPCService.CollectSigningRound2Shares");
+                    await posted;
                     return shares;
                 }
 
@@ -1956,6 +1961,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         break;
                 }
 
+                // The round is over: an answer still awaited is given up.
+                round2.Cancel();
+                await posted;
                 // The run's own deadline is not this round's: when it passes, nobody is judged by what had come so far.
                 cancel.ThrowIfCancellationRequested();
                 LogUtility.Log($"[FROST MPC] Final signature share collection: {shares.Count}/{validators.Count}", "FrostMPCService.CollectSigningRound2Shares");

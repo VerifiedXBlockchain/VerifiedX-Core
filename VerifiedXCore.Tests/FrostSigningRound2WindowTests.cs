@@ -65,6 +65,8 @@ namespace VerifiedXCore.Tests
             private readonly Stopwatch _sinceRound2 = new();
             /// <summary>xS gives its share once this long has passed since Round 2 was sent; null: never, and it holds its Round 2 request open.</summary>
             public TimeSpan? SlowSharesAfter;
+            /// <summary>xS makes its share at once and its answer to Round 2 never arrives: the share is there for whoever asks.</summary>
+            public bool AnswerLost;
             public int SharePolls;
 
             public Holders() => _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment());
@@ -85,7 +87,7 @@ namespace VerifiedXCore.Tests
                     lock (_sinceRound2) if (!_sinceRound2.IsRunning) _sinceRound2.Start();
                     if (me != "xS")
                         body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
-                    else if (SlowSharesAfter == null)
+                    else if (SlowSharesAfter == null || AnswerLost)
                         await Task.Delay(Timeout.Infinite, ct); // takes the request and never answers it
                     else
                         body = new { Success = true, ShareGenerated = false, SessionId = session };
@@ -140,6 +142,22 @@ namespace VerifiedXCore.Tests
             Assert.True(outcome.FailureCode == FrostCeremonyFailureCode.Round2SharesWithheld, outcome.Describe());
             Assert.Equal(new[] { "xS" }, outcome.Withholders);
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(8), $"took {clock.Elapsed.TotalSeconds:0.0} s");
+        }
+
+        [Fact]
+        public async Task AHolderWhoseAnswerToRound2IsLost_IsAskedForItsShareWithinTheWindow_AndIsNotNamed()
+        {
+            FrostMPCService.SigningRound2Window = TimeSpan.FromSeconds(12);
+            FrostMPCService.SigningRound2Grace = TimeSpan.FromSeconds(8);
+            var holders = Network();
+            holders.SlowSharesAfter = TimeSpan.Zero; // the share is made at once
+            holders.AnswerLost = true;
+
+            var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), "vault:1", holders.Validators(), 51);
+
+            Assert.True(outcome.FailureCode != FrostCeremonyFailureCode.Round2SharesWithheld, outcome.Describe());
+            Assert.Empty(outcome.Withholders ?? new List<string>());
+            Assert.True(holders.SharePolls >= 1);
         }
 
         [Fact]
