@@ -430,8 +430,8 @@ namespace VerifiedXCore.Tests
         private static long Gate(string name) => (long)typeof(Globals).GetField(name, BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
 
         /// <summary>
-        /// The seats and the rules built on them are in no release yet: each height is unset on mainnet, on the live testnet
-        /// and on Marigold, as a node sets them at start.
+        /// The seats and the rules built on them are released on Marigold only: each height is unset on mainnet and on the
+        /// live testnet, and Marigold's is its trust-model height, as a node sets them at start.
         /// </summary>
         [Theory]
         [MemberData(nameof(SeatGates))]
@@ -448,7 +448,7 @@ namespace VerifiedXCore.Tests
 
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.True(Globals.IsCustomTestNet);
-            Assert.Equal(long.MaxValue, Gate(gate));
+            Assert.Equal(Globals.CustomTestNetTrustModelRulesHeight, Gate(gate));
         }
 
         /// <summary>
