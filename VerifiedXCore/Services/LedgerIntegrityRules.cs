@@ -1109,11 +1109,38 @@ namespace VerifiedXCore.Services
         public const int MaxContractCallDepth = 512;
         public const long MaxContractCalls = 100_000;
 
+        /// <summary>
+        /// Limits on the work of reading a body that no run limit counts, from Globals.ContractReadLimitsHeight in a block
+        /// and at every height at admission (<see cref="ContractBodyAllowed"/>). The compiler walks a body's syntax tree by
+        /// recursion, a body with a syntax error included (it is compiled before the error stops it running), so its
+        /// depth is held to the call-depth limit a body that parses already meets. Compile work is
+        /// <see cref="ContractCompileCost"/>: a read compiles the body again for every run, so one compile is held to a
+        /// small part of <see cref="VerifiedXCore.Trillium.ContractReadBudget.MaxCompileWork"/>. Call work is
+        /// <see cref="ContractCallWork"/> for one run (each unit a few nanoseconds, so the limit is about 10 ms; the widest call
+        /// fan <see cref="MaxContractCalls"/> allows lays out about a million). The node's own contracts compile in under
+        /// 13,000 units, lay out under 15,000 per run, and nest under 20 deep.
+        /// </summary>
+        public const int MaxContractSyntaxDepth = MaxContractCallDepth;
+        public const long MaxContractCompileWork = 100_000;
+        public const long MaxContractCallWork = 4_000_000;
+
+        /// <summary>
+        /// Refused from Globals.ContractReadLimitsHeight (at admission at every height): `validateSig` runs a full signature
+        /// check, and first decodes the key its argument carries in time that grows with the square of its length, for a
+        /// step or two of the run limits. No contract the node writes calls it.
+        /// </summary>
+        public static readonly string[] UncountedBuiltins = { "validateSig" };
+
         public static string? ContractBodyAllowed(Transaction tx, long height = 0, bool inBlock = false)
         {
             var alsoRefused = height >= Globals.PathAuditRulesHeight ? ProcessBoundBuiltins : Array.Empty<string>();
             // The size, nesting and call limits: always at admission, in a block from ContractBodyLimitsHeight.
             var limits = !inBlock || height >= Globals.ContractBodyLimitsHeight;
+            // The limits on the whole work of reading the transaction's bodies: always at admission, in a block from
+            // ContractReadLimitsHeight. Below it a block's bodies are judged as before.
+            var readLimits = !inBlock || height >= Globals.ContractReadLimitsHeight;
+            if (readLimits) alsoRefused = alsoRefused.Concat(UncountedBuiltins).ToArray();
+            using var budget = readLimits ? VerifiedXCore.Trillium.ContractReadBudget.Begin() : null;
             // Every spelling of the key the code that runs the body reads: always at admission, in a block from
             // ContractBodyKeySpellingHeight. Below it a block's bodies are found as they always were.
             var everySpelling = !inBlock || height >= Globals.ContractBodyKeySpellingHeight;
@@ -1145,7 +1172,14 @@ namespace VerifiedXCore.Services
                     // as a parse error, so no later reader of it is the first to meet it.
                     if (limits && tree.Diagnostics.Any(d => d.Message == global::Trillium.Syntax.SyntaxTree.NestingTooDeepMessage))
                         return "Contract code is nested too deeply.";
-                    if (tree.Diagnostics.Length > 0) continue;
+                    // Every reader compiles the body, one with a syntax error too (it is compiled before the error stops
+                    // it running): such a body's depth and compile work are bounded before it is passed over.
+                    if (tree.Diagnostics.Length > 0)
+                    {
+                        if (readLimits && CompileRefusal(tree.Root) is { } brokenRefusal)
+                            return brokenRefusal;
+                        continue;
+                    }
                     // Without loops or recursion, a chain of calls is what deepens the evaluator's stack and a fan of them
                     // what lengthens its run: both are bounded before any node runs the code.
                     var (callDepth, calls) = limits ? ContractCallCost(tree.Root) : (0, 0L);
@@ -1153,6 +1187,22 @@ namespace VerifiedXCore.Services
                         return "Contract code nests calls too deeply.";
                     if (calls > MaxContractCalls)
                         return "Contract code makes too many calls.";
+                    // The depth and compile work of the body; what each call makes the evaluator lay out, and the calls
+                    // to the clock a block answers with code of its own (ContractClock), which the count above leaves out.
+                    if (readLimits)
+                    {
+                        if (CompileRefusal(tree.Root) is { } compileRefusal)
+                            return compileRefusal;
+                        var (callsWithBuiltins, callWork, clockSize) = ContractCallWork(tree.Root);
+                        if (callsWithBuiltins > MaxContractCalls)
+                            return "Contract code makes too many calls.";
+                        if (callWork > MaxContractCallWork)
+                            return "Contract code calls more code than a contract may.";
+                        budget!.CallWorkPerRun = callWork;
+                        // In a block each run also compiles the clock function written in front of the code; outside one
+                        // (admission) it is counted as if it were, so a body cheap to admit is not dear to every producer.
+                        budget.CompileWorkPerRun = ContractClock.IsSet ? 0 : clockSize;
+                    }
                     var pending = new Stack<global::Trillium.Syntax.SyntaxNode>();
                     pending.Push(tree.Root);
                     while (pending.Count > 0)
@@ -1169,8 +1219,9 @@ namespace VerifiedXCore.Services
                     // A run as the node reads the body, within the contract run limits: what no rule above measures (a
                     // string doubled line after line, long text compared over and over) stops the run, and the body is
                     // refused, so no reader that falls back on a body it cannot run ever meets one a limit stopped.
-                    // Always at admission, in a block from ContractRunLimitsHeight.
-                    if ((!inBlock || height >= Globals.ContractRunLimitsHeight) && VerifiedXCore.Trillium.ContractRunLimits.StoppedBy(body) is { } stopped)
+                    // Always at admission, in a block from ContractRunLimitsHeight (and from ContractReadLimitsHeight, where
+                    // the read also counts against the transaction's ContractReadBudget).
+                    if ((!inBlock || height >= Globals.ContractRunLimitsHeight || readLimits) && VerifiedXCore.Trillium.ContractRunLimits.StoppedBy(body) is { } stopped)
                         return $"Contract code costs more to run than a contract may: {stopped}";
                 }
                 catch (Exception ex)
@@ -1179,6 +1230,17 @@ namespace VerifiedXCore.Services
                     return "Contract code cannot be read.";
                 }
             }
+            return null;
+        }
+
+        /// <summary>Why compiling the body costs more than <see cref="ContractBodyAllowed"/> allows; null when it does not.</summary>
+        private static string? CompileRefusal(global::Trillium.Syntax.SyntaxNode root)
+        {
+            var (syntaxDepth, compileWork) = ContractCompileCost(root);
+            if (syntaxDepth > MaxContractSyntaxDepth)
+                return "Contract code is nested too deeply.";
+            if (compileWork > MaxContractCompileWork)
+                return "Contract code costs more to compile than a contract may.";
             return null;
         }
 
@@ -1243,6 +1305,167 @@ namespace VerifiedXCore.Services
             var globals = Enumerable.Range(0, n).Where(i => members[i] is global::Trillium.Syntax.GlobalStatementSyntax)
                 .Aggregate(0L, (sum, i) => Math.Min(Saturated, sum + calls[i]));
             return (n == 0 ? 0 : depth.Max(), Math.Max(globals, n == 0 ? 0 : calls.Max()));
+        }
+
+        /// <summary>
+        /// The depth of a syntax tree and the work of compiling it once, read from the tree alone, so every node gets the
+        /// same answer; the tree need not parse cleanly. The compiler walks the tree by recursion, so the depth is its
+        /// stack. The work counts every node, and two steps of the compiler whose work grows faster than the code:
+        /// <list type="bullet">
+        /// <item>its measure of where each expression it binds lies in the text, which lists the children of a node and
+        /// walks its first and its last child down to a token: for an operator or an assignment that is the whole chain
+        /// beneath it, so chains nested in each other (<c>q = q = q = 1</c>) cost the square of their length. Every
+        /// expression outside an operator or parentheses is counted as measured.</item>
+        /// <item>its check that every path of a function returning a value returns, which removes the unreachable blocks of
+        /// the function one at a time and searches them all again after each: the square of the statements that end or
+        /// start a block (conditions, else clauses, returns, loops), counted at an eighth (each step is a list search).</item>
+        /// </list>
+        /// </summary>
+        internal static (int Depth, long Work) ContractCompileCost(global::Trillium.Syntax.SyntaxNode root)
+        {
+            const long Saturated = 1L << 50;
+            // Breadth first, so every child comes after its parent.
+            var nodes = new List<global::Trillium.Syntax.SyntaxNode> { root };
+            var depth = new List<int> { 1 };
+            var firstChild = new List<int> { -1 };
+            var lastChild = new List<int> { -1 };
+            var measured = new List<bool> { true };
+            var function = new List<int> { -1 }; // the function returning a value the node is in
+            var branches = new Dictionary<int, long>(); // statements that end or start a block, per function returning a value
+            var deepest = 1;
+            for (var i = 0; i < nodes.Count; i++)
+            {
+                var parent = nodes[i];
+                var insideChain = parent is global::Trillium.Syntax.BinaryExpressionSyntax
+                    or global::Trillium.Syntax.UnaryExpressionSyntax or global::Trillium.Syntax.ParenthesizedExpressionSyntax;
+                var inFunction = parent is global::Trillium.Syntax.FunctionDeclarationSyntax { Type: not null } ? i : function[i];
+                var start = nodes.Count;
+                foreach (var child in parent.GetChildren())
+                {
+                    nodes.Add(child);
+                    depth.Add(depth[i] + 1);
+                    firstChild.Add(-1);
+                    lastChild.Add(-1);
+                    measured.Add(!insideChain);
+                    function.Add(inFunction);
+                    if (inFunction >= 0 && child is global::Trillium.Syntax.IfStatementSyntax or global::Trillium.Syntax.ElseClauseSyntax
+                            or global::Trillium.Syntax.ReturnStatementSyntax or global::Trillium.Syntax.WhileStatementSyntax
+                            or global::Trillium.Syntax.ForStatementSyntax or global::Trillium.Syntax.DoWhileStatementSyntax)
+                        branches[inFunction] = branches.GetValueOrDefault(inFunction) + 1;
+                }
+                if (nodes.Count > start)
+                {
+                    firstChild[i] = start;
+                    lastChild[i] = nodes.Count - 1;
+                    deepest = Math.Max(deepest, depth[i] + 1);
+                }
+            }
+
+            var span = new long[nodes.Count];
+            var work = 0L;
+            for (var i = nodes.Count - 1; i >= 0; i--)
+            {
+                // A token's place is its own; a node lists its children, then measures its first and its last.
+                span[i] = firstChild[i] < 0 ? 1 : Math.Min(Saturated, 1 + (lastChild[i] - firstChild[i]) + span[firstChild[i]] + span[lastChild[i]]);
+                if (measured[i]) work = Math.Min(Saturated, work + span[i]);
+            }
+            foreach (var count in branches.Values)
+                work = Math.Min(Saturated, work + Math.Min(Saturated, count * count) / 8);
+            return (deepest, work);
+        }
+
+        /// <summary>
+        /// The most work one run of the code makes the evaluator do that its steps do not count, read from the syntax
+        /// tree: every call into a function first lays out each statement of that function, those that never run
+        /// included, so a call costs the size of the function it enters (its syntax nodes, at least its statements).
+        /// Counted as <see cref="ContractCallCost"/> counts calls, every branch taken. Two built-ins are counted as calls
+        /// too, unless the body declares its own: dateProc as a block runs it (<see cref="ContractClock"/>), entering a
+        /// function with a branch for every date the body names (<paramref name="ClockSize"/> nodes, 0 when the body calls
+        /// no clock), and getMethods, which writes out and sorts every function on each call.
+        /// </summary>
+        internal static (long Calls, long Work, long ClockSize) ContractCallWork(global::Trillium.Syntax.CompilationUnitSyntax root)
+        {
+            const long Saturated = 1L << 50; // a sum of two never overflows a long
+            var members = root.Members;
+            var n = members.Length;
+            var index = new Dictionary<(string, int), int>();
+            for (var i = 0; i < n; i++)
+                if (members[i] is global::Trillium.Syntax.FunctionDeclarationSyntax f)
+                    index.TryAdd((f.Identifier.Text, f.Parameters.Count), i);
+            var functions = index.Count;
+            // In a block a body that declares no dateProc of its own runs behind the one ContractClock writes (whatever its
+            // parameters, the one it declares is what a block runs: ContractClock leaves it alone).
+            var clockIsBuiltin = !members.Any(m => m is global::Trillium.Syntax.FunctionDeclarationSyntax f && f.Identifier.Text == ClockBuiltin);
+            var clock = n;       // the function a block puts in front of the code, when it reads the clock
+            var methods = n + 1; // getMethods(), as the work of one call
+
+            var size = new long[n + 2];
+            var callers = new List<int>[n + 2]; // one entry per call site
+            var waiting = new int[n + 2];       // call sites in the member whose callee is not yet costed
+            var dates = new HashSet<string>(StringComparer.Ordinal);
+            var clockCalled = false;
+            for (var i = 0; i < n + 2; i++) callers[i] = new List<int>();
+            for (var i = 0; i < n; i++)
+            {
+                var pending = new Stack<global::Trillium.Syntax.SyntaxNode>();
+                pending.Push(members[i]);
+                while (pending.Count > 0)
+                {
+                    var node = pending.Pop();
+                    size[i]++;
+                    if (node is global::Trillium.Syntax.CallExpressionSyntax call)
+                    {
+                        var callee = -1;
+                        if (index.TryGetValue((call.Identifier.Text, call.Arguments.Count), out var declared))
+                            callee = declared;
+                        else if (clockIsBuiltin && call.Identifier.Text == ClockBuiltin && call.Arguments.Count == 1)
+                        {
+                            callee = clock;
+                            clockCalled = true;
+                            if (call.Arguments[0] is global::Trillium.Syntax.LiteralExpressionSyntax literal && literal.Value is string date)
+                                dates.Add(date);
+                        }
+                        else if (call.Identifier.Text == "getMethods" && call.Arguments.Count == 0)
+                            callee = methods;
+                        if (callee >= 0)
+                        {
+                            callers[callee].Add(i);
+                            waiting[i]++;
+                        }
+                    }
+                    foreach (var child in node.GetChildren())
+                        pending.Push(child);
+                }
+            }
+            // About twenty nodes for each date's branch: more than it holds.
+            size[clock] = clockCalled ? 20 + 20L * dates.Count : 0;
+            // Writing out one function and sorting it in costs about as much as laying out a thousand statements.
+            size[methods] = 1_000L * (functions + 1);
+
+            // Callees before callers; the two built-ins call nothing.
+            var calls = new long[n + 2];
+            var work = new long[n + 2];
+            var ready = new Queue<int>(Enumerable.Range(0, n + 2).Where(i => waiting[i] == 0));
+            var costed = 0;
+            while (ready.Count > 0)
+            {
+                var i = ready.Dequeue();
+                costed++;
+                foreach (var caller in callers[i])
+                {
+                    calls[caller] = Math.Min(Saturated, calls[caller] + 1 + calls[i]);
+                    work[caller] = Math.Min(Saturated, work[caller] + size[i] + work[i]);
+                    if (--waiting[caller] == 0) ready.Enqueue(caller);
+                }
+            }
+            if (costed < n + 2) return (long.MaxValue, long.MaxValue, size[clock]);
+
+            // The body's own statements run together in one evaluation; each function is also an entry point.
+            var globals = Enumerable.Range(0, n).Where(i => members[i] is global::Trillium.Syntax.GlobalStatementSyntax).ToList();
+            long Entry(long[] cost) => Math.Max(
+                globals.Aggregate(0L, (sum, i) => Math.Min(Saturated, sum + cost[i])),
+                n == 0 ? 0 : Enumerable.Range(0, n).Max(i => cost[i]));
+            return (Entry(calls), Entry(work), size[clock]);
         }
 
         /// <summary>
