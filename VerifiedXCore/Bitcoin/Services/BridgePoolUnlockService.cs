@@ -329,17 +329,22 @@ namespace VerifiedXCore.Bitcoin.Services
             return allocations;
         }
 
-        /// <summary>Prefixes past the shortest one that holds the amount that <see cref="KeepingLockMinimum"/> tries.</summary>
-        private const int MaxKeepingPrefixesTried = 32;
+        /// <summary>Watched locks at or below the minimum that <see cref="KeepingLockMinimum"/> considers drawing whole (the first, in order).</summary>
+        private const int MaxSmallLocksSearched = 32;
 
         /// <summary>
-        /// A plan on the first locks of <paramref name="ordered"/> (as the walk takes them) that leaves each lock on a watched
-        /// vault it draws whole or at least the vault's smallest position. For the shortest run of locks that holds the
-        /// amount, then each run one lock longer (at most <see cref="MaxKeepingPrefixesTried"/> more): what the run holds
-        /// beyond the amount is kept back on its locks, on locks of other vaults first (any amount, last lock first), then on
-        /// watched locks above the minimum, largest first and as few as can keep it, each keeping at least the minimum
-        /// (watched locks below it are drawn whole). Deterministic: every caster plans the same pool the same way. In whole
-        /// satoshis. Null when no run can be drawn so.
+        /// A plan on <paramref name="ordered"/> (the walk's locks, its exclusions and dust rule applied) that draws each lock
+        /// on a watched vault whole or leaves it at least the vault's smallest position, found whenever one exists. Each
+        /// lock is drawn whole or in part: in part, a lock of another vault gives any amount up to what it holds, a watched
+        /// lock up to what it holds above the minimum, and a watched lock at or below the minimum nothing. Drawing a watched
+        /// lock whole adds what it holds and lifts the most the rest can give by the minimum (or, at or below the minimum,
+        /// by what it holds). So a plan exists exactly when some set of watched locks drawn whole holds no more than the
+        /// amount and lifts the most the others give in part to at least the amount. Of the locks above the minimum the
+        /// smallest are best (each lifts by the same minimum); the ones at or below it are chosen by an exact subset sum.
+        /// The fewest locks above the minimum that can serve are drawn whole, the rest of the amount is drawn in part in the
+        /// walk's order. Complete when the pool has at most <see cref="MaxSmallLocksSearched"/> watched locks at or below the
+        /// minimum (beyond those, the later ones are only left alone). Deterministic, in whole satoshis. Null when no plan
+        /// exists.
         /// </summary>
         private static List<PoolUnlockAllocation>? KeepingLockMinimum(decimal amountBtc, List<VBTCBridgeLockState> ordered, HashSet<string>? excludeContractUIDs,
             bool passOverDust, Func<string, bool> watched)
@@ -353,49 +358,56 @@ namespace VerifiedXCore.Bitcoin.Services
                     && Nameable(l.LockId) && NameableText(l.SmartContractUID) && !(passOverDust && l.RemainingAmount < PlanDustBtc))
                 .Select(l => (Lock: l, Sats: (long)Math.Floor(l.RemainingAmount * satsPerBtc), Watched: watched(l.SmartContractUID)))
                 .Where(l => l.Sats > 0)
+                .GroupBy(l => l.Lock.LockId, StringComparer.Ordinal).Select(g => g.First())
                 .ToList();
-            long held = 0;
-            var shortest = 0;
-            while (shortest < locks.Count && held < amount) held += locks[shortest++].Sats;
-            if (held < amount) return null;
-            for (var end = shortest; end <= Math.Min(locks.Count, shortest + MaxKeepingPrefixesTried); end++)
+            long InPart(int i) => !locks[i].Watched ? locks[i].Sats : Math.Max(0L, locks[i].Sats - minimum);
+            var inPartAll = Enumerable.Range(0, locks.Count).Sum(InPart);
+            var lift = amount - inPartAll; // what drawing locks whole must lift the most the others give in part by
+            var large = Enumerable.Range(0, locks.Count).Where(i => locks[i].Watched && locks[i].Sats > minimum)
+                .OrderBy(i => locks[i].Sats).ThenBy(i => i).ToList();
+            var small = Enumerable.Range(0, locks.Count).Where(i => locks[i].Watched && locks[i].Sats <= minimum).Take(MaxSmallLocksSearched).ToList();
+
+            // Exact subset sums of the small locks: reachedBy[sum] is the small lock that first reached it (-2 for none).
+            var smallTotal = small.Sum(i => locks[i].Sats);
+            var reachedBy = new int[smallTotal + 1];
+            Array.Fill(reachedBy, -1);
+            reachedBy[0] = -2;
+            for (var j = 0; j < small.Count; j++)
+                for (var sum = smallTotal; sum >= locks[small[j]].Sats; sum--)
+                    if (reachedBy[sum] == -1 && reachedBy[sum - locks[small[j]].Sats] != -1)
+                        reachedBy[sum] = j;
+
+            long largeWhole = 0;
+            for (var k = 0; k <= large.Count; k++)
             {
-                if (end > shortest) held += locks[end - 1].Sats;
-                var run = locks.Take(end).ToList();
-                var kept = new long[run.Count];
-                var excess = held - amount;
-                for (var i = run.Count - 1; i >= 0 && excess > 0; i--)
-                    if (!run[i].Watched)
-                    {
-                        kept[i] = Math.Min(excess, run[i].Sats);
-                        excess -= kept[i];
-                    }
-                if (excess > 0)
-                {
-                    var keepers = Enumerable.Range(0, run.Count).Where(i => run[i].Watched && run[i].Sats >= minimum)
-                        .OrderByDescending(i => run[i].Sats).ThenBy(i => i).ToList();
-                    var count = 0;
-                    long room = 0;
-                    while (count < keepers.Count && room < excess) room += run[keepers[count++]].Sats;
-                    if (room < excess || (long)count * minimum > excess) continue;
-                    var spare = excess - count * minimum;
-                    foreach (var i in keepers.Take(count))
-                    {
-                        var more = Math.Min(spare, run[i].Sats - minimum);
-                        kept[i] = minimum + more;
-                        spare -= more;
-                    }
-                }
+                if (k > 0) largeWhole += locks[large[k - 1]].Sats;
+                if (largeWhole > amount) break;
+                // The small locks drawn whole add s to both: lift - k x minimum <= s <= amount - largeWhole.
+                var from = Math.Max(0L, lift - k * minimum);
+                var to = Math.Min(amount - largeWhole, smallTotal);
+                long smallSum = -1;
+                for (var sum = from; sum <= to; sum++)
+                    if (reachedBy[sum] != -1) { smallSum = sum; break; }
+                if (smallSum < 0) continue;
+
+                var whole = new HashSet<int>(large.Take(k));
+                for (var sum = smallSum; sum > 0; sum -= locks[small[reachedBy[sum]]].Sats)
+                    whole.Add(small[reachedBy[sum]]);
+                var inPart = amount - largeWhole - smallSum;
                 var plan = new List<PoolUnlockAllocation>();
-                for (var i = 0; i < run.Count; i++)
-                    if (run[i].Sats - kept[i] > 0)
-                        plan.Add(new PoolUnlockAllocation
-                        {
-                            LockId = run[i].Lock.LockId,
-                            UnlockAmount = (run[i].Sats - kept[i]) / satsPerBtc,
-                            SmartContractUID = run[i].Lock.SmartContractUID,
-                        });
-                if (plan.Sum(a => a.UnlockAmount) == amountBtc) return plan;
+                for (var i = 0; i < locks.Count; i++)
+                {
+                    long draw;
+                    if (whole.Contains(i)) draw = locks[i].Sats;
+                    else
+                    {
+                        draw = Math.Min(inPart, InPart(i));
+                        inPart -= draw;
+                    }
+                    if (draw > 0)
+                        plan.Add(new PoolUnlockAllocation { LockId = locks[i].Lock.LockId, UnlockAmount = draw / satsPerBtc, SmartContractUID = locks[i].Lock.SmartContractUID });
+                }
+                if (inPart == 0 && plan.Sum(a => a.UnlockAmount) == amountBtc) return plan;
             }
             return null;
         }

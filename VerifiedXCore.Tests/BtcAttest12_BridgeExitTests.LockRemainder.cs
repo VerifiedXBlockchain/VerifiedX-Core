@@ -219,6 +219,110 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Whether some draw on these locks pays <paramref name="amount"/> sats with every watched lock drawn whole or left at
+        /// least the minimum: every lock untouched, whole or drawn in part (at least a satoshi; a watched lock at most what
+        /// it holds above the minimum), tried exhaustively.
+        /// </summary>
+        private static bool PayableKeepingTheMinimum(IReadOnlyList<(long Sats, bool Watched)> locks, long amount)
+        {
+            const long minimum = 10_000;
+            var ways = 1;
+            for (var i = 0; i < locks.Count; i++) ways *= 3;
+            for (var way = 0; way < ways; way++)
+            {
+                long least = 0, most = 0;
+                var w = way;
+                var possible = true;
+                foreach (var (sats, isWatched) in locks)
+                {
+                    var mode = w % 3; w /= 3;
+                    if (mode == 1) { least += sats; most += sats; }
+                    else if (mode == 2)
+                    {
+                        var cap = isWatched ? sats - minimum : sats;
+                        if (cap < 1) { possible = false; break; }
+                        least += 1; most += cap;
+                    }
+                }
+                if (possible && least <= amount && amount <= most) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// The casters' unlock plan finds a plan whenever one exists that keeps every watched lock whole or at the minimum,
+        /// over pools of up to six locks on two vaults (one watched, the other watched or not), lock sizes around the minimum,
+        /// and burns from small to the whole pool, checked against an exhaustive search; and every plan it makes is one
+        /// consensus takes.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_TheUnlockPlanIsFound_WheneverOneKeepsTheMinimum_InSmallPoolsSearchedExhaustively()
+        {
+            var gate = Globals.VaultRemainderMinimumHeight;
+            try
+            {
+                await Start();
+                var watchedA = await CreateVault(Tip + 1);
+                await Deposit(watchedA.Script, 1_000_000);
+                var watchedB = await CreateVault(Tip + 1);
+                await Deposit(watchedB.Script, 1_000_000);
+                var older = "0123456789abcdef0123456789abcdef:1790600000";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = older, ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = Minter.Address, OwnerAddress = Minter.Address });
+                Assert.True(BtcAttestBalance.IsAttestedVault(watchedA.Uid));
+                Assert.False(BtcAttestBalance.IsAttestedVault(older));
+                Globals.VaultRemainderMinimumHeight = Tip + 1;
+
+                var sizes = new long[] { 3_000, 10_000, 12_000, 15_000, 20_000, 25_000, 40_000 };
+                var random = new Random(849);
+                var misses = new List<string>();
+                var plans = 0;
+                for (var pool = 0; pool < 250; pool++)
+                {
+                    var other = pool % 2 == 0 ? watchedB.Uid : older;
+                    var count = 1 + random.Next(6);
+                    var drawn = Enumerable.Range(0, count).Select(_ => (Sats: sizes[random.Next(sizes.Length)], Vault: random.Next(2) == 0 ? watchedA.Uid : other)).ToList();
+                    var collection = VBTCBridgeLockState.GetCollection();
+                    collection.DeleteAll();
+                    var t = TimeUtil.GetTime();
+                    for (var i = 0; i < drawn.Count; i++)
+                        collection.Insert(new VBTCBridgeLockState
+                        {
+                            LockId = $"p{pool}-l{i}", SmartContractUID = drawn[i].Vault, OwnerAddress = Minter.Address,
+                            Amount = drawn[i].Sats / 100_000_000M, AmountSats = drawn[i].Sats, EvmDestination = "0x" + new string('a', 40), LockTimestamp = t + i,
+                        });
+                    var shape = drawn.Select(d => (d.Sats, Watched: d.Vault != older)).ToList();
+                    var total = drawn.Sum(d => d.Sats);
+                    var burns = new long[] { 1_000, 5_000, 10_000, 15_000, 20_000, 25_000, 35_000, total - 10_000, total - 5_000, total - 1, total }
+                        .Where(b => b > 0 && b <= total).Distinct();
+                    foreach (var burn in burns)
+                    {
+                        var plan = BridgePoolUnlockService.ComputeUnlockAllocationPlan(burn / 100_000_000M, Tip + 1, Minter.Address);
+                        var payable = PayableKeepingTheMinimum(shape, burn);
+                        var described = $"pool {string.Join(",", shape.Select(x => $"{x.Sats}{(x.Watched ? "w" : "u")}"))} burn {burn}";
+                        if (plan == null)
+                        {
+                            if (payable) misses.Add(described);
+                            continue;
+                        }
+                        plans++;
+                        Assert.True(payable, "a plan where none keeps the minimum: " + described);
+                        Assert.Equal(burn / 100_000_000M, plan.Sum(a => a.UnlockAmount));
+                        Assert.Equal(plan.Count, plan.Select(a => a.LockId).Distinct().Count());
+                        foreach (var a in plan)
+                        {
+                            var held = VBTCBridgeLockState.GetByLockId(a.LockId)!;
+                            Assert.True(a.UnlockAmount > 0M && a.UnlockAmount <= held.RemainingAmount, described);
+                            Assert.Null(BtcVaultLedger.LockRemainderRefusal(held, a.UnlockAmount));
+                        }
+                    }
+                }
+                Assert.True(misses.Count == 0, $"{misses.Count} payable burns not planned: " + string.Join("; ", misses.Take(10)));
+                Assert.True(plans > 500, $"only {plans} plans made");
+            }
+            finally { Globals.VaultRemainderMinimumHeight = gate; }
+        }
+
+        /// <summary>
         /// A holder below the minimum (from before the minimum-position height) may send all it has. A pool unlock to it in
         /// the same block does not change that, in either order: the credit is counted only in what is left.
         /// </summary>
