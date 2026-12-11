@@ -56,7 +56,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// bridge transactions draw on (<see cref="Reserving"/>). <paramref name="forBurn"/>: the burn being planned.
         /// </summary>
         public static List<PoolUnlockAllocation>? ComputeAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs = null, string? forBurn = null) =>
-            Reserving(forBurn, pool => PlanCandidates(exitAmountBtc, excludeContractUIDs, pool).FirstOrDefault(p => p != null));
+            Reserving(forBurn, VBTCService.NextBlockHeight, pool => PlanCandidates(exitAmountBtc, excludeContractUIDs, pool, KeepsLockMinimum(VBTCService.NextBlockHeight)).FirstOrDefault(p => p != null));
 
         /// <summary>
         /// The same plan on the locks' committed balances alone. Only for the fail of an exit stored before exits kept their
@@ -126,7 +126,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// position on an unlock, which costs the holder a fee a vault when it withdraws. A committed plan that draws on no
         /// pending lock is taken as it is. Which locks pay is the handling caster's choice, not a rule consensus applies.
         /// </summary>
-        private static List<PoolUnlockAllocation>? Reserving(string? forBurn, Func<List<VBTCBridgeLockState>, List<PoolUnlockAllocation>?> plan)
+        private static List<PoolUnlockAllocation>? Reserving(string? forBurn, long height, Func<List<VBTCBridgeLockState>, List<PoolUnlockAllocation>?> plan)
         {
             var committed = Pool();
             var asBefore = plan(committed);
@@ -147,7 +147,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 return copy.RemainingAmount > 0M ? copy : null;
             }).Where(l => l != null).Select(l => l!).ToList();
             foreach (var pool in new[] { free, leftover })
-                if (plan(pool) is { } around && VaultCount(around) <= VaultCount(asBefore))
+                if (plan(pool) is { } around && VaultCount(around) <= VaultCount(asBefore)
+                    // A plan on what locks hold after pending draws is judged on the committed locks if those draws are not
+                    // mined: from Globals.VaultRemainderMinimumHeight it must leave every lock it draws whole or the minimum
+                    // either way.
+                    && !(pool == leftover && KeepsLockMinimum(height) && LeavesLockRemainder(around, committed)))
                     return around;
             return asBefore;
         }
@@ -156,11 +160,31 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The plans tried, in order: dust passed over; every lock in order; the largest first (more locks at the front
         /// than one plan names, each just above the dust line, say: round 28).
         /// </summary>
-        private static IEnumerable<List<PoolUnlockAllocation>?> PlanCandidates(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, List<VBTCBridgeLockState>? pool = null)
+        private static IEnumerable<List<PoolUnlockAllocation>?> PlanCandidates(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, List<VBTCBridgeLockState>? pool = null, bool keepLockMinimum = false)
         {
-            yield return Fitting(ComputeAllocationPlan(exitAmountBtc, excludeContractUIDs, passOverDust: true, largestFirst: false, pool));
-            yield return Fitting(ComputeAllocationPlan(exitAmountBtc, excludeContractUIDs, passOverDust: false, largestFirst: false, pool));
-            yield return Fitting(ComputeAllocationPlan(exitAmountBtc, excludeContractUIDs, passOverDust: false, largestFirst: true, pool));
+            yield return Fitting(ComputeAllocationPlan(exitAmountBtc, excludeContractUIDs, passOverDust: true, largestFirst: false, pool, keepLockMinimum));
+            yield return Fitting(ComputeAllocationPlan(exitAmountBtc, excludeContractUIDs, passOverDust: false, largestFirst: false, pool, keepLockMinimum));
+            yield return Fitting(ComputeAllocationPlan(exitAmountBtc, excludeContractUIDs, passOverDust: false, largestFirst: true, pool, keepLockMinimum));
+        }
+
+        /// <summary>
+        /// Whether a plan for a block at <paramref name="height"/> draws a lock on a watched vault whole or leaves it at least
+        /// the vault's smallest position (Globals.VaultRemainderMinimumHeight; BtcVaultLedger.LockRemainderRefusal).
+        /// </summary>
+        private static bool KeepsLockMinimum(long height) => height >= Globals.VaultRemainderMinimumHeight;
+
+        /// <summary>
+        /// Whether a plan leaves a lock on a watched vault with at least a satoshi and less than the vault's smallest
+        /// position, judged on what each lock holds in <paramref name="pool"/> (consensus refuses such a draw).
+        /// </summary>
+        private static bool LeavesLockRemainder(List<PoolUnlockAllocation> plan, List<VBTCBridgeLockState> pool)
+        {
+            var held = pool.GroupBy(l => l.LockId, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+            foreach (var a in plan)
+                if (held.TryGetValue(a.LockId, out var lockRec)
+                    && Attestation.BtcVaultLedger.LockRemainderRefusal(lockRec, a.UnlockAmount) != null)
+                    return true;
+            return false;
         }
 
         /// <summary>Pairs of vaults one search tries at most before it plans on more vaults (each pair is three plans in memory).</summary>
@@ -190,11 +214,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Bitcoin pays a miner fee for each vault it draws on, and an unlock leaves its recipient a position on each: the
         /// plan followed the queue across vaults when fewer could pay it, and the holder paid a fee a vault.
         /// </summary>
-        private static IEnumerable<List<PoolUnlockAllocation>?> FewVaultCandidates(decimal amountBtc, HashSet<string> leftOut, List<VBTCBridgeLockState> pool, Func<string, decimal> minOf)
+        private static IEnumerable<List<PoolUnlockAllocation>?> FewVaultCandidates(decimal amountBtc, HashSet<string> leftOut, List<VBTCBridgeLockState> pool, Func<string, decimal> minOf, bool keepLockMinimum = false)
         {
             var totals = VaultTotals(leftOut, pool);
             IEnumerable<List<PoolUnlockAllocation>?> On(ICollection<string> vaults) =>
-                PlanCandidates(amountBtc, new HashSet<string>(leftOut.Concat(totals.Select(t => t.Vault).Where(v => !vaults.Contains(v))), StringComparer.Ordinal), pool);
+                PlanCandidates(amountBtc, new HashSet<string>(leftOut.Concat(totals.Select(t => t.Vault).Where(v => !vaults.Contains(v))), StringComparer.Ordinal), pool, keepLockMinimum);
             foreach (var (vault, total) in totals)
             {
                 if (total < amountBtc || amountBtc < minOf(vault)) continue;
@@ -241,8 +265,10 @@ namespace VerifiedXCore.Bitcoin.Services
         private static List<PoolUnlockAllocation>? Fitting(List<PoolUnlockAllocation>? plan) =>
             plan != null && PlanBytes(plan) <= MaxPlanBytes ? plan : null;
 
-        private static List<PoolUnlockAllocation>? ComputeAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, bool passOverDust, bool largestFirst, List<VBTCBridgeLockState>? pool = null)
+        private static List<PoolUnlockAllocation>? ComputeAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, bool passOverDust, bool largestFirst, List<VBTCBridgeLockState>? pool = null, bool keepLockMinimum = false)
         {
+            var watched = new Dictionary<string, bool>(StringComparer.Ordinal);
+            bool Watched(string vault) => watched.TryGetValue(vault, out var w) ? w : watched[vault] = Attestation.BtcAttestBalance.IsAttestedVault(vault);
             var available = pool ?? VBTCBridgeLockState.GetAvailableLocksFIFO();
             if (available != null && largestFirst)
                 available = available.OrderByDescending(l => l.RemainingAmount).ToList();
@@ -270,7 +296,13 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Whole satoshis, as consensus takes them from the path-audit rules: a lock made before amounts were held
                 // to 8 places (VX-01) is drawn down to its last whole satoshi (round 16).
-                decimal useAmount = Math.Min(remaining, Math.Round(lockRec.RemainingAmount, 8, MidpointRounding.ToZero));
+                var lockHolds = Math.Round(lockRec.RemainingAmount, 8, MidpointRounding.ToZero);
+                decimal useAmount = Math.Min(remaining, lockHolds);
+                // A lock on a watched vault is drawn whole or keeps the vault's smallest position (from
+                // Globals.VaultRemainderMinimumHeight): a draw that would leave it less is cut to leave exactly that, and
+                // the rest is drawn from the next locks; a lock holding no more than that is drawn only whole.
+                if (keepLockMinimum && lockHolds - useAmount > 0M && lockHolds - useAmount < Attestation.BtcVaultLedger.MinPositionBtc && Watched(lockRec.SmartContractUID))
+                    useAmount = lockHolds - Attestation.BtcVaultLedger.MinPositionBtc;
                 if (useAmount <= 0) continue;
 
                 allocations.Add(new PoolUnlockAllocation
@@ -306,7 +338,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// is left: a burn too small to give its destination a position is not paid from a watched vault.
         /// </summary>
         public static List<PoolUnlockAllocation>? ComputeUnlockAllocationPlan(decimal amountBtc, long height, string? destination = null, string? forBurn = null) =>
-            Reserving(forBurn, pool => UnlockPlanOn(pool, amountBtc, height, destination));
+            Reserving(forBurn, height, pool => UnlockPlanOn(pool, amountBtc, height, destination));
 
         private static List<PoolUnlockAllocation>? UnlockPlanOn(List<VBTCBridgeLockState> pool, decimal amountBtc, long height, string? destination)
         {
@@ -316,9 +348,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     || destination != null && Attestation.BtcVaultLedger.CreditRefusal(SmartContractStateTrei.GetSmartContractState(c), destination) != null
                     || Attestation.BtcVaultKeys.CannotSignRefusal(c) != null)
                 .ToHashSet(StringComparer.Ordinal);
+            var keep = KeepsLockMinimum(height);
             if (destination == null || height < Globals.VaultMinimumPositionHeight)
-                return FewVaultCandidates(amountBtc, leftOut, pool, _ => 0M).FirstOrDefault(p => p != null)
-                    ?? PlanCandidates(amountBtc, leftOut.Count == 0 ? null : leftOut, pool).FirstOrDefault(p => p != null);
+                return FewVaultCandidates(amountBtc, leftOut, pool, _ => 0M, keep).FirstOrDefault(p => p != null)
+                    ?? PlanCandidates(amountBtc, leftOut.Count == 0 ? null : leftOut, pool, keep).FirstOrDefault(p => p != null);
             // As for an exit's parts: each kind of plan is tried, and a split moved between its vaults, before a vault whose
             // share is too small is left out.
             decimal MinOf(string vault) => Attestation.BtcVaultLedger.UnlockShareMinimum(vault, destination, height);
@@ -326,21 +359,21 @@ namespace VerifiedXCore.Bitcoin.Services
                 .Where(g => g.Sum(a => a.UnlockAmount) < MinOf(g.Key)).Select(g => g.Key).ToList();
             foreach (var (vault, total) in VaultTotals(leftOut, pool))
                 if (total < MinOf(vault)) leftOut.Add(vault);
-            foreach (var few in FewVaultCandidates(amountBtc, leftOut, pool, MinOf))
+            foreach (var few in FewVaultCandidates(amountBtc, leftOut, pool, MinOf, keep))
             {
                 if (few == null) continue;
                 if (TooSmall(few).Count == 0) return few;
-                if (Rebalanced(few, MinOf, pool) is { } lifted && TooSmall(lifted).Count == 0) return lifted;
+                if (Rebalanced(few, MinOf, pool, keep) is { } lifted && TooSmall(lifted).Count == 0) return lifted;
             }
             while (true)
             {
                 List<PoolUnlockAllocation>? first = null;
-                foreach (var candidate in PlanCandidates(amountBtc, leftOut, pool))
+                foreach (var candidate in PlanCandidates(amountBtc, leftOut, pool, keep))
                 {
                     if (candidate == null) continue;
                     first ??= candidate;
                     if (TooSmall(candidate).Count == 0) return candidate;
-                    if (Rebalanced(candidate, MinOf, pool) is { } moved && TooSmall(moved).Count == 0) return moved;
+                    if (Rebalanced(candidate, MinOf, pool, keep) is { } moved && TooSmall(moved).Count == 0) return moved;
                 }
                 if (first == null) return null;
                 foreach (var vault in TooSmall(first)) leftOut.Add(vault); // each pass leaves out at least one more vault
@@ -357,12 +390,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// round 23).
         /// </summary>
         public static List<PoolUnlockAllocation>? ComputeExitAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, long height, string? btcDestination = null, string? forBurn = null) =>
-            Reserving(forBurn, pool => ExitPlanOn(pool, exitAmountBtc, excludeContractUIDs, height, btcDestination));
+            Reserving(forBurn, height, pool => ExitPlanOn(pool, exitAmountBtc, excludeContractUIDs, height, btcDestination));
 
         private static List<PoolUnlockAllocation>? ExitPlanOn(List<VBTCBridgeLockState> pool, decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, long height, string? btcDestination)
         {
+            var keep = KeepsLockMinimum(height);
             if (!Attestation.BtcAttestRules.Recording(height))
-                return PlanCandidates(exitAmountBtc, excludeContractUIDs, pool).FirstOrDefault(p => p != null);
+                return PlanCandidates(exitAmountBtc, excludeContractUIDs, pool, keep).FirstOrDefault(p => p != null);
 
             var contracts = pool.Select(l => l.SmartContractUID).Distinct(StringComparer.Ordinal).ToList();
             var watched = contracts.Where(c => Attestation.BtcAttestBalance.IsAttestedVault(c)).ToHashSet(StringComparer.Ordinal);
@@ -380,7 +414,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             if (!Attestation.BtcLegacyFreeze.Active(height))
             {
-                var fromOlder = PlanCandidates(exitAmountBtc, Without(watched), pool).FirstOrDefault(p => p != null);
+                var fromOlder = PlanCandidates(exitAmountBtc, Without(watched), pool, keep).FirstOrDefault(p => p != null);
                 if (fromOlder != null) return fromOlder;
             }
             // A vault is never asked for less than a Bitcoin transaction can pay (the exit would be refused). A vault
@@ -399,21 +433,21 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var (vault, total) in VaultTotals(leftOut, pool))
                 if (total < MinPart(vault)) leftOut.Add(vault);
             // As few vaults as can pay it: a miner fee each.
-            foreach (var few in FewVaultCandidates(exitAmountBtc, leftOut, pool, MinPart))
+            foreach (var few in FewVaultCandidates(exitAmountBtc, leftOut, pool, MinPart, keep))
             {
                 if (few == null) continue;
                 if (TooSmall(few).Count == 0) return few;
-                if (Rebalanced(few, MinPart, pool) is { } lifted && TooSmall(lifted).Count == 0) return lifted;
+                if (Rebalanced(few, MinPart, pool, keep) is { } lifted && TooSmall(lifted).Count == 0) return lifted;
             }
             while (true)
             {
                 List<PoolUnlockAllocation>? first = null;
-                foreach (var candidate in PlanCandidates(exitAmountBtc, leftOut, pool))
+                foreach (var candidate in PlanCandidates(exitAmountBtc, leftOut, pool, keep))
                 {
                     if (candidate == null) continue;
                     first ??= candidate;
                     if (TooSmall(candidate).Count == 0) return candidate;
-                    if (Rebalanced(candidate, MinPart, pool) is { } moved && TooSmall(moved).Count == 0) return moved;
+                    if (Rebalanced(candidate, MinPart, pool, keep) is { } moved && TooSmall(moved).Count == 0) return moved;
                 }
                 if (first == null) return null;
                 foreach (var vault in TooSmall(first)) leftOut.Add(vault);
@@ -431,7 +465,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// vault whose next lock would have lifted it was given up. In whole satoshis. Null when no such move is found,
         /// or the plan would not fit one transaction.
         /// </summary>
-        private static List<PoolUnlockAllocation>? Rebalanced(List<PoolUnlockAllocation> plan, Func<string, decimal> minOf, List<VBTCBridgeLockState> pool)
+        private static List<PoolUnlockAllocation>? Rebalanced(List<PoolUnlockAllocation> plan, Func<string, decimal> minOf, List<VBTCBridgeLockState> pool, bool keepLockMinimum = false)
         {
             const decimal sat = 0.00000001M;
             static decimal Up(decimal btc) => Math.Ceiling(btc / sat) * sat;
@@ -488,6 +522,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 if (give != 0M) return null;
             }
+            // A move that leaves a lock on a watched vault less than its smallest position is not a plan consensus takes.
+            if (keepLockMinimum && LeavesLockRemainder(moved, pool)) return null;
             return PlanBytes(moved) <= MaxPlanBytes ? moved : null;
         }
 

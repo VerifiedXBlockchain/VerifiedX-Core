@@ -324,6 +324,8 @@ namespace VerifiedXCore.Services
             internal HashSet<string> Swept { get; } = new(StringComparer.Ordinal);
             /// <summary>Reserves with a Register() already in this block (from PathAuditRulesHeight).</summary>
             internal HashSet<string> Registered { get; } = new(StringComparer.Ordinal);
+            /// <summary>What the block's pool unlocks credit each vBTC V2 holder so far (from Globals.VaultRemainderMinimumHeight).</summary>
+            internal Dictionary<DebitKey, decimal> Credited { get; } = new();
             private readonly Dictionary<DebitKey, decimal?> _balances = new();
 
             /// <summary>The height of the block being validated; null at admission and proposal (NEW-27).</summary>
@@ -434,9 +436,22 @@ namespace VerifiedXCore.Services
                 state.BondStarting.Add(sender);
             }
 
+            // From VaultRemainderMinimumHeight a pool unlock's credit counts in what a holder has left after the block's
+            // other transactions, whichever comes first: a holder ends the block with nothing or at least a watched vault's
+            // smallest position, as each debit alone already leaves it.
+            var credits = PoolUnlockCredits(tx, state);
+            foreach (var (key, share) in credits)
+            {
+                state.Spent.TryGetValue(key, out var spent);
+                var held = state.BalanceOf(key) - spent + CreditedSoFar(state, key) + share;
+                if (held > 0M && held < Bitcoin.Attestation.BtcVaultLedger.MinPositionBtc)
+                    return (false, $"{MinimumPositionPrefix}: a pool unlock of {share} on vault {key.ContractUid} leaves {key.Holder} {held} after the block's other transactions; a holder keeps nothing or at least {Bitcoin.Attestation.BtcVaultLedger.MinPositionBtc} vBTC.");
+            }
+
             var debits = GetDebits(tx, state.BlockHeight);
             if (debits.Count == 0)
             {
+                AddCredits(state, credits);
                 state.Senders.Add(sender);
                 if (isSweep) state.Swept.Add(sender);
                 if (isRegister) state.Registered.Add(sender);
@@ -468,7 +483,12 @@ namespace VerifiedXCore.Services
                 {
                     if (key.Kind != LedgerKind.VbtcV2) continue;
                     state.Spent.TryGetValue(key, out var spent);
-                    var refusal = Bitcoin.Attestation.BtcVaultLedger.PositionRefusal(key.ContractUid, key.Holder, state.BalanceOf(key) - spent, sum, isTransfer, judgedAt);
+                    var available = state.BalanceOf(key) - spent;
+                    var credited = CreditedSoFar(state, key);
+                    // Judged on what the debits leave, and from VaultRemainderMinimumHeight on that with the block's pool
+                    // unlocks to the holder too: a credit only adds a refusal, never lifts one.
+                    var refusal = Bitcoin.Attestation.BtcVaultLedger.PositionRefusal(key.ContractUid, key.Holder, available, sum, isTransfer, judgedAt)
+                        ?? (credited > 0M ? Bitcoin.Attestation.BtcVaultLedger.PositionRefusal(key.ContractUid, key.Holder, available + credited, sum, isTransfer, judgedAt) : null);
                     if (refusal != null)
                         return (false, $"{MinimumPositionPrefix}: {refusal}");
                 }
@@ -482,10 +502,34 @@ namespace VerifiedXCore.Services
                 state.Spent[key] = spent;
                 state.Count[key] = count;
             }
+            AddCredits(state, credits);
             state.Senders.Add(sender);
             if (isSweep) state.Swept.Add(sender);
             if (isRegister) state.Registered.Add(sender);
             return (true, "");
+        }
+
+        /// <summary>
+        /// A pool unlock's credits to holders of watched vaults (BtcVaultLedger.PoolUnlockShares), keyed as debits are, from
+        /// Globals.VaultRemainderMinimumHeight; none below it and for every other transaction.
+        /// </summary>
+        private static List<(DebitKey Key, decimal Share)> PoolUnlockCredits(Transaction tx, State state)
+        {
+            var judgedAt = state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1);
+            var credits = new List<(DebitKey, decimal)>();
+            if (judgedAt < Globals.VaultRemainderMinimumHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK)
+                return credits;
+            foreach (var (uid, holder, share) in Bitcoin.Attestation.BtcVaultLedger.PoolUnlockShares(tx, judgedAt))
+                credits.Add((Canonical(new DebitKey(LedgerKind.VbtcV2, uid, holder), state.CanonicalUids), share));
+            return credits;
+        }
+
+        private static decimal CreditedSoFar(State state, DebitKey key) => state.Credited.TryGetValue(key, out var credited) ? credited : 0M;
+
+        private static void AddCredits(State state, List<(DebitKey Key, decimal Share)> credits)
+        {
+            foreach (var (key, share) in credits)
+                state.Credited[key] = CreditedSoFar(state, key) + share;
         }
 
         /// <summary>
