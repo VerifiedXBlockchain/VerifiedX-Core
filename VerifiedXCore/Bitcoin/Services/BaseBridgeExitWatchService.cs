@@ -202,7 +202,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             for (var i = 0; i < CatchUpReadsPerPoll; i++)
             {
-                await PollOnceInternal();
+                await PollOneAtATime();
                 if (!_behind) return;
                 await Task.Delay(200);
             }
@@ -294,7 +294,21 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (!IsConfigured)
                 return (0, 0, "VBTCb contract address not configured");
-            return await PollOnceInternal();
+            return await PollOneAtATime();
+        }
+
+        private static readonly SemaphoreSlim PollGate = new(1, 1);
+
+        /// <summary>
+        /// One poll, after any other has ended: a poll asked for by hand waits for the scheduled one, and the reverse. Two
+        /// at once each saved the scan state they read, and the one that ended last put its cursor over what the other
+        /// had saved, such as the look-back read once a node begins handling burns.
+        /// </summary>
+        private static async Task<(int Processed, long ScannedToBlock, string Message)> PollOneAtATime()
+        {
+            await PollGate.WaitAsync();
+            try { return await PollOnceInternal(); }
+            finally { PollGate.Release(); }
         }
 
         /// <summary>The hash of <paramref name="block"/> as BaseRpc.RequiredAgreement of <paramref name="providers"/> give it alike; null when fewer do.</summary>
@@ -383,6 +397,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // The last stretch, and back to the oldest burn this node handed on that the chain has not redeemed: its work
             // was in memory only, and the stretch alone missed it once it was older.
             var oldestOpen = state.OpenBurns.Count > 0 ? state.OpenBurns.Min(b => b.BaseBlock) - 1 : long.MaxValue;
+            if (state.LeftOutFromBlock is { } leftOut) oldestOpen = Math.Min(oldestOpen, leftOut - 1); // handed on while the list was full
             var back = Math.Max(0, Math.Min(Math.Min(since, state.LastScannedBlock) - RestartRewindBlocks, oldestOpen));
             if (back >= state.LastScannedBlock) return;
             LogUtility.Log($"[BaseBridgeExit] Now handling burns: reading Base again from block {back + 1} (cursor was {state.LastScannedBlock}).",
@@ -399,7 +414,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static void NoteOpenBurn(BridgeExitSyncState state, string burnId, long baseBlock,
             BurnExitConsensusService.BurnExitType? exitType = null, decimal amount = 0M, string burner = "", string destination = "")
         {
-            if (string.IsNullOrEmpty(burnId)) return;
+            if (string.IsNullOrEmpty(burnId) || !FitsAnAlert(burnId, burner, destination)) return;
             var kept = state.OpenBurns.FirstOrDefault(b => string.Equals(b.BurnId, burnId, StringComparison.Ordinal));
             if (kept != null)
             {
@@ -412,7 +427,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 return;
             }
-            if (state.OpenBurns.Count >= MaxOpenBurns || Redeemed(burnId)) return;
+            if (Redeemed(burnId)) return;
+            if (state.OpenBurns.Count >= MaxOpenBurns)
+            {
+                // Not kept, but still read again after a restart: the burns that fill the list do not push it out of reach.
+                state.LeftOutFromBlock = Math.Min(state.LeftOutFromBlock ?? baseBlock, baseBlock);
+                state.LeftOutToBlock = Math.Max(state.LeftOutToBlock ?? baseBlock, baseBlock);
+                return;
+            }
             state.OpenBurns.Add(new OpenBridgeBurn
             {
                 BurnId = burnId, BaseBlock = baseBlock,
@@ -422,12 +444,29 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Drops the open burns the chain has redeemed (a pool unlock, or an exit that has not failed: a failed one may be
-        /// exited again) and those older than <see cref="MaxOpenBurnAgeBlocks"/> behind Base block <paramref name="latest"/>.
+        /// exited again), those older than <see cref="MaxOpenBurnAgeBlocks"/> behind Base block <paramref name="latest"/>,
+        /// and any kept with a field longer than a burn alert carries. The burns left out of a full list are read again
+        /// after a restart for as long as an open burn would be: from no further back than that age, and not at all once
+        /// the newest of them is older.
         /// </summary>
         internal static void PruneOpenBurns(BridgeExitSyncState state, long latest)
         {
-            state.OpenBurns.RemoveAll(b => latest - b.BaseBlock > MaxOpenBurnAgeBlocks || Redeemed(b.BurnId));
+            state.OpenBurns.RemoveAll(b => latest - b.BaseBlock > MaxOpenBurnAgeBlocks || !FitsAnAlert(b.BurnId, b.Burner, b.Destination) || Redeemed(b.BurnId));
+            if (state.LeftOutToBlock is { } newest && latest - newest > MaxOpenBurnAgeBlocks)
+                state.LeftOutFromBlock = state.LeftOutToBlock = null;
+            else if (state.LeftOutFromBlock is { } oldest && latest - oldest > MaxOpenBurnAgeBlocks)
+                state.LeftOutFromBlock = latest - MaxOpenBurnAgeBlocks;
         }
+
+        /// <summary>
+        /// Whether a burn's id, burner and destination each fit in a burn alert (<see cref="BurnExitConsensusService.MaxAlertFieldLength"/>),
+        /// longer than any Bitcoin or VFX address, and every caster refuses an alert with a longer field. A burn that does
+        /// not fit is not kept with the scan state, which is one database document and must stay within its size limit.
+        /// </summary>
+        private static bool FitsAnAlert(string? burnId, string? burner, string? destination) =>
+            (burnId?.Length ?? 0) <= BurnExitConsensusService.MaxAlertFieldLength
+            && (burner?.Length ?? 0) <= BurnExitConsensusService.MaxAlertFieldLength
+            && (destination?.Length ?? 0) <= BurnExitConsensusService.MaxAlertFieldLength;
 
         private static bool Redeemed(string burnId)
         {
