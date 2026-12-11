@@ -105,8 +105,9 @@ namespace VerifiedXCore.Tests
             foreach (var burn in Enumerable.Range(0, 135).Select(_ => Burn()).ToList())
                 all.AddBurn(burn, Contract, vfxExit: false, 30_000, longDestination, blockNumber: b);
 
-            // A caster that has just started reads the restart's stretch first, then the range with the burns.
-            await PollUntil(b + 10, maxPolls: 15);
+            // A caster that has just started reads the restart's stretch first, then the range with the burns. Their
+            // answer is longer than a read of several blocks takes, so the watch narrows to the one block before it reads them.
+            await PollUntil(b + 10, maxPolls: 40);
 
             Assert.Empty(Cursor.OpenBurns);
             Assert.Equal(all[0].HashAt(b + 10), Cursor.LastScannedBlockHash);

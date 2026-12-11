@@ -729,7 +729,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (last == null || string.IsNullOrEmpty(last.BlockHash))
                     throw new BaseProviderException($"the provider does not hold Base block {to}");
                 return (Vfx: vfx, Btc: btc, Hash: last.BlockHash.ToLowerInvariant());
-            });
+            }, span == 1 ? BaseRpc.MaxOneBlockAnswerBytes : null); // one block's events are read whatever they come to
             // The block the range ended at, as BaseRpc.RequiredAgreement providers name it alike: only their reads count
             // toward passing the range.
             var endHash = reads.Where(r => r.Read).GroupBy(r => r.Value.Hash, StringComparer.Ordinal)
