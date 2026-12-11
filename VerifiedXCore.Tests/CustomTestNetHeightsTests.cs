@@ -582,6 +582,9 @@ namespace VerifiedXCore.Tests
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.Equal(Globals.CustomTestNetTrustModelRepairHeight, Globals.TrustModelRepairHeight);
             Assert.True(Globals.TrustModelRepairHeight > Globals.CustomTestNetTrustModelRulesHeight);
+            // On a seat change point, so the seats' step at the gate is the first judged by the repairs.
+            Assert.True(Services.ValidatorSeats.IsChangePoint(Globals.TrustModelRepairHeight));
+            Assert.Equal(112_900, Globals.TrustModelRepairHeight);
         }
 
         /// <summary>
