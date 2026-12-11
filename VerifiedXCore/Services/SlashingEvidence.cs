@@ -617,7 +617,7 @@ namespace VerifiedXCore.Services
         /// <paramref name="height"/> (only checkpoints made final by a block below it, so the answer is the same whether the
         /// block is judged against its parent or while it is applied). Evidence takes a superset of what counts, so every
         /// vote finality counts is slashable.
-        /// <para>Count reads the members of P at the last checkpoint final at or below the source, at each block that carries
+        /// <para>Count reads the members of P at the last checkpoint final at or below the source (ValidatorSeats.SetForCheckpoint), at each block that carries
         /// a vote of the link, the earliest of which is the target's checkpoint plus Globals.FinalityVoteDelayBlocks. That
         /// checkpoint only rises as blocks go on, and it is never above the source. So the sets it can have read are those of
         /// the final checkpoints at or below the source from the last one final before that earliest block up to the newest:
@@ -642,7 +642,7 @@ namespace VerifiedXCore.Services
                 var checkpointHeight = FinalityVote.HeightOf(checkpoint.Epoch);
                 // One read per change point: checkpoints under one set read the same members.
                 if (changePoints.Add(ValidatorSeats.ChangePointAtOrBelow(checkpointHeight - 1))
-                    && (ValidatorSeats.SetInForceAt(checkpointHeight, db)?.Members.BinarySearch(signer, StringComparer.Ordinal) ?? -1) >= 0)
+                    && (ValidatorSeats.SetForCheckpoint(checkpointHeight, db)?.Members.BinarySearch(signer, StringComparer.Ordinal) ?? -1) >= 0)
                     return true;
                 // The last checkpoint final before the earliest carrying block: no block that counts the link reads below it.
                 if (checkpoint.FinalAtHeight < earliestCarry) break;
