@@ -163,7 +163,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>Whether a voter's vote for a target counts: it is a voter of the link and its bond holds at the target.</summary>
         internal static bool Countable(string voter, List<string> voters, long targetHeight, LiteDatabase? db) =>
-            voters.BinarySearch(voter, StringComparer.Ordinal) >= 0 && ValidatorBond.Holds(ValidatorBond.Row(voter, db), targetHeight);
+            voters.BinarySearch(voter, StringComparer.Ordinal) >= 0 && ValidatorBond.Holds(ValidatorBond.Row(voter, db), targetHeight, db);
 
         // ── Nothing below final (Globals.FinalityEnforceHeight) ───────────────────────────────────
 

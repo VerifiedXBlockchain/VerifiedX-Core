@@ -149,7 +149,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!active.Contains(address)) return false;
             if (!VerifiedXCore.Services.ValidatorBond.Active(height)) return true;
             var bond = VerifiedXCore.Services.ValidatorBond.Row(address, db);
-            return bond != null && bond.ExitHeight == 0 && VerifiedXCore.Services.ValidatorBond.Holds(bond, height);
+            return bond != null && bond.ExitHeight == 0 && VerifiedXCore.Services.ValidatorBond.Holds(bond, height, db);
         }
 
         /// <summary>
@@ -439,6 +439,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         holders.UnionWith(Holders(key));
             }
             return holders;
+        }
+
+        /// <summary>
+        /// The first block at or above <paramref name="from"/> as of whose parent no vault's current key lists
+        /// <paramref name="address"/> among its holders, read from the key rows: a key is current for a block above the one
+        /// that recorded it, up to and including the block that retired it (a key made on another branch, recorded retired,
+        /// never is). long.MaxValue while a key not retired lists the address from <paramref name="from"/> on without a gap;
+        /// <paramref name="until"/> when there is no gap below it. A block's answer is fixed once its parent is: a later
+        /// re-key or key changes only later blocks' answers, so a node judging an older block, a rebuild and a restore agree
+        /// (Globals.KeyShareHoldHeight, ValidatorBond.Holds).
+        /// </summary>
+        public static long FirstBlockNotListing(string address, long from, long until, LiteDatabase? db = null)
+        {
+            if (from >= until) return from;
+            var spans = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
+                .Find(x => x.RetiredAtVfxHeight == 0 || x.RetiredAtVfxHeight >= from)
+                .Where(k => Holders(k).Contains(address, StringComparer.Ordinal))
+                .Select(k => (First: k.CreatedAtVfxHeight + 1, Last: k.RetiredAtVfxHeight == 0 ? long.MaxValue : k.RetiredAtVfxHeight))
+                .Where(s => s.First <= s.Last)
+                .OrderBy(s => s.First).ToList();
+            var at = from;
+            foreach (var (first, last) in spans)
+            {
+                if (first > at) break;                            // a gap at `at`: the spans after this one start later still
+                if (last == long.MaxValue) return long.MaxValue;
+                at = Math.Max(at, last + 1);
+                if (at >= until) return until;
+            }
+            return at;
         }
 
         /// <summary>Sats in the coins held under this key (unspent or pinned), the coins the chain counts for its vault.</summary>

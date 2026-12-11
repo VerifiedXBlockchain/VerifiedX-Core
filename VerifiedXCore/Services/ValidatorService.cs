@@ -1187,7 +1187,7 @@ namespace VerifiedXCore.Services
                     {
                         var (ok, message) = await SendValidatorExit(address);
                         exitNote = ok
-                            ? $"Exit transaction sent for {address}: {message}. Its {ValidatorRequiredAmount()} VFX stake unlocks {ValidatorBond.WaitForAnExitNow} blocks after the exit is mined."
+                            ? $"Exit transaction sent for {address}: {message}. Its {ValidatorRequiredAmount()} VFX stake unlocks {ValidatorBond.WaitForAnExitNowWords} after the exit is mined."
                             : !ValidatorBond.Active((Globals.LastBlock?.Height ?? 0) + 1) ? message
                             : $"The exit transaction for {address} was NOT sent: {message}. The stake stays bonded until an exit is mined (ExitValidator).";
                     }

@@ -297,7 +297,7 @@ namespace VerifiedXCore.Services
             var bond = ValidatorBond.Row(signer, db);
             string NoBond(long? at) => $"{signer} held no validator bond{(at is { } h ? $" at block {h}" : "")}: there is no validator to record evidence against.";
             if (bond == null) return (NoBond(claim.BondHeightBeforeSeat), null, false);
-            bool BondHeld(long at) => ValidatorBond.HeldAt(bond, at) || (claim.BondAsCounted && ValidatorBond.Holds(bond, at));
+            bool BondHeld(long at) => ValidatorBond.HeldAt(bond, at, db) || (claim.BondAsCounted && ValidatorBond.Holds(bond, at, db));
             if (claim.BondHeightBeforeSeat is { } known && !BondHeld(known)) return (NoBond(known), null, false);
             // From the burn height a member's roles end at its exit height: the verifier counts nothing it signs above it, so
             // such an attestation is no offence. Read at the message's own height, as the verifier read the member there (an

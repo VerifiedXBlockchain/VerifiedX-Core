@@ -101,7 +101,7 @@ namespace VerifiedXCore.Services
         public static AlarmFigures AlarmAt(long tip, LiteDatabase? db = null)
         {
             var next = tip + 1;
-            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight > 0 && ValidatorBond.Holds(b, next)).Select(b => b.Address).ToList();
+            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight > 0 && ValidatorBond.Holds(b, next, db)).Select(b => b.Address).ToList();
             var set = ValidatorSeats.SetInForceAt(next, db);
             var members = new HashSet<string>(set?.Members ?? new List<string>(), StringComparer.Ordinal);
             // S3C validators are not waiting to join. The seat rows say who is S3C once the seats are kept; before then their
