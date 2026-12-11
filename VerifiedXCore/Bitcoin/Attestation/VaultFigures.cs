@@ -8,10 +8,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// application read them on every transfer, request and retry; worked out from rows each time, they read rows that only
     /// grow (every coin a Bitcoin block credited to any vault), so cheap transactions made every node fall behind.
     ///
-    /// At the height's block start they are built from the rows once, and a marker is written; from then on every write that
-    /// moves a figure moves its total by the difference, at the one place the rows are written. Reads use a total only once
-    /// the marker is there, so every node switches at the same block. Totals and marker are stamped with their block's height
-    /// and kept in snapshots, so a rollback across the height restores them with the rows.
+    /// At the first block start at or after the height they are built from the rows once, and a marker is written; from then
+    /// on every write that moves a figure moves its total by the difference, at the one place the rows are written. Reads use
+    /// a total only once the marker is there. A total answers exactly what the rows answer, so a node that builds at a later
+    /// block (it was upgraded after the height, or restored a slot an older release made) judges every block as one that
+    /// built at the height: only how much it reads differs. For the same reason the totals sit in tables of their own, none
+    /// of them in what a checkpoint commits (StateSnapshotService.CommittedTags). They are stamped with their block's height
+    /// and kept in snapshots, so a rollback across the build restores them with the rows.
     /// </summary>
     public static class VaultFigures
     {
@@ -20,6 +23,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The id of the marker row in <see cref="BlockCredits"/>: no Bitcoin block is at height -1.</summary>
         private const long BuiltMarker = -1;
+
+        /// <summary>A watched vault's completed withdrawals, in all, by vault UID.</summary>
+        public const string Completed = "btc_vault_completed";
+
+        public sealed class CompletedRow
+        {
+            [BsonId] public string SmartContractUID { get; set; } = "";
+            public decimal Btc { get; set; }
+            public long LastModifiedHeight { get; set; }
+        }
+
+        private static ILiteCollection<CompletedRow> CompletedRows(LiteDatabase? db) =>
+            (db ?? BtcAttestStore.Db).GetCollection<CompletedRow>(Completed);
 
         public sealed class BlockCreditRow
         {
@@ -35,10 +51,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool Built(LiteDatabase? db = null) =>
             (db ?? BtcAttestStore.Db) != null && Credits(db).FindById(BuiltMarker) != null;
 
-        /// <summary>At every block start: at the height's block, the totals are built from the rows, once.</summary>
+        /// <summary>At every block start: from the height on, the totals are built from the rows if they are not yet, once.</summary>
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
         {
-            if (vfxHeight != Globals.VaultFiguresHeight || Built(db)) return;
+            if (vfxHeight < Globals.VaultFiguresHeight || Built(db)) return;
             Build(db);
         }
 
@@ -55,13 +71,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // A watched vault's completed withdrawals, in all, as the owner's figure adds them back. Every vault that has
             // ever paid one has coins, and so a totals row.
-            var totals = d.GetCollection<VaultDepositTotalRow>(BtcAttestStore.Totals);
-            foreach (var total in totals.FindAll().ToList())
+            var completed = CompletedRows(d);
+            completed.DeleteAll();
+            foreach (var total in d.GetCollection<VaultDepositTotalRow>(BtcAttestStore.Totals).FindAll().ToList())
             {
                 if (!BtcAttestBalance.IsAttestedVault(total.SmartContractUID, d)) continue;
-                total.CompletedBtc = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetCompletedWithdrawalRows(total.SmartContractUID, long.MaxValue).Sum(x => x.Amount);
-                total.LastModifiedHeight = stamp;
-                totals.Upsert(total);
+                var btc = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetCompletedWithdrawalRows(total.SmartContractUID, long.MaxValue).Sum(x => x.Amount);
+                if (btc != 0M) completed.Insert(new CompletedRow { SmartContractUID = total.SmartContractUID, Btc = btc, LastModifiedHeight = stamp });
             }
             // Each holder's open claims on a vault's ledger, and each vault's claimants at zero (the holder limit's count).
             VaultClaims.Build(d);
@@ -76,7 +92,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (string.IsNullOrEmpty(scUID) || height < Globals.V2WithdrawalOwnerAddBackFixHeight || !Built(db) || !BtcAttestBalance.IsAttestedVault(scUID, db))
                 return null;
-            return BtcAttestStore.Total(scUID, db).CompletedBtc ?? 0M;
+            return CompletedRows(db).FindById(scUID)?.Btc ?? 0M;
         }
 
         /// <summary>
@@ -88,10 +104,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? BtcAttestStore.Db;
             if (btc == 0M || !Built(d)) return;
-            var total = BtcAttestStore.Total(scUID, d);
-            total.CompletedBtc = (total.CompletedBtc ?? 0M) + btc;
-            total.LastModifiedHeight = StateWriteContext.StampHeight;
-            d.GetCollection<VaultDepositTotalRow>(BtcAttestStore.Totals).Upsert(total);
+            var rows = CompletedRows(d);
+            var row = rows.FindById(scUID) ?? new CompletedRow { SmartContractUID = scUID };
+            row.Btc += btc;
+            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            rows.Upsert(row);
         }
 
         /// <summary>What a coin adds to its Bitcoin block's credits (<see cref="BtcDepositMaturity.BlockCreditSats"/>): its value, unless the vault made it or it was orphaned.</summary>
@@ -128,6 +145,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Whether a row of these totals was written by a block above <paramref name="vfxHeight"/> (BtcAttestStore.ChangedAbove).</summary>
         public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) =>
-            Credits(db).Exists(x => x.LastModifiedHeight > vfxHeight);
+            Credits(db).Exists(x => x.LastModifiedHeight > vfxHeight) || CompletedRows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
     }
 }

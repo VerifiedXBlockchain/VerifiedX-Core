@@ -308,5 +308,32 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.VaultFiguresHeight = prior; }
         }
+
+        /// <summary>
+        /// A node that reaches the height already past it (upgraded later, or restored from a slot an older release made)
+        /// builds the totals at its next block start: the same totals, as they answer what the rows answer. None of them is
+        /// in what a checkpoint commits, so when a node built them changes nothing it commits.
+        /// </summary>
+        [Fact]
+        public void ANodePastTheHeightWithoutTheTotals_BuildsThemAtItsNextBlock()
+        {
+            var prior = Globals.VaultFiguresHeight;
+            try
+            {
+                Globals.VaultFiguresHeight = 50;
+                for (var i = 0; i < 12; i++)
+                    BtcAttestStore.SaveCoin(Coin($"{i:x64}:0", $"vault:{i % 3}", 2_000 + i, 900 + i % 4), null);
+                Assert.False(VaultFigures.Built());
+                VaultFigures.OnBlockStart(57);
+                Assert.True(VaultFigures.Built());
+                for (var h = 899; h <= 904; h++) Assert.Equal(CreditScan(h), BtcDepositMaturity.BlockCreditSats(h));
+
+                var committed = VerifiedXCore.Services.StateSnapshotService.CommittedTags;
+                Assert.DoesNotContain("btccredit", committed);
+                Assert.DoesNotContain("btccompleted", committed);
+                Assert.DoesNotContain("vclaims", committed);
+            }
+            finally { Globals.VaultFiguresHeight = prior; }
+        }
     }
 }
