@@ -66,6 +66,21 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Whether the agreed seeds are a quorum of a committee that can still certify the block at <paramref name="next"/>.
+        /// A committee past its term certifies nothing there (VreeElection.Lapsed, as ConsensusCertificateVerifier judges a
+        /// block), so its members answering are no quorum. A seed committee (a reset's) whose term ended with no electorate
+        /// to elect its successor is then stalled like any other, and the survey and the reset ladder run for it; without
+        /// this it counted itself reachable and nothing could make the next block.
+        /// </summary>
+        internal static bool SeedsCanCertify(CasterMembershipRecord head, IReadOnlyCollection<string> agreedSeeds, long next,
+            Func<long, CasterMembershipRecord?> forHeight, Func<long, CasterMembershipRecord?> bySeq)
+        {
+            var committee = head.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
+            if (agreedSeeds.Count(a => committee.Contains(a)) < ConsensusQuorum.Required(head.Casters.Count)) return false;
+            return !VreeElection.Lapsed(forHeight(next), next, bySeq);
+        }
+
+        /// <summary>
         /// Pure ladder step. <paramref name="verdict"/> is null when no survey ran this tick.
         /// </summary>
         public static Decision Decide(State s, long nowUnix, long tipAgeSeconds, bool quorumReachableBySeeds, NetworkStallSurvey.Verdict? verdict)
@@ -119,9 +134,8 @@ namespace VerifiedXCore.Services
                 var now = TimeUtil.GetTime();
                 var tipAge = CasterMembershipStore.TipAgeSeconds();
 
-                var committee = head.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal);
-                var seedsInCommittee = BootstrapCoordinationService.AgreedSeedAddresses.Count(a => committee.Contains(a));
-                var quorumReachable = seedsInCommittee >= ConsensusQuorum.Required(head.Casters.Count);
+                var quorumReachable = SeedsCanCertify(head, BootstrapCoordinationService.AgreedSeedAddresses, (Globals.LastBlock?.Height ?? 0) + 1,
+                    CasterMembershipStore.GetForHeight, CasterMembershipStore.GetBySeq);
 
                 NetworkStallSurvey.Verdict? verdict = null;
                 NetworkStallSurvey.Result? result = null;
