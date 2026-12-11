@@ -529,12 +529,10 @@ namespace VerifiedXCore.Services
         {
             try
             {
-                using var client = Globals.HttpClientFactory.CreateClient();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{height}";
-                var resp = await client.GetAsync(uri, cts.Token);
-                if (!resp.IsSuccessStatusCode) return null;
-                var body = await resp.Content.ReadAsStringAsync();
+                // A vote is a hash and a few fields: an answer is read no further than that, within the one deadline.
+                var body = await VerifiedXCore.Utilities.NodeHttp.GetForShortReplyAsync(uri, cts.Token, TimeSpan.FromSeconds(3));
                 if (string.IsNullOrEmpty(body) || body == "0") return null;
                 // A peer's round draft for a height above its tip (Committed=false) is not a block it holds: counted, it
                 // made a quorum of casters still one behind read as the majority against a certified tip (mainnet 7,562,232).

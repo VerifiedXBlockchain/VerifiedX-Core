@@ -1231,7 +1231,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var text = await VerifiedXCore.Utilities.NodeHttp.PostForShortReplyAsync($"http://{ip.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignValidatorUpdate", body, cancel);
                 if (text == null) return null;
                 if (text.TrimStart().StartsWith("\"")) text = Newtonsoft.Json.JsonConvert.DeserializeObject<string>(text) ?? "";
-                var sig = Newtonsoft.Json.Linq.JObject.Parse(text)["Signature"]?.ToString();
+                var sig = VerifiedXCore.Utilities.BoundedJson.TextOf(Newtonsoft.Json.Linq.JObject.Parse(text)["Signature"], VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.SignatureBytes);
                 return string.Equals(ValidatorEthKeyService.RecoverSigner(digest, sig, personalMessage: false), expectedSigner, StringComparison.OrdinalIgnoreCase) ? sig : null;
             }
             catch { return null; }

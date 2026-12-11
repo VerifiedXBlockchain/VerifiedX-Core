@@ -527,6 +527,38 @@ namespace VerifiedXCore.Tests
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
         }
 
+        /// <summary>
+        /// A body sent in pieces is held to its route's shape whatever length is written beside the pieces, a zero
+        /// included: the route never comes to build it.
+        /// </summary>
+        [Theory]
+        [InlineData("")]
+        [InlineData("Content-Length: 0\r\n")]
+        [InlineData("Content-Length: 1\r\n")]
+        public async Task A_body_sent_in_pieces_is_held_to_its_routes_shape_whatever_length_is_written_beside_it(string lengthHeader)
+        {
+            var port = FrostConnectionLimitsTests.FreePortPair();
+            using var host = Server(port, Limits());
+            await host.StartAsync();
+            try
+            {
+                // Far more entries than any route's request holds, each an empty object.
+                var wide = "{\"Backups\":[" + string.Join(",", Enumerable.Repeat("{}", 20_000)) + "]}";
+                foreach (var route in new[] { "/frost/backup/store", "/frost/backup/recover", "/frost/dkg/shares/" + _sessionId })
+                {
+                    var answer = await PostInPiecesAsync(port, route, wide, lengthHeader);
+                    Assert.True(answer.StartsWith("HTTP/1.1 400", StringComparison.Ordinal), route + ": " + FirstLine(answer));
+                    Assert.Contains("The request body is refused", answer);
+                }
+
+                // A body of the route's shape sent the same way is read, and the route judges what it says.
+                var plain = await PostInPiecesAsync(port, "/frost/backup/store", Json(4 * 1024), lengthHeader);
+                Assert.True(plain.StartsWith("HTTP/1.1 400", StringComparison.Ordinal), FirstLine(plain));
+                Assert.Contains("Missing required fields", plain);
+            }
+            finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
+        }
+
         private static string Headers(string route, long contentLength) =>
             $"POST {route} HTTP/1.1\r\nHost: frost\r\nContent-Type: application/json\r\nContent-Length: {contentLength}\r\n\r\n";
 

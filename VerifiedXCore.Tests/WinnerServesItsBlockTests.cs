@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -122,6 +123,34 @@ namespace VerifiedXCore.Tests
             // Once the tip moves, the kept block is not the next block any more.
             Globals.LastBlock = new Block { Height = Tip + 1, Hash = draft.Hash };
             Assert.Null(ProofUtility.VerifiedDraftOf(Candidate, Tip + 1));
+        }
+
+        /// <summary>
+        /// A candidate's answer is read no further than a block can be long, and is judged as text before any of it is
+        /// built: every caster asks the same candidate at about the same time, so an answer that costs one of them its
+        /// memory costs all of them theirs.
+        /// </summary>
+        [Fact]
+        public async Task ACandidateThatAnswersWithMoreThanABlockCanBe_FailsTheCheck_AndNoneOfItIsBuilt()
+        {
+            var good = JsonConvert.SerializeObject(Draft());
+
+            // Its own block, followed by more than a block can be: read whole, this was a block.
+            CandidateAnswers(_ => good + new string(' ', NodeHttp.MaxBlockAnswerBytes));
+            Assert.False((await ProofUtility.VerifyWinnerAvailability(CandidateProof(), Tip + 1, 5_000)).Item1);
+            Assert.Null(ProofUtility.VerifiedDraftOf(Candidate, Tip + 1));
+
+            // A block of entries that are no transactions: three bytes each as sent, an object each once built.
+            var empties = good.Replace("\"Transactions\":[", "\"Transactions\":[" + string.Concat(Enumerable.Repeat("{},", BoundedJson.BlockTransactionItems)));
+            Assert.NotEqual(good, empties);
+            Assert.Contains("a list holds more than", ProofUtility.ServedBlockRefusal(empties));
+            CandidateAnswers(_ => empties);
+            Assert.False((await ProofUtility.VerifyWinnerAvailability(CandidateProof(), Tip + 1, 5_000)).Item1);
+
+            // Its block as it is, with as many transactions as a block holds, is taken.
+            Assert.Null(ProofUtility.ServedBlockRefusal(good));
+            CandidateAnswers(_ => good);
+            Assert.True((await ProofUtility.VerifyWinnerAvailability(CandidateProof(), Tip + 1, 5_000)).Item1);
         }
 
         /// <summary>
