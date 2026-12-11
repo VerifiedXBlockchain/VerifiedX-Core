@@ -352,8 +352,13 @@ namespace VerifiedXCore.Services
         private static void Step(long height, LiteDatabase? db, bool admit)
         {
             var rows = Rows(db).FindAll().Where(r => r.Address != SeededMarker).OrderBy(r => r.Address, StringComparer.Ordinal).ToList();
-            // From the finality enforce height: when finality has stalled long enough, the last final checkpoint's epoch.
+            // From the finality enforce height: when finality has stalled long enough, the last final checkpoint's epoch. From
+            // Globals.TrustModelRepairHeight only while some seat's vote is counted since then: the rule lets the seats still
+            // voting finalize without the rest. When no vote counts at all (no voters, every vote kept out, a fault every node
+            // shares) it would suspend every seat at once and leave P empty, with nobody left to finalize, elect or sign.
             var outage = Finality.OutageSince(height, db);
+            if (outage is long stalledSince && height >= Globals.TrustModelRepairHeight && !Finality.SomeVoteCountedSince(stalledSince, db))
+                outage = null;
             var n = rows.Count(r => r.State == SeatState.Seat);
             // Those in the reference count (a seat, a suspended seat, or one queued on its return) ejected here.
             var ejected = 0;
