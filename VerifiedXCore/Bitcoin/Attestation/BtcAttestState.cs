@@ -450,6 +450,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try { withdrawals.EnsureIndex(VaultStateIndexName, VaultStateIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal vault and state index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // A vault's shares still owed are read without every other vault's.
+            // The rows with a transaction among their pins: a spend Bitcoin shows is matched to them, not to every row of its vault.
+            try { withdrawals.EnsureIndex(PinTxidIndexName, PinTxidIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { withdrawals.EnsureIndex(OwedShareIndexName, OwedShareIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal owed-share index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var payments = db.GetCollection<VaultPaymentRow>(Payments);
@@ -722,6 +725,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .Where(x => x.ShareReturnDueBitcoinHeight > 0 && x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
                     && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
+                .ToList();
+        }
+
+        /// <summary>The index on every transaction id among a withdrawal's pins (one key per pin).</summary>
+        internal const string PinTxidIndexExpression = "$.Pins[*].Txid";
+        internal const string PinTxidIndexName = "PinTxid";
+
+        /// <summary>
+        /// The withdrawals of the vault <paramref name="scUID"/> (as the database compares it) with a pin of
+        /// <paramref name="txid"/>, whatever their state. Read through <see cref="PinTxidIndexExpression"/>: rows without such
+        /// a pin, the vault's or any other's, are never loaded.
+        /// </summary>
+        public static List<VaultWithdrawalRow> WithdrawalsPinnedBy(string scUID, string txid, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var collation = d.Collation;
+            return d.GetCollection<VaultWithdrawalRow>(Withdrawals)
+                .Find(BsonExpression.Create(PinTxidIndexExpression + " ANY = @0", new BsonValue(txid)))
+                .Where(x => x.Pins.Any(p => p.Txid == txid)
+                    && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) && scUID == x.SmartContractUID
+                        : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
+                .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .ToList();
         }
 

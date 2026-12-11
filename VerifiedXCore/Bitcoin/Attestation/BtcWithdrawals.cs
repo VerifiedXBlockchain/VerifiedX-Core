@@ -427,8 +427,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void ShownWithoutAHolder(VaultCoinRow coin, BtcCoinEffect spend, IReadOnlyList<BtcCoinEffect> effects, Transaction report, long vfxHeight, LiteDatabase? db)
         {
             var ofARow = false;
+            // Only a row with a pin of this transaction can match: those are read through the pin index (not every row of
+            // the vault, in every state, once for each coin a transaction spends), and walked as before, state by state in
+            // the enum's order, each state's rows as they stand when it is reached, by reference.
+            var pinnedBy = BtcAttestStore.WithdrawalsPinnedBy(coin.SmartContractUID, spend.Txid, db).Select(r => r.Ref).ToList();
             foreach (var state in Enum.GetValues<VaultWithdrawalState>())
-                foreach (var row in BtcAttestStore.WithdrawalsOf(coin.SmartContractUID, state, db).OrderBy(r => r.Ref, StringComparer.Ordinal))
+                foreach (var row in pinnedBy.Select(r => BtcAttestStore.Withdrawal(r, db)).Where(r => r != null && r.State == state).Select(r => r!)
+                             .OrderBy(r => r.Ref, StringComparer.Ordinal).ToList())
                 {
                     var pin = row.Pins.FirstOrDefault(p => !p.IsRelease && p.Txid == spend.Txid && p.Inputs.Contains(spend.Outpoint));
                     if (pin == null) continue;

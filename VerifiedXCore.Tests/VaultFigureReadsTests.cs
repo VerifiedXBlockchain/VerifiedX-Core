@@ -137,5 +137,43 @@ namespace VerifiedXCore.Tests
             Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
             Assert.False(plan.ContainsKey("filters"));
         }
+
+        // ── The rows a spend's transaction is pinned to ───────────────────────────────────────────────────
+
+        [Fact]
+        public void TheRowsPinnedToATransaction_AreThoseAFullReadOfTheVaultFound()
+        {
+            var txids = new[] { new string('a', 64), new string('b', 64), new string('A', 64), new string('c', 64) };
+            var n = 0;
+            foreach (var vault in Vaults)
+                foreach (var state in Enum.GetValues<VaultWithdrawalState>())
+                    for (var i = 0; i < 2; i++)
+                    {
+                        var row = new VaultWithdrawalRow { Ref = $"p{n++}", SmartContractUID = vault, RequestHash = $"h{n}", AmountSats = 1_000, FeeRate = 1, RequestVfxHeight = 100, State = state };
+                        row.Pins.Add(new VaultPin { Txid = txids[n % 3], Inputs = new List<string> { "x:0" } });
+                        if (i == 1) row.Pins.Add(new VaultPin { Txid = txids[(n + 1) % 3], Inputs = new List<string> { "x:1" } });
+                        BtcAttestStore.SaveWithdrawal(row);
+                    }
+            foreach (var vault in Asked)
+                foreach (var txid in txids)
+                {
+                    var full = Enum.GetValues<VaultWithdrawalState>()
+                        .SelectMany(state => BtcAttestStore.WithdrawalsOf(vault, state))
+                        .Where(r => r.Pins.Any(p => p.Txid == txid)).Select(r => r.Ref).OrderBy(r => r, StringComparer.Ordinal).ToList();
+                    var indexed = BtcAttestStore.WithdrawalsPinnedBy(vault, txid).Select(r => r.Ref).OrderBy(r => r, StringComparer.Ordinal).ToList();
+                    Assert.Equal(full, indexed);
+                }
+            Assert.NotEmpty(BtcAttestStore.WithdrawalsPinnedBy("vault:1", txids[0]));
+            Assert.Empty(BtcAttestStore.WithdrawalsPinnedBy("vault:1", txids[3]));
+        }
+
+        [Fact]
+        public void TheRowsPinnedToATransaction_AreAnIndexSeek()
+        {
+            var plan = BtcAttestStore.Db.GetCollection(BtcAttestStore.Withdrawals).Query()
+                .Where(LiteDB.BsonExpression.Create(BtcAttestStore.PinTxidIndexExpression + " ANY = @0", new LiteDB.BsonValue(new string('a', 64)))).GetPlan();
+            Assert.Equal(BtcAttestStore.PinTxidIndexName, plan["index"]["name"].AsString);
+            Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
+        }
     }
 }
