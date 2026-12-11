@@ -484,6 +484,20 @@ namespace VerifiedXCore.Data
             }
             try
             {
+                // After the corrections, before the transactions: a resume pinned at the block below ends a pause of burning
+                // from here, and the held offences it lists burn here, before any evidence of the block; a resume pinned at this
+                // block writes only its digest entry (Globals.SlashEjectionCapHeight).
+                VerifiedXCore.Services.SlashingEvidence.ApplyResumes(block.Height, block.StateRoot);
+            }
+            catch (Exception ex)
+            {
+                // Every step of a held burn is this node's own: any failure leaves its state unlike its peers'.
+                blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex as NodeStateFaultException ?? new NodeStateFaultException($"the held burns of block {block.Height} failed: {ex.Message}", ex));
+                ErrorLogUtility.LogError($"Block {block.Height}: the held burns failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
+            try
+            {
                 // After the seats' step: the seed of the next committee's draw is fixed at a change point, and its seed at the deadline.
                 VerifiedXCore.Services.CommitteeSeed.OnBlockStart(block);
             }

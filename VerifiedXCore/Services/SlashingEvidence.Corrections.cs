@@ -141,7 +141,7 @@ namespace VerifiedXCore.Services
             if (correction.Amount <= 0M) return "it gives nothing back";
             if (row.Burned != correction.Amount) return $"the row burned {row.Burned} VFX, not the {correction.Amount} VFX pinned";
             var bond = ValidatorBond.Row(correction.Address, d);
-            if (bond == null || bond.SlashedAtHeight != row.RecordedAtHeight || bond.SlashCorrectedAtHeight != null)
+            if (bond == null || bond.SlashedAtHeight != BurnHeightOf(row) || bond.SlashCorrectedAtHeight != null)
                 return "the address's bond is not slashed by it";
             return null;
         }
@@ -174,7 +174,7 @@ namespace VerifiedXCore.Services
                 {
                     if (!Rows(d).Update(row) || Row(row.Key, d)?.CorrectedAtHeight != height) throw new NodeStateFaultException($"the row of offence {row.Key} was not marked corrected");
                 },
-                () => priorBond = ValidatorBond.MarkSlashCorrected(correction.Address, row.RecordedAtHeight, height, d),
+                () => priorBond = ValidatorBond.MarkSlashCorrected(correction.Address, BurnHeightOf(row), height, d),
                 () => SlashDigest.Append(d, SlashDigest.CorrectionKind, correction.Address, height, amount, source),
             });
             StopAfterCorrectionWriteForTests?.Invoke();
@@ -203,7 +203,7 @@ namespace VerifiedXCore.Services
                 throw credit as NodeStateFaultException ?? new NodeStateFaultException($"the correction of {row.Key} in block {height} credited nothing: {credit.Message}", credit);
             }
             MarkCredited(row.Key, d);
-            LogUtility.Log($"Correction at block {height}: {amount} VFX credited back to {correction.Address} for {row.Key} (slashed at block {row.RecordedAtHeight}); it may register again from block {ValidatorBond.SlashLiftHeight(ValidatorBond.Row(correction.Address, d)!)}, once no membership record names it.", "SlashingEvidence.ApplyCorrections()");
+            LogUtility.Log($"Correction at block {height}: {amount} VFX credited back to {correction.Address} for {row.Key} (slashed at block {BurnHeightOf(row)}); it may register again from block {ValidatorBond.SlashLiftHeight(ValidatorBond.Row(correction.Address, d)!)}, once no membership record names it.", "SlashingEvidence.ApplyCorrections()");
             return true;
         }
 
@@ -211,7 +211,8 @@ namespace VerifiedXCore.Services
         {
             Key = r.Key, Address = r.Address, Kind = r.Kind, MessageHeight = r.MessageHeight, TransactionHash = r.TransactionHash, SubmittedBy = r.SubmittedBy,
             RecordedAtHeight = r.RecordedAtHeight, Evidence = r.Evidence, Burned = r.Burned, DebitPending = r.DebitPending, BalanceBeforeDebit = r.BalanceBeforeDebit,
-            CorrectedAtHeight = r.CorrectedAtHeight, CreditPending = r.CreditPending, BalanceBeforeCredit = r.BalanceBeforeCredit, LastModifiedHeight = r.LastModifiedHeight,
+            CorrectedAtHeight = r.CorrectedAtHeight, CreditPending = r.CreditPending, BalanceBeforeCredit = r.BalanceBeforeCredit,
+            Held = r.Held, HeldBurnedAtHeight = r.HeldBurnedAtHeight, LastModifiedHeight = r.LastModifiedHeight,
         };
 
         /// <summary>A correction's credit of <paramref name="key"/> has landed: its row's mark comes off. Throws when it cannot.</summary>

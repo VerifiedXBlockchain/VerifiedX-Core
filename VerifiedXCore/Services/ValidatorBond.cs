@@ -307,10 +307,20 @@ namespace VerifiedXCore.Services
         /// Whether the bond holds the stake for a transaction mined at <paramref name="height"/>. A bond slashed by a block
         /// below the height holds nothing: its stake was burned. An exited bond holds it through its wait, and from
         /// Globals.KeyShareHoldHeight while a vault's current key lists the address (<see cref="UnlockAt"/>), read as of the
-        /// block's parent.
+        /// block's parent. Past whichever of those holds applies it still holds while it is frozen by a held offence
+        /// (<see cref="FrozenByHeldOffence"/>): the stake waits for the release that resumes burning.
         /// </summary>
         public static bool Holds(ValidatorBondRow? row, long height, LiteDatabase? db = null) =>
-            row != null && !row.Released && !SlashedBefore(row, height) && (row.ExitHeight == 0 || HeldAfterExit(row.Address, row.ExitHeight, height, db));
+            row != null && !row.Released && !SlashedBefore(row, height)
+            && (row.ExitHeight == 0 || HeldAfterExit(row.Address, row.ExitHeight, height, db) || SlashingEvidence.HeldFreezes(row, height, db));
+
+        /// <summary>
+        /// Whether the bond is past its exit's hold (the wait, or the key-share hold where it applies) for a transaction mined
+        /// at <paramref name="height"/> and still holds the stake only because a held offence freezes it
+        /// (SlashingEvidence.HeldFreezes): its stake stays locked, and burnable, until a resume burns it or frees it.
+        /// </summary>
+        public static bool FrozenByHeldOffence(ValidatorBondRow? row, long height, LiteDatabase? db = null) =>
+            row != null && row.ExitHeight != 0 && !HeldAfterExit(row.Address, row.ExitHeight, height, db) && Holds(row, height, db);
 
         // ── Ejection ────────────────────────────────────────────────────────────────────────────────────
 
@@ -724,9 +734,10 @@ namespace VerifiedXCore.Services
         {
             if (!ExitIsFinal(height)) return null;
             var row = Row(address);
-            return row != null && row.ExitHeight != 0 && Holds(row, height)
-                ? $"This validator exited at block {row.ExitHeight}: an exit cannot be withdrawn, and it can register again from {UnlockWords(row)}, when its stake unlocks."
-                : null;
+            if (row == null || row.ExitHeight == 0 || !Holds(row, height)) return null;
+            return FrozenByHeldOffence(row, height)
+                ? $"This validator exited at block {row.ExitHeight}: an exit cannot be withdrawn, and its stake is frozen by a held offence until a release resumes burning; it can register again once its stake is free."
+                : $"This validator exited at block {row.ExitHeight}: an exit cannot be withdrawn, and it can register again from {UnlockWords(row)}, when its stake unlocks.";
         }
 
         /// <summary>
@@ -763,7 +774,9 @@ namespace VerifiedXCore.Services
             var free = Math.Max(0M, account.Balance - Stake);
             return row!.ExitHeight == 0
                 ? $"{tx.FromAddress} is a registered validator: {Stake} VFX of its balance is bonded and cannot be sent. It can send {free} VFX now. To free the stake, stop validating (the validator exit transaction); it unlocks {ExitWaitWords(height)} after the exit is mined."
-                : $"{tx.FromAddress} has exited as a validator at block {row.ExitHeight}: its {Stake} VFX stake stays bonded until {UnlockWords(row)}. It can send {free} VFX now.";
+                : FrozenByHeldOffence(row, height)
+                    ? $"{tx.FromAddress} has exited as a validator at block {row.ExitHeight}: its {Stake} VFX stake is frozen by a held offence while burning is paused, until a release resumes it. It can send {free} VFX now."
+                    : $"{tx.FromAddress} has exited as a validator at block {row.ExitHeight}: its {Stake} VFX stake stays bonded until {UnlockWords(row)}. It can send {free} VFX now.";
         }
 
         /// <summary>Whether the stake of an address has been locked for the minimum age, as of a transaction mined at <paramref name="height"/>.</summary>
@@ -932,6 +945,7 @@ namespace VerifiedXCore.Services
                 CountsForKeyCeremoniesNow = IsAged(address, next),
                 // The same age: it is in the signer set taken at the first epoch start at or after this height (while active).
                 CountsForReportSignersFromHeight = row == null || row.ExitHeight != 0 || row.FundedSinceHeight == 0 ? (long?)null : row.FundedSinceHeight + CeremonyAgeBlocks,
+                FrozenByHeldOffence = Active(next) && FrozenByHeldOffence(row, next),
                 SlashedAtHeight = row?.SlashedAtHeight,
                 SlashCorrectedAtHeight = row?.SlashCorrectedAtHeight,
                 Note = !Active(next) ? "The validator bond is not in force yet."
@@ -941,6 +955,7 @@ namespace VerifiedXCore.Services
                         ? $"Slashed at block {row.SlashedAtHeight}, corrected at block {row.SlashCorrectedAtHeight}: its burn was credited back; {seated}"
                         : $"Slashed at block {row.SlashedAtHeight}, corrected at block {row.SlashCorrectedAtHeight}: its burn was credited back and it may register again; its new bond ages from the start."
                     : row.SlashedAtHeight != null && SlashedBefore(row, next) ? $"Slashed at block {row.SlashedAtHeight}: its stake was burned and the address is ejected for good."
+                    : row.ExitHeight != 0 && held && FrozenByHeldOffence(row, next) ? "Exited: the stake is frozen by a held offence while burning is paused, until a release resumes it (it burns then if the release lists the offence, else it is free)."
                     : row.ExitHeight != 0 && held ? $"Exited: the stake unlocks at {UnlockWords(row)}."
                     : row.ExitHeight != 0 ? "Exited and unlocked."
                     : row.FundedSinceHeight == 0 ? $"Bonded, but not yet seen holding {Stake} VFX: it counts for nothing until it does."

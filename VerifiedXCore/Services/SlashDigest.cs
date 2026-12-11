@@ -15,7 +15,7 @@ namespace VerifiedXCore.Services
         [BsonId] public long Id { get; set; }
         /// <summary>The block that applied it: the digest a block at h is signed with reads only entries at or below h − 1.</summary>
         public long Height { get; set; }
-        /// <summary><see cref="SlashingEvidence.AttestationKind"/>, <see cref="SlashingEvidence.ElectionKind"/>, or <see cref="SlashDigest.CorrectionKind"/>.</summary>
+        /// <summary>An evidence row's kind (<see cref="SlashingEvidence.AttestationKind"/>, <see cref="SlashingEvidence.ElectionKind"/>, a finality kind), or <see cref="SlashDigest.CorrectionKind"/>, <see cref="SlashDigest.HeldKind"/> or <see cref="SlashDigest.HeldBurnKind"/>.</summary>
         public string Kind { get; set; } = "";
         public string Address { get; set; } = "";
         /// <summary>The VFX it moved: an evidence row's burn (0 for one only recorded), a correction's credit.</summary>
@@ -39,7 +39,10 @@ namespace VerifiedXCore.Services
     /// the height the block that applied the entry, and the amount in <see cref="AmountSpelling"/>.</item>
     /// <item>An entry for every evidence row recorded from the evidence height (amount 0 for a row that burned nothing, the
     /// burned amount for one that burned), written in the same write as its row and undone with it; and, from B5, one for
-    /// every correction (<see cref="CorrectionKind"/>, through <see cref="Append"/>).</item>
+    /// every correction (<see cref="CorrectionKind"/>, through <see cref="Append"/>); from the ejection cap, one more for every
+    /// held offence (<see cref="HeldKind"/>, amount 0, after the row's own of amount 0), one for every resume
+    /// (<see cref="ResumeKind"/>, amount 0, at its block, the only thing its block writes) and one for every held offence a
+    /// resume burned (<see cref="HeldBurnKind"/>, the amount burned, at the block after the resume's, where it takes effect).</item>
     /// <item>The digest a text at h signs is the last D_k applied at or below h − 1 (D_0 when none): the parent's.</item>
     /// </list>
     /// Below the evidence height field 10 is '-', on every node, and nothing here is read or written.
@@ -50,6 +53,25 @@ namespace VerifiedXCore.Services
         public const string Domain = "VFX_SLASH_DIGEST_V1";
         /// <summary>The kind of a correction's entry (slashing design v1 §7.3, B5): applied from Globals.SlashCorrections.</summary>
         public const string CorrectionKind = "Correction";
+        /// <summary>
+        /// The kind of a held offence's second entry (Globals.SlashEjectionCapHeight): appended after the row's own (amount 0)
+        /// in the same write, so the hold, and with it the pause, is part of what the digest covers.
+        /// </summary>
+        public const string HeldKind = "Held";
+        /// <summary>The kind of the entry a resume's burn of a held offence appends (Globals.SlashResumes), at the block after the resume's: the VFX it burned.</summary>
+        public const string HeldBurnKind = "HeldBurn";
+
+        /// <summary>
+        /// The kind of the entry every resume (Globals.SlashResumes) appends at its block, the only write of that block: no
+        /// address (<see cref="ResumeAddress"/>), amount 0. A node without the resume signs another digest from the next
+        /// block, where the resume takes effect, and is outvoted there before any of that block's transactions is judged.
+        /// </summary>
+        public const string ResumeKind = "Resume";
+        /// <summary>The address field of a resume's entry, which names none (the digest's own spelling of an empty field).</summary>
+        public const string ResumeAddress = "-";
+
+        /// <summary>Whether an entry of <paramref name="kind"/> is an entry of its own (a correction, a hold, a held burn, a resume), not an evidence row's.</summary>
+        public static bool IsOwnEntryKind(string? kind) => kind == CorrectionKind || kind == HeldKind || kind == HeldBurnKind || kind == ResumeKind;
 
         /// <summary>
         /// The addresses a new genesis carries as slashed (slashing design v1 §8, "New genesis"): they enter D_0. Empty on every
@@ -184,6 +206,10 @@ namespace VerifiedXCore.Services
             return entry;
         }
 
+        /// <summary>Whether the table holds an entry <paramref name="source"/> wrote at <paramref name="height"/>.</summary>
+        internal static bool HasEntry(LiteDatabase d, string source, long height) =>
+            Entries(d).Exists(x => x.Source == source && x.Height == height);
+
         /// <summary>The write that takes off the entry <paramref name="source"/> wrote at <paramref name="height"/> (a burn whose debit failed).</summary>
         internal static void Remove(LiteDatabase d, string source, long height)
         {
@@ -255,21 +281,24 @@ namespace VerifiedXCore.Services
             if (d == null) return null;
             var entries = AllEntries(d);
             var rows = SlashingEvidence.AllRows(d);
-            if (entries.Count == 0 && rows.Count == 0) return null;
-            var bySource = entries.Where(e => e.Kind != CorrectionKind).GroupBy(e => e.Source, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+            if (entries.Count == 0 && rows.Count == 0 && !ResumesCrossed().Any()) return null;
+            var bySource = entries.Where(e => !IsOwnEntryKind(e.Kind)).GroupBy(e => e.Source, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
             foreach (var row in rows.OrderBy(r => r.RecordedAtHeight).ThenBy(r => r.Key, StringComparer.Ordinal))
             {
                 if (!bySource.TryGetValue(row.Key, out var mine) || mine.Count != 1)
                     return $"the evidence row {row.Key} recorded at block {row.RecordedAtHeight} has {(mine?.Count ?? 0)} slashing digest entries, not one ({entries.Count} entries for {rows.Count} rows).";
                 var e = mine[0];
-                if (e.Height != row.RecordedAtHeight || e.Kind != row.Kind || e.Address != row.Address || e.Amount != row.Burned)
-                    return $"the slashing digest entry {e.Id} is not the one the evidence row {row.Key} gives (block {e.Height}/{row.RecordedAtHeight}, kind {e.Kind}/{row.Kind}, amount {e.Amount}/{row.Burned}).";
+                // A held row burned nothing when recorded; what a resume later burned is an entry of its own.
+                var recordedBurn = row.Held == true ? 0M : row.Burned;
+                if (e.Height != row.RecordedAtHeight || e.Kind != row.Kind || e.Address != row.Address || e.Amount != recordedBurn)
+                    return $"the slashing digest entry {e.Id} is not the one the evidence row {row.Key} gives (block {e.Height}/{row.RecordedAtHeight}, kind {e.Kind}/{row.Kind}, amount {e.Amount}/{recordedBurn}).";
             }
             var rowKeys = rows.Select(r => r.Key).ToHashSet(StringComparer.Ordinal);
-            var orphan = entries.FirstOrDefault(e => e.Kind != CorrectionKind && !rowKeys.Contains(e.Source));
+            var orphan = entries.FirstOrDefault(e => !IsOwnEntryKind(e.Kind) && !rowKeys.Contains(e.Source));
             if (orphan != null)
                 return $"the slashing digest entry {orphan.Id} of block {orphan.Height} names the evidence row {orphan.Source}, which this node does not hold.";
             if (CorrectionsMismatch(entries, rows, d) is { } corrections) return corrections;
+            if (HeldMismatch(entries, rows, d) is { } held) return held;
             return Chains(d) ? null : "the slashing digest's entries do not chain from D_0.";
         }
 
@@ -303,6 +332,77 @@ namespace VerifiedXCore.Services
                 if (SlashingEvidence.CorrectionNoOp(c, c.Height, d) == null)
                     return $"the correction of {c.OffenceKey} at block {c.Height} was not applied to this state (applied through block {through}).";
             return null;
+        }
+
+        /// <summary>
+        /// The ejection cap's part of <see cref="MismatchWithEvidence"/>: every held row has its one Held entry (the block that
+        /// recorded it, the signer, amount 0) and, until a resume burns it, burned nothing; every row a resume burned has its
+        /// one HeldBurn entry (that block, the signer, the amount the row burned) and is a held burn of the pinned resume that
+        /// takes effect at that block (pinned at the block below); every Held and HeldBurn entry is such a row's; every pinned
+        /// resume at or below the block this state is applied through has its one Resume entry at its block, and every Resume
+        /// entry is a pinned resume's; and no held burn of a resume that took effect at or below that block should have burned
+        /// and did not (a state that crossed it on a build without it).
+        /// </summary>
+        private static string? HeldMismatch(List<SlashDigestEntry> entries, List<ValidatorEvidenceRow> rows, LiteDatabase d)
+        {
+            Dictionary<string, List<SlashDigestEntry>> Of(string kind) =>
+                entries.Where(e => e.Kind == kind).GroupBy(e => e.Source, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+            var holds = Of(HeldKind);
+            var heldBurns = Of(HeldBurnKind);
+            foreach (var row in rows)
+            {
+                var heldSource = SlashResumes.HeldSourceOf(row.Key);
+                var burnSource = SlashResumes.HeldBurnSourceOf(row.Key);
+                if (row.Held != true)
+                {
+                    if (row.HeldBurnedAtHeight != null) return $"the evidence row {row.Key} was burned by a resume at block {row.HeldBurnedAtHeight} without being held.";
+                    continue;
+                }
+                if (!holds.TryGetValue(heldSource, out var hold) || hold.Count != 1)
+                    return $"the held evidence row {row.Key} recorded at block {row.RecordedAtHeight} has {(hold?.Count ?? 0)} hold entries, not one.";
+                if (hold[0].Height != row.RecordedAtHeight || hold[0].Address != row.Address || hold[0].Amount != 0M)
+                    return $"the hold entry {hold[0].Id} is not the one the held evidence row {row.Key} gives (block {hold[0].Height}/{row.RecordedAtHeight}).";
+                if (row.HeldBurnedAtHeight is not long burnedAt)
+                {
+                    if (row.Burned != 0M) return $"the held evidence row {row.Key} burned {row.Burned} VFX with no resume.";
+                    continue;
+                }
+                if (!heldBurns.TryGetValue(burnSource, out var burn) || burn.Count != 1)
+                    return $"the evidence row {row.Key} burned by a resume at block {burnedAt} has {(burn?.Count ?? 0)} held burn entries, not one.";
+                if (burn[0].Height != burnedAt || burn[0].Address != row.Address || burn[0].Amount != row.Burned)
+                    return $"the held burn entry {burn[0].Id} is not the one the evidence row {row.Key} gives (block {burn[0].Height}/{burnedAt}, amount {burn[0].Amount}/{row.Burned}).";
+                if (SlashResumes.TakingEffectAt(burnedAt)?.HeldBurns.Any(h => h.OffenceKey == row.Key && h.Address == row.Address) != true)
+                    return $"the evidence row {row.Key} was burned by a resume at block {burnedAt}, which no resume this node holds lists to take effect there.";
+            }
+            var held = rows.Where(r => r.Held == true).Select(r => SlashResumes.HeldSourceOf(r.Key)).ToHashSet(StringComparer.Ordinal);
+            if (entries.FirstOrDefault(e => e.Kind == HeldKind && !held.Contains(e.Source)) is { } strayHold)
+                return $"the hold entry {strayHold.Id} of block {strayHold.Height} names {strayHold.Source}, which no held evidence row gives.";
+            var burned = rows.Where(r => r.HeldBurnedAtHeight != null).Select(r => SlashResumes.HeldBurnSourceOf(r.Key)).ToHashSet(StringComparer.Ordinal);
+            if (entries.FirstOrDefault(e => e.Kind == HeldBurnKind && !burned.Contains(e.Source)) is { } strayBurn)
+                return $"the held burn entry {strayBurn.Id} of block {strayBurn.Height} names {strayBurn.Source}, which no burned held evidence row gives.";
+            // One Resume entry for every resume this state crossed, at its block, and none other.
+            var resumes = Of(ResumeKind);
+            if (entries.FirstOrDefault(e => e.Kind == ResumeKind && (e.Address != ResumeAddress || e.Amount != 0M || e.Source != SlashResumes.ResumeSourceOf(e.Height) || SlashResumes.At(e.Height) == null)) is { } strayResume)
+                return $"the resume entry {strayResume.Id} of block {strayResume.Height} is not the entry of a resume this node holds.";
+            var through = StateData.StateAppliedThrough;
+            foreach (var resume in ResumesCrossed())
+            {
+                var effective = SlashResumes.EffectiveFrom(resume.Height);
+                if (effective <= through)
+                    foreach (var h in resume.HeldBurns)
+                        if (SlashingEvidence.HeldBurnNoOp(h, effective, d) == null)
+                            return $"the held burn of {h.OffenceKey} at block {effective} (the resume of block {resume.Height}) was not applied to this state (applied through block {through}).";
+                if (!resumes.TryGetValue(SlashResumes.ResumeSourceOf(resume.Height), out var mine) || mine.Count != 1 || mine[0].Height != resume.Height)
+                    return $"the resume at block {resume.Height} has {(mine?.Count ?? 0)} resume entries at its block, not one (applied through block {through}).";
+            }
+            return null;
+        }
+
+        /// <summary>The pinned resumes at or below the block this state is applied through, from the cap height: each wrote its entry at its block (and its held burns at the next).</summary>
+        private static IEnumerable<SlashResume> ResumesCrossed()
+        {
+            var through = StateData.StateAppliedThrough;
+            return Globals.SlashResumes.Where(r => r.Height <= through && SlashingEvidence.CapActive(r.Height));
         }
 
         /// <summary>

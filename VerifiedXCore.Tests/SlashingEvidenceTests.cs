@@ -73,6 +73,7 @@ namespace VerifiedXCore.Tests
             BlockRollbackUtility.ReverseTxForTests = null;
             StateData.TxApplyForTests = null;
             RestoreFinalityGlobals();
+            RestoreCapGlobals();
             base.Dispose();
         }
 

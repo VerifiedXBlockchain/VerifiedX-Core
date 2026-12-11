@@ -133,6 +133,7 @@ namespace VerifiedXCore
             Globals.ReleaseProofHeight = Globals.IsTestNet ? Globals.ReleaseProofTestnetHeight : Globals.ReleaseProofHeight;
             Globals.SlashBurnHeight = Globals.IsTestNet ? Globals.SlashBurnTestnetHeight : Globals.SlashBurnHeight;
             Globals.ElectionSlashBurnHeight = Globals.IsTestNet ? Globals.ElectionSlashBurnTestnetHeight : Globals.ElectionSlashBurnHeight;
+            Globals.SlashEjectionCapHeight = Globals.IsTestNet ? Globals.SlashEjectionCapTestnetHeight : Globals.SlashEjectionCapHeight;
             // The evidence window: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.SigningRecordBlocks = Globals.SigningRecordStandardBlocks;
             Globals.DrawnCommitteeHeight = Globals.IsTestNet ? Globals.DrawnCommitteeTestnetHeight : Globals.DrawnCommitteeHeight;
@@ -179,6 +180,7 @@ namespace VerifiedXCore
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.IsTestNet ? Globals.ChainEpochsTestnet : Globals.ChainEpochsMainnet);
             Globals.SlashCorrections = Globals.IsTestNet ? Globals.SlashCorrectionsTestnet : Globals.SlashCorrectionsMainnet;
+            Globals.SlashResumes = Globals.IsTestNet ? Globals.SlashResumesTestnet : Globals.SlashResumesMainnet;
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
             // A bridge exit names the Base address that burned only from ExitPartRefundHeight, and from
             // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
@@ -204,6 +206,9 @@ namespace VerifiedXCore
             // first look reads differently while the block is judged and when it is rebuilt.
             Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight,
                 Globals.ValidatorBondHeight >= long.MaxValue - 2 ? long.MaxValue : Globals.ValidatorBondHeight + 2);
+            // No offence burns without the ejection cap: every burn height is at or above it, on any network.
+            Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight, Globals.SlashEjectionCapHeight);
+            Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
             // The key-share hold lengthens the evidence-window hold, so it starts no earlier; and it holds a leaving seat only
             // while its keys move, so it starts no earlier than a leaving seat migrating first: on any network.
@@ -215,10 +220,12 @@ namespace VerifiedXCore
             Globals.FinalityVoteHeight = Math.Max(Globals.FinalityVoteHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.SlashableMessageV2Height, Globals.EvidenceRecordHeight)));
             Globals.FinalityEnforceHeight = Math.Max(Globals.FinalityEnforceHeight, Globals.FinalityVoteHeight);
             Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
+            Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
-            // A correction list this node cannot apply as every node does (a malformed entry, one at or below the burn height)
-            // stops it here, as unreadable chain epochs do.
+            // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
+            // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
+            Services.SlashResumes.Validate(Globals.SlashResumes, Globals.SlashBurnHeight);
         }
 
         /// <summary>
@@ -359,6 +366,14 @@ namespace VerifiedXCore
         /// SlashBurnHeight. Empty. Set only here (and by the tests).
         /// </summary>
         public static IReadOnlyList<Services.SlashCorrection> CustomTestNetSlashCorrections { get; internal set; } = Array.Empty<Services.SlashCorrection>();
+        /// <summary>
+        /// Marigold's height for the ejection cap (Globals.SlashEjectionCapHeight): its attestation burn height, read from that
+        /// constant so the cap moves with it. No burn height is ever below the cap, so Marigold's three burn heights stay
+        /// where they are set.
+        /// </summary>
+        public const long CustomTestNetSlashEjectionCapHeight = CustomTestNetSlashBurnHeight;
+        /// <summary>Marigold's resumes (Globals.SlashResumes), for a pause drill: pinned in the release that runs it. Empty. Set only here (and by the tests).</summary>
+        public static IReadOnlyList<Services.SlashResume> CustomTestNetSlashResumes { get; internal set; } = Array.Empty<Services.SlashResume>();
         /// <summary>
         /// Marigold's heights for drawn committees and finality (Globals.DrawnCommitteeHeight, FinalityVoteHeight,
         /// FinalityEnforceHeight, FinalitySlashBurnHeight): its trust-model height, the finality burn at its burn height.
@@ -520,6 +535,7 @@ namespace VerifiedXCore
             Globals.ReleaseProofHeight = CustomTestNetReleaseProofHeight;
             Globals.SlashBurnHeight = CustomTestNetSlashBurnHeight;
             Globals.ElectionSlashBurnHeight = CustomTestNetElectionSlashBurnHeight;
+            Globals.SlashEjectionCapHeight = CustomTestNetSlashEjectionCapHeight;
             Globals.DrawnCommitteeHeight = CustomTestNetDrawnCommitteeHeight;
             Globals.FinalityVoteHeight = CustomTestNetFinalityVoteHeight;
             Globals.FinalityEnforceHeight = CustomTestNetFinalityEnforceHeight;
@@ -546,6 +562,7 @@ namespace VerifiedXCore
             // A custom testnet's epochs come from its configuration: the farm raises the epoch when it rolls the chain back.
             Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.CustomTestNetChainEpochs);
             Globals.SlashCorrections = CustomTestNetSlashCorrections;
+            Globals.SlashResumes = CustomTestNetSlashResumes;
         }
     }
 }
