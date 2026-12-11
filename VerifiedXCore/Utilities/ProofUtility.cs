@@ -1236,7 +1236,8 @@ namespace VerifiedXCore.Utilities
                     // One deadline for the answer, body included, and no more of it read than a block can be.
                     using var fetch = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     fetch.CancelAfter(2000);
-                    HttpResponseMessage response;
+                    // Read to its headers only, so the answer is given back on every way out of here.
+                    HttpResponseMessage? response = null;
                     string? blockJson = null;
                     try
                     {
@@ -1247,14 +1248,22 @@ namespace VerifiedXCore.Utilities
                             if (blockJson == null)
                             {
                                 CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} answered with more than a block can be.", "BLOCKFETCH");
+                                response.Dispose();
                                 return (false, null);
                             }
                         }
                     }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                     {
+                        response?.Dispose();
                         throw new TimeoutException("no answer within 2000ms");
                     }
+                    catch
+                    {
+                        response?.Dispose();
+                        throw;
+                    }
+                    using var answered = response;
 
                     if (response != null)
                     {
