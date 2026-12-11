@@ -180,13 +180,15 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static TimeSpan RpcTimeout = TimeSpan.FromSeconds(20);
 
         /// <summary>
-        /// The longest answer read from a provider. What the node asks for is short: a block with its transactions'
-        /// hashes, a receipt, a contract's code or state, and the bridge contract's own events over a bounded range of
-        /// blocks, all far below this. The RPC library set no limit, so a provider could answer any call with as much
-        /// as it could send within <see cref="RpcTimeout"/>, and all of it was held and turned into objects. A longer
-        /// answer now fails its call, as an answer that does not come does.
+        /// The longest answer read from a provider. Most of what the node asks for is short: a block with its
+        /// transactions' hashes, a receipt, a contract's code or state. The longest honest answer is the bridge
+        /// contract's own events in one block, which the burn watch must be able to read whatever they hold, or it
+        /// could not pass that block: a block's events are as long as its gas pays for, and this is room for a block
+        /// of nothing else several times today's. The RPC library set no limit, so a provider could answer any call
+        /// with as much as it could send within <see cref="RpcTimeout"/>, and all of it was held and turned into
+        /// objects. A longer answer now fails its call, as an answer that does not come does.
         /// </summary>
-        internal static long MaxAnswerBytes = 4L * 1024 * 1024;
+        internal static long MaxAnswerBytes = 64L * 1024 * 1024;
 
         /// <summary>The JSON-RPC client for one provider: its answers are buffered whole, up to <see cref="MaxAnswerBytes"/>.</summary>
         private static Nethereum.JsonRpc.Client.RpcClient Rpc(string url)
