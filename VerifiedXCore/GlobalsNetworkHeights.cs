@@ -327,6 +327,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetSlashBurnRulesHeight = CustomTestNetTrustModelRulesHeight + 7_200;
         /// <summary>
+        /// The major version of the release that sets Marigold's trust-model heights (Globals.SlashableMessageV2MajorVer):
+        /// from its V2 height a peer must run it, and below it the previous major is still a peer.
+        /// </summary>
+        public const int CustomTestNetSlashableMessageV2MajorVer = 11;
+        /// <summary>
         /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
         /// it). Set to Marigold's trust-model height.
         /// </summary>
@@ -503,6 +508,7 @@ namespace VerifiedXCore
             Globals.SeatRolesHeight = CustomTestNetSeatRolesHeight;
             Globals.CeremonyStartSignedHeight = CustomTestNetCeremonyStartSignedHeight;
             Globals.SlashableMessageV2Height = CustomTestNetSlashableMessageV2Height;
+            Globals.SlashableMessageV2MajorVer = CustomTestNetSlashableMessageV2MajorVer;
             Globals.EvidenceRecordHeight = CustomTestNetEvidenceRecordHeight;
             Globals.ReleaseProofHeight = CustomTestNetReleaseProofHeight;
             Globals.SlashBurnHeight = CustomTestNetSlashBurnHeight;
