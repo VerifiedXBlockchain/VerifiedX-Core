@@ -178,6 +178,96 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// Locks of 0.0001, 0.0003 and 0.0001 in that order and a burn of 0.00035: the walk took the first whole, cut the
+        /// second to leave the minimum, and could not take the third (it would keep half the minimum), while 0.0001,
+        /// 0.00015 and 0.0001 pay it with every lock drawn whole or keeping the minimum.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ABurnThatCanBePaidKeepingTheMinimum_IsPlanned_WhenTheWalkComesUpShort()
+        {
+            var priorBinding = Globals.BridgeBurnBindingHeight;
+            var gate = Globals.VaultRemainderMinimumHeight;
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnBindingHeight = 1;
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var a = await Lock(vault.Uid, 0.0001M);
+                var b = await Lock(vault.Uid, 0.0003M);
+                var c = await Lock(vault.Uid, 0.0001M);
+                InQueueOrder(a, b, c);
+                Globals.VaultRemainderMinimumHeight = Tip + 1;
+
+                var plan = BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.00035M, Tip + 1, Minter.Address);
+                Assert.NotNull(plan);
+                Assert.Equal(0.00035M, plan!.Sum(x => x.UnlockAmount));
+                Assert.False(LeavesALockBelowTheMinimum(plan));
+                Assert.Equal(new[] { (a, 0.0001M), (b, 0.00015M), (c, 0.0001M) }, plan.Select(x => (x.LockId, x.UnlockAmount)).OrderBy(x => x.LockId == a ? 0 : x.LockId == b ? 1 : 2));
+                var (ok, why) = await Verify(VotedPoolUnlock(Minter, plan.Select(x => (x.LockId, x.SmartContractUID, x.UnlockAmount)).ToArray()), Tip + 1);
+                Assert.True(ok, why);
+                // The same pool plans the same way every time.
+                Assert.Equal(plan.Select(x => (x.LockId, x.UnlockAmount)), BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.00035M, Tip + 1, Minter.Address)!.Select(x => (x.LockId, x.UnlockAmount)));
+            }
+            finally
+            {
+                Globals.VaultRemainderMinimumHeight = gate;
+                Globals.BridgeBurnBindingHeight = priorBinding;
+            }
+        }
+
+        /// <summary>
+        /// A holder below the minimum (from before the minimum-position height) may send all it has. A pool unlock to it in
+        /// the same block does not change that, in either order: the credit is counted only in what is left.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AHolderBelowTheMinimumSendsAllItHas_BesideAPoolUnlockToIt_InEitherOrder()
+        {
+            var priorBinding = Globals.BridgeBurnBindingHeight;
+            var positions = Globals.VaultMinimumPositionHeight;
+            var gate = Globals.VaultRemainderMinimumHeight;
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnBindingHeight = 1;
+                Globals.VaultMinimumPositionHeight = long.MaxValue;
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var liquidity = await Lock(vault.Uid, 0.003M);
+                await Mine(Transfer(vault.Uid, OneSat));                    // a satoshi position, from before the height
+                Globals.VaultMinimumPositionHeight = H1;
+                Globals.VaultRemainderMinimumHeight = Tip + 1;
+                var other = NewKey();
+                var sendAll = Transfer(vault.Uid, OneSat, from: _holder, to: other);
+                var unlock = VotedPoolUnlock(_holder, (liquidity, vault.Uid, BtcVaultLedger.MinPositionBtc));
+                (bool Ok, string Why) InBlockGuard(params VfxTx[] txs)
+                {
+                    var block = new SameBlockDebitGuard.State { BlockHeight = Tip + 1 };
+                    (bool, string) last = (true, "");
+                    foreach (var tx in txs) { last = SameBlockDebitGuard.TryRegister(tx, block); if (!last.Item1) break; }
+                    return last;
+                }
+
+                var (ok, why) = await Verify(sendAll, Tip + 1);
+                Assert.True(ok, why);
+                (ok, why) = await Verify(unlock, Tip + 1);
+                Assert.True(ok, why);
+                (ok, why) = InBlockGuard(unlock, sendAll);
+                Assert.True(ok, why);
+                (ok, why) = InBlockGuard(sendAll, unlock);
+                Assert.True(ok, why);
+            }
+            finally
+            {
+                Globals.VaultRemainderMinimumHeight = gate;
+                Globals.VaultMinimumPositionHeight = positions;
+                Globals.BridgeBurnBindingHeight = priorBinding;
+            }
+        }
+
         [Fact]
         public async Task FromTheHeight_AHolderEndsTheBlockWithNothingOrTheMinimum_WhenAPoolUnlockCreditsItBesideItsOwnTransfer()
         {

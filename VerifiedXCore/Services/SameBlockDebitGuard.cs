@@ -484,11 +484,14 @@ namespace VerifiedXCore.Services
                     if (key.Kind != LedgerKind.VbtcV2) continue;
                     state.Spent.TryGetValue(key, out var spent);
                     var available = state.BalanceOf(key) - spent;
+                    var refusal = Bitcoin.Attestation.BtcVaultLedger.PositionRefusal(key.ContractUid, key.Holder, available, sum, isTransfer, judgedAt);
+                    // From VaultRemainderMinimumHeight what the holder has left counts the block's pool unlocks to it too
+                    // (only a credit to a holder of a watched vault, never its owner, is recorded): the debit itself is
+                    // judged as above, and the credit only adds a refusal of what is left.
                     var credited = CreditedSoFar(state, key);
-                    // Judged on what the debits leave, and from VaultRemainderMinimumHeight on that with the block's pool
-                    // unlocks to the holder too: a credit only adds a refusal, never lifts one.
-                    var refusal = Bitcoin.Attestation.BtcVaultLedger.PositionRefusal(key.ContractUid, key.Holder, available, sum, isTransfer, judgedAt)
-                        ?? (credited > 0M ? Bitcoin.Attestation.BtcVaultLedger.PositionRefusal(key.ContractUid, key.Holder, available + credited, sum, isTransfer, judgedAt) : null);
+                    var left = available + credited - sum;
+                    if (refusal == null && credited > 0M && left > 0M && left < Bitcoin.Attestation.BtcVaultLedger.MinPositionBtc)
+                        refusal = $"A holder on vault {key.ContractUid} keeps nothing or at least {Bitcoin.Attestation.BtcVaultLedger.MinPositionBtc} vBTC; with this block's pool unlocks to it, moving {sum} leaves {left}.";
                     if (refusal != null)
                         return (false, $"{MinimumPositionPrefix}: {refusal}");
                 }

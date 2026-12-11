@@ -320,11 +320,84 @@ namespace VerifiedXCore.Bitcoin.Services
                 remaining -= useAmount;
             }
 
-            // Not enough pool liquidity (a plan short by any amount is refused by consensus; round 16)
+            // Not enough pool liquidity (a plan short by any amount is refused by consensus; round 16). Under the lock
+            // minimum the walk above can come up short where a plan exists (an earlier draw cut to leave the minimum where
+            // a smaller one would have let a later lock be taken whole): what each lock keeps is then chosen for the whole.
             if (remaining > 0M)
-                return null;
+                return keepLockMinimum ? KeepingLockMinimum(exitAmountBtc, available, excludeContractUIDs, passOverDust, Watched) : null;
 
             return allocations;
+        }
+
+        /// <summary>Prefixes past the shortest one that holds the amount that <see cref="KeepingLockMinimum"/> tries.</summary>
+        private const int MaxKeepingPrefixesTried = 32;
+
+        /// <summary>
+        /// A plan on the first locks of <paramref name="ordered"/> (as the walk takes them) that leaves each lock on a watched
+        /// vault it draws whole or at least the vault's smallest position. For the shortest run of locks that holds the
+        /// amount, then each run one lock longer (at most <see cref="MaxKeepingPrefixesTried"/> more): what the run holds
+        /// beyond the amount is kept back on its locks, on locks of other vaults first (any amount, last lock first), then on
+        /// watched locks above the minimum, largest first and as few as can keep it, each keeping at least the minimum
+        /// (watched locks below it are drawn whole). Deterministic: every caster plans the same pool the same way. In whole
+        /// satoshis. Null when no run can be drawn so.
+        /// </summary>
+        private static List<PoolUnlockAllocation>? KeepingLockMinimum(decimal amountBtc, List<VBTCBridgeLockState> ordered, HashSet<string>? excludeContractUIDs,
+            bool passOverDust, Func<string, bool> watched)
+        {
+            const decimal satsPerBtc = 100_000_000M;
+            var minimum = (long)(Attestation.BtcVaultLedger.MinPositionBtc * satsPerBtc);
+            if (amountBtc <= 0M || amountBtc * satsPerBtc != Math.Floor(amountBtc * satsPerBtc)) return null;
+            var amount = (long)(amountBtc * satsPerBtc);
+            var locks = ordered
+                .Where(l => (excludeContractUIDs == null || !excludeContractUIDs.Contains(l.SmartContractUID))
+                    && Nameable(l.LockId) && NameableText(l.SmartContractUID) && !(passOverDust && l.RemainingAmount < PlanDustBtc))
+                .Select(l => (Lock: l, Sats: (long)Math.Floor(l.RemainingAmount * satsPerBtc), Watched: watched(l.SmartContractUID)))
+                .Where(l => l.Sats > 0)
+                .ToList();
+            long held = 0;
+            var shortest = 0;
+            while (shortest < locks.Count && held < amount) held += locks[shortest++].Sats;
+            if (held < amount) return null;
+            for (var end = shortest; end <= Math.Min(locks.Count, shortest + MaxKeepingPrefixesTried); end++)
+            {
+                if (end > shortest) held += locks[end - 1].Sats;
+                var run = locks.Take(end).ToList();
+                var kept = new long[run.Count];
+                var excess = held - amount;
+                for (var i = run.Count - 1; i >= 0 && excess > 0; i--)
+                    if (!run[i].Watched)
+                    {
+                        kept[i] = Math.Min(excess, run[i].Sats);
+                        excess -= kept[i];
+                    }
+                if (excess > 0)
+                {
+                    var keepers = Enumerable.Range(0, run.Count).Where(i => run[i].Watched && run[i].Sats >= minimum)
+                        .OrderByDescending(i => run[i].Sats).ThenBy(i => i).ToList();
+                    var count = 0;
+                    long room = 0;
+                    while (count < keepers.Count && room < excess) room += run[keepers[count++]].Sats;
+                    if (room < excess || (long)count * minimum > excess) continue;
+                    var spare = excess - count * minimum;
+                    foreach (var i in keepers.Take(count))
+                    {
+                        var more = Math.Min(spare, run[i].Sats - minimum);
+                        kept[i] = minimum + more;
+                        spare -= more;
+                    }
+                }
+                var plan = new List<PoolUnlockAllocation>();
+                for (var i = 0; i < run.Count; i++)
+                    if (run[i].Sats - kept[i] > 0)
+                        plan.Add(new PoolUnlockAllocation
+                        {
+                            LockId = run[i].Lock.LockId,
+                            UnlockAmount = (run[i].Sats - kept[i]) / satsPerBtc,
+                            SmartContractUID = run[i].Lock.SmartContractUID,
+                        });
+                if (plan.Sum(a => a.UnlockAmount) == amountBtc) return plan;
+            }
+            return null;
         }
 
         /// <summary>
