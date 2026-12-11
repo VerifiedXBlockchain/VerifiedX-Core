@@ -33,7 +33,7 @@ namespace VerifiedXCore.Tests
             DbContext.Initialize();
             var keys = BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
             keys.Insert(new VaultDepositScriptRow { SmartContractUID = Vault, ScriptHex = "5120" + new string('a', 64), Generation = 0 });
-            keys.Insert(new VaultDepositScriptRow { SmartContractUID = Vault, KeyUID = SecondKey, ScriptHex = "5120" + new string('b', 64), Generation = 1 });
+            keys.Insert(new VaultDepositScriptRow { SmartContractUID = Vault, KeyUID = SecondKey, ScriptHex = "5120" + new string('b', 64), Generation = 1, DepositAddress = "address-of-the-second-key" });
             keys.Insert(new VaultDepositScriptRow { SmartContractUID = OtherVault, ScriptHex = "5120" + new string('c', 64), Generation = 0 });
         }
 
@@ -73,6 +73,17 @@ namespace VerifiedXCore.Tests
             var (ok, reason) = await FrostStartup.CheckPriorSignedTransactionAsync(SecondKey, "request-1", new string('2', 64));
 
             Assert.False(ok, reason);
+        }
+
+        /// <summary>Whether a recorded transaction can still pay is asked of the key its coins were held under, whichever key the new one is asked with.</summary>
+        [Fact]
+        public void ARecordedTransactionsCoins_AreLookedForAtTheKeyItWasSignedUnder()
+        {
+            Signed(SecondKey, "request-2", "t2");
+            var record = Assert.Single(FrostSignedWithdrawalEvidence.ForPayment(Vault, "request-2", throwIfUnreadable: true));
+
+            Assert.Equal("address-of-the-second-key", FrostStartup.DepositAddressOfRecord(Vault, record));
+            Assert.Equal("address-of-the-second-key", FrostStartup.DepositAddressOfRecord(SecondKey, record));
         }
 
         [Theory]

@@ -3890,9 +3890,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 foreach (var (evidence, detail) in dead)
                 {
                     VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.DeleteRecord(evidence.Id);
-                    foreach (var spelling in new[] { withdrawalRequestHash, evidence.WithdrawalRequestHash }.Distinct(StringComparer.Ordinal))
-                        VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.ForgetDeadTransaction(scUID, spelling, evidence.BtcTxId,
-                            keepSigningRecord: requestedIsHeld, $"signed tx {evidence.BtcTxId} can never confirm ({detail})");
+                    // What is held in memory for it is under the UID it was signed with, as its record is.
+                    foreach (var uid in new[] { scUID, evidence.ScUID }.Where(u => !string.IsNullOrEmpty(u)).Distinct(StringComparer.Ordinal))
+                        foreach (var spelling in new[] { withdrawalRequestHash, evidence.WithdrawalRequestHash }.Distinct(StringComparer.Ordinal))
+                            VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.ForgetDeadTransaction(uid, spelling, evidence.BtcTxId,
+                                keepSigningRecord: requestedIsHeld, $"signed tx {evidence.BtcTxId} can never confirm ({detail})");
                     LogUtility.Log($"[FROST Dedup] Previously signed tx {evidence.BtcTxId} for {withdrawalRequestHash} was conflicted away on-chain; allowing a new transaction.", "FrostStartup.SignStart");
                 }
                 return (true, "");
@@ -3902,6 +3904,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return (false, $"Error checking previously signed transaction: {ApiErrorText.For(ex)}");
             }
         }
+
+        /// <summary>
+        /// The address the coins of a recorded transaction were held at: that of the key it was signed under, which for a
+        /// record found under another key of the vault is not the key now asked with.
+        /// </summary>
+        internal static string? DepositAddressOfRecord(string scUID, VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence evidence) =>
+            FrostSigningAuthorization.ResolveDepositAddressForContract(string.IsNullOrEmpty(evidence.ScUID) ? scUID : evidence.ScUID);
 
         /// <summary>One recorded signed transaction for the payment: refused while it can pay; Ok (with why) once proven dead.</summary>
         private static async Task<(bool Ok, string Reason, string DeadDetail)> CheckPriorSignedRecordAsync(string scUID, VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence evidence)
@@ -3917,7 +3926,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // Unknown to every Electrum server: it may have been conflicted away. Prove it below: one
                 // of its inputs must be spent by a CONFIRMED transaction.
 
-                var depositAddress = FrostSigningAuthorization.ResolveDepositAddressForContract(scUID);
+                var depositAddress = DepositAddressOfRecord(scUID, evidence);
                 if (string.IsNullOrEmpty(depositAddress))
                     return (false, "Contract deposit address could not be resolved to check the previously signed transaction", "");
 
