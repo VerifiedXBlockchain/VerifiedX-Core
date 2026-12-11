@@ -175,5 +175,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BtcAttestStore.PinTxidIndexName, plan["index"]["name"].AsString);
             Assert.StartsWith("INDEX SEEK", plan["index"]["mode"].AsString);
         }
+
+        // ── A vault's kept payments in the claim window ───────────────────────────────────────────────────
+
+        [Fact]
+        public void AVaultsKeptPaymentsSeenSince_AreThoseOfAllItsPaymentsSeenSince()
+        {
+            var n = 0;
+            foreach (var vault in Vaults)
+                foreach (var seen in new long[] { 0, 9, 10, 11, 99, 100, 1_000, 123_456_789 })
+                    BtcAttestStore.SavePayment(new VaultPaymentRow { Txid = $"{n++:x64}", SmartContractUID = vault, SeenAtVfxHeight = seen, BitcoinHeight = seen });
+            foreach (var vault in Asked)
+                foreach (var from in new long[] { 0, 10, 11, 100, 101, 123_456_789, 123_456_790, -5 })
+                {
+                    var expected = BtcAttestStore.PaymentsOf(vault).Where(p => p.SeenAtVfxHeight >= from).Select(p => p.Id).OrderBy(x => x, StringComparer.Ordinal).ToList();
+                    var indexed = BtcAttestStore.PaymentsOfSeenSince(vault, from).Select(p => p.Id).ToList();
+                    Assert.Equal(indexed.Count, indexed.Distinct(StringComparer.Ordinal).Count());
+                    Assert.True(expected.SequenceEqual(indexed.OrderBy(x => x, StringComparer.Ordinal)), $"vault '{vault}' (length {vault?.Length}) from {from}: expected {expected.Count}, got {indexed.Count}");
+                }
+        }
+
+        [Fact]
+        public void AVaultsKeptPaymentsSeenSince_AreAnIndexRange()
+        {
+            var plan = BtcAttestStore.Db.GetCollection(BtcAttestStore.Payments).Query()
+                .Where(LiteDB.Query.Between(BtcAttestStore.PaymentSeenIndexExpression, "vault:1|0000000000000000100", "vault:1|9223372036854775807")).GetPlan();
+            Assert.Equal(BtcAttestStore.PaymentSeenIndexName, plan["index"]["name"].AsString);
+            Assert.StartsWith("INDEX RANGE", plan["index"]["mode"].AsString);
+        }
     }
 }

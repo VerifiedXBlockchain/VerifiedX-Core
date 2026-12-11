@@ -546,7 +546,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.IsBridgeExit) return TryPinExit(row, vfxHeight, db); // with the exit's other vaults, or not at all
             if (row.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
-            if (ClaimRememberedPayment(row, vfxHeight, db)) return true; // paid already, by a transaction the chain had not seen a request for
+            VaultShortfall? figure = null; // the vault's figures, read once for this row: nothing below writes before its share is set
+            if (ClaimRememberedPayment(row, vfxHeight, db, ref figure)) return true; // paid already, by a transaction the chain had not seen a request for
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.
             if (BtcVaultKeys.CannotSignRefusal(row.SmartContractUID, db) is { } cannotSign)
@@ -559,7 +560,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 NoteWaiting(row, ownVault, db);
                 return false;
             }
-            row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db);
+            row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, out var reason, db);
             if (tx == null)
             {

@@ -457,6 +457,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal owed-share index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var payments = db.GetCollection<VaultPaymentRow>(Payments);
             payments.EnsureIndex(x => x.SmartContractUID);
+            // A vault's kept payments still claimable are read without the vault's older ones, which are kept for good.
+            try { payments.EnsureIndex(PaymentSeenIndexName, PaymentSeenIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and height index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             payments.EnsureIndex(x => x.BitcoinHeight);
             payments.EnsureIndex(x => x.LastModifiedHeight);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
@@ -767,6 +770,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static List<VaultPaymentRow> PaymentsOf(string scUID, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Find(x => x.SmartContractUID == scUID).ToList();
+
+        /// <summary>
+        /// The index on a kept payment's vault and the VFX height it was seen at: the vault UID (at most 200 characters,
+        /// '|long' for a longer one), then the height as 19 digits, so one vault's payments sort by height.
+        /// </summary>
+        internal const string PaymentSeenIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.SeenAtVfxHeight, 'D19')";
+        internal const string PaymentSeenIndexName = "PaymentVaultSeen";
+
+        /// <summary>
+        /// The vault's kept payments seen at or above <paramref name="seenFrom"/>: those <see cref="PaymentsOf"/> returns
+        /// with <see cref="VaultPaymentRow.SeenAtVfxHeight"/> at or above it, read through
+        /// <see cref="PaymentSeenIndexExpression"/>, so the vault's older payments are not loaded. A UID the index does not
+        /// key (empty, or over 200 characters) is read as before.
+        /// </summary>
+        public static List<VaultPaymentRow> PaymentsOfSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var col = d.GetCollection<VaultPaymentRow>(Payments);
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || seenFrom < 0)
+                return col.Find(x => x.SmartContractUID == scUID).Where(x => x.SeenAtVfxHeight >= seenFrom).ToList();
+            var collation = d.Collation;
+            // The range starts a height below and ends past every height: a UID equal to this one only as the database
+            // compares it (another case, a character it passes over) can sort just outside exact bounds. The window itself is
+            // applied below, row by row.
+            static string From(string vault, long height) => height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            static string To(string vault) => vault + "|" + new string('9', 20);
+            return col.Find(LiteDB.Query.Between(PaymentSeenIndexExpression, From(scUID, seenFrom), To(scUID)))
+                .Concat(col.Find(LiteDB.Query.Between(PaymentSeenIndexExpression, From("|long", seenFrom), To("|long"))))
+                .GroupBy(x => x.Id, StringComparer.Ordinal).Select(g => g.First())
+                .Where(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
+                .ToList();
+        }
 
         /// <summary>The kept payments confirmed above a Bitcoin height and not yet marked dropped (what a rewind to that height drops).</summary>
         public static List<VaultPaymentRow> PaymentsConfirmedAbove(long bitcoinHeight, LiteDatabase? db = null) =>
