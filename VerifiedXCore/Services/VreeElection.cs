@@ -475,15 +475,37 @@ namespace VerifiedXCore.Services
             return BuildEpoch(EmergencyElectionChangeType, stallHash, CommitteeSeed.EmergencyFor(stallHeight) ?? VrfSeed.SeedMaterialAt(anchor), anchor, stallHeight, committee);
         }
 
+        /// <summary>Where a drawn term's rotation takes its seed from (<see cref="RotationSeed"/>).</summary>
+        public enum RotationSeedSource { None, Bitcoin, Emergency, Anchor }
+
+        /// <summary>
+        /// The seed a drawn term's rotation draws with, and where it came from. The term's own seed is a Bitcoin block's fixed
+        /// before the term (CommitteeSeed.For). Bitcoin's attested tip moves only with a vault event or a quiet report of
+        /// BtcAttestRules.QuietBlocks blocks, so on a chain with no vault events that seed is often not ready in time. From
+        /// Globals.TrustModelRepairHeight (judged at the block the rotation opens at) the rotation then draws as the emergency
+        /// election does: the emergency seed of that block's VRF epoch, a Bitcoin block's fixed an epoch ahead, else the VFX
+        /// anchor material. Those are the seeds the chain reached anyway once the term lapsed into the emergency election;
+        /// only the stall is gone. Below that height, no term seed is no rotation (None).
+        /// </summary>
+        public static (string? Seed, RotationSeedSource Source) RotationSeed(CasterMembershipRecord term)
+        {
+            if (CommitteeSeed.For(term.LapseHeight) is { } bitcoin) return (bitcoin, RotationSeedSource.Bitcoin);
+            var opensAt = RotationOpensAt(term);
+            if (opensAt < Globals.TrustModelRepairHeight) return (null, RotationSeedSource.None);
+            if (CommitteeSeed.EmergencyFor(opensAt) is { } emergency) return (emergency, RotationSeedSource.Emergency);
+            return VrfSeed.SeedMaterialAt(VrfSeed.AnchorHeight(opensAt)) is { } anchor ? (anchor, RotationSeedSource.Anchor) : (null, RotationSeedSource.None);
+        }
+
         /// <summary>E': the rotation ending the term <paramref name="term"/> started, replacing the committee of <paramref name="current"/>.</summary>
         public static ElectionEpoch? EpochForRotation(CasterMembershipRecord term, CasterMembershipRecord current)
         {
             if (term.ChangeType == DrawnTermChangeType)
             {
                 // A drawn term: the next committee is drawn from the seats in force at the term's end, with the seed fixed
-                // from a Bitcoin block before it (CommitteeSeed), less the outgoing committee. No seed, no rotation: the term
-                // lapses and the emergency election runs.
-                var seed = CommitteeSeed.For(term.LapseHeight);
+                // from a Bitcoin block before it (CommitteeSeed), less the outgoing committee. With no term seed it draws as
+                // the emergency election would (RotationSeed); below the repair height no seed meant no rotation, and the
+                // term lapsed into the emergency election.
+                var seed = RotationSeed(term).Seed;
                 var opensAt = RotationOpensAt(term);
                 var opensHash = RotationEpochHash(term, VrfSeed.BlockHashAt);
                 if (seed == null || string.IsNullOrEmpty(opensHash))

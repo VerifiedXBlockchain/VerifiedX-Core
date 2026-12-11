@@ -1417,6 +1417,16 @@ namespace VerifiedXCore
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long KeyShareHoldTestnetHeight = long.MaxValue;
 
+        /// <summary>
+        /// From this height the trust model's repairs after its first activation (Marigold, 11 December 2026) apply: a drawn
+        /// term with no Bitcoin seed still rotates (VreeElection.RotationSeed). 0 on mainnet and testnet: every rule it gates
+        /// acts only once the seats and the drawn committees are on, so there it starts with the trust model itself. Marigold,
+        /// where the trust model already ran without them, sets a height above the blocks it produced before them.
+        /// </summary>
+        public static long TrustModelRepairHeight = 0;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long TrustModelRepairTestnetHeight = 0;
+
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
         public const long FinalityEpochStandardBlocks = 50L;

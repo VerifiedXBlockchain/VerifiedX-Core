@@ -144,6 +144,7 @@ namespace VerifiedXCore
             Globals.StaggerMoveOnHeight = Globals.IsTestNet ? Globals.StaggerMoveOnTestnetHeight : Globals.StaggerMoveOnHeight;
             Globals.MigrateFirstHeight = Globals.IsTestNet ? Globals.MigrateFirstTestnetHeight : Globals.MigrateFirstHeight;
             Globals.KeyShareHoldHeight = Globals.IsTestNet ? Globals.KeyShareHoldTestnetHeight : Globals.KeyShareHoldHeight;
+            Globals.TrustModelRepairHeight = Globals.IsTestNet ? Globals.TrustModelRepairTestnetHeight : Globals.TrustModelRepairHeight;
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
             Globals.CommitteeSeedDeadlineBlocks = Globals.CommitteeSeedDeadlineStandardBlocks;
@@ -391,6 +392,11 @@ namespace VerifiedXCore
         /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): its burn height, as the hold starts no earlier than the burn.</summary>
         public const long CustomTestNetKeyShareHoldHeight = CustomTestNetSlashBurnRulesHeight;
         /// <summary>
+        /// Marigold's height for the trust model's repairs (Globals.TrustModelRepairHeight). Unset until the release that rolls
+        /// them out: the trust model already ran there without them, so they start above the blocks made before them.
+        /// </summary>
+        public const long CustomTestNetTrustModelRepairHeight = long.MaxValue;
+        /// <summary>
         /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
         /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
         /// </summary>
@@ -544,6 +550,7 @@ namespace VerifiedXCore
             Globals.StaggerMoveOnHeight = CustomTestNetStaggerMoveOnHeight;
             Globals.MigrateFirstHeight = CustomTestNetMigrateFirstHeight;
             Globals.KeyShareHoldHeight = CustomTestNetKeyShareHoldHeight;
+            Globals.TrustModelRepairHeight = CustomTestNetTrustModelRepairHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
             Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;
