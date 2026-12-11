@@ -61,8 +61,9 @@ namespace VerifiedXCore.Services
     /// (the target), signing the target's state commitment (FinalityVote, CheckpointCommitment); votes ride in sender-less
     /// FINALITY_VOTES transactions and are counted in chain state:
     /// <list type="bullet">
-    /// <item>The voters of a link are the seats in force at the last final checkpoint at or below its source: the set
-    /// changes for finality only through a final checkpoint. A vote counts only from a voter whose bond holds at the
+    /// <item>The voters of a link are the seats in force at the last final checkpoint at or below its source (at the seats'
+    /// first change point, the first set: ValidatorSeats.SetForCheckpoint): the set changes for finality only through a
+    /// final checkpoint. A vote counts only from a voter whose bond holds at the
     /// target's height (anything counted can be slashed), and only when its commitment is this node's state at the target;
     /// the count needed stays ceil(2N/3) of all N voters.</item>
     /// <item>A link with that many counted votes justifies its target; when the target is the checkpoint right after the
@@ -114,7 +115,7 @@ namespace VerifiedXCore.Services
         public static bool IsFinal(long height, LiteDatabase? db = null) =>
             LastFinal(db) is { } f && height <= FinalityVote.HeightOf(f.Epoch);
 
-        /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats in force at the last final checkpoint at or below it.</summary>
+        /// <summary>The voters of a link from <paramref name="sourceEpoch"/>: the seats at the last final checkpoint at or below it (ValidatorSeats.SetForCheckpoint).</summary>
         /// <summary>Whether <paramref name="voter"/> is one of the voters of a link from <paramref name="sourceEpoch"/>.</summary>
         public static bool VoteCarried(long targetEpoch, string voter, LiteDatabase? db = null) =>
             Votes(db).FindById($"{targetEpoch}|{voter}") != null;
