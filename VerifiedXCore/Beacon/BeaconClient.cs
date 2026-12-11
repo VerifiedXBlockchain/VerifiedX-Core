@@ -382,6 +382,35 @@ namespace VerifiedXCore.Beacon
         /// </summary>
         internal static long MaxAssetBytes = 152L * 1024 * 1024;
 
+        /// <summary>
+        /// The most a node keeps in its NFT asset folder, every contract's assets and thumbnails together, when it downloads
+        /// another asset (config NFTAssetStorageMaxMB). Each NFT sent to a node names assets for it to download, so without
+        /// a bound on all of them together the senders decide how much of its disk they fill.
+        /// </summary>
+        internal static long MaxStoredAssetBytes = DefaultStoredAssetMB * 1024 * 1024;
+        internal const long DefaultStoredAssetMB = 2048;
+
+        /// <summary>
+        /// The free space an asset download leaves on the disk the asset folder is on, whatever room the folder's bound
+        /// still gives. Not a constant only so that tests can raise it.
+        /// </summary>
+        internal static long MinFreeDiskBytes = 1024L * 1024 * 1024;
+
+        /// <summary>
+        /// How many more bytes of assets the node stores beside <paramref name="contractFolder"/>'s: what the asset folder's
+        /// bound (<see cref="MaxStoredAssetBytes"/>) and the disk's free space (<see cref="MinFreeDiskBytes"/>) leave.
+        /// </summary>
+        internal static long AssetStorageRoom(string contractFolder)
+        {
+            var assetsFolder = Path.GetDirectoryName(contractFolder.TrimEnd(Path.DirectorySeparatorChar))!;
+            long stored = 0;
+            var everyFile = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
+            foreach (var file in new DirectoryInfo(assetsFolder).EnumerateFiles("*", everyFile))
+                stored += file.Length;
+            var free = new DriveInfo(assetsFolder).AvailableFreeSpace;
+            return Math.Min(MaxStoredAssetBytes - stored, free - MinFreeDiskBytes);
+        }
+
         public static async Task<BeaconResponse> Receive_New(string fileName, string TargetIP, int Port, string scUID)
         {
             bool fileExist = File.Exists(NFTAssetFileUtility.CreateNFTAssetPath(fileName, scUID));
@@ -407,6 +436,17 @@ namespace VerifiedXCore.Beacon
                         return new BeaconResponse { Status = -1, Description = "Bad Extension Type" };
                     }
 
+                    BeaconResponse NoRoom()
+                    {
+                        const string noRoom = "The node's NFT asset storage is full (NFTAssetStorageMaxMB, or the disk's free space)";
+                        SCLogUtility.Log($"{noRoom}: {fileName} of {scUID} was not downloaded.", "BeaconClient.Receive_New()");
+                        return new BeaconResponse { Status = -1, Description = noRoom };
+                    }
+                    // Nothing is asked of the beacon when the node keeps no more assets.
+                    var room = AssetStorageRoom(Path.GetDirectoryName(saveArea)!);
+                    if (room <= 0)
+                        return NoRoom();
+
                     string url = $"http://{serverIpAddress}:{serverPort}/download/{scUID}/{fileName}";
 
                     // The body is read as it arrives, so a file refused at its first bytes is not downloaded any further.
@@ -425,6 +465,8 @@ namespace VerifiedXCore.Beacon
                     const string tooLong = "The asset is longer than this node downloads";
                     if (response.Content.Headers.ContentLength > MaxAssetBytes)
                         return new BeaconResponse { Status = -1, Description = tooLong };
+                    if (response.Content.Headers.ContentLength > room)
+                        return NoRoom();
 
                     // The start of the file says what it is, whatever its name: an image of a kind that is not kept is never written.
                     using var content = await response.Content.ReadAsStreamAsync(deadline.Token);
@@ -438,6 +480,8 @@ namespace VerifiedXCore.Beacon
                     }
                     if (ImageKindRefusal(head.AsSpan(0, read)) is { } refusal)
                         return new BeaconResponse { Status = -1, Description = refusal };
+                    if (read > room)
+                        return NoRoom();
 
                     // Written beside its place under a name of this download's own and moved there whole: a download that
                     // breaks off leaves no file that reads as the asset, and no other asset's file is touched. The name
@@ -460,6 +504,8 @@ namespace VerifiedXCore.Beacon
                                 written += n;
                                 if (written > MaxAssetBytes)
                                     return new BeaconResponse { Status = -1, Description = tooLong };
+                                if (written > room)
+                                    return NoRoom();
                                 await fileStream.WriteAsync(buffer.AsMemory(0, n), deadline.Token);
                             }
                         }
