@@ -43,10 +43,23 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         /// is asked for on the next pass.
         /// </summary>
         public const int HeaderTurnSeconds = 60;
+        /// <summary>
+        /// A turn cut short while it was still moving on leaves where it got to (the branch so far, or the held header
+        /// to ask on from) for that source's next turn, so a slow source delays what it shows rather than never showing
+        /// it. At most this many headers of a branch are left, by at most <see cref="MaxResumedSources"/> sources, for at
+        /// most <see cref="ResumeMinutes"/>: about a megabyte each.
+        /// </summary>
+        public const int MaxResumedBranchHeaders = 2_000;
+        public const int MaxResumedSources = 16;
+        public const int ResumeMinutes = 30;
         /// <summary>Tests shorten these.</summary>
         internal TimeSpan StaleAfter = TimeSpan.FromSeconds(StaleTipSeconds);
         internal TimeSpan ValidatorRound = TimeSpan.FromSeconds(ValidatorRoundSeconds);
         internal TimeSpan HeaderTurn = TimeSpan.FromSeconds(HeaderTurnSeconds);
+
+        /// <summary>Where a source's turn was cut short, by source name (see <see cref="MaxResumedBranchHeaders"/>).</summary>
+        private sealed record ResumePoint(List<BtcHeader>? Branch, string? AskOnFrom, long HeldUpTo, DateTime At);
+        private readonly ConcurrentDictionary<string, ResumePoint> _resume = new(StringComparer.Ordinal);
         private readonly DateTime _createdAt = DateTime.UtcNow;
         /// <summary>
         /// Blocks kept on disk below the tip: two quiet ranges, which is everything report building can ask for again
@@ -251,6 +264,7 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         private void Drop(IBtcSource peer, string why, TimeSpan avoidFor)
         {
             lock (_peerLock) _peers.Remove(peer);
+            _resume.TryRemove(peer.Name, out _);
             _avoidUntil[peer.Name.Split(' ')[0]] = DateTime.UtcNow + avoidFor;
             try { peer.Dispose(); } catch { }
             LastProblem = $"dropped Bitcoin peer {peer.Name}: {why}";
@@ -325,20 +339,28 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                 // A heavier branch can need more headers than one answer holds (12 from an explorer, 200 from a
                 // validator) before it outweighs what it would replace, and each answer alone is then a side branch.
                 // Its headers are kept for the rest of this source's turn, the source is asked to go on from the last
-                // of them, and the branch so far is offered again with what comes next. Never kept past the turn, and
-                // never more than MaxPendingBranchHeaders.
+                // of them, and the branch so far is offered again with what comes next. Never more than
+                // MaxPendingBranchHeaders.
                 //
                 // A turn goes on only while each answer moves it forward: the best chain grows, the branch kept grows,
                 // or an answer of headers already held ends higher on the best chain than the last such answer (the
                 // source started further back than where its branch leaves this one, and is asked on from there). And
-                // no request starts once the turn has run HeaderTurn.
+                // no request starts once the turn has run HeaderTurn. A turn cut short that way, or by the round limit,
+                // while still moving on is resumed on the source's next turn (see MaxResumedBranchHeaders).
                 List<BtcHeader>? pending = null;
                 string? askOnFrom = null;
                 long heldUpTo = -1;
+                if (_resume.TryRemove(source.Name, out var resumed) && StillResumable(resumed))
+                {
+                    pending = resumed.Branch;
+                    askOnFrom = resumed.AskOnFrom;
+                    heldUpTo = resumed.HeldUpTo;
+                }
                 var moved = false;
                 var ranOut = false;
+                var rounds = 0;
                 var turn = System.Diagnostics.Stopwatch.StartNew();
-                for (var round = 0; round < 60 && !ct.IsCancellationRequested; round++)
+                for (; rounds < 60 && !ct.IsCancellationRequested; rounds++)
                 {
                     if (turn.Elapsed >= HeaderTurn)
                     {
@@ -419,11 +441,42 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
 
                 // A turn that ran its whole time and never moved the best chain held the pass for nothing: the source
                 // is left alone for a while, so that it cannot do so pass after pass.
+                var leftAlone = false;
                 if (ranOut && !moved)
                 {
-                    if (IsPeer(source)) Drop(source, "held its header turn without the best chain moving", TimeSpan.FromHours(1));
-                    else if (fromValidators.Contains(source)) _avoidUntil[source.Name] = DateTime.UtcNow + TimeSpan.FromMinutes(10);
+                    if (IsPeer(source)) { Drop(source, "held its header turn without the best chain moving", TimeSpan.FromHours(1)); leftAlone = true; }
+                    else if (fromValidators.Contains(source)) { _avoidUntil[source.Name] = DateTime.UtcNow + TimeSpan.FromMinutes(10); leftAlone = true; }
                 }
+                // Cut short by its time or the round limit (not ended by the source), and not left alone: resumed on the
+                // source's next turn.
+                var cutShort = ranOut || rounds >= 60;
+                if (cutShort && !leftAlone && !ct.IsCancellationRequested && (pending != null || askOnFrom != null)
+                    && (pending == null || pending.Count <= MaxResumedBranchHeaders))
+                    KeepResumePoint(source.Name, new ResumePoint(pending, pending == null ? askOnFrom : null, heldUpTo, DateTime.UtcNow));
+            }
+        }
+
+        /// <summary>
+        /// Whether where a turn was cut short still leads anywhere: not too old; a branch still connects to the best
+        /// chain where it did and has not become it (its first headers may be held, its last is not); a held header to
+        /// ask on from is still on the best chain, below its tip.
+        /// </summary>
+        private bool StillResumable(ResumePoint point)
+        {
+            if (DateTime.UtcNow - point.At > TimeSpan.FromMinutes(ResumeMinutes)) return false;
+            if (point.Branch is { Count: > 0 } branch)
+                return _chain.HeightOf(branch[0].PrevHash) != null && _chain.HeightOf(branch[^1].Hash) == null;
+            return point.AskOnFrom != null && _chain.HeightOf(point.AskOnFrom) is long at && at < _chain.TipHeight;
+        }
+
+        /// <summary>Keeps a resume point, making room by letting the oldest go once <see cref="MaxResumedSources"/> are kept.</summary>
+        private void KeepResumePoint(string sourceName, ResumePoint point)
+        {
+            _resume[sourceName] = point;
+            while (_resume.Count > MaxResumedSources)
+            {
+                var oldest = _resume.OrderBy(p => p.Value.At).First().Key;
+                _resume.TryRemove(oldest, out _);
             }
         }
 

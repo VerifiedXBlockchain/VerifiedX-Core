@@ -457,6 +457,37 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A slow source (an explorer, a few headers a call) cannot show in one turn all a heavier branch needs: the
+        /// headers already held up to where the branches part, and then enough of its own to outweigh the branch held.
+        /// Where its turn was cut short is taken up again on its next turn, so the time limit delays the heavier
+        /// branch and does not keep it from the node.
+        /// </summary>
+        [Fact]
+        public async Task AHeavierBranchShownTooSlowlyForOneTurn_IsFollowedOverSeveralTurns()
+        {
+            _btc.MineEmpty(30);
+            var fork = _btc.Tip;
+            var shown = _btc.ForkAfter(fork);
+            shown.MineEmpty(40);
+            _btc.MineEmpty(45);
+            // No peers: the explorers are the sources. One shows the lighter branch at once; the other shows Bitcoin's,
+            // 12 headers a call and slowly, so that one turn holds three calls.
+            var quick = new Source("explorer-quick", () => shown);
+            var slow = new Source("explorer-slow", () => _btc) { AnswerCap = 12, AnswerDelay = TimeSpan.FromMilliseconds(100) };
+            using var client = NewClient(Array.Empty<Source>(), new List<IBtcSource> { quick, slow });
+            client.HeaderTurn = TimeSpan.FromMilliseconds(250);
+
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(shown.Header(fork + 1).Hash, client.HeaderAt(fork + 1)!.Hash);
+            Assert.True(slow.HeaderRequests <= 4, $"asked {slow.HeaderRequests} times in one turn");
+
+            for (var i = 0; i < 12 && client.TipHeight < _btc.Tip; i++) await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(_btc.Tip, client.TipHeight);
+            Assert.Equal(_btc.Header(fork + 1).Hash, client.HeaderAt(fork + 1)!.Hash);
+            Assert.Equal(_btc.Header(_btc.Tip).Hash, client.HeaderAt(_btc.Tip)!.Hash);
+        }
+
+        /// <summary>
         /// A source that answers every request with the same stale header (a real side branch, with less work than the
         /// best chain) adds nothing after its first answer: its turn ends there, and the sources after it are asked in
         /// the same pass. It is kept, as an honest peer that knows a stale block is.
