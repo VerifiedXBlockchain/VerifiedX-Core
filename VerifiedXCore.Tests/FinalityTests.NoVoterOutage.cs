@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
             var prior = (Globals.FinalityEnforceHeight, Globals.SeatSuspendBlocks, Globals.TrustModelRepairHeight);
             try
             {
-                Globals.TrustModelRepairHeight = 0;
+                Globals.TrustModelRepairHeight = 10_500; // the change point itself is the first the repair judges
                 await OutageWithNoVote();
 
                 ValidatorSeats.OnBlockStart(10_500);
