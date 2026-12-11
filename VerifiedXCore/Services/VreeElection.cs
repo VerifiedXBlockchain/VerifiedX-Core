@@ -520,9 +520,10 @@ namespace VerifiedXCore.Services
             if (lastLapse < firstLapse) return readout;
             readout.LastLapseHeight = lastLapse;
             readout.LastSource = RotationSeedAt(lastLapse, db).Source.ToString();
+            // Only whether each term had its Bitcoin seed: one row read a term, no block read for the fallback's material.
             for (var lapse = lastLapse; lapse >= firstLapse && readout.MissedBitcoinInARow < MaxMissedCounted; lapse -= step)
             {
-                if (RotationSeedAt(lapse, db).Source == RotationSeedSource.Bitcoin) break;
+                if (CommitteeSeed.For(lapse, db) != null) break;
                 readout.MissedBitcoinInARow++;
             }
             return readout;

@@ -922,8 +922,21 @@ namespace VerifiedXCore.Services
                 Rung0 = VreeElection.RungMembers(epoch.Ranked, 0),
                 Addresses = epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal).ToList(),
                 // The committee rotations' seeds: the last decided one's source and how many in a row missed the Bitcoin seed.
-                RotationSeeds = VreeElection.RotationSeeds(tip.Height),
+                RotationSeeds = RotationSeedsAtTip(tip),
             };
         }
+
+        private static (long Height, string Hash, VreeElection.RotationSeedReadout? Readout)? _rotationSeeds;
+
+        /// <summary>The rotation-seed readout for this committed tip: read once a tip, so polling the electorate repeats no reads.</summary>
+        private static VreeElection.RotationSeedReadout? RotationSeedsAtTip(Block tip)
+        {
+            if (_rotationSeeds is { } cached && cached.Height == tip.Height && cached.Hash == tip.Hash) return cached.Readout;
+            var readout = VreeElection.RotationSeeds(tip.Height);
+            _rotationSeeds = (tip.Height, tip.Hash ?? "", readout);
+            return readout;
+        }
+
+        internal static void ForgetRotationSeedsForTests() => _rotationSeeds = null;
     }
 }

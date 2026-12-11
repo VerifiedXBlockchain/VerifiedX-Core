@@ -85,6 +85,7 @@ namespace VerifiedXCore.Tests
             SeatsForTheDrawnTerm();
             EmergencySeedFor(H + 70, new string('e', 64));
             StallAt(H + 80, 5);
+            VreeService.ForgetRotationSeedsForTests();
 
             var electorate = JsonConvert.SerializeObject(VreeService.Electorate());
             Assert.Contains("\"RotationSeeds\":{", electorate);
@@ -93,6 +94,12 @@ namespace VerifiedXCore.Tests
             var figures = SecurityFigures.Compute();
             Assert.Equal(H + 100, figures.RotationSeeds!.LastLapseHeight);
             Assert.Equal(1, figures.RotationSeeds.MissedBitcoinInARow);
+
+            // Read once a tip: polling the same tip reads nothing again, so a seed row written meanwhile shows at the next tip.
+            SeedFor(H + 100, BitcoinTermSeed);
+            Assert.Contains("\"LastSource\":\"Emergency\"", JsonConvert.SerializeObject(VreeService.Electorate()));
+            StallAt(H + 81, 5);
+            Assert.Contains("\"LastSource\":\"Bitcoin\"", JsonConvert.SerializeObject(VreeService.Electorate()));
         }
     }
 }
