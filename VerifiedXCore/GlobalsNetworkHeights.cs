@@ -143,6 +143,7 @@ namespace VerifiedXCore
             Globals.UnsweptResponseHeight = Globals.IsTestNet ? Globals.UnsweptResponseTestnetHeight : Globals.UnsweptResponseHeight;
             Globals.StaggerMoveOnHeight = Globals.IsTestNet ? Globals.StaggerMoveOnTestnetHeight : Globals.StaggerMoveOnHeight;
             Globals.MigrateFirstHeight = Globals.IsTestNet ? Globals.MigrateFirstTestnetHeight : Globals.MigrateFirstHeight;
+            Globals.KeyShareHoldHeight = Globals.IsTestNet ? Globals.KeyShareHoldTestnetHeight : Globals.KeyShareHoldHeight;
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
             Globals.CommitteeSeedDeadlineBlocks = Globals.CommitteeSeedDeadlineStandardBlocks;
@@ -209,6 +210,9 @@ namespace VerifiedXCore
             Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashEjectionCapHeight);
             Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
+            // The key-share hold lengthens the evidence-window hold, so it starts no earlier; and it holds a leaving seat only
+            // while its keys move, so it starts no earlier than a leaving seat migrating first: on any network.
+            Globals.KeyShareHoldHeight = Math.Max(Globals.KeyShareHoldHeight, Math.Max(Globals.SlashBurnHeight, Globals.MigrateFirstHeight));
             // A committee is drawn only from seats the roles read, under the membership chain and the election that ratifies
             // it; votes are cast by the seats, name the chain and can be evidence; nothing acts on finality before it is
             // recorded, and a finality vote burns only once an attestation does: on any network.
@@ -362,6 +366,8 @@ namespace VerifiedXCore
         public const long CustomTestNetStaggerMoveOnHeight = long.MaxValue;
         /// <summary>Marigold's height for a leaving seat migrating first (Globals.MigrateFirstHeight): unset until switched on there.</summary>
         public const long CustomTestNetMigrateFirstHeight = long.MaxValue;
+        /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): unset until switched on there.</summary>
+        public const long CustomTestNetKeyShareHoldHeight = long.MaxValue;
         /// <summary>
         /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
         /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
@@ -513,6 +519,7 @@ namespace VerifiedXCore
             Globals.UnsweptResponseHeight = CustomTestNetUnsweptResponseHeight;
             Globals.StaggerMoveOnHeight = CustomTestNetStaggerMoveOnHeight;
             Globals.MigrateFirstHeight = CustomTestNetMigrateFirstHeight;
+            Globals.KeyShareHoldHeight = CustomTestNetKeyShareHoldHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
             Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;

@@ -149,7 +149,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!active.Contains(address)) return false;
             if (!VerifiedXCore.Services.ValidatorBond.Active(height)) return true;
             var bond = VerifiedXCore.Services.ValidatorBond.Row(address, db);
-            return bond != null && bond.ExitHeight == 0 && VerifiedXCore.Services.ValidatorBond.Holds(bond, height);
+            return bond != null && bond.ExitHeight == 0 && VerifiedXCore.Services.ValidatorBond.Holds(bond, height, db);
         }
 
         /// <summary>
@@ -439,6 +439,110 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         holders.UnionWith(Holders(key));
             }
             return holders;
+        }
+
+        /// <summary>
+        /// The first block at or above <paramref name="from"/> as of whose parent no vault's current key lists
+        /// <paramref name="address"/> among its holders, read from the key rows: a key is current for a block above the one
+        /// that recorded it, up to and including the block that retired it (a key made on another branch, recorded retired,
+        /// never is). long.MaxValue while a key not retired lists the address from <paramref name="from"/> on without a gap;
+        /// <paramref name="until"/> when there is no gap below it. A block's answer is fixed once its parent is: a later
+        /// re-key or key changes only later blocks' answers, so a node judging an older block, a rebuild and a restore agree
+        /// (Globals.KeyShareHoldHeight, ValidatorBond.Holds).
+        /// </summary>
+        public static long FirstBlockNotListing(string address, long from, long until, LiteDatabase? db = null)
+        {
+            if (from >= until) return from;
+            var index = KeyHolderIndex.Of(db ?? BtcAttestStore.Db);
+            var spans = new List<KeyHolderIndex.Span>();
+            if (address != null && index.Listing.TryGetValue(address, out var listing))
+                foreach (var span in listing)
+                    if (span.Last >= from) spans.Add(span);
+            // A key recorded without its holders lists those of its contract, read as it stands.
+            foreach (var (key, span) in index.HoldersFromContract)
+                if (span.Last >= from && Holders(key).Contains(address, StringComparer.Ordinal)) spans.Add(span);
+            spans.Sort(KeyHolderIndex.Span.ByFirst);
+            var at = from;
+            foreach (var span in spans)
+            {
+                if (span.First > at) break;                       // a gap at `at`: the spans after this one start later still
+                if (span.Last == long.MaxValue) return long.MaxValue;
+                at = Math.Max(at, span.Last + 1);
+                if (at >= until) return until;
+            }
+            return at;
+        }
+
+        /// <summary>
+        /// The blocks for which each vault key lists each address among its holders, built once from the key rows of a
+        /// database and kept until they change (<see cref="BtcAttestStore.ScriptsVersion"/>, with the rows' count and newest
+        /// stamp read on each use as well), so <see cref="FirstBlockNotListing"/> does not read every key for every exited
+        /// bond. Node-local: it answers exactly as reading the rows does.
+        /// </summary>
+        internal sealed class KeyHolderIndex
+        {
+            /// <summary>A key current from <see cref="First"/> through <see cref="Last"/>; <see cref="Order"/> is the key's place in the rows as read, which orders keys of one first block.</summary>
+            internal readonly record struct Span(long First, long Last, int Order)
+            {
+                internal static readonly Comparison<Span> ByFirst = (a, b) => a.First != b.First ? a.First.CompareTo(b.First) : a.Order.CompareTo(b.Order);
+            }
+
+            /// <summary>Per address, the spans of the keys whose recorded holders list it (spans of no block left out).</summary>
+            internal Dictionary<string, Span[]> Listing { get; private init; } = new(StringComparer.Ordinal);
+            /// <summary>Keys recorded without holders: <see cref="Holders"/> reads their contract's, which is not in the key rows.</summary>
+            internal (VaultDepositScriptRow Key, Span Span)[] HoldersFromContract { get; private init; } = Array.Empty<(VaultDepositScriptRow, Span)>();
+
+            private long _version;
+            private int _rows;
+            private long _newestStamp;
+
+            private sealed class Slot { public KeyHolderIndex? Index; }
+            private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
+
+            /// <summary>The index of this database's key rows as they stand, built again when they have changed since the last.</summary>
+            internal static KeyHolderIndex Of(LiteDatabase db)
+            {
+                // The version is read before the rows: a write after this read moves it on, and the next use builds again.
+                var version = BtcAttestStore.ScriptsVersion;
+                var scripts = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+                var rows = scripts.Count();
+                var newestStamp = rows == 0 ? 0 : scripts.Max(x => x.LastModifiedHeight);
+                var slot = Slots.GetValue(db, _ => new Slot());
+                var index = Volatile.Read(ref slot.Index);
+                if (index != null && index._version == version && index._rows == rows && index._newestStamp == newestStamp) return index;
+                index = Build(scripts.FindAll(), version, rows, newestStamp);
+                Volatile.Write(ref slot.Index, index);
+                return index;
+            }
+
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, long version, int rows, long newestStamp)
+            {
+                var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
+                var fromContract = new List<(VaultDepositScriptRow, Span)>();
+                var order = 0;
+                foreach (var key in keys)
+                {
+                    var span = new Span(key.CreatedAtVfxHeight + 1, key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight, order++);
+                    if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
+                    if (key.Holders is not { Count: > 0 })
+                    {
+                        fromContract.Add((key, span));
+                        continue;
+                    }
+                    foreach (var holder in key.Holders.Distinct(StringComparer.Ordinal))
+                    {
+                        if (holder == null) continue;
+                        if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
+                        spans.Add(span);
+                    }
+                }
+                return new KeyHolderIndex
+                {
+                    Listing = listing.ToDictionary(e => e.Key, e => e.Value.ToArray(), StringComparer.Ordinal),
+                    HoldersFromContract = fromContract.ToArray(),
+                    _version = version, _rows = rows, _newestStamp = newestStamp,
+                };
+            }
         }
 
         /// <summary>Sats in the coins held under this key (unspent or pinned), the coins the chain counts for its vault.</summary>

@@ -3573,7 +3573,7 @@ namespace VerifiedXCore.Services
                             // is judged from chain state, not from this node's scan of recent blocks.
                             var bond = ValidatorBond.Row(validatorAddress);
                             if (bond == null) return (txResult, "This address has no validator bond. Nothing to exit.");
-                            if (bond.ExitHeight != 0) return (txResult, $"This validator exited at block {bond.ExitHeight}; its stake unlocks at block {ValidatorBond.UnlockHeight(bond)}.");
+                            if (bond.ExitHeight != 0) return (txResult, $"This validator exited at block {bond.ExitHeight}; its stake unlocks at {ValidatorBond.UnlockWords(bond)}.");
                             if (ValidatorSeats.ExitRefusal(validatorAddress, exitHeight) is { } leaveRefusal) return (txResult, leaveRefusal);
                         }
                         else

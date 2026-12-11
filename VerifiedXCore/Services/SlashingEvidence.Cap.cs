@@ -194,7 +194,7 @@ namespace VerifiedXCore.Services
             var from = SlashResumes.LastAtOrBelow(height) ?? long.MinValue;
             var listedHere = from == height ? SlashResumes.At(height)!.HeldBurns : null;
             var fromBefore = listedHere != null ? SlashResumes.LastAtOrBelow(height - 1) ?? long.MinValue : from;
-            var unlock = ValidatorBond.UnlockHeight(bond);
+            var unlock = ValidatorBond.UnlockHeight(bond, db);
             return RowsFor(bond.Address, db).Any(r => r.Held == true
                 && r.RecordedAtHeight < height
                 && (r.RecordedAtHeight >= from
