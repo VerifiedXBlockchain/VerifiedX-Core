@@ -35,6 +35,11 @@
       "address": "0x9B067738b2Dd3ECC9A315ACf6a1701196888eE19",
       "txHash": "0x5d8a52e489bf5df2a7130063e03e9c18ee182f38a82bc491fdbd515d111c7237",
       "kind": "uups"
+    },
+    {
+      "address": "0x4798D1A558052c06e6432115ACF0Ef10C34a8DbC",
+      "txHash": "0x19c637c229621ac50384d8b86cb13d864e164feeb9a2d7bf4c946aa661a0ffcd",
+      "kind": "uups"
     }
   ],
   "impls": {
@@ -1236,6 +1241,430 @@
               "label": "_initializing",
               "type": "t_bool",
               "src": "@openzeppelin/contracts/proxy/utils/Initializable.sol:73",
+              "offset": 8,
+              "slot": "0"
+            }
+          ]
+        }
+      }
+    },
+    "4d7e3bb93eaa15483b95825dc3e8c689ea07cfaff0ce5fbc5715dca96952d589": {
+      "address": "0x110E59244764DB0f5713280e2addA190b21B36D0",
+      "txHash": "0xfdce80a28dd9be71339726f57f8e3a7086839957147074250181dd337a7eec87",
+      "layout": {
+        "solcVersion": "0.8.28",
+        "storage": [
+          {
+            "label": "isValidator",
+            "offset": 0,
+            "slot": "0",
+            "type": "t_mapping(t_address,t_bool)",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:36"
+          },
+          {
+            "label": "validators",
+            "offset": 0,
+            "slot": "1",
+            "type": "t_array(t_address)dyn_storage",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:37"
+          },
+          {
+            "label": "validatorCount",
+            "offset": 0,
+            "slot": "2",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:37"
+          },
+          {
+            "label": "requiredMintSignatures",
+            "offset": 0,
+            "slot": "3",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:37"
+          },
+          {
+            "label": "_retiredRemoveThreshold",
+            "offset": 0,
+            "slot": "4",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:42",
+            "renamedFrom": "requiredRemoveSignatures"
+          },
+          {
+            "label": "usedLockIds",
+            "offset": 0,
+            "slot": "5",
+            "type": "t_mapping(t_bytes32,t_bool)",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:121"
+          },
+          {
+            "label": "adminNonce",
+            "offset": 0,
+            "slot": "6",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:122"
+          },
+          {
+            "label": "_upgradeAuthorized",
+            "offset": 0,
+            "slot": "7",
+            "type": "t_bool",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:143"
+          },
+          {
+            "label": "pendingImplementation",
+            "offset": 1,
+            "slot": "7",
+            "type": "t_address",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:144"
+          },
+          {
+            "label": "pendingUpgradeEta",
+            "offset": 0,
+            "slot": "8",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:145"
+          },
+          {
+            "label": "_upgradeDelay",
+            "offset": 0,
+            "slot": "9",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:146"
+          },
+          {
+            "label": "pendingUpgradeDelay",
+            "offset": 0,
+            "slot": "10",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:147"
+          },
+          {
+            "label": "pendingUpgradeDelayEta",
+            "offset": 0,
+            "slot": "11",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:148"
+          },
+          {
+            "label": "_pendingRemovals",
+            "offset": 0,
+            "slot": "12",
+            "type": "t_array(t_address)dyn_storage",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:149"
+          },
+          {
+            "label": "pendingRemovalHeight",
+            "offset": 0,
+            "slot": "13",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:149"
+          },
+          {
+            "label": "pendingRemovalEta",
+            "offset": 0,
+            "slot": "14",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:150"
+          },
+          {
+            "label": "isCaster",
+            "offset": 0,
+            "slot": "15",
+            "type": "t_mapping(t_address,t_bool)",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:153"
+          },
+          {
+            "label": "_casters",
+            "offset": 0,
+            "slot": "16",
+            "type": "t_array(t_address)dyn_storage",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:153"
+          },
+          {
+            "label": "_pendingCasterRemovals",
+            "offset": 0,
+            "slot": "17",
+            "type": "t_array(t_address)dyn_storage",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:153"
+          },
+          {
+            "label": "validatorSince",
+            "offset": 0,
+            "slot": "18",
+            "type": "t_mapping(t_address,t_uint256)",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:156"
+          },
+          {
+            "label": "casterSince",
+            "offset": 0,
+            "slot": "19",
+            "type": "t_mapping(t_address,t_uint256)",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:157"
+          },
+          {
+            "label": "pendingRemovalNonce",
+            "offset": 0,
+            "slot": "20",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:160"
+          },
+          {
+            "label": "refundedBurns",
+            "offset": 0,
+            "slot": "21",
+            "type": "t_mapping(t_bytes32,t_bool)",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:162"
+          },
+          {
+            "label": "_pendingCasterAdds",
+            "offset": 0,
+            "slot": "22",
+            "type": "t_array(t_address)dyn_storage",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:164"
+          },
+          {
+            "label": "_pendingAdds",
+            "offset": 0,
+            "slot": "23",
+            "type": "t_array(t_address)dyn_storage",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:171"
+          },
+          {
+            "label": "_pendingRemoves",
+            "offset": 0,
+            "slot": "24",
+            "type": "t_array(t_address)dyn_storage",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:171"
+          },
+          {
+            "label": "pendingChangeHeight",
+            "offset": 0,
+            "slot": "25",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:172"
+          },
+          {
+            "label": "pendingChangeEta",
+            "offset": 0,
+            "slot": "26",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:172"
+          },
+          {
+            "label": "pendingChangeNonce",
+            "offset": 0,
+            "slot": "27",
+            "type": "t_uint256",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:179"
+          },
+          {
+            "label": "_validatorIndex",
+            "offset": 0,
+            "slot": "28",
+            "type": "t_mapping(t_address,t_uint256)",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:180"
+          },
+          {
+            "label": "__gap",
+            "offset": 0,
+            "slot": "29",
+            "type": "t_array(t_uint256)29_storage",
+            "contract": "vBTCb",
+            "src": "contracts\\vBTCb.sol:707"
+          }
+        ],
+        "types": {
+          "t_address": {
+            "label": "address",
+            "numberOfBytes": "20"
+          },
+          "t_bool": {
+            "label": "bool",
+            "numberOfBytes": "1"
+          },
+          "t_mapping(t_address,t_mapping(t_address,t_uint256))": {
+            "label": "mapping(address => mapping(address => uint256))",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_address,t_uint256)": {
+            "label": "mapping(address => uint256)",
+            "numberOfBytes": "32"
+          },
+          "t_string_storage": {
+            "label": "string",
+            "numberOfBytes": "32"
+          },
+          "t_struct(ERC20Storage)43_storage": {
+            "label": "struct ERC20Upgradeable.ERC20Storage",
+            "members": [
+              {
+                "label": "_balances",
+                "type": "t_mapping(t_address,t_uint256)",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "_allowances",
+                "type": "t_mapping(t_address,t_mapping(t_address,t_uint256))",
+                "offset": 0,
+                "slot": "1"
+              },
+              {
+                "label": "_totalSupply",
+                "type": "t_uint256",
+                "offset": 0,
+                "slot": "2"
+              },
+              {
+                "label": "_name",
+                "type": "t_string_storage",
+                "offset": 0,
+                "slot": "3"
+              },
+              {
+                "label": "_symbol",
+                "type": "t_string_storage",
+                "offset": 0,
+                "slot": "4"
+              }
+            ],
+            "numberOfBytes": "160"
+          },
+          "t_struct(InitializableStorage)394_storage": {
+            "label": "struct Initializable.InitializableStorage",
+            "members": [
+              {
+                "label": "_initialized",
+                "type": "t_uint64",
+                "offset": 0,
+                "slot": "0"
+              },
+              {
+                "label": "_initializing",
+                "type": "t_bool",
+                "offset": 8,
+                "slot": "0"
+              }
+            ],
+            "numberOfBytes": "32"
+          },
+          "t_uint256": {
+            "label": "uint256",
+            "numberOfBytes": "32"
+          },
+          "t_uint64": {
+            "label": "uint64",
+            "numberOfBytes": "8"
+          },
+          "t_array(t_address)dyn_storage": {
+            "label": "address[]",
+            "numberOfBytes": "32"
+          },
+          "t_array(t_uint256)29_storage": {
+            "label": "uint256[29]",
+            "numberOfBytes": "928"
+          },
+          "t_bytes32": {
+            "label": "bytes32",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_address,t_bool)": {
+            "label": "mapping(address => bool)",
+            "numberOfBytes": "32"
+          },
+          "t_mapping(t_bytes32,t_bool)": {
+            "label": "mapping(bytes32 => bool)",
+            "numberOfBytes": "32"
+          }
+        },
+        "namespaces": {
+          "erc7201:openzeppelin.storage.ERC20": [
+            {
+              "contract": "ERC20Upgradeable",
+              "label": "_balances",
+              "type": "t_mapping(t_address,t_uint256)",
+              "src": "@openzeppelin\\contracts-upgradeable\\token\\ERC20\\ERC20Upgradeable.sol:33",
+              "offset": 0,
+              "slot": "0"
+            },
+            {
+              "contract": "ERC20Upgradeable",
+              "label": "_allowances",
+              "type": "t_mapping(t_address,t_mapping(t_address,t_uint256))",
+              "src": "@openzeppelin\\contracts-upgradeable\\token\\ERC20\\ERC20Upgradeable.sol:35",
+              "offset": 0,
+              "slot": "1"
+            },
+            {
+              "contract": "ERC20Upgradeable",
+              "label": "_totalSupply",
+              "type": "t_uint256",
+              "src": "@openzeppelin\\contracts-upgradeable\\token\\ERC20\\ERC20Upgradeable.sol:37",
+              "offset": 0,
+              "slot": "2"
+            },
+            {
+              "contract": "ERC20Upgradeable",
+              "label": "_name",
+              "type": "t_string_storage",
+              "src": "@openzeppelin\\contracts-upgradeable\\token\\ERC20\\ERC20Upgradeable.sol:39",
+              "offset": 0,
+              "slot": "3"
+            },
+            {
+              "contract": "ERC20Upgradeable",
+              "label": "_symbol",
+              "type": "t_string_storage",
+              "src": "@openzeppelin\\contracts-upgradeable\\token\\ERC20\\ERC20Upgradeable.sol:40",
+              "offset": 0,
+              "slot": "4"
+            }
+          ],
+          "erc7201:openzeppelin.storage.Initializable": [
+            {
+              "contract": "Initializable",
+              "label": "_initialized",
+              "type": "t_uint64",
+              "src": "@openzeppelin\\contracts\\proxy\\utils\\Initializable.sol:69",
+              "offset": 0,
+              "slot": "0"
+            },
+            {
+              "contract": "Initializable",
+              "label": "_initializing",
+              "type": "t_bool",
+              "src": "@openzeppelin\\contracts\\proxy\\utils\\Initializable.sol:73",
               "offset": 8,
               "slot": "0"
             }

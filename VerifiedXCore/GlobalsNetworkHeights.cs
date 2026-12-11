@@ -322,23 +322,28 @@ namespace VerifiedXCore
         public const long CustomTestNetExitPartUnpaidRefundHeight = 72_000;
 
         /// <summary>
-        /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
-        /// it). Unset: each is given a block above Marigold's tip on the day its rule is released there, as the groups
-        /// above were.
+        /// Marigold's height for the trust-model rules (the seats, slashing, drawn committees and finality, the Base V6
+        /// contract, and the key and exit rules after them): released 10 Dec 2026 at Marigold's tip 106,536, about three
+        /// hours ahead.
         /// </summary>
-        public const long CustomTestNetSeatPopulationHeight = long.MaxValue;
-        public const long CustomTestNetSeatRolesHeight = long.MaxValue;
-        public const long CustomTestNetCeremonyStartSignedHeight = long.MaxValue;
-        public const long CustomTestNetSlashableMessageV2Height = long.MaxValue;
-        public const long CustomTestNetEvidenceRecordHeight = long.MaxValue;
-        public const long CustomTestNetBaseBridgeV6Height = long.MaxValue;
+        public const long CustomTestNetTrustModelRulesHeight = 107_500;
         /// <summary>
-        /// Marigold's slashing heights (Globals.ReleaseProofHeight, SlashBurnHeight, ElectionSlashBurnHeight). Unset: each is
-        /// given a block above Marigold's tip on the day its step of the slashing plan is switched on there.
+        /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
+        /// it). Set to Marigold's trust-model height.
         /// </summary>
-        public const long CustomTestNetReleaseProofHeight = long.MaxValue;
-        public const long CustomTestNetSlashBurnHeight = long.MaxValue;
-        public const long CustomTestNetElectionSlashBurnHeight = long.MaxValue;
+        public const long CustomTestNetSeatPopulationHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetSeatRolesHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetCeremonyStartSignedHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetSlashableMessageV2Height = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetEvidenceRecordHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetBaseBridgeV6Height = CustomTestNetTrustModelRulesHeight;
+        /// <summary>
+        /// Marigold's slashing heights (Globals.ReleaseProofHeight, SlashBurnHeight, ElectionSlashBurnHeight): its trust-model
+        /// height.
+        /// </summary>
+        public const long CustomTestNetReleaseProofHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetSlashBurnHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetElectionSlashBurnHeight = CustomTestNetTrustModelRulesHeight;
         /// <summary>
         /// Marigold's corrections (Globals.SlashCorrections), for the drill: pinned in the release that runs it, above its
         /// SlashBurnHeight. Empty. Set only here (and by the tests).
@@ -353,21 +358,20 @@ namespace VerifiedXCore
         public static IReadOnlyList<Services.SlashResume> CustomTestNetSlashResumes { get; internal set; } = Array.Empty<Services.SlashResume>();
         /// <summary>
         /// Marigold's heights for drawn committees and finality (Globals.DrawnCommitteeHeight, FinalityVoteHeight,
-        /// FinalityEnforceHeight, FinalitySlashBurnHeight). Unset: each is given a block above Marigold's tip on the day its
-        /// step is switched on there.
+        /// FinalityEnforceHeight, FinalitySlashBurnHeight): its trust-model height.
         /// </summary>
-        public const long CustomTestNetDrawnCommitteeHeight = long.MaxValue;
-        public const long CustomTestNetFinalityVoteHeight = long.MaxValue;
-        public const long CustomTestNetFinalityEnforceHeight = long.MaxValue;
-        public const long CustomTestNetFinalitySlashBurnHeight = long.MaxValue;
-        /// <summary>Marigold's height for the response to a key a departed holder still has a share of (Globals.UnsweptResponseHeight): unset until switched on there.</summary>
-        public const long CustomTestNetUnsweptResponseHeight = long.MaxValue;
-        /// <summary>Marigold's height for the stagger moving on past a stuck pick (Globals.StaggerMoveOnHeight): unset until switched on there.</summary>
-        public const long CustomTestNetStaggerMoveOnHeight = long.MaxValue;
-        /// <summary>Marigold's height for a leaving seat migrating first (Globals.MigrateFirstHeight): unset until switched on there.</summary>
-        public const long CustomTestNetMigrateFirstHeight = long.MaxValue;
-        /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): unset until switched on there.</summary>
-        public const long CustomTestNetKeyShareHoldHeight = long.MaxValue;
+        public const long CustomTestNetDrawnCommitteeHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetFinalityVoteHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetFinalityEnforceHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetFinalitySlashBurnHeight = CustomTestNetTrustModelRulesHeight;
+        /// <summary>Marigold's height for the response to a key a departed holder still has a share of (Globals.UnsweptResponseHeight): its trust-model height.</summary>
+        public const long CustomTestNetUnsweptResponseHeight = CustomTestNetTrustModelRulesHeight;
+        /// <summary>Marigold's height for the stagger moving on past a stuck pick (Globals.StaggerMoveOnHeight): its trust-model height.</summary>
+        public const long CustomTestNetStaggerMoveOnHeight = CustomTestNetTrustModelRulesHeight;
+        /// <summary>Marigold's height for a leaving seat migrating first (Globals.MigrateFirstHeight): its trust-model height.</summary>
+        public const long CustomTestNetMigrateFirstHeight = CustomTestNetTrustModelRulesHeight;
+        /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): its trust-model height.</summary>
+        public const long CustomTestNetKeyShareHoldHeight = CustomTestNetTrustModelRulesHeight;
         /// <summary>
         /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
         /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
