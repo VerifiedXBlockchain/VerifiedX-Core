@@ -323,9 +323,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var tip = Globals.LastBlock;
             if (tip == null || VerifiedXCore.Data.StateData.StateAppliedThrough != tip.Height)
                 return Judge();
-            var verdicts = _heldRekeyVerdicts;
-            if (!ReferenceEquals(verdicts.Tip, tip) || verdicts.Stands.Count >= MaxHeldRekeyVerdicts)
-                _heldRekeyVerdicts = verdicts = new HeldRekeyVerdicts(tip);
+            HeldRekeyVerdicts verdicts;
+            // Callers that arrive together after the tip moves renew the verdicts once and share them.
+            lock (HeldRekeyVerdictsLock)
+            {
+                verdicts = _heldRekeyVerdicts;
+                if (!ReferenceEquals(verdicts.Tip, tip) || verdicts.Stands.Count >= MaxHeldRekeyVerdicts)
+                {
+                    BeforeHeldRekeyVerdictsRenewedForTests?.Invoke();
+                    _heldRekeyVerdicts = verdicts = new HeldRekeyVerdicts(tip);
+                }
+            }
             return verdicts.Stands.GetOrAdd($"{held.Hash}|{height}", _ => new Lazy<bool>(Judge, LazyThreadSafetyMode.ExecutionAndPublication)).Value;
         }
 
@@ -335,6 +343,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         private static HeldRekeyVerdicts _heldRekeyVerdicts = new(null);
+        private static readonly object HeldRekeyVerdictsLock = new();
+        internal static Action? BeforeHeldRekeyVerdictsRenewedForTests;
         private const int MaxHeldRekeyVerdicts = 256;
 
         /// <summary>Whether an attestation of this burn and kind is already waiting in this node's mempool: one is mined per burn.</summary>
