@@ -453,7 +453,13 @@ namespace VerifiedXCore.Services
             var admitWindow = Math.Max(1, Globals.SeatSuspendBlocks - Globals.SeatChangePointBlocks);
             // ...and never past MaxSeats: a full P takes a join only as a seat leaves.
             var joins = Math.Min(JoinsAt(n), Math.Max(0, MaxSeats - rows.Count(r => r.State == SeatState.Seat)));
+            var seated = rows.Count(r => r.State == SeatState.Seat);
             var newSeats = 0;
+            // From Globals.TrustModelRepairHeight a seat suspended for a finality outage comes back without the pace: it is still
+            // in the reference count, so its return lets no new stake into P, and a finality outage suspends every seat that
+            // could not vote at once (all of P when nobody could), which the pace would take a change point per seat to undo.
+            // A seat suspended for its own silence, and every new seat, still take their turn.
+            var repaired = height >= Globals.TrustModelRepairHeight;
             foreach (var row in rows.Where(r => admit && r.State == SeatState.Queued)
                          .OrderBy(r => r.AgedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal).ToList())
             {
@@ -464,17 +470,21 @@ namespace VerifiedXCore.Services
                         row.State = SeatState.Suspended;
                         row.SuspendedAtHeight = height;
                         row.Returning = false;
+                        // Suspended again for its own silence, not the outage: it returns at the pace from here.
+                        if (repaired) row.SuspendedForFinality = false;
                         Save(row, db);
                     }
                     continue;
                 }
-                if (joins == 0) continue;
+                var outsideThePace = repaired && row.Returning && row.SuspendedForFinality;
+                if (outsideThePace ? seated >= MaxSeats : joins == 0 || seated >= MaxSeats) continue;
                 if (!row.Returning) newSeats++;                               // a returning seat is counted already
                 row.State = SeatState.Seat;
                 row.EnteredAtHeight = height;
                 row.Returning = false;
                 Save(row, db);
-                joins--;
+                seated++;
+                if (!outsideThePace) joins--;
             }
 
             var members = rows.Where(r => r.State == SeatState.Seat).Select(r => r.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
