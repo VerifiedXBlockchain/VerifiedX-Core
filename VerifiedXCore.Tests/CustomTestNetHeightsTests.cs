@@ -559,7 +559,7 @@ namespace VerifiedXCore.Tests
 
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.True(Globals.IsCustomTestNet);
-            var burns = new[] { nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.KeyShareHoldHeight) };
+            var burns = new[] { nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.KeyShareHoldHeight), nameof(Globals.SlashEjectionCapHeight) };
             Assert.Equal(burns.Contains(gate) ? Globals.CustomTestNetSlashBurnRulesHeight : Globals.CustomTestNetTrustModelRulesHeight, Gate(gate));
         }
 
