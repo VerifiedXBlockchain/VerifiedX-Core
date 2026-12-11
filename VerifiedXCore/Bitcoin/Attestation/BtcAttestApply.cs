@@ -97,7 +97,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // before the block's own transactions). Both are the same on every node, live or replaying.
             // From SeatRolesHeight the signers are the seats in force at this block (ValidatorSeats): bonded, aged 30 days,
             // public, and not decided by whose heartbeats were mined. S3C validators are never seats.
-            var addresses = vfxHeight >= Globals.SeatRolesHeight
+            // An epoch that starts at the seats' first change point is drawn before the seats' own step of that block stores the
+            // first set (StateData.UpdateTreis), so no set is in force yet: from Globals.TrustModelRepairHeight the seats sign
+            // only once a set is in force, and until then the epoch is drawn by the rule before the seats, not left with none.
+            var bySeats = vfxHeight >= Globals.SeatRolesHeight
+                && (vfxHeight < Globals.TrustModelRepairHeight || VerifiedXCore.Services.ValidatorSeats.SetInForceAt(vfxHeight, db) != null);
+            var addresses = bySeats
                 ? (VerifiedXCore.Services.ValidatorSeats.SetInForceAt(vfxHeight, db)?.Members ?? new List<string>()).ToList()
                 : VerifiedXCore.Services.ValidatorBond.SignerEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db)
                     .Select(v => v.ValidatorAddress)
@@ -114,7 +119,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // needs two thirds of P itself (a silent seat is suspended by the seats' own rule), and a bench of up to a third
             // would let 4/9 of P pass one. Above BtcAttestRules.MaxSignerSet seats the set is a VRF draw from P, as below.
             List<string>? benched = null;
-            if (vfxHeight >= Globals.SignerEndorsementHeight && vfxHeight < Globals.SeatRolesHeight)
+            if (vfxHeight >= Globals.SignerEndorsementHeight && !bySeats)
             {
                 benched = BtcSignerAttendance.Bench(BtcAttestRules.EpochOf(vfxHeight), addresses, db);
                 addresses = addresses.Except(benched, StringComparer.Ordinal).ToList();

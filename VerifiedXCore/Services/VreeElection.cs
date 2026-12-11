@@ -655,7 +655,12 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static List<string>? FillOrder(CasterMembershipRecord term, CasterMembershipRecord start)
         {
-            var seats = ValidatorSeats.SetInForceAt(term.EffectiveFromHeight)?.Members;
+            // The first drawn term starts at the gate; when that is the seats' first change point no set is in force there (the
+            // set it takes governs the blocks after it), and the term would have no fill order at all. From
+            // Globals.TrustModelRepairHeight (the term's start) it reads the first set there, as finality's first link does.
+            var seats = (term.EffectiveFromHeight >= Globals.TrustModelRepairHeight
+                ? ValidatorSeats.SetForCheckpoint(term.EffectiveFromHeight)
+                : ValidatorSeats.SetInForceAt(term.EffectiveFromHeight))?.Members;
             if (seats == null) return null;
             var seed = CommitteeSeed.For(ValidatorSeats.ChangePointAtOrBelow(term.EffectiveFromHeight))
                 ?? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("VFX_COMMITTEE_FILL_V1|" + start.RecordHash))).ToLowerInvariant();
