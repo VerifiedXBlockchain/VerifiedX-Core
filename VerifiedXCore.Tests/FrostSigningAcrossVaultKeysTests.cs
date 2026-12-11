@@ -75,6 +75,22 @@ namespace VerifiedXCore.Tests
             Assert.False(ok, reason);
         }
 
+        /// <summary>
+        /// A key the chain made and then dropped again (a rewind past the re-key) is no longer among the vault's keys.
+        /// A transaction signed under it is still found for the payment when it is asked for under the vault's UID.
+        /// </summary>
+        [Fact]
+        public void ATransactionSignedUnderAKeyTheChainHasDroppedSince_IsStillFoundForItsVaultsPayment()
+        {
+            Signed(SecondKey, "request-3", "t3");
+            var keys = BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+            Assert.Equal(1, keys.DeleteMany(k => k.KeyUID == SecondKey));
+            Assert.Null(BtcVaultKeys.KeyRow(SecondKey) is { } row && row.KeyUID == SecondKey ? row : null);
+
+            Assert.Equal(new[] { "t3" }, FrostSignedWithdrawalEvidence.ForPayment(Vault, "request-3", throwIfUnreadable: true).Select(e => e.BtcTxId));
+            Assert.Empty(FrostSignedWithdrawalEvidence.ForPayment(OtherVault, "request-3", throwIfUnreadable: true));
+        }
+
         /// <summary>Whether a recorded transaction can still pay is asked of the key its coins were held under, whichever key the new one is asked with.</summary>
         [Fact]
         public void ARecordedTransactionsCoins_AreLookedForAtTheKeyItWasSignedUnder()

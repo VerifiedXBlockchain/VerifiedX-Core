@@ -17,6 +17,12 @@ namespace VerifiedXCore.Bitcoin.Models
     {
         public long Id { get; set; }
         public string ScUID { get; set; } = string.Empty;
+        /// <summary>
+        /// The vault the UID belonged to when the record was written (null on a record from before the field, and for a
+        /// vault the chain does not watch). A share signed under a later key of a vault is recorded under the key's own
+        /// UID, and the chain can drop that key again: the record still names its vault.
+        /// </summary>
+        public string? VaultUID { get; set; }
         public string WithdrawalRequestHash { get; set; } = string.Empty;
         public string BtcTxId { get; set; } = string.Empty;
         public string OutpointsJson { get; set; } = "[]";
@@ -42,6 +48,7 @@ namespace VerifiedXCore.Bitcoin.Models
             var c = db.GetCollection<FrostSignedWithdrawalEvidence>(CollectionName);
             c.EnsureIndex(x => x.ScUID, false);
             c.EnsureIndex(x => x.WithdrawalRequestHash, false);
+            c.EnsureIndex(x => x.VaultUID, false);
             return c;
         }
 
@@ -87,7 +94,11 @@ namespace VerifiedXCore.Bitcoin.Models
                     return throwIfUnreadable ? throw new System.IO.IOException("the signing evidence store is not open") : new();
                 // A share is recorded under the UID its signing was started with: the vault's for coins of its first key,
                 // a later key's own for coins of that key. A payment of the vault is the same payment under each of them.
-                return UidsOfVault(scUID).SelectMany(uid => c.Find(x => x.ScUID == uid))
+                // A record also names the vault its UID belonged to when it was written: a key the chain has dropped since
+                // is no longer among the vault's keys, and its records are still the vault's.
+                var uids = UidsOfVault(scUID);
+                var vault = Attestation.BtcVaultKeys.VaultOf(scUID) ?? scUID;
+                return uids.SelectMany(uid => c.Find(x => x.ScUID == uid)).Concat(c.Find(x => x.VaultUID == vault))
                     .Where(x => SamePayment(x.WithdrawalRequestHash, reference)).GroupBy(x => x.Id).Select(g => g.First()).ToList();
             }
             catch when (!throwIfUnreadable) { return new(); }
@@ -169,6 +180,7 @@ namespace VerifiedXCore.Bitcoin.Models
                           ?? held.FirstOrDefault(r => string.IsNullOrWhiteSpace(r.BtcTxId))
                           ?? new FrostSignedWithdrawalEvidence { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash };
                 rec.BtcTxId = txid;
+                try { rec.VaultUID ??= Attestation.BtcVaultKeys.VaultOf(scUID); } catch { }
                 rec.OutpointsJson = JsonConvert.SerializeObject((outpoints ?? Enumerable.Empty<string>()).Select(o => o.Trim().ToLowerInvariant()).ToList());
                 rec.Timestamp = TimeUtil.GetTime();
                 if (rec.Id == 0) rec.FirstSignedAt = rec.Timestamp;
