@@ -126,6 +126,22 @@ namespace VerifiedXCore.Utilities
         /// <summary>A client that leaves redirects unfollowed, for a caller that does not use the factory.</summary>
         public static HttpClient NewClient() => new(NewHandler());
 
+        /// <summary>The connections to Base providers, shared by every client: pooled as the RPC library pooled its own.</summary>
+        private static readonly SocketsHttpHandler BaseProviderConnections = new()
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(5),
+            MaxConnectionsPerServer = 20,
+        };
+
+        /// <summary>
+        /// A client for one Base provider the operator configured (it may be on this machine), with redirects as the RPC
+        /// library's own client had them. An answer longer than <paramref name="maxAnswerBytes"/> fails its call before
+        /// any of it is handed on to be read.
+        /// </summary>
+        public static HttpClient NewBaseProviderClient(long maxAnswerBytes) =>
+            new(BaseProviderConnections, disposeHandler: false) { MaxResponseContentBufferSize = maxAnswerBytes };
+
         /// <summary>A client for a fixed outside service (<see cref="OutsideService"/>), for a caller that does not use the factory.</summary>
         public static HttpClient NewOutsideServiceClient() => new(NewOutsideServiceHandler());
 

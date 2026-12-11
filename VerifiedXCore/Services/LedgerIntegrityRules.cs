@@ -303,12 +303,16 @@ namespace VerifiedXCore.Services
             // Each field on its own: one that cannot be read (a typed object given as a string) left the rest unchecked
             // when the whole switch shared one catch (fifth review, round 28).
             static string? Read(Func<string?> field) { try { return field(); } catch { return null; } }
+            // An object or a list where a text belongs is not plain ASCII from its first line break on, which comes
+            // before it is as long as the Data it was read from: no more of it is written out than that.
+            var fieldChars = tx.Data.Length + 8;
+            string? Text(JToken? field) => VerifiedXCore.Utilities.BoundedJson.TextOf(field, fieldChars);
             var fields = new List<string?>();
             switch (tx.TransactionType)
             {
                 case TransactionType.ADNR:
                     foreach (var key in new[] { "Name", "BTCAddress", "BTCToAddress", "BTCFromAddress" })
-                        fields.Add(Read(() => j[key]?.ToString()));
+                        fields.Add(Read(() => Text(j[key])));
                     break;
                 case TransactionType.VOTE_TOPIC:
                     fields.Add(Read(() => j["Topic"]?.ToObject<TopicTrei>()?.TopicUID));
@@ -317,7 +321,7 @@ namespace VerifiedXCore.Services
                     fields.Add(Read(() => j["Vote"]?.ToObject<Vote>()?.TopicUID));
                     break;
                 case TransactionType.DSTR:
-                    fields.Add(Read(() => j["UniqueId"]?.ToString()));
+                    fields.Add(Read(() => Text(j["UniqueId"])));
                     fields.Add(Read(() => j["DecShop"]?.ToObject<DecShop>()?.UniqueId));
                     fields.Add(Read(() => j["DecShop"]?.ToObject<DecShop>()?.DecShopURL));
                     break;
@@ -331,10 +335,10 @@ namespace VerifiedXCore.Services
                 case TransactionType.TKNZ_WD_ARB: case TransactionType.TKNZ_WD_OWNER:
                     // Token votes and transfers (round 27): a topic id is checked against votes through the collation,
                     // and a transfer's own recipient and sender are looked up through it.
-                    fields.Add(Read(() => j["TopicUID"]?.ToString()));
+                    fields.Add(Read(() => Text(j["TopicUID"])));
                     fields.Add(Read(() => j["TokenVoteTopic"]?.ToObject<TokenVoteTopic>()?.TopicUID));
-                    fields.Add(Read(() => j["ToAddress"]?.ToString()));
-                    fields.Add(Read(() => j["FromAddress"]?.ToString()));
+                    fields.Add(Read(() => Text(j["ToAddress"])));
+                    fields.Add(Read(() => Text(j["FromAddress"])));
                     break;
                 default:
                     return null;
@@ -385,8 +389,12 @@ namespace VerifiedXCore.Services
             try { j = ConsensusData.ParseObjectNoDates(tx.Data, height); } // a date's text length must not follow the time zone
             catch { return null; } // not an object: the type's own rules judge it
             static T? Read<T>(Func<T?> field) where T : class { try { return field(); } catch { return null; } }
-            var function = Read(() => j["Function"]?.ToString());
-            var scUID = Read(() => j["ContractUID"]?.ToString());
+            // An object or a list where a text belongs names no function, contract or address: it is written out no
+            // further than the Data it was read from is long.
+            var fieldChars = tx.Data.Length + 8;
+            string? Text(JToken? field) => VerifiedXCore.Utilities.BoundedJson.TextOf(field, fieldChars);
+            var function = Read(() => Text(j["Function"]));
+            var scUID = Read(() => Text(j["ContractUID"]));
             switch (function)
             {
                 case "TokenVoteTopicCreate()":
@@ -404,13 +412,13 @@ namespace VerifiedXCore.Services
                     return null;
                 }
                 case "TokenTransfer()":
-                    return TokenAccountRoom(Read(() => j["ToAddress"]?.ToString()), scUID);
+                    return TokenAccountRoom(Read(() => Text(j["ToAddress"])), scUID);
                 case "TokenMint()":
-                    return TokenAccountRoom(Read(() => j["FromAddress"]?.ToString()), scUID);
+                    return TokenAccountRoom(Read(() => Text(j["FromAddress"])), scUID);
                 case "TokenBanAddress()":
                 {
                     // A ban was any string, up to the transaction cap, and any number of them (round 33).
-                    var ban = Read(() => j["BanAddress"]?.ToString());
+                    var ban = Read(() => Text(j["BanAddress"]));
                     if ((ban?.Length ?? 0) > MaxBanAddressLength)
                         return $"A banned address is at most {MaxBanAddressLength} characters.";
                     var token = string.IsNullOrEmpty(scUID) ? null : SmartContractStateTrei.GetSmartContractState(scUID);
