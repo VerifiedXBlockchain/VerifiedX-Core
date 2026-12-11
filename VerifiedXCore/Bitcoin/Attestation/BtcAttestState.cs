@@ -182,6 +182,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// can spend: it is the vault's to pay back before any of it is the owner's.
         /// </summary>
         public long ShareOwedSats { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.VaultFiguresHeight"/>: the vBTC of the vault's completed withdrawal requests, in all (what
+        /// the owner's figure adds back, VBTCWithdrawalRequest.GetCompletedWithdrawalAmount), kept as a total instead of read
+        /// from every completed request the vault ever had. Null before the totals are built (and on a vault that has had
+        /// none since: zero). See <see cref="VaultFigures"/>.
+        /// </summary>
+        public decimal? CompletedBtc { get; set; }
         public long LastModifiedHeight { get; set; }
 
         /// <summary>What the vault holds on Bitcoin: unspent coins and coins pinned to a withdrawal not yet confirmed.</summary>

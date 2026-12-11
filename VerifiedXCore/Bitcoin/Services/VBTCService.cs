@@ -314,7 +314,10 @@ namespace VerifiedXCore.Bitcoin.Services
             decimal ledgerBalance = 0M;
             ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scState, ownerAddress);
 
-            ledgerBalance += VBTCWithdrawalRequest.GetCompletedWithdrawalAmount(ownerAddress, scState.SmartContractUID, currentHeight);
+            // From VaultFiguresHeight a watched vault's completed withdrawals are one total kept in state, not every completed
+            // request the vault ever had (read on every owner figure, and so on every retry of every waiting request).
+            ledgerBalance += Attestation.VaultFigures.CompletedBtc(scState.SmartContractUID, currentHeight)
+                             ?? VBTCWithdrawalRequest.GetCompletedWithdrawalAmount(ownerAddress, scState.SmartContractUID, currentHeight);
 
             // Ex-owner correction (tester MTI#9), same activation as the all-requesters add-back above. That add-back makes
             // the owner's figure equal to "deposit minus what every other address holds on the ledger", and it assumes no

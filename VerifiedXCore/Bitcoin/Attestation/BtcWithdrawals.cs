@@ -678,12 +678,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 throw new System.IO.IOException($"Withdrawal {row.Ref} settled by {txid} but its request row is missing.");
             // Completed is what the owner's balance adds back (VBTCWithdrawalRequest.GetCompletedWithdrawalAmount): the
             // Bitcoin has left the vault's coins in this same block, so the two always move together.
+            var wasCompleted = request.IsCompleted && request.Status == VBTCWithdrawalStatus.Completed;
             request.Status = VBTCWithdrawalStatus.Completed;
             request.IsCompleted = true;
             request.BTCTxHash = txid;
             request.CompletionTxHash = report?.Hash;
             request.CompletionTimestamp = report?.Timestamp;
             VBTCWithdrawalRequest.Save(request, true);
+            if (!wasCompleted) VaultFigures.AddCompleted(row.SmartContractUID, request.Amount, db);
             VBTCWithdrawalRequest.SaveCompletionRecord(request.TransactionHash, request.SmartContractUID, report?.Hash, report?.Timestamp); // the report is its completion
             NoteOnLocalRecord(request, completed: true);
             SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} completed by Bitcoin transaction {txid} (reported in {report?.Hash}).", "BtcWithdrawals.Settle()");

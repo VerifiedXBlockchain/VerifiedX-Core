@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using NBitcoin;
 using VerifiedXCore.Bitcoin.Attestation;
 using Xunit;
+using BtcTx = NBitcoin.Transaction;
 
 namespace VerifiedXCore.Tests
 {
@@ -65,6 +66,67 @@ namespace VerifiedXCore.Tests
                 Globals.VreeActivationHeight = priorVree;
                 Globals.VaultShortfallSharedFromStartHeight = priorShortfall;
             }
+        }
+
+        private static decimal CompletedFromRows(string vault) =>
+            VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetCompletedWithdrawalRows(vault, long.MaxValue).Sum(x => x.Amount);
+
+        /// <summary>
+        /// From the height a watched vault's completed withdrawals are one total: built at the height's block from the
+        /// completed requests, moved when Bitcoin shows a withdrawal paid and when a rewind opens it again, and equal at
+        /// every step to reading the completed requests. The owner's figure reads the total, not every completed request.
+        /// </summary>
+        [Fact]
+        public async Task AWatchedVaultsCompletedWithdrawals_AreOneTotal_FromTheHeight()
+        {
+            var prior = Globals.VaultFiguresHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                _paidVault = vault.Script;
+                await Deposit(vault.Script, 1_000_000);
+                await Deposit(vault.Script, 1_000_000);
+
+                // Paid before the height: read from the rows.
+                var first = await Mine(Request(vault.Uid, 0.001M, Minter, feeRate: 1));
+                await SignAndConfirm(WithdrawalRow(first, vault.Uid).Pins[0]);
+                Assert.Equal(VaultWithdrawalState.Settled, WithdrawalRow(first, vault.Uid).State);
+                Assert.Null(VaultFigures.CompletedBtc(vault.Uid, Tip + 1));
+
+                // The height: built from the requests at its block's start.
+                Globals.VaultFiguresHeight = Tip + 1;
+                await Mine(Transfer(vault.Uid, 0.0001M));
+                Assert.True(VaultFigures.Built());
+                Assert.Equal(CompletedFromRows(vault.Uid), VaultFigures.CompletedBtc(vault.Uid, Tip + 1));
+                Assert.Equal(0.001M, VaultFigures.CompletedBtc(vault.Uid, Tip + 1));
+
+                // Paid after it: the total moves with the request.
+                var second = await Mine(Request(vault.Uid, 0.002M, Minter, feeRate: 1));
+                var settledAt = _btc.Mine(BtcTx.Parse(WithdrawalRow(second, vault.Uid).Pins[0].TxHex, Network.Main));
+                await Report(settledAt);
+                Assert.Equal(VaultWithdrawalState.Settled, WithdrawalRow(second, vault.Uid).State);
+                Assert.Equal(CompletedFromRows(vault.Uid), VaultFigures.CompletedBtc(vault.Uid, Tip + 1));
+                Assert.Equal(0.003M, VaultFigures.CompletedBtc(vault.Uid, Tip + 1));
+
+                // Bitcoin drops the block that paid it: the request is open again, and the total with it.
+                await Reorganise(settledAt - 1);
+                Assert.Equal(VaultWithdrawalState.Pinned, WithdrawalRow(second, vault.Uid).State);
+                Assert.Equal(CompletedFromRows(vault.Uid), VaultFigures.CompletedBtc(vault.Uid, Tip + 1));
+                Assert.Equal(0.001M, VaultFigures.CompletedBtc(vault.Uid, Tip + 1));
+
+                // Five thousand completed requests more: the owner's figure reads the total, not them.
+                var requests = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetVBTCWithdrawalRequestDb()!;
+                var template = requests.FindAll().First(x => x.TransactionHash == first.Hash);
+                requests.InsertBulk(Enumerable.Range(0, 5_000).Select(i => { var c = requests.FindById(template.Id); c.Id = 0; c.TransactionHash = $"{i:x64}"; return c; }));
+                var state = VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractState(vault.Uid)!;
+                long Allocated(System.Action read) { var b = System.GC.GetTotalAllocatedBytes(true); read(); return System.GC.GetTotalAllocatedBytes(true) - b; }
+                Allocated(() => VerifiedXCore.Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(state, Minter.Address, Tip + 1));
+                var withTotal = Allocated(() => VerifiedXCore.Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(state, Minter.Address, Tip + 1));
+                var oneRead = Allocated(() => CompletedFromRows(vault.Uid));
+                Assert.True(withTotal * 10 < oneRead, $"the owner's figure allocated {withTotal:N0} bytes; one read of the completed requests allocates {oneRead:N0}");
+            }
+            finally { Globals.VaultFiguresHeight = prior; }
         }
     }
 }

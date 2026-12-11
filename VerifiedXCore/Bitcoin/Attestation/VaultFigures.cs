@@ -53,7 +53,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var sats = g.Sum(Credit);
                 if (sats != 0) credits.Insert(new BlockCreditRow { BitcoinHeight = g.Key, Sats = sats, LastModifiedHeight = stamp });
             }
+            // A watched vault's completed withdrawals, in all, as the owner's figure adds them back. Every vault that has
+            // ever paid one has coins, and so a totals row.
+            var totals = d.GetCollection<VaultDepositTotalRow>(BtcAttestStore.Totals);
+            foreach (var total in totals.FindAll().ToList())
+            {
+                if (!BtcAttestBalance.IsAttestedVault(total.SmartContractUID, d)) continue;
+                total.CompletedBtc = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetCompletedWithdrawalRows(total.SmartContractUID, long.MaxValue).Sum(x => x.Amount);
+                total.LastModifiedHeight = stamp;
+                totals.Upsert(total);
+            }
             credits.Insert(new BlockCreditRow { BitcoinHeight = BuiltMarker, LastModifiedHeight = stamp });
+        }
+
+        /// <summary>
+        /// A watched vault's completed withdrawals, in all, once built and from the height where the owner's figure adds every
+        /// requester's back (Globals.V2WithdrawalOwnerAddBackFixHeight); null otherwise (read from the rows).
+        /// </summary>
+        public static decimal? CompletedBtc(string? scUID, long height, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(scUID) || height < Globals.V2WithdrawalOwnerAddBackFixHeight || !Built(db) || !BtcAttestBalance.IsAttestedVault(scUID, db))
+                return null;
+            return BtcAttestStore.Total(scUID, db).CompletedBtc ?? 0M;
+        }
+
+        /// <summary>
+        /// A watched vault's withdrawal request became Completed (<paramref name="btc"/> above 0) or stopped being Completed
+        /// (below 0): the total moves with it. Called where a watched vault's request is completed and where a Bitcoin rewind
+        /// opens it again, the only two places (a watched vault takes no completion transaction).
+        /// </summary>
+        internal static void AddCompleted(string scUID, decimal btc, LiteDatabase? db = null)
+        {
+            var d = db ?? BtcAttestStore.Db;
+            if (btc == 0M || !Built(d)) return;
+            var total = BtcAttestStore.Total(scUID, d);
+            total.CompletedBtc = (total.CompletedBtc ?? 0M) + btc;
+            total.LastModifiedHeight = StateWriteContext.StampHeight;
+            d.GetCollection<VaultDepositTotalRow>(BtcAttestStore.Totals).Upsert(total);
         }
 
         /// <summary>What a coin adds to its Bitcoin block's credits (<see cref="BtcDepositMaturity.BlockCreditSats"/>): its value, unless the vault made it or it was orphaned.</summary>
