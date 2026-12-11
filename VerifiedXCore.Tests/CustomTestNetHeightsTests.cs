@@ -541,7 +541,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The seats and the rules built on them are released on Marigold only: each height is unset on mainnet and on the
-        /// live testnet, and Marigold's is its trust-model height, as a node sets them at start.
+        /// live testnet, and Marigold's is its trust-model height (its burn height for the burns and the key-share hold), as a node
+        /// sets them at start.
         /// </summary>
         [Theory]
         [MemberData(nameof(SeatGates))]
@@ -558,7 +559,23 @@ namespace VerifiedXCore.Tests
 
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.True(Globals.IsCustomTestNet);
-            Assert.Equal(Globals.CustomTestNetTrustModelRulesHeight, Gate(gate));
+            var burns = new[] { nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.KeyShareHoldHeight) };
+            Assert.Equal(burns.Contains(gate) ? Globals.CustomTestNetSlashBurnRulesHeight : Globals.CustomTestNetTrustModelRulesHeight, Gate(gate));
+        }
+
+        /// <summary>
+        /// Marigold seats its first P from the bonds funded by its own anchor, a block already mined, and not from the live
+        /// testnet's 0: with that, no bond qualified and the first P was empty.
+        /// </summary>
+        [Fact]
+        public void Marigold_SeatsItsFirstP_FromItsOwnAnchor()
+        {
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(Globals.SeatAnchorTestnetHeight, Globals.SeatAnchorHeight);
+
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetSeatAnchorHeight, Globals.SeatAnchorHeight);
+            Assert.InRange(Globals.SeatAnchorHeight, 1, Globals.SeatPopulationHeight - 1);
         }
 
         /// <summary>

@@ -328,6 +328,23 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetTrustModelRulesHeight = 107_500;
         /// <summary>
+        /// Marigold's height for the burns (Globals.SlashBurnHeight, ElectionSlashBurnHeight, FinalitySlashBurnHeight): a day
+        /// (7,200 blocks) after its trust-model height, so the rules run a day before anything is burned. The key-share hold
+        /// starts no earlier than the burn (ApplyNetworkHeights), so it is here too.
+        /// </summary>
+        public const long CustomTestNetSlashBurnRulesHeight = CustomTestNetTrustModelRulesHeight + 7_200;
+        /// <summary>
+        /// The major version of the release that sets Marigold's trust-model heights (Globals.SlashableMessageV2MajorVer):
+        /// from its V2 height a peer must run it, and below it the previous major is still a peer.
+        /// </summary>
+        public const int CustomTestNetSlashableMessageV2MajorVer = 11;
+        /// <summary>
+        /// Marigold's seat anchor (Globals.SeatAnchorHeight): its tip on the day the trust-model heights were released, a block
+        /// already mined. Without it Marigold took the live testnet's 0, no bond was funded by it, and the first P was empty:
+        /// the first drawn term would have lapsed with no seats to elect its successor.
+        /// </summary>
+        public const long CustomTestNetSeatAnchorHeight = 106_536;
+        /// <summary>
         /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
         /// it). Set to Marigold's trust-model height.
         /// </summary>
@@ -338,12 +355,12 @@ namespace VerifiedXCore
         public const long CustomTestNetEvidenceRecordHeight = CustomTestNetTrustModelRulesHeight;
         public const long CustomTestNetBaseBridgeV6Height = CustomTestNetTrustModelRulesHeight;
         /// <summary>
-        /// Marigold's slashing heights (Globals.ReleaseProofHeight, SlashBurnHeight, ElectionSlashBurnHeight): its trust-model
-        /// height.
+        /// Marigold's slashing heights (Globals.ReleaseProofHeight, SlashBurnHeight, ElectionSlashBurnHeight): the release proof
+        /// at its trust-model height, the burns at its burn height.
         /// </summary>
         public const long CustomTestNetReleaseProofHeight = CustomTestNetTrustModelRulesHeight;
-        public const long CustomTestNetSlashBurnHeight = CustomTestNetTrustModelRulesHeight;
-        public const long CustomTestNetElectionSlashBurnHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetSlashBurnHeight = CustomTestNetSlashBurnRulesHeight;
+        public const long CustomTestNetElectionSlashBurnHeight = CustomTestNetSlashBurnRulesHeight;
         /// <summary>
         /// Marigold's corrections (Globals.SlashCorrections), for the drill: pinned in the release that runs it, above its
         /// SlashBurnHeight. Empty. Set only here (and by the tests).
@@ -359,20 +376,20 @@ namespace VerifiedXCore
         public static IReadOnlyList<Services.SlashResume> CustomTestNetSlashResumes { get; internal set; } = Array.Empty<Services.SlashResume>();
         /// <summary>
         /// Marigold's heights for drawn committees and finality (Globals.DrawnCommitteeHeight, FinalityVoteHeight,
-        /// FinalityEnforceHeight, FinalitySlashBurnHeight): its trust-model height.
+        /// FinalityEnforceHeight, FinalitySlashBurnHeight): its trust-model height, the finality burn at its burn height.
         /// </summary>
         public const long CustomTestNetDrawnCommitteeHeight = CustomTestNetTrustModelRulesHeight;
         public const long CustomTestNetFinalityVoteHeight = CustomTestNetTrustModelRulesHeight;
         public const long CustomTestNetFinalityEnforceHeight = CustomTestNetTrustModelRulesHeight;
-        public const long CustomTestNetFinalitySlashBurnHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetFinalitySlashBurnHeight = CustomTestNetSlashBurnRulesHeight;
         /// <summary>Marigold's height for the response to a key a departed holder still has a share of (Globals.UnsweptResponseHeight): its trust-model height.</summary>
         public const long CustomTestNetUnsweptResponseHeight = CustomTestNetTrustModelRulesHeight;
         /// <summary>Marigold's height for the stagger moving on past a stuck pick (Globals.StaggerMoveOnHeight): its trust-model height.</summary>
         public const long CustomTestNetStaggerMoveOnHeight = CustomTestNetTrustModelRulesHeight;
         /// <summary>Marigold's height for a leaving seat migrating first (Globals.MigrateFirstHeight): its trust-model height.</summary>
         public const long CustomTestNetMigrateFirstHeight = CustomTestNetTrustModelRulesHeight;
-        /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): its trust-model height.</summary>
-        public const long CustomTestNetKeyShareHoldHeight = CustomTestNetTrustModelRulesHeight;
+        /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): its burn height, as the hold starts no earlier than the burn.</summary>
+        public const long CustomTestNetKeyShareHoldHeight = CustomTestNetSlashBurnRulesHeight;
         /// <summary>
         /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
         /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
@@ -508,10 +525,12 @@ namespace VerifiedXCore
             Globals.BaseCasterCatchUpHeight = CustomTestNetBaseCasterCatchUpHeight;
             Globals.MembershipChainHeight = CustomTestNetMembershipChainHeight;
             Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;
+            Globals.SeatAnchorHeight = CustomTestNetSeatAnchorHeight;
             Globals.SeatPopulationHeight = CustomTestNetSeatPopulationHeight;
             Globals.SeatRolesHeight = CustomTestNetSeatRolesHeight;
             Globals.CeremonyStartSignedHeight = CustomTestNetCeremonyStartSignedHeight;
             Globals.SlashableMessageV2Height = CustomTestNetSlashableMessageV2Height;
+            Globals.SlashableMessageV2MajorVer = CustomTestNetSlashableMessageV2MajorVer;
             Globals.EvidenceRecordHeight = CustomTestNetEvidenceRecordHeight;
             Globals.ReleaseProofHeight = CustomTestNetReleaseProofHeight;
             Globals.SlashBurnHeight = CustomTestNetSlashBurnHeight;
