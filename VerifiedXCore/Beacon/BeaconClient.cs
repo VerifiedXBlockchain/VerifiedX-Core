@@ -396,20 +396,6 @@ namespace VerifiedXCore.Beacon
         /// </summary>
         internal static long MinFreeDiskBytes = 1024L * 1024 * 1024;
 
-        /// <summary>
-        /// How many more bytes of assets the node stores beside <paramref name="contractFolder"/>'s: what the asset folder's
-        /// bound (<see cref="MaxStoredAssetBytes"/>) and the disk's free space (<see cref="MinFreeDiskBytes"/>) leave.
-        /// </summary>
-        internal static long AssetStorageRoom(string contractFolder)
-        {
-            var assetsFolder = Path.GetDirectoryName(contractFolder.TrimEnd(Path.DirectorySeparatorChar))!;
-            long stored = 0;
-            var everyFile = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
-            foreach (var file in new DirectoryInfo(assetsFolder).EnumerateFiles("*", everyFile))
-                stored += file.Length;
-            var free = new DriveInfo(assetsFolder).AvailableFreeSpace;
-            return Math.Min(MaxStoredAssetBytes - stored, free - MinFreeDiskBytes);
-        }
 
         public static async Task<BeaconResponse> Receive_New(string fileName, string TargetIP, int Port, string scUID)
         {
@@ -442,9 +428,10 @@ namespace VerifiedXCore.Beacon
                         SCLogUtility.Log($"{noRoom}: {fileName} of {scUID} was not downloaded.", "BeaconClient.Receive_New()");
                         return new BeaconResponse { Status = -1, Description = noRoom };
                     }
-                    // Nothing is asked of the beacon when the node keeps no more assets.
-                    var room = AssetStorageRoom(Path.GetDirectoryName(saveArea)!);
-                    if (room <= 0)
+                    // Every byte written is taken first from the count all downloads share (AssetStorage); nothing is
+                    // asked of the beacon when the node keeps no more assets.
+                    using var storage = new AssetStorage.Reservation(Path.GetDirectoryName(Path.GetDirectoryName(saveArea)!)!);
+                    if (!storage.AnyRoom())
                         return NoRoom();
 
                     string url = $"http://{serverIpAddress}:{serverPort}/download/{scUID}/{fileName}";
@@ -465,7 +452,7 @@ namespace VerifiedXCore.Beacon
                     const string tooLong = "The asset is longer than this node downloads";
                     if (response.Content.Headers.ContentLength > MaxAssetBytes)
                         return new BeaconResponse { Status = -1, Description = tooLong };
-                    if (response.Content.Headers.ContentLength > room)
+                    if (response.Content.Headers.ContentLength is long announced && !storage.TryTake(announced))
                         return NoRoom();
 
                     // The start of the file says what it is, whatever its name: an image of a kind that is not kept is never written.
@@ -480,7 +467,7 @@ namespace VerifiedXCore.Beacon
                     }
                     if (ImageKindRefusal(head.AsSpan(0, read)) is { } refusal)
                         return new BeaconResponse { Status = -1, Description = refusal };
-                    if (read > room)
+                    if (!storage.Cover(read))
                         return NoRoom();
 
                     // Written beside its place under a name of this download's own and moved there whole: a download that
@@ -504,13 +491,14 @@ namespace VerifiedXCore.Beacon
                                 written += n;
                                 if (written > MaxAssetBytes)
                                     return new BeaconResponse { Status = -1, Description = tooLong };
-                                if (written > room)
+                                if (!storage.Cover(written))
                                     return NoRoom();
                                 await fileStream.WriteAsync(buffer.AsMemory(0, n), deadline.Token);
                             }
                         }
                         File.Move(partial, saveArea, overwrite: true);
                         created = false;
+                        storage.Keep(new FileInfo(saveArea).Length);
                     }
                     finally
                     {

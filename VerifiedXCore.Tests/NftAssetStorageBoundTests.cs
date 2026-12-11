@@ -27,6 +27,7 @@ namespace VerifiedXCore.Tests
         private readonly HttpClient _priorClient = BeaconClient.AssetDownloadClient;
         private readonly long _priorMaxStored = BeaconClient.MaxStoredAssetBytes;
         private readonly long _priorMinFree = BeaconClient.MinFreeDiskBytes;
+        private readonly TimeSpan _priorRecountEvery = AssetStorage.RecountEvery;
         private readonly Beacon _beacon = new();
 
         /// <summary>Stands in for the beacon: answers with a body of the asked length and counts requests and bytes read.</summary>
@@ -34,6 +35,7 @@ namespace VerifiedXCore.Tests
         {
             public long Length = 3;
             public bool Announced = true;
+            public bool Slow;           // each read waits a moment, so downloads running at once interleave
             public int Requests;
             public long Served;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -58,13 +60,14 @@ namespace VerifiedXCore.Tests
                 private readonly Body _body;
                 private long _at;
                 public Reader(Body body) => _body = body;
-                public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
                 {
+                    if (_body._beacon.Slow) await Task.Delay(1, cancellationToken);
                     var n = (int)Math.Min(buffer.Length, _body._length - _at);
                     buffer.Span.Slice(0, n).Fill((byte)'a');
                     _at += n;
-                    _body._beacon.Served += n;
-                    return ValueTask.FromResult(n);
+                    Interlocked.Add(ref _body._beacon.Served, n);
+                    return n;
                 }
                 public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
                 public override bool CanRead => true;
@@ -85,6 +88,7 @@ namespace VerifiedXCore.Tests
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
             BeaconClient.AssetDownloadClient = new HttpClient(_beacon);
+            AssetStorage.ForgetCount();
         }
 
         public void Dispose()
@@ -92,6 +96,8 @@ namespace VerifiedXCore.Tests
             BeaconClient.AssetDownloadClient = _priorClient;
             BeaconClient.MaxStoredAssetBytes = _priorMaxStored;
             BeaconClient.MinFreeDiskBytes = _priorMinFree;
+            AssetStorage.RecountEvery = _priorRecountEvery;
+            AssetStorage.ForgetCount();
             Globals.CustomPath = _priorCustomPath;
             RemoveContractFolders();
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -229,6 +235,59 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(1, answer.Status);
             Assert.Equal(2 * MiB, new FileInfo(path).Length);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task DownloadsRunningAtOnce_TogetherKeepNoMoreThanTheBound(bool announced)
+        {
+            BeaconClient.MinFreeDiskBytes = 0;
+            // Room for three and a half assets of 4 MiB; eight are downloaded at once, each read interleaved with the others.
+            BeaconClient.MaxStoredAssetBytes = StoredNow() + 14 * MiB;
+            _beacon.Length = 4 * MiB;
+            _beacon.Announced = announced;
+            _beacon.Slow = true;
+
+            var contracts = Enumerable.Range(0, 8).Select(_ => Contract()).ToList();
+            var answers = await Task.WhenAll(contracts.Select(c => BeaconClient.Receive_New("art.png", "203.0.113.9", 13338, c)));
+            var paths = contracts.Select(c => NFTAssetFileUtility.CreateNFTAssetPath("art.png", c)).ToList();
+
+            var saved = paths.Where(File.Exists).ToList();
+            Assert.InRange(saved.Count, 1, 3);
+            Assert.All(saved, p => Assert.Equal(4 * MiB, new FileInfo(p).Length));
+            Assert.Equal(saved.Count, answers.Count(a => a.Status == 1));
+            for (var i = 0; i < paths.Count; i++)
+                if (answers[i].Status != 1)
+                    AssertRefusedForRoom(answers[i], paths[i]);
+
+            // What the refused downloads took is given back: the room left after the saved ones is still there.
+            _beacon.Slow = false;
+            var left = 14 * MiB - saved.Count * 4 * MiB;
+            var (answer, path) = await Download(left - MiB);
+            Assert.Equal(1, answer.Status);
+            Assert.True(File.Exists(path));
+        }
+
+        [Fact]
+        public async Task TheFolderIsCountedOnce_AndAgainAfterAWhile_SoFilesWrittenOtherwiseAreCountedToo()
+        {
+            BeaconClient.MinFreeDiskBytes = 0;
+            BeaconClient.MaxStoredAssetBytes = StoredNow() + 8 * MiB;
+
+            Assert.Equal(1, (await Download(2 * MiB)).Answer.Status);
+
+            // A file the download path did not write (a thumbnail, a shop's file) appears in the folder.
+            var other = NFTAssetFileUtility.CreateNFTAssetPath("thumb.jpg", Contract());
+            File.WriteAllBytes(other, new byte[5 * MiB]);
+
+            // The next download is judged on the count already taken, not a new walk of the folder: 2 + 2 of 8 MiB.
+            Assert.Equal(1, (await Download(2 * MiB)).Answer.Status);
+
+            // Once the count is due again the file is in it: 2 + 5 + 2 + 2 is past 8 MiB.
+            AssetStorage.RecountEvery = TimeSpan.Zero;
+            var (answer, path) = await Download(2 * MiB);
+            AssertRefusedForRoom(answer, path);
         }
 
         [Theory]
