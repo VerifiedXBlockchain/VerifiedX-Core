@@ -1297,6 +1297,31 @@ namespace VerifiedXCore
         public const long SlashBurnTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height evidence ejects at most max(2, floor(N / 10)) addresses in any window of
+        /// <see cref="SigningRecordBlocks"/> blocks, N the seats in force at the block (Services.SlashingEvidence.EjectionCap).
+        /// The offence past the cap is recorded, burns nothing and is held (its signer's bond frozen, its stake locked past any
+        /// exit), and from it burning pauses on the whole chain: every later offence is recorded and held, until a release
+        /// resumes it at a block of <see cref="SlashResumes"/>, from which the window's count starts again.
+        /// No burn height is ever below it (<see cref="SlashBurnHeight"/>, <see cref="ElectionSlashBurnHeight"/>,
+        /// <see cref="FinalitySlashBurnHeight"/>), so nothing burns without the cap.
+        /// </summary>
+        public static long SlashEjectionCapHeight = long.MaxValue;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
+        public const long SlashEjectionCapTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// The resumes in force (Services.SlashResumes): at each one's block burning resumes, and the held offences it lists
+        /// burn there, once. Set from <see cref="SlashResumesMainnet"/>, <see cref="SlashResumesTestnet"/> or the custom
+        /// testnet's list (GlobalsNetworkHeights) when the heights are applied, and checked there: a list a node cannot apply
+        /// stops it. A consensus value, never read from node configuration.
+        /// </summary>
+        public static IReadOnlyList<Services.SlashResume> SlashResumes = Array.Empty<Services.SlashResume>();
+        /// <summary>Mainnet's resumes, pinned in the release after review of a pause. Empty.</summary>
+        public static readonly IReadOnlyList<Services.SlashResume> SlashResumesMainnet = Array.Empty<Services.SlashResume>();
+        /// <summary>The live testnet's resumes, pinned in the release. Empty.</summary>
+        public static readonly IReadOnlyList<Services.SlashResume> SlashResumesTestnet = Array.Empty<Services.SlashResume>();
+
+        /// <summary>
         /// From this height recorded evidence of a conflicting emergency election record burns and ejects as well. Never
         /// before <see cref="SlashBurnHeight"/>.
         /// </summary>

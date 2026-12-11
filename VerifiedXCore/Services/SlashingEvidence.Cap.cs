@@ -1,0 +1,343 @@
+using LiteDB;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>One held offence a resume burns: the evidence row <paramref name="OffenceKey"/> recorded against <paramref name="Address"/>.</summary>
+    public sealed record SlashHeldBurn(string Address, string OffenceKey);
+
+    /// <summary>
+    /// One resume of burning after a pause (Globals.SlashEjectionCapHeight): from block <paramref name="Height"/> burning is no
+    /// longer paused, and each offence of <paramref name="HeldBurns"/> that was held burns there, once, in list order. Pinned
+    /// in the release after review of the pause, never read from node configuration: with no held burns when the pause came
+    /// from a bug (its burns are given back by Globals.SlashCorrections), or with the held offenders that burn when it is
+    /// activated.
+    /// </summary>
+    public sealed record SlashResume(long Height, IReadOnlyList<SlashHeldBurn> HeldBurns);
+
+    /// <summary>The pinned resume list (Globals.SlashResumes): empty on every network. Applied by SlashingEvidence.ApplyResumes.</summary>
+    public static class SlashResumes
+    {
+        /// <summary>The slashing digest entry's source for the hold of <paramref name="offenceKey"/>.</summary>
+        public static string HeldSourceOf(string offenceKey) => $"{SlashDigest.HeldKind}|{offenceKey}";
+
+        /// <summary>The slashing digest entry's source for the resume's burn of <paramref name="offenceKey"/>.</summary>
+        public static string HeldBurnSourceOf(string offenceKey) => $"{SlashDigest.HeldBurnKind}|{offenceKey}";
+
+        /// <summary>The slashing digest entry's source for the resume at <paramref name="height"/>.</summary>
+        public static string ResumeSourceOf(long height) => $"{SlashDigest.ResumeKind}|{height.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+
+        /// <summary>The resume pinned at <paramref name="height"/>, or null.</summary>
+        public static SlashResume? At(long height) => Globals.SlashResumes.FirstOrDefault(r => r.Height == height);
+
+        /// <summary>The last resume at or below <paramref name="height"/> (it applies at its block's start), or null.</summary>
+        public static long? LastAtOrBelow(long height)
+        {
+            long? last = null;
+            foreach (var r in Globals.SlashResumes)
+                if (r.Height <= height && (last == null || r.Height > last)) last = r.Height;
+            return last;
+        }
+
+        /// <summary>
+        /// Refuses a list a node cannot apply as every other node does (run where the heights are applied, so a node with one
+        /// does not start, as with SlashCorrections): each resume at a block above <paramref name="burnHeight"/> (nothing is held
+        /// at or below it), the blocks rising strictly; each held burn names an address and one of its offences, every part of
+        /// the key well formed (SlashCorrections.OffenceKeyRefusal); no offence listed twice in the whole list, and no address
+        /// twice in one resume (its one slash is made once).
+        /// </summary>
+        public static void Validate(IReadOnlyList<SlashResume>? list, long burnHeight)
+        {
+            if (list == null || list.Count == 0) return;
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            long previous = 0;
+            foreach (var resume in list)
+            {
+                if (resume == null || resume.HeldBurns == null)
+                    throw new FormatException("SlashResumes: an entry names no block or no list of held burns.");
+                if (burnHeight == long.MaxValue || resume.Height <= burnHeight)
+                    throw new FormatException($"SlashResumes: the resume at block {resume.Height} is not above the burn height ({burnHeight}).");
+                if (resume.Height <= previous)
+                    throw new FormatException($"SlashResumes: the resume at block {resume.Height} comes after one at block {previous}.");
+                var addresses = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var held in resume.HeldBurns)
+                {
+                    if (held == null || string.IsNullOrWhiteSpace(held.Address) || string.IsNullOrWhiteSpace(held.OffenceKey))
+                        throw new FormatException($"SlashResumes: a held burn of the resume at block {resume.Height} names no address or no offence.");
+                    if (SlashCorrections.OffenceKeyRefusal(held.Address, held.OffenceKey) is { } malformed)
+                        throw new FormatException($"SlashResumes: '{held.OffenceKey}' is not an offence of {held.Address}: {malformed}.");
+                    if (!keys.Add(held.OffenceKey))
+                        throw new FormatException($"SlashResumes: {held.OffenceKey} is listed twice.");
+                    if (!addresses.Add(held.Address))
+                        throw new FormatException($"SlashResumes: {held.Address} is listed twice in the resume at block {resume.Height}.");
+                }
+                previous = resume.Height;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The ejection cap (Globals.SlashEjectionCapHeight; slashing design, SL-CAP): one bug in shared signing code could make
+    /// many honest seats sign two messages at once, and every valid offence would then burn. From the cap height, in any
+    /// window of Globals.SigningRecordBlocks blocks at most <see cref="EjectionCap"/> addresses are ejected. The offence that
+    /// would go past it is recorded, burns nothing and ejects nobody (the row is held), and from it burning pauses on the
+    /// whole chain: every later offence that would burn is recorded and held too. Only a release resumes burning, at a
+    /// block it pins (Globals.SlashResumes): with a correction (Globals.SlashCorrections) when the cause was a bug, or with
+    /// the held offenders that burn at that block. Until then a held offender's bond is frozen (<see cref="HeldFreezes"/>):
+    /// its stake stays locked past its exit's wait. A resume counts the window again from its block. The pause and the freeze
+    /// are read from the evidence rows and the pinned list alone, so they are state: a rollback, a restore and a rebuild take
+    /// them with the rows.
+    /// </summary>
+    public static partial class SlashingEvidence
+    {
+        /// <summary>Whether a block at <paramref name="height"/> applies the ejection cap.</summary>
+        public static bool CapActive(long height) => height >= Globals.SlashEjectionCapHeight;
+
+        /// <summary>
+        /// The most ejections in any window of <see cref="WindowBlocks"/> blocks with <paramref name="seats"/> seats in force:
+        /// max(2, floor(seats / 10)). 10% because the key rules assume at most 10% of the seats faulty, and ceremonies stop
+        /// below 90% of the reference; at least 2 because losing 2 of 5 casters keeps a quorum of 3.
+        /// </summary>
+        public static int EjectionCap(int seats) => Math.Max(2, Math.Max(0, seats) / 10);
+
+        /// <summary>The seats in force for a block at <paramref name="height"/> (ValidatorSeats.SetInForceAt: as its parent left them); 0 before the first set.</summary>
+        public static int SeatsInForce(long height, LiteDatabase? db = null) => ValidatorSeats.SetInForceAt(height, db)?.Members.Count ?? 0;
+
+        /// <summary>The block a burn of <paramref name="row"/> slashed at: the resume's block for a held offence burned by one, else the block that recorded it.</summary>
+        internal static long BurnHeightOf(ValidatorEvidenceRow row) => row.HeldBurnedAtHeight ?? row.RecordedAtHeight;
+
+        /// <summary>
+        /// Whether burning is paused for a block at <paramref name="height"/>: a held row was recorded at or after the last
+        /// resume at or below the height (a resume applies at its block's start, before the block's evidence), by a block
+        /// below the height (<paramref name="sameBlock"/> false: as the block's parent left the table) or at it so far (true).
+        /// Reads the evidence rows and the pinned list only.
+        /// </summary>
+        public static bool BurnPaused(long height, LiteDatabase? db = null, bool sameBlock = false) => PausedSince(height, db, sameBlock) != null;
+
+        /// <summary>The block of the held row that paused burning for a block at <paramref name="height"/> (<see cref="BurnPaused"/>), or null.</summary>
+        internal static long? PausedSince(long height, LiteDatabase? db, bool sameBlock)
+        {
+            if (db == null && Db == null) return null;
+            var from = SlashResumes.LastAtOrBelow(height) ?? long.MinValue;
+            return Rows(db).Find(x => x.Held == true)
+                .Where(r => r.RecordedAtHeight >= from && (sameBlock ? r.RecordedAtHeight <= height : r.RecordedAtHeight < height))
+                .Select(r => (long?)r.RecordedAtHeight).Min();
+        }
+
+        /// <summary>
+        /// The addresses evidence ejected in the window of <see cref="WindowBlocks"/> blocks ending at <paramref name="height"/>,
+        /// from the last resume at or below it (a resume starts the count again): rows recorded there that burned when recorded
+        /// (their kind's burn height reached, not held), whose burn no correction has given back. A held offence a resume
+        /// burned is a release's decision, not counted. <paramref name="sameBlock"/> as for <see cref="BurnPaused"/>.
+        /// </summary>
+        public static int EjectionsInWindow(long height, LiteDatabase? db = null, bool sameBlock = true)
+        {
+            if (db == null && Db == null) return 0;
+            var from = Math.Max(height - WindowBlocks + 1, SlashResumes.LastAtOrBelow(height) ?? long.MinValue);
+            var to = sameBlock ? height : height - 1;
+            return Rows(db).Find(x => x.RecordedAtHeight >= from && x.RecordedAtHeight <= to)
+                .Count(r => r.Held != true && Burns(r.Kind, r.MessageHeight) && !(r.CorrectedAtHeight is long c && c <= to));
+        }
+
+        /// <summary>
+        /// Why an offence that would burn in a block at <paramref name="height"/> is held instead, as the block has left the
+        /// table so far, or null when it burns: burning is paused, or the window's ejections already reach the cap for the
+        /// seats in force. Below the cap height nothing is held.
+        /// </summary>
+        internal static string? HoldReason(long height, LiteDatabase d)
+        {
+            if (!CapActive(height)) return null;
+            if (PausedSince(height, d, sameBlock: true) is long since) return $"burning is paused since block {since}";
+            var seats = SeatsInForce(height, d);
+            var cap = EjectionCap(seats);
+            var ejected = EjectionsInWindow(height, d, sameBlock: true);
+            return ejected >= cap ? $"{ejected} ejections in the {WindowBlocks} blocks to block {height} reach the cap of {cap} for {seats} seats; burning pauses" : null;
+        }
+
+        /// <summary>
+        /// Whether an offence of <paramref name="kind"/> by a message at <paramref name="messageHeight"/> may burn in a block at
+        /// <paramref name="height"/>: its kind's burn height reached, and burning not paused there (<see cref="BurnPaused"/>,
+        /// read as the table stands for <paramref name="sameBlock"/>). An offence held past the cap in a block not yet paused
+        /// reads as one that may burn: never fewer than burn.
+        /// </summary>
+        internal static bool MayBurn(string kind, long messageHeight, long height, LiteDatabase? db, bool sameBlock) =>
+            Burns(kind, messageHeight) && !(CapActive(height) && BurnPaused(height, db, sameBlock));
+
+        /// <summary>
+        /// Whether <paramref name="signer"/> has a held row of the pause in force for a block at <paramref name="height"/>:
+        /// recorded at or after the last resume at or below the height, by a block below it (<paramref name="sameBlock"/>
+        /// false) or at it so far (true). While burning is paused a signer's first held row of the pause is always taken; the
+        /// per-signer cap of rows that burn nothing (<see cref="MaxRowsPerSigner"/>) bounds it only once it has one, so rows
+        /// recorded before the burn height never shield an offence from the pause's list.
+        /// </summary>
+        internal static bool HeldInPause(string signer, long height, LiteDatabase? db, bool sameBlock)
+        {
+            var from = SlashResumes.LastAtOrBelow(height) ?? long.MinValue;
+            return RowsFor(signer, db).Any(r => r.Held == true && r.RecordedAtHeight >= from && (sameBlock ? r.RecordedAtHeight <= height : r.RecordedAtHeight < height));
+        }
+
+        /// <summary>
+        /// Whether a held offence freezes <paramref name="bond"/> for a block at <paramref name="height"/>: a held row of its
+        /// address, recorded by a block below the height and at or after the last resume at or below it, not burned by a
+        /// resume below the height, recorded while this bond held the stake (from its start, before its exit's wait ran out).
+        /// A resume at the height itself frees from its block only the offences it does not list: one it lists burns at the
+        /// block's start, so its bond is read as frozen through that block (its burn, and the block's transactions judged
+        /// against the parent). Read from the evidence rows and the pinned list alone, as the pause is, so a rollback, a
+        /// restore and a rebuild carry it. A frozen bond holds its stake past its exit's wait (ValidatorBond.Holds): it cannot
+        /// be sent, and the resume that lists the offence burns it.
+        /// </summary>
+        internal static bool HeldFreezes(ValidatorBondRow bond, long height, LiteDatabase? db)
+        {
+            if (!CapActive(height) || (db == null && Db == null)) return false;
+            var from = SlashResumes.LastAtOrBelow(height) ?? long.MinValue;
+            var listedHere = from == height ? SlashResumes.At(height)!.HeldBurns : null;
+            var fromBefore = listedHere != null ? SlashResumes.LastAtOrBelow(height - 1) ?? long.MinValue : from;
+            var unlock = ValidatorBond.UnlockHeight(bond);
+            return RowsFor(bond.Address, db).Any(r => r.Held == true
+                && r.RecordedAtHeight < height
+                && (r.RecordedAtHeight >= from
+                    || (listedHere != null && r.RecordedAtHeight >= fromBefore && listedHere.Any(h => h.OffenceKey == r.Key && h.Address == r.Address)))
+                && r.RecordedAtHeight >= bond.BondedAtHeight && (bond.ExitHeight == 0 || r.RecordedAtHeight < unlock)
+                && (r.HeldBurnedAtHeight == null || r.HeldBurnedAtHeight >= height));
+        }
+
+        /// <summary>
+        /// The resume pinned at <paramref name="height"/> (Globals.SlashResumes), at the block's start, after the corrections
+        /// and before its transactions: burning is no longer paused from this block (read from the list, nothing written), and
+        /// each held offence it lists that is still held burns, in list order: min(balance, the stake the bond holds here),
+        /// nothing credited, the bond slashed for good at this block, the row marked burned here, and a digest entry of kind
+        /// HeldBurn; any other is a no-op on every node, logged, writing nothing. Returns how many burned. Throws on a fault of
+        /// this node, which flags the block.
+        /// </summary>
+        public static int ApplyResumes(long height, string? stateRoot, LiteDatabase? db = null)
+        {
+            if (Globals.SlashResumes.Count == 0 || !CapActive(height) || SlashResumes.At(height) is not { } resume) return 0;
+            var d = db ?? Db;
+            var applied = 0;
+            foreach (var held in resume.HeldBurns)
+                if (ApplyHeldBurn(held, height, stateRoot, d)) applied++;
+            // Every resume writes its own digest entry, after its burns (amount 0), whatever they burned: a node without the
+            // resume signs another digest from its block on, and is outvoted there, not at a later block a submitter picks.
+            var source = SlashResumes.ResumeSourceOf(height);
+            if (!SlashDigest.HasEntry(d, source, height))
+                WriteTogether(d, new Action[] { () => SlashDigest.Append(d, SlashDigest.ResumeKind, SlashDigest.ResumeAddress, height, 0M, source) });
+            LogUtility.Log($"Resume at block {height}: burning resumes; {applied} of {resume.HeldBurns.Count} held offences burned.", "SlashingEvidence.ApplyResumes()");
+            return applied;
+        }
+
+        /// <summary>Why <paramref name="held"/> burns nothing at <paramref name="height"/>, or null when it burns.</summary>
+        internal static string? HeldBurnNoOp(SlashHeldBurn held, long height, LiteDatabase d)
+        {
+            var row = Row(held.OffenceKey, d);
+            if (row == null || row.RecordedAtHeight >= height) return "no such offence is recorded";
+            if (!string.Equals(row.Address, held.Address, StringComparison.Ordinal)) return $"the offence is {row.Address}'s";
+            if (row.Held != true) return "it was not held";
+            if (row.HeldBurnedAtHeight != null) return $"it burned at block {row.HeldBurnedAtHeight}";
+            var bond = ValidatorBond.Row(held.Address, d);
+            if (bond == null) return "the address has no bond row";
+            if (ValidatorBond.SlashedAsOfThisBlock(bond, height)) return $"the address is already slashed at block {bond.SlashedAtHeight}";
+            if (ValidatorBond.ForgivenByCorrection(bond, LatestMessageHeight(row), height, sameBlock: true))
+                return $"the address's slash was corrected at block {bond.SlashCorrectedAtHeight}, which answered for it";
+            return null;
+        }
+
+        /// <summary>
+        /// The higher of the two message heights of a recorded offence, as Judge read it (Claim.LatestHeight): an election's
+        /// later record, a finality offence's later target checkpoint, an attestation's one height. A correction forgives only
+        /// an offence both of whose messages were signed below it. Read from the evidence the row keeps; the row's message
+        /// height (the lower) when that cannot be read, which a recorded row's always can.
+        /// </summary>
+        internal static long LatestMessageHeight(ValidatorEvidenceRow row)
+        {
+            try
+            {
+                if (row.Kind == ElectionKind || IsFinalityKind(row.Kind))
+                {
+                    var data = ConsensusData.ParseObjectNoDates(row.Evidence, row.RecordedAtHeight);
+                    if (row.Kind == ElectionKind)
+                    {
+                        if (ElectionRecord(data["A"]) is { } a && ElectionRecord(data["B"]) is { } b)
+                            return Math.Max(row.MessageHeight, Math.Max(a.Record.EffectiveFromHeight, b.Record.EffectiveFromHeight));
+                    }
+                    else if (SignedText(data["A"]) is { } a && SignedText(data["B"]) is { } b
+                             && FinalityVote.TryParse(a.Text, out var va, out _) && FinalityVote.TryParse(b.Text, out var vb, out _))
+                        return Math.Max(row.MessageHeight, Math.Max(FinalityVote.HeightOf(va!.TargetEpoch), FinalityVote.HeightOf(vb!.TargetEpoch)));
+                }
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or FormatException or InvalidCastException or ArgumentException)
+            {
+                LogUtility.Log($"The evidence of {row.Key} could not be read again for its later message height ({ex.Message}); its message height {row.MessageHeight} is used.", "SlashingEvidence.LatestMessageHeight()");
+            }
+            return row.MessageHeight;
+        }
+
+        private static bool ApplyHeldBurn(SlashHeldBurn held, long height, string? stateRoot, LiteDatabase d)
+        {
+            if (HeldBurnNoOp(held, height, d) is { } why)
+            {
+                LogUtility.Log($"Held burn of {held.OffenceKey} at block {height} changes nothing: {why}.", "SlashingEvidence.ApplyResumes()");
+                return false;
+            }
+            var row = Row(held.OffenceKey, d)!;
+            if (row.DebitPending) throw new NodeStateFaultException($"the held offence {row.Key} still owes a debit at its burn in block {height}");
+            var account = StateData.GetSpecificAccountStateTrei(held.Address);
+            // The stake the bond holds here, a held offence's freeze included: the offenders a resume lists stay frozen through
+            // its block (SlashingEvidence.HeldFreezes), and burn what the freeze kept.
+            var burned = Math.Min(Math.Max(0M, account?.Balance ?? 0M), ValidatorBond.StakeHeldAt(held.Address, height, d));
+            var prior = CopyRow(row);
+            row.Burned = burned;
+            row.HeldBurnedAtHeight = height;
+            row.DebitPending = burned > 0M;
+            row.BalanceBeforeDebit = burned > 0M ? account!.Balance : 0M;
+            row.LastModifiedHeight = StateWriteContext.StampHeight;
+            var source = SlashResumes.HeldBurnSourceOf(row.Key);
+            ValidatorBond.SlashMarkPrior priorBond = default;
+            // One write, as an evidence's burn: the row marked burned here (owing its debit), the bond slashed at this block,
+            // and the digest entry. The balance is in another database: debited after them, and a debit that fails takes them
+            // off again. A node stopped in between completes the debit once from the row's two numbers (CompletePendingBurns).
+            WriteTogether(d, new Action[]
+            {
+                () =>
+                {
+                    if (!Rows(d).Update(row) || Row(row.Key, d)?.HeldBurnedAtHeight != height) throw new NodeStateFaultException($"the held offence {row.Key} was not marked burned");
+                },
+                () => priorBond = ValidatorBond.MarkSlashed(held.Address, height, d),
+                () => SlashDigest.Append(d, SlashDigest.HeldBurnKind, held.Address, height, burned, source),
+            });
+            if (burned > 0M)
+            {
+                StopAfterRowForTests?.Invoke();
+                try
+                {
+                    account!.Balance -= burned;
+                    if (stateRoot != null) account.StateRoot = stateRoot;
+                    var written = BurnDebitForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
+                    if (!written) throw new NodeStateFaultException($"the balance of {held.Address} was not written");
+                }
+                catch (Exception debit)
+                {
+                    try
+                    {
+                        WriteTogether(d, new Action[]
+                        {
+                            () => { if (!Rows(d).Update(prior)) throw new NodeStateFaultException($"the held offence {prior.Key} was not put back"); },
+                            () => ValidatorBond.UnmarkSlashed(held.Address, height, priorBond, d),
+                            () => SlashDigest.Remove(d, source, height),
+                        });
+                    }
+                    catch (Exception undo)
+                    {
+                        throw new NodeStateFaultException($"the held burn of {row.Key} in block {height}: its debit failed ({debit.Message}) and its writes could not be taken off ({undo.Message})", debit);
+                    }
+                    throw debit as NodeStateFaultException ?? new NodeStateFaultException($"the held burn of {row.Key} in block {height} burned nothing: {debit.Message}", debit);
+                }
+                StopAfterDebitForTests?.Invoke();
+                MarkDebited(row.Key, d);
+            }
+            LogUtility.Log($"Resume at block {height}: the held offence {row.Key} (recorded at block {row.RecordedAtHeight}) burned {burned} VFX from {held.Address} and ejected it.", "SlashingEvidence.ApplyResumes()");
+            return true;
+        }
+    }
+}

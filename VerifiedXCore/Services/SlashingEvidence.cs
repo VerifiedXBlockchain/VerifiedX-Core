@@ -35,7 +35,8 @@ namespace VerifiedXCore.Services
         public string Evidence { get; set; } = "";
         /// <summary>
         /// The VFX this evidence burned from the signer: min(balance, the stake its bond held) for an offence at or above the
-        /// burn height of its kind, 0 for one that is only recorded (or whose bond no longer held a stake, which still ejects).
+        /// burn height of its kind, 0 for one that is only recorded (or whose bond no longer held a stake, which still ejects)
+        /// and for one held (<see cref="Held"/>) until a resume burns it (<see cref="HeldBurnedAtHeight"/>).
         /// A rollback across its block puts it back (a restore, as the bond row changed with it).
         /// </summary>
         public decimal Burned { get; set; }
@@ -56,6 +57,17 @@ namespace VerifiedXCore.Services
         public bool CreditPending { get; set; }
         /// <summary>The signer's balance as the correction read it, before its credit.</summary>
         public decimal BalanceBeforeCredit { get; set; }
+        /// <summary>
+        /// True for an offence that would have burned and was held instead (from Globals.SlashEjectionCapHeight): past the
+        /// ejection cap, or while burning was paused (<see cref="SlashingEvidence.BurnPaused"/>). It burned nothing and ejected
+        /// nobody when recorded, and it pauses burning until a resume. Null for every other row, whose stored form is then unchanged.
+        /// </summary>
+        public bool? Held { get; set; }
+        /// <summary>
+        /// The block whose resume (Globals.SlashResumes) burned this held offence and slashed its bond; null while none has.
+        /// <see cref="Burned"/>, <see cref="DebitPending"/> and <see cref="BalanceBeforeDebit"/> then describe that burn.
+        /// </summary>
+        public long? HeldBurnedAtHeight { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -96,6 +108,9 @@ namespace VerifiedXCore.Services
     /// From <see cref="Globals.FinalityVoteHeight"/> it also takes the two finality offences (FinalityVote): two different
     /// votes of one voter for one target epoch, or one vote whose link surrounds another's, each vote from a voter of its
     /// link whose bond held at its target, recorded the same way and burned from <see cref="Globals.FinalitySlashBurnHeight"/>.
+    /// From <see cref="Globals.SlashEjectionCapHeight"/> (at or below every burn height) at most max(2, floor(N / 10)) addresses
+    /// are ejected in any window of <see cref="WindowBlocks"/> blocks; an offence past it is held, and burning pauses until a
+    /// pinned resume (SlashingEvidence.Cap).
     /// </summary>
     public static partial class SlashingEvidence
     {
@@ -140,6 +155,8 @@ namespace VerifiedXCore.Services
             rows.EnsureIndex(x => x.Address);
             rows.EnsureIndex(x => x.DebitPending);
             rows.EnsureIndex(x => x.CreditPending);
+            rows.EnsureIndex(x => x.RecordedAtHeight);
+            rows.EnsureIndex(x => x.Held);
         }
 
         /// <summary>The key of one offence: the signer, the kind, and the height (an attestation) or the epoch and rung (an election).</summary>
@@ -170,7 +187,7 @@ namespace VerifiedXCore.Services
         /// debit landed: what the block's parent left on the balance beyond what it holds now. Zero for a block not yet applied.
         /// </summary>
         public static decimal BurnedInBlock(string? address, long height, LiteDatabase? db = null) =>
-            RowsFor(address, db).Where(r => r.RecordedAtHeight == height && !r.DebitPending).Sum(r => r.Burned);
+            RowsFor(address, db).Where(r => BurnHeightOf(r) == height && !r.DebitPending).Sum(r => r.Burned);
 
         /// <summary>Every recorded evidence, for the read route.</summary>
         public static List<ValidatorEvidenceRow> AllRows(LiteDatabase? db = null) =>
@@ -290,8 +307,11 @@ namespace VerifiedXCore.Services
             if (ValidatorBond.ForgivenByCorrection(ValidatorBond.Row(signer, db), claim.LatestHeight ?? claim.MessageHeight, height, sameBlock))
                 return ($"{signer}'s slash was corrected at block {ValidatorBond.Row(signer, db)!.SlashCorrectedAtHeight}: nothing it signed below that block is evidence.", null, false);
             if (Row(claim.Key, db) is { } recorded && Counts(recorded)) return ($"Evidence of this offence by {signer} is already recorded.", null, false);
-            // The cap bounds rows that burn nothing; it never shields a burn.
-            if (!Burns(kind!, claim.MessageHeight) && RowsFor(signer, db).Count(Counts) >= MaxRowsPerSigner)
+            // The cap bounds rows that burn nothing; it never shields a burn. An offence held while burning is paused
+            // (Globals.SlashEjectionCapHeight) burns nothing, and is bounded by it once the signer has a held row of the pause:
+            // its first one is always taken, so that the pause's release can list it.
+            if (!MayBurn(kind!, claim.MessageHeight, height, db, sameBlock) && RowsFor(signer, db).Count(Counts) >= MaxRowsPerSigner
+                && !(Burns(kind!, claim.MessageHeight) && CapActive(height) && !HeldInPause(signer, height, db, sameBlock)))
                 return ($"{MaxRowsPerSigner} offences by {signer} are already recorded.", null, false);
             // The bond before any block is read, where its height is known (an attestation's): no validator signed otherwise.
             var bond = ValidatorBond.Row(signer, db);
@@ -702,7 +722,11 @@ namespace VerifiedXCore.Services
                 }
                 // The burn (from the burn height of the offence's kind): min(balance, the stake the bond holds here), nothing
                 // credited, and the bond slashed for good. A bond that no longer holds its stake is ejected with nothing burned.
+                // From the cap height an offence past the window's ejection cap, or while burning is paused, is held instead:
+                // recorded, burning nothing and ejecting nobody, and burning pauses from it (SlashingEvidence.Cap).
                 var burns = Burns(finding.Kind, finding.MessageHeight);
+                var holdReason = burns ? HoldReason(height, d) : null;
+                if (holdReason != null) burns = false;
                 var account = burns ? StateData.GetSpecificAccountStateTrei(finding.Signer) : null;
                 var burned = burns ? Math.Min(Math.Max(0M, account?.Balance ?? 0M), ValidatorBond.StakeHeldAt(finding.Signer, height, d)) : 0M;
                 var row = new ValidatorEvidenceRow
@@ -718,6 +742,7 @@ namespace VerifiedXCore.Services
                     Burned = burned,
                     DebitPending = burned > 0M,
                     BalanceBeforeDebit = burned > 0M ? account!.Balance : 0M,
+                    Held = holdReason != null ? true : null,
                     LastModifiedHeight = StateWriteContext.StampHeight,
                 };
                 // Every write the evidence makes in this table, in order, landed together or not at all: the row, for a burn
@@ -738,6 +763,8 @@ namespace VerifiedXCore.Services
                 };
                 if (burns) writes.Add(() => priorBondStamp = ValidatorBond.MarkSlashed(finding.Signer, height, d));
                 writes.Add(() => SlashDigest.Append(d, row.Kind, row.Address, height, row.Burned, row.Key));
+                // A held row's hold is an entry of its own, after the row's (amount 0): the pause is part of what the digest covers.
+                if (holdReason != null) writes.Add(() => SlashDigest.Append(d, SlashDigest.HeldKind, row.Address, height, 0M, SlashResumes.HeldSourceOf(row.Key)));
                 WriteTogether(d, writes);
                 if (burned > 0M)
                 {
@@ -748,6 +775,8 @@ namespace VerifiedXCore.Services
                 }
                 if (burns)
                     LogUtility.Log($"Evidence {tx.Hash} in block {height} burned {burned} VFX from {finding.Signer} and ejected it ({finding.Key}).", "SlashingEvidence.OnTransactionApplied()");
+                else if (holdReason != null)
+                    LogUtility.Log($"Evidence {tx.Hash} in block {height} is held: recorded, nothing burned and nobody ejected ({finding.Key}), because {holdReason}. Burning resumes only at a pinned resume.", "SlashingEvidence.OnTransactionApplied()");
                 return ApplyOutcome.Recorded;
             }
             catch (Exception ex) when (StateData.IsNodeLocalFault(ex)) { throw Fault(tx, height, "could not be recorded", ex); }
@@ -849,13 +878,13 @@ namespace VerifiedXCore.Services
                     {
                         owed++;
                         StateTreiStatusService.SetBurnCutOff(
-                            $"The burn of offence {row.Key} in block {row.RecordedAtHeight} was cut off before its debit was known to land, and the balance of {row.Address} " +
+                            $"The burn of offence {row.Key} in block {BurnHeightOf(row)} was cut off before its debit was known to land, and the balance of {row.Address} " +
                             $"({account?.Balance.ToString() ?? "no account"}) is neither {row.BalanceBeforeDebit} nor {row.BalanceBeforeDebit - row.Burned}: no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
                         continue;
                     }
                     // The hold is written before the debit and the mark: a stop from here on leaves the row still marked (looked
                     // at again) or the state flagged, never neither. Not written, the row stays marked and blocks stay held.
-                    if (!StateTreiStatusService.SetBurnCutOff($"Block {row.RecordedAtHeight} was cut off in the burn of offence {row.Key} ({done}); the rest of that block's writes may be missing: no block is judged until a snapshot restore or a rebuild ('rebuildstate')."))
+                    if (!StateTreiStatusService.SetBurnCutOff($"Block {BurnHeightOf(row)} was cut off in the burn of offence {row.Key} ({done}); the rest of that block's writes may be missing: no block is judged until a snapshot restore or a rebuild ('rebuildstate')."))
                     {
                         owed++;
                         continue;
@@ -863,7 +892,7 @@ namespace VerifiedXCore.Services
                     if (debitNow)
                     {
                         account!.Balance -= row.Burned;
-                        if (BlockchainData.GetBlockByHeight(row.RecordedAtHeight)?.StateRoot is { } root) account.StateRoot = root;
+                        if (BlockchainData.GetBlockByHeight(BurnHeightOf(row))?.StateRoot is { } root) account.StateRoot = root;
                         var written = BurnDebitForTests?.Invoke(account) ?? StateData.GetAccountStateTrei().UpdateSafe(account);
                         if (!written) throw new NodeStateFaultException($"the balance of {row.Address} was not written");
                     }
@@ -872,7 +901,7 @@ namespace VerifiedXCore.Services
                 catch (Exception ex)
                 {
                     owed++;
-                    StateTreiStatusService.SetBurnCutOff($"The burn of offence {row.Key} in block {row.RecordedAtHeight} owes its debit and could not be completed ({ex.Message}): no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
+                    StateTreiStatusService.SetBurnCutOff($"The burn of offence {row.Key} in block {BurnHeightOf(row)} owes its debit and could not be completed ({ex.Message}): no block is judged until a snapshot restore or a rebuild ('rebuildstate').");
                     continue;
                 }
             }
