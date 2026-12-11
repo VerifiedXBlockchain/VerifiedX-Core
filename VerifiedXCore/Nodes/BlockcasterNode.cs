@@ -2232,13 +2232,12 @@ namespace VerifiedXCore.Nodes
                 {
                     try
                     {
-                        using var client = Globals.HttpClientFactory.CreateClient();
                         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                         var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{myHeight}";
-                        var resp = await client.GetAsync(uri, cts.Token);
-                        if (resp.IsSuccessStatusCode)
+                        // A vote is a hash and a few fields: an answer is read no further than that, within the one deadline.
+                        var body = await NodeHttp.GetForShortReplyAsync(uri, cts.Token, TimeSpan.FromSeconds(3));
+                        if (body != null)
                         {
-                            var body = await resp.Content.ReadAsStringAsync();
                             if (!string.IsNullOrEmpty(body) && body != "0")
                             {
                                 // Only a block the peer committed counts. A peer still one behind answers with its round
@@ -2537,13 +2536,11 @@ namespace VerifiedXCore.Nodes
                                     {
                                         try
                                         {
-                                            using var xClient = Globals.HttpClientFactory.CreateClient();
                                             using var xCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                                             var xUri = $"http://{crossPeerIP.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{h}";
-                                            var xResp = await xClient.GetAsync(xUri, xCts.Token);
-                                            if (xResp.IsSuccessStatusCode)
+                                            var xBody = await NodeHttp.GetForShortReplyAsync(xUri, xCts.Token, TimeSpan.FromSeconds(3));
+                                            if (xBody != null)
                                             {
-                                                var xBody = await xResp.Content.ReadAsStringAsync();
                                                 if (!string.IsNullOrEmpty(xBody) && xBody != "0")
                                                 {
                                                     var peerResult = JsonConvert.DeserializeAnonymousType(xBody, new { Hash = "", Validator = "", Height = 0L });
@@ -5150,13 +5147,12 @@ namespace VerifiedXCore.Nodes
                     {
                         try
                         {
-                            using var client = Globals.HttpClientFactory.CreateClient();
                             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                             var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{height}";
-                            var resp = await client.GetAsync(uri, cts.Token);
-                            if (resp.IsSuccessStatusCode)
+                            // A vote is a hash and a few fields: an answer is read no further than that, within the one deadline.
+                            var body = await NodeHttp.GetForShortReplyAsync(uri, cts.Token, TimeSpan.FromSeconds(3));
+                            if (body != null)
                             {
-                                var body = await resp.Content.ReadAsStringAsync();
                                 if (!string.IsNullOrEmpty(body) && body != "0")
                                 {
                                     var peerResult = JsonConvert.DeserializeAnonymousType(body, new { Hash = "", Validator = "", Height = 0L });

@@ -398,7 +398,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (txt == null) return;
                     var jo = Newtonsoft.Json.Linq.JObject.Parse(txt);
                     if (jo["success"]?.ToObject<bool>() != true) return;
-                    var sig = jo["signature"]?.ToString();
+                    var sig = VerifiedXCore.Utilities.BoundedJson.TextOf(jo["signature"], VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.SignatureBytes);
                     if (string.IsNullOrEmpty(sig)) return;
                     var signer = ValidatorEthKeyService.RecoverSigner(hash, sig, personalMessage: !typed);
                     if (!string.Equals(signer, v.BaseAddress, StringComparison.OrdinalIgnoreCase))

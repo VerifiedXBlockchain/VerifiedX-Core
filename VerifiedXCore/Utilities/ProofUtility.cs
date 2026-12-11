@@ -1182,6 +1182,13 @@ namespace VerifiedXCore.Utilities
             block != null && !string.IsNullOrEmpty(block.Hash) && _servedByProducer.TryGetValue(block.Hash, out var served)
             && served.Height == block.Height && served.Fingerprint == CopyFingerprint(block);
 
+        /// <summary>
+        /// Why a text a producer served as its block is not built into one, or null: it is held to the shape and the list
+        /// bounds a block posted to this node's validator API is held to (<see cref="BoundedJson.ValidatorApi"/>).
+        /// </summary>
+        internal static string? ServedBlockRefusal(string blockJson) =>
+            BoundedJson.Refusal(blockJson, BoundedJson.ValidatorApi, typeof(Block));
+
         public static async Task<(bool, Block?)> VerifyValAvailability(string ip, string winningAddress, long nextBlock, CancellationToken ct = default)
         {
             using (var client = Globals.HttpClientFactory.CreateClient())
@@ -1226,16 +1233,53 @@ namespace VerifiedXCore.Utilities
                     }
 
                     var uri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/VerifyBlock/{nextBlock}/aaa";
-                    var response = await GetWithinAsync(client, uri, 2000, ct);
+                    // One deadline for the answer, body included, and no more of it read than a block can be.
+                    using var fetch = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    fetch.CancelAfter(2000);
+                    // Read to its headers only, so the answer is given back on every way out of here.
+                    HttpResponseMessage? response = null;
+                    string? blockJson = null;
+                    try
+                    {
+                        response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, fetch.Token);
+                        if (response != null && response.IsSuccessStatusCode)
+                        {
+                            blockJson = await VerifiedXCore.Services.CasterDiscoveryService.ReadBodyBoundedAsync(response.Content, NodeHttp.MaxBlockAnswerBytes, fetch.Token);
+                            if (blockJson == null)
+                            {
+                                CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} answered with more than a block can be.", "BLOCKFETCH");
+                                response.Dispose();
+                                return (false, null);
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        response?.Dispose();
+                        throw new TimeoutException("no answer within 2000ms");
+                    }
+                    catch
+                    {
+                        response?.Dispose();
+                        throw;
+                    }
+                    using var answered = response;
 
                     if (response != null)
                     {
                         if (response.IsSuccessStatusCode)
                         {
-                            var blockJson = await response.Content.ReadAsStringAsync(ct);
                             if (string.IsNullOrWhiteSpace(blockJson) || blockJson == "0")
                             {
                                 CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} returned HTTP 200 with an empty body (producer has no block staged for this height).", "BLOCKFETCH");
+                                return (false, null);
+                            }
+
+                            // Judged as text before any of it is built: a block of entries that are no transactions is
+                            // three bytes each as sent and an object each once built.
+                            if (ServedBlockRefusal(blockJson) is { } refusal)
+                            {
+                                CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} served a text that is no block: {refusal}.", "BLOCKFETCH");
                                 return (false, null);
                             }
 

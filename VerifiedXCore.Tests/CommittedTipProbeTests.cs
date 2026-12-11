@@ -103,6 +103,25 @@ namespace VerifiedXCore.Tests
             Assert.True(BlockcasterNode.IsHoldingOnMinorityFork());
         }
 
+        /// <summary>
+        /// A vote is a hash and a few fields. An answer longer than that is not read to its end and is no vote: read
+        /// whole, a caster held as much as another caster could send it in three seconds, in every round.
+        /// </summary>
+        [Fact]
+        public async Task AVoteWithMoreAfterItThanAVoteHolds_IsNotReadAndNotCounted()
+        {
+            var padded = Answer(Other, committed: true) + new string(' ', VerifiedXCore.Utilities.NodeHttp.MaxPeerReplyBytes);
+            Globals.HttpClientFactory = new FixedAnswerFactory(new Dictionary<string, string>
+            {
+                ["10.9.0.1"] = padded, ["10.9.0.2"] = padded, ["10.9.0.3"] = padded,
+                ["10.9.0.4"] = Answer(Ours, true), ["10.9.0.9"] = Answer(Ours, true),
+            });
+
+            await SyncBlockHashWithPeersAsync();
+
+            Assert.False(BlockcasterNode.IsHoldingOnMinorityFork());
+        }
+
         [Fact]
         public async Task TheForkProbe_CountsOnlyCommittedBlocks()
         {
