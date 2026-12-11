@@ -122,25 +122,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!BtcRekey.TryParse(tx.Data, out var rekey, out var parseReason) || rekey == null)
                         return (false, parseReason ?? "The re-key does not parse.");
+                    // Refused before its ceremony proof is checked when a valid re-key of the vault is held: anyone can wrap
+                    // a pending re-key anew, and each copy's proof costs a full check.
+                    if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
+                        return (false, "A re-key of this vault is already in the mempool.");
                     var refusal = BtcVaultKeys.RekeyRefusal(rekey, tx.Timestamp, height, out _);
                     if (refusal != null)
                         return (false, $"Re-key refused: {refusal}");
-                    if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
-                        return (false, "A re-key of this vault is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.VBTC_V2_PAYMENT_BOOKED:
                 {
                     if (!BtcPaymentBooking.TryParse(tx.Data, out var booking, out var parseReason) || booking == null)
                         return (false, parseReason ?? "The payment booking does not parse.");
-                    var refusal = BtcPaymentBooking.Refusal(booking, height, out _);
+                    // A copy of a held booking is refused before its signatures are checked, as a re-key's is.
+                    if (admission && BookingInMempool(booking.PaymentId, tx.Hash))
+                        return (false, "A booking of this payment is already in the mempool.");
+                    var refusal = BtcPaymentBooking.Refusal(booking, height, out _, admission: admission);
                     if (refusal != null)
                         return (false, $"Payment booking refused: {refusal}");
                     // At admission, the smallest-position rule every block applies to the booking's debit.
                     if (admission && SameBlockDebitGuard.MinimumPositionRefusal(tx) is { } position)
                         return (false, position);
-                    if (admission && BookingInMempool(booking.PaymentId, tx.Hash))
-                        return (false, "A booking of this payment is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.VBTC_V2_BURN_ATTESTATION:
@@ -298,12 +301,41 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY).ToList())
                     if (held.Hash != exceptHash && BtcRekey.TryParse(held.Data, out var other, out _) && other != null
                         && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal)
-                        && BtcVaultKeys.RekeyRefusal(other, held.Timestamp, height, out _) == null)
+                        && HeldRekeyStands(held, other, height))
                         return true;
             }
             catch { }
             return false;
         }
+
+        /// <summary>
+        /// Whether a held re-key is valid at <paramref name="height"/>, its ceremony proof checked once for each tip it is
+        /// asked at, also by copies asking at the same moment: every re-key of the vault that arrives while it is held asks.
+        /// The verdicts are dropped when the tip changes (a new block, or one taken back), as the state they were read from
+        /// does; while the tip's state is not applied in full (the tip moves before its block's state is applied) the
+        /// held re-key is judged afresh and nothing is kept.
+        /// </summary>
+        private static bool HeldRekeyStands(Transaction held, BtcRekey rekey, long height)
+        {
+            // The ceremony time reads only the transaction and the height: judged every time. The rest (the proof) is kept.
+            if (BtcVaultKeys.CeremonyTimeRefusal(rekey, held.Timestamp, height) != null) return false;
+            bool Judge() => BtcVaultKeys.Refusal(rekey, height, out _) == null;
+            var tip = Globals.LastBlock;
+            if (tip == null || VerifiedXCore.Data.StateData.StateAppliedThrough != tip.Height)
+                return Judge();
+            var verdicts = _heldRekeyVerdicts;
+            if (!ReferenceEquals(verdicts.Tip, tip) || verdicts.Stands.Count >= MaxHeldRekeyVerdicts)
+                _heldRekeyVerdicts = verdicts = new HeldRekeyVerdicts(tip);
+            return verdicts.Stands.GetOrAdd($"{held.Hash}|{height}", _ => new Lazy<bool>(Judge, LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+        }
+
+        private sealed record HeldRekeyVerdicts(Block? Tip)
+        {
+            public System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<bool>> Stands { get; } = new(StringComparer.Ordinal);
+        }
+
+        private static HeldRekeyVerdicts _heldRekeyVerdicts = new(null);
+        private const int MaxHeldRekeyVerdicts = 256;
 
         /// <summary>Whether an attestation of this burn and kind is already waiting in this node's mempool: one is mined per burn.</summary>
         public static bool BurnAttestationInMempool(string burnHash, string burnType, string? exceptHash = null)

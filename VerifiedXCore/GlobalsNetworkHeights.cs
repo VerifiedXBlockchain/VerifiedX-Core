@@ -62,6 +62,7 @@ namespace VerifiedXCore
             Globals.ExitPartUnpaidRefundHeight = Globals.IsTestNet ? Globals.ExitPartUnpaidRefundTestnetHeight : Globals.ExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
+            Globals.StrictBookingAttestationsHeight = Globals.IsTestNet ? Globals.StrictBookingAttestationsTestnetHeight : Globals.StrictBookingAttestationsHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
@@ -392,6 +393,11 @@ namespace VerifiedXCore
         /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): its burn height, as the hold starts no earlier than the burn.</summary>
         public const long CustomTestNetKeyShareHoldHeight = CustomTestNetSlashBurnRulesHeight;
         /// <summary>
+        /// Marigold's height for the strict booking attestations (Globals.StrictBookingAttestationsHeight): a seat change point
+        /// (107,500 + 32 x 600), about two days past Marigold's tip on 11 December 2026, so every node runs the rule before it.
+        /// </summary>
+        public const long CustomTestNetStrictBookingAttestationsHeight = 126_700;
+        /// <summary>
         /// Marigold's height for the trust model's repairs (Globals.TrustModelRepairHeight): the trust model already ran there
         /// without them, so they start above the blocks made before them. A seat change point (107,500 + 9 x 600), four change
         /// points past Marigold's tip of 110,422 on 11 December 2026 at 17:53 UTC, so every node is rolled one caster at a
@@ -491,6 +497,7 @@ namespace VerifiedXCore
             Globals.ExitPartUnpaidRefundHeight = CustomTestNetExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
             Globals.OrphanedPaymentBookingHeight = CustomTestNetDecemberRulesHeight;
+            Globals.StrictBookingAttestationsHeight = CustomTestNetStrictBookingAttestationsHeight;
             Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
             Globals.ReplacementRealSizeHeight = CustomTestNetDecemberRulesHeight;
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;

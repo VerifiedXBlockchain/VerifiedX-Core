@@ -678,6 +678,15 @@ namespace VerifiedXCore
         public const long OrphanedPaymentBookingTestnetHeight = 307_500L;
 
         /// <summary>
+        /// From this height a block's payment booking carries one attestation for each address, and every attestation from a
+        /// holder of the paying key is valid: the first that is not refuses the booking before the rest are checked
+        /// (BtcPaymentBookingAttest.Refusal). Admission applies the rule at every height. Unset (long.MaxValue) on mainnet
+        /// and testnet until the release that activates it.
+        /// </summary>
+        public static long StrictBookingAttestationsHeight = long.MaxValue;
+        public const long StrictBookingAttestationsTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
         /// "1"s in its key, no whitespace or stray bits in its Base64, no longer DER lengths or padded integers. Unset
         /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
