@@ -113,9 +113,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Why the booking is refused against the state it lands on (before its block at validation, the same state at
-        /// apply), or null with what it books in <paramref name="plan"/>.
+        /// apply), or null with what it books in <paramref name="plan"/>. At admission (<paramref name="admission"/>), and in
+        /// blocks from <see cref="Globals.StrictBookingAttestationsHeight"/>, its attestations are judged strictly
+        /// (<see cref="BtcPaymentBookingAttest.Refusal"/>).
         /// </summary>
-        public static string? Refusal(BtcPaymentBooking booking, long vfxHeight, out Plan? plan, LiteDatabase? db = null, bool requireAttestations = true)
+        public static string? Refusal(BtcPaymentBooking booking, long vfxHeight, out Plan? plan, LiteDatabase? db = null, bool requireAttestations = true, bool admission = false)
         {
             plan = null;
             if (!Active(vfxHeight)) return "payment bookings are not accepted before their height";
@@ -158,7 +160,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (request.Timestamp > payment.ReportTimestamp)
                 return $"withdrawal request {request.Hash} was made after payment {booking.Txid} was reported";
             // And the paying key's holders say it was what they signed the payment for.
-            if (requireAttestations && BtcPaymentBookingAttest.Refusal(payment, request.Hash, booking.Attestations, db) is { } unvouched)
+            if (requireAttestations && BtcPaymentBookingAttest.Refusal(payment, request.Hash, booking.Attestations, db,
+                    strict: admission || vfxHeight >= Globals.StrictBookingAttestationsHeight) is { } unvouched)
                 return unvouched;
 
             // It pays the request: its destination, the amount less what a request there now leaves for the vault's fees.
