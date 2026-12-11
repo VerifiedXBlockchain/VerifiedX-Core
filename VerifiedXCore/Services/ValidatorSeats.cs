@@ -262,6 +262,15 @@ namespace VerifiedXCore.Services
         public static SeatSetRow? SetInForceAt(long height, LiteDatabase? db = null) => SetAt(ChangePointAtOrBelow(height - 1), db);
 
         /// <summary>
+        /// The seats a final checkpoint at <paramref name="checkpointHeight"/> hands to the links from it (Finality.VotersFor):
+        /// the set in force at the checkpoint, or the first set when the checkpoint is the seats' first change point. That is
+        /// the finality gate on a network that starts the seats and finality at one height, where no set is in force at the
+        /// gate itself and the first link would otherwise have no voters at all. Null below the seats.
+        /// </summary>
+        public static SeatSetRow? SetForCheckpoint(long checkpointHeight, LiteDatabase? db = null) =>
+            SetInForceAt(checkpointHeight, db) ?? (checkpointHeight == Globals.SeatPopulationHeight ? SetAt(checkpointHeight, db) : null);
+
+        /// <summary>
         /// Whether key ceremonies are stopped for a block at <paramref name="height"/>: P in force is below 90% of its
         /// reference count. False before the first set.
         /// </summary>

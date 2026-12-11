@@ -642,7 +642,7 @@ namespace VerifiedXCore.Services
                 var checkpointHeight = FinalityVote.HeightOf(checkpoint.Epoch);
                 // One read per change point: checkpoints under one set read the same members.
                 if (changePoints.Add(ValidatorSeats.ChangePointAtOrBelow(checkpointHeight - 1))
-                    && (ValidatorSeats.SetInForceAt(checkpointHeight, db)?.Members.BinarySearch(signer, StringComparer.Ordinal) ?? -1) >= 0)
+                    && (ValidatorSeats.SetForCheckpoint(checkpointHeight, db)?.Members.BinarySearch(signer, StringComparer.Ordinal) ?? -1) >= 0)
                     return true;
                 // The last checkpoint final before the earliest carrying block: no block that counts the link reads below it.
                 if (checkpoint.FinalAtHeight < earliestCarry) break;
