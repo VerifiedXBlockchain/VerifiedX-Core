@@ -226,6 +226,23 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Marigold's ejection cap is its attestation burn height, so the clamp that keeps every burn height at or above the cap
+        /// leaves Marigold's three burn heights exactly as set.
+        /// </summary>
+        [Fact]
+        public void MarigoldsCap_IsItsBurnHeight_AndLeavesItsBurnHeightsWhereTheyAreSet()
+        {
+            Assert.Equal(Globals.CustomTestNetSlashBurnHeight, Globals.CustomTestNetSlashEjectionCapHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.True(Globals.IsCustomTestNet);
+            Assert.Equal(Globals.CustomTestNetSlashEjectionCapHeight, Globals.SlashEjectionCapHeight);
+            Assert.Equal(
+                (Globals.CustomTestNetSlashBurnHeight, Globals.CustomTestNetElectionSlashBurnHeight, Globals.CustomTestNetFinalitySlashBurnHeight),
+                (Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight, Globals.FinalitySlashBurnHeight));
+            Assert.True(Globals.SlashBurnHeight < long.MaxValue);
+        }
+
+        /// <summary>
         /// A correction names its offence as evidence records it, every part present and well formed for its kind: a key with a
         /// part missing, a part too many, or a height, epoch, rung or hash that is not one stops the node at start, never a
         /// silent no-op at its block.

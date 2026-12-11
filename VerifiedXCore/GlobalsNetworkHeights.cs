@@ -350,10 +350,11 @@ namespace VerifiedXCore
         /// </summary>
         public static IReadOnlyList<Services.SlashCorrection> CustomTestNetSlashCorrections { get; internal set; } = Array.Empty<Services.SlashCorrection>();
         /// <summary>
-        /// Marigold's height for the ejection cap (Globals.SlashEjectionCapHeight). Unset: given a block above Marigold's tip,
-        /// at or below its burn heights, on the day its step of the slashing plan is switched on there.
+        /// Marigold's height for the ejection cap (Globals.SlashEjectionCapHeight): its attestation burn height, read from that
+        /// constant so the cap moves with it. No burn height is ever below the cap, so Marigold's three burn heights stay
+        /// where they are set.
         /// </summary>
-        public const long CustomTestNetSlashEjectionCapHeight = long.MaxValue;
+        public const long CustomTestNetSlashEjectionCapHeight = CustomTestNetSlashBurnHeight;
         /// <summary>Marigold's resumes (Globals.SlashResumes), for a pause drill: pinned in the release that runs it. Empty. Set only here (and by the tests).</summary>
         public static IReadOnlyList<Services.SlashResume> CustomTestNetSlashResumes { get; internal set; } = Array.Empty<Services.SlashResume>();
         /// <summary>
