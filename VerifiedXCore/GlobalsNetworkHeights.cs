@@ -332,6 +332,12 @@ namespace VerifiedXCore
         /// </summary>
         public const int CustomTestNetSlashableMessageV2MajorVer = 11;
         /// <summary>
+        /// Marigold's seat anchor (Globals.SeatAnchorHeight): its tip on the day the trust-model heights were released, a block
+        /// already mined. Without it Marigold took the live testnet's 0, no bond was funded by it, and the first P was empty:
+        /// the first drawn term would have lapsed with no seats to elect its successor.
+        /// </summary>
+        public const long CustomTestNetSeatAnchorHeight = 106_536;
+        /// <summary>
         /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
         /// it). Set to Marigold's trust-model height.
         /// </summary>
@@ -504,6 +510,7 @@ namespace VerifiedXCore
             Globals.BaseCasterCatchUpHeight = CustomTestNetBaseCasterCatchUpHeight;
             Globals.MembershipChainHeight = CustomTestNetMembershipChainHeight;
             Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;
+            Globals.SeatAnchorHeight = CustomTestNetSeatAnchorHeight;
             Globals.SeatPopulationHeight = CustomTestNetSeatPopulationHeight;
             Globals.SeatRolesHeight = CustomTestNetSeatRolesHeight;
             Globals.CeremonyStartSignedHeight = CustomTestNetCeremonyStartSignedHeight;

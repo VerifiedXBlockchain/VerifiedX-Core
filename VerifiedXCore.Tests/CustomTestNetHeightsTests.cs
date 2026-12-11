@@ -454,6 +454,21 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Marigold seats its first P from the bonds funded by its own anchor, a block already mined, and not from the live
+        /// testnet's 0: with that, no bond qualified and the first P was empty.
+        /// </summary>
+        [Fact]
+        public void Marigold_SeatsItsFirstP_FromItsOwnAnchor()
+        {
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(Globals.SeatAnchorTestnetHeight, Globals.SeatAnchorHeight);
+
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetSeatAnchorHeight, Globals.SeatAnchorHeight);
+            Assert.InRange(Globals.SeatAnchorHeight, 1, Globals.SeatPopulationHeight - 1);
+        }
+
+        /// <summary>
         /// The order the seat rules depend on holds whatever heights a release gives them: a role reads the seats only once
         /// they are kept, evidence is recorded only for messages that name the chain, and the Base list is the seats only
         /// once the roles read them. A release that set them the other way round is put right when the heights are applied.
