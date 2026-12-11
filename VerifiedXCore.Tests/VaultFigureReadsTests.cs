@@ -203,5 +203,110 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BtcAttestStore.PaymentSeenIndexName, plan["index"]["name"].AsString);
             Assert.StartsWith("INDEX RANGE", plan["index"]["mode"].AsString);
         }
+
+        // ── A vault's recent coins, and what a Bitcoin block credited ──────────────────────────────────────
+
+        private static VaultCoinRow Coin(string outpoint, string vault, long sats, long height, bool vaultMade = false) =>
+            new VaultCoinRow { Outpoint = outpoint, SmartContractUID = vault, ValueSats = sats, CreatedInHeight = height, CreditedAtVfxHeight = 10, VaultMade = vaultMade, Status = VaultCoinStatus.Unspent };
+
+        [Fact]
+        public void AVaultsRecentCoins_AreThoseAFullReadFound()
+        {
+            var n = 0;
+            foreach (var vault in Vaults.Where(v => v != "")) // every coin has a vault
+                foreach (var height in new long[] { 0, 1, 99, 100, 101, 5_000, 900_000 })
+                    BtcAttestStore.SaveCoin(Coin($"{n++:x64}:0", vault, 1_000, height), null);
+            foreach (var vault in Asked)
+                foreach (var above in new long[] { -1, 0, 99, 100, 4_999, 899_999, 900_000 })
+                {
+                    var expected = BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Find(c => c.CreatedInHeight > above)
+                        .Where(c => string.Equals(c.SmartContractUID, vault, StringComparison.Ordinal)).Select(c => c.Outpoint).OrderBy(x => x, StringComparer.Ordinal).ToList();
+                    var indexed = BtcAttestStore.CoinsOfVaultMadeAbove(vault, above).Select(c => c.Outpoint).ToList();
+                    Assert.Equal(indexed.Count, indexed.Distinct(StringComparer.Ordinal).Count());
+                    Assert.True(expected.SequenceEqual(indexed.OrderBy(x => x, StringComparer.Ordinal)), $"vault '{vault}' above {above}: expected {expected.Count}, got {indexed.Count}");
+                }
+        }
+
+        private static long CreditScan(long height) =>
+            BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Find(c => c.CreatedInHeight == height)
+                .Where(c => !c.VaultMade && c.Status != VaultCoinStatus.Orphaned).Sum(c => c.ValueSats);
+
+        [Fact]
+        public void TheBlockCreditTotals_AreBuiltAtTheHeight_AndFollowEveryCoinWritten()
+        {
+            var prior = Globals.VaultFiguresHeight;
+            try
+            {
+                Globals.VaultFiguresHeight = 50;
+                var coins = new List<VaultCoinRow>();
+                for (var i = 0; i < 40; i++)
+                {
+                    var coin = Coin($"{i:x64}:{i % 3}", $"vault:{i % 4}", 1_000 + i, 800 + i % 5, vaultMade: i % 7 == 0);
+                    BtcAttestStore.SaveCoin(coin, null);
+                    coins.Add(coin);
+                }
+                Assert.False(VaultFigures.Built());
+                Assert.Null(VaultFigures.CreditSats(800));
+                VaultFigures.OnBlockStart(49);
+                Assert.False(VaultFigures.Built());
+                VaultFigures.OnBlockStart(50);
+                Assert.True(VaultFigures.Built());
+                for (var h = 799; h <= 806; h++) Assert.Equal(CreditScan(h), BtcDepositMaturity.BlockCreditSats(h));
+
+                // Coins change as Bitcoin moves on: spent, pinned, orphaned by a rewind, credited again, new ones made.
+                var rows = BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins);
+                foreach (var (coin, i) in coins.Select((c, i) => (c, i)))
+                {
+                    var previous = rows.FindById(coin.Outpoint);
+                    var next = rows.FindById(coin.Outpoint);
+                    next.Status = (i % 4) switch { 0 => VaultCoinStatus.Spent, 1 => VaultCoinStatus.Orphaned, 2 => VaultCoinStatus.Pinned, _ => VaultCoinStatus.Unspent };
+                    BtcAttestStore.SaveCoin(next, previous);
+                }
+                foreach (var coin in coins.Where((_, i) => i % 4 == 1).Take(3))
+                {
+                    var previous = rows.FindById(coin.Outpoint);
+                    var next = rows.FindById(coin.Outpoint);
+                    next.Status = VaultCoinStatus.Unspent; // confirmed again
+                    BtcAttestStore.SaveCoin(next, previous);
+                }
+                BtcAttestStore.SaveCoin(Coin(new string('f', 64) + ":0", "vault:9", 7_777, 803), null);
+                for (var h = 799; h <= 806; h++) Assert.Equal(CreditScan(h), BtcDepositMaturity.BlockCreditSats(h));
+
+                VaultFigures.OnBlockStart(50); // built once: a second start changes nothing
+                for (var h = 799; h <= 806; h++) Assert.Equal(CreditScan(h), BtcDepositMaturity.BlockCreditSats(h));
+            }
+            finally { Globals.VaultFiguresHeight = prior; }
+        }
+
+        [Fact]
+        public void AVaultsYoungCoins_AreReadWithoutAnotherVaultsDustInTheSameBlock()
+        {
+            var prior = Globals.VaultFiguresHeight;
+            try
+            {
+                Globals.VaultFiguresHeight = 50;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow { CheckpointHeight = 700, TipHeight = 900, EventsThroughHeight = 894 });
+                // A large deposit to the victim's vault in Bitcoin block 895, with 6,000 outputs of 330 sats to another vault.
+                BtcAttestStore.SaveCoin(Coin(new string('a', 64) + ":0", "victim:1", 20 * 100_000_000L, 895), null);
+                BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(
+                    Enumerable.Range(0, 6_000).Select(i => Coin($"{i:x64}:1", "dust:1", 330, 895)));
+                VaultFigures.OnBlockStart(50);
+
+                long Measure()
+                {
+                    var before = GC.GetTotalAllocatedBytes(true);
+                    Assert.Equal(20 * 100_000_000L, BtcDepositMaturity.YoungSats("victim:1"));
+                    return GC.GetTotalAllocatedBytes(true) - before;
+                }
+                Measure();
+                var withTotals = Measure();
+                var before = GC.GetTotalAllocatedBytes(true);
+                Assert.Equal(6_000, BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Find(c => c.CreatedInHeight == 895).Count() - 1);
+                var oneRead = GC.GetTotalAllocatedBytes(true) - before;
+                // One read of the block's coins is what every young-coin figure of the victim cost before.
+                Assert.True(withTotals * 20 < oneRead, $"the victim's young coins allocated {withTotals:N0} bytes; one read of the block's coins allocates {oneRead:N0}");
+            }
+            finally { Globals.VaultFiguresHeight = prior; }
+        }
     }
 }

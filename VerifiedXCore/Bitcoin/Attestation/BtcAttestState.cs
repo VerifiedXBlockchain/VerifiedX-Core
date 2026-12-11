@@ -419,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VaultFigures.BlockCredits, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -436,7 +436,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coins.EnsureIndex(x => x.FreeOf);
             coins.EnsureIndex(x => x.CreatedInHeight);
             coins.EnsureIndex(x => x.SpentInHeight);
+            coins.EnsureIndex(x => x.SpentByTxid); // a change coin's inputs: the coins its transaction spent
             coins.EnsureIndex(x => x.LastModifiedHeight);
+            // A vault's recent coins are read without every other vault's.
+            try { coins.EnsureIndex(CoinVaultCreatedIndexName, CoinVaultCreatedIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Coin vault and height index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            db.GetCollection<VaultFigures.BlockCreditRow>(VaultFigures.BlockCredits).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<VaultDepositTotalRow>(Totals).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<AttestationSignerSetRow>(SignerSets).EnsureIndex(x => x.LastModifiedHeight);
             var withdrawals = db.GetCollection<VaultWithdrawalRow>(Withdrawals);
@@ -582,6 +587,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
             coin.LastModifiedHeight = StateWriteContext.StampHeight;
             d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
+            VaultFigures.OnCoinSaved(coin, previous, d);
 
             long unspent = 0, pinned = 0;
             if (previous != null)
@@ -768,6 +774,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Upsert(row);
         }
 
+        /// <summary>
+        /// The index on a coin's vault and the Bitcoin height it was made in: the vault UID (at most 200 characters, '|long'
+        /// for a longer one), then the height as 19 digits, so one vault's coins sort by height.
+        /// </summary>
+        internal const string CoinVaultCreatedIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.CreatedInHeight, 'D19')";
+        internal const string CoinVaultCreatedIndexName = "CoinVaultCreated";
+
+        /// <summary>
+        /// The coins whose vault UID is <paramref name="scUID"/> (compared ordinally, as the maturity read does) made in a
+        /// Bitcoin block above <paramref name="aboveHeight"/>: read through <see cref="CoinVaultCreatedIndexExpression"/>, so
+        /// other vaults' recent coins are not loaded. A UID the index does not key (empty, or over 200 characters) is read
+        /// as before.
+        /// </summary>
+        public static List<VaultCoinRow> CoinsOfVaultMadeAbove(string scUID, long aboveHeight, LiteDatabase? db = null)
+        {
+            var col = (db ?? Db).GetCollection<VaultCoinRow>(Coins);
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || aboveHeight < 0)
+                return col.Find(c => c.CreatedInHeight > aboveHeight).Where(c => string.Equals(c.SmartContractUID, scUID, StringComparison.Ordinal)).ToList();
+            // A range from just below the first height to past every height: a UID equal to this one only as the database
+            // compares it can sort just outside exact bounds; the vault and the height are checked row by row.
+            static string To(string vault) => vault + "|" + new string('9', 20);
+            var from = scUID + "|" + aboveHeight.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            var fromLong = "|long|" + aboveHeight.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            return col.Find(LiteDB.Query.Between(CoinVaultCreatedIndexExpression, from, To(scUID)))
+                .Concat(col.Find(LiteDB.Query.Between(CoinVaultCreatedIndexExpression, fromLong, To("|long"))))
+                .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First())
+                .Where(c => c.CreatedInHeight > aboveHeight && string.Equals(c.SmartContractUID, scUID, StringComparison.Ordinal))
+                .ToList();
+        }
+
         public static List<VaultPaymentRow> PaymentsOf(string scUID, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Find(x => x.SmartContractUID == scUID).ToList();
 
@@ -840,6 +876,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 || d.GetCollection<VaultDepositScriptRow>(Scripts).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || d.GetCollection<AttestationSignerSetRow>(SignerSets).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || d.GetCollection<AttestedHeaderRow>(Headers).Exists(x => x.LastModifiedHeight > vfxHeight)
+                || VaultFigures.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Services.ValidatorBond.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Bitcoin.Services.BurnAttestations.ChangedAbove(vfxHeight, d)

@@ -114,6 +114,9 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "btcsigners", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SignerSets, DiffTracked = true },
             new SnapColl { Tag = "btcwd", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Withdrawals, DiffTracked = true },
             new SnapColl { Tag = "btcpay", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Payments, DiffTracked = true },
+            // What each Bitcoin block credited to vaults, and the marker that these totals are built (Globals.VaultFiguresHeight).
+            // Rows are never deleted (a total goes to zero), so no tombstones are needed.
+            new SnapColl { Tag = "btccredit", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultFigures.BlockCredits, DiffTracked = true },
             // Validator bonds: small, rows never deleted.
             new SnapColl { Tag = "valbond", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = ValidatorBond.Collection, DiffTracked = true },
             // The seats and the sets taken at their change points: small, rows never deleted.
