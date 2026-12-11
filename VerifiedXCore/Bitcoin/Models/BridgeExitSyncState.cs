@@ -58,6 +58,14 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public List<OpenBridgeBurn> OpenBurns { get; set; } = new();
 
+        /// <summary>
+        /// The Base blocks of the oldest and the newest burn this node handed on but did not keep in <see cref="OpenBurns"/>
+        /// because the list was full; null when there is none. A restart reads Base again from the oldest of these as well
+        /// (BaseBridgeExitWatchService.ConsumeRewind), so the burns that fill the list cannot put another out of its reach.
+        /// </summary>
+        public long? LeftOutFromBlock { get; set; }
+        public long? LeftOutToBlock { get; set; }
+
         private const string CollectionName = "rsrv_bridge_exit_sync";
 
         public static BridgeExitSyncState GetOrCreate()
