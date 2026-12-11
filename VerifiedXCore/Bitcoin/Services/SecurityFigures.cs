@@ -183,7 +183,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var next = tip + 1;
             var db = BtcAttestStore.Db;
 
-            var bondRows = ValidatorBond.AllRows(db).Where(r => ValidatorBond.Active(next) && ValidatorBond.Holds(r, next)).ToList();
+            var bondRows = ValidatorBond.AllRows(db).Where(r => ValidatorBond.Active(next) && ValidatorBond.Holds(r, next, db)).ToList();
             var bonds = bondRows.Count;
             var seatSet = ValidatorSeats.Active(next) ? ValidatorSeats.SetInForceAt(next, db) : null;
             var inP = seatSet == null ? null : new HashSet<string>(seatSet.Members, StringComparer.Ordinal);

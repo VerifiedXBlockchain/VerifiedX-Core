@@ -496,6 +496,7 @@ namespace VerifiedXCore.Data
             DB_Reserve.Rollback();
             DB_Privacy.Rollback();
             DB_BtcAttest.Rollback();
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // vault key rows written in the rolled-back writes are gone
         }
 
         public static void DeleteCorruptDb()

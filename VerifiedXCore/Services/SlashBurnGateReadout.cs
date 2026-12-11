@@ -89,7 +89,7 @@ namespace VerifiedXCore.Services
             foreach (var (address, held) in roles.OrderBy(kv => kv.Key, StringComparer.Ordinal))
             {
                 string? reason;
-                try { reason = ValidatorBond.DepartureReason(ValidatorBond.Row(address, db), judgedAt); }
+                try { reason = ValidatorBond.DepartureReason(ValidatorBond.Row(address, db), judgedAt, db); }
                 catch (Exception ex) { unread.Add($"the bond of {address}: {ex.GetType().Name}: {ex.Message}"); continue; }
                 if (reason != null) departed.Add(new Departed { Address = address, Roles = held, Reason = reason });
             }

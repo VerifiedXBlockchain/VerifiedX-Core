@@ -234,6 +234,46 @@ namespace VerifiedXCore.Tests
             Assert.Equal("half", alarm["Level"]!.Value<string>());
         }
 
+        /// <summary>
+        /// A bond that has exited but is still held (its wait, or a current key listing it) is leaving: the alarm counts it
+        /// neither as stake waiting to join nor, before P, in the eligible set.
+        /// </summary>
+        [Fact]
+        public void AnExitedBondStillHeld_IsNotWaitingToJoin()
+        {
+            var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+            foreach (var s in seats) { Bond(s, 100); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = 900, EnteredAtHeight = 1_000 }); }
+            P(seats);
+            Bond("xNewcomer", 1_500);
+            Bond("xLeaving", 1_200);
+            var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+            var leaving = bonds.FindById("xLeaving");
+            leaving.ExitHeight = 2_040;                                                      // exited ten blocks ago: still in its wait
+            bonds.Upsert(leaving);
+            Assert.True(ValidatorBond.Holds(leaving, 2_051, DbContext.DB_BtcAttest));
+
+            var alarm = Route(0)["Alarm"]!;
+            Assert.Equal(1, alarm["Waiting"]!.Value<int>());
+            Assert.Equal(new[] { "xNewcomer" }, alarm["WaitingAddresses"]!.Select(t => t.Value<string>()));
+        }
+
+        [Fact]
+        public void BeforeP_AnExitedBondStillHeld_IsNotInTheEligibleSet()
+        {
+            foreach (var a in new[] { "xA", "xB", "xC", "xD" }) Bond(a, 100);
+            var bonds = DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+            var leaving = bonds.FindById("xD");
+            leaving.ExitHeight = 2_040;
+            bonds.Upsert(leaving);
+            Assert.True(ValidatorBond.Holds(leaving, 2_051, DbContext.DB_BtcAttest));
+
+            var alarm = Route(0)["Alarm"]!;
+            Assert.False(alarm["PInForce"]!.Value<bool>());
+            Assert.Equal(3, alarm["N"]!.Value<int>());
+            Assert.Equal(3, alarm["Waiting"]!.Value<int>());
+            Assert.DoesNotContain("xD", alarm["WaitingAddresses"]!.Select(t => t.Value<string>()));
+        }
+
         [Fact]
         public void TheConsole_PrintsWhatChangesAsBlocksAreCommitted_AndTheAlarmWhenItsLevelMoves()
         {
