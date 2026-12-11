@@ -133,7 +133,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     via: FROST.FrostPeerHttp.ForShortRequests(System.Threading.Timeout.InfiniteTimeSpan));
                 if (text == null) return null;
                 var answer = BoundedJson.Parse(text, FROST.FrostRequestBodyLimits.SmallShape);
-                var signature = answer["Signature"]?.ToString();
+                var signature = BoundedJson.TextOf(answer["Signature"], FROST.FrostRequestBodyLimits.SignatureBytes);
                 return !string.IsNullOrEmpty(signature) && VerifiedXCore.Services.SignatureService.VerifySignature(peer.ValidatorAddress, message, signature)
                     ? new BtcPaymentBooking.Attestation { ValidatorAddress = peer.ValidatorAddress, Signature = signature } : null;
             }, a => a != null, enough: Math.Max(0, needed - found.Count), perPeer: NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);

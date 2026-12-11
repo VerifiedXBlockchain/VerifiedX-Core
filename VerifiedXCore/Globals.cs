@@ -523,6 +523,19 @@ namespace VerifiedXCore
         public const long ContractRunLimitsTestnetHeight = ReleaseRulesTestnetHeight;
 
         /// <summary>
+        /// From this height a block carrying a contract body is refused when reading the bodies of one transaction would
+        /// cost more than the limits of LedgerIntegrityRules.ContractBodyAllowed allow in all: the syntax depth and compile
+        /// work of each body (a body with a syntax error included), the work each call makes the evaluator lay out, the
+        /// clock calls, a call to validateSig(), and the runs, compile work, steps and text of every read of the
+        /// transaction's bodies together (ContractReadBudget). Below it a block's bodies are judged as before. Admission
+        /// applies the limits at every height. A tightening rule: a node without it accepts every block a node with it
+        /// does. Unset (long.MaxValue) on mainnet and testnet until the release that activates it; the devnet's value is in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long ContractReadLimitsHeight = long.MaxValue;
+        public const long ContractReadLimitsTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a block carrying a vBTC V2 bridge lock below VBTCService.MinBridgeLockSats (the smallest
         /// withdrawal) is refused. Admission refuses one at every height. A tightening rule. Unset (long.MaxValue) on mainnet until
         /// the release that activates it; testnet from ReleaseRulesTestnetHeight. Testnet value in GlobalsNetworkHeights.

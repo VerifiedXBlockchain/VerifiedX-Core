@@ -140,29 +140,24 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
             await _oneAtATime.WaitAsync(ct);
             try
             {
-                return await Task.Run(() =>
+                var blockLocator = new BlockLocator();
+                foreach (var hash in locator) blockLocator.Blocks.Add(uint256.Parse(hash));
+                var payload = await AskAsync(new GetHeadersPayload(blockLocator), p => p as HeadersPayload, ct);
+                // No Bitcoin node sends more in one message: a longer one is not converted, and its sender is not kept.
+                if (payload.Headers.Count > MaxHeadersPerMessage)
                 {
-                    using var listener = _node.CreateListener();
-                    var blockLocator = new BlockLocator();
-                    foreach (var hash in locator) blockLocator.Blocks.Add(uint256.Parse(hash));
-                    _node.SendMessage(new GetHeadersPayload(blockLocator));
-                    var payload = listener.ReceivePayload<HeadersPayload>(ct);
-                    // No Bitcoin node sends more in one message: a longer one is not converted, and its sender is not kept.
-                    if (payload.Headers.Count > MaxHeadersPerMessage)
-                    {
-                        Offence = $"sent {payload.Headers.Count} headers in one message (at most {MaxHeadersPerMessage})";
-                        try { _node.Dispose(); } catch { }
+                    Offence = $"sent {payload.Headers.Count} headers in one message (at most {MaxHeadersPerMessage})";
+                    try { _node.Dispose(); } catch { }
+                    return null;
+                }
+                var headers = new List<BtcHeader>(payload.Headers.Count);
+                foreach (var raw in payload.Headers)
+                {
+                    if (!BtcHeader.TryParse(Convert.ToHexString(raw.ToBytes()).ToLowerInvariant(), out var header) || header == null)
                         return null;
-                    }
-                    var headers = new List<BtcHeader>(payload.Headers.Count);
-                    foreach (var raw in payload.Headers)
-                    {
-                        if (!BtcHeader.TryParse(Convert.ToHexString(raw.ToBytes()).ToLowerInvariant(), out var header) || header == null)
-                            return null;
-                        headers.Add(header);
-                    }
-                    return headers;
-                }, ct);
+                    headers.Add(header);
+                }
+                return headers;
             }
             catch { return null; }
             finally { _oneAtATime.Release(); }
@@ -173,20 +168,52 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
             await _oneAtATime.WaitAsync(ct);
             try
             {
-                return await Task.Run(() =>
-                {
-                    using var listener = _node.CreateListener();
-                    var wanted = uint256.Parse(hash);
-                    _node.SendMessage(new GetDataPayload(new InventoryVector(InventoryType.MSG_BLOCK, wanted)));
-                    while (true)
-                    {
-                        var block = listener.ReceivePayload<BlockPayload>(ct).Object;
-                        if (block.GetHash() == wanted) return block;
-                    }
-                }, ct);
+                var wanted = uint256.Parse(hash);
+                return await AskAsync(new GetDataPayload(new InventoryVector(InventoryType.MSG_BLOCK, wanted)),
+                    p => p is BlockPayload b && b.Object.GetHash() == wanted ? b.Object : null, ct);
             }
             catch { return null; }
             finally { _oneAtATime.Release(); }
+        }
+
+        /// <summary>
+        /// Sends <paramref name="request"/> and waits for the first message <paramref name="answer"/> takes. Every other
+        /// message the peer sends meanwhile is let go as it arrives: nothing but the answer is kept, however much else
+        /// the peer sends while it is waited for.
+        /// </summary>
+        private async Task<T> AskAsync<T>(Payload request, Func<Payload, T?> answer, CancellationToken ct) where T : class
+        {
+            var answered = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Received(Node node, IncomingMessage message)
+            {
+                if (answered.Task.IsCompleted) return;
+                try
+                {
+                    if (answer(message.Message.Payload) is { } found) answered.TrySetResult(found);
+                }
+                catch (Exception ex) { answered.TrySetException(ex); }
+            }
+            void StateChanged(Node node, NodeState oldState)
+            {
+                if (!node.IsConnected) answered.TrySetException(new InvalidOperationException("the peer disconnected"));
+            }
+
+            _node.MessageReceived += Received;
+            _node.StateChanged += StateChanged;
+            try
+            {
+                if (!_node.IsConnected) throw new InvalidOperationException("the peer is not connected");
+                using var cancelled = ct.Register(() => answered.TrySetCanceled(ct));
+                // Not waited for: a peer that stops reading must not hold the request past its time.
+                _ = _node.SendMessageAsync(request).ContinueWith(sent => answered.TrySetException(sent.Exception!.GetBaseException()),
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                return await answered.Task;
+            }
+            finally
+            {
+                _node.MessageReceived -= Received;
+                _node.StateChanged -= StateChanged;
+            }
         }
 
         public void Dispose()
