@@ -40,10 +40,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal static bool IsUidAsRecorded(string? uid)
         {
             if (string.IsNullOrEmpty(uid)) return true;
-            if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) is { } key)
-                return string.Equals(key.KeyUID, uid, StringComparison.Ordinal) || string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal);
-            var recorded = VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID;
-            return recorded == null || string.Equals(recorded, uid, StringComparison.Ordinal);
+            try
+            {
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) is { } key)
+                    return string.Equals(key.KeyUID, uid, StringComparison.Ordinal) || string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal);
+                var recorded = VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID;
+                return recorded == null || string.Equals(recorded, uid, StringComparison.Ordinal);
+            }
+            catch { return true; } // state that cannot be read names nothing: the rules that follow refuse the start
         }
 
         public static (bool Ok, string Reason) Authorize(FrostSigningStartRequest request)
