@@ -53,6 +53,54 @@ namespace VerifiedXCore.Tests
             finally { (Globals.SeatSuspendBlocks, Globals.TrustModelRepairHeight, Globals.FinalityEnforceHeight) = prior; }
         }
 
+        /// <summary>
+        /// Returns outside the pace leave the pace's allowance to the rest of the queue: with seats 1 and 2 returning from the
+        /// outage and seat 3 a new join, all three enter at one change point where JoinsAt(1) = 1.
+        /// </summary>
+        [Fact]
+        public void ReturnsOutsideThePace_LeaveThePacedJoinForTheRestOfTheQueue()
+        {
+            var prior = (Globals.SeatSuspendBlocks, Globals.TrustModelRepairHeight, Globals.FinalityEnforceHeight);
+            try
+            {
+                Globals.SeatSuspendBlocks = 100_000;
+                Globals.FinalityEnforceHeight = long.MaxValue;
+                Globals.TrustModelRepairHeight = ReturnChangePoint;
+                ReturningSeats(forFinality: true);
+                var rows = DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection);
+                var joiner = rows.FindById(_seats[3].Address)!;
+                joiner.Returning = false;
+                joiner.SuspendedForFinality = false;
+                joiner.SuspendedAtHeight = 0;
+                rows.Upsert(joiner);
+
+                ValidatorSeats.OnBlockStart(ReturnChangePoint);
+                Assert.Equal(_seats.Count, SeatsInP());
+                Assert.Equal(ReturnChangePoint, ValidatorSeats.Row(_seats[3].Address)!.EnteredAtHeight);
+            }
+            finally { (Globals.SeatSuspendBlocks, Globals.TrustModelRepairHeight, Globals.FinalityEnforceHeight) = prior; }
+        }
+
+        /// <summary>Returns outside the pace still stop at MaxSeats: P is never larger than the seats a key can hold.</summary>
+        [Fact]
+        public void ReturnsOutsideThePace_StopAtMaxSeats()
+        {
+            var prior = (Globals.SeatSuspendBlocks, Globals.TrustModelRepairHeight, Globals.FinalityEnforceHeight, ValidatorSeats.MaxSeats);
+            try
+            {
+                Globals.SeatSuspendBlocks = 100_000;
+                Globals.FinalityEnforceHeight = long.MaxValue;
+                Globals.TrustModelRepairHeight = ReturnChangePoint;
+                ValidatorSeats.MaxSeats = 3;
+                ReturningSeats(forFinality: true);
+
+                ValidatorSeats.OnBlockStart(ReturnChangePoint);
+                Assert.Equal(3, SeatsInP());
+                Assert.Equal(3, ValidatorSeats.SetAt(ReturnChangePoint)!.Members.Count);
+            }
+            finally { (Globals.SeatSuspendBlocks, Globals.TrustModelRepairHeight, Globals.FinalityEnforceHeight, ValidatorSeats.MaxSeats) = prior; }
+        }
+
         [Fact]
         public void SeatsSuspendedForTheirOwnSilence_StillReturnAtThePace()
         {
