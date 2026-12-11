@@ -33,6 +33,23 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         internal const string NonCanonicalReference = "WithdrawalRequestHash must be written exactly as the chain records the payment";
 
+        /// <summary>
+        /// Whether <paramref name="uid"/> names a vault or a key exactly as the chain records it. A UID that names nothing
+        /// this node knows passes: the rules that follow refuse it for that.
+        /// </summary>
+        internal static bool IsUidAsRecorded(string? uid)
+        {
+            if (string.IsNullOrEmpty(uid)) return true;
+            try
+            {
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) is { } key)
+                    return string.Equals(key.KeyUID, uid, StringComparison.Ordinal) || string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal);
+                var recorded = VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID;
+                return recorded == null || string.Equals(recorded, uid, StringComparison.Ordinal);
+            }
+            catch { return true; } // state that cannot be read names nothing: the rules that follow refuse the start
+        }
+
         public static (bool Ok, string Reason) Authorize(FrostSigningStartRequest request)
         {
             try
