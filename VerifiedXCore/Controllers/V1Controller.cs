@@ -1337,6 +1337,10 @@ namespace VerifiedXCore.Controllers
 
             message = message.Replace("%2F", "/");
 
+            // A consensus text two of which are slashing evidence is signed only through the consensus path, never here.
+            if (ApiSigningGuard.Refusal(message, Globals.LastBlock.Height + 1) is { } refusal)
+                return $"ERROR - {refusal}";
+
             var account = AccountData.GetSingleAccount(address);
             if(account != null)
             {
