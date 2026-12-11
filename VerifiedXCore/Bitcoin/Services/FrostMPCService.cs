@@ -790,7 +790,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         return;
                     }
                     var json = JObject.Parse(responseBody);
-                    var sharesData = json["Success"]?.Value<bool>() == true ? json["GeneratedShares"]?.ToString() : null;
+                    // A dealer's shares are one text; a list sent in their place is written out no further than an entry
+                    // a recipient opens, and is refused by each recipient as longer than that.
+                    var sharesData = json["Success"]?.Value<bool>() == true ? VerifiedXCore.Utilities.BoundedJson.TextOf(json["GeneratedShares"], FrostDkgBlame.MaxDealerEntryLength) : null;
                     if (string.IsNullOrEmpty(sharesData))
                     {
                         generationFailures[validator.ValidatorAddress] = "did not generate Round 2 shares";
@@ -893,7 +895,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 {
                                     var signature = signatures?[p.Name]?.Type == JTokenType.String ? (string?)signatures[p.Name] : null;
                                     accusations.Add((validator.ValidatorAddress, p.Name, signature));
-                                    LogUtility.Log($"[FROST MPC] {validator.ValidatorAddress} reports the share from {p.Name}: {p.Value}",
+                                    LogUtility.Log($"[FROST MPC] {validator.ValidatorAddress} reports the share from {p.Name}: {VerifiedXCore.Utilities.BoundedJson.TextOf(p.Value, VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.ReferenceBytes)}",
                                         "FrostMPCService.CoordinateShareDistribution");
                                 }
                     }
@@ -936,11 +938,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (sharesByRecipient.TryGetValue(d.Accuser, out var batch) && batch.TryGetValue(d.Accused, out var dealerMap) && idByAddress.TryGetValue(d.Accuser, out var accuserId)
                         && dealerMap.Length <= FrostDkgBlame.MaxDealerEntryLength) // a recipient refuses a longer entry unopened: the dealer's doing (round 12)
                     {
-                        try { sealedShare = JObject.Parse(dealerMap)[accuserId]?.ToString(); } catch { }
+                        try { sealedShare = VerifiedXCore.Utilities.BoundedJson.TextOf(JObject.Parse(dealerMap)[accuserId], dealerMap.Length); } catch { }
                         var url = $"http://{byAddress[d.Accused].IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/reveal/{sessionId}";
                         var content = new StringContent(JsonConvert.SerializeObject(new { Accuser = d.Accuser, Signature = d.Signature }), Encoding.UTF8, "application/json");
                         var response = await _ceremonyHttpClient.PostAsync(url, content);
-                        var ephemeral = response.IsSuccessStatusCode ? JObject.Parse(await response.Content.ReadAsStringAsync())["EphemeralKey"]?.ToString() : null;
+                        var ephemeral = response.IsSuccessStatusCode ? VerifiedXCore.Utilities.BoundedJson.TextOf(JObject.Parse(await response.Content.ReadAsStringAsync())["EphemeralKey"], VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.ReferenceBytes) : null;
                         commitments.TryGetValue(d.Accused, out var dealerCommitment);
                         good = FrostDkgBlame.DisputedShareIsGood(sealedShare, ephemeral, (participantKeys != null && participantKeys.TryGetValue(d.Accuser, out var accuserKey) ? accuserKey : FrostShareCrypto.VerifiedPublicKey(d.Accuser)), sessionId, accuserId, dealerCommitment);
                     }
