@@ -27,6 +27,9 @@ namespace VerifiedXCore.Tests
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
         private readonly Block _priorLastBlock;
+        private readonly long _priorBurnRefundHeight = Globals.BridgeBurnRefundHeight;
+        private readonly bool _priorChainSynced = Globals.IsChainSynced;
+        private readonly string _priorValidatorAddress = Globals.ValidatorAddress;
         private readonly string _run = Guid.NewGuid().ToString("N");
         private readonly List<string> _burns = new();
 
@@ -46,6 +49,9 @@ namespace VerifiedXCore.Tests
             foreach (var burn in _burns) Records.TryRemove(burn, out _);
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
+            Globals.BridgeBurnRefundHeight = _priorBurnRefundHeight;
+            Globals.IsChainSynced = _priorChainSynced;
+            Globals.ValidatorAddress = _priorValidatorAddress;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
@@ -126,7 +132,7 @@ namespace VerifiedXCore.Tests
 
             var missingOnceIsBack = false;
             int Check(long block) => ReopenUnlocksTheChainLost(block,
-                redeemed: burn => burn == held.BaseBurnTxHash ? true : burn == unread.BaseBurnTxHash ? null : burn == missingOnce.BaseBurnTxHash ? missingOnceIsBack : false,
+                redeemed: burn => burn == held.BaseBurnTxHash || burn == settled.BaseBurnTxHash ? true : burn == unread.BaseBurnTxHash ? null : burn == missingOnce.BaseBurnTxHash ? missingOnceIsBack : false,
                 inMempool: tx => tx == backInMempool.CompletionVfxTxHash,
                 stateIsSettled: () => true);
 
@@ -138,6 +144,7 @@ namespace VerifiedXCore.Tests
             Assert.All(new[] { held, backInMempool, unread, bitcoinExit, ownSendWaiting, settled, missingOnce }, r => Assert.Equal(BurnExitStatus.Complete, r.Status));
             Assert.Equal(0, Check(1_010 + RedemptionMissingBlocks));
             Assert.Equal(BurnExitStatus.Complete, missingOnce.Status); // its count started over
+            Assert.Equal(0, settled.RedemptionSeenAtBlock);              // its watch over, read held once more: let go
         }
 
         [Fact]
@@ -240,6 +247,288 @@ namespace VerifiedXCore.Tests
 
             Assert.False(FollowRedemptionOnChain(unpaid, 1_000));
             Assert.Equal(BurnExitStatus.ConsensusReached, unpaid.Status);
+        }
+
+        // ── The end of the watch ────────────────────────────────────────────────────────────────────────────
+
+        private static Task StuckCheck() =>
+            (Task)typeof(BurnExitConsensusService).GetMethod("CheckForStuckExits", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+
+        [Fact]
+        public async Task AnUnlockLostWhileTheCasterWasBehind_IsVotedOnAgain_ThoughItsTipIsNowPastTheWatch()
+        {
+            // The caster saw the unlock at 990, then stalled; meanwhile a reorganisation took the unlock away. It catches
+            // up to a tip past the end of the watch, and its first check reads the chain it caught up to.
+            Globals.IsChainSynced = true;
+            var lost = Track(40, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "lost-tx"; });
+            var tip = 990 + RedemptionWatchBlocks + 100;
+
+            Globals.LastBlock = new Block { Height = tip };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Complete, lost.Status); // found missing once: noted only
+            Assert.Equal(990, lost.RedemptionSeenAtBlock);       // and still watched
+            Assert.Equal(tip, lost.RedemptionMissingSinceBlock);
+
+            Globals.LastBlock = new Block { Height = tip + RedemptionMissingBlocks };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Pending, lost.Status);
+            Assert.Contains(lost, DueForARound(Records.Values, TimeUtil.GetTime()));
+        }
+
+        [Fact]
+        public async Task AnUnlockTheChainStillHoldsAtTheEndOfTheWatch_IsLetGo_AndOneThatCouldNotBeReadIsNot()
+        {
+            Globals.IsChainSynced = true;
+            var held = Track(41, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "held-tx"; });
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(held.BaseBurnTxHash, "POOL_UNLOCK", "held-tx", 990));
+
+            Globals.LastBlock = new Block { Height = 990 + RedemptionWatchBlocks }; // the last block of the watch
+            await StuckCheck();
+            Assert.Equal(990, held.RedemptionSeenAtBlock);
+
+            Globals.LastBlock = new Block { Height = 990 + RedemptionWatchBlocks + 1 };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Complete, held.Status);
+            Assert.Equal(0, held.RedemptionSeenAtBlock); // the watch is over
+            held.DetectedAt = DateTime.UtcNow.AddHours(-30);
+            PruneExpiredRecords();
+            Assert.Null(ProcessedBurnForTests(held.BaseBurnTxHash)); // and the record goes as any completed one does
+
+            // A read that fails past the end of the watch concludes nothing: the record is kept and read again.
+            var unread = Track(42, BurnExitType.VfxPoolUnlock, BurnExitStatus.Complete, r => { r.RedemptionSeenAtBlock = 990; r.CompletionVfxTxHash = "unread-tx"; });
+            Assert.Equal(0, ReopenUnlocksTheChainLost(990 + RedemptionWatchBlocks + 50, redeemed: _ => null, inMempool: _ => false, stateIsSettled: () => true));
+            Assert.Equal(990, unread.RedemptionSeenAtBlock);
+            Assert.Equal(BurnExitStatus.Complete, unread.Status);
+        }
+
+        // ── A refund a reorganisation removed ───────────────────────────────────────────────────────────────
+
+        /// <summary>The chain recording the whole burn refunded, as applying its refund does.</summary>
+        private static void RefundOnChain(string burn, long height)
+        {
+            Assert.True(VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
+            {
+                RefundId = burn, BaseBurnTxHash = burn, BaseBurner = "0xburner", AmountSats = 100,
+                Reason = VBTCBridgeRefundState.BelowSmallestExitReason, VfxTxHash = "refund-tx", VfxHeight = height,
+            }));
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(burn, "BRIDGE_REFUND", "refund-tx", height));
+        }
+
+        /// <summary>A reorganisation onto a branch without the refund: the state rolled back holds neither record.</summary>
+        private static void RefundRolledBack()
+        {
+            VBTCBridgeRefundState.GetCollection().DeleteAll();
+            VBTCBridgeConsumedBurn.GetCollection().DeleteAll();
+        }
+
+        private ProcessedBurnRecord TrackRefund(int n, BurnExitStatus status, Action<ProcessedBurnRecord>? set = null) =>
+            Track(n, BurnExitType.BtcExit, status, r => { r.Amount = 0.000001M; r.BurnerAddress = "0xburner"; r.BtcDestination = "tb1qdestination"; set?.Invoke(r); });
+
+        [Fact]
+        public async Task ARefundThisCasterSent_ThatAReorganisationThenRemoves_IsVotedOnAgain()
+        {
+            Globals.IsChainSynced = true;
+            Globals.BridgeBurnRefundHeight = 1; // a burn below the smallest exit part is refunded
+            // As the caster's refund leaves its record: sent at 995, complete for this caster.
+            var sent = TrackRefund(50, BurnExitStatus.Complete, r => { r.IsRefund = true; r.CompletionVfxTxHash = "refund-tx"; r.CompletionBroadcastAtBlock = 995; });
+            Assert.Equal(VBTCBridgeRefundState.BelowSmallestExitReason, RefundReasonFor(sent, 1_001));
+            RefundOnChain(sent.BaseBurnTxHash, 996);
+
+            await StuckCheck(); // seen mined
+            Assert.Equal(BurnExitStatus.Complete, sent.Status);
+            Assert.Equal(0, sent.CompletionBroadcastAtBlock);
+            Assert.Equal(1_000, sent.RedemptionSeenAtBlock);
+
+            RefundRolledBack();
+            Globals.LastBlock = new Block { Height = 1_001 };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Complete, sent.Status); // found missing once: noted only
+            Globals.LastBlock = new Block { Height = 1_001 + RedemptionMissingBlocks };
+            await StuckCheck();
+
+            Assert.Equal(BurnExitStatus.Pending, sent.Status);
+            Assert.False(sent.IsRefund);
+            Assert.Equal("", sent.CompletionVfxTxHash);
+            Assert.Contains(sent, DueForARound(Records.Values, TimeUtil.GetTime()));
+            Assert.Equal(BridgeCasterConsensus.RefundBurnType, RoundBurnType(sent, 1_005)); // and its round is a refund round again
+        }
+
+        [Fact]
+        public async Task ARefundAnotherCasterSent_IsHeldAndWatched_ByACasterThatVotedForIt()
+        {
+            Globals.IsChainSynced = true;
+            Globals.BridgeBurnRefundHeight = 1;
+            // This caster agreed to the refund; another was the handler. Fifty blocks on, its record is where its round ended.
+            var agreed = TrackRefund(51, BurnExitStatus.ConsensusReached, r => r.DetectedAtBlock = 900);
+            RefundOnChain(agreed.BaseBurnTxHash, 905);
+
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Complete, agreed.Status); // not put to a new round
+            Assert.True(agreed.IsRefund);
+            Assert.Equal(1_000, agreed.RedemptionSeenAtBlock);
+
+            RefundRolledBack();
+            Globals.LastBlock = new Block { Height = 1_001 };
+            await StuckCheck();
+            Globals.LastBlock = new Block { Height = 1_001 + RedemptionMissingBlocks };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Pending, agreed.Status);
+        }
+
+        [Fact]
+        public void APendingBurnAnotherCasterRefunded_IsHeldAndWatched_NotDropped()
+        {
+            Globals.BridgeBurnRefundHeight = 1;
+            var pending = TrackRefund(52, BurnExitStatus.Pending);
+            RefundOnChain(pending.BaseBurnTxHash, 995);
+
+            Assert.Empty(WithoutRedeemed(new List<ProcessedBurnRecord> { pending })); // no round for it
+            Assert.Same(pending, ProcessedBurnForTests(pending.BaseBurnTxHash));       // and the caster still knows the burn
+            Assert.Equal(BurnExitStatus.Complete, pending.Status);
+            Assert.True(pending.IsRefund);
+
+            RefundRolledBack();
+            Assert.Equal(0, ReopenUnlocksTheChainLost(1_001, stateIsSettled: () => true));
+            Assert.Equal(1, ReopenUnlocksTheChainLost(1_001 + RedemptionMissingBlocks, stateIsSettled: () => true));
+            Assert.Equal(BurnExitStatus.Pending, pending.Status);
+
+            // A Bitcoin exit the chain paid, not refunded, is still dropped: Bitcoin may have paid it.
+            var paidExit = Track(53, BurnExitType.BtcExit, BurnExitStatus.Pending);
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(paidExit.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+            WithoutRedeemed(new List<ProcessedBurnRecord> { paidExit });
+            Assert.Null(ProcessedBurnForTests(paidExit.BaseBurnTxHash));
+        }
+
+        [Fact]
+        public async Task AHandlerWhoseRefundIsRefused_BecauseTheChainAlreadyHoldsOne_KeepsTheBurnWatched()
+        {
+            Globals.BridgeBurnRefundHeight = 1;
+            Globals.ValidatorAddress = "xHandlerWithNoAccountHere"; // its refund transaction is not sent
+            var execute = typeof(BurnExitConsensusService).GetMethod("ExecuteBurnRefund", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+            var refunded = TrackRefund(54, BurnExitStatus.ConsensusReached);
+            RefundOnChain(refunded.BaseBurnTxHash, 995);
+            await (Task)execute.Invoke(null, new object[] { refunded, VBTCBridgeRefundState.BelowSmallestExitReason })!;
+            Assert.Equal(BurnExitStatus.Complete, refunded.Status);
+            Assert.True(refunded.IsRefund);
+            Assert.Equal(1_000, refunded.RedemptionSeenAtBlock);
+
+            // One the chain has not refunded fails as before.
+            var notRefunded = TrackRefund(55, BurnExitStatus.ConsensusReached);
+            await (Task)execute.Invoke(null, new object[] { notRefunded, VBTCBridgeRefundState.BelowSmallestExitReason })!;
+            Assert.Equal(BurnExitStatus.Failed, notRefunded.Status);
+            Assert.False(notRefunded.IsRefund);
+        }
+
+        [Fact]
+        public async Task ARecordOnceARefund_ThatBitcoinThenPaidAsAnExit_IsNotWatchedAsARefund()
+        {
+            Globals.IsChainSynced = true;
+            Globals.BridgeBurnRefundHeight = 1;
+            // This caster's refund was never mined: the burn goes back to a round.
+            var record = TrackRefund(57, BurnExitStatus.Complete, r => { r.IsRefund = true; r.CompletionVfxTxHash = "refund-tx"; r.CompletionBroadcastAtBlock = 900; });
+            await RetryUnminedPoolUnlocks(1_000);
+            Assert.False(record.IsRefund);
+
+            // That round paid it as a Bitcoin exit, and the chain's exit is complete.
+            record.Status = BurnExitStatus.VfxTxCreated;
+            record.IsRefund = true; // even were it left set
+            VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = record.BaseBurnTxHash, ExitTxHash = "exit-tx", IsComplete = true });
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(record.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+            Assert.True(FollowRedemptionOnChain(record, 1_000));
+            Assert.False(record.IsRefund);
+            Assert.Equal(0, record.RedemptionSeenAtBlock); // not watched: Bitcoin has paid it
+
+            VBTCBridgeConsumedBurn.GetCollection().DeleteAll();
+            Assert.Equal(0, ReopenUnlocksTheChainLost(1_001, stateIsSettled: () => true));
+            Assert.Equal(0, ReopenUnlocksTheChainLost(1_001 + RedemptionMissingBlocks, stateIsSettled: () => true));
+            Assert.Equal(BurnExitStatus.Complete, record.Status);
+        }
+
+        /// <summary>
+        /// A refund this caster sent, lost to a reorganisation before it was seen mined, together with whatever made the
+        /// burn refundable: the record is made again, to a round that decides afresh whether the burn is refunded or paid.
+        /// </summary>
+        private async Task ARefundSentAndLostBeforeItWasSeenMined_IsMadeAgain(int n, Action<ProcessedBurnRecord> refundable, Action loseTheReason)
+        {
+            Globals.IsChainSynced = true;
+            Globals.BridgeBurnRefundHeight = 1;
+            var sent = TrackRefund(n, BurnExitStatus.Complete, r => { refundable(r); r.IsRefund = true; r.CompletionVfxTxHash = "refund-tx"; r.CompletionBroadcastAtBlock = 995; });
+            Assert.NotNull(RefundReasonFor(sent, 1_001));
+
+            // The replacement branch holds neither the refund nor what made the burn refundable.
+            loseTheReason();
+            Assert.Null(RefundReasonFor(sent, 1_001));
+
+            Globals.LastBlock = new Block { Height = 995 + DroppedUnlockBlocks };
+            await StuckCheck();
+
+            Assert.NotEqual(BurnExitStatus.Complete, sent.Status); // not held as complete for good
+            Assert.False(sent.IsRefund);
+            Assert.Equal(0, sent.CompletionBroadcastAtBlock);
+            Assert.Equal("", sent.CompletionVfxTxHash);
+            Assert.Equal(995 + DroppedUnlockBlocks, sent.DetectedAtBlock); // made again at this height
+        }
+
+        [Fact]
+        public async Task AMinPayoutRefundSent_LostWithItsFailedExitBeforeItWasSeenMined_IsMadeAgain()
+        {
+            var priorMinPayout = Globals.ExitMinPayoutHeight;
+            Globals.ExitMinPayoutHeight = 1;
+            try
+            {
+                string? burn = null;
+                await ARefundSentAndLostBeforeItWasSeenMined_IsMadeAgain(58,
+                    r =>
+                    {
+                        burn = r.BaseBurnTxHash;
+                        r.Amount = 0.004M; // payable in size: refundable only because its exit failed below the holder's minimum
+                        r.MinPayoutSats = 398_000;
+                        VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState
+                        {
+                            BaseBurnTxHash = r.BaseBurnTxHash, ExitTxHash = "exit-tx", AmountSats = 400_000, MinPayoutSats = 398_000,
+                            BtcTxHash = VBTCBridgeBtcExitState.FailedMarkerPrefix + "expired",
+                        });
+                        Assert.Equal(VBTCBridgeRefundState.MinPayoutExitFailedReason, RefundReasonFor(r, 1_001));
+                    },
+                    () => VBTCBridgeBtcExitState.GetCollection().DeleteAll());
+            }
+            finally { Globals.ExitMinPayoutHeight = priorMinPayout; }
+        }
+
+        [Fact]
+        public async Task ABelowSmallestExitRefundSent_LostBeforeItWasSeenMined_IsMadeAgain()
+        {
+            // The reason holds by the burn's size; with refunds no longer taken at the next height it no longer does, and
+            // the record is still followed by what this caster sent.
+            await ARefundSentAndLostBeforeItWasSeenMined_IsMadeAgain(59,
+                r => Assert.Equal(VBTCBridgeRefundState.BelowSmallestExitReason, RefundReasonFor(r, 1_001)),
+                () => Globals.BridgeBurnRefundHeight = long.MaxValue);
+        }
+
+        [Fact]
+        public async Task ARefundReadFromARecentBlock_ThatAReorganisationThenRemoves_IsVotedOnAgain()
+        {
+            var burn = Burn(56);
+            var refundTx = new Transaction
+            {
+                Hash = "refund-tx", TransactionType = TransactionType.VBTC_V2_BRIDGE_BURN_REFUND, FromAddress = "xCaster", ToAddress = "xCaster",
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCBridgeBurnRefund()", BaseBurnTxHash = burn }),
+            };
+            BlockData.GetBlocks().Insert(new Block { Height = 990, Hash = "b990", Transactions = new List<Transaction> { refundTx } });
+            RefundOnChain(burn, 990);
+            await (Task)typeof(BurnExitConsensusService).GetMethod("CatchUpSync", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+
+            var record = ProcessedBurnForTests(burn);
+            Assert.NotNull(record);
+            Assert.Equal(BurnExitStatus.Complete, record!.Status);
+            Assert.True(record.IsRefund);
+            Assert.Equal(990, record.RedemptionSeenAtBlock);
+
+            RefundRolledBack();
+            Assert.Equal(0, ReopenUnlocksTheChainLost(1_001, stateIsSettled: () => true));
+            Assert.Equal(1, ReopenUnlocksTheChainLost(1_001 + RedemptionMissingBlocks, stateIsSettled: () => true));
+            Assert.Equal(BurnExitStatus.Pending, record.Status);
         }
 
     }
