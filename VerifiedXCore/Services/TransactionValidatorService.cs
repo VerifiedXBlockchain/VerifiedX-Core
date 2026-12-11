@@ -5143,6 +5143,9 @@ namespace VerifiedXCore.Services
                     return (false, $"lock {a.LockId} is not named by its own id {rec.LockId}");
                 if (a.UnlockAmount > rec.RemainingAmount + (exact ? 0M : 0.00000001M))
                     return (false, $"lock {a.LockId} has {rec.RemainingAmount} remaining, allocation asks {a.UnlockAmount}");
+                // From VaultRemainderMinimumHeight a lock on a watched vault is drawn whole or keeps the vault's smallest position.
+                if (height >= Globals.VaultRemainderMinimumHeight && Bitcoin.Attestation.BtcVaultLedger.LockRemainderRefusal(rec, a.UnlockAmount) is { } remainder)
+                    return (false, remainder);
                 sum += a.UnlockAmount;
             }
             if (Math.Abs(sum - totalAmount) > (exact ? 0M : 0.00000001M)) return (false, $"allocation sum {sum} != total {totalAmount}"); // exact from the path-audit rules (round 14)
