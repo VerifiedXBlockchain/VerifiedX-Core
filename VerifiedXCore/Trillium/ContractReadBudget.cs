@@ -68,8 +68,20 @@ namespace VerifiedXCore.Trillium
         /// <summary>The call work of each run of the body being read (set by the rules before they read it).</summary>
         internal long CallWorkPerRun { get; set; }
 
-        /// <summary>Compile work each run of the body being read is charged on top of what it compiles (set by the rules).</summary>
-        internal long CompileWorkPerRun { get; set; }
+        /// <summary>
+        /// Compile work the body being read adds on top of its own text, as a block will compile it (set by the rules at
+        /// admission: the clock function a block writes in front of it). Counted with the body's first run, and so in
+        /// every run after it that compiles the body again.
+        /// </summary>
+        internal long BodyCompileWork { get; set; }
+
+        /// <summary>Returns <see cref="BodyCompileWork"/> once (to the body's first run), then 0.</summary>
+        internal long TakeBodyCompileWork()
+        {
+            var work = BodyCompileWork;
+            BodyCompileWork = 0;
+            return work;
+        }
 
         /// <summary>
         /// Before a run that compiles <paramref name="compileWork"/>: counts the run and its work, and returns the limits
@@ -79,7 +91,7 @@ namespace VerifiedXCore.Trillium
         {
             if (++_runs > MaxRuns)
                 throw new ContractReadLimitException($"Reading the code takes more than {MaxRuns} runs.");
-            _compileWork = Add(_compileWork, Add(compileWork, CompileWorkPerRun));
+            _compileWork = Add(_compileWork, compileWork);
             if (_compileWork > MaxCompileWork)
                 throw new ContractReadLimitException($"Reading the code compiles more than {MaxCompileWork} units.");
             _callWork = Add(_callWork, CallWorkPerRun);

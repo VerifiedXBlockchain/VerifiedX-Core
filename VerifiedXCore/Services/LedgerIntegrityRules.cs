@@ -1193,15 +1193,15 @@ namespace VerifiedXCore.Services
                     {
                         if (CompileRefusal(tree.Root) is { } compileRefusal)
                             return compileRefusal;
-                        var (callsWithBuiltins, callWork, clockSize) = ContractCallWork(tree.Root);
+                        var (callsWithBuiltins, callWork) = ContractCallWork(tree.Root);
                         if (callsWithBuiltins > MaxContractCalls)
                             return "Contract code makes too many calls.";
                         if (callWork > MaxContractCallWork)
                             return "Contract code calls more code than a contract may.";
                         budget!.CallWorkPerRun = callWork;
-                        // In a block each run also compiles the clock function written in front of the code; outside one
-                        // (admission) it is counted as if it were, so a body cheap to admit is not dear to every producer.
-                        budget.CompileWorkPerRun = ContractClock.IsSet ? 0 : clockSize;
+                        // A block compiles the body with the clock function ContractClock writes in front of it; admission
+                        // counts the body as the next block will compile it, so what it admits a block can include.
+                        budget.BodyCompileWork = inBlock ? 0 : ClockCompileWork(text, tree.Root, height);
                     }
                     var pending = new Stack<global::Trillium.Syntax.SyntaxNode>();
                     pending.Push(tree.Root);
@@ -1231,6 +1231,20 @@ namespace VerifiedXCore.Services
                 }
             }
             return null;
+        }
+
+        /// <summary>
+        /// The compile work the clock function adds to a body as a block at <paramref name="height"/> made now would run it
+        /// (<see cref="ContractClock.Prepare"/>, from that block's time): the cost of the code it runs less the cost of the
+        /// body. 0 when that block would run the body as it is.
+        /// </summary>
+        private static long ClockCompileWork(string text, global::Trillium.Syntax.SyntaxNode root, long height)
+        {
+            string asRun;
+            using (ContractClock.ForBlock(TimeUtil.GetTime(), height))
+                asRun = ContractClock.Prepare(text);
+            if (asRun == text) return 0;
+            return Math.Max(0, ContractCompileCost(ParseContractBody(asRun).Root).Work - ContractCompileCost(root).Work);
         }
 
         /// <summary>Why compiling the body costs more than <see cref="ContractBodyAllowed"/> allows; null when it does not.</summary>
@@ -1380,10 +1394,10 @@ namespace VerifiedXCore.Services
         /// included, so a call costs the size of the function it enters (its syntax nodes, at least its statements).
         /// Counted as <see cref="ContractCallCost"/> counts calls, every branch taken. Two built-ins are counted as calls
         /// too, unless the body declares its own: dateProc as a block runs it (<see cref="ContractClock"/>), entering a
-        /// function with a branch for every date the body names (<paramref name="ClockSize"/> nodes, 0 when the body calls
-        /// no clock), and getMethods, which writes out and sorts every function on each call.
+        /// function with a branch for every date the body names, and getMethods, which writes out and sorts every
+        /// function on each call.
         /// </summary>
-        internal static (long Calls, long Work, long ClockSize) ContractCallWork(global::Trillium.Syntax.CompilationUnitSyntax root)
+        internal static (long Calls, long Work) ContractCallWork(global::Trillium.Syntax.CompilationUnitSyntax root)
         {
             const long Saturated = 1L << 50; // a sum of two never overflows a long
             var members = root.Members;
@@ -1458,14 +1472,14 @@ namespace VerifiedXCore.Services
                     if (--waiting[caller] == 0) ready.Enqueue(caller);
                 }
             }
-            if (costed < n + 2) return (long.MaxValue, long.MaxValue, size[clock]);
+            if (costed < n + 2) return (long.MaxValue, long.MaxValue);
 
             // The body's own statements run together in one evaluation; each function is also an entry point.
             var globals = Enumerable.Range(0, n).Where(i => members[i] is global::Trillium.Syntax.GlobalStatementSyntax).ToList();
             long Entry(long[] cost) => Math.Max(
                 globals.Aggregate(0L, (sum, i) => Math.Min(Saturated, sum + cost[i])),
                 n == 0 ? 0 : Enumerable.Range(0, n).Max(i => cost[i]));
-            return (Entry(calls), Entry(work), size[clock]);
+            return (Entry(calls), Entry(work));
         }
 
         /// <summary>

@@ -175,7 +175,8 @@ namespace VerifiedXCore.Trillium
 			// Within the contract-body rules every run of the read is counted together: this run compiles every earlier
 			// submission again with its own.
 			var budget = ContractReadBudget.Active;
-			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root).Work;
+			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root).Work
+				+ (_previous == null ? budget.TakeBodyCompileWork() : 0); // the body is the first submission
 			var result = compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork));
 			budget?.AfterRun(result);
 

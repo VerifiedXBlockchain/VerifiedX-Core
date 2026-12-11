@@ -33,6 +33,8 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath;
         private readonly Block _priorLastBlock;
         private readonly long _priorReadHeight = Globals.ContractReadLimitsHeight;
+        private readonly long _priorPathAuditHeight = Globals.PathAuditRulesHeight;
+        private readonly long _priorRunLimitsHeight = Globals.ContractRunLimitsHeight;
         private readonly (PrivateKey Key, string Pub, string Address) _owner = NewKey();
 
         public ContractReadLimitsTests()
@@ -50,6 +52,8 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             Globals.ContractReadLimitsHeight = _priorReadHeight;
+            Globals.PathAuditRulesHeight = _priorPathAuditHeight;
+            Globals.ContractRunLimitsHeight = _priorRunLimitsHeight;
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
             Globals.CustomPath = _priorCustomPath;
@@ -327,26 +331,44 @@ namespace VerifiedXCore.Tests
             Assert.Null(LedgerIntegrityRules.ContractBodyAllowed(Mint(IdRuns("var clock = dateProc(\"600000000000000000\")", ""))));
         }
 
-        /// <summary>A block compiles the clock function in front of the code on every run; admission counts it so too.</summary>
-        [Fact]
-        public void The_clock_function_a_block_compiles_is_counted_at_admission()
+        /// <summary>A royalty contract naming its royalty eight times (23 runs a read), with <paramref name="functions"/> functions, never called, each asking about its own date.</summary>
+        private string Dated(int functions, bool past)
         {
-            // A royalty contract naming its royalty eight times (23 runs a read), with 1,700 functions, never called, each
-            // asking about its own past date: one branch each in the clock function, compiled again on every run.
-            var dated = string.Concat(Enumerable.Range(0, 1_700).Select(i =>
-                "function Dated" + Letters(i) + "() : bool { return dateProc(\"" + (600_000_000_000_000_000L + i) + "\") }\n"));
-            var source = Source(RoyaltyBody()).Replace("let Features = \"1\"\n", "let Features = \"1:1:1:1:1:1:1:1\"\n");
-            var mint = Mint(Pack(source + "\n" + dated));
+            var first = past ? 600_000_000_000_000_000L : DateTime.UtcNow.AddYears(50).Ticks;
+            var dated = string.Concat(Enumerable.Range(0, functions).Select(i =>
+                "function Dated" + Letters(i) + "() : bool { return dateProc(\"" + (first + i) + "\") }\n"));
+            return Pack(Source(RoyaltyBody()).Replace("let Features = \"1\"\n", "let Features = \"1:1:1:1:1:1:1:1\"\n") + "\n" + dated);
+        }
 
-            var (ok, why) = Admit(mint);
+        /// <summary>
+        /// A block compiles the code behind a clock function with a branch for every past date it names, on every run.
+        /// Admission counts the body as the next block will compile it, so what it admits a block can include, and it
+        /// refuses nothing a block would include: the two agree on every size.
+        /// </summary>
+        [Fact]
+        public void Admission_and_a_block_agree_on_a_body_that_reads_the_clock()
+        {
+            // From the next block (the tip is 1,000): the block's clock function, the run limits and the read limits.
+            Globals.ContractReadLimitsHeight = 1_001;
+            Globals.PathAuditRulesHeight = 1_001;
+            Globals.ContractRunLimitsHeight = 1_001;
+            var verdicts = new List<string?>();
+            foreach (var (functions, past) in new[] { (100, true), (200, true), (400, true), (800, true), (1_700, true), (1_700, false) })
+            {
+                var mint = Mint(Dated(functions, past));
+                var admitted = LedgerIntegrityRules.ContractBodyAllowed(mint, 1_001);
+                Assert.Equal(admitted, InBlock(mint, 1_001));
+                verdicts.Add(admitted);
+            }
+            Assert.Null(verdicts[0]);                  // a few hundred past dates: admitted, and mined
+            Assert.NotNull(verdicts[4]);               // thousands: refused by both
+            Assert.Null(verdicts[5]);                  // as many future dates: no branch in the clock function yet
+            Assert.Contains(verdicts, v => v != null && v.Contains("compile", StringComparison.Ordinal));
+
+            // Mempool admission refuses the large one too.
+            var (ok, why) = Admit(Mint(Dated(1_700, past: true)));
             Assert.False(ok);
-            Assert.Equal($"Contract code costs more to run than a contract may: Reading the code compiles more than {ContractReadBudget.MaxCompileWork} units.", why);
-
-            Globals.ContractReadLimitsHeight = 2_000;
-            Assert.Equal(why, InBlock(mint, 2_000));
-
-            // Without the clock the same contract is read as before.
-            Assert.Null(LedgerIntegrityRules.ContractBodyAllowed(Mint(Pack(source + "\n" + dated.Replace("dateProc(", "Undated(") + "function Undated(d : string) : bool { return false }\n"))));
+            Assert.Equal(verdicts[4], why);
         }
 
         /// <summary>getMethods() writes out and sorts every function of the code on each call, for a few steps.</summary>
@@ -419,7 +441,7 @@ namespace VerifiedXCore.Tests
             var tree = LedgerIntegrityRules.ParseContractBody(Source(largest));
             Assert.True(Source(largest).Contains("dateProc", StringComparison.Ordinal));
             var (depth, compileWork) = LedgerIntegrityRules.ContractCompileCost(tree.Root);
-            var (_, callWork, _) = LedgerIntegrityRules.ContractCallWork(tree.Root);
+            var (_, callWork) = LedgerIntegrityRules.ContractCallWork(tree.Root);
             Assert.True(depth * 10 < LedgerIntegrityRules.MaxContractSyntaxDepth, $"depth {depth}");
             Assert.True(compileWork * 5 < LedgerIntegrityRules.MaxContractCompileWork, $"compile {compileWork}");
             Assert.True(callWork * 50 < LedgerIntegrityRules.MaxContractCallWork, $"call work {callWork}");
