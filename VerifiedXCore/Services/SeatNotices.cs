@@ -228,6 +228,13 @@ namespace VerifiedXCore.Services
                             else if (since == VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.UnsweptPublishBlocks)
                                 lines.Add($"[SEATS] ALARM: vault {key.SmartContractUID}'s key {key.DepositAddress} is still not swept {since} blocks after its holder {key.Holder} left: published with the {key.BitcoinSats} sats it holds, its share counted as an adversary's.");
                         }
+                    // A committee rotation that opens at this block without its Bitcoin seed: it draws with the emergency seed or
+                    // the anchor material (VreeElection.RotationSeed), so no stall shows it. Told, and kept in the error log.
+                    if (tell && RotationSeedAlarm(height, db) is { } seedAlarm)
+                    {
+                        lines.Add(seedAlarm);
+                        VerifiedXCore.Utilities.ErrorLogUtility.LogError(seedAlarm, "SeatNotices.AfterCommit()");
+                    }
                     _primed = true;
                 }
                 LastLinesForTests = lines;
@@ -239,6 +246,22 @@ namespace VerifiedXCore.Services
                 VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices at block {height}: {ex.Message}", "SeatNotices.AfterCommit()");
             }
             return lines;
+        }
+
+        /// <summary>
+        /// The alarm for a drawn term's rotation that opens at <paramref name="height"/> (its seed is decided there) without
+        /// its Bitcoin seed, or null: no rotation opens here, or it has its Bitcoin seed.
+        /// </summary>
+        internal static string? RotationSeedAlarm(long height, LiteDatabase? db = null)
+        {
+            var lapse = height + Globals.CommitteeSeedDeadlineBlocks;
+            if (lapse <= Globals.DrawnCommitteeHeight || !ValidatorSeats.IsChangePoint(lapse) || lapse <= Globals.SeatPopulationHeight) return null;
+            var source = VreeElection.RotationSeedAt(lapse, db).Source;
+            if (source == VreeElection.RotationSeedSource.Bitcoin) return null;
+            var inARow = VreeElection.RotationSeeds(height, db)?.MissedBitcoinInARow ?? 1;
+            return source == VreeElection.RotationSeedSource.None
+                ? $"[SEATS] ALARM: the committee's term ending at {lapse} has no Bitcoin seed and no rotation: it lapses into the emergency election ({inARow} rotation(s) in a row without the Bitcoin seed)."
+                : $"[SEATS] ALARM: the committee rotation at {lapse} draws without its Bitcoin seed, with the {(source == VreeElection.RotationSeedSource.Emergency ? "emergency seed" : "VFX anchor material")} ({inARow} rotation(s) in a row without the Bitcoin seed). The attested Bitcoin tip did not move in time: no vault events, or reports held back.";
         }
 
         /// <summary>A key step this node saw reached (node-local, display only): kept so a later sweep does not take it off the feed.</summary>

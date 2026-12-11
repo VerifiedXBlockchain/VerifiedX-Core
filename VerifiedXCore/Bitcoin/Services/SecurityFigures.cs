@@ -85,6 +85,11 @@ namespace VerifiedXCore.Bitcoin.Services
             /// as held by an adversary's share. Their addresses stay watched.
             /// </summary>
             public List<VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyPastExit>? KeysHeldPastExit { get; set; }
+            /// <summary>
+            /// From Globals.DrawnCommitteeHeight (null before): the committee rotations' seeds, the last one's source (Bitcoin,
+            /// Emergency, Anchor, or None) and how many rotations in a row drew without their Bitcoin seed.
+            /// </summary>
+            public VreeElection.RotationSeedReadout? RotationSeeds { get; set; }
         }
 
         /// <summary>
@@ -230,6 +235,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 BridgeCeilingSats = ceiling,
                 BridgeExcessSats = ceiling == null ? null : Math.Max(0L, locked - ceiling.Value),
                 KeysHeldPastExit = next >= Globals.UnsweptResponseHeight ? BtcVaultKeys.HeldPastExit(next, db) : null,
+                RotationSeeds = VreeElection.RotationSeeds(tip, db),
             };
         }
 

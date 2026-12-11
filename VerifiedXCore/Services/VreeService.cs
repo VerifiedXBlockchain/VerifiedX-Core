@@ -921,6 +921,8 @@ namespace VerifiedXCore.Services
                 Dark = epoch.Dark,
                 Rung0 = VreeElection.RungMembers(epoch.Ranked, 0),
                 Addresses = epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal).ToList(),
+                // The committee rotations' seeds: the last decided one's source and how many in a row missed the Bitcoin seed.
+                RotationSeeds = VreeElection.RotationSeeds(tip.Height),
             };
         }
     }
