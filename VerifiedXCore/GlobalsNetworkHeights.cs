@@ -392,10 +392,12 @@ namespace VerifiedXCore
         /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): its burn height, as the hold starts no earlier than the burn.</summary>
         public const long CustomTestNetKeyShareHoldHeight = CustomTestNetSlashBurnRulesHeight;
         /// <summary>
-        /// Marigold's height for the trust model's repairs (Globals.TrustModelRepairHeight). Unset until the release that rolls
-        /// them out: the trust model already ran there without them, so they start above the blocks made before them.
+        /// Marigold's height for the trust model's repairs (Globals.TrustModelRepairHeight): the trust model already ran there
+        /// without them, so they start above the blocks made before them. A seat change point (107,500 + 9 x 600), four change
+        /// points past Marigold's tip of 110,422 on 11 December 2026 at 17:53 UTC, so every node is rolled one caster at a
+        /// time between change points before it.
         /// </summary>
-        public const long CustomTestNetTrustModelRepairHeight = long.MaxValue;
+        public const long CustomTestNetTrustModelRepairHeight = 112_900;
         /// <summary>
         /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
         /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
