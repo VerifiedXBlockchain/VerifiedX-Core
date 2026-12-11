@@ -75,6 +75,18 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>
+        /// Writes a lock row (an update, or the insert of a new one): every write of this store goes here, so the holder
+        /// count's claims move with it (VaultClaims, from Globals.VaultFiguresHeight).
+        /// </summary>
+        private static bool Write(ILiteCollection<VBTCBridgeLockState> col, VBTCBridgeLockState rec, bool insert = false)
+        {
+            var before = !insert && VerifiedXCore.Bitcoin.Attestation.VaultFigures.Built() ? col.FindById(rec.LockId) : null;
+            var written = insert ? col.Insert(rec) != null : col.Update(rec);
+            if (written) VerifiedXCore.Bitcoin.Attestation.VaultClaims.OnLockSaved(before, rec);
+            return written;
+        }
+
+        /// <summary>
         /// The index on a lock's vault UID, open or closed: the UID when it is at most 200 characters, '|long' for a longer
         /// one (LiteDB refuses a key over 1,023 bytes, which is why the plain index on the field was dropped in round 34).
         /// </summary>
@@ -176,7 +188,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 rec.IsUnlocked = false; // un-mark fully consumed since we restored
             }
 
-            return col.Update(rec);
+            return Write(col, rec);
         }
 
         /// <summary>
@@ -191,7 +203,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 rec.IsBlacklisted = false;
                 rec.BlacklistReason += $" (given back at {Globals.BridgeVoidKeepsLocksHeight})";
-                col.Update(rec);
+                Write(col, rec);
             }
             return voided.Count;
         }
@@ -208,7 +220,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 rec.IsBlacklisted = false;
                 rec.BlacklistReason += $" (given back at {Globals.BridgeFailKeepsLocksHeight})";
-                col.Update(rec);
+                Write(col, rec);
             }
             return failed.Count;
         }
@@ -225,7 +237,7 @@ namespace VerifiedXCore.Bitcoin.Models
             rec.UnlockedAmount = Math.Max(0, rec.UnlockedAmount - restoreAmount);
             rec.UnlockedAmountSats = Math.Max(0, rec.UnlockedAmountSats - restoreSats);
             rec.IsUnlocked = false;
-            return col.Update(rec);
+            return Write(col, rec);
         }
 
         /// <summary>
@@ -272,7 +284,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     IsUnlocked = false
                 };
                 InsertStepForTests?.Invoke(rec);
-                GetCollection().Insert(rec);
+                Write(GetCollection(), rec, insert: true);
                 return LockInsert.Inserted;
             }
             catch (Exception ex)
@@ -313,7 +325,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (rec.UnlockedAmount >= rec.Amount || rec.UnlockedAmountSats >= rec.AmountSats)
                     rec.IsUnlocked = true;
 
-                GetCollection().Update(rec);
+                Write(GetCollection(), rec);
                 return true;
             }
             catch (Exception ex)
@@ -336,7 +348,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 rec.UnlockedAmountSats = rec.AmountSats;
                 rec.UnlockTxHash = tx.Hash;
                 rec.ExitBurnTxHash = exitBurnTxHash.Trim();
-                GetCollection().Update(rec);
+                Write(GetCollection(), rec);
                 return true;
             }
             catch (Exception ex)

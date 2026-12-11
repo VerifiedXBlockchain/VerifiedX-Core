@@ -63,6 +63,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 total.LastModifiedHeight = stamp;
                 totals.Upsert(total);
             }
+            // Each holder's open claims on a vault's ledger, and each vault's claimants at zero (the holder limit's count).
+            VaultClaims.Build(d);
             credits.Insert(new BlockCreditRow { BitcoinHeight = BuiltMarker, LastModifiedHeight = stamp });
         }
 

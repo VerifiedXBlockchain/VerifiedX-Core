@@ -209,7 +209,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (PendingNames(contract!, address)) return true;
                 if (!IsHolder(address)) return false;
                 var stored = Stored(contract!, address!, out var exists);
-                return stored != 0M || (exists && BtcVaultLedger.OpenClaimants(contract!.SmartContractUID).Contains(address!));
+                return stored != 0M || (exists && IsClaimant(contract!, address!));
             }
             foreach (var row in Rows(contract))
                 if (row.FromAddress == address || row.ToAddress == address)
@@ -248,6 +248,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return named.Count;
             }
 
+            if (VaultClaims.Kept)
+            {
+                // From VaultFiguresHeight: the claimants at zero are a count kept in state (VaultClaims). A pending address
+                // among them is counted below as a pending one instead, as the read below does.
+                var kept = (contract!.LedgerHolders ?? 0) + VaultClaims.ClaimantsAtZero(contract.SmartContractUID);
+                foreach (var address in PendingHolders(contract))
+                {
+                    var stored = Stored(contract, address, out var exists);
+                    var claimant = VaultClaims.IsClaimant(contract.SmartContractUID, address);
+                    if (claimant && exists && stored == 0M) kept--;
+                    if (!(stored != 0M || (exists && claimant))) kept++;
+                }
+                return kept;
+            }
+
             var count = contract!.LedgerHolders ?? 0;
             var pending = PendingHolders(contract).ToHashSet(StringComparer.Ordinal);
             foreach (var claimant in BtcVaultLedger.OpenClaimants(contract.SmartContractUID))
@@ -261,6 +276,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             return count;
         }
+
+        /// <summary>Whether an open claim of the vault names <paramref name="address"/>: a count kept in state from VaultFiguresHeight, read from the vault's open rows before.</summary>
+        private static bool IsClaimant(SmartContractStateTrei contract, string address) =>
+            VaultClaims.Kept ? VaultClaims.IsClaimant(contract.SmartContractUID, address) : BtcVaultLedger.OpenClaimants(contract.SmartContractUID).Contains(address);
 
         private static IEnumerable<string> PendingHolders(SmartContractStateTrei contract) =>
             Pending(contract).SelectMany(r => new[] { r.FromAddress, r.ToAddress }).Where(IsHolder).Distinct(StringComparer.Ordinal)!;
@@ -313,7 +332,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var (address, delta) in deltas)
             {
                 var id = EntryId(contract.SmartContractUID, address);
-                var entry = entries.FindById(id) ?? new VaultLedgerEntry { Id = id, ContractUid = contract.SmartContractUID, Address = address };
+                var existing = entries.FindById(id);
+                var entry = existing ?? new VaultLedgerEntry { Id = id, ContractUid = contract.SmartContractUID, Address = address };
                 var before = entry.Balance;
                 entry.Balance = before + delta;
                 entry.LastModifiedHeight = StateWriteContext.StampHeight;
@@ -321,6 +341,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 negative += Math.Min(entry.Balance, 0M) - Math.Min(before, 0M);
                 if (!entries.Upsert(entry) && entries.FindById(id)?.Balance != entry.Balance)
                     throw new InvalidOperationException($"The ledger entry of {address} on {contract.SmartContractUID} was not written.");
+                VaultClaims.OnEntryWritten(contract.SmartContractUID, address, existing != null && before == 0M, entry.Balance == 0M);
             }
             contract.LedgerHolders = holders;
             contract.LedgerNegative = negative;
@@ -386,11 +407,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     var entries = Entries();
                     foreach (var (address, balance) in balances)
+                    {
                         entries.Upsert(new VaultLedgerEntry
                         {
                             Id = EntryId(contract.SmartContractUID, address), ContractUid = contract.SmartContractUID, Address = address,
                             Balance = balance, LastModifiedHeight = StateWriteContext.StampHeight,
                         });
+                        VaultClaims.OnEntryWritten(contract.SmartContractUID, address, false, balance == 0M);
+                    }
                     contract.LedgerMoved = true;
                     contract.LedgerHolders = balances.Count(kv => kv.Value != 0M);
                     contract.LedgerNegative = balances.Values.Where(v => v < 0M).Aggregate(0M, (s, v) => s + v);
@@ -431,6 +455,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 entry.Balance = 0M;
                 entry.LastModifiedHeight = StateWriteContext.StampHeight;
                 entries.Update(entry);
+                VaultClaims.OnEntryWritten(contractUid, entry.Address, false, true);
             }
         }
     }

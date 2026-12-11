@@ -85,6 +85,9 @@ namespace VerifiedXCore.Services
             // entry is never deleted (a deleted contract's entries are set to zero), so no tombstones are needed. Left out
             // of a slot, a restored node would read every holder at zero.
             new SnapColl { Tag = "vledger", SourceDb = () => DbContext.DB_SmartContractStateTrei, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.CollectionName, DiffTracked = true },
+            // The holder count's open claims and each vault's claimants at zero (Globals.VaultFiguresHeight). Rows are never
+            // deleted (a count goes to zero), so no tombstones are needed.
+            new SnapColl { Tag = "vclaims", SourceDb = () => DbContext.DB_SmartContractStateTrei, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "wstate", SourceDb = () => DbContext.DB_WorldStateTrei, SourceColl = DbContext.RSRV_WSTATE_TREI },
             new SnapColl { Tag = "decshop", SourceDb = () => DbContext.DB_DecShopStateTrei, SourceColl = DbContext.RSRV_DECSHOPSTATE_TREI },
             new SnapColl { Tag = "dnr", SourceDb = () => DbContext.DB_DNR, SourceColl = DbContext.RSRV_DNR },

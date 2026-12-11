@@ -685,7 +685,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db = null)
         {
             row.LastModifiedHeight = StateWriteContext.StampHeight;
-            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Upsert(row);
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
+            col.Upsert(row);
+            VaultClaims.OnWithdrawalSaved(before, row);
         }
 
         /// <summary>
@@ -884,6 +887,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 || d.GetCollection<AttestationSignerSetRow>(SignerSets).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || d.GetCollection<AttestedHeaderRow>(Headers).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || VaultFigures.ChangedAbove(vfxHeight, d)
+                || VaultClaims.ChangedAbove(vfxHeight)
                 || VerifiedXCore.Services.ValidatorBond.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Bitcoin.Services.BurnAttestations.ChangedAbove(vfxHeight, d)
