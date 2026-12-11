@@ -41,6 +41,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// this node's own watch of Base.
         /// </summary>
         public const int MaxUnverifiedAlertsPerTransaction = 8;
+        /// <summary>The longest signature a proposal or confirmation may carry (a signature and its public key are about 190 characters).</summary>
+        public const int MaxRoundSignatureLength = 512;
         private const int CONSENSUS_CHECK_INTERVAL_MS = 15_000;
         private const int PROPOSAL_WAIT_MS = 8_000;
         private const int CONFIRMATION_WAIT_MS = 8_000;
@@ -781,6 +783,10 @@ namespace VerifiedXCore.Bitcoin.Services
             || (alert.BtcDestination?.Length ?? 0) > MaxAlertFieldLength || (alert.VfxDestinationAddress?.Length ?? 0) > MaxAlertFieldLength
             || (alert.BurnerAddress?.Length ?? 0) > MaxAlertFieldLength || (alert.SenderCasterAddress?.Length ?? 0) > MaxAlertFieldLength;
 
+        private static bool RoundTextTooLong(params string?[] fields) => fields.Any(f => (f?.Length ?? 0) > MaxAlertFieldLength);
+
+        private static bool RoundSignatureTooLong(string? signature) => (signature?.Length ?? 0) > MaxRoundSignatureLength;
+
         /// <summary>
         /// Runs a consensus round using lowest-hash-wins tiebreaking.
         /// </summary>
@@ -992,6 +998,9 @@ namespace VerifiedXCore.Bitcoin.Services
         public static void HandleBurnExitProposal(BurnExitProposal proposal)
         {
             if (proposal == null || string.IsNullOrEmpty(proposal.BaseBurnTxHash)) return;
+            // A held proposal keeps its text as sent: none is longer than a real one can be.
+            if (RoundTextTooLong(proposal.BaseBurnTxHash, proposal.ProposerCasterAddress, proposal.ProposerHash) || RoundSignatureTooLong(proposal.Signature))
+                return;
 
             // Only proposals for burns this node itself tracks; anything else is unbounded noise.
             if (!_processedBurns.ContainsKey(proposal.BaseBurnTxHash))
@@ -1022,6 +1031,10 @@ namespace VerifiedXCore.Bitcoin.Services
         public static void HandleBurnExitConfirmation(BurnExitConfirmation confirmation)
         {
             if (confirmation == null || string.IsNullOrEmpty(confirmation.BaseBurnTxHash)) return;
+            // A held confirmation keeps its text as sent, the agreed handler included: none is longer than a real one can be.
+            if (RoundTextTooLong(confirmation.BaseBurnTxHash, confirmation.ConfirmingCasterAddress, confirmation.AgreedHandlerAddress)
+                || RoundSignatureTooLong(confirmation.Signature) || RoundSignatureTooLong(confirmation.HandlerSignature))
+                return;
 
             // SECURITY: a confirmation counts only from a committee caster whose signature is the
             // bound vote for the burn exactly as THIS caster recorded it.
@@ -2015,6 +2028,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static void PruneExpiredRecords()
         {
             var now = DateTime.UtcNow;
+            var runsRounds = Globals.IsBlockCaster;
             var toRemove = _processedBurns
                 .Where(kvp =>
                     // A pool unlock still watched for a reorganisation is kept until the watch ends.
@@ -2023,7 +2037,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     // An alerted burn this node never found on Base: dropped, and taken again if it is alerted or seen later.
                     // One being looked up right now is left to its round.
                     (kvp.Value.IsUnverifiedAlert && kvp.Value.Status != BurnExitStatus.InConsensus && kvp.Value.RedemptionSeenAtBlock <= 0
-                        && (now - kvp.Value.DetectedAt).TotalMinutes > UNVERIFIED_ALERT_TTL_MINUTES))
+                        && (now - kvp.Value.DetectedAt).TotalMinutes > UNVERIFIED_ALERT_TTL_MINUTES) ||
+                    // An alerted burn found on Base on a node that is not a block caster: it starts no round for it
+                    // (ProcessPendingBurns), so the record would only wait, with the round text held for it, until a
+                    // restart. It is dropped on the same schedule; once this node casts, its watch of Base reads back
+                    // over the burns it passed while it did not.
+                    (!runsRounds && kvp.Value.AlertedBy.Length > 0 && kvp.Value.FoundOnBase && kvp.Value.Status == BurnExitStatus.Pending
+                        && kvp.Value.RedemptionSeenAtBlock <= 0 && (now - kvp.Value.DetectedAt).TotalMinutes > UNVERIFIED_ALERT_TTL_MINUTES))
                 .Select(kvp => kvp.Key).ToList();
 
             foreach (var key in toRemove)
