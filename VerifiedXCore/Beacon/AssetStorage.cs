@@ -5,8 +5,9 @@ namespace VerifiedXCore.Beacon
     /// cannot each spend the same room. A download takes bytes from it before it writes them and gives back what it does
     /// not keep. The folder is walked once and then again at most every <see cref="RecountEvery"/> (or, when a download
     /// is refused, every <see cref="RecountOnRefusalEvery"/>), so files written by other means (thumbnails, a shop's
-    /// files) are counted too without walking the folder for each asset. The disk's free space is read again every
-    /// <see cref="FreeCheckEvery"/> bytes taken.
+    /// files) are counted too without walking the folder for each asset. The disk's free space above the floor is read
+    /// into a headroom that every byte taken is spent from; it is read again when a reservation would overspend it, and
+    /// at least every <see cref="FreeCheckEvery"/> bytes taken, so no reservation is granted past the floor.
     /// </summary>
     internal static class AssetStorage
     {
@@ -14,7 +15,8 @@ namespace VerifiedXCore.Beacon
         private static long _onDisk;            // the folder at its last count, plus downloads finished since
         private static long _inFlight;          // taken by downloads still being written
         private static DateTime _countedAt = DateTime.MinValue;
-        private static long _takenSinceFreeCheck = long.MaxValue;
+        private static long? _headroom;         // free space above the floor at its last reading, less what was taken since
+        private static long _takenSinceFreeCheck;
 
         internal static TimeSpan RecountEvery = TimeSpan.FromMinutes(5);
         internal static TimeSpan RecountOnRefusalEvery = TimeSpan.FromSeconds(30);
@@ -26,7 +28,7 @@ namespace VerifiedXCore.Beacon
             lock (Gate)
             {
                 _countedAt = DateTime.MinValue;
-                _takenSinceFreeCheck = long.MaxValue;
+                _headroom = null;
             }
         }
 
@@ -60,7 +62,7 @@ namespace VerifiedXCore.Beacon
                     if (!Fits(bytes, anyRoom) && DateTime.UtcNow - _countedAt > RecountOnRefusalEvery)
                     {
                         Recount(_assetsFolder);
-                        _takenSinceFreeCheck = long.MaxValue;
+                        _headroom = null;
                     }
                     if (!Fits(bytes, anyRoom))
                         return false;
@@ -68,30 +70,29 @@ namespace VerifiedXCore.Beacon
                     {
                         Taken += bytes;
                         _inFlight += bytes;
+                        _headroom -= bytes;
+                        _takenSinceFreeCheck += bytes;
                     }
                     return true;
                 }
             }
 
             /// <summary>
-            /// Whether <paramref name="bytes"/> more fit under the folder bound and above the free-disk floor. The bytes
-            /// other downloads have taken are set against the free space too, whether or not they are written yet.
+            /// Whether <paramref name="bytes"/> more fit under the folder bound and within the free-disk headroom. When
+            /// the headroom is read, the bytes running downloads have taken are set against it, written or not: the floor
+            /// errs towards refusing.
             /// </summary>
             private bool Fits(long bytes, bool anyRoom)
             {
                 var counted = _onDisk + _inFlight + bytes;
                 if (anyRoom ? counted >= BeaconClient.MaxStoredAssetBytes : counted > BeaconClient.MaxStoredAssetBytes)
                     return false;
-                if (!anyRoom && _takenSinceFreeCheck != long.MaxValue && _takenSinceFreeCheck + bytes < FreeCheckEvery)
+                if (_headroom is not long left || (anyRoom ? left <= 0 : left < bytes) || _takenSinceFreeCheck >= FreeCheckEvery)
                 {
-                    _takenSinceFreeCheck += bytes;
-                    return true;
+                    _headroom = new DriveInfo(_assetsFolder).AvailableFreeSpace - BeaconClient.MinFreeDiskBytes - _inFlight;
+                    _takenSinceFreeCheck = 0;
                 }
-                var free = new DriveInfo(_assetsFolder).AvailableFreeSpace - _inFlight - bytes;
-                if (anyRoom ? free <= BeaconClient.MinFreeDiskBytes : free < BeaconClient.MinFreeDiskBytes)
-                    return false;
-                _takenSinceFreeCheck = anyRoom ? 0 : bytes;
-                return true;
+                return anyRoom ? _headroom > 0 : _headroom >= bytes;
             }
 
             /// <summary>The download kept a file of <paramref name="written"/> bytes: they stay counted, the rest goes back.</summary>

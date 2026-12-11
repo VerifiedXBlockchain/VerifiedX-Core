@@ -225,6 +225,24 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, _beacon.Requests);
         }
 
+        [Theory]
+        [InlineData(true, 4)]
+        [InlineData(false, 4)]
+        [InlineData(true, 2)]
+        [InlineData(false, 2)]
+        public async Task AnAssetLongerThanTheFreeSpaceAboveTheFloor_IsRefused_ThoughSomeRoomIsLeft(bool announced, int assetMiB)
+        {
+            BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;
+            // 1 MiB of free space above the floor; the asset is longer.
+            BeaconClient.MinFreeDiskBytes = new DriveInfo(AssetsFolder()).AvailableFreeSpace - 1 * MiB;
+
+            var (answer, path) = await Download(assetMiB * MiB, announced);
+
+            AssertRefusedForRoom(answer, path);
+            if (announced)
+                Assert.Equal(0, _beacon.Served);
+        }
+
         [Fact]
         public async Task AnAssetWithinTheBounds_IsSavedWhole()
         {
