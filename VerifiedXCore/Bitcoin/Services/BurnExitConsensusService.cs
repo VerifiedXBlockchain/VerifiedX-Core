@@ -1810,8 +1810,10 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (r.Status != BurnExitStatus.Complete || r.CompletionBroadcastAtBlock <= 0)
                 return null;
-            // A refund (Globals.BridgeBurnRefundHeight) is sent and followed the same way: made again if never mined.
-            if (r.ExitType != BurnExitType.VfxPoolUnlock && RefundReasonFor(r, currentBlock + 1) == null)
+            // A refund (Globals.BridgeBurnRefundHeight) is sent and followed the same way: made again if never mined. One
+            // this node sent is followed by its record, not by its reason still holding: a reorganisation that removed the
+            // failed exit it refunded as well left it complete here for good. Made again, its round decides refund or payout.
+            if (r.ExitType != BurnExitType.VfxPoolUnlock && !r.IsRefund && RefundReasonFor(r, currentBlock + 1) == null)
                 return null;
             var age = currentBlock - r.CompletionBroadcastAtBlock;
             if (age <= STUCK_EXIT_BLOCK_THRESHOLD && !(stillPooled != null && age >= DroppedUnlockBlocks && !stillPooled(r.CompletionVfxTxHash)))

@@ -445,6 +445,67 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BurnExitStatus.Complete, record.Status);
         }
 
+        /// <summary>
+        /// A refund this caster sent, lost to a reorganisation before it was seen mined, together with whatever made the
+        /// burn refundable: the record is made again, to a round that decides afresh whether the burn is refunded or paid.
+        /// </summary>
+        private async Task ARefundSentAndLostBeforeItWasSeenMined_IsMadeAgain(int n, Action<ProcessedBurnRecord> refundable, Action loseTheReason)
+        {
+            Globals.IsChainSynced = true;
+            Globals.BridgeBurnRefundHeight = 1;
+            var sent = TrackRefund(n, BurnExitStatus.Complete, r => { refundable(r); r.IsRefund = true; r.CompletionVfxTxHash = "refund-tx"; r.CompletionBroadcastAtBlock = 995; });
+            Assert.NotNull(RefundReasonFor(sent, 1_001));
+
+            // The replacement branch holds neither the refund nor what made the burn refundable.
+            loseTheReason();
+            Assert.Null(RefundReasonFor(sent, 1_001));
+
+            Globals.LastBlock = new Block { Height = 995 + DroppedUnlockBlocks };
+            await StuckCheck();
+
+            Assert.NotEqual(BurnExitStatus.Complete, sent.Status); // not held as complete for good
+            Assert.False(sent.IsRefund);
+            Assert.Equal(0, sent.CompletionBroadcastAtBlock);
+            Assert.Equal("", sent.CompletionVfxTxHash);
+            Assert.Equal(995 + DroppedUnlockBlocks, sent.DetectedAtBlock); // made again at this height
+        }
+
+        [Fact]
+        public async Task AMinPayoutRefundSent_LostWithItsFailedExitBeforeItWasSeenMined_IsMadeAgain()
+        {
+            var priorMinPayout = Globals.ExitMinPayoutHeight;
+            Globals.ExitMinPayoutHeight = 1;
+            try
+            {
+                string? burn = null;
+                await ARefundSentAndLostBeforeItWasSeenMined_IsMadeAgain(58,
+                    r =>
+                    {
+                        burn = r.BaseBurnTxHash;
+                        r.Amount = 0.004M; // payable in size: refundable only because its exit failed below the holder's minimum
+                        r.MinPayoutSats = 398_000;
+                        VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState
+                        {
+                            BaseBurnTxHash = r.BaseBurnTxHash, ExitTxHash = "exit-tx", AmountSats = 400_000, MinPayoutSats = 398_000,
+                            BtcTxHash = VBTCBridgeBtcExitState.FailedMarkerPrefix + "expired",
+                        });
+                        Assert.Equal(VBTCBridgeRefundState.MinPayoutExitFailedReason, RefundReasonFor(r, 1_001));
+                    },
+                    () => VBTCBridgeBtcExitState.GetCollection().DeleteAll());
+            }
+            finally { Globals.ExitMinPayoutHeight = priorMinPayout; }
+        }
+
+        [Fact]
+        public async Task ABelowSmallestExitRefundSent_LostBeforeItWasSeenMined_IsMadeAgain()
+        {
+            // The reason holds by the burn's size; with refunds no longer taken at the next height it no longer does, and
+            // the record is still followed by what this caster sent.
+            await ARefundSentAndLostBeforeItWasSeenMined_IsMadeAgain(59,
+                r => Assert.Equal(VBTCBridgeRefundState.BelowSmallestExitReason, RefundReasonFor(r, 1_001)),
+                () => Globals.BridgeBurnRefundHeight = long.MaxValue);
+        }
+
         [Fact]
         public async Task ARefundReadFromARecentBlock_ThatAReorganisationThenRemoves_IsVotedOnAgain()
         {
