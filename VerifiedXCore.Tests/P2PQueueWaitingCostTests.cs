@@ -1,9 +1,11 @@
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
 using Moq;
+using Newtonsoft.Json;
 using VerifiedXCore;
 using VerifiedXCore.Models;
 using VerifiedXCore.P2P;
+using VerifiedXCore.Services;
 using System.Net;
 using Xunit;
 
@@ -50,16 +52,16 @@ namespace VerifiedXCore.Tests
 
             // The first request takes the peer's single block slot and holds it; the rest wait behind it.
             var requests = new List<Task<bool>>();
-            for (var i = 0; i < 10; i++)
+            for (var i = 0; i < 15; i++)
                 requests.Add(Send(ip, OneMb, SignalRMessageType.Block, gate.Task));
 
             var peer = Globals.MessageLocks[ip];
             var refused = requests.Count(t => t.IsFaulted && t.Exception!.InnerException is HubException);
 
             Assert.Equal(5, refused);
-            Assert.Equal(5, requests.Count(t => !t.IsCompleted));
-            Assert.True(peer.BufferCost <= Globals.MaxBufferCostPerIP, $"peer budget charged {peer.BufferCost}");
-            Assert.Equal(5L * OneMb, Globals.GlobalBufferCost);
+            Assert.Equal(10, requests.Count(t => !t.IsCompleted));
+            Assert.True(peer.BufferCost <= Globals.MaxPeerRequestBytesPerIP, $"peer budget charged {peer.BufferCost}");
+            Assert.Equal(10L * OneMb, Globals.GlobalBufferCost);
 
             Interlocked.Exchange(ref peer.DelayLevel, 0);
             gate.SetResult(true);
@@ -103,12 +105,12 @@ namespace VerifiedXCore.Tests
             const string ip = "10.44.0.1";
             var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            var held = Send(ip, 3 * OneMb, SignalRMessageType.Block, gate.Task);
+            var held = Send(ip, 6 * OneMb, SignalRMessageType.Block, gate.Task);
             var peer = Globals.MessageLocks[ip];
 
-            await Assert.ThrowsAsync<HubException>(() => Send(ip, 3 * OneMb, SignalRMessageType.Block, gate.Task));
-            Assert.Equal(3 * OneMb, peer.BufferCost);
-            Assert.Equal(3L * OneMb, Globals.GlobalBufferCost);
+            await Assert.ThrowsAsync<HubException>(() => Send(ip, 6 * OneMb, SignalRMessageType.Block, gate.Task));
+            Assert.Equal(6 * OneMb, peer.BufferCost);
+            Assert.Equal(6L * OneMb, Globals.GlobalBufferCost);
 
             Interlocked.Exchange(ref peer.DelayLevel, 0);
             gate.SetResult(true);
@@ -121,12 +123,12 @@ namespace VerifiedXCore.Tests
             const string ip = "10.45.0.1";
 
             // A first request above half the peer budget is served, and the budget is free again afterwards.
-            Assert.True(await Send(ip, 3 * OneMb, SignalRMessageType.Block, Task.FromResult(true)));
+            Assert.True(await Send(ip, 6 * OneMb, SignalRMessageType.Block, Task.FromResult(true)));
             var peer = Globals.MessageLocks[ip];
             Assert.Equal(0, peer.BufferCost);
 
             Interlocked.Exchange(ref peer.DelayLevel, 0);
-            Assert.True(await Send(ip, 3 * OneMb, SignalRMessageType.Block, Task.FromResult(true)));
+            Assert.True(await Send(ip, 6 * OneMb, SignalRMessageType.Block, Task.FromResult(true)));
             Interlocked.Exchange(ref peer.DelayLevel, 0);
             Assert.True(await Send(ip, 1024, SignalRMessageType.Transaction, Task.FromResult(true)));
 
@@ -141,7 +143,7 @@ namespace VerifiedXCore.Tests
             const string ip = "10.46.0.1";
 
             await Assert.ThrowsAsync<HubException>(() =>
-                Send(ip, Globals.MaxBufferCostPerIP + 1, SignalRMessageType.Block, Task.FromResult(true)));
+                Send(ip, Globals.MaxPeerRequestBytesPerIP + 1, SignalRMessageType.Block, Task.FromResult(true)));
 
             Assert.Equal(0, Globals.MessageLocks[ip].BufferCost);
             Assert.Equal(0L, Globals.GlobalBufferCost);
@@ -223,13 +225,80 @@ namespace VerifiedXCore.Tests
                 .Select(_ => Send(ip, P2PServer.TransactionQueueCost(tx), SignalRMessageType.Transaction, gate.Task)).ToList();
 
             var admitted = requests.Count(t => !t.IsFaulted);
-            Assert.Equal(2, admitted);
-            Assert.True((long)admitted * sizeof(char) * tx.Data.Length <= Globals.MaxBufferCostPerIP, "what the admitted requests hold is within the budget");
+            Assert.Equal(4, admitted);
+            Assert.True((long)admitted * sizeof(char) * tx.Data.Length <= Globals.MaxPeerRequestBytesPerIP, "what the admitted requests hold is within the budget");
 
             Interlocked.Exchange(ref Globals.MessageLocks[ip].DelayLevel, 0);
             gate.SetResult(true);
             foreach (var request in requests.Where(t => !t.IsFaulted))
                 Assert.True(await request);
+        }
+
+        [Fact]
+        public async Task LargestBlockOnEveryHub_AndTransactionsUnderWay_OfOnePeer_AreAllAdmitted_AndMoreIsRefused()
+        {
+            const string ip = "10.49.0.1";
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            // The largest block a producer builds, a megabyte of pool, in the transactions that cost the most to hold
+            // (the fewest and longest), with its certificate. A validator pushes it to this node's three peer hubs.
+            static Transaction Tx(int dataChars) => new()
+            {
+                Hash = new string('a', 64), FromAddress = new string('x', 34), ToAddress = new string('y', 34),
+                Signature = new string('s', 190), Data = new string('d', dataChars), Amount = 1.5M, Fee = 0.00001M,
+            };
+            var vault = Tx(Globals.MaxVbtcVaultTxSizeBytes - 1024);
+            var block = new Block
+            {
+                Height = 10, Hash = new string('h', 64), PrevHash = new string('p', 64), Validator = new string('x', 34),
+                ValidatorSignature = new string('s', 190), ChainRefId = "ref", StateRoot = new string('r', 64), MerkleRoot = new string('m', 64),
+                Transactions = Enumerable.Range(0, 1024 * 1024 / JsonConvert.SerializeObject(vault).Length).Select(_ => vault).ToList(),
+                ConsensusCertificate = new ConsensusCertificate
+                {
+                    Attestations = Enumerable.Range(0, 5).Select(i => new CasterAttestation { CasterAddress = new string('c', 34), Signature = new string('s', 190), Text = new string('t', 512) }).ToList(),
+                },
+            };
+            // Transactions of the largest ordinary size, still on their way through this node from the same peer.
+            var tx = Tx(LedgerIntegrityRules.DefaultMaxTxSizeBytes - 1024);
+            const int hubs = 3, transactions = 58;
+
+            // Counted as text, a byte a character, the flow is within the 5 MB of text one peer may have under way.
+            var text = hubs * BlockStaging.LocalSize(block)
+                + transactions * (1024L + tx.Data.Length + tx.Hash.Length + tx.ToAddress.Length + tx.FromAddress.Length + tx.Signature.Length);
+            Assert.InRange(text, 4_900_000, Globals.MaxBufferCostPerIP);
+
+            var requests = new List<Task<bool>>();
+            for (var i = 0; i < transactions + hubs; i++)
+            {
+                requests.Add(i < transactions
+                    ? Send(ip, P2PServer.TransactionQueueCost(tx), SignalRMessageType.Transaction, gate.Task)
+                    : Send(ip, BlockStaging.QueueCost(block), SignalRMessageType.Block, gate.Task));
+                // The pace of the requests is not what is measured here.
+                Interlocked.Exchange(ref Globals.MessageLocks[ip].DelayLevel, 0);
+            }
+
+            var peer = Globals.MessageLocks[ip];
+            Assert.DoesNotContain(requests, t => t.IsFaulted);
+            // What is held for it is counted in full: two bytes and more for each character of that text.
+            Assert.InRange((long)peer.BufferCost, sizeof(char) * (text - (hubs + transactions) * 1024L), (long)Globals.MaxPeerRequestBytesPerIP);
+
+            // The same peer sending on: what would pass the budget of memory is dropped, and charges nothing.
+            var held = peer.BufferCost;
+            var more = new[]
+            {
+                Send(ip, BlockStaging.QueueCost(block), SignalRMessageType.Block, gate.Task),
+                Send(ip, P2PServer.TransactionQueueCost(vault), SignalRMessageType.Transaction, gate.Task),
+            };
+            var dropped = more.Count(t => t.IsFaulted && t.Exception!.InnerException is HubException);
+            var heldAfter = peer.BufferCost;
+
+            Interlocked.Exchange(ref peer.DelayLevel, 0);
+            gate.SetResult(true);
+            foreach (var request in requests)
+                Assert.True(await request);
+            Assert.Equal(more.Length, dropped);
+            Assert.Equal(held, heldAfter);
+            Assert.Equal(0, peer.BufferCost);
         }
 
         private static Task<bool> Send(string ip, int cost, SignalRMessageType type, Task<bool> work)

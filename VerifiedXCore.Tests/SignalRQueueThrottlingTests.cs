@@ -192,7 +192,7 @@ namespace VerifiedXCore.Tests
             var messageLock = new MessageLock
             {
                 ConnectionCount = 1,
-                BufferCost = Globals.MaxBufferCostPerIP - 500,
+                BufferCost = Globals.MaxPeerRequestBytesPerIP - 500,
                 LastRequestTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 DelayLevel = 0
             };
