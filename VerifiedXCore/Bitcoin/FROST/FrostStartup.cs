@@ -4116,7 +4116,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// spends those coins makes sure it cannot (a signer that was offline during the vote could not reject).
         /// A completed withdrawal's payout must stand (knocking out its tx after COMPLETE would leave it paid in
         /// vBTC terms but not in BTC); bridge exits have no row and are never reclaimed. FrostStartup adds the
-        /// Bitcoin part: the tx is unknown to every Electrum server (neither in a mempool nor confirmed).
+        /// Bitcoin part: fewer than two Electrum hosts know the tx (in a mempool or a block).
         /// </summary>
         public static (bool Eligible, string Reason) IsPinReclaimEligible(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest? row, long pinnedAt, long now)
         {
@@ -4136,9 +4136,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         private const long RECLAIM_CACHE_SECONDS = 60;
         /// <summary>The reclaim checks under way, one a pin: a request that arrives meanwhile waits for that one's answer.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<(bool Reclaimable, string Reason)>>> _reclaimChecks = new();
-        /// <summary>Asks the Electrum servers whether Bitcoin knows a transaction. Replaceable for tests.</summary>
-        internal static Func<string, Task<VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.TxConfirmationLookup>> ReclaimTxLookup =
-            VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.GetTransactionConfirmationsResilient;
+        /// <summary>
+        /// Asks the Electrum servers, one answer per host, whether Bitcoin knows a transaction, until
+        /// <see cref="VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.ConfirmationAgreementRequired"/> hosts do. Replaceable for tests.
+        /// </summary>
+        internal static Func<string, Task<VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.TxSightings>> ReclaimTxLookup =
+            txid => VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.GetTransactionConfirmationsCorroborated(txid, stopWhenKnown: true);
 
         /// <summary>
         /// Full reclaim rule for one pin. The answer is kept briefly, and while it is being worked out every other
@@ -4177,10 +4180,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                 result = (false, "pin has no txid to look up");
             else
             {
-                var lookup = await ReclaimTxLookup(pin.BtcTxId);
-                result = lookup.Confirmations.HasValue
-                    ? (false, $"tx {pin.BtcTxId} is {(lookup.Confirmations > 0 ? "confirmed" : "in a mempool")}")
-                    : (true, $"{why}; tx {pin.BtcTxId} unknown to {lookup.ServersTried} Electrum server(s) — withheld");
+                // Kept while Bitcoin knows the transaction (in a block or a mempool), as two hosts must say: one server's
+                // answer alone held the coins of a withheld transaction. Reclaiming early does not pay twice: the reclaim
+                // spends at least one of the same coins, so at most one of the two confirms, and the reclaiming withdrawal
+                // is completed only once its own transaction has.
+                var seen = await ReclaimTxLookup(pin.BtcTxId);
+                var required = VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.ConfirmationAgreementRequired;
+                result = seen.Known >= required
+                    ? (false, $"tx {pin.BtcTxId} is {(seen.Confirmed >= required ? "confirmed" : "known")} to {seen.Known} Electrum hosts ({seen.Detail})")
+                    : (true, $"{why}; tx {pin.BtcTxId} known to {seen.Known} Electrum host(s), fewer than {required} — withheld ({seen.Detail})");
             }
 
             _reclaimCache[cacheKey] = (now, result.Item1, result.Item2);

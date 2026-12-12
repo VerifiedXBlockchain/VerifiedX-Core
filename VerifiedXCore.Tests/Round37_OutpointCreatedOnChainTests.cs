@@ -340,12 +340,143 @@ namespace VerifiedXCore.Tests
             string Host(string name) => $"{name}-{Guid.NewGuid():N}.invalid";
             try
             {
-                Assert.Equal(VBTCService.DeferredCompletionAction.Wait, await Resolve((Host("a"), 50002, true, 0), (Host("b"), 50002, false, 0)));   // in a mempool
+                Assert.Equal(VBTCService.DeferredCompletionAction.Wait, await Resolve((Host("a"), 50002, true, 0), (Host("b"), 50002, false, 0)));   // one host has it in a mempool
                 var one = Host("one");
                 Assert.NotEqual(VBTCService.DeferredCompletionAction.Submit, await Resolve((one, 50001, true, 3), (one, 50002, true, 3)));            // one host, two ports
                 Assert.Equal(VBTCService.DeferredCompletionAction.Submit, await Resolve((Host("a"), 50002, true, 3), (Host("b"), 50002, true, 2)));   // two hosts agree
             }
             finally { BitcoinTransactionService.QueryConfirms = priorQuery; }
+        }
+
+        /// <summary>A wallet's reclaim withdrawal whose completion waits for its reclaim transaction, which spends <paramref name="coin"/>.</summary>
+        private (VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest Row, string Reclaim) DeferredReclaim(string coin, string? signedHex = null)
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1760000003";
+            var wrh = Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant();
+            var reclaim = Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant();
+            var parts = coin.Split(':');
+            var coins = Newtonsoft.Json.JsonConvert.SerializeObject(new[] { new VerifiedXCore.Bitcoin.Models.PinnedWithdrawalCoin { TxId = parts[0], Vout = uint.Parse(parts[1]), ValueSats = 100_000, ScriptPubKeyHex = _vault.ScriptPubKey.ToHex() } });
+            Assert.True(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.Save(new VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest
+            {
+                RequestorAddress = "xOwner", OriginalUniqueId = Guid.NewGuid().ToString("N"), SmartContractUID = uid, TransactionHash = wrh, Amount = 0.0005M,
+                BTCDestination = _elsewhere.ToString(), FeeRate = 10, Timestamp = 1, RequestBlockHeight = 400, Status = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalStatus.Requested,
+                CompleteAfterConfirmation = true, CompleteAfterBtcTxId = reclaim, PinnedCoinsJson = coins, PinnedUnsignedTxHex = "0200", DeferredSignedTxHex = signedHex,
+            }));
+            return (VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(wrh, uid)!, reclaim);
+        }
+
+        /// <summary>
+        /// One host (both loopback servers are one host), or two, say the reclaim transaction is in a mempool; the attested
+        /// view shows its coin spent by another transaction, confirmed and buried. The reclaim can never confirm: the
+        /// withdrawal is rebuilt (a mempool answer used to hold it waiting without that being looked at).
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ADeadReclaim_IsRebuilt_WhateverTheServersSayOfIt(bool twoHosts)
+        {
+            var (row, reclaim) = DeferredReclaim(Coin0);
+            _confirmsAnswer[reclaim] = 0;
+            Recording(Id(_spender));
+            Server(new[] { Coin1 }, _spender);
+            Server(new[] { Coin1 }, _spender);
+            var priorQuery = BitcoinTransactionService.QueryConfirms;
+            try
+            {
+                if (twoHosts)
+                {
+                    var (a, b) = ($"a-{Guid.NewGuid():N}.invalid", $"b-{Guid.NewGuid():N}.invalid");
+                    Globals.ClientSettings = Globals.ClientSettings!.Concat(new[] { new ClientSettings { Host = a, Port = 50002, UseSsl = true }, new ClientSettings { Host = b, Port = 50002, UseSsl = true } }).ToList();
+                    BitcoinTransactionService.QueryConfirms = (server, _) => Task.FromResult(server.Host == a || server.Host == b ? (true, 0) : (false, 0));
+                }
+                var (action, message) = await VBTCService.ResolveDeferredCompletion(row, _vault.ToString());
+                Assert.True(action == VBTCService.DeferredCompletionAction.Rebuild, $"{action}: {message}");
+            }
+            finally { BitcoinTransactionService.QueryConfirms = priorQuery; }
+        }
+
+        /// <summary>
+        /// One host alone knows the reclaim transaction and its coin is unspent: it is rebroadcast rather than taken as
+        /// waiting in a mempool on that host's word. Two hosts saying it is in a mempool, and no confirmed spend of its coin
+        /// proven: it waits, and is neither rebuilt nor rebroadcast.
+        /// </summary>
+        [Fact]
+        public async Task AReclaimKnownToOneHost_IsRebroadcast_AndOneKnownToTwoHosts_Waits()
+        {
+            var (row, reclaim) = DeferredReclaim(Coin1, _spender.ToHex());
+            _confirmsAnswer[reclaim] = 0;
+            Recording(Id(_spender));
+            Server(new[] { Coin1 }, _spender);
+            Server(new[] { Coin1 }, _spender);
+
+            var (action, message) = await VBTCService.ResolveDeferredCompletion(row, _vault.ToString());
+            Assert.True(action == VBTCService.DeferredCompletionAction.Wait, $"{action}: {message}");
+            Assert.Contains("rebroadcast", message);
+
+            var loopback = Globals.ClientSettings!.ToList();
+            var (a, b) = ($"a-{Guid.NewGuid():N}.invalid", $"b-{Guid.NewGuid():N}.invalid");
+            var priorQuery = BitcoinTransactionService.QueryConfirms;
+            try
+            {
+                Globals.ClientSettings = loopback.Concat(new[] { new ClientSettings { Host = a, Port = 50002, UseSsl = true }, new ClientSettings { Host = b, Port = 50002, UseSsl = true } }).ToList();
+                BitcoinTransactionService.QueryConfirms = (server, _) => Task.FromResult(server.Host == a || server.Host == b ? (true, 0) : (false, 0));
+                (action, message) = await VBTCService.ResolveDeferredCompletion(row, _vault.ToString());
+                Assert.True(action == VBTCService.DeferredCompletionAction.Wait, $"{action}: {message}");
+                Assert.Contains("is in the mempool", message);
+            }
+            finally { BitcoinTransactionService.QueryConfirms = priorQuery; }
+        }
+
+        /// <summary>An open withdrawal's pin signed an hour ago, past the grace: whether its transaction is known decides the reclaim.</summary>
+        private FrostWithdrawalSigningTracker.ContractPinInfo PinPastItsGrace(string pinnedTx)
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1760000004";
+            var wrh = Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant();
+            Assert.True(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.Save(new VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest
+            {
+                RequestorAddress = "xOwner", OriginalUniqueId = Guid.NewGuid().ToString("N"), SmartContractUID = uid, TransactionHash = wrh, Amount = 0.0005M,
+                BTCDestination = _elsewhere.ToString(), FeeRate = 10, Timestamp = 1, RequestBlockHeight = 400, Status = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalStatus.Requested,
+            }));
+            Assert.True(FrostWithdrawalSigningTracker.RestorePin(uid, wrh, pinnedTx, new List<string> { Coin1 }, VerifiedXCore.Utilities.TimeUtil.GetTime() - 3600));
+            return Assert.Single(FrostWithdrawalSigningTracker.GetContractPins(uid));
+        }
+
+        /// <summary>
+        /// One host (both loopback servers are one host) says a withheld pin's transaction is confirmed, or in a mempool: the
+        /// pin can still be reclaimed (one server's answer used to keep it). Two hosts knowing it keep it.
+        /// </summary>
+        [Theory]
+        [InlineData(3)]
+        [InlineData(0)]
+        public async Task OneHostsAnswer_DoesNotKeepAWithheldPin_AndTwoHostsKnowingItDo(int oneHostSays)
+        {
+            var pinnedTx = Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant();
+            var pin = PinPastItsGrace(pinnedTx);
+            try
+            {
+                _confirmsAnswer[pinnedTx] = oneHostSays;
+                Server(new[] { Coin1 });
+                Server(new[] { Coin1 });
+                var (reclaimable, why) = await VerifiedXCore.Bitcoin.FROST.FrostStartup.IsPinReclaimableAsync(pin);
+                Assert.True(reclaimable, why);
+
+                var known = PinPastItsGrace(Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant());
+                var (a, b) = ($"a-{Guid.NewGuid():N}.invalid", $"b-{Guid.NewGuid():N}.invalid");
+                var priorQuery = BitcoinTransactionService.QueryConfirms;
+                try
+                {
+                    Globals.ClientSettings = new List<ClientSettings> { new() { Host = a, Port = 50002, UseSsl = true }, new() { Host = b, Port = 50002, UseSsl = true } };
+                    BitcoinTransactionService.QueryConfirms = (_, _) => Task.FromResult((true, oneHostSays));
+                    (reclaimable, why) = await VerifiedXCore.Bitcoin.FROST.FrostStartup.IsPinReclaimableAsync(known);
+                    Assert.False(reclaimable, why);
+                }
+                finally
+                {
+                    BitcoinTransactionService.QueryConfirms = priorQuery;
+                    FrostWithdrawalSigningTracker.ClearContractPin(known.ScUID, "test over");
+                }
+            }
+            finally { FrostWithdrawalSigningTracker.ClearContractPin(pin.ScUID, "test over"); }
         }
 
         /// <summary>
