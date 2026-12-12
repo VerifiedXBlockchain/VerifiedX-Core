@@ -283,6 +283,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static bool TryTake(string source) => TryTake(source, ChecksPerSourceAMinute);
 
+        /// <summary>
+        /// The same budget for the signatures on a key holder's word of where it is (FrostHolderEndpoints), in a table
+        /// of its own: sources filling one route's table never refuse a new source on the other.
+        /// </summary>
+        private static readonly Dictionary<string, (long WindowStartMs, int Used)> UsedForHolderAddresses = new(StringComparer.Ordinal);
+
+        /// <summary>Takes one check of a holder's signature posted by <paramref name="caller"/>, from its source's budget.</summary>
+        public static bool TryTakeForHolderAddress(System.Net.IPAddress? caller) =>
+            TryTake(UsedForHolderAddresses, "source:" + (VerifiedXCore.Utilities.RemoteIp.Group(caller, v4Bits: 32) ?? "unknown"), ChecksPerSourceAMinute, MaxSources);
+
         private static bool TryTake(string source, int perMinute) => TryTake(Used, source, perMinute, MaxSources);
 
         private static bool TryTakeMember(string member) =>
@@ -313,7 +323,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static void Clear()
         {
-            lock (Used) { Used.Clear(); UsedByMembers.Clear(); }
+            lock (Used) { Used.Clear(); UsedByMembers.Clear(); UsedForHolderAddresses.Clear(); }
             _registeredIps = null;
         }
     }

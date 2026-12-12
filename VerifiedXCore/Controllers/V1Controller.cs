@@ -499,7 +499,7 @@ namespace VerifiedXCore.Controllers
                             Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13
                             VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                             VerifiedXCore.Services.WalletEncryptionService.RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
-                            output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Password has been stored for {Globals.PasswordClearTime} minutes." });
+                            output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Password has been stored {ClientCallService.PasswordKeptFor()}." });
                         }
                         else
                         {
