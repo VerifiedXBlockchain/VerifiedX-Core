@@ -382,6 +382,21 @@ namespace VerifiedXCore.Beacon
         /// </summary>
         internal static long MaxAssetBytes = 152L * 1024 * 1024;
 
+        /// <summary>
+        /// The most a node keeps in its NFT asset folder, every contract's assets and thumbnails together, when it downloads
+        /// another asset (config NFTAssetStorageMaxMB). Each NFT sent to a node names assets for it to download, so without
+        /// a bound on all of them together the senders decide how much of its disk they fill.
+        /// </summary>
+        internal static long MaxStoredAssetBytes = DefaultStoredAssetMB * 1024 * 1024;
+        internal const long DefaultStoredAssetMB = 2048;
+
+        /// <summary>
+        /// The free space an asset download leaves on the disk the asset folder is on, whatever room the folder's bound
+        /// still gives. Not a constant only so that tests can raise it.
+        /// </summary>
+        internal static long MinFreeDiskBytes = 1024L * 1024 * 1024;
+
+
         public static async Task<BeaconResponse> Receive_New(string fileName, string TargetIP, int Port, string scUID)
         {
             bool fileExist = File.Exists(NFTAssetFileUtility.CreateNFTAssetPath(fileName, scUID));
@@ -407,6 +422,18 @@ namespace VerifiedXCore.Beacon
                         return new BeaconResponse { Status = -1, Description = "Bad Extension Type" };
                     }
 
+                    BeaconResponse NoRoom()
+                    {
+                        const string noRoom = "The node's NFT asset storage is full (NFTAssetStorageMaxMB, or the disk's free space)";
+                        SCLogUtility.Log($"{noRoom}: {fileName} of {scUID} was not downloaded.", "BeaconClient.Receive_New()");
+                        return new BeaconResponse { Status = -1, Description = noRoom };
+                    }
+                    // Every byte written is taken first from the count all downloads share (AssetStorage); nothing is
+                    // asked of the beacon when the node keeps no more assets.
+                    using var storage = new AssetStorage.Reservation(Path.GetDirectoryName(Path.GetDirectoryName(saveArea)!)!);
+                    if (!storage.AnyRoom())
+                        return NoRoom();
+
                     string url = $"http://{serverIpAddress}:{serverPort}/download/{scUID}/{fileName}";
 
                     // The body is read as it arrives, so a file refused at its first bytes is not downloaded any further.
@@ -425,6 +452,8 @@ namespace VerifiedXCore.Beacon
                     const string tooLong = "The asset is longer than this node downloads";
                     if (response.Content.Headers.ContentLength > MaxAssetBytes)
                         return new BeaconResponse { Status = -1, Description = tooLong };
+                    if (response.Content.Headers.ContentLength is long announced && !storage.TryTake(announced))
+                        return NoRoom();
 
                     // The start of the file says what it is, whatever its name: an image of a kind that is not kept is never written.
                     using var content = await response.Content.ReadAsStreamAsync(deadline.Token);
@@ -438,6 +467,8 @@ namespace VerifiedXCore.Beacon
                     }
                     if (ImageKindRefusal(head.AsSpan(0, read)) is { } refusal)
                         return new BeaconResponse { Status = -1, Description = refusal };
+                    if (!storage.Cover(read))
+                        return NoRoom();
 
                     // Written beside its place under a name of this download's own and moved there whole: a download that
                     // breaks off leaves no file that reads as the asset, and no other asset's file is touched. The name
@@ -460,11 +491,14 @@ namespace VerifiedXCore.Beacon
                                 written += n;
                                 if (written > MaxAssetBytes)
                                     return new BeaconResponse { Status = -1, Description = tooLong };
+                                if (!storage.Cover(written))
+                                    return NoRoom();
                                 await fileStream.WriteAsync(buffer.AsMemory(0, n), deadline.Token);
                             }
                         }
                         File.Move(partial, saveArea, overwrite: true);
                         created = false;
+                        storage.Keep(new FileInfo(saveArea).Length);
                     }
                     finally
                     {

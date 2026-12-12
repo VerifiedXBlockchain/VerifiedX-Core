@@ -851,7 +851,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     var burner = ev.Event?.Burner ?? "";
                     var amount = ev.Event?.Amount ?? BigInteger.Zero;
                     var btcDest = ev.Event?.BtcDestination?.Trim() ?? "";
-                    if (string.IsNullOrEmpty(burner) || string.IsNullOrEmpty(btcDest)) continue;
+                    if (string.IsNullOrEmpty(burner)) continue;
+                    // A destination that is empty once trimmed is no address: from Globals.BridgeUnpayableBurnRefundHeight its
+                    // burn goes to the casters, who refund it; before, it is passed over as it always was.
+                    if (string.IsNullOrEmpty(btcDest) && VBTCService.NextBlockHeight < Globals.BridgeUnpayableBurnRefundHeight) continue;
                     if (amount > long.MaxValue || amount <= 0) continue;
 
                     if (string.IsNullOrEmpty(log.TransactionHash)) continue;
