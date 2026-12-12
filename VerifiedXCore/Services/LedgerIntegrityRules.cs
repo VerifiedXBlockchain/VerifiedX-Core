@@ -801,6 +801,10 @@ namespace VerifiedXCore.Services
             var colon = uid.LastIndexOf(':');
             if (colon < 0 || !long.TryParse(uid.AsSpan(colon + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var made))
                 return "A vBTC V2 vault's UID ends in the time it was made (the UID the key ceremony ran under).";
+            // From the height a vault's UID is made from its owner's address: a vault created under another's UID (one seen in
+            // that owner's key ceremony, created first) made the owner's creation fail and its deposit address the creator's.
+            if (height >= Globals.VaultUidBoundHeight && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.UidBoundTo(uid, tx.FromAddress))
+                return "A vBTC V2 vault's UID is made from its owner's address: this one was not made for the address creating the vault.";
             if (made > tx.Timestamp + 3600 || made < tx.Timestamp - VaultUidFreshSeconds)
                 return $"This vBTC V2 vault's UID was not made within the last {VaultUidFreshSeconds / 86400} days. Run the key ceremony again for a new vault.";
             if (height >= Globals.PathAuditRulesHeight)

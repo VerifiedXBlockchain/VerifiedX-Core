@@ -290,6 +290,44 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>A new vBTC V2 contract UID. The DKG runs under this id so the attestations name the contract.</summary>
         public static string NewContractUid() => Guid.NewGuid().ToString("N") + ":" + VerifiedXCore.Utilities.TimeUtil.GetTime().ToString();
 
+        /// <summary>The counters a UID's hash may take for one owner and second (<see cref="UidBoundTo"/>).</summary>
+        public const int BoundUidCounters = 64;
+        private static long _boundUidCounter;
+
+        /// <summary>
+        /// A new vBTC V2 vault UID bound to <paramref name="owner"/>: the part before its time is the first 32 hex digits of
+        /// SHA-256 over the owner, the time and a counter, so only the owner can create a vault under it
+        /// (<see cref="UidBoundTo"/>, from Globals.VaultUidBoundHeight). The same "hash:time" form as before.
+        /// </summary>
+        public static string NewContractUid(string owner)
+        {
+            var time = VerifiedXCore.Utilities.TimeUtil.GetTime();
+            var counter = (int)(System.Threading.Interlocked.Increment(ref _boundUidCounter) % BoundUidCounters);
+            return BoundUidHash(owner, time, counter) + ":" + time.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static string BoundUidHash(string owner, long time, int counter) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                $"VFX-VAULT-UID|{owner}|{time.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{counter}"))).ToLowerInvariant()[..32];
+
+        /// <summary>
+        /// Whether <paramref name="uid"/> was made for <paramref name="owner"/> by <see cref="NewContractUid(string)"/>: its part
+        /// before the time is the hash of the owner, that time and one of the <see cref="BoundUidCounters"/> counters. A
+        /// front-runner that saw the owner's ceremony cannot create a vault under its UID (it would need a hash of its own
+        /// address to equal the owner's), so the owner's creation is not refused and no node hands out the front-runner's
+        /// deposit address under that UID.
+        /// </summary>
+        public static bool UidBoundTo(string? uid, string? owner)
+        {
+            if (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(owner)) return false;
+            var colon = uid.LastIndexOf(':');
+            if (colon != 32 || !long.TryParse(uid.AsSpan(colon + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var time)) return false;
+            var hash = uid[..colon];
+            for (var counter = 0; counter < BoundUidCounters; counter++)
+                if (string.Equals(BoundUidHash(owner, time, counter), hash, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
         /// <summary>The Bitcoin network consensus uses: fixed by the chain, not by configuration.</summary>
         public static Network ConsensusNetwork => Globals.IsTestNet ? Network.VfxSignet : Network.Main;
 
