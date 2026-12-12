@@ -84,15 +84,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// withdrawal: until the withdrawal is settled by it the owner's figure carries it as a loss, and it is not one,
         /// so the share is worked out as if it were still held.
         /// </summary>
-        internal static long ShortfallShare(string scUID, long amountSats, long vfxHeight, LiteDatabase? db = null, long paidOutSats = 0)
+        internal static long ShortfallShare(string scUID, long amountSats, long vfxHeight, LiteDatabase? db = null, long paidOutSats = 0) =>
+            amountSats <= 0 ? 0 : ShareOf(ShortfallOf(scUID, vfxHeight, db), amountSats, paidOutSats);
+
+        /// <summary>
+        /// What <see cref="ShortfallShare"/> reads of a vault, read once: whether a shortfall is shared at all, the owner's
+        /// figure and the vault's backing. A caller that works out the shares of many rows of one vault with nothing
+        /// written in between (matching a payment to the vault's open rows, or a row to the vault's kept payments) reads
+        /// these once, not once per row: each read of the owner's figure reads the vault's deposits, young coins and paid
+        /// withdrawals.
+        /// </summary>
+        private static long _ownerFigureReads;
+        /// <summary>How many times a vault's owner figure has been worked out in this process (a test counts the reads one block makes).</summary>
+        internal static long OwnerFigureReads => System.Threading.Interlocked.Read(ref _ownerFigureReads);
+
+        internal readonly record struct VaultShortfall(decimal? Owner, long BackingSats);
+
+        /// <summary>The vault's <see cref="VaultShortfall"/> as it stands, for payments fixed or settled at <paramref name="vfxHeight"/>.</summary>
+        internal static VaultShortfall ShortfallOf(string scUID, long vfxHeight, LiteDatabase? db = null)
         {
-            if (amountSats <= 0) return 0;
-            if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight && BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return 0;
-            if (OwnerFigure(scUID) is not { } owner || owner >= 0M) return 0;
+            if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight && BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return default;
+            if (OwnerFigure(scUID) is not { } owner || owner >= 0M) return default;
+            // The same backing figure as the owner's: Bitcoin under a stranded retired key backs no claim (BtcVaultKeys.BackingSats).
+            return new VaultShortfall(owner, BtcVaultKeys.BackingSats(scUID, db));
+        }
+
+        /// <summary>A payment's share of the shortfall <paramref name="figure"/> describes (<see cref="ShortfallShare"/>).</summary>
+        internal static long ShareOf(VaultShortfall figure, long amountSats, long paidOutSats = 0)
+        {
+            if (amountSats <= 0 || figure.Owner is not { } owner || owner >= 0M) return 0;
             var shortfall = (long)Math.Ceiling(-owner * BtcAttestBalance.SatsPerBtc) - Math.Max(0, paidOutSats);
             if (shortfall <= 0) return 0;
-            // The same backing figure as the owner's: Bitcoin under a stranded retired key backs no claim (BtcVaultKeys.BackingSats).
-            var held = BtcVaultKeys.BackingSats(scUID, db) + Math.Max(0, paidOutSats);
+            var held = figure.BackingSats + Math.Max(0, paidOutSats);
             var claims = held + shortfall;
             if (claims <= 0) return 0;
             var share = (long)Math.Ceiling((decimal)shortfall * amountSats / claims);
@@ -111,6 +134,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </remarks>
         private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null, bool withYoungCoins = true)
         {
+            System.Threading.Interlocked.Increment(ref _ownerFigureReads);
             var state = SmartContractStateTrei.GetSmartContractState(scUID);
             if (state == null || string.IsNullOrEmpty(state.OwnerAddress)) return null;
             // A coin not yet deep enough is the vault's all the same: it waits to be spent by its owner, it is no shortfall.
@@ -273,6 +297,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static long ShareLeftUnpaid(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db = null, long paidOutSats = 0) =>
             ShareGivenBackSats(row) + ShortfallShare(row.SmartContractUID, OwedSats(row), vfxHeight, db, paidOutSats);
+
+        /// <summary><see cref="ShareLeftUnpaid(VaultWithdrawalRow, long, LiteDatabase?, long)"/> with the vault's figures already read.</summary>
+        internal static long ShareLeftUnpaid(VaultWithdrawalRow row, VaultShortfall figure, long paidOutSats) =>
+            ShareGivenBackSats(row) + ShareOf(figure, OwedSats(row), paidOutSats);
 
         /// <summary>
         /// The locks an exit gives back for <paramref name="parts"/>, less what their shares given back already restored on

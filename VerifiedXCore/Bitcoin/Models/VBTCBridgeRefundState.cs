@@ -38,6 +38,19 @@ namespace VerifiedXCore.Bitcoin.Models
         public const string MinPayoutExitFailedReason = "MIN_PAYOUT_EXIT_FAILED";
 
         /// <summary>
+        /// The refund of a Bitcoin exit burn whose destination is not a Bitcoin address on this network
+        /// (Globals.BridgeUnpayableBurnRefundHeight): no exit to it is accepted. The refund carries the destination.
+        /// </summary>
+        public const string UnpayableBtcDestinationReason = "UNPAYABLE_BTC_DESTINATION";
+
+        /// <summary>
+        /// The refund of an exit to VFX below the smallest position a holder keeps on a watched vault
+        /// (BtcVaultLedger.MinPositionBtc, Globals.BridgeUnpayableBurnRefundHeight): no pool unlock may pay it to a
+        /// destination that holds no position there.
+        /// </summary>
+        public const string BelowSmallestPositionReason = "BELOW_SMALLEST_POSITION";
+
+        /// <summary>
         /// A part of an exit that its vault could not pay after its transaction was voided while another part was paid
         /// (Globals.ExitPartRefundHeight): written by the chain, not by a transaction, under "{burn}#{vault}".
         /// </summary>

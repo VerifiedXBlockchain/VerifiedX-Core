@@ -148,8 +148,10 @@ namespace VerifiedXCore
             Globals.KeyShareHoldHeight = Globals.IsTestNet ? Globals.KeyShareHoldTestnetHeight : Globals.KeyShareHoldHeight;
             Globals.TrustModelRepairHeight = Globals.IsTestNet ? Globals.TrustModelRepairTestnetHeight : Globals.TrustModelRepairHeight;
             Globals.SaleBuyerCapHeight = Globals.IsTestNet ? Globals.SaleBuyerCapTestnetHeight : Globals.SaleBuyerCapHeight;
-            // END v2 testnet
             Globals.ContractReadLimitsHeight = Globals.IsTestNet ? Globals.ContractReadLimitsTestnetHeight : Globals.ContractReadLimitsHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeUnpayableBurnRefundTestnetHeight : Globals.BridgeUnpayableBurnRefundHeight;
+            Globals.VaultFiguresHeight = Globals.IsTestNet ? Globals.VaultFiguresTestnetHeight : Globals.VaultFiguresHeight;
+            // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
             Globals.CommitteeSeedDeadlineBlocks = Globals.CommitteeSeedDeadlineStandardBlocks;
@@ -585,8 +587,10 @@ namespace VerifiedXCore
             Globals.KeyShareHoldHeight = CustomTestNetKeyShareHoldHeight;
             Globals.TrustModelRepairHeight = CustomTestNetTrustModelRepairHeight;
             Globals.SaleBuyerCapHeight = CustomTestNetReportV2RulesHeight;
-            // END v2 marigold
             Globals.ContractReadLimitsHeight = CustomTestNetContractReadLimitsHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
+            // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
             Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;
