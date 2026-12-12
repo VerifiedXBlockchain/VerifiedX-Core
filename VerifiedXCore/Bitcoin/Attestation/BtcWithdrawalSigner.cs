@@ -117,6 +117,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current;
                     // Where the key holders are, kept while they are active: asked for their share after they exit.
                     if (!string.IsNullOrEmpty(me)) VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.NoteActiveHolders();
+                    // A holder that has left says where it is now, and where the others that left said they are is asked.
+                    if (!string.IsNullOrEmpty(me)) await VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.KeepFoundAsync(me);
                     if (!string.IsNullOrEmpty(me)
                         && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.BitcoinAttestationRecordHeight
                         && VBTCCancellationVoteService.NodeIsAtNetworkHeight().Ready)
