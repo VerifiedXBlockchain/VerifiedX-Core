@@ -66,12 +66,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static HashSet<string> GetCommitteeForHeight(long height)
         {
-            try
-            {
-                var rec = CasterMembershipStore.GetCommitteeForHeight(height);
-                if (rec != null && rec.Count > 0) return rec;
-            }
-            catch { }
+            // A record that cannot be read is a fault of this node, not the absence of one: the seeds do not govern the
+            // height, and votes counted against them would be counted otherwise than on every other node.
+            var rec = VerifiedXCore.Data.NodeStateFaultException.OnRead($"the caster membership record for block {height}", () => CasterMembershipStore.GetCommitteeForHeight(height));
+            if (rec != null && rec.Count > 0) return rec;
 
             return SeedCommitteeForNetwork(Globals.IsTestNet);
         }
