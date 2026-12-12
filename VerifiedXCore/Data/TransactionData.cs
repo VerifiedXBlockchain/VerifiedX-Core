@@ -758,6 +758,23 @@ namespace VerifiedXCore.Data
             // Bridge transactions this pass left out only because BridgeIntraBlockGuard refused them (what the block's earlier
             // selected transactions claimed): tried again when a replaced transaction gives its claims back.
             var leftOutForClaims = new List<Transaction>();
+            // Takes those left out whose claims are free now, in their order: each only at a sender and nonce no selected
+            // transaction holds, and none at the one reserved for a replacement about to take its place.
+            void TakeLeftOut(string? reservedSender, long reservedNonce)
+            {
+                foreach (var leftOut in leftOutForClaims.ToList())
+                {
+                    if (leftOut.FromAddress == reservedSender && leftOut.Nonce == reservedNonce)
+                        continue;
+                    if (approvedMemPoolList.Any(a => a.FromAddress == leftOut.FromAddress && a.Nonce == leftOut.Nonce))
+                        continue;
+                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState).Ok)
+                    {
+                        approvedMemPoolList.Add(leftOut);
+                        leftOutForClaims.Remove(leftOut);
+                    }
+                }
+            }
             var queuedMempoolTxList = new List<Transaction>();
 
             queuedMempoolTxList = Globals.NetworkBlockQueue.Values.SelectMany(x => x.Transactions).ToList();
@@ -1274,17 +1291,9 @@ namespace VerifiedXCore.Data
                                                     VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(existingTx, poolBridgeState);
                                                     // Those its claims kept out earlier in this pass are taken now, in their order, ahead of the
                                                     // replacement: left out, a sender could keep other draws on its locks out of every block
-                                                    // with a bridge transaction it replaces itself.
-                                                    foreach (var leftOut in leftOutForClaims.ToList())
-                                                    {
-                                                        if (approvedMemPoolList.Any(a => a.FromAddress == leftOut.FromAddress && a.Nonce == leftOut.Nonce))
-                                                            continue;
-                                                        if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState).Ok)
-                                                        {
-                                                            approvedMemPoolList.Add(leftOut);
-                                                            leftOutForClaims.Remove(leftOut);
-                                                        }
-                                                    }
+                                                    // with a bridge transaction it replaces itself. The replacement's own sender and nonce stay
+                                                    // reserved for it.
+                                                    TakeLeftOut(tx.FromAddress, tx.Nonce);
                                                     await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash);
                                                     ReleasePrivateMempoolNullifiersForTx(existingTx.Hash); // its nullifier claims go with it (round 20)
 
@@ -1297,7 +1306,9 @@ namespace VerifiedXCore.Data
                                                         await localTxDb.UpdateSafeAsync(localTx);
                                                     }
 
-                                                    var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
+                                                    var (bridgeBatchOk, bridgeBatchReason) = approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce)
+                                                        ? (false, $"nonce {tx.Nonce} of {tx.FromAddress} is already taken in this block")
+                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
 
                                                     if (bridgeBatchOk)
 
@@ -1307,6 +1318,8 @@ namespace VerifiedXCore.Data
                                                     {
                                                         LogUtility.Log($"[ProcessTxPool] Skipping bridge tx {tx.Hash} for this block: {bridgeBatchReason}", "TransactionData.ProcessTxPool()");
                                                         leftOutForClaims.Add(tx);
+                                                        // Not taken: its nonce is free again for one left out earlier.
+                                                        TakeLeftOut(null, 0);
                                                     }
                                                 }
                                                 else

@@ -222,14 +222,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A plain payment of <paramref name="sender"/> at its state's nonce, paying a fee.</summary>
-        private VfxTx PaymentBy(V sender, long timestamp)
+        private VfxTx PaymentBy(V sender, long timestamp, decimal extraFee = 0M)
         {
             var tx = new VfxTx
             {
                 Timestamp = timestamp, FromAddress = sender.Address, ToAddress = _holder.Address, Amount = 1M.ToNormalizeDecimal(), Fee = 0M, Nonce = StateNonce(sender.Address),
                 TransactionType = TransactionType.TX, TransactionRating = TransactionRating.A,
             };
-            tx.Fee = FeeCalcService.CalculateTXFee(tx).ToNormalizeDecimal();
+            tx.Fee = (FeeCalcService.CalculateTXFee(tx) + extraFee).ToNormalizeDecimal();
             tx.Build();
             tx.Signature = SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
             return tx;
@@ -289,5 +289,144 @@ namespace VerifiedXCore.Tests
                 TransactionData.GetPool().DeleteAllSafe();
             }
         }
-    }
+    
+        /// <summary>
+        /// Two senders replace their transactions in turn while a draw on a lock waits for its claims. B's unlock claims the
+        /// lock, so A's unlock waits; A's payment takes A's nonce; B's payment replaces B's unlock, and A's unlock still
+        /// waits (A's nonce is taken); A's second payment, paying more, replaces A's first. A's unlock is not taken into the
+        /// nonce kept for that replacement, so the proposal never holds two transactions of one sender at one nonce, and its
+        /// transactions pass as block validation judges them: each nonce in turn, and the bridge claims of the block.
+        /// </summary>
+        [Fact]
+        public async Task SuccessiveReplacements_NeverPutTwoTransactionsOfOneSenderAtOneNonce_InTheProposal()
+        {
+            var prior = (BaseBridgeService.BurnEventsForTests, Globals.TXHeightRule4);
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var lockId = await Lock(vault.Uid, 0.003M);
+                Globals.TXHeightRule4 = Tip - 1;
+                BaseBridgeService.BurnEventsForTests = (_, vfx) => vfx
+                    ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 100_000, Destination = Minter.Address }, "")
+                    : (false, null, "No matching burn event emitted by the bridge contract");
+                var a = Signers[1];
+                var b = Signers[2];
+                var now = TimeUtil.GetTime();
+
+                var bUnlock = PoolUnlockBy(b, now - 50, NewBurn(), lockId, vault.Uid, 0.001M);
+                var aUnlock = PoolUnlockBy(a, now - 40, NewBurn(), lockId, vault.Uid, 0.001M);
+                var aPayment = PaymentBy(a, now - 30);
+                var bPayment = PaymentBy(b, now - 20);
+                var aSecondPayment = PaymentBy(a, now - 10, extraFee: 0.001M);
+                var all = new[] { bUnlock, aUnlock, aPayment, bPayment, aSecondPayment };
+                foreach (var tx in all) { var (ok, why) = await TransactionValidatorService.VerifyTX(tx); Assert.True(ok, why); }
+                Assert.True(aSecondPayment.Fee > aPayment.Fee);
+                foreach (var tx in all) TransactionData.GetPool().InsertSafe(tx);
+
+                var proposed = await TransactionData.ProcessTxPool();
+                Assert.Equal(new HashSet<string> { bPayment.Hash, aSecondPayment.Hash }, proposed.Select(t => t.Hash).ToHashSet());
+                Assert.Equal(proposed.Count, proposed.Select(t => (t.FromAddress, t.Nonce)).Distinct().Count());
+
+                var nonces = new Dictionary<string, long>();
+                var claims = new BridgeIntraBlockGuard.State();
+                foreach (var tx in proposed)
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx, false, true, false, nonces, false, Tip + 1);
+                    Assert.True(ok, why);
+                    Assert.True(BridgeIntraBlockGuard.TryRegister(tx, claims, Tip + 1).Ok);
+                }
+                Assert.NotNull(TransactionData.GetPool().FindOne(t => t.Hash == aUnlock.Hash)); // waits for a later block
+            }
+            finally
+            {
+                (BaseBridgeService.BurnEventsForTests, Globals.TXHeightRule4) = prior;
+                TransactionData.GetPool().DeleteAllSafe();
+            }
+        }
+
+        // ── A partly paid Bitcoin exit: its unpaid parts are given back before it completes ───────────────────
+
+        private static System.Collections.Concurrent.ConcurrentDictionary<string, BurnExitConsensusService.ProcessedBurnRecord> BurnRecords =>
+            (System.Collections.Concurrent.ConcurrentDictionary<string, BurnExitConsensusService.ProcessedBurnRecord>)typeof(BurnExitConsensusService)
+                .GetField("_processedBurns", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+
+        private static Task StuckExitCheck() =>
+            (Task)typeof(BurnExitConsensusService).GetMethod("CheckForStuckExits", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, null)!;
+
+        /// <summary>
+        /// One vault of a Bitcoin exit paid and the other could not sign, while a heartbeat of the caster waited in the pool.
+        /// The FAIL for the unpaid part could not be sent beside it, and the completion went anyway: once it was mined the
+        /// unpaid lock could not be given back, and the stuck-exit check only sent the completion again. Now the unpaid
+        /// part is kept on the burn's record: the check sends its FAIL once nothing of the caster waits, and the completion
+        /// only once that FAIL is mined. The unpaid lock is given back; the Bitcoin payment is not made again.
+        /// </summary>
+        [Fact]
+        public async Task APartlyPaidExit_GivesItsUnpaidPartBack_BeforeItCompletes_WhileAHeartbeatWaits()
+        {
+            var older = await CreateVault(H1 - 50);
+            await Start();
+            SeatTheCommittee();
+            var paidLock = await Lock(older.Uid, 0.002M);
+            var unpaidLock = await Lock(older.Uid, 0.002M);
+            var burn = NewBurn();
+            var exit = await Mine(Exit(burn, BtcDest, (paidLock, older.Uid, 0.001M), (unpaidLock, older.Uid, 0.001M)));
+            Assert.Equal(0.001M, VBTCBridgeLockState.GetByLockId(unpaidLock)!.RemainingAmount);
+            var unpaid = new List<PoolUnlockAllocation> { new() { LockId = unpaidLock, SmartContractUID = older.Uid, UnlockAmount = 0.001M } };
+            var paidTxid = new string('c', 64);
+            var record = new BurnExitConsensusService.ProcessedBurnRecord
+            {
+                BaseBurnTxHash = burn, ExitType = BurnExitConsensusService.BurnExitType.BtcExit, Status = BurnExitConsensusService.BurnExitStatus.FrostInProgress,
+                Amount = 0.002M, BtcDestination = BtcDest, FieldsFromBase = true, CompletionVfxTxHash = exit.Hash,
+                BtcTxHash = paidTxid, FailedParts = unpaid,
+            };
+            BurnRecords[burn] = record;
+            try
+            {
+                await AsTheHandler(async () =>
+                {
+                    Globals.TXHeightRule4 = Tip - 1;
+                    TransactionData.GetPool().InsertSafe(new VfxTx
+                    {
+                        Hash = "waiting-heartbeat", FromAddress = Caster.Address, ToAddress = Caster.Address, Nonce = StateNonce(Caster.Address),
+                        TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, Data = "{}",
+                    });
+
+                    // As ExecuteBtcExit does after the payments: the completion waits, nothing is sent beside the heartbeat.
+                    Assert.False(await BurnExitConsensusService.FailedPartsClosed(record, Caster.Address, 0));
+                    Assert.Equal("waiting-heartbeat", Assert.Single(PooledFrom(Caster.Address)).Hash);
+
+                    // The heartbeat is mined; at the next check the FAIL is sent, and still no completion.
+                    TransactionData.GetPool().DeleteManySafe(t => t.Hash == "waiting-heartbeat");
+                    record.DetectedAtBlock = Tip - 100;
+                    await StuckExitCheck();
+                    var fail = Assert.Single(PooledFrom(Caster.Address));
+                    Assert.Equal(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL, fail.TransactionType);
+                    Assert.NotEqual(BurnExitConsensusService.BurnExitStatus.Complete, record.Status);
+
+                    // While it waits, a check sends neither another FAIL nor the completion.
+                    record.DetectedAtBlock = Tip - 100;
+                    await StuckExitCheck();
+                    Assert.Equal(fail.Hash, Assert.Single(PooledFrom(Caster.Address)).Hash);
+
+                    // Mined: the unpaid lock is given back, and the next check sends the completion.
+                    await MinedFromThePool(fail);
+                    Assert.Equal(0.002M, VBTCBridgeLockState.GetByLockId(unpaidLock)!.RemainingAmount);
+                    record.DetectedAtBlock = Tip - 100;
+                    await StuckExitCheck();
+                    var complete = Assert.Single(PooledFrom(Caster.Address));
+                    Assert.Equal(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, complete.TransactionType);
+                    Assert.Equal(BurnExitConsensusService.BurnExitStatus.Complete, record.Status);
+                    Assert.Empty(record.FailedParts);
+                    await MinedFromThePool(complete);
+                    Assert.Equal(0.002M, VBTCBridgeLockState.GetByLockId(unpaidLock)!.RemainingAmount);
+                    Assert.Equal(0.001M, VBTCBridgeLockState.GetByLockId(paidLock)!.RemainingAmount);
+                    return true;
+                });
+            }
+            finally { BurnRecords.TryRemove(burn, out _); }
+        }
+}
 }

@@ -81,6 +81,11 @@ namespace VerifiedXCore.Bitcoin.Services
             public string BtcWithdrawalsJson { get; set; } = "";
             /// <summary>Serialized PoolUnlockAllocation list — the original allocations reserved by EXIT_TO_BTC.</summary>
             public string AllocationsJson { get; set; } = "";
+            /// <summary>
+            /// The parts of a Bitcoin exit whose vaults could not pay, until the FAIL transaction that gives their locks back
+            /// is mined. The exit's completion is not sent before (FailedPartsClosed).
+            /// </summary>
+            public List<PoolUnlockAllocation> FailedParts { get; set; } = new();
             /// <summary>Unix seconds before which no new consensus round is attempted (backoff after a transient failure).</summary>
             public long NextAttemptAt { get; set; }
             /// <summary>Rounds in a row that did not reach the threshold: how long the next retry waits (RetryDelaySeconds).</summary>
@@ -1805,37 +1810,18 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     LogUtility.Log($"[BurnExitConsensus] Partial FROST failure: {btcWithdrawals.Count} succeeded, {failedAllocations.Count} allocation(s) failed. Broadcasting FAIL TX for failed locks.",
                         "BurnExitConsensusService.ExecuteBtcExit()");
-
-                    try
-                    {
-                        var partialFailResult = await VBTCService.CreateBridgeExitToBTCFailTx(
-                            ownerAddress,
-                            record.BaseBurnTxHash,
-                            record.CompletionVfxTxHash,
-                            failedAllocations,
-                            $"Partial FROST failure: {failedAllocations.Count} lock(s) failed");
-
-                        if (partialFailResult.Success)
-                        {
-                            LogUtility.Log($"[BurnExitConsensus] Partial FAIL TX broadcast: {partialFailResult.TxHashOrError}. Failed locks will be restored/blacklisted on-chain.",
-                                "BurnExitConsensusService.ExecuteBtcExit()");
-                            // The completion waits for the failure to be mined: mined first, it closed the exit and the
-                            // failure was refused, leaving the failed parts' locks drawn for good (fifth review, round 22).
-                            if (!await WaitForVfxTxConfirmation(partialFailResult.TxHashOrError, 300_000))
-                                LogUtility.Log("[BurnExitConsensus] Partial FAIL TX not confirmed in time; completing anyway.", "BurnExitConsensusService.ExecuteBtcExit()");
-                        }
-                        else
-                        {
-                            ErrorLogUtility.LogError($"[BurnExitConsensus] Partial FAIL TX broadcast failed: {partialFailResult.TxHashOrError}. Failed locks remain deducted.",
-                                "BurnExitConsensusService.ExecuteBtcExit()");
-                        }
-                    }
-                    catch (Exception partialFailEx)
-                    {
-                        ErrorLogUtility.LogError($"[BurnExitConsensus] Partial FAIL TX exception: {partialFailEx.Message}",
-                            "BurnExitConsensusService.ExecuteBtcExit()");
-                    }
+                    record.FailedParts = failedAllocations;
                 }
+            }
+
+            // The completion waits for the failed parts' FAIL to be mined: mined first, it closed the exit and the failure
+            // was refused, leaving the failed parts' locks drawn for good (fifth review, round 22). Not yet: the stuck-exit
+            // check sends what is missing later, and only the FAIL and the completion; the Bitcoin payments are not made again.
+            if (!await FailedPartsClosed(record, ownerAddress, 300_000))
+            {
+                LogUtility.Log($"[BurnExitConsensus] BTC exit {record.BaseBurnTxHash}: the completion waits for the failed parts' FAIL TX to be mined.",
+                    "BurnExitConsensusService.ExecuteBtcExit()");
+                return;
             }
 
             LogUtility.Log($"[BurnExitConsensus] BTC exit: {btcWithdrawals.Count} BTC tx(s) broadcast, total={totalWithdrawnBtc} BTC. Now broadcasting VFX EXIT_TO_BTC_COMPLETE.",
@@ -1861,6 +1847,57 @@ namespace VerifiedXCore.Bitcoin.Services
             record.Status = BurnExitStatus.Complete;
             LogUtility.Log($"[BurnExitConsensus] BTC exit complete! {btcWithdrawals.Count} BTC tx(s), VFX Complete TX: {completeResult.TxHashOrError}",
                 "BurnExitConsensusService.ExecuteBtcExit()");
+        }
+
+        /// <summary>
+        /// Whether a Bitcoin exit's completion may be sent: no part of it is still waiting for the FAIL that gives back the
+        /// locks its vaults could not pay (<see cref="ProcessedBurnRecord.FailedParts"/>). Until the chain holds that
+        /// FAIL, it is sent (again, when it is not waiting in the pool), and the completion waits; this node waits up to
+        /// <paramref name="waitMs"/> for it to be mined. A FAIL a rule refuses is given up as before, and the completion goes.
+        /// </summary>
+        internal static async Task<bool> FailedPartsClosed(ProcessedBurnRecord record, string ownerAddress, int waitMs)
+        {
+            var failed = record.FailedParts;
+            if (failed.Count == 0) return true;
+            if (FailedPartsGivenBack(record.BaseBurnTxHash, failed))
+            {
+                record.FailedParts = new();
+                return true;
+            }
+
+            var sent = await VBTCService.CreateBridgeExitToBTCFailTx(ownerAddress, record.BaseBurnTxHash, record.CompletionVfxTxHash, failed,
+                $"Partial FROST failure: {failed.Count} lock(s) failed");
+            if (!sent.Success)
+            {
+                // Its FAIL, or another transaction of this caster, waits in the pool, or its nonce fell behind: tried again.
+                if (TransactionData.IsMempoolRefusal(sent.TxHashOrError) || VerifiedXCore.Services.TransactionValidatorService.IsNonceRefusal(sent.TxHashOrError))
+                {
+                    LogUtility.Log($"[BurnExitConsensus] FAIL TX for the unpaid parts of burn {record.BaseBurnTxHash} not sent yet ({sent.TxHashOrError}).", "BurnExitConsensusService");
+                    return false;
+                }
+                ErrorLogUtility.LogError($"[BurnExitConsensus] FAIL TX for the unpaid parts of burn {record.BaseBurnTxHash} refused: {sent.TxHashOrError}. Failed locks remain deducted.",
+                    "BurnExitConsensusService");
+                record.FailedParts = new();
+                return true;
+            }
+            LogUtility.Log($"[BurnExitConsensus] FAIL TX for the unpaid parts of burn {record.BaseBurnTxHash}: {sent.TxHashOrError}. Failed locks will be restored on-chain.",
+                "BurnExitConsensusService");
+            if (waitMs <= 0 || !await WaitForVfxTxConfirmation(sent.TxHashOrError, waitMs) || !FailedPartsGivenBack(record.BaseBurnTxHash, failed))
+                return false;
+            record.FailedParts = new();
+            return true;
+        }
+
+        /// <summary>
+        /// Whether the chain has taken <paramref name="failed"/> out of the burn's open exit (its FAIL is mined), or holds no
+        /// open exit for the burn, so a completion has nothing to wait for.
+        /// </summary>
+        private static bool FailedPartsGivenBack(string burn, List<PoolUnlockAllocation> failed)
+        {
+            var exit = VBTCBridgeBtcExitState.GetByBurnTxHash(burn);
+            if (exit == null || exit.IsComplete) return true;
+            var planned = Attestation.BtcWithdrawals.AllocationsOf(exit);
+            return !failed.Any(f => planned.Any(p => p.LockId == f.LockId && p.UnlockAmount == f.UnlockAmount));
         }
 
         private static async Task<bool> WaitForVfxTxConfirmation(string txHash, int timeoutMs)
@@ -2120,6 +2157,13 @@ namespace VerifiedXCore.Bitcoin.Services
                             {
                                 BtcTxHash = h.Trim()
                             }).ToList();
+                        }
+
+                        // The parts its vaults could not pay are given back first: the completion waits for their FAIL.
+                        if (!await FailedPartsClosed(stuck, ownerAddress, 0))
+                        {
+                            stuck.DetectedAtBlock = currentBlock;
+                            continue;
                         }
 
                         var completeResult = await VBTCService.CreateBridgeExitToBTCCompleteTx(
