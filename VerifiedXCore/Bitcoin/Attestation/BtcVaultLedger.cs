@@ -273,7 +273,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (tx?.Data == null || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK) return shares;
             try
             {
-                var data = JObject.Parse(tx.Data);
+                var data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height); // as validation reads the unlock
                 var destination = VerifiedXCore.Bitcoin.Services.BridgeTxRules.PoolUnlockCredited(data, height);
                 if (string.IsNullOrEmpty(destination)) return shares;
                 var byVault = new Dictionary<string, decimal>(StringComparer.Ordinal);
@@ -287,7 +287,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var (uid, share) in byVault)
                 {
                     if (!BtcAttestBalance.IsAttestedVault(uid)) continue;
-                    var contract = SmartContractStateTrei.GetSmartContractState(uid);
+                    var contract = SmartContractStateTrei.GetSmartContractHeader(uid); // the owner only, not the ledger rows
                     if (contract == null || string.Equals(destination, contract.OwnerAddress, StringComparison.Ordinal)) continue;
                     shares.Add((contract.SmartContractUID, destination, share));
                 }
