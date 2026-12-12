@@ -220,7 +220,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal(7, await SentAt(7, 5, 9)); // Base holds a transaction at 7: the same slot
             Assert.Equal(7, await SentAt(7, 7, 7)); // nothing at 7 reached Base
             Assert.Equal(9, await SentAt(7, 8, 9)); // a transaction at 7 is in a block: the next nonce
-            Assert.Equal(6, await SentAt(7, 5, 6)); // nothing at 6: a send at 7 would wait behind it
+
+            // Nothing at 6, so the earlier send at 7 waits behind it and can still go into a block: nothing is sent at 6
+            // or anywhere else, the earlier nonce is kept, and the lock says why.
+            var before = sentAt.Count;
+            BridgeLockRecord.Change(record.LockId, r => { r.MintTxNonce = 7; r.Status = BridgeLockStatus.AttestationReady; });
+            AccountNoncesForTests = _ => Task.FromResult((5L, 6L));
+            var held = await SubmitMintWithProofAsUser(Stored(record), record.OwnerAddress, "0xbase");
+            Assert.Equal(MintSend.Held, held.Outcome);
+            Assert.Equal(before, sentAt.Count);
+            Assert.Equal(7, Stored(record).MintTxNonce);
+            Assert.Equal(BridgeLockStatus.AttestationReady, Stored(record).Status);
+            Assert.Contains("missing", Stored(record).ErrorMessage);
+            Assert.Null(NonceFor(7, 5, 6));
+            Assert.Equal(7, NonceFor(7, 7, 7));
+            Assert.Equal(9, NonceFor(7, 8, 9));
+            Assert.Equal(4, NonceFor(null, 3, 4));
 
             // A send Base refuses holds no nonce: the earlier send's is kept, or none, so the next send is not aimed at a
             // slot another transaction of the account holds.
@@ -262,8 +277,8 @@ namespace VerifiedXCore.Tests
                 var payer = ValidatorEthKeyService.DeriveBaseAddressFromAccount(holder);
                 var record = NewLock(holder, BridgeLockStatus.AttestationReady);
                 record.ValidatorSignatures = new Dictionary<string, string> { ["0x00000000000000000000000000000000000000c1"] = "0x" + new string('1', 130) };
-                record.MintTxNonce = 7; // an earlier send at 7 may still be on its way
                 BridgeLockRecord.Save(record);
+                BridgeLockRecord.Change(record.LockId, r => r.MintTxNonce = 7); // an earlier send at 7 may still be on its way
 
                 var raw = new List<string>();
                 var noncesAskedFor = new List<string>();
@@ -318,6 +333,139 @@ namespace VerifiedXCore.Tests
             var fields = (Nethereum.RLP.RLPCollection)Nethereum.RLP.RLP.Decode(typed ? bytes[1..] : bytes);
             var nonce = fields[typed ? 1 : 0].RLPData ?? Array.Empty<byte>();
             return nonce.Aggregate(0L, (n, b) => (n << 8) | b);
+        }
+
+        [Fact]
+        public async Task AnEarlierSendBehindAMissingNonce_IsNeverSentAgainAtASecondNonce_AndIsMintedWhenItLands()
+        {
+            var record = NewLock(await Holder(), BridgeLockStatus.Locked);
+            var collected = 0;
+            CollectForTests = _ => { collected++; return Signed("signer"); };
+            var sentAt = new List<long?>();
+            SendMintForTests = r => { sentAt.Add(r.MintTxNonce); throw new TimeoutException("no answer"); };
+            AccountNoncesForTests = _ => Task.FromResult((7L, 7L));
+            await FirstRun(record);
+            Assert.Equal(new long?[] { 7 }, sentAt);
+
+            // Base has dropped a transaction of the account at 6 (it now holds up to 5 and nothing from 6): the lost send at 7
+            // waits behind that gap and can still land once it is filled.
+            AccountNoncesForTests = _ => Task.FromResult((5L, 6L));
+            var now = Stored(record).RelayedAtUtc!.Value + SentMintFollowedSeconds;
+            for (var look = 0; look < 3; look++)
+            {
+                var at = await ToTheLook(record, now);
+                Assert.Equal(0, await RecheckStoppedMintsAsync(at));
+                now = at;
+            }
+            Assert.Equal(new long?[] { 7 }, sentAt); // no second nonce
+            Assert.Equal(1, collected); // nor signatures collected for one
+            Assert.Equal(7, Stored(record).MintTxNonce);
+            Assert.Contains("missing", Stored(record).ErrorMessage);
+            Assert.Equal(3, Stored(record).AutoRetries); // looks, bounded like any other
+
+            // The gap is filled and the earlier send lands: the lock is minted, and nothing more is sent.
+            LockMintedOnBaseForTests = _ => Task.FromResult<bool?>(true);
+            Assert.Equal(0, await RecheckStoppedMintsAsync(await ToTheLook(record, now)));
+            Assert.Equal(BridgeLockStatus.Minted, Stored(record).Status);
+            Assert.Equal(new long?[] { 7 }, sentAt);
+        }
+
+        [Fact]
+        public async Task ASavedNonceSurvives_TheHoldersRetry_TheRecheck_AndTheCastersCollector()
+        {
+            var record = NewLock(await Holder(), BridgeLockStatus.Failed);
+            var staleCopy = Stored(record); // read before the send below, as a retry or the collector would have read it
+
+            // A send keeps its nonce and hash with the lock.
+            BridgeLockRecord.Change(record.LockId, r => { r.MintTxNonce = 7; r.AutoRetries = 2; });
+            BridgeLockRecord.UpdateStatus(record.LockId, BridgeLockStatus.Failed, baseTxHash: "0xearlier");
+
+            // A whole-record write from the older copy changes what it means to, and leaves where the sends stand.
+            staleCopy.Status = BridgeLockStatus.Locked;
+            staleCopy.ErrorMessage = null;
+            Assert.True(BridgeLockRecord.Save(staleCopy));
+            var stored = Stored(record);
+            Assert.Equal(BridgeLockStatus.Locked, stored.Status);
+            Assert.Equal(7, stored.MintTxNonce);
+            Assert.Equal("0xearlier", stored.BaseTxHash);
+            Assert.Equal(2, stored.AutoRetries);
+            Assert.Equal(7, staleCopy.MintTxNonce); // and the caller's copy is brought up to date
+            BridgeLockRecord.UpdateStatus(record.LockId, BridgeLockStatus.Failed);
+
+            // While the recheck holds the lock (collecting), the holder's retries and the casters' collector leave it alone.
+            var inLook = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var letGo = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            CollectForTests = async _ => { inLook.TrySetResult(true); await letGo.Task; return (new Dictionary<string, string> { ["signer"] = "0xsig" }, 1); };
+            var sentAt = new List<long?>();
+            SendMintForTests = r => { sentAt.Add(r.MintTxNonce); return Task.FromResult("0xminted"); };
+            MintReceiptForTests = hash => Task.FromResult<bool?>(hash == "0xminted");
+            AccountNoncesForTests = _ => Task.FromResult((5L, 8L)); // 7 is not used yet, and Base holds transactions up to 7
+            var look = await ToTheLook(record, TimeUtil.GetTime());
+            var recheck = RecheckStoppedMintsAsync(look);
+            await inLook.Task;
+            var beforeOthers = Stored(record);
+
+            var (retried, retryMessage) = await RetryMintForLock(record.LockId, record.OwnerAddress);
+            var (forced, forcedMessage) = await ForceRetryMintForLock(record.LockId, record.OwnerAddress);
+            BridgeLockRecord.Change(record.LockId, r => r.Status = BridgeLockStatus.AttestationPending); // a status the collector takes
+            await BaseBridgeAttestationService.CollectPendingAttestationsAsync(1);
+            Assert.False(retried);
+            Assert.Contains("already under way", retryMessage);
+            Assert.False(forced);
+            Assert.Contains("already under way", forcedMessage);
+            var afterOthers = Stored(record);
+            Assert.Equal(BridgeLockStatus.AttestationPending, afterOthers.Status); // the collector did not take it up
+            Assert.Equal(beforeOthers.AutoRetries, afterOthers.AutoRetries); // the retries reset nothing
+            Assert.Equal(7, afterOthers.MintTxNonce);
+
+            letGo.SetResult(true);
+            Assert.Equal(1, await recheck);
+            Assert.Equal(new long?[] { 7 }, sentAt); // sent again at the nonce that was kept
+            Assert.Equal(BridgeLockStatus.Minted, Stored(record).Status);
+        }
+
+        [Fact]
+        public async Task ALockedWallet_SpendsNoRetries_CollectsNothing_AndTheMintGoesOnOnceUnlocked()
+        {
+            var priorEncrypted = Globals.IsWalletEncrypted;
+            try
+            {
+                var record = NewLock(await Holder(), BridgeLockStatus.Failed);
+                var collected = 0;
+                CollectForTests = _ => { collected++; return Signed("signer"); };
+                SendMintForTests = _ => Task.FromResult("0xminted");
+                MintReceiptForTests = _ => Task.FromResult<bool?>(true);
+                var asked = 0;
+                LockMintedOnBaseForTests = _ => { asked++; return Task.FromResult<bool?>(false); };
+
+                Globals.IsWalletEncrypted = true; // encrypted, and no password given: locked
+                Assert.False(MintKeyReady(record.OwnerAddress));
+                var now = TimeUtil.GetTime();
+                for (var look = 0; look < MaxAutoRetries + 3; look++)
+                {
+                    var at = await ToTheLook(record, now);
+                    Assert.Equal(0, await RecheckStoppedMintsAsync(at));
+                    now = at;
+                    Assert.NotNull(Stored(record).NextAutoRetryAtUtc); // another look is planned
+                }
+                Assert.Equal(MaxAutoRetries + 3, asked); // Base is asked at every look
+                Assert.Equal(0, collected);
+                Assert.Equal(0, Stored(record).AutoRetries);
+                Assert.False(Stored(record).AutoRetryGaveUp);
+                Assert.Equal(WalletLocked, Stored(record).ErrorMessage);
+
+                // The holder's own send stops before Base is asked anything.
+                SendMintForTests = null;
+                Assert.Equal(MintSend.NotPossible, (await SubmitMintWithProofAsUser(Stored(record), record.OwnerAddress, "0xbase")).Outcome);
+                SendMintForTests = _ => Task.FromResult("0xminted");
+
+                // Unlocked: the next look collects and sends, and the lock is minted.
+                Globals.IsWalletEncrypted = false;
+                Assert.Equal(1, await RecheckStoppedMintsAsync(Stored(record).NextAutoRetryAtUtc!.Value));
+                Assert.Equal(1, collected);
+                Assert.Equal(BridgeLockStatus.Minted, Stored(record).Status);
+            }
+            finally { Globals.IsWalletEncrypted = priorEncrypted; }
         }
 
         // ── A mint that failed, or was left short of signatures ───────────────────────────────────────────────

@@ -167,6 +167,11 @@ namespace VerifiedXCore.Bitcoin.Services
             Reverted,
             /// <summary>Nothing could be sent from this node (no account, key or configuration).</summary>
             NotPossible,
+            /// <summary>
+            /// Nothing was sent: this node's earlier send of the lock holds a nonce Base has not used yet, behind a nonce of
+            /// the account that is missing, so it may still go into a block, and a send at any other nonce could too.
+            /// </summary>
+            Held,
         }
 
         /// <summary>How many times signatures are collected and the mint submitted before the lock is marked failed.</summary>
@@ -229,6 +234,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>Whether a mint of this lock is being collected for or submitted on this node right now.</summary>
         internal static bool MintIsUnderWay(string? lockId) => !string.IsNullOrEmpty(lockId) && MintsUnderWay.ContainsKey(lockId);
+
+        /// <summary>
+        /// Takes the lock's place: one mint, retry, recheck or signature collection of a lock at a time on this node, each
+        /// holding it for its whole read-modify-write of the lock. False when another holds it. Let go with <see cref="ReleaseMint"/>.
+        /// </summary>
+        internal static bool TryHoldMint(string lockId) => !string.IsNullOrEmpty(lockId) && MintsUnderWay.TryAdd(lockId, 0);
+
+        internal static void ReleaseMint(string lockId) => MintsUnderWay.TryRemove(lockId, out _);
 
         /// <summary>Tests only: answers whether the Base contract has minted a lock (null: could not be asked).</summary>
         internal static Func<string, Task<bool?>>? LockMintedOnBaseForTests;
@@ -557,44 +570,88 @@ namespace VerifiedXCore.Bitcoin.Services
             return (MintSend.Sent, null);
         }
 
+        /// <summary>Why a mint is not signed while the wallet that holds the owner's key is locked.</summary>
+        internal const string WalletLocked = "The wallet is locked: the mint cannot be signed until it is unlocked.";
+
+        /// <summary>Whether this node can sign with the owner's key now (it is here, and the wallet is not locked).</summary>
+        internal static bool MintKeyReady(string ownerAddress)
+        {
+            if (Globals.IsWalletEncrypted && Globals.EncryptPassword.Length == 0) return false;
+            var key = AccountData.GetSingleAccount(ownerAddress)?.GetKey;
+            return !string.IsNullOrEmpty(key) && key.All(Uri.IsHexDigit);
+        }
+
         /// <summary>Why a mint was not sent when the sending account's nonce could not be read or kept.</summary>
         internal const string NonceUnread = "Base could not be asked for the sending account's nonce; nothing was sent.";
+
+        /// <summary>No nonce to send at: refused when the nonces could not be read; held while an earlier send waits behind a missing nonce.</summary>
+        private static (MintSend, string?) NotSent(string lockId, string why)
+        {
+            if (why == NonceUnread) return (MintSend.Refused, why);
+            BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.AttestationReady, errorMessage: why);
+            return (MintSend.Held, why);
+        }
 
         /// <summary>Tests only: answers for the sending account's nonces on Base (Latest: its transactions in blocks; Pending: those and the ones Base holds to put in one).</summary>
         internal static Func<string, Task<(long Latest, long Pending)>>? AccountNoncesForTests;
 
         /// <summary>
-        /// The nonce a lock's mint is sent with, kept with the lock before anything is sent. When this node sent the lock's
-        /// mint before and that send's nonce is still open on Base (no transaction of the account at that nonce is in a
-        /// block, and none below it is missing), the mint is sent at that same nonce: the earlier send, wherever it is on
-        /// its way, and this one cannot both be in a block. Otherwise it takes the account's next nonce. Null when Base
-        /// could not be asked or the nonce could not be kept: then nothing is sent.
+        /// The nonce a lock's mint is sent at, given the nonce of this node's earlier send of it (null: none) and the sending
+        /// account's nonces on Base. Until Base has used the earlier send's nonce (Latest above it), the mint is sent at that
+        /// nonce and no other: the earlier send, wherever it is on its way, and this one cannot both be in a block. When a
+        /// nonce below it is missing (Pending below it) the earlier send waits behind that gap and could still go into a
+        /// block: null, nothing is sent. Otherwise, the account's next nonce.
         /// </summary>
-        internal static async Task<long?> ChooseSendNonceAsync(BridgeLockRecord record, string address, Web3? web3)
+        internal static long? NonceFor(long? earlier, long latest, long pending) =>
+            earlier is long n && latest <= n ? (n <= pending ? n : null) : pending;
+
+        /// <summary>Why nothing was sent while the earlier send's nonce waits behind a missing one.</summary>
+        internal static string NonceGap(long earlier, long latest, long pending) =>
+            $"An earlier send of this mint holds nonce {earlier} of the sending account, which Base has not used, and nonce {pending} below it is missing (Base has used up to {latest - 1}). Nothing is sent at another nonce while the earlier send can still go into a block.";
+
+        /// <summary>The sending account's nonces on Base: Latest, its transactions in blocks; Pending, those and the ones Base holds. Null when they could not be read.</summary>
+        private static async Task<(long Latest, long Pending)?> AccountNoncesAsync(string address, Web3? web3)
         {
-            long latest, pending;
             try
             {
-                if (AccountNoncesForTests != null) (latest, pending) = await AccountNoncesForTests(address);
-                else if (web3 == null) return null;
-                else
+                if (AccountNoncesForTests != null) return await AccountNoncesForTests(address);
+                async Task<(long, long)> Read(Web3 w)
                 {
-                    // Asked of the provider the mint is sent to.
-                    var tx = web3.Eth.Transactions.GetTransactionCount;
-                    latest = (long)(await tx.SendRequestAsync(address, Nethereum.RPC.Eth.DTOs.BlockParameter.CreateLatest())).Value;
-                    pending = (long)(await tx.SendRequestAsync(address, Nethereum.RPC.Eth.DTOs.BlockParameter.CreatePending())).Value;
+                    var tx = w.Eth.Transactions.GetTransactionCount;
+                    var latest = (long)(await tx.SendRequestAsync(address, Nethereum.RPC.Eth.DTOs.BlockParameter.CreateLatest())).Value;
+                    var pending = (long)(await tx.SendRequestAsync(address, Nethereum.RPC.Eth.DTOs.BlockParameter.CreatePending())).Value;
+                    return (latest, pending);
                 }
+                // Asked of the provider the mint is sent to.
+                return web3 != null ? await Read(web3) : await BaseRpc.AdvisoryPrimaryAsync(Read);
             }
             catch (Exception ex)
             {
-                LogUtility.Log($"[UserBridgeMint] Could not read the nonce of {address} for lock {record.LockId}: {ex.Message}", "UserBridgeMintService");
+                LogUtility.Log($"[UserBridgeMint] Could not read the nonce of {address}: {ex.Message}", "UserBridgeMintService");
                 return null;
             }
-            var earlier = BridgeLockRecord.GetByLockId(record.LockId)?.MintTxNonce ?? record.MintTxNonce;
-            var nonce = earlier is long n && latest <= n && n <= pending ? n : pending;
-            if (!BridgeLockRecord.Change(record.LockId, r => r.MintTxNonce = nonce)) return null;
+        }
+
+        /// <summary>
+        /// The nonce a lock's mint is sent at (<see cref="NonceFor"/>), kept with the lock before anything is sent. Null, with
+        /// the reason, when nothing may be sent: the nonces could not be read or the nonce kept, or the earlier send waits
+        /// behind a missing nonce (an alarm is logged).
+        /// </summary>
+        internal static async Task<(long? Nonce, string? Why)> ChooseSendNonceAsync(BridgeLockRecord record, string address, Web3? web3)
+        {
+            if (AccountNoncesForTests == null && web3 == null) return (null, NonceUnread);
+            if (await AccountNoncesAsync(address, web3) is not var (latest, pending)) return (null, NonceUnread);
+            var earlier = BridgeLockRecord.GetByLockId(record.LockId)?.MintTxNonce;
+            var nonce = NonceFor(earlier, latest, pending);
+            if (nonce == null)
+            {
+                var why = NonceGap(earlier!.Value, latest, pending);
+                ErrorLogUtility.LogError($"ALARM: bridge lock {record.LockId}: {why}", "UserBridgeMintService.ChooseSendNonceAsync");
+                return (null, why);
+            }
+            if (!BridgeLockRecord.Change(record.LockId, r => r.MintTxNonce = nonce)) return (null, NonceUnread);
             record.MintTxNonce = nonce;
-            return nonce;
+            return (nonce, null);
         }
 
         /// <summary>
@@ -609,14 +666,14 @@ namespace VerifiedXCore.Bitcoin.Services
             var lockId = record.LockId;
             string txHash;
             // The nonce of this node's earlier send of the lock, given back if Base refuses this send: a refused send holds no nonce.
-            var earlierNonce = BridgeLockRecord.GetByLockId(lockId)?.MintTxNonce ?? record.MintTxNonce;
+            var earlierNonce = BridgeLockRecord.GetByLockId(lockId)?.MintTxNonce;
             var sending = false;
             try
             {
                 if (SendMintForTests != null)
                 {
-                    if (await ChooseSendNonceAsync(record, userBaseAddress, null) == null)
-                        return (MintSend.Refused, NonceUnread);
+                    var (testNonce, testWhy) = await ChooseSendNonceAsync(record, userBaseAddress, null);
+                    if (testNonce == null) return NotSent(lockId, testWhy!);
                     BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.ProofSubmitted);
                     sending = true;
                     txHash = await SendMintForTests(record);
@@ -636,6 +693,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed, errorMessage: "Private key not available.");
                         return (MintSend.NotPossible, "Private key not available.");
+                    }
+
+                    if (!MintKeyReady(ownerAddress))
+                    {
+                        BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed, errorMessage: WalletLocked);
+                        return (MintSend.NotPossible, WalletLocked);
                     }
 
                     if (privHex.Length % 2 != 0)
@@ -679,9 +742,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     var gasLimit = new BigInteger((double)gasEstimate.Value * 1.2);
 
                     // Nothing is sent without a nonce kept with the lock first.
-                    var nonce = await ChooseSendNonceAsync(record, ethAccount.Address, web3);
-                    if (nonce == null)
-                        return (MintSend.Refused, NonceUnread);
+                    var (nonce, nonceWhy) = await ChooseSendNonceAsync(record, ethAccount.Address, web3);
+                    if (nonce == null) return NotSent(lockId, nonceWhy!);
                     var input = mintFunction.CreateTransactionInput(
                         ethAccount.Address,
                         new HexBigInteger(gasLimit),
@@ -764,13 +826,24 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static async Task<(bool Success, string Message)> ForceRetryMintForLock(string lockId, string ownerAddress)
         {
+            // The lock's place for the whole check-and-write, as every mint, retry and collection of the lock takes it: a
+            // retry turned away changes nothing, and nothing writes the lock between this retry's reads and its writes.
+            if (!TryHoldMint(lockId))
+                return (false, "A mint of this lock is already under way. Check bridge history for status.");
+            (bool Success, string Message, Func<Task>? Then) result;
+            try { result = await ForceRetryHeld(lockId, ownerAddress); }
+            finally { ReleaseMint(lockId); }
+            // The mint itself takes the lock's place once this retry has let it go.
+            if (result.Then != null) _ = Task.Run(result.Then);
+            return (result.Success, result.Message);
+        }
+
+        private static async Task<(bool Success, string Message, Func<Task>? Then)> ForceRetryHeld(string lockId, string ownerAddress)
+        {
             try
             {
-                // Before anything is written: a retry turned away must not change the lock a mint is working on.
-                if (MintIsUnderWay(lockId))
-                    return (false, "A mint of this lock is already under way. Check bridge history for status.");
                 if (!BaseBridgeService.IsBridgeConfigured)
-                    return (false, "Base bridge not configured. Set BaseBridgeContract in config.");
+                    return (false, "Base bridge not configured. Set BaseBridgeContract in config.", null);
 
                 // 1. Check if the lock has already been minted on the Base contract (avoid wasting gas)
                 try
@@ -783,7 +856,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         var existingRec = BridgeLockRecord.GetByLockId(lockId);
                         if (existingRec != null && existingRec.Status != BridgeLockStatus.Minted && existingRec.Status != BridgeLockStatus.MintedOnBase)
                             BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Minted);
-                        return (false, $"Lock {lockId} has already been minted on the Base contract. No action needed.");
+                        return (false, $"Lock {lockId} has already been minted on the Base contract. No action needed.", null);
                     }
                 }
                 catch { /* non-fatal */ }
@@ -791,11 +864,11 @@ namespace VerifiedXCore.Bitcoin.Services
                 // 2. Derive Base address + check ETH for gas
                 var userBaseAddress = ValidatorEthKeyService.DeriveBaseAddressFromAccount(ownerAddress);
                 if (string.IsNullOrEmpty(userBaseAddress))
-                    return (false, "Cannot derive Base address from your account. Private key may be missing.");
+                    return (false, "Cannot derive Base address from your account. Private key may be missing.", null);
 
                 var (ethOk, ethBal, _) = await BaseBridgeService.GetEthBalanceAsync(userBaseAddress);
                 if (!ethOk || ethBal <= 0)
-                    return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas. Fund it before retrying.");
+                    return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas. Fund it before retrying.", null);
 
                 // 3. Check consensus state — is the lock already on-chain?
                 var consensusLock = VBTCBridgeLockState.GetByLockId(lockId);
@@ -804,7 +877,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     // ═══ CASE A: Lock TX was mined — skip straight to attestation + mint ═══
                     if (consensusLock.OwnerAddress != ownerAddress)
-                        return (false, "You are not the owner of this lock.");
+                        return (false, "You are not the owner of this lock.", null);
 
                     var record = BridgeLockRecord.GetByLockId(lockId);
                     if (record == null)
@@ -828,18 +901,18 @@ namespace VerifiedXCore.Bitcoin.Services
                         BridgeLockRecord.Save(record);
                     }
 
-                    HolderRetries(record);
                     record.Status = BridgeLockStatus.Locked;
                     record.ErrorMessage = null;
                     record.VfxLockConfirmedOnChain = true;
                     if (record.VfxLockBlockHeight <= 0)
                         record.VfxLockBlockHeight = Globals.LastBlock.Height;
                     BridgeLockRecord.Save(record);
+                    HolderRetries(lockId);
 
                     LogUtility.Log($"[UserBridgeMint] ForceRetry CaseA (on-chain) for lock {lockId}, owner={ownerAddress}, amount={record.Amount}",
                         "UserBridgeMintService.ForceRetryMintForLock");
 
-                    _ = Task.Run(async () =>
+                    Func<Task> then = async () =>
                     {
                         try
                         {
@@ -852,19 +925,19 @@ namespace VerifiedXCore.Bitcoin.Services
                             BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed,
                                 errorMessage: $"Force retry failed: {ex.Message}");
                         }
-                    });
+                    };
 
-                    return (true, $"Lock {lockId} found on-chain. Collecting validator signatures and submitting mint on Base. Check bridge history for status.");
+                    return (true, $"Lock {lockId} found on-chain. Collecting validator signatures and submitting mint on Base. Check bridge history for status.", then);
                 }
                 else
                 {
                     // ═══ CASE B: Lock TX was never mined — re-create and re-broadcast it ═══
                     var record = BridgeLockRecord.GetByLockId(lockId);
                     if (record == null)
-                        return (false, $"Lock {lockId} not found on-chain and no local BridgeLockRecord exists. Cannot retry.");
+                        return (false, $"Lock {lockId} not found on-chain and no local BridgeLockRecord exists. Cannot retry.", null);
 
                     if (record.OwnerAddress != ownerAddress)
-                        return (false, "You are not the owner of this lock.");
+                        return (false, "You are not the owner of this lock.", null);
 
                     LogUtility.Log($"[UserBridgeMint] ForceRetry CaseB (NOT on-chain): Re-creating lock TX for {lockId}, scUID={record.SmartContractUID}, amount={record.Amount}, evmDest={record.EvmDestination}",
                         "UserBridgeMintService.ForceRetryMintForLock");
@@ -875,21 +948,21 @@ namespace VerifiedXCore.Bitcoin.Services
                         lockIdOverride: lockId);
 
                     if (!lockResult.Success)
-                        return (false, $"Failed to re-create lock TX: {lockResult.TxHashOrError}");
+                        return (false, $"Failed to re-create lock TX: {lockResult.TxHashOrError}", null);
 
                     // Update the local record with the new TX hash
                     record.VfxLockTxHash = lockResult.TxHashOrError;
                     record.VfxLockConfirmedOnChain = false;
-                    HolderRetries(record);
                     record.Status = BridgeLockStatus.Locked;
                     record.ErrorMessage = null;
                     BridgeLockRecord.Save(record);
+                    HolderRetries(lockId);
 
                     LogUtility.Log($"[UserBridgeMint] ForceRetry CaseB: Lock TX re-broadcast for {lockId}, newTxHash={lockResult.TxHashOrError}",
                         "UserBridgeMintService.ForceRetryMintForLock");
 
                     // Run the full flow: wait for on-chain confirmation → collect attestations → mint
-                    _ = Task.Run(async () =>
+                    Func<Task> then = async () =>
                     {
                         try
                         {
@@ -902,14 +975,14 @@ namespace VerifiedXCore.Bitcoin.Services
                             BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed,
                                 errorMessage: $"Force retry failed: {ex.Message}");
                         }
-                    });
+                    };
 
-                    return (true, $"Lock TX re-broadcast for {lockId} (tx: {lockResult.TxHashOrError}). Waiting for VFX confirmation, then collecting attestations and minting on Base. Check bridge history for status.");
+                    return (true, $"Lock TX re-broadcast for {lockId} (tx: {lockResult.TxHashOrError}). Waiting for VFX confirmation, then collecting attestations and minting on Base. Check bridge history for status.", then);
                 }
             }
             catch (Exception ex)
             {
-                return (false, $"Error: {ApiErrorText.For(ex)}");
+                return (false, $"Error: {ApiErrorText.For(ex)}", null);
             }
         }
 
@@ -926,49 +999,60 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static async Task<(bool Success, string Message)> RetryMintForLock(string lockId, string ownerAddress)
         {
+            // The lock's place for the whole check-and-write (as ForceRetryMintForLock).
+            if (!TryHoldMint(lockId))
+                return (false, "A mint of this lock is already under way. Check bridge status for updates.");
+            (bool Success, string Message, Func<Task>? Then) result;
+            try { result = await RetryHeld(lockId, ownerAddress); }
+            finally { ReleaseMint(lockId); }
+            if (result.Then != null) _ = Task.Run(result.Then);
+            return (result.Success, result.Message);
+        }
+
+        private static async Task<(bool Success, string Message, Func<Task>? Then)> RetryHeld(string lockId, string ownerAddress)
+        {
             try
             {
                 var record = BridgeLockRecord.GetByLockId(lockId);
                 if (record == null)
-                    return (false, $"Lock not found: {lockId}");
+                    return (false, $"Lock not found: {lockId}", null);
 
                 if (record.OwnerAddress != ownerAddress)
-                    return (false, "You are not the owner of this lock.");
+                    return (false, "You are not the owner of this lock.", null);
 
                 if (record.Status == BridgeLockStatus.Minted)
-                    return (false, "This lock has already been minted.");
+                    return (false, "This lock has already been minted.", null);
                 // A mint that was sent is minted only if Base holds it in a block: asked now, since it may have been taken
                 // since. One Base never took (or reverted) can be submitted again; the contract mints a lock once.
-                if (MintIsUnderWay(lockId))
-                    return (false, "A mint of this lock is already under way. Check bridge status for updates.");
                 if (record.Status is BridgeLockStatus.MintedOnBase or BridgeLockStatus.ProofSubmitted && !string.IsNullOrEmpty(record.BaseTxHash))
                 {
                     var receipt = await MintReceiptAsync(record.BaseTxHash);
                     if (receipt == true)
                     {
                         BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Minted, baseTxHash: record.BaseTxHash, errorMessage: "");
-                        return (false, "This lock has already been minted.");
+                        return (false, "This lock has already been minted.", null);
                     }
                 }
                 // Whatever this node recorded, the contract knows whether it minted the lock.
                 if (await MintedAfterAll(lockId, "Retry: "))
-                    return (false, "This lock has already been minted.");
+                    return (false, "This lock has already been minted.", null);
 
                 var userBaseAddress = ValidatorEthKeyService.DeriveBaseAddressFromAccount(ownerAddress);
                 if (string.IsNullOrEmpty(userBaseAddress))
-                    return (false, "Cannot derive Base address from your account.");
+                    return (false, "Cannot derive Base address from your account.", null);
 
                 var (ethOk, ethBal, _) = await BaseBridgeService.GetEthBalanceAsync(userBaseAddress);
                 if (!ethOk || ethBal <= 0)
-                    return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas.");
+                    return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas.", null);
 
-                // Reset status to allow retry
-                HolderRetries(record);
+                // Reset status to allow retry, on the lock as stored now.
+                record = BridgeLockRecord.GetByLockId(lockId) ?? record;
                 record.Status = BridgeLockStatus.Locked;
                 record.ErrorMessage = null;
                 BridgeLockRecord.Save(record);
+                HolderRetries(lockId);
 
-                _ = Task.Run(async () =>
+                Func<Task> then = async () =>
                 {
                     try
                     {
@@ -979,23 +1063,19 @@ namespace VerifiedXCore.Bitcoin.Services
                         BridgeLockRecord.UpdateStatus(lockId, BridgeLockStatus.Failed,
                             errorMessage: $"Retry failed: {ex.Message}");
                     }
-                });
+                };
 
-                return (true, "Retrying mint process. Check bridge status for updates.");
+                return (true, "Retrying mint process. Check bridge status for updates.", then);
             }
             catch (Exception ex)
             {
-                return (false, $"Error: {ApiErrorText.For(ex)}");
+                return (false, $"Error: {ApiErrorText.For(ex)}", null);
             }
         }
 
         /// <summary>A holder's own retry starts the recheck's count and plan afresh.</summary>
-        private static void HolderRetries(BridgeLockRecord record)
-        {
-            record.AutoRetries = 0;
-            record.NextAutoRetryAtUtc = null;
-            record.AutoRetryGaveUp = false;
-        }
+        private static void HolderRetries(string lockId) =>
+            BridgeLockRecord.Change(lockId, r => { r.AutoRetries = 0; r.NextAutoRetryAtUtc = null; r.AutoRetryGaveUp = false; });
 
         // ── The recheck: a lock whose mint stopped short is taken up again without the holder ──────────────
 
@@ -1123,12 +1203,21 @@ namespace VerifiedXCore.Bitcoin.Services
                     return false;
                 }
 
+                // A locked wallet cannot sign: Base is still asked above at every look, but no signatures are collected and no
+                // retry is spent until the wallet is unlocked.
+                if (!MintKeyReady(record.OwnerAddress))
+                {
+                    var unlockLook = now + AutoRetryFirstWaitSeconds;
+                    BridgeLockRecord.Change(lockId, r => { r.NextAutoRetryAtUtc = unlockLook; r.ErrorMessage = WalletLocked; });
+                    return false;
+                }
+
                 var retry = record.AutoRetries + 1;
-                // The contract could not be asked, or a sent mint Base still holds may yet be put in a block: nothing is
-                // sent, and this counts as one more look.
+                // The contract could not be asked, a sent mint Base still holds may yet be put in a block, or the earlier
+                // send's nonce waits behind a missing one: nothing is collected or sent, and this counts as one more look.
                 var waitFor = minted == null ? "the Base contract could not be asked whether it has minted the lock"
                     : !string.IsNullOrEmpty(record.BaseTxHash) && await MintTxPendingAsync(record.BaseTxHash) == true ? $"its mint {record.BaseTxHash} is still waiting at Base for a block"
-                    : null;
+                    : await EarlierSendHeldAsync(record, userBaseAddress);
                 if (waitFor != null)
                 {
                     record.AutoRetries = retry;
@@ -1138,11 +1227,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     return false;
                 }
 
-                record.AutoRetries = retry;
-                record.NextAutoRetryAtUtc = null;
-                record.Status = BridgeLockStatus.Locked;
-                record.ErrorMessage = $"Taken up again automatically ({retry}/{MaxAutoRetries}).";
-                BridgeLockRecord.Save(record);
+                BridgeLockRecord.Change(lockId, r =>
+                {
+                    r.AutoRetries = retry;
+                    r.NextAutoRetryAtUtc = null;
+                    r.Status = BridgeLockStatus.Locked;
+                    r.ErrorMessage = $"Taken up again automatically ({retry}/{MaxAutoRetries}).";
+                });
+                record = BridgeLockRecord.GetByLockId(lockId) ?? record;
                 LogUtility.Log($"[UserBridgeMint] Recheck: taking up lock {lockId}'s mint again ({retry}/{MaxAutoRetries}).", "UserBridgeMintService");
                 try { await CollectAndMint(record, record.OwnerAddress, userBaseAddress, "Recheck: ", slotHeld: true); }
                 catch (Exception ex)
@@ -1153,6 +1245,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 return true;
             }
             finally { MintsUnderWay.TryRemove(lockId, out _); }
+        }
+
+        /// <summary>
+        /// Why the lock's mint may not be sent now because of its earlier send's nonce (it waits behind a missing nonce of the
+        /// account, <see cref="NonceFor"/>; an alarm is logged), or null. Null too when there is no earlier send, or the
+        /// nonces cannot be read: the send reads them again and sends nothing without them.
+        /// </summary>
+        private static async Task<string?> EarlierSendHeldAsync(BridgeLockRecord record, string address)
+        {
+            if (record.MintTxNonce is not long earlier) return null;
+            if (await AccountNoncesAsync(address, null) is not var (latest, pending) || NonceFor(earlier, latest, pending) != null) return null;
+            var why = NonceGap(earlier, latest, pending);
+            ErrorLogUtility.LogError($"ALARM: bridge lock {record.LockId}: {why}", "UserBridgeMintService.RecheckStoppedMintsAsync");
+            return why;
         }
 
         /// <summary>Leaves a lock to its holder: failed, no more automatic retries, an alarm logged. Base is still asked once a day whether it minted it.</summary>
