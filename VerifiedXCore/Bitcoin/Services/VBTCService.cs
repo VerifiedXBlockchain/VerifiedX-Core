@@ -187,16 +187,34 @@ namespace VerifiedXCore.Bitcoin.Services
         /// From Globals.PathAuditRulesHeight the code must also be plain (LedgerIntegrityRules.VaultCodeIsPlain): the
         /// feature alone, and nothing that reads the clock, so the answer cannot differ between nodes or change later.
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _decompileFailures = new(StringComparer.Ordinal);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, long LastAtMs)> _decompileFailures = new(StringComparer.Ordinal);
+
+        /// <summary>How long a decompile failure taken as its answer is kept before the code is decompiled again.</summary>
+        internal const long DecompileFailureHoldMs = 60_000;
+
+        /// <summary>This process's clock for <see cref="DecompileFailureHoldMs"/> (tests move it). It decides only when a failure is asked again.</summary>
+        internal static Func<long> DecompileClockMs = () => Environment.TickCount64;
 
         /// <summary>
-        /// Whether a decompile that threw is now taken as its answer (and cached): only on the third failure for the same
-        /// code. A failure was cached at once, so a passing fault (memory pressure, a race in the decompiler) made one node
-        /// treat a real vault as none until it restarted, and refuse the blocks the network took (fifth review, round 28).
-        /// Code that always throws is still decompiled only three times.
+        /// Whether a decompile that threw is now taken as its answer: on the third failure for the same code, each within
+        /// <see cref="DecompileFailureHoldMs"/> of the one before. The answer is held for that long and never cached with the
+        /// contract's: a failure kept for the life of the process let a fault of a few milliseconds (memory pressure, a race in
+        /// the decompiler) make one node treat a real vault as none until it restarted, and refuse the blocks the network took.
+        /// Code that always throws is decompiled at most three times in each hold.
         /// </summary>
-        internal static bool DecompileFailureSettled(string key) =>
-            _decompileFailures.AddOrUpdate(key, 1, (_, n) => n + 1) >= 3;
+        internal static bool DecompileFailureSettled(string key)
+        {
+            var now = DecompileClockMs();
+            return _decompileFailures.AddOrUpdate(key, _ => (1, now),
+                (_, held) => now - held.LastAtMs > DecompileFailureHoldMs ? (1, now) : (held.Count + 1, now)).Count >= 3;
+        }
+
+        /// <summary>Whether a failure settled by <see cref="DecompileFailureSettled"/> is still held: answered without decompiling again.</summary>
+        internal static bool DecompileFailureHeld(string key) =>
+            _decompileFailures.TryGetValue(key, out var held) && held.Count >= 3 && DecompileClockMs() - held.LastAtMs <= DecompileFailureHoldMs;
+
+        /// <summary>The code decompiled: failures before it were passing ones and count no more.</summary>
+        internal static void DecompileSucceeded(string key) => _decompileFailures.TryRemove(key, out _);
 
         /// <summary>
         /// A decompile that failed for a reason of this node, not of the code: its disk. Every run resets the interpreter,
@@ -241,6 +259,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     _vbtcV2ContractCache[scState.SmartContractUID] = (digest, plain, false);
                     return false;
                 }
+                if (DecompileFailureHeld("v2|" + scState.SmartContractUID + "|" + digest))
+                    return false; // a settled failure, until its hold lapses
                 var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
                 isV2 = scMain?.Features?.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true;
                 if (isV2 && plain)
@@ -250,11 +270,11 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 ErrorLogUtility.LogError($"IsVbtcV2Contract: contract {scState.SmartContractUID} could not be decompiled: {ex.Message}",
                     "VBTCService.IsVbtcV2Contract()");
-                if (!DecompileFailureSettled("v2|" + scState.SmartContractUID + "|" + digest))
-                    return false; // not cached: asked again next time
-                isV2 = false;
+                DecompileFailureSettled("v2|" + scState.SmartContractUID + "|" + digest);
+                return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
 
+            DecompileSucceeded("v2|" + scState.SmartContractUID + "|" + digest);
             _vbtcV2ContractCache[scState.SmartContractUID] = (digest, plain, isV2);
             return isV2;
         }
@@ -283,16 +303,18 @@ namespace VerifiedXCore.Bitcoin.Services
                 && (cached.ReadAt == null || cached.ReadAt == VerifiedXCore.Services.ContractClock.HeightNow()))
                 return cached.IsV1;
 
+            if (DecompileFailureHeld("v1|" + scState.SmartContractUID + "|" + digest))
+                return false; // a settled failure, until its hold lapses
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
             var heightBefore = VerifiedXCore.Services.ContractClock.HeightNow();
             bool isV1;
             try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData)); }
             catch (Exception ex) when (!DecompileFaultIsNodeLocal(ex)) // a fault of this node's disk is passed on, as for V2
             {
-                if (!DecompileFailureSettled("v1|" + scState.SmartContractUID + "|" + digest))
-                    return false; // not cached: asked again next time (round 28)
-                isV1 = false;
+                DecompileFailureSettled("v1|" + scState.SmartContractUID + "|" + digest);
+                return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
+            DecompileSucceeded("v1|" + scState.SmartContractUID + "|" + digest);
 
             // Kept only when it was read at one height: outside a block the tip can move while the code runs.
             var readAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);

@@ -283,7 +283,8 @@ namespace VerifiedXCore.Services
             try
             {
                 var body = await HttpGet(claim.Ip, $"GetBlock/{claim.Height}");
-                if (string.IsNullOrEmpty(body) || body == "0") return null;
+                // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
+                if (string.IsNullOrEmpty(body) || body == "0" || PeerReplyLimits.BlockTextRefusal(body) != null) return null;
                 var block = JsonConvert.DeserializeObject<Block>(body);
                 if (block == null || block.Height != claim.Height || block.GetBlockHash() != block.Hash) return null;
                 return ConsensusCertificateVerifier.HasValidCertificate(block) ? block : null;

@@ -129,12 +129,29 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public static string? Refusal(ReadOnlySpan<byte> utf8, JsonShape shape, Type? model = null)
         {
-            var reader = new Utf8JsonReader(utf8, new JsonReaderOptions
-            {
-                MaxDepth = shape.MaxDepth,
-                CommentHandling = JsonCommentHandling.Disallow,
-                AllowTrailingCommas = false,
-            });
+            var reader = new Utf8JsonReader(utf8, ReaderOptions(shape));
+            return Refusal(ref reader, shape, model);
+        }
+
+        /// <summary>The same for a text held in pieces, as a connection hands over what it read: judged where it lies.</summary>
+        public static string? Refusal(in ReadOnlySequence<byte> utf8, JsonShape shape, Type? model = null)
+        {
+            var reader = new Utf8JsonReader(utf8, ReaderOptions(shape));
+            return Refusal(ref reader, shape, model);
+        }
+
+        private static JsonReaderOptions ReaderOptions(JsonShape shape) => new()
+        {
+            MaxDepth = shape.MaxDepth,
+            CommentHandling = JsonCommentHandling.Disallow,
+            AllowTrailingCommas = false,
+        };
+
+        /// <summary>The bytes of the name, text or number just read, as written.</summary>
+        private static long Written(ref Utf8JsonReader reader) => reader.HasValueSequence ? reader.ValueSequence.Length : reader.ValueSpan.Length;
+
+        private static string? Refusal(ref Utf8JsonReader reader, JsonShape shape, Type? model)
+        {
             var frames = new Frame[shape.MaxDepth + 1];
             var depth = 0;
             var containers = 0;
@@ -151,7 +168,7 @@ namespace VerifiedXCore.Utilities
                             {
                                 ref var obj = ref frames[depth - 1];
                                 if (++obj.Count > obj.Limit) return $"an object holds more than {obj.Limit} members";
-                                if (reader.ValueSpan.Length > MaxNameBytes) return $"a member name is longer than {MaxNameBytes} bytes";
+                                if (Written(ref reader) > MaxNameBytes) return $"a member name is longer than {MaxNameBytes} bytes";
                                 next = obj.MembersAreValues ? obj.Element : obj.Element.ForMember(ref reader, shape);
                                 continue;
                             }
@@ -178,10 +195,10 @@ namespace VerifiedXCore.Utilities
                             frames[depth++] = reader.TokenType == JsonTokenType.StartArray ? next.OpenList(shape) : next.OpenObject(shape);
                             break;
                         case JsonTokenType.String:
-                            if (reader.ValueSpan.Length > next.StringBytes) return $"a text value is longer than {next.StringBytes} bytes";
+                            if (Written(ref reader) > next.StringBytes) return $"a text value is longer than {next.StringBytes} bytes";
                             break;
                         case JsonTokenType.Number:
-                            if (reader.ValueSpan.Length > MaxNumberBytes) return $"a number is longer than {MaxNumberBytes} characters";
+                            if (Written(ref reader) > MaxNumberBytes) return $"a number is longer than {MaxNumberBytes} characters";
                             break;
                     }
                 }

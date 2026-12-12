@@ -452,6 +452,27 @@ namespace VerifiedXCore.Bitcoin.Services
             Keep(state);
         }
 
+        /// <summary>
+        /// Collects attestations for this node's locks still waiting for them. Each lock is collected for while holding its
+        /// place (<see cref="UserBridgeMintService.TryHoldMint"/>), as its mint, retries and recheck do, and from the lock as
+        /// stored then: a lock whose mint is under way is left to it, and nothing is written from a copy read before a send.
+        /// </summary>
+        internal static async Task CollectPendingAttestationsAsync(int required)
+        {
+            foreach (var rec in BridgeLockRecord.GetPendingV2Attestations())
+            {
+                if (rec.Status == BridgeLockStatus.AttestationReady) continue;
+                if (!UserBridgeMintService.TryHoldMint(rec.LockId)) continue;
+                try
+                {
+                    var stored = BridgeLockRecord.GetByLockId(rec.LockId);
+                    if (stored?.Status is BridgeLockStatus.Locked or BridgeLockStatus.AttestationPending)
+                        await CollectMintAttestationsForLock(stored, required);
+                }
+                finally { UserBridgeMintService.ReleaseMint(rec.LockId); }
+            }
+        }
+
         /// <summary>Background: casters collect attestations for V2 locks that just confirmed on VFX.</summary>
         public static async Task ProcessPendingAttestationsLoop()
         {
@@ -463,14 +484,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     PruneAttestationStates(TimeUtil.GetTime());
                     if (Globals.IsBlockCaster && BaseBridgeService.IsBridgeConfigured)
-                    {
-                        var required = await BaseBridgeService.GetRequiredMintSignaturesFromChainAsync();
-                        foreach (var rec in BridgeLockRecord.GetPendingV2Attestations())
-                        {
-                            if (rec.Status == BridgeLockStatus.AttestationReady) continue;
-                            await CollectMintAttestationsForLock(rec, required);
-                        }
-                    }
+                        await CollectPendingAttestationsAsync(await BaseBridgeService.GetRequiredMintSignaturesFromChainAsync());
                 }
                 catch (Exception ex)
                 {

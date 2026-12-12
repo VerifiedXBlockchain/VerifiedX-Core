@@ -2523,6 +2523,12 @@ namespace VerifiedXCore.Nodes
                                 ConsoleWriterService.OutputValCaster($"[HeightSync] {bestPeerIP} has no block {h}. Stopping catch-up.");
                                 break;
                             }
+                            // Judged as text before any of it is built: no block of any height holds more objects and lists.
+                            if (BoundedJson.Refusal(json, PeerReplyLimits.Replies) is { } refusal)
+                            {
+                                ConsoleWriterService.OutputValCaster($"[HeightSync] {bestPeerIP} answered for block {h} with a text that is no block ({refusal}). Stopping catch-up.");
+                                break;
+                            }
                             var block = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(json);
                             if (block != null)
                             {
@@ -3457,7 +3463,8 @@ namespace VerifiedXCore.Nodes
         //7
         public static async Task ReceiveConfirmedBlock(string data, string? senderIp = null)
         {
-            if (string.IsNullOrEmpty(data)) return;
+            // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
+            if (string.IsNullOrEmpty(data) || PeerReplyLimits.BlockTextRefusal(data) != null) return;
 
             var nextBlock = JsonConvert.DeserializeObject<Block>(data);
 
