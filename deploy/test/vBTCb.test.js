@@ -209,6 +209,32 @@ describe("vBTCb V6", function () {
         });
     });
 
+    describe("exits take at least the smallest exit", function () {
+        const BTC = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+        const VFX = "x8NemQSjMUKXaLqbpVU6YNq4P2d6Jbcrra"; // a VFX testnet address
+
+        it("a burn to VFX, like one to Bitcoin, is at least MIN_BTC_EXIT_SATS", async function () {
+            const { token, vals, user } = await loadFixture(deployFixture);
+            await mint(token, vals.slice(0, 2), user.address, 100_000n, "lock-exit");
+            expect(await token.MIN_BTC_EXIT_SATS()).to.equal(25_186n);
+            await expect(token.connect(user).burnForVfxExit(25_185n, VFX)).to.be.revertedWithCustomError(token, "BelowSmallestExit");
+            await expect(token.connect(user).burnForVfxExit(1n, VFX)).to.be.revertedWithCustomError(token, "BelowSmallestExit");
+            await expect(token.connect(user).burnForVfxExit(0n, VFX)).to.be.revertedWithCustomError(token, "BelowSmallestExit");
+            await expect(token.connect(user).burnForBTCExit(25_185n, BTC)).to.be.revertedWithCustomError(token, "BelowSmallestExit");
+            await expect(token.connect(user).burnForVfxExit(25_186n, VFX)).to.emit(token, "VfxExitBurned").withArgs(user.address, 25_186n, VFX, 31337n);
+            await expect(token.connect(user).burnForBTCExit(25_186n, BTC)).to.emit(token, "BTCExitBurned");
+            expect(await token.balanceOf(user.address)).to.equal(100_000n - 2n * 25_186n);
+        });
+
+        it("a balance below the smallest exit is still sent on Base", async function () {
+            const { token, vals, user } = await loadFixture(deployFixture);
+            const [, , other] = await ethers.getSigners();
+            await mint(token, vals.slice(0, 2), user.address, 10_000n, "lock-small");
+            await token.connect(user).transfer(other.address, 10_000n);
+            expect(await token.balanceOf(other.address)).to.equal(10_000n);
+        });
+    });
+
     describe("changes to the list wait the delay", function () {
         it("a change is proposed by 2/3, waits upgradeDelay(), and anyone executes it", async function () {
             const { token, vals } = await loadFixture(deployFixture);

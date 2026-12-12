@@ -390,5 +390,26 @@ namespace VerifiedXCore.Tests
             Assert.True(await VerifiedXCore.Data.StateData.UpdateTreis(At(5_001)));
             Assert.Equal(5_001, VerifiedXCore.Data.StateData.StateAppliedThrough);
         }
+        /// <summary>
+        /// Only an exit that draws locks holds the turn until it is mined: an unlock broadcast or a Bitcoin exit sent does, a
+        /// refund (which draws no lock) does not, so a run of refunds does not hold back the exits behind it.
+        /// </summary>
+        [Fact]
+        public void ARefund_DoesNotHoldTheTurn_AnUnlockOrBitcoinExitDoes()
+        {
+            BurnExitConsensusService.ProcessedBurnRecord Sent(Action<BurnExitConsensusService.ProcessedBurnRecord> set)
+            {
+                var r = new BurnExitConsensusService.ProcessedBurnRecord { CompletionVfxTxHash = "tx", CompletionBroadcastAtBlock = 1_000, Status = BurnExitConsensusService.BurnExitStatus.Complete };
+                set(r);
+                return r;
+            }
+            Assert.True(BurnExitConsensusService.SentAnExit(Sent(r => r.ExitType = BurnExitConsensusService.BurnExitType.VfxPoolUnlock), 1_000));
+            Assert.True(BurnExitConsensusService.SentAnExit(Sent(r => r.Status = BurnExitConsensusService.BurnExitStatus.VfxTxCreated), 1_000));
+            Assert.True(BurnExitConsensusService.SentAnExit(Sent(r => r.Status = BurnExitConsensusService.BurnExitStatus.FrostInProgress), 1_000));
+            Assert.False(BurnExitConsensusService.SentAnExit(Sent(r => r.IsRefund = true), 1_000));
+            Assert.False(BurnExitConsensusService.SentAnExit(Sent(r => { r.IsRefund = true; r.ExitType = BurnExitConsensusService.BurnExitType.BtcExit; }), 1_000));
+            Assert.False(BurnExitConsensusService.SentAnExit(Sent(r => r.CompletionBroadcastAtBlock = 990), 1_000)); // one the chain already held
+        }
+
     }
 }
