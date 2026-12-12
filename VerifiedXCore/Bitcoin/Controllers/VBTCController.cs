@@ -132,7 +132,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
 
                 // Generate unique ceremony ID. NEW-26: it is the contract UID (the validators attest the DKG for it).
-                var ceremonyId = FrostDkgAttestation.NewContractUid();
+                var ceremonyId = FrostDkgAttestation.NewContractUid(ownerAddress);
                 var currentTime = TimeUtil.GetTime();
 
                 // Create initial ceremony state
@@ -590,7 +590,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
 
                 // Generate unique ceremony ID. NEW-26: it is the contract UID (the validators attest the DKG for it).
-                var ceremonyId = FrostDkgAttestation.NewContractUid();
+                var ceremonyId = FrostDkgAttestation.NewContractUid(ownerAddress);
                 var currentTime = TimeUtil.GetTime();
 
                 // Create initial ceremony state
@@ -4040,7 +4040,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Generate session ID and ceremony ID
                 var sessionId = Guid.NewGuid().ToString();
-                var ceremonyId = FrostDkgAttestation.NewContractUid(); // NEW-26: the contract UID
+                var ceremonyId = FrostDkgAttestation.NewContractUid(payload.OwnerAddress); // NEW-26: the contract UID
 
                 // Generate timestamps for the leader auth messages
                 var startTimestamp = TimeUtil.GetTime();
@@ -4062,11 +4062,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 string? DelegationFor(string uid) => coordinatorAddress == null ? null
                     : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, coordinatorAddress);
                 var delegationMessage = DelegationFor(ceremonyId);
-                var retrySessions = Enumerable.Range(1, Services.FrostMPCService.MaxDkgAttempts - 1).Select(i =>
+                var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts) - 1).Select(i =>
                 {
                     var retrySessionId = Guid.NewGuid().ToString();
                     var retryStart = startTimestamp + 2 * i;
-                    var retryUid = signedStarts ? FrostDkgAttestation.NewContractUid() : null;
+                    var retryUid = signedStarts ? FrostDkgAttestation.NewContractUid(payload.OwnerAddress) : null;
                     return new
                     {
                         SessionId = retrySessionId,
@@ -4136,7 +4136,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Optional pre-signed sessions for reruns (see PrepareMPCCeremonyRaw).
                 var retryAuths = new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth>();
-                foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.MaxDkgAttempts - 1))
+                foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
                 {
                     if (string.IsNullOrEmpty(retry.SessionId) || retry.SessionId == payload.SessionId
                         || !SignatureService.VerifySignature(payload.OwnerAddress, $"{retry.SessionId}.{payload.OwnerAddress}.{retry.StartTimestamp}", retry.StartSignature)
@@ -4166,7 +4166,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                             payload.DelegationSignature))
                         return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
                     // Each rerun under the UID Prepare gave it, with the owner's delegation naming that UID.
-                    foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.MaxDkgAttempts - 1))
+                    foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
                         if (string.IsNullOrEmpty(retry.ContractUid) || string.IsNullOrEmpty(retry.DelegationSignature)
                             || !SignatureService.VerifySignature(payload.OwnerAddress,
                                 VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, retry.ContractUid, coordinator.Address),

@@ -89,7 +89,7 @@ namespace VerifiedXCore.Tests
         [InlineData("/frost/sign/round2/any-session", FrostRequestBodyLimits.SigningBodyBytes)]
         [InlineData("/FROST/SIGN/START", FrostRequestBodyLimits.SigningBodyBytes)]
         [InlineData("/frost/dkg/round2/a-session-not-held-here", FrostRequestBodyLimits.SmallBodyBytes)]
-        [InlineData("/frost/dkg/shares/any-session", FrostRequestBodyLimits.ShareBatchBodyBytes)]
+        [InlineData("/frost/dkg/shares/a-session-not-held-here", FrostRequestBodyLimits.SmallBodyBytes)]
         public void A_route_takes_a_body_no_longer_than_its_callers_send(string path, int bytes)
         {
             Assert.Equal(bytes, FrostRequestBodyLimits.MaxBytesFor(path));
@@ -116,6 +116,40 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(takes, FrostRequestBodyLimits.MaxBytesFor("/FROST/DKG/ROUND2/" + id + "/"));
                 Assert.True(takes <= Largest);
                 Assert.True(takes <= PerSource && takes <= PerKind, "one such body fits what a source and a kind of caller may have in progress");
+            }
+            finally { FrostSessionStorage.DKGSessions.TryRemove(id, out _); }
+        }
+
+        /// <summary>
+        /// A share batch is taken as long as its session's dealers make it, not as long as any ceremony could: every body for
+        /// any session id took 8 MiB, read in full while it trickled in, and a few such bodies held the room every
+        /// non-validator caller shares. A session not held here takes a small body (its route answers without reading one).
+        /// </summary>
+        [Theory]
+        [InlineData(3)]
+        [InlineData(40)]
+        [InlineData(162)]
+        [InlineData(FrostDkgAttestation.MaxParticipants)]
+        public void A_share_batch_is_taken_as_long_as_its_sessions_dealers_make_it(int participants)
+        {
+            var id = $"body-limits-{Guid.NewGuid():N}";
+            FrostSessionStorage.DKGSessions[id] = new DKGSession
+            {
+                SessionId = id, ParticipantAddresses = Enumerable.Range(0, participants).Select(i => $"xParticipant{i:D22}").ToList(), StartTimestamp = TimeUtil.GetTime(),
+            };
+            try
+            {
+                var takes = FrostRequestBodyLimits.MaxBytesFor("/frost/dkg/shares/" + id);
+                Assert.Equal(Math.Max(Small, FrostRequestBodyLimits.ShareBatchBytes(participants)), takes);
+                Assert.True(takes <= FrostRequestBodyLimits.ShareBatchBodyBytes);
+                if (participants <= 162) Assert.True(takes <= 2 * 1024 * 1024, $"{participants} participants take {takes:N0} bytes");
+                // The largest batch the coordinator relays for these participants (each share at the most it relays) fits:
+                // one dealer's entry, as the batch quotes it, times the other dealers, with the batch's framing.
+                var share = new string('a', VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxSealedShareLength);
+                var entry = new Newtonsoft.Json.Linq.JObject { [$"xParticipant{1:D22}"] = new Newtonsoft.Json.Linq.JObject { ["511"] = share }.ToString(Newtonsoft.Json.Formatting.None) }
+                    .ToString(Newtonsoft.Json.Formatting.None);
+                var batchBytes = 256L + (long)Math.Max(0, participants - 1) * System.Text.Encoding.UTF8.GetByteCount(entry);
+                Assert.True(batchBytes <= takes || takes == FrostRequestBodyLimits.ShareBatchBodyBytes, $"a batch of {batchBytes:N0} bytes, {takes:N0} taken");
             }
             finally { FrostSessionStorage.DKGSessions.TryRemove(id, out _); }
         }

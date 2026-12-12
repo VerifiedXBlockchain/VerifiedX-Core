@@ -187,16 +187,34 @@ namespace VerifiedXCore.Bitcoin.Services
         /// From Globals.PathAuditRulesHeight the code must also be plain (LedgerIntegrityRules.VaultCodeIsPlain): the
         /// feature alone, and nothing that reads the clock, so the answer cannot differ between nodes or change later.
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _decompileFailures = new(StringComparer.Ordinal);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, long LastAtMs)> _decompileFailures = new(StringComparer.Ordinal);
+
+        /// <summary>How long a decompile failure taken as its answer is kept before the code is decompiled again.</summary>
+        internal const long DecompileFailureHoldMs = 60_000;
+
+        /// <summary>This process's clock for <see cref="DecompileFailureHoldMs"/> (tests move it). It decides only when a failure is asked again.</summary>
+        internal static Func<long> DecompileClockMs = () => Environment.TickCount64;
 
         /// <summary>
-        /// Whether a decompile that threw is now taken as its answer (and cached): only on the third failure for the same
-        /// code. A failure was cached at once, so a passing fault (memory pressure, a race in the decompiler) made one node
-        /// treat a real vault as none until it restarted, and refuse the blocks the network took (fifth review, round 28).
-        /// Code that always throws is still decompiled only three times.
+        /// Whether a decompile that threw is now taken as its answer: on the third failure for the same code, each within
+        /// <see cref="DecompileFailureHoldMs"/> of the one before. The answer is held for that long and never cached with the
+        /// contract's: a failure kept for the life of the process let a fault of a few milliseconds (memory pressure, a race in
+        /// the decompiler) make one node treat a real vault as none until it restarted, and refuse the blocks the network took.
+        /// Code that always throws is decompiled at most three times in each hold.
         /// </summary>
-        internal static bool DecompileFailureSettled(string key) =>
-            _decompileFailures.AddOrUpdate(key, 1, (_, n) => n + 1) >= 3;
+        internal static bool DecompileFailureSettled(string key)
+        {
+            var now = DecompileClockMs();
+            return _decompileFailures.AddOrUpdate(key, _ => (1, now),
+                (_, held) => now - held.LastAtMs > DecompileFailureHoldMs ? (1, now) : (held.Count + 1, now)).Count >= 3;
+        }
+
+        /// <summary>Whether a failure settled by <see cref="DecompileFailureSettled"/> is still held: answered without decompiling again.</summary>
+        internal static bool DecompileFailureHeld(string key) =>
+            _decompileFailures.TryGetValue(key, out var held) && held.Count >= 3 && DecompileClockMs() - held.LastAtMs <= DecompileFailureHoldMs;
+
+        /// <summary>The code decompiled: failures before it were passing ones and count no more.</summary>
+        internal static void DecompileSucceeded(string key) => _decompileFailures.TryRemove(key, out _);
 
         /// <summary>
         /// A decompile that failed for a reason of this node, not of the code: its disk. Every run resets the interpreter,
@@ -241,6 +259,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     _vbtcV2ContractCache[scState.SmartContractUID] = (digest, plain, false);
                     return false;
                 }
+                if (DecompileFailureHeld("v2|" + scState.SmartContractUID + "|" + digest))
+                    return false; // a settled failure, until its hold lapses
                 var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
                 isV2 = scMain?.Features?.Any(f => f != null && f.FeatureName == FeatureName.TokenizationV2) == true;
                 if (isV2 && plain)
@@ -250,11 +270,11 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 ErrorLogUtility.LogError($"IsVbtcV2Contract: contract {scState.SmartContractUID} could not be decompiled: {ex.Message}",
                     "VBTCService.IsVbtcV2Contract()");
-                if (!DecompileFailureSettled("v2|" + scState.SmartContractUID + "|" + digest))
-                    return false; // not cached: asked again next time
-                isV2 = false;
+                DecompileFailureSettled("v2|" + scState.SmartContractUID + "|" + digest);
+                return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
 
+            DecompileSucceeded("v2|" + scState.SmartContractUID + "|" + digest);
             _vbtcV2ContractCache[scState.SmartContractUID] = (digest, plain, isV2);
             return isV2;
         }
@@ -283,16 +303,18 @@ namespace VerifiedXCore.Bitcoin.Services
                 && (cached.ReadAt == null || cached.ReadAt == VerifiedXCore.Services.ContractClock.HeightNow()))
                 return cached.IsV1;
 
+            if (DecompileFailureHeld("v1|" + scState.SmartContractUID + "|" + digest))
+                return false; // a settled failure, until its hold lapses
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
             var heightBefore = VerifiedXCore.Services.ContractClock.HeightNow();
             bool isV1;
             try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData)); }
             catch (Exception ex) when (!DecompileFaultIsNodeLocal(ex)) // a fault of this node's disk is passed on, as for V2
             {
-                if (!DecompileFailureSettled("v1|" + scState.SmartContractUID + "|" + digest))
-                    return false; // not cached: asked again next time (round 28)
-                isV1 = false;
+                DecompileFailureSettled("v1|" + scState.SmartContractUID + "|" + digest);
+                return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
+            DecompileSucceeded("v1|" + scState.SmartContractUID + "|" + digest);
 
             // Kept only when it was read at one height: outside a block the tip can move while the code runs.
             var readAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
@@ -3524,6 +3546,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     txData = withMore.ToString(Formatting.None);
                 }
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(ownerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var tx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3531,7 +3558,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = ownerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(ownerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC,
                     Data = txData
                 };
@@ -3600,6 +3627,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         CasterConsensusVotes = casterConsensusVotes
                     });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(ownerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var tx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3607,7 +3639,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = ownerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(ownerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_BURN_REFUND,
                     Data = txData
                 };
@@ -3683,6 +3715,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     BtcWithdrawals = btcWithdrawals
                 });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(signerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 // Self-TX signed by the caster. Fee = 0 (enforced by validator). Amount = 0.
                 var completionTx = new Transaction
                 {
@@ -3691,7 +3728,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = signerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(signerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE,
                     Data = txData
                 };
@@ -3717,10 +3754,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, $"TX Verify Failed: {result.Item2}");
                 }
 
-                await TransactionData.AddTxToWallet(completionTx, true);
-                await AccountData.UpdateLocalBalance(signerAddress, completionTx.Fee + completionTx.Amount);
-                await TransactionData.AddToPool(completionTx);
-                await P2PClient.SendTXMempool(completionTx);
+                if (await TransactionData.SubmitOwnTransaction(completionTx, signerAddress, completionTx.Fee + completionTx.Amount) is { } notSent)
+                    return (false, notSent);
 
                 SCLogUtility.Log(
                     $"vBTC V2 Bridge Exit-to-BTC Complete TX broadcast. TxHash: {completionTx.Hash}, BurnHash: {baseBurnTxHash}, BtcTxHash: {btcTxHash}",
@@ -3781,6 +3816,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     Reason = reason
                 });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(signerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var failTx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3788,7 +3828,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = signerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(signerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
                     Data = txData
                 };
@@ -3806,10 +3846,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!result.Item1)
                     return (false, $"TX Verify Failed: {result.Item2}");
 
-                await TransactionData.AddTxToWallet(failTx, true);
-                await AccountData.UpdateLocalBalance(signerAddress, failTx.Fee + failTx.Amount);
-                await TransactionData.AddToPool(failTx);
-                await P2PClient.SendTXMempool(failTx);
+                if (await TransactionData.SubmitOwnTransaction(failTx, signerAddress, failTx.Fee + failTx.Amount) is { } notSent)
+                    return (false, notSent);
 
                 SCLogUtility.Log(
                     $"vBTC V2 Bridge Exit-to-BTC FAIL TX broadcast. TxHash: {failTx.Hash}, BurnHash: {baseBurnTxHash}, " +

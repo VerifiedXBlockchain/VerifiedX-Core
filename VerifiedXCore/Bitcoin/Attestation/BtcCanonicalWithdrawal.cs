@@ -247,6 +247,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// everything less the fee, to the current key. Null with the reason when there is nothing to move or the fee
         /// leaves less than an output. Without the coins it would take when its fee could not replace their transactions.
         /// </summary>
+        /// <summary>Whether a coin of <paramref name="sats"/> is worth more than the fee its input adds (57.5 vB) at <paramref name="feeRate"/>.</summary>
+        public static bool WorthItsInput(long sats, long feeRate) => sats * 2 > 115L * feeRate;
+
         public static BtcCanonicalTx? BuildSweep(VaultDepositScriptRow from, VaultDepositScriptRow to, long feeRate, long vfxHeight,
             out List<string> takenFrom, out string? reason, LiteDatabase? db = null)
         {
@@ -259,7 +262,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // A coin worth no more than the fee its input adds is left where it is: anyone could send a vault dust and have
             // every sweep spend more on it than it holds (fourth review, round 3). It goes with a later sweep when fees fall.
-            var free = FreeCoins(from, meta, db).Where(c => c.ValueSats * 2 > 115L * feeRate).ToList();
+            var free = FreeCoins(from, meta, db).Where(c => WorthItsInput(c.ValueSats, feeRate)).ToList();
             var takeable = BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db)
                 .Where(t => IsUnder(t.Coin, from, db) && t.Holders.All(h => !h.IsSweep && !h.IsBridgeExit)).ToList();
             BtcCanonicalTx? Try(List<VaultCoinRow> coins, out string? why)

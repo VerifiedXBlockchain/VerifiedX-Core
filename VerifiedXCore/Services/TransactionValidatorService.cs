@@ -27,6 +27,12 @@ namespace VerifiedXCore.Services
         /// as a replay-guard result rather than a state-trie problem.</summary>
         public const string TX_ALREADY_SENT_REASON = "This transactions has already been sent.";
 
+        /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
+        public const string InvalidNonceReason = "Invalid transaction nonce";
+
+        /// <summary>Whether a failure reason is that nonce refusal: the sender's state moved, and a transaction built again can pass.</summary>
+        public static bool IsNonceRefusal(string? reason) => reason != null && reason.Contains(InvalidNonceReason, StringComparison.Ordinal);
+
         /// <summary>
         /// Consensus validation for a vBTC V2 multi-contract withdrawal request
         /// (Function "VBTCWithdrawalRequestMultiV2()"). Semantics are exactly those of N single
@@ -257,7 +263,22 @@ namespace VerifiedXCore.Services
             return null;
         }
 
+        /// <summary>
+        /// Judges a transaction. A fault of this node met while judging it (a NodeStateFaultException: its store could not be
+        /// read) is no verdict, whatever a catch on the way answered: it is thrown, so a block carrying the transaction is
+        /// not judged now and is asked again (never noted as refused for its contents, never held against its producer),
+        /// and a transaction offered alone is not taken now (never refused, so no peer is penalised for it).
+        /// </summary>
         public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
+        {
+            using var faults = NodeStateFaultException.Watching();
+            var verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator);
+            if (faults.Seen is { } fault)
+                throw new NodeStateFaultException($"Transaction {txRequest?.Hash} could not be judged on this node: {fault.Message}", fault);
+            return verdict;
+        }
+
+        private static async Task<(bool, string)> JudgeTX(Transaction txRequest, bool blockDownloads, bool blockVerify, bool twSkipVerify, Dictionary<string, long> processedNonces, bool skipPrivatePlonkProofVerification, long? blockHeight, long? blockTimestamp, string? blockValidator)
         {
             // The signatures in it are judged at its block's height (SignatureSpelling).
             using var spelling = blockHeight is { } judged ? SignatureSpelling.Judging(judged) : null;
@@ -367,7 +388,7 @@ namespace VerifiedXCore.Services
                 // ... and an unlock from the bridge leaves its destination nothing or at least the vault's smallest position.
                 ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.PoolUnlockPositionRefusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
                 // ... and its document does not grow by a sale's key without bound (round 9).
-                ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.SaleRefusal(txRequest)
+                ?? VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.SaleRefusal(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
                 // Addresses and looked-up identifiers in plain ASCII (round 26); before the private branch, whose
                 // addresses resolve names too.
                 ?? LedgerIntegrityRules.IdentifiersArePlainAscii(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1))
@@ -500,7 +521,7 @@ namespace VerifiedXCore.Services
                     
                     if (txRequest.Nonce != expectedNonce)
                     {
-                        return (txResult, $"Invalid transaction nonce. Expected: {expectedNonce}, Received: {txRequest.Nonce}");
+                        return (txResult, $"{InvalidNonceReason}. Expected: {expectedNonce}, Received: {txRequest.Nonce}");
                     }
                     
                     // Update processed nonces tracker if provided
@@ -715,6 +736,11 @@ namespace VerifiedXCore.Services
                 var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest);
                 if (watchedUidError != null)
                     return (txResult, watchedUidError);
+
+                // Nor under a vault UID made for another address.
+                var anothersVaultUidError = LedgerIntegrityRules.CreatedUidIsNotAnothersVault(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));
+                if (anothersVaultUidError != null)
+                    return (txResult, anothersVaultUidError);
 
                 // Nor under the UID of a contract burned from the path-audit rules.
                 var burnedUidError = LedgerIntegrityRules.CreatedUidWasNeverBurned(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));

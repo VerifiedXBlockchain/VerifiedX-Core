@@ -748,9 +748,17 @@ namespace VerifiedXCore.P2P
         public static int MaxRemoteDecompressedBytes =>
             (int)(2 * (BlockServeLimits.MaxListBytes + (Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760))) + 1024 * 1024; // unset -> config default (10 MB), as BlockStaging
 
-        /// <summary>VX-20: decodes a SendBlockList reply; throws InvalidDataException when it expands past the bound.</summary>
-        public static List<Block>? DecodeBlockSpan(string blockSpan) =>
-            JsonConvert.DeserializeObject<List<Block>>(blockSpan.ToDecompress(MaxRemoteDecompressedBytes));
+        /// <summary>
+        /// VX-20: decodes a SendBlockList reply; throws InvalidDataException when it expands past the bound, or when its
+        /// text holds more objects and lists than blocks of its length can, before any of them is built.
+        /// </summary>
+        public static List<Block>? DecodeBlockSpan(string blockSpan)
+        {
+            var text = blockSpan.ToDecompress(MaxRemoteDecompressedBytes);
+            if (PeerReplyLimits.BlockTextRefusal(text) is { } refusal)
+                throw new InvalidDataException($"A block list is refused: {refusal}.");
+            return JsonConvert.DeserializeObject<List<Block>>(text);
+        }
 
         public static async Task<List<Block>?> GetBlockList((long, long) heightSpan, NodeInfo node) //base example
         {

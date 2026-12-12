@@ -450,6 +450,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         Settle(row, spend.Txid, report, vfxHeight, db);
                         continue;
                     }
+                    // Not unowed, from SharedCoinReplacementHeight: a transaction that settled another withdrawal (after a takeover
+                    // two can hold the same coins and have the same transaction) paid that one what it was owed, and one that paid
+                    // an address of the vault itself (a re-key gave it the destination) left the Bitcoin in the vault.
+                    if (vfxHeight >= Globals.SharedCoinReplacementHeight
+                        && (PaidAlready(coin.SmartContractUID, spend.Txid, db) || PaysOwnVault(row, row.DestinationScriptHex, vfxHeight, db))) continue;
                     row.UnowedPaymentTxids ??= new List<string>();
                     if (row.UnowedPaymentTxids.Contains(spend.Txid, StringComparer.Ordinal)) continue;
                     row.UnowedPaymentTxids.Add(spend.Txid);
@@ -820,7 +825,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade,
+            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
         };
     }
 }

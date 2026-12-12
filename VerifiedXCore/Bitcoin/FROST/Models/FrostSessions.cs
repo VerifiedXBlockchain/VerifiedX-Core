@@ -812,10 +812,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// cap, any address can fill the global cap and block legitimate contract creation. Must
         /// exceed the coordinator's own start-retry count (each retry opens a new session id under
         /// the same leader) or a legitimate retry would be refused by exactly the validators it needs.
-        /// The coordinator makes up to MaxDkgAttempts attempts, each a new session; a web wallet's (pre-signed) attempts are
-        /// not given up on the participants and hold their places for two minutes, so the fifth and sixth were refused (#274).
+        /// A web wallet's attempts signed by its owner alone, up to MaxPreSignedDkgAttempts, are not given up on the
+        /// participants and hold their places for two minutes, so the fifth and sixth were refused (#274). A coordinator
+        /// holding the leader's key, or the key a web wallet's owner delegated to, gives up each failed attempt here before
+        /// the next, so its later attempts take the places its earlier ones left.
         /// </summary>
-        public const int MAX_DKG_SESSIONS_PER_LEADER = VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts + 1;
+        public const int MAX_DKG_SESSIONS_PER_LEADER = 7;
 
         /// <summary>An in-progress DKG session older than this no longer counts against its leader.</summary>
         public const int DKG_LEADER_CAP_WINDOW_SECONDS = 900;

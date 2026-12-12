@@ -171,15 +171,15 @@ namespace VerifiedXCore.P2P
         }
 
         /// <summary>
-        /// Queue cost of a received transaction: every text field the hub decoded, not only Data, so the cost
-        /// follows the memory the request holds while it waits.
+        /// Queue cost of a received transaction: every text field the hub decoded, not only Data, at the two bytes
+        /// a character its decoded text takes, so the cost follows the memory the request holds while it waits.
         /// </summary>
         public static int TransactionQueueCost(Transaction? tx)
         {
             if (tx == null)
                 return 1024;
-            long size = 1024L + (tx.Data?.Length ?? 0) + (tx.Hash?.Length ?? 0) + (tx.ToAddress?.Length ?? 0)
-                + (tx.FromAddress?.Length ?? 0) + (tx.Signature?.Length ?? 0);
+            long size = 1024L + 2L * ((long)(tx.Data?.Length ?? 0) + (tx.Hash?.Length ?? 0) + (tx.ToAddress?.Length ?? 0)
+                + (tx.FromAddress?.Length ?? 0) + (tx.Signature?.Length ?? 0));
             return (int)Math.Min(int.MaxValue, size);
         }
 
