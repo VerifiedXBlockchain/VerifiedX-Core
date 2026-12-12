@@ -3583,6 +3583,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     txData = withMore.ToString(Formatting.None);
                 }
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(ownerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var tx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3590,7 +3595,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = ownerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(ownerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC,
                     Data = txData
                 };
@@ -3659,6 +3664,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         CasterConsensusVotes = casterConsensusVotes
                     });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(ownerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var tx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3666,7 +3676,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = ownerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(ownerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_BURN_REFUND,
                     Data = txData
                 };
@@ -3742,6 +3752,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     BtcWithdrawals = btcWithdrawals
                 });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(signerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 // Self-TX signed by the caster. Fee = 0 (enforced by validator). Amount = 0.
                 var completionTx = new Transaction
                 {
@@ -3750,7 +3765,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = signerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(signerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE,
                     Data = txData
                 };
@@ -3776,10 +3791,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, $"TX Verify Failed: {result.Item2}");
                 }
 
-                await TransactionData.AddTxToWallet(completionTx, true);
-                await AccountData.UpdateLocalBalance(signerAddress, completionTx.Fee + completionTx.Amount);
-                await TransactionData.AddToPool(completionTx);
-                await P2PClient.SendTXMempool(completionTx);
+                if (await TransactionData.SubmitOwnTransaction(completionTx, signerAddress, completionTx.Fee + completionTx.Amount) is { } notSent)
+                    return (false, notSent);
 
                 SCLogUtility.Log(
                     $"vBTC V2 Bridge Exit-to-BTC Complete TX broadcast. TxHash: {completionTx.Hash}, BurnHash: {baseBurnTxHash}, BtcTxHash: {btcTxHash}",
@@ -3840,6 +3853,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     Reason = reason
                 });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(signerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var failTx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3847,7 +3865,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = signerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(signerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
                     Data = txData
                 };
@@ -3865,10 +3883,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!result.Item1)
                     return (false, $"TX Verify Failed: {result.Item2}");
 
-                await TransactionData.AddTxToWallet(failTx, true);
-                await AccountData.UpdateLocalBalance(signerAddress, failTx.Fee + failTx.Amount);
-                await TransactionData.AddToPool(failTx);
-                await P2PClient.SendTXMempool(failTx);
+                if (await TransactionData.SubmitOwnTransaction(failTx, signerAddress, failTx.Fee + failTx.Amount) is { } notSent)
+                    return (false, notSent);
 
                 SCLogUtility.Log(
                     $"vBTC V2 Bridge Exit-to-BTC FAIL TX broadcast. TxHash: {failTx.Hash}, BurnHash: {baseBurnTxHash}, " +
