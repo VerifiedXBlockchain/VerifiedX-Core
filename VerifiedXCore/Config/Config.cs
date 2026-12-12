@@ -724,7 +724,7 @@ namespace VerifiedXCore.Config
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeRpcUrl=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[0]
                         + Environment.NewLine + "BaseBridgeRpcUrl2=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[1]
                         + Environment.NewLine + "BaseBridgeRpcUrl3=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[2]);
-                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0x4AEA219993cF1B0f8a7FC1CEb61242D33689f784");
+                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D");
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeChainId=84532");
                 }
                 else //testnet
