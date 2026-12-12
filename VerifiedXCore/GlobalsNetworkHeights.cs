@@ -66,6 +66,7 @@ namespace VerifiedXCore
             Globals.StrictBookingAttestationsHeight = Globals.IsTestNet ? Globals.StrictBookingAttestationsTestnetHeight : Globals.StrictBookingAttestationsHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
+            Globals.SharedCoinReplacementHeight = Globals.IsTestNet ? Globals.SharedCoinReplacementTestnetHeight : Globals.SharedCoinReplacementHeight;
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
             Globals.VreeRungReplaceHeight = Globals.IsTestNet ? Globals.VreeRungReplaceTestnetHeight : Globals.VreeRungReplaceHeight;
             Globals.RekeyDueTimeHeight = Globals.IsTestNet ? Globals.RekeyDueTimeTestnetHeight : Globals.RekeyDueTimeHeight;
@@ -264,6 +265,14 @@ namespace VerifiedXCore
         /// Marigold's tip at 51,143, room to upgrade every Marigold node first.
         /// </summary>
         public const long CustomTestNetDecemberRulesHeight = 60_000;
+
+        /// <summary>
+        /// Marigold's height for comparing a release or fee raise with the other withdrawals holding its coins
+        /// (Globals.SharedCoinReplacementHeight). Added with Marigold's tip about 111,500 on 11 December 2026, so a later
+        /// block again: 120,000 leaves about a day (7,200 blocks a day) to upgrade every Marigold node first. Move it if the
+        /// devnet is near it before the rollout.
+        /// </summary>
+        public const long CustomTestNetSharedCoinReplacementHeight = 120_000;
 
         /// <summary>
         /// Marigold's height for the rules of the Bitcoin attestation batch of December 2026: above its tip on the day they
@@ -515,6 +524,7 @@ namespace VerifiedXCore
             Globals.StrictBookingAttestationsHeight = CustomTestNetStrictBookingAttestationsHeight;
             Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
             Globals.ReplacementRealSizeHeight = CustomTestNetDecemberRulesHeight;
+            Globals.SharedCoinReplacementHeight = CustomTestNetSharedCoinReplacementHeight;
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
             Globals.VreeRungReplaceHeight = CustomTestNetDecemberRulesHeight;
             Globals.RekeyDueTimeHeight = CustomTestNetDecemberLateRulesHeight;

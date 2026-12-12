@@ -38,7 +38,7 @@ namespace VerifiedXCore.Tests
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-        private readonly Btc _btc = new(Checkpoint - 11);
+        private Btc _btc = new(Checkpoint - 11);
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
 
         public BtcAttest21_VaultRekeyTests() : base(realMainnetRules: false)
