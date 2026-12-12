@@ -484,8 +484,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool NotSentIsRetried(ProcessedBurnRecord record, string? reason, string what)
         {
             // Base not answering when the transaction's burn was looked up again is no verdict on the burn either: asked
-            // again later, as the look-up before the round is.
-            if (!TransactionData.IsMempoolRefusal(reason) && !BaseCouldNotBeRead(reason)) return false;
+            // again later, as the look-up before the round is. Nor is this caster's own nonce falling behind its state
+            // (another of its transactions mined meanwhile): built again, it takes the new one.
+            if (!TransactionData.IsMempoolRefusal(reason) && !BaseCouldNotBeRead(reason) && !VerifiedXCore.Services.TransactionValidatorService.IsNonceRefusal(reason)) return false;
             var wait = NoteShortRound(record, TimeUtil.GetTime());
             LogUtility.Log($"[BurnExitConsensus] {what} for burn {record.BaseBurnTxHash} not sent ({reason}); planned again in {wait} s.",
                 "BurnExitConsensusService");
@@ -1590,6 +1591,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     else
                     {
+                        // Not sent because another transaction of this caster waits (or its nonce fell behind): tried again shortly.
+                        if (NotSentIsRetried(record, failResult.TxHashOrError, "FAIL TX for retry"))
+                            return;
                         ErrorLogUtility.LogError($"[BurnExitConsensus] FAIL TX for retry failed: {failResult.TxHashOrError}. Cannot retry safely.",
                             "BurnExitConsensusService.ExecuteBtcExit()");
                         record.Status = BurnExitStatus.Failed;
@@ -1766,6 +1770,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     else
                     {
+                        // Not sent because another transaction of this caster waits (or its nonce fell behind): the exit, still
+                        // confirmed and not paid, comes back shortly to the retry path, which sends the FAIL TX first.
+                        if (NotSentIsRetried(record, failResult.TxHashOrError, "FAIL TX"))
+                            return;
                         ErrorLogUtility.LogError($"[BurnExitConsensus] FAIL TX broadcast failed: {failResult.TxHashOrError}. Locks remain deducted on-chain.",
                             "BurnExitConsensusService.ExecuteBtcExit()");
                     }
