@@ -601,6 +601,50 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// On the V6 contract: an added seat that signs its own seat for the validators that check it, and not for
+        /// the validator in turn, does not hold the change back. Those it signed for hand its signature back, and the change
+        /// goes with every added seat; before, the shorter change was refused and only the removal went.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_AnAddedSeatThatSignsOnlyForTheCheckers_GoesInWithTheChange()
+        {
+            var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(5, nameof(FromTheV6Height_AnAddedSeatThatSignsOnlyForTheCheckers_GoesInWithTheChange));
+            using var seats = new SeatsInForce(keys, rolesHeight: 1);
+            using var v6 = new V6From(1);
+            using var asValidator = new AsValidator(first, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(keys[0]), Base(keys[1]), Base(keys[2]), outsider }, VbtcbTypedData.MessageVersionV6, 3, 5));
+            var picky = at.Single(x => x.Value == keys[4].Address).Key;
+            network.Refuses = (ip, asker) => ip == picky && asker == first.Address;
+            var sent = new List<(string Function, object[] Args)>();
+            var (priorFactory, priorSubmit, priorEta) = (Globals.HttpClientFactory, BaseValidatorSyncService.SubmitForTests, BaseValidatorSyncService.PendingChangeEtaForTests);
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, args) => { lock (sent) sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            BaseValidatorSyncService.PendingChangeEtaForTests = () => Task.FromResult<System.Numerics.BigInteger?>(0);
+            try
+            {
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                await BaseValidatorSyncService.SyncOnceAsync();
+                System.Threading.SpinWait.SpinUntil(() => BaseSignerSetTests.ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("proposeValidatorChange", fn);
+                var add = new[] { Base(keys[3]), Base(keys[4]) }.OrderBy(a => a, StringComparer.Ordinal).ToList();
+                Assert.Equal(add, (List<string>)args[0]);
+                Assert.Equal(new[] { outsider }, (List<string>)args[1]);
+                var digest = VbtcbTypedData.ProposeValidatorChangeDigest(add, new[] { outsider }, 1, 5, BaseBridgeService.BaseChainId, contract);
+                Assert.Equal(add, ((List<byte[]>)args[4]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList());
+            }
+            finally
+            {
+                Globals.HttpClientFactory = priorFactory;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.PendingChangeEtaForTests = priorEta;
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+            }
+        }
+
+        /// <summary>
         /// On the V6 contract, end to end: three added seats that stop answering one round after another no longer
         /// stop the change's additions after three rounds; the two that keep answering go in with the removal.
         /// </summary>

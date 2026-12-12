@@ -409,9 +409,16 @@ namespace VerifiedXCore.Tests
             // it left out, whoever collects and whichever list would land first.
             network.Down.Clear();
             BaseValidatorSyncService.ForgetLeftOutAnswers();
-            var refused = Refusal(await AskSigned(_seed2, "ADD", part, Epoch, 8));
+            // Its signature goes back to the member that asked (with 200, so the member reads it), which can send the full list.
+            var refusedWithIt = await AskSigned(_seed2, "ADD", part, Epoch, 8);
+            Assert.Equal(HttpStatusCode.OK, refusedWithIt.Code);
+            Assert.Null(refusedWithIt.Body["Signature"]?.Value<string>());
+            var refused = refusedWithIt.Body.Value<string>("Message")!;
             Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, refused);
             Assert.Contains(adds[0], refused);
+            var handedBack = Assert.Single(((JObject)refusedWithIt.Body["LeftOutSignatures"]!).Properties());
+            Assert.Equal(adds[0], handedBack.Name, StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(adds[0], ValidatorEthKeyService.RecoverSigner(VbtcbTypedData.AddValidatorsDigest(adds, Epoch, 8, 8453, Proxy), handedBack.Value.Value<string>(), personalMessage: false), StringComparer.OrdinalIgnoreCase);
 
             // One that takes the request and never answers is absent, and costs this node the short wait only: its
             // signature still reaches the member that asked within that member's deadline.
@@ -2135,6 +2142,68 @@ namespace VerifiedXCore.Tests
         }
 
         // ── Newcomers that pick whom they answer ─────────────────────────────────────────────────────────────
+
+        /// <summary>Two more incumbents, so the epoch has two seats for the two funded newcomers; the network of all nine.</summary>
+        private (V Seed4, V Seed5, Dictionary<string, V> At) FiveIncumbents()
+        {
+            V seed4 = NewKey(), seed5 = NewKey();
+            foreach (var v in new[] { seed4, seed5 })
+            {
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = v.Address, Balance = 5_000M, Nonce = 0 });
+            }
+            BlockchainData.GetBlocks().InsertSafe(new Block
+            {
+                Height = Epoch - 99, Hash = $"more-registrations-{Guid.NewGuid():N}",
+                Transactions = new[] { seed4, seed5 }.Select((v, i) => new Transaction
+                {
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = "rr" + i,
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = $"10.0.1.{i + 1}", FrostPublicKey = v.Pub, IsS3C = false }),
+                }).ToList(),
+            });
+            VBTCValidatorRegistry.InvalidateCache();
+            var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
+                .Concat(new[] { seed4, seed5 }.Select((v, i) => (v, ip: $"10.0.1.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
+            return (seed4, seed5, at);
+        }
+
+        /// <summary>
+        /// A newcomer that signs its own seat for the nodes that check it, and not for the member collecting the
+        /// signatures, does not hold the epoch's additions back. Whoever it signed for (the other newcomer, before signing
+        /// its own seat over the shorter list) hands its signature back, and the member sends the full list with both seats.
+        /// </summary>
+        [Fact]
+        public async Task ANewcomerThatSignsOnlyForTheNodesCheckingIt_DoesNotBlockTheAdditions()
+        {
+            var (seed4, seed5, at) = FiveIncumbents();
+            Contract(8, _me, _seed2, _seed3, seed4, seed5);
+            var adds = BaseSignerSetPolicy.ForEpoch(Epoch, new[] { _me.Base, _seed2.Base, _seed3.Base, seed4.Base, seed5.Base })!.Adds.ToArray();
+            Assert.Equal(2, adds.Length);
+            var network = Net(at);
+            var picky = at.Single(kv => kv.Value.Base == adds[0]).Key;
+            network.Refuses = (ip, asker) => ip == picky && asker == _me.Address;   // answers everyone but the member collecting
+            var sent = new List<(string Function, object[] Args)>();
+            var priorFactory = Globals.HttpClientFactory;
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, a) => { lock (sent) sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
+            Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
+            try
+            {
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("addValidatorBatch", fn);
+                Assert.Equal(adds, (List<string>)args[0]);
+                var digest = VbtcbTypedData.AddValidatorsDigest(adds, Epoch, 8, 8453, Proxy);
+                Assert.Equal(adds, ((List<byte[]>)args[3]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList());
+                var members = ((List<byte[]>)args[2]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
+                Assert.True(members.Distinct().Count() >= 4, $"{members.Count} member signatures");
+            }
+            finally
+            {
+                BaseValidatorSyncService.SubmitForTests = null;
+                Globals.HttpClientFactory = priorFactory;
+            }
+        }
 
         /// <summary>
         /// Newcomers that stop answering one round after another no longer stop the epoch's additions after
