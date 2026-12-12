@@ -81,8 +81,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var current = BtcAttestRules.EpochOf(tipHeight);
             if (epoch < 0 || (epoch != current && epoch != current - 1))
                 return (false, $"epoch {epoch} is not the current epoch ({current}) or the one before it");
-            var set = BtcAttestStore.SignerSet(epoch, db);
-            if (set == null || !set.Addresses.Contains(address, StringComparer.Ordinal))
+            var signers = SignerAddresses(epoch, tipHeight, db);
+            if (signers == null || !signers.Contains(address))
                 return (false, $"{address} is not a signer in epoch {epoch}");
             // A signer's signature already held for this report is not checked again: copies of it (hundreds in one
             // answer from another validator) cost nothing (fourth review, round 2).
@@ -107,6 +107,56 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return (true, "");
         }
 
+        /// <summary>The signers of the epochs asked about at one tip (its height and block hash), as read from one database.</summary>
+        private sealed record SignerSetsAtTip(LiteDatabase Db, long Height, string Hash, ConcurrentDictionary<long, Lazy<HashSet<string>?>> ByEpoch);
+        private static SignerSetsAtTip? _signerSets; // a reference: read atomically, replaced under the lock below
+        private static readonly object SignerSetsGate = new();
+
+        /// <summary>Tests only: how many times an epoch's signer set was read from the database.</summary>
+        internal static int SignerSetReadsForTests;
+
+        /// <summary>
+        /// The addresses of an epoch's signer set, or null when none is stored. Every signature handed to this node asks,
+        /// refused ones included, and the stored record also holds its members' endorsements, so from the node's own
+        /// database it is read once for each epoch at a tip: a set changes only as a block is applied or undone, and
+        /// either gives the node another tip. Read each time from a database that is handed in, and while the tip named
+        /// is not this node's last block.
+        /// </summary>
+        private static HashSet<string>? SignerAddresses(long epoch, long tipHeight, LiteDatabase? db)
+        {
+            var last = Globals.LastBlock;
+            var own = db == null ? BtcAttestStore.Db : null;
+            if (own == null || last == null || last.Height != tipHeight || string.IsNullOrEmpty(last.Hash))
+                return ReadSignerAddresses(epoch, db);
+            bool Current(SignerSetsAtTip? sets) => sets != null && ReferenceEquals(sets.Db, own) && sets.Height == tipHeight && string.Equals(sets.Hash, last.Hash, StringComparison.Ordinal);
+            var held = _signerSets;
+            if (!Current(held))
+                lock (SignerSetsGate)
+                {
+                    held = _signerSets;
+                    if (!Current(held))
+                        _signerSets = held = new SignerSetsAtTip(own, tipHeight, last.Hash, new ConcurrentDictionary<long, Lazy<HashSet<string>?>>());
+                }
+            // One read for callers that ask at once: the first reads, the others wait for what it read.
+            var read = held!.ByEpoch.GetOrAdd(epoch, e => new Lazy<HashSet<string>?>(() => ReadSignerAddresses(e, null)));
+            HashSet<string>? signers;
+            try { signers = read.Value; }
+            catch { held.ByEpoch.TryRemove(new KeyValuePair<long, Lazy<HashSet<string>?>>(epoch, read)); throw; }
+            // An epoch without a stored set is asked for again: its set may be stored by the block being applied.
+            if (signers == null) held.ByEpoch.TryRemove(new KeyValuePair<long, Lazy<HashSet<string>?>>(epoch, read));
+            return signers;
+        }
+
+        private static HashSet<string>? ReadSignerAddresses(long epoch, LiteDatabase? db)
+        {
+            Interlocked.Increment(ref SignerSetReadsForTests);
+            var set = BtcAttestStore.SignerSet(epoch, db);
+            return set == null ? null : new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+        }
+
+        /// <summary>Drops the signer sets kept from the node's own database: one of them has been written, or all were removed.</summary>
+        internal static void ForgetSignerSets() => _signerSets = null;
+
         /// <summary>The signatures held for a report, in address order.</summary>
         public static List<BtcReportSignature> For(string reportHash, long epoch) =>
             ByReport.TryGetValue(Key(reportHash, epoch), out var held)
@@ -119,6 +169,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Planned.Clear();
             KnownInvalid.Clear();
             JunkAnswers.Clear();
+            ForgetSignerSets();
         }
 
         /// <summary>

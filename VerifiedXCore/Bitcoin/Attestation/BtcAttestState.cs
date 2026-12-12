@@ -696,6 +696,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.Addresses = row.Addresses.Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList();
             row.LastModifiedHeight = StateWriteContext.StampHeight;
             (db ?? Db).GetCollection<AttestationSignerSetRow>(SignerSets).Upsert(row);
+            BtcReportSignatures.ForgetSignerSets();
         }
 
         // ── Withdrawals ─────────────────────────────────────────────────────────────────────────────────────
@@ -980,7 +981,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var name in AllCollections)
                     d.GetCollection(name).DeleteAll();
             }
-            finally { NoteScriptsWritten(); }
+            finally { NoteScriptsWritten(); BtcReportSignatures.ForgetSignerSets(); }
         }
     }
 }

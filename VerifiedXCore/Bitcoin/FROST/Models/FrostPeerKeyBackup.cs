@@ -92,9 +92,36 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// validator that asked (the request is signed by it) and for the node. A request signed once could be sent many
         /// times at once, each answer held while a slow reader took it. One that does not fit is answered 503 before
         /// anything is read for it, and may be asked again. A validator's answers never wait on another validator's, and
-        /// no one validator holds more than a quarter of the node's room, from however many networks it asks.
+        /// one validator holds <see cref="AnswersAtOncePerValidator"/> places of the node's room, from however many
+        /// networks it asks.
         /// </summary>
-        internal static readonly BoundedJsonBodies.BodiesInProgress AnswersInProgress = new(perSource: 32L * 1024 * 1024, total: 128L * 1024 * 1024);
+        internal static readonly BoundedJsonBodies.BodiesInProgress AnswersInProgress = new(perSource: AnswersAtOncePerValidator * AnswerBatchBytes, total: 128L * 1024 * 1024);
+
+        /// <summary>
+        /// Recovery answers one validator may be sent at once. A recovering validator asks a peer once and waits for the
+        /// answer: one place for that, and one for a request it sends again while the earlier connection is still closing.
+        /// With more, a few validators that read their answers slowly held every place of the node.
+        /// </summary>
+        public const int AnswersAtOncePerValidator = 2;
+
+        /// <summary>
+        /// The slowest a recovery answer may be read before the connection is closed and its place given back: the pace a
+        /// request body has to arrive at (<see cref="VerifiedXCore.Bitcoin.FROST.FrostConnectionLimits.MinRequestBodyBytesPerSecond"/>).
+        /// The server's own minimum, a few hundred bytes a second, let one answer hold its place for hours. A requester
+        /// gives a peer <see cref="VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.AnswerDeadline"/> for the whole
+        /// answer, so a reader slower than this would not have finished a long answer anyway. Settable for tests only.
+        /// </summary>
+        internal static int MinAnswerBytesPerSecond = VerifiedXCore.Bitcoin.FROST.FrostConnectionLimits.MinRequestBodyBytesPerSecond;
+
+        /// <summary>How long a write of a recovery answer may stand still before the pace above is applied to it.</summary>
+        internal static readonly TimeSpan AnswerStallGrace = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// The longest one recovery answer holds its place, however it is read: twice what a requester gives a peer to
+        /// answer in full (<see cref="VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.AnswerDeadline"/>), so no
+        /// answer a requester is still waiting for is cut short. Settable for tests only.
+        /// </summary>
+        internal static TimeSpan AnswerHoldLimit = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.AnswerDeadline * 2;
 
         /// <summary>
         /// Rows a recovery answer reads and writes at a time. The answer is written batch by batch, so serving one holds
@@ -193,9 +220,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Writes the owner's recovery answer, <c>{"Success":true,"Backups":[...]}</c>, to <paramref name="body"/>, reading
-        /// and writing <see cref="AnswerBatchRows"/> backups at a time. Returns how many were sent.
+        /// and writing <see cref="AnswerBatchRows"/> backups at a time. Returns how many were sent. Ends early, throwing,
+        /// once <paramref name="stop"/> is signalled.
         /// </summary>
-        public static async Task<int> WriteRecoveryAnswerAsync(Stream body, string ownerAddress)
+        public static async Task<int> WriteRecoveryAnswerAsync(Stream body, string ownerAddress, CancellationToken stop = default)
         {
             var ids = GetBackupIdsForOwner(ownerAddress);
             var sent = 0;
@@ -208,6 +236,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             await json.WriteStartArrayAsync();
             foreach (var batch in ids.Chunk(AnswerBatchRows))
             {
+                stop.ThrowIfCancellationRequested(); // nobody is reading any more: nothing further is read for the answer
                 foreach (var b in GetBackupsWithinLimits(batch))
                 {
                     await json.WriteStartObjectAsync();
@@ -254,7 +283,155 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>Tests only.</summary>
-        internal static void ForgetStoreRequests() { SeenStoreRequests.Clear(); Interlocked.Exchange(ref _pruneStoreRequestsAt, 4096); }
+        internal static void ForgetStoreRequests()
+        {
+            SeenStoreRequests.Clear();
+            Interlocked.Exchange(ref _pruneStoreRequestsAt, 4096);
+            lock (StoreRequestsOfOwners) StoreRequestsOfOwners.Clear();
+            lock (RecoveryAnswersOfRequesters) RecoveryAnswersOfRequesters.Clear();
+            lock (SeenRecoveryRequests) SeenRecoveryRequests.Clear();
+        }
+
+        /// <summary>
+        /// Store requests of one owner that go on to the contract they name, a minute. Each reads the contract's snapshot
+        /// and its key, which runs the contract, so an owner signing new requests without end would keep this node
+        /// running contracts. An owner's node sends one backup for each key it holds: at most two a second when it sends
+        /// them all again (at start, and every few hours), and one more as a ceremony ends or its vault comes on chain.
+        /// This is twice that pace, so an owner's own backups are never refused.
+        /// </summary>
+        public const int StoreRequestsPerOwnerAMinute = 240;
+
+        /// <summary>Each owner's count in its current minute. An owner here signed its request and is a validator or a key's holder.</summary>
+        private static readonly Dictionary<string, (long WindowStart, int Taken)> StoreRequestsOfOwners = new(StringComparer.Ordinal);
+        private const int CountedKeysBeforePruning = 1024;
+
+        /// <summary>
+        /// Counts a store request of <paramref name="ownerAddress"/> that is about to read its contract. False when the
+        /// owner has had <see cref="StoreRequestsPerOwnerAMinute"/> in the current minute: the request is then refused
+        /// before any contract runs.
+        /// </summary>
+        public static bool TakeStoreRequest(string ownerAddress, long nowSeconds) =>
+            TakeInWindow(StoreRequestsOfOwners, ownerAddress, nowSeconds, 60, StoreRequestsPerOwnerAMinute);
+
+        /// <summary>
+        /// Takes back the record of a store request (<see cref="NoteStoreRequest"/>) that was then refused for its owner's
+        /// count: it was not taken, so the same request sent again later is judged anew.
+        /// </summary>
+        public static void ForgetStoreRequest(string signedMessage) =>
+            SeenStoreRequests.TryRemove(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(signedMessage))), out _);
+
+        /// <summary>Tests only: every owner's and requester's current window began this many seconds earlier.</summary>
+        internal static void AgeCountsForTests(long seconds)
+        {
+            foreach (var table in new[] { StoreRequestsOfOwners, RecoveryAnswersOfRequesters })
+                lock (table)
+                    foreach (var key in table.Keys.ToList())
+                        table[key] = (table[key].WindowStart - seconds, table[key].Taken);
+        }
+
+        /// <summary>
+        /// Recovery answers one requester may have started in <see cref="RecoveryAnswerWindowSeconds"/>. A recovering
+        /// validator asks a peer once in a round and once more at the round's end when any peer did not answer, and its
+        /// rounds start at least that window apart; an operator's own recovery, run beside them, asks twice more. A
+        /// request refused here is asked again by the next round. Without it a requester signing new requests as its
+        /// answers ended held its places all the time.
+        /// </summary>
+        public const int RecoveryAnswersPerRequesterAWindow = 4;
+        /// <summary>The window of <see cref="RecoveryAnswersPerRequesterAWindow"/>: the shortest wait between two rounds of a validator's recovery.</summary>
+        public const long RecoveryAnswerWindowSeconds = 600;
+
+        private static readonly Dictionary<string, (long WindowStart, int Taken)> RecoveryAnswersOfRequesters = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Counts a recovery answer about to be started for <paramref name="requesterAddress"/>, whose signature has been
+        /// checked. False when it has had <see cref="RecoveryAnswersPerRequesterAWindow"/> in the current window.
+        /// </summary>
+        public static bool TakeRecoveryAnswer(string requesterAddress, long nowSeconds) =>
+            TakeInWindow(RecoveryAnswersOfRequesters, requesterAddress, nowSeconds, RecoveryAnswerWindowSeconds, RecoveryAnswersPerRequesterAWindow);
+
+        /// <summary>The length of a recovery request's nonce: 16 bytes in lower-case hex.</summary>
+        public const int RecoveryNonceChars = 32;
+
+        /// <summary>Whether <paramref name="nonce"/> is a recovery request's nonce as a requester's node writes it.</summary>
+        public static bool IsRecoveryNonce(string? nonce) =>
+            nonce != null && nonce.Length == RecoveryNonceChars && nonce.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+        /// <summary>
+        /// What a request without a nonce is remembered by: its timestamp, the only thing that differs between two such
+        /// requests of one requester to this peer. Never the text of a nonce.
+        /// </summary>
+        public static string NoNonceRequest(long timestamp) => "at:" + timestamp;
+
+        /// <summary>
+        /// Requests of one requester remembered at once. A recovery asks a peer a few times in the minutes a request stays
+        /// valid; a requester that has this many remembered is refused until some have expired.
+        /// </summary>
+        public const int RecoveryRequestsRememberedPerRequester = 32;
+
+        /// <summary>What <see cref="NoteRecoveryRequest"/> found.</summary>
+        public enum RecoveryRequestNote { New, SeenBefore, TooMany }
+
+        /// <summary>The recovery requests taken while their timestamps are in the window: by requester, each nonce with its request's timestamp.</summary>
+        private static readonly Dictionary<string, Dictionary<string, long>> SeenRecoveryRequests = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Records a recovery request whose signature has been checked, under its nonce or <see cref="NoNonceRequest"/>. A request is answered once: the
+        /// same one sent again, by its requester or by anyone it passed, is <see cref="RecoveryRequestNote.SeenBefore"/>
+        /// for as long as its timestamp is accepted, and is refused before it takes a place or counts as one of the
+        /// requester's answers. Only signed requests are recorded, each requester's up to
+        /// <see cref="RecoveryRequestsRememberedPerRequester"/>, and each until its timestamp has left the window.
+        /// </summary>
+        public static RecoveryRequestNote NoteRecoveryRequest(string requesterAddress, string nonce, long timestamp, long nowSeconds)
+        {
+            lock (SeenRecoveryRequests)
+            {
+                if (!SeenRecoveryRequests.TryGetValue(requesterAddress, out var seen))
+                {
+                    // Requesters whose requests have all expired make room.
+                    if (SeenRecoveryRequests.Count >= CountedKeysBeforePruning)
+                        foreach (var done in SeenRecoveryRequests.Where(r => r.Value.Values.All(t => nowSeconds - t > StoreRequestWindowSeconds)).Select(r => r.Key).ToList())
+                            SeenRecoveryRequests.Remove(done);
+                    SeenRecoveryRequests[requesterAddress] = seen = new Dictionary<string, long>(StringComparer.Ordinal);
+                }
+                if (seen.ContainsKey(nonce)) return RecoveryRequestNote.SeenBefore;
+                if (seen.Count >= RecoveryRequestsRememberedPerRequester)
+                {
+                    // A request whose timestamp is no longer accepted cannot be sent again: it need not be remembered.
+                    foreach (var old in seen.Where(s => nowSeconds - s.Value > StoreRequestWindowSeconds).Select(s => s.Key).ToList())
+                        seen.Remove(old);
+                    if (seen.Count >= RecoveryRequestsRememberedPerRequester) return RecoveryRequestNote.TooMany;
+                }
+                seen[nonce] = timestamp;
+                return RecoveryRequestNote.New;
+            }
+        }
+
+        /// <summary>How many recovery requests are remembered, of one requester or of all.</summary>
+        internal static int RecoveryRequestsRemembered(string? requesterAddress = null)
+        {
+            lock (SeenRecoveryRequests)
+                return requesterAddress == null ? SeenRecoveryRequests.Values.Sum(s => s.Count)
+                    : SeenRecoveryRequests.TryGetValue(requesterAddress, out var seen) ? seen.Count : 0;
+        }
+
+        /// <summary>One more for <paramref name="key"/> in its current window of <paramref name="windowSeconds"/>, unless it has had <paramref name="most"/>.</summary>
+        private static bool TakeInWindow(Dictionary<string, (long WindowStart, int Taken)> table, string key, long nowSeconds, long windowSeconds, int most)
+        {
+            lock (table)
+            {
+                if (!table.TryGetValue(key, out var entry) || nowSeconds - entry.WindowStart >= windowSeconds || nowSeconds < entry.WindowStart)
+                {
+                    // Only finished windows make room: a key inside its window keeps its count.
+                    if (table.Count >= CountedKeysBeforePruning)
+                        foreach (var done in table.Where(o => nowSeconds - o.Value.WindowStart >= windowSeconds || nowSeconds < o.Value.WindowStart).Select(o => o.Key).ToList())
+                            table.Remove(done);
+                    entry = (nowSeconds, 0);
+                }
+                if (entry.Taken >= most) return false;
+                table[key] = (entry.WindowStart, entry.Taken + 1);
+                return true;
+            }
+        }
 
         /// <summary>
         /// Why a backup with these fields is not kept, or null. Each field is held to what the owner's node writes: a row
