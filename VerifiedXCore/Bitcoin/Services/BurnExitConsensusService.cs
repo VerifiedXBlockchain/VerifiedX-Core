@@ -93,6 +93,8 @@ namespace VerifiedXCore.Bitcoin.Services
             /// is mined. The exit's completion is not sent before (FailedPartsClosed).
             /// </summary>
             public List<PoolUnlockAllocation> FailedParts { get; set; } = new();
+            /// <summary>The locks the pool unlock or exit this caster last sent as the burn's handler draws (SentPlanLostALock); null before.</summary>
+            [Newtonsoft.Json.JsonIgnore] internal List<PoolUnlockAllocation>? SentPlan { get; set; }
             /// <summary>Unix seconds before which no new consensus round is attempted (backoff after a transient failure).</summary>
             public long NextAttemptAt { get; set; }
             /// <summary>Rounds in a row that did not reach the threshold: how long the next retry waits (RetryDelaySeconds).</summary>
@@ -1465,6 +1467,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 record.Status = BurnExitStatus.Complete;
                 record.CompletionVfxTxHash = result.TxHashOrError;
                 record.CompletionBroadcastAtBlock = Globals.LastBlock?.Height ?? 0;
+                record.SentPlan = allocations;
                 LogUtility.Log($"[BurnExitConsensus] VFX pool unlock TX: {result.TxHashOrError} for burn {record.BaseBurnTxHash}",
                     "BurnExitConsensusService.ExecuteVfxPoolUnlock()");
             }
@@ -1619,6 +1622,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 allSuccessfulAllocations = allocations;
                 record.AllocationsJson = JsonConvert.SerializeObject(allocations);
+                record.SentPlan = allocations;
 
                 LogUtility.Log($"[BurnExitConsensus] BTC exit FIFO allocation plan: {allocations.Count} lock(s) for {record.Amount} BTC, burn={record.BaseBurnTxHash}",
                     "BurnExitConsensusService.ExecuteBtcExit()");
@@ -2239,6 +2243,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // the sweep started on a half-reset record would lose what it gathered.
                 lock (record.Sync)
                 {
+                    // This node's own copy goes first: its mempool refuses a second transaction for the burn while it holds it.
+                    DropOwnCopy(record.CompletionVfxTxHash);
                     record.CompletionBroadcastAtBlock = 0;
                     record.IsRefund = false; // the round decides again whether the burn is refunded or paid
                     record.DetectedAtBlock = currentBlock;
@@ -2251,6 +2257,121 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
+        /// <summary>Takes this node's copy of a transaction it sent out of its mempool; a copy that is not there is no matter.</summary>
+        private static void DropOwnCopy(string txHash)
+        {
+            if (string.IsNullOrEmpty(txHash)) return;
+            try { TransactionData.GetPool()?.DeleteManySafe(x => x.Hash == txHash); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[BurnExitConsensus] Could not take {txHash} out of the mempool: {ex.Message}", "BurnExitConsensusService.DropOwnCopy()"); }
+        }
+
+        /// <summary>
+        /// Whether the transaction this caster sent as a burn's handler can no longer be mined because another applied
+        /// transaction drew a lock it names: a lock its plan draws no longer holds the part planned from it as validation
+        /// takes it (from Globals.VaultRemainderMinimumHeight also a part that would leave the lock below the vault's smallest
+        /// position), the transaction is in no block, and the chain has not redeemed the burn. The locks are read first: the
+        /// transaction is in the recent blocks (Globals.MemBlocks) before its block's state is applied, so a lock its own
+        /// block drew is never taken for one another drew. Looked at: a pool unlock this caster sent (complete for it), and
+        /// an exit on watched vaults it sent that the chain does not hold. An exit on vaults the handler pays itself is left
+        /// to the stuck-exit check, and so is an exit of this caster's that the chain holds as failed. A read that fails
+        /// concludes nothing.
+        /// </summary>
+        internal static bool SentPlanLostALock(ProcessedBurnRecord r)
+        {
+            if (string.IsNullOrEmpty(r.CompletionVfxTxHash) || r.SentPlan is not { Count: > 0 } plan || r.IsRefund
+                || string.IsNullOrEmpty(Globals.ValidatorAddress) || r.HandlerCasterAddress != Globals.ValidatorAddress)
+                return false;
+            var sentUnlock = r.ExitType == BurnExitType.VfxPoolUnlock && r.Status == BurnExitStatus.Complete && r.CompletionBroadcastAtBlock > 0;
+            var sentWatchedExit = r.ExitType == BurnExitType.BtcExit && r.Status == BurnExitStatus.VfxTxCreated && string.IsNullOrEmpty(r.BtcTxHash);
+            if (!sentUnlock && !sentWatchedExit) return false;
+            try
+            {
+                var keepsMinimum = VBTCService.NextBlockHeight >= Globals.VaultRemainderMinimumHeight;
+                var lockLost = plan.Any(a => a != null && VBTCBridgeLockState.GetByLockId(a.LockId) is { } held
+                    && (held.IsUnlocked || held.RemainingAmount < a.UnlockAmount || held.RemainingAmountSats < (long)(a.UnlockAmount * 100_000_000M)
+                        || keepsMinimum && Attestation.BtcVaultLedger.LockRemainderRefusal(held, a.UnlockAmount) != null));
+                if (!lockLost) return false;
+                if (Globals.MemBlocks.ContainsKey(r.CompletionVfxTxHash)) return false; // in a committed block
+                if (sentWatchedExit && (!IsOnWatchedVaults(r.AllocationsJson) || VBTCBridgeBtcExitState.GetByBurnHash(r.BaseBurnTxHash) is { } onChain
+                        && (!onChain.IsFailedRecord || onChain.ExitTxHash == r.CompletionVfxTxHash)))
+                    return false;
+                return !VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(r.BaseBurnTxHash);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Whether the votes a handler holds still serve to send the burn's transaction again: this node is still a caster
+        /// and the handler they agreed to, and they still carry the committee at an age admission takes. They bind the
+        /// burn's amount, destination and handler, not which locks pay, and the chain redeems a burn once.
+        /// </summary>
+        internal static bool VotesStillServe(ProcessedBurnRecord r) =>
+            Globals.IsBlockCaster && !string.IsNullOrEmpty(Globals.ValidatorAddress) && r.HandlerCasterAddress == Globals.ValidatorAddress
+            && VotesCarry(VotesStillAdmitted(r.ConsensusVotes, VBTCService.NextBlockHeight, TimeUtil.GetTime()), ExitCommittee(), RequiredCasterSignatures);
+
+        /// <summary>
+        /// Each stuck-exit check: a burn whose transaction from this caster lost a lock to another applied transaction
+        /// (<see cref="SentPlanLostALock"/>) is made again now, not after <see cref="STUCK_EXIT_BLOCK_THRESHOLD"/> blocks.
+        /// This node's copy leaves its mempool first: the mempool refuses a second transaction for the burn while it holds
+        /// one. The round's votes are used again when they still serve (<see cref="VotesStillServe"/>); otherwise a new
+        /// round is held. Peers may still hold the old copy for a while and refuse the new one meanwhile.
+        /// </summary>
+        internal static async Task RemakeExitsThatLostALock(long currentBlock)
+        {
+            foreach (var record in _processedBurns.Values.Where(r => !RoundRunning(r.BaseBurnTxHash) && SentPlanLostALock(r)).ToList())
+            {
+                if (!_activeRounds.TryAdd(record.BaseBurnTxHash, 0)) continue; // a round started on it meanwhile
+                var reuse = false;
+                try
+                {
+                    string stale;
+                    lock (record.Sync)
+                    {
+                        if (!SentPlanLostALock(record)) continue;
+                        stale = record.CompletionVfxTxHash;
+                        DropOwnCopy(stale);
+                        reuse = VotesStillServe(record);
+                        record.CompletionVfxTxHash = "";
+                        record.CompletionBroadcastAtBlock = 0;
+                        record.AllocationsJson = "";
+                        record.SentPlan = null;
+                        record.DetectedAtBlock = currentBlock;
+                        record.StateSinceBlock = currentBlock;
+                        if (reuse)
+                            record.Status = BurnExitStatus.ConsensusReached;
+                        else
+                            StartAFreshRound(record);
+                    }
+                    LogUtility.Log($"[BurnExitConsensus] {record.BaseBurnTxHash}: a lock its transaction {stale} draws was drawn by another; made again {(reuse ? "with the round's votes" : "after a new round")}.",
+                        "BurnExitConsensusService.RemakeExitsThatLostALock()");
+                    if (reuse)
+                    {
+                        await ExecutionGate.WaitAsync();
+                        try
+                        {
+                            // Waiting its turn, the votes may have stopped serving (the committee changed, they grew too
+                            // old): then a new round is held, as for a round's own exit.
+                            if (!VotesStillServe(record))
+                            {
+                                StartAFreshRound(record);
+                                reuse = false;
+                            }
+                            else
+                            {
+                                var tipBefore = Globals.LastBlock?.Height ?? 0;
+                                await ExecuteExitTransaction(record);
+                                if (SentAnExit(record, tipBefore))
+                                    await WaitUntilOnChain(() => SentTransactionIsInABlock(record), MostAnExitHoldsTheTurn, TimeSpan.FromSeconds(1));
+                            }
+                        }
+                        finally { ExecutionGate.Release(); }
+                    }
+                }
+                finally { _activeRounds.TryRemove(record.BaseBurnTxHash, out _); }
+                if (!reuse) await RunConsensusRound(record.BaseBurnTxHash);
+            }
+        }
+
         /// <summary>
         /// Detects exits stuck in any intermediate state for too long.
         /// For BTC exits where BTC was already sent, only retries the COMPLETE broadcast.
@@ -2259,6 +2380,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private static async Task CheckForStuckExits()
         {
             var currentBlock = Globals.LastBlock?.Height ?? 0;
+            await RemakeExitsThatLostALock(currentBlock);
             await RetryUnminedPoolUnlocks(currentBlock);
             ReopenUnlocksTheChainLost(currentBlock);
             var stuckExits = _processedBurns.Values
