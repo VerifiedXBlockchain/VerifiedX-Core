@@ -821,6 +821,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 GroupKeyHex = proof.GroupPublicKey, HealthyHolders = participants.Count, HealthCheckedAtVfxHeight = vfxHeight,
                 // Never the vault's key: recorded retired, so what is paid to it is swept to the current key.
                 SiblingOfScriptHex = siblingOf?.ScriptHex, RetiredAtVfxHeight = siblingOf != null ? vfxHeight : 0,
+                // The package the new key's holders attested (the proof must name it, checked above), kept from the height.
+                PublicKeyPackageHash = vfxHeight >= Globals.RekeyPackageHashRecordedHeight ? proof.PublicKeyPackageHash : null,
             };
             return null;
         }
