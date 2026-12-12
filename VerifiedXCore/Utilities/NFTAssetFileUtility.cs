@@ -211,7 +211,15 @@ namespace VerifiedXCore.Utilities
         {
             var assetLocation = Globals.IsTestNet != true ? "Assets" : "AssetsTestNet";
 
-            scUID = scUID.Replace(":", ""); //remove the ':' because some folder structures won't allow it.
+            scUID = (scUID ?? "").Replace(":", ""); //remove the ':' because some folder structures won't allow it.
+
+            // The contract UID names the folder and the asset name names the file, and both can come from the
+            // caller. Neither may lead out of the contract's asset folder.
+            if (!IsSafeScUidFolder(scUID) || !IsSafeAssetFileName(fileName))
+            {
+                SCLogUtility.Log($"Refused an NFT asset path. File: '{fileName}', Contract: '{scUID}'", "NFTAssetFileUtility.MoveAsset()");
+                return false;
+            }
 
             string path = "";
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
@@ -238,6 +246,14 @@ namespace VerifiedXCore.Utilities
 
             var thumbPath = path + Path.DirectorySeparatorChar + "thumbs" + Path.DirectorySeparatorChar;
 
+            var newPath = path + fileName;
+            var folder = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+            if (!string.Equals(Path.GetDirectoryName(Path.GetFullPath(newPath))?.TrimEnd(Path.DirectorySeparatorChar), folder, StringComparison.OrdinalIgnoreCase))
+            {
+                SCLogUtility.Log($"Refused an NFT asset path outside its folder. File: '{fileName}', Contract: '{scUID}'", "NFTAssetFileUtility.MoveAsset()");
+                return false;
+            }
+
             if (!Directory.Exists(path))
             {
                 Directory.CreateDirectory(path);
@@ -248,7 +264,6 @@ namespace VerifiedXCore.Utilities
                 Directory.CreateDirectory(thumbPath);
             }
 
-            var newPath = path + fileName;
             var newThumbPath = thumbPath + fileName;
 
             var fileExt = fileLocation.ToFileExtension();

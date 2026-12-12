@@ -15,6 +15,13 @@ namespace VerifiedXCore.Services
         #region Write Smart Contract for new creation
         public static async Task<(string, SmartContractMain, bool)> WriteSmartContract(SmartContractMain scMain)
         {
+            // A caller may name the new contract's UID, and the UID names this node's files for the contract
+            // (its asset folder and its saved source). Only the characters of a UID this node makes are taken.
+            var namedUID = scMain.SmartContractUID;
+            if (!string.IsNullOrEmpty(namedUID) && namedUID != "00000000-0000-0000-0000-000000000000"
+                && !NFTAssetFileUtility.IsSafeScUidFolder(namedUID.Replace(":", "")))
+                throw new ArgumentException("A smart contract UID may hold only letters, digits, '-', '_' and ':'.");
+
             var scUID = string.IsNullOrEmpty(scMain.SmartContractUID) ? Guid.NewGuid().ToString().Replace("-", "") + ":" + TimeUtil.GetTime().ToString() :
                 scMain.SmartContractUID == "00000000-0000-0000-0000-000000000000" ? Guid.NewGuid().ToString().Replace("-", "") + ":" + TimeUtil.GetTime().ToString() :
                 scMain.SmartContractUID;
@@ -50,6 +57,9 @@ namespace VerifiedXCore.Services
             {
                 if(scAsset.Location != "default")
                 {
+                    if (!NFTAssetFileUtility.IsSafeAssetFileName(scAsset.Name))
+                        throw new ArgumentException("An asset name must be a plain file name.");
+
                     var result = NFTAssetFileUtility.MoveAsset(scAsset.Location, scAsset.Name, scMain.SmartContractUID);
                     if (result == false)
                     {
