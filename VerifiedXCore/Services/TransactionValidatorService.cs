@@ -655,6 +655,11 @@ namespace VerifiedXCore.Services
             if (contractCallError != null)
                 return (txResult, contractCallError);
 
+            // A rewrite from an address the function dispatch below refuses is refused here, before any rule reads a body.
+            var rewriteSenderError = LedgerIntegrityRules.RewriteSenderRefusal(txRequest, dataReaderHeight);
+            if (rewriteSenderError != null)
+                return (txResult, rewriteSenderError);
+
             // NEW-29: a carried contract body must be deterministic and terminate - checked on its syntax tree, before any
             // rule below runs the code.
             var contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
