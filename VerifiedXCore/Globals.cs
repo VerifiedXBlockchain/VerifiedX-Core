@@ -711,6 +711,16 @@ namespace VerifiedXCore
         public const long StrictBookingAttestationsTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a token icon (TokenFeature.TokenImageBase) in any contract body a transaction carries is empty or
+        /// a PNG or JPEG image of at most Utilities.TokenIconFormat.MaxBytes bytes, checked by its signature and structure
+        /// (TokenIconFormat). Wallets draw the icon of every token their addresses hold. A tightening rule: a node without it accepts every block a node
+        /// with it does. Unset (long.MaxValue) on mainnet and testnet until the release that activates it; the devnet's
+        /// value is in GlobalsNetworkHeights.
+        /// </summary>
+        public static long TokenIconFormatHeight = long.MaxValue;
+        public const long TokenIconFormatTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
         /// "1"s in its key, no whitespace or stray bits in its Base64, no longer DER lengths or padded integers. Unset
         /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
