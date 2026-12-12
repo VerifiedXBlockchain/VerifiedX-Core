@@ -2650,8 +2650,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Next step for a reclaim withdrawal whose COMPLETE waits for its own tx (CompleteAfterBtcTxId): submit once
-        /// it confirms; wait while it is in a mempool (rebroadcasting the stored signed tx when no server knows it);
-        /// rebuild when it can never confirm (the withheld tx won: an input is spent by a confirmed tx) — the fields
+        /// it confirms (two hosts); wait while it is in a mempool (two hosts; rebroadcasting the stored signed tx when fewer
+        /// know it); rebuild when it can never confirm (the withheld tx won: an input is spent by a transaction proven
+        /// confirmed against the attested headers), whatever a server says of the reclaim itself — the fields
         /// are then cleared, and validators allow a new tx on the same evidence.
         /// </summary>
         internal static async Task<(DeferredCompletionAction Action, string Message)> ResolveDeferredCompletion(VBTCWithdrawalRequest row, string depositAddress)
@@ -2663,13 +2664,12 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // The completion is submitted only once two hosts have the reclaim in a block: one server's word submitted it
             // while the withheld transaction could still replace the reclaim, and the completion then stood unpaid.
-            var confirmations = await BitcoinTransactionService.GetAgreedConfirmations(txid);
-            if (confirmations >= 1)
+            var seen = await BitcoinTransactionService.GetTransactionConfirmationsCorroborated(txid);
+            if (seen.Confirmed >= BitcoinTransactionService.ConfirmationAgreementRequired)
                 return (DeferredCompletionAction.Submit, string.Empty);
-            if (confirmations == 0)
-                return (DeferredCompletionAction.Wait, AwaitingConfirmationMessage(txid, "is in the mempool, waiting for its first confirmation"));
 
-            // Unknown to every server: never broadcast (coordinator died after signing), evicted, or replaced.
+            // Whether it can never confirm is read from the attested Bitcoin view, whatever a server says of the reclaim
+            // itself; and it waits in a mempool only as two hosts say. One server's answer alone held off the rebuild.
             var coins = string.IsNullOrEmpty(row.PinnedCoinsJson)
                 ? new List<PinnedWithdrawalCoin>()
                 : JsonConvert.DeserializeObject<List<PinnedWithdrawalCoin>>(row.PinnedCoinsJson) ?? new List<PinnedWithdrawalCoin>();
@@ -2686,13 +2686,17 @@ namespace VerifiedXCore.Bitcoin.Services
                 return (DeferredCompletionAction.Rebuild, string.Empty);
             }
 
+            if (seen.Known >= BitcoinTransactionService.ConfirmationAgreementRequired)
+                return (DeferredCompletionAction.Wait, AwaitingConfirmationMessage(txid, "is in the mempool, waiting for its first confirmation"));
+
+            // Known to fewer than two hosts: never broadcast (coordinator died after signing), evicted, or replaced.
             if (!string.IsNullOrEmpty(row.DeferredSignedTxHex) && verdict == BitcoinTransactionService.OutpointSpendVerdict.NotSpentByConfirmed)
             {
                 var rebroadcast = await BitcoinTransactionService.BroadcastTransaction(NBitcoin.Transaction.Parse(row.DeferredSignedTxHex, Globals.BTCNetwork));
-                return (DeferredCompletionAction.Wait, AwaitingConfirmationMessage(txid, rebroadcast.Success ? "was not seen by any server and has been rebroadcast" : $"was not seen by any server; rebroadcast failed ({rebroadcast.ErrorMessage})"));
+                return (DeferredCompletionAction.Wait, AwaitingConfirmationMessage(txid, rebroadcast.Success ? "was not seen by two Electrum hosts and has been rebroadcast" : $"was not seen by two Electrum hosts; rebroadcast failed ({rebroadcast.ErrorMessage})"));
             }
 
-            return (DeferredCompletionAction.Wait, AwaitingConfirmationMessage(txid, $"is not known to any server yet ({detail})"));
+            return (DeferredCompletionAction.Wait, AwaitingConfirmationMessage(txid, $"is not known to two Electrum hosts yet ({detail})"));
         }
 
         /// <summary>True when a WITHDRAWAL_COMPLETE for this request and contract is already in the local mempool.</summary>

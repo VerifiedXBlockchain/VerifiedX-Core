@@ -22,7 +22,7 @@ namespace VerifiedXCore.Tests
     public class FrostPinRestoreAndReclaimTests : BtcAttestTestBase
     {
         private const string Unwatched = "vault:the-chain-does-not-watch";
-        private readonly Func<string, Task<BitcoinTransactionService.TxConfirmationLookup>> _priorLookup = FrostStartup.ReclaimTxLookup;
+        private readonly Func<string, Task<BitcoinTransactionService.TxSightings>> _priorLookup = FrostStartup.ReclaimTxLookup;
 
         public FrostPinRestoreAndReclaimTests() : base(realMainnetRules: false) => FrostWithdrawalSigningTracker.ResetForTests();
 
@@ -117,7 +117,7 @@ namespace VerifiedXCore.Tests
             {
                 Interlocked.Increment(ref lookups);
                 await release.Task;                                    // every request arrives while the first lookup is out
-                return new BitcoinTransactionService.TxConfirmationLookup(null, 3, "no server knows it");
+                return new BitcoinTransactionService.TxSightings(0, 0, 0, "no server knows it");
             };
 
             var asking = Enumerable.Range(0, 25).Select(_ => Task.Run(() => FrostStartup.IsPinReclaimableAsync(pin))).ToList();
@@ -144,7 +144,7 @@ namespace VerifiedXCore.Tests
             FrostStartup.ReclaimTxLookup = txid =>
             {
                 Interlocked.Increment(ref lookups);
-                return Task.FromResult(new BitcoinTransactionService.TxConfirmationLookup(0, 1, "in a mempool"));
+                return Task.FromResult(new BitcoinTransactionService.TxSightings(2, 0, 0, "in a mempool at two hosts"));
             };
 
             Assert.False((await FrostStartup.IsPinReclaimableAsync(first)).Reclaimable);

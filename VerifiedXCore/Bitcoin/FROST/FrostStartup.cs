@@ -3832,8 +3832,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Durable evidence check for a new signing request. Same txid as the recorded one: allowed
         /// (idempotent multi-input / retry). Different txid: allowed only when the recorded tx is
-        /// provably dead (unknown to every server AND one of its inputs spent by a CONFIRMED
-        /// transaction); refused when it confirmed (already paid), while it can still confirm, or when
+        /// provably dead (one of its inputs spent by another transaction proven CONFIRMED against the
+        /// attested headers); refused when it confirmed (already paid), while it can still confirm, or when
         /// the chain could not be consulted. "All inputs missing from listunspent" is not proof: a
         /// mempool spend can be evicted or replaced, after which the first tx can still confirm, and a
         /// second signed tx for the same withdrawal would then pay it twice.
@@ -3994,20 +3994,17 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal static string? DepositAddressOfRecord(string scUID, VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence evidence) =>
             FrostSigningAuthorization.ResolveDepositAddressForContract(string.IsNullOrEmpty(evidence.ScUID) ? scUID : evidence.ScUID);
 
-        /// <summary>One recorded signed transaction for the payment: refused while it can pay; Ok (with why) once proven dead.</summary>
+        /// <summary>
+        /// One recorded signed transaction for the payment: refused while it can pay; Ok (with why) once proven dead. Dead
+        /// means one of its inputs is spent by another transaction, proven confirmed against the attested, buried Bitcoin
+        /// headers. What an Electrum server says of the transaction itself (confirmed, in a mempool, unknown) is not asked:
+        /// one server's answer would decide either way. The transaction confirmed or still in a mempool leaves no other
+        /// confirmed spender of its inputs, so it is refused as before.
+        /// </summary>
         private static async Task<(bool Ok, string Reason, string DeadDetail)> CheckPriorSignedRecordAsync(string scUID, VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence evidence)
         {
             try
             {
-                var lookup = await VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.GetTransactionConfirmationsResilient(evidence.BtcTxId);
-                var verdict = ClassifyPriorTx(lookup.Confirmations);
-                if (verdict == PriorTxVerdict.Confirmed)
-                    return (false, $"A transaction ({evidence.BtcTxId}) already signed for this withdrawal has confirmed on Bitcoin; refusing to sign another", "");
-                if (verdict == PriorTxVerdict.InMempool)
-                    return (false, $"Previously signed transaction {evidence.BtcTxId} for this withdrawal is in the Bitcoin mempool (unconfirmed); refusing to sign another while it can still confirm", "");
-                // Unknown to every Electrum server: it may have been conflicted away. Prove it below: one
-                // of its inputs must be spent by a CONFIRMED transaction.
-
                 var depositAddress = DepositAddressOfRecord(scUID, evidence);
                 if (string.IsNullOrEmpty(depositAddress))
                     return (false, "Contract deposit address could not be resolved to check the previously signed transaction", "");
@@ -4016,7 +4013,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (spendVerdict == VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.OutpointSpendVerdict.Inconclusive)
                     return (false, $"Could not establish whether previously signed transaction {evidence.BtcTxId} can still confirm ({spendDetail}); refusing to sign another", "");
                 if (spendVerdict != VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.OutpointSpendVerdict.SpentByConfirmed)
-                    return (false, $"Previously signed transaction {evidence.BtcTxId} for this withdrawal can still confirm ({spendDetail}); refusing to sign a second one", "");
+                    return (false, $"Previously signed transaction {evidence.BtcTxId} for this withdrawal has confirmed or can still confirm ({spendDetail}); refusing to sign a second one", "");
 
                 // Conflicted away: a confirmed transaction spent one of its inputs, so it can never confirm.
                 return (true, "", spendDetail);
@@ -4025,19 +4022,6 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 return (false, $"Error checking previously signed transaction: {ApiErrorText.For(ex)}", "");
             }
-        }
-
-        internal enum PriorTxVerdict { Confirmed, InMempool, Unknown }
-
-        /// <summary>
-        /// Tri-state Electrum answer: >=1 confirmed; 0 = known to a server but unconfirmed (alive in
-        /// a mempool); null = no server knows the txid. Only Unknown may proceed to the outpoint check.
-        /// </summary>
-        internal static PriorTxVerdict ClassifyPriorTx(int? confirmations)
-        {
-            if (confirmations.HasValue && confirmations.Value >= 1) return PriorTxVerdict.Confirmed;
-            if (confirmations.HasValue && confirmations.Value == 0) return PriorTxVerdict.InMempool;
-            return PriorTxVerdict.Unknown;
         }
 
         /// <summary>
@@ -4132,7 +4116,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// spends those coins makes sure it cannot (a signer that was offline during the vote could not reject).
         /// A completed withdrawal's payout must stand (knocking out its tx after COMPLETE would leave it paid in
         /// vBTC terms but not in BTC); bridge exits have no row and are never reclaimed. FrostStartup adds the
-        /// Bitcoin part: the tx is unknown to every Electrum server (neither in a mempool nor confirmed).
+        /// Bitcoin part: fewer than two Electrum hosts know the tx (in a mempool or a block).
         /// </summary>
         public static (bool Eligible, string Reason) IsPinReclaimEligible(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest? row, long pinnedAt, long now)
         {
@@ -4152,9 +4136,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         private const long RECLAIM_CACHE_SECONDS = 60;
         /// <summary>The reclaim checks under way, one a pin: a request that arrives meanwhile waits for that one's answer.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<(bool Reclaimable, string Reason)>>> _reclaimChecks = new();
-        /// <summary>Asks the Electrum servers whether Bitcoin knows a transaction. Replaceable for tests.</summary>
-        internal static Func<string, Task<VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.TxConfirmationLookup>> ReclaimTxLookup =
-            VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.GetTransactionConfirmationsResilient;
+        /// <summary>
+        /// Asks the Electrum servers, one answer per host, whether Bitcoin knows a transaction, until
+        /// <see cref="VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.ConfirmationAgreementRequired"/> hosts do. Replaceable for tests.
+        /// </summary>
+        internal static Func<string, Task<VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.TxSightings>> ReclaimTxLookup =
+            txid => VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.GetTransactionConfirmationsCorroborated(txid, stopWhenKnown: true);
 
         /// <summary>
         /// Full reclaim rule for one pin. The answer is kept briefly, and while it is being worked out every other
@@ -4193,10 +4180,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                 result = (false, "pin has no txid to look up");
             else
             {
-                var lookup = await ReclaimTxLookup(pin.BtcTxId);
-                result = lookup.Confirmations.HasValue
-                    ? (false, $"tx {pin.BtcTxId} is {(lookup.Confirmations > 0 ? "confirmed" : "in a mempool")}")
-                    : (true, $"{why}; tx {pin.BtcTxId} unknown to {lookup.ServersTried} Electrum server(s) — withheld");
+                // Kept while Bitcoin knows the transaction (in a block or a mempool), as two hosts must say: one server's
+                // answer alone held the coins of a withheld transaction. Reclaiming early does not pay twice: the reclaim
+                // spends at least one of the same coins, so at most one of the two confirms, and the reclaiming withdrawal
+                // is completed only once its own transaction has.
+                var seen = await ReclaimTxLookup(pin.BtcTxId);
+                var required = VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.ConfirmationAgreementRequired;
+                result = seen.Known >= required
+                    ? (false, $"tx {pin.BtcTxId} is {(seen.Confirmed >= required ? "confirmed" : "known")} to {seen.Known} Electrum hosts ({seen.Detail})")
+                    : (true, $"{why}; tx {pin.BtcTxId} known to {seen.Known} Electrum host(s), fewer than {required} — withheld ({seen.Detail})");
             }
 
             _reclaimCache[cacheKey] = (now, result.Item1, result.Item2);
