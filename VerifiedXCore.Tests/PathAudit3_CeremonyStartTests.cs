@@ -260,6 +260,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A web wallet's ceremony delegated to a coordinator key (TM-K1) is given up by that key, as a leader gives up its own:
+        /// its failed attempts then give their places back, so its owner can sign more attempts beforehand. Another key's
+        /// signature still aborts nothing.
+        /// </summary>
+        [Fact]
+        public async Task TheAbortRoute_TakesTheDelegatedCoordinatorsSignature_AndNoOtherKeys()
+        {
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString())!;
+            var stranger = new EllipticCurve.PrivateKey("secp256k1");
+            var strangerPub = "04" + Convert.ToHexString(stranger.publicKey().toString()).ToLowerInvariant();
+            var session = new DKGSession { SessionId = Guid.NewGuid().ToString(), SmartContractUID = "sc", LeaderAddress = "xWebWalletOwner", ContentSigner = coordinator.Address,
+                LeaderSigned = true, StartTimestamp = _now, LastProgressTimestamp = _now, Round2Secret = "secret" };
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(session.SessionId, session));
+            try
+            {
+                async Task<HttpStatusCode> Abort(string signature)
+                {
+                    var request = new FrostDKGAbortRequest { SessionId = session.SessionId, LeaderAddress = session.LeaderAddress, Timestamp = _now, LeaderSignature = signature };
+                    return (await client.PostAsync("/frost/dkg/abort", new StringContent(JsonConvert.SerializeObject(request), Encoding.UTF8, "application/json"))).StatusCode;
+                }
+                var message = FrostDKGAbortRequest.Message(session.SessionId, session.LeaderAddress, _now);
+                Assert.Equal(HttpStatusCode.Forbidden, await Abort(VerifiedXCore.Services.SignatureService.CreateSignature(message, stranger, strangerPub)));
+                Assert.False(session.IsAborted);
+                Assert.Equal(HttpStatusCode.OK, await Abort(coordinator.Sign(message)));
+                Assert.True(session.IsAborted);
+            }
+            finally { FrostSessionStorage.DKGSessions.TryRemove(session.SessionId, out _); }
+        }
+
+        /// <summary>
         /// C-181: a key ceremony its leader did not sign in full (a web wallet's vault creation) took its Round 2 set and its
         /// share batches on the start's own signature alone, which every participant holds: one could fix another validator's
         /// Round 2 set, or send it a garbage batch that made it report and refuse the leader's real one. Both now come only
