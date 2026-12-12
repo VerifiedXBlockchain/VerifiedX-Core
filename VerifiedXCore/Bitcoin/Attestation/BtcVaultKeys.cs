@@ -776,12 +776,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // unreachable. A key that fell due before the height has nothing saved and is judged as before.
             var saved = asWhenDue ? siblingOf!.EligibleWhenDue : null;
             var judgedAt = saved != null ? siblingOf!.RekeyDueSinceVfxHeight : vfxHeight;
+            // From Globals.RekeyFloorStepHeight a key due for three days is replaced with 80% of the eligible validators: how long
+            // it has been due is counted to this block, for a key made on another branch too.
+            var steppedDown = FrostDkgAttestation.RekeyStepsDown(vfxHeight, replaced.RekeyDueSinceVfxHeight);
             var ceremonyError = FrostDkgAttestation.Validate(feature, keyUid, proof.Owner ?? "",
                 () => eligibleBefore
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
                     : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
                 rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(judgedAt),
-                pair: FrostDkgAttestation.PairActive(judgedAt), judgedAt: judgedAt, eligibleAsSaved: saved);
+                pair: FrostDkgAttestation.PairActive(judgedAt), judgedAt: judgedAt, eligibleAsSaved: saved, rekeySteppedDown: steppedDown);
             if (ceremonyError != null) return ceremonyError;
 
             string scriptHex;
