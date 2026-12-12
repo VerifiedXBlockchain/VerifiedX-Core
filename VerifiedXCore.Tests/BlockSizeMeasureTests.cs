@@ -82,7 +82,7 @@ namespace VerifiedXCore.Tests
             // The whole text is some 90 MB, and several times that in memory; nothing near it is allocated.
             Assert.True(allocated < 40_000_000, $"allocated {allocated} bytes");
 
-            Assert.True(BlockStaging.QueueCost(block) > Globals.MaxBufferCostPerIP);
+            Assert.True(BlockStaging.QueueCost(block) > Globals.MaxPeerRequestBytesPerIP);
             Assert.False(BlockStaging.PassesGossipPreChecks(block, out var reason));
             Assert.Contains("exceeds", reason);
             Assert.False(InputValidationHelper.ValidateBlockSize(block).IsValid);
@@ -165,7 +165,7 @@ namespace VerifiedXCore.Tests
 
             Assert.True(allocated < 4096, $"allocated {allocated} bytes");
             // What it holds is more than one peer's budget: it is refused by the queue, and no size is measured for it.
-            Assert.True(cost > Globals.MaxBufferCostPerIP);
+            Assert.True(cost > Globals.MaxPeerRequestBytesPerIP);
         }
 
         [Fact]
@@ -189,7 +189,7 @@ namespace VerifiedXCore.Tests
                 {
                     Attestations = Enumerable.Range(0, 5).Select(i => new CasterAttestation { CasterAddress = new string('c', 34), Signature = new string('s', 190), Text = new string('t', 512) }).ToList(),
                 };
-                Assert.InRange(BlockStaging.QueueCost(block), 1024, Globals.MaxBufferCostPerIP / 2);
+                Assert.InRange(BlockStaging.QueueCost(block), 1024, Globals.MaxPeerRequestBytesPerIP / 4);
             }
         }
     }

@@ -128,7 +128,7 @@ namespace VerifiedXCore.P2P
                 if (Lock.ConnectionCount > Globals.MaxConnectionsPerIP)
                     BanService.BanPeer(ipAddress, ipAddress + ": Connection count exceeded limit.  Peer failed to wait for responses before sending new requests.", func.Method.Name);                                        
                 
-                if (Lock.BufferCost + sizeCost > Globals.MaxBufferCostPerIP)
+                if (Lock.BufferCost + sizeCost > Globals.MaxPeerRequestBytesPerIP)
                 {
                     throw new HubException("Too much buffer usage.  Message was dropped.");
                 }
@@ -196,7 +196,7 @@ namespace VerifiedXCore.P2P
             do
             {
                 current = Volatile.Read(ref Lock.BufferCost);
-                if (sizeCost > Globals.MaxBufferCostPerIP - current)
+                if (sizeCost > Globals.MaxPeerRequestBytesPerIP - current)
                     throw new HubException("Too much buffer usage.  Message was dropped.");
             }
             while (Interlocked.CompareExchange(ref Lock.BufferCost, current + sizeCost, current) != current);
