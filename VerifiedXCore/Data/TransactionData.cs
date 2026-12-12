@@ -1056,6 +1056,9 @@ namespace VerifiedXCore.Data
                                                      && x.Hash != tx.Hash)
                                             .ToList();
 
+                                        // Each approved transfer read once, not once per vault this one draws on.
+                                        var approvedOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs);
+
                                         foreach (var (txScUID, txAmount) in txOutflows)
                                         {
                                             if (reject)
@@ -1063,13 +1066,10 @@ namespace VerifiedXCore.Data
 
                                             // Sum amounts already approved for same sender + contract
                                             decimal pendingTotal = txAmount;
-                                            foreach (var otx in otherVbtcTxs)
+                                            if (approvedOutflows.TryGetValue(txScUID, out var approvedOnVault))
                                             {
-                                                foreach (var (otxScUID, otxAmount) in Bitcoin.Services.VBTCService.GetVbtcV2TransferOutflows(otx))
-                                                {
-                                                    if (otxScUID == txScUID)
-                                                        pendingTotal += otxAmount;
-                                                }
+                                                foreach (var otxAmount in approvedOnVault)
+                                                    pendingTotal += otxAmount;
                                             }
 
                                             // Get sender's vBTC balance from State Trei
@@ -1655,16 +1655,16 @@ namespace VerifiedXCore.Data
                             && x.FromAddress == tx.FromAddress
                             && x.Hash != tx.Hash).ToList();
 
+                        // Each waiting transfer read once, not once per vault this one draws on.
+                        var waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs);
+
                         foreach (var (txScUID, txAmount) in txOutflows)
                         {
                             decimal pendingTotal = txAmount;
-                            foreach (var otx in otherVbtcTxs)
+                            if (waitingOutflows.TryGetValue(txScUID, out var waitingOnVault))
                             {
-                                foreach (var (otxScUID, otxAmount) in Bitcoin.Services.VBTCService.GetVbtcV2TransferOutflows(otx))
-                                {
-                                    if (otxScUID == txScUID)
-                                        pendingTotal += otxAmount;
-                                }
+                                foreach (var otxAmount in waitingOnVault)
+                                    pendingTotal += otxAmount;
                             }
 
                             var scState = SmartContractStateTrei.GetSmartContractState(txScUID);

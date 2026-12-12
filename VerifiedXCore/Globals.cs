@@ -1517,6 +1517,18 @@ namespace VerifiedXCore
         public static long SharedCoinReplacementHeight = long.MaxValue;
         public const long SharedCoinReplacementTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height what one sender's vBTC transfers in a block draw on one vault together is the exact sum of
+        /// their amounts, and a sum above the largest decimal refuses the block (SameSenderSiblings.OnVault). Below it the
+        /// amounts are added one by one in the block's order, which rounds, or overflows part way, once the running total
+        /// no longer fits the decimal places of its terms. The two differ only for totals no decimal holds exactly (an
+        /// amount with more decimal places or more digits than any transfer the validator accepts), and only in the last
+        /// digit; the exact sum is read from sums kept per sender and vault, so validating a block takes work in
+        /// proportion to its size whatever its amounts. Not a tightening rule: every node needs it before the height.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultBlockTotalExactHeight = long.MaxValue;
+        public const long VaultBlockTotalExactTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a watched vault whose state keeps MaxCancelledSaleBuyers buyers of cancelled keyless sales takes no new
         /// sale start (it can still change hands by Transfer()): each such cancel adds its buyer to the vault's document for good.
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.

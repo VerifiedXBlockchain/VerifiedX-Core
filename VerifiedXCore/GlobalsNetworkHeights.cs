@@ -154,6 +154,7 @@ namespace VerifiedXCore
             Globals.BridgeUnpayableBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeUnpayableBurnRefundTestnetHeight : Globals.BridgeUnpayableBurnRefundHeight;
             Globals.VaultFiguresHeight = Globals.IsTestNet ? Globals.VaultFiguresTestnetHeight : Globals.VaultFiguresHeight;
             Globals.SharedCoinReplacementHeight = Globals.IsTestNet ? Globals.SharedCoinReplacementTestnetHeight : Globals.SharedCoinReplacementHeight;
+            Globals.VaultBlockTotalExactHeight = Globals.IsTestNet ? Globals.VaultBlockTotalExactTestnetHeight : Globals.VaultBlockTotalExactHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -596,6 +597,7 @@ namespace VerifiedXCore
             Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
             Globals.SharedCoinReplacementHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultBlockTotalExactHeight = CustomTestNetReportV2RulesHeight;
             Globals.TokenIconFormatHeight = CustomTestNetReportV2RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;

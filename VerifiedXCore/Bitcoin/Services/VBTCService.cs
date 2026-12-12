@@ -1021,9 +1021,46 @@ namespace VerifiedXCore.Bitcoin.Services
             return read;
         }
 
+        /// <summary>
+        /// What the given transfers draw on each vault, each amount in the order the transfers and their outflows come.
+        /// A check of one transfer against its sender's others reads every other transfer once here, not once for each
+        /// vault the checked transfer draws on.
+        /// </summary>
+        internal static Dictionary<string, List<decimal>> TransferOutflowsByVault(IEnumerable<Transaction> transfers, long? height = null)
+        {
+            var byVault = new Dictionary<string, List<decimal>>(StringComparer.Ordinal);
+            foreach (var transfer in transfers)
+            {
+                foreach (var (scUid, amount) in GetVbtcV2TransferOutflows(transfer, height))
+                {
+                    if (!byVault.TryGetValue(scUid, out var drawn))
+                        byVault[scUid] = drawn = new List<decimal>();
+                    drawn.Add(amount);
+                }
+            }
+            return byVault;
+        }
+
+        /// <summary>
+        /// Mempool admission (node-local): why a vBTC transfer's Data is too long to wait in the pool, or null. A
+        /// transfer's Data names at most <see cref="MaxMultiTransferInputs"/> vaults and is about 3,000 characters then,
+        /// however it is spaced; longer Data is padding. Outflows are remembered only for Data up to
+        /// <see cref="MaxRememberedOutflowData"/>, so every waiting transfer's outflows are read once, and a check of a
+        /// transfer against its sender's waiting ones does not parse them all again.
+        /// </summary>
+        internal static string? PaddedTransferRefusal(Transaction tx) =>
+            tx.TransactionType == TransactionType.VBTC_V2_TRANSFER && tx.Data != null && tx.Data.Length > MaxRememberedOutflowData
+                ? $"A vBTC transfer's data is at most {MaxRememberedOutflowData} characters."
+                : null;
+
+        private static long _outflowReads;
+        /// <summary>How many times a transfer's Data was parsed for its outflows (not answered from what is remembered).</summary>
+        internal static long OutflowReads => Interlocked.Read(ref _outflowReads);
+
         private static List<(string ScUid, decimal Amount)> ReadVbtcV2TransferOutflows(Transaction tx, bool strict)
         {
             var outflows = new List<(string, decimal)>();
+            Interlocked.Increment(ref _outflowReads);
             try
             {
                 if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER || string.IsNullOrEmpty(tx.Data))
