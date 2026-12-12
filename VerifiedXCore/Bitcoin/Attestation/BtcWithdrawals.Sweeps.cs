@@ -412,7 +412,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             long best = 0;
             foreach (var row in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
             {
-                if (row.IsSweep || row.IsBridgeExit) continue;
+                if (row.IsSweep) continue;
+                if (row.IsBridgeExit)
+                {
+                    // From Globals.ReplacedKeyCoinsHeight an exit part on the replaced key that can be raised no further: the sweep
+                    // outbids it at twice its rate, at most the sweep's ceiling (BtcCanonicalWithdrawal.BuildSweep takes its coin).
+                    if (vfxHeight < Globals.ReplacedKeyCoinsHeight || !IsStuck(row, long.MaxValue, vfxHeight, db)) continue;
+                    var live = row.Pins.LastOrDefault(p => !p.Dead);
+                    if (live == null || !live.Inputs.Any(i => BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(i, db), db)?.ScriptHex == old.ScriptHex)) continue;
+                    var pays = live.FeeRate > 0 ? live.FeeRate : row.FeeRate;
+                    var outbid = Math.Min(2 * pays, SweepMaxFeeRate);
+                    if (outbid > pays) best = Math.Max(best, outbid);
+                    continue;
+                }
                 var newest = row.Pins.LastOrDefault(p => !p.Dead);
                 if (newest == null || vfxHeight < MovingSince(row) + BtcAttestRules.StuckPinBlocks) continue;
                 if (!newest.Inputs.Any(i => BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(i, db), db)?.ScriptHex == old.ScriptHex)) continue;
