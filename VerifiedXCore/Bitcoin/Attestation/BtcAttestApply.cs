@@ -281,6 +281,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         CreditedAtVfxHeight = vfxHeight >= Globals.DepositMaturityHeight ? vfxHeight : 0,
                         VaultMade = outcome.Effects.Any(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID),
                     };
+                    created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
+                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db));
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db);
                 }
@@ -362,12 +364,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return outcome;
         }
 
+        /// <summary>Whether every coin of <paramref name="output"/>'s vault that its transaction spent backed (none was credited as backing nothing).</summary>
+        private static bool MadeFromBacking(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output, LiteDatabase? db) =>
+            effects.Where(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID)
+                .All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true);
+
         private static VaultCoinRow Clone(VaultCoinRow c) => new()
         {
             Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade,
+            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
         };
     }
 }
