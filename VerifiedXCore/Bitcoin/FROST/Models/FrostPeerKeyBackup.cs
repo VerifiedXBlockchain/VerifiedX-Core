@@ -437,9 +437,35 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var unbound = OfOwner(ownerAddress).Where(x => x.Unbound).Select(x => new { x.Id, x.SmartContractUID, x.StoredTimestamp, x.CeremonyLeader }).ToList()
                     .OrderByDescending(x => x.StoredTimestamp).ThenByDescending(x => x.Id).ToList();
 
-                // Each leader's newest, for the leaders that have room of their own: balances are read only when more
-                // leaders have backups here than have room.
+                var removed = 0;
+                // A backup whose id names a contract by now is that contract's, where this node is in its snapshot, and
+                // otherwise one this node is not to hold: either way it no longer awaits a contract.
+                bool AwaitsNoContract(long id, string uid)
+                {
+                    if (!namesAContract(uid)) return false;
+                    if (OutsideSnapshot(uid)) { if (db.Delete(id)) removed++; }
+                    else if (db.FindById(id) is { } kept)
+                    {
+                        kept.Unbound = false;
+                        db.UpdateSafe(kept);
+                    }
+                    return true;
+                }
+
+                // Each leader's newest, for the leaders that have room of their own. Only when more leaders have backups
+                // here than have room: the backups that would hold it are looked up on chain first (a vault minted since,
+                // whose backup was not sent again, needs no leader's room), and then the leaders' balances are read.
                 var byLeader = unbound.Where(x => !string.IsNullOrEmpty(x.CeremonyLeader)).GroupBy(x => x.CeremonyLeader, StringComparer.Ordinal).ToList();
+                if (byLeader.Count > MaxReservedLeaders)
+                {
+                    var settled = new HashSet<long>(byLeader.SelectMany(g => g.Take(MaxReservedBackupsPerLeader))
+                        .Where(x => AwaitsNoContract(x.Id, x.SmartContractUID)).Select(x => x.Id));
+                    if (settled.Count > 0)
+                    {
+                        unbound = unbound.Where(x => !settled.Contains(x.Id)).ToList();
+                        byLeader = unbound.Where(x => !string.IsNullOrEmpty(x.CeremonyLeader)).GroupBy(x => x.CeremonyLeader, StringComparer.Ordinal).ToList();
+                    }
+                }
                 if (byLeader.Count > MaxReservedLeaders)
                 {
                     var read = balanceOf ?? (a => StateData.GetSpecificAccountStateTrei(a)?.Balance ?? 0M);
@@ -455,18 +481,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var giveWay = old.Skip(Math.Max(0, MaxUnboundBackupsPerOwner - young.Count))
                     .Concat(young.Take(Math.Max(0, young.Count - MaxUnboundBackupsWithinGrace)));
 
-                var removed = 0;
                 foreach (var row in giveWay)
                 {
-                    if (namesAContract(row.SmartContractUID) && !OutsideSnapshot(row.SmartContractUID))
-                    {
-                        if (db.FindById(row.Id) is { } kept)
-                        {
-                            kept.Unbound = false;
-                            db.UpdateSafe(kept);
-                        }
-                        continue;
-                    }
+                    if (AwaitsNoContract(row.Id, row.SmartContractUID)) continue;
                     if (db.Delete(row.Id)) removed++;
                 }
                 if (removed > 0)

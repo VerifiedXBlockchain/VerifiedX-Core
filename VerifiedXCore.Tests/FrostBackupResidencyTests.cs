@@ -751,6 +751,66 @@ namespace VerifiedXCore.Tests
             finally { ForgetCeremonies(); }
         }
 
+        /// <summary>
+        /// A vault minted after its ceremony whose backup was never sent again still reads here as awaiting a contract.
+        /// It does not hold a leader's room against a ceremony that does await one.
+        /// </summary>
+        [Fact]
+        public async Task Backups_of_vaults_minted_since_do_not_hold_the_leaders_room_against_a_new_ceremony()
+        {
+            try
+            {
+                var accounts = StateData.GetAccountStateTrei();
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
+                    Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "ceremony-of-no-known-leader:" + i));
+                // As many leaders as have room, each holding more than the next one will; then their vaults are minted,
+                // and none of the backups is sent again.
+                for (var i = 0; i < FrostPeerKeyBackup.MaxReservedLeaders; i++)
+                {
+                    accounts.InsertSafe(new AccountStateTrei { Key = "xMinted" + i, Balance = 5M, Nonce = 0 });
+                    Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("vault-minted-since:" + i, "xMinted" + i));
+                }
+                for (var i = 0; i < FrostPeerKeyBackup.MaxReservedLeaders; i++) Mint("vault-minted-since:" + i, _me, PublicA, HolderA);
+                Assert.All(FrostPeerKeyBackup.GetBackupsForOwner(_me).Where(b => b.SmartContractUID.StartsWith("vault-minted-since:")), b => Assert.True(b.Unbound));
+
+                // A new leader, holding less than they do, finishes a ceremony: its backup is kept.
+                accounts.InsertSafe(new AccountStateTrei { Key = "xNewLeader", Balance = 1M, Nonce = 0 });
+                Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("vault-being-created:4", "xNewLeader"));
+
+                var held = FrostPeerKeyBackup.GetBackupsForOwner(_me);
+                Assert.True(Assert.Single(held, b => b.SmartContractUID == "vault-being-created:4").Unbound);
+                var minted = held.Where(b => b.SmartContractUID.StartsWith("vault-minted-since:")).ToList();
+                Assert.Equal(FrostPeerKeyBackup.MaxReservedLeaders, minted.Count);   // none was lost
+                Assert.All(minted, b => Assert.False(b.Unbound));                     // and none still awaits a contract
+                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace, held.Count(b => b.SmartContractUID.StartsWith("ceremony-of-no-known-leader:")));
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        /// <summary>The chain is asked about a leader's backups only when more leaders have backups than have room.</summary>
+        [Fact]
+        public void A_store_asks_the_chain_about_leaders_backups_only_when_more_leaders_have_them_than_have_room()
+        {
+            Globals.ValidatorAddress = PublicA;
+            var now = TimeUtil.GetTime();
+            void Row(string uid, string leader) => Assert.True(FrostPeerKeyBackup.SaveBackup(new FrostPeerKeyBackup
+            {
+                OwnerAddress = _me, SmartContractUID = uid, EncryptedBlob = "blob", PlaintextHash = new string('a', 64), GroupPublicKey = GroupKey,
+                Unbound = true, StoredTimestamp = now, CeremonyLeader = leader,
+            }));
+            var asked = new List<string>();
+            bool OnChain(string uid) { asked.Add(uid); return false; }
+
+            for (var i = 0; i < FrostPeerKeyBackup.MaxReservedLeaders; i++) Row("ceremony:" + i, "xLeader" + i);
+            FrostPeerKeyBackup.TrimUnbound(_me, OnChain, now, _ => 1M);
+            Assert.Empty(asked);
+
+            Row("ceremony:one-more", "xOneMoreLeader");
+            FrostPeerKeyBackup.TrimUnbound(_me, OnChain, now, _ => 1M);
+            Assert.Equal(FrostPeerKeyBackup.MaxReservedLeaders + 1, asked.Count); // each once
+            Assert.Equal(asked.Count, asked.Distinct().Count());
+        }
+
         [Fact]
         public async Task A_backup_sent_again_after_this_nodes_session_is_gone_keeps_its_leader()
         {
