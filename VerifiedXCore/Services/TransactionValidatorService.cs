@@ -284,6 +284,9 @@ namespace VerifiedXCore.Services
             using var spelling = blockHeight is { } judged ? SignatureSpelling.Judging(judged) : null;
             bool txResult = false;
             bool runReserveCheck = true;
+            // The hash and signature checks are asked for at several places below, each before the work it guards; a
+            // check this run has passed is not computed again for the same content (SenderChecksPassed).
+            var senderChecks = new SenderChecksPassed();
             // The time this transaction's rules are judged at: its block's timestamp in block validation from
             // Globals.PathAuditRulesHeight, the node's clock (null) otherwise. See LedgerIntegrityRules.BlockTime.
             var blockTime = LedgerIntegrityRules.BlockTime(blockHeight, blockTimestamp);
@@ -374,9 +377,9 @@ namespace VerifiedXCore.Services
                     EvidenceAdmission.Note(admissionVerdict.ForGood);
                     return (false, admissionRefusal);
                 }
-                if (!StandardHashMatches(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
+                if (!senderChecks.HashMatches(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
                     return (txResult, "This transactions hash is not equal to the original hash.");
-                if (SignatureError(txRequest) is { } senderSignatureError)
+                if (senderChecks.SignatureError(txRequest) is { } senderSignatureError)
                     return (txResult, senderSignatureError);
                 if (EntryLimitRefusal(txRequest, dataReaderHeight) is { } entryLimitRefusal)
                     return (txResult, entryLimitRefusal);
@@ -481,9 +484,9 @@ namespace VerifiedXCore.Services
             // hash and signature checks every transaction passes further down, so only the order of refusals changes.
             if (txRequest.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC)
             {
-                if (!StandardHashMatches(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
+                if (!senderChecks.HashMatches(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
                     return (txResult, "This transactions hash is not equal to the original hash.");
-                if (SignatureError(txRequest) is { } exitSignatureError)
+                if (senderChecks.SignatureError(txRequest) is { } exitSignatureError)
                     return (txResult, exitSignatureError);
             }
 
@@ -673,13 +676,13 @@ namespace VerifiedXCore.Services
             }
 
             //Hash Check
-            if (!StandardHashMatches(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
+            if (!senderChecks.HashMatches(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
                 return (txResult, "This transactions hash is not equal to the original hash.");
 
             // The signature before any rule that parses or runs carried contract code: every transaction that reaches this
             // point must pass the same check at the end of VerifyTX, so only the order of refusals changes, and a
             // transaction nobody signed never reaches the parser or the interpreter (fifth review, round 36).
-            var earlySignatureError = SignatureError(txRequest);
+            var earlySignatureError = senderChecks.SignatureError(txRequest);
             if (earlySignatureError != null)
                 return (txResult, earlySignatureError);
 
@@ -754,7 +757,7 @@ namespace VerifiedXCore.Services
             // already binds the signed hash to this content. The same signature check still ends VerifyTX.
             if (LedgerIntegrityRules.CreatedContractUid(txRequest) != null)
             {
-                var creationSignatureError = SignatureError(txRequest);
+                var creationSignatureError = senderChecks.SignatureError(txRequest);
                 if (creationSignatureError != null)
                     return (txResult, creationSignatureError);
 
@@ -4839,7 +4842,7 @@ namespace VerifiedXCore.Services
             }
 
             //Signature Check - Final Check to return true.
-            var signatureError = SignatureError(txRequest);
+            var signatureError = senderChecks.SignatureError(txRequest);
             if (signatureError != null)
                 return (txResult, signatureError);
             txResult = true;
@@ -5130,7 +5133,11 @@ namespace VerifiedXCore.Services
                         return $"Multi-contract vBTC transfer exceeds the maximum of {Bitcoin.Services.VBTCService.MaxMultiTransferInputs} inputs.";
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // No refusal here: the transaction's own rules read the same data the same way further down and answer for it.
+                ErrorLogUtility.LogError($"Failed to read the entry limit of a {txRequest.TransactionType} transaction: {ex}", "TransactionValidatorService.EntryLimitRefusal()");
+            }
             return null;
         }
 
@@ -5168,6 +5175,73 @@ namespace VerifiedXCore.Services
             return SignatureService.VerifySignature(txRequest.FromAddress, txRequest.Hash, txRequest.Signature)
                 ? null
                 : "Signature Failed to verify.";
+        }
+
+        /// <summary>
+        /// The hash and signature checks one run of VerifyTX has passed. The run asks for each at several places, and a
+        /// check is a function of what it reads alone, so one that passed is answered from here when it is asked again
+        /// for the same values judged at the same height. Anything else, and every refusal, is checked in full, so no
+        /// answer differs from the check's own.
+        /// </summary>
+        internal sealed class SenderChecksPassed
+        {
+            private bool _hashPassed;
+            private long _hashHeight;
+            private long _timestamp;
+            private string? _from;
+            private string? _to;
+            private decimal _amount;
+            private decimal _fee;
+            private long _nonce;
+            private TransactionType _type;
+            private string? _data;
+            private long? _unlockTime;
+            private string? _hash;
+
+            private bool _signaturePassed;
+            private long _signatureJudgedHeight;
+            private string? _signedFrom;
+            private string? _signedHash;
+            private string? _signature;
+
+            /// <summary>StandardHashMatches for <paramref name="tx"/> at <paramref name="height"/>.</summary>
+            public bool HashMatches(Transaction tx, long height)
+            {
+                if (_hashPassed && _hashHeight == height && _timestamp == tx.Timestamp && _from == tx.FromAddress && _to == tx.ToAddress
+                    && SameSpelling(_amount, tx.Amount) && SameSpelling(_fee, tx.Fee) && _nonce == tx.Nonce && _type == tx.TransactionType
+                    && _data == tx.Data && _unlockTime == tx.UnlockTime && _hash == tx.Hash)
+                    return true;
+                if (!StandardHashMatches(tx, height))
+                    return false;
+                (_hashHeight, _timestamp, _from, _to, _amount, _fee) = (height, tx.Timestamp, tx.FromAddress, tx.ToAddress, tx.Amount, tx.Fee);
+                (_nonce, _type, _data, _unlockTime, _hash) = (tx.Nonce, tx.TransactionType, tx.Data, tx.UnlockTime, tx.Hash);
+                _hashPassed = true;
+                return true;
+            }
+
+            /// <summary>TransactionValidatorService.SignatureError for <paramref name="tx"/>.</summary>
+            public string? SignatureError(Transaction tx)
+            {
+                // The height the signature's spelling is judged at is the tip's at admission, which can move during a run.
+                var judgedHeight = SignatureSpelling.JudgedHeight();
+                if (_signaturePassed && _signatureJudgedHeight == judgedHeight && _signedFrom == tx.FromAddress && _signedHash == tx.Hash && _signature == tx.Signature)
+                    return null;
+                var error = TransactionValidatorService.SignatureError(tx);
+                if (error != null)
+                    return error;
+                (_signatureJudgedHeight, _signedFrom, _signedHash, _signature) = (judgedHeight, tx.FromAddress, tx.Hash, tx.Signature);
+                _signaturePassed = true;
+                return null;
+            }
+
+            /// <summary>The same decimal with the same digits written: 1.0 and 1 are equal and hash differently.</summary>
+            private static bool SameSpelling(decimal a, decimal b)
+            {
+                Span<int> x = stackalloc int[4], y = stackalloc int[4];
+                decimal.GetBits(a, x);
+                decimal.GetBits(b, y);
+                return x.SequenceEqual(y);
+            }
         }
 
         public static async Task BadTXDetected(Transaction Tx)
