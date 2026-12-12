@@ -153,6 +153,7 @@ namespace VerifiedXCore
             Globals.ContractReadLimitsHeight = Globals.IsTestNet ? Globals.ContractReadLimitsTestnetHeight : Globals.ContractReadLimitsHeight;
             Globals.BridgeUnpayableBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeUnpayableBurnRefundTestnetHeight : Globals.BridgeUnpayableBurnRefundHeight;
             Globals.VaultFiguresHeight = Globals.IsTestNet ? Globals.VaultFiguresTestnetHeight : Globals.VaultFiguresHeight;
+            Globals.SharedCoinReplacementHeight = Globals.IsTestNet ? Globals.SharedCoinReplacementTestnetHeight : Globals.SharedCoinReplacementHeight;
             Globals.VaultUidBoundHeight = Globals.IsTestNet ? Globals.VaultUidBoundTestnetHeight : Globals.VaultUidBoundHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
@@ -271,6 +272,7 @@ namespace VerifiedXCore
         /// Marigold's tip at 51,143, room to upgrade every Marigold node first.
         /// </summary>
         public const long CustomTestNetDecemberRulesHeight = 60_000;
+
 
         /// <summary>
         /// Marigold's height for the rules of the Bitcoin attestation batch of December 2026: above its tip on the day they
@@ -594,6 +596,7 @@ namespace VerifiedXCore
             Globals.ContractReadLimitsHeight = CustomTestNetContractReadLimitsHeight;
             Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
+            Globals.SharedCoinReplacementHeight = CustomTestNetReportV2RulesHeight;
             Globals.TokenIconFormatHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultUidBoundHeight = CustomTestNetReportV2RulesHeight;
             // END v2 marigold
