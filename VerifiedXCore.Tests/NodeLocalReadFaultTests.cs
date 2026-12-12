@@ -187,6 +187,24 @@ namespace VerifiedXCore.Tests
             finally { DbContext.DB_VBTCWithdrawalRequests = store; }
         }
 
+        /// <summary>
+        /// What a transaction names is looked up in these stores, and a lookup a transaction's own data could make fail would
+        /// be a "fault" on every node: a block carrying it would never be judged. Any id, however long or odd, is answered.
+        /// </summary>
+        [Fact]
+        public void AnyIdATransactionNames_IsAnswered_NeverAFault()
+        {
+            foreach (var id in new[] { new string('a', 5000), "0x" + new string('f', 2000) + ":7", "\u0000\"'%;", " L1 " })
+            {
+                Assert.False(VBTCBridgeConsumedBurn.IsConsumed(id));
+                Assert.False(VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(id));
+                Assert.False(VBTCBridgeRefundState.IsBurnRefunded(id));
+                Assert.Null(VBTCBridgeRefundState.Get(id));
+                Assert.Null(VBTCBridgeBtcExitState.GetByBurnHash(id));
+                Assert.Null(VBTCBridgeLockState.GetByLockId(id));
+            }
+        }
+
         private static Transaction PoolUnlockTx(long height)
         {
             var tx = new Transaction

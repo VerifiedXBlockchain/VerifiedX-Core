@@ -253,6 +253,47 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The bridge's store fails on this node while the block's pool unlock is judged: the block is not judged. It is not
+        /// noted as refused for its contents, so no caster leaves its producer out for it, no restore is counted towards,
+        /// and once the store answers again the same block is taken. At admission the same fault takes the transaction
+        /// for now without refusing it.
+        /// </summary>
+        [Fact]
+        public async Task ABridgeStoreFaultWhileTheUnlockIsJudged_LeavesTheBlockUnjudged_AndItsProducerIn()
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Assert.True(CasterMembershipStore.TryAppend(_new, out var why, fromSync: true), why);   // the committee that voted
+            var unlock = Unlock(_casters.Take(2));
+            var block = NextBlock(_casters.Take(3), unlock);
+            var counted = BlockValidatorService.ConsecutiveTxFailures;
+            // The record of redeemed burns holds a row for this burn that no longer reads (damaged on this node): the read
+            // the unlock's duplicate check makes fails, and nothing before it in the block's checks reads that row.
+            var burn = VBTCBridgeConsumedBurn.Normalize(JObject.Parse(unlock.Data)["ExitBurnTxHash"]!.ToObject<string>());
+            var redeemed = DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeConsumedBurn.CollectionName);
+            VBTCBridgeConsumedBurn.GetCollection();
+            var damaged = redeemed.Insert(new LiteDB.BsonDocument { ["BaseBurnTxHash"] = burn, ["BlockHeight"] = "not a height", ["TxType"] = "POOL_UNLOCK" });
+            var since = DateTime.UtcNow;
+            try
+            {
+                Assert.Throws<NodeStateFaultException>(() => VBTCBridgeConsumedBurn.IsConsumed(burn));
+                Assert.False(await BlockValidatorService.ValidateBlock(block, false));
+                Assert.DoesNotContain(TxStep, StepsSince(since));                               // not refused for a transaction
+                Assert.False(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+                Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block, triedAtTip: true));
+                Assert.Equal(counted, BlockValidatorService.ConsecutiveTxFailures);
+                Assert.Equal(block.Height - 1, Tip);
+
+                // At admission: no verdict either way, so nothing is refused (and no relayer is penalised for it).
+                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(unlock));
+            }
+            finally { redeemed.Delete(damaged); }
+
+            // The store answers again: the block is asked again and taken.
+            Assert.True(await BlockValidatorService.ValidateBlock(block, false));
+            Assert.Equal(block.Height, Tip);
+        }
+
+        /// <summary>
         /// Peers that only say they hold a newer record change nothing: the refusal stands as it did, the block's producer
         /// can still be left out for it, and nothing holds the node. With the record in hand the same block is taken at
         /// once, whatever the peers go on saying.
