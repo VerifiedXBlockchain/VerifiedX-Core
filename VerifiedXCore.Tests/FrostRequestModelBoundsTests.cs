@@ -62,6 +62,7 @@ namespace VerifiedXCore.Tests
         {
             "/frost/keystore/migrate", "/frost/keystore/bind", "/frost/pins/reconcile", "/frost/evidence/clear", "/frost/evidence/epoch",
             "/frost/evidence/release", "/frost/pins/clear", "/frost/withdrawals/rebuild", "/frost/dkg/reveal",
+            "/frost/holder/address", // a holder's signed address, in the query
         };
 
         [Fact]
