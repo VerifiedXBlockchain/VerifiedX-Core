@@ -613,6 +613,81 @@ namespace VerifiedXCore.Services
                 : "A vBTC V2 vault's contract code cannot be changed after creation.";
         }
 
+        // ── A rewrite's sender is checked before any rule reads a contract body ─────────────────────────────────
+
+        /// <summary>The transaction types whose contract call VerifyTX's function dispatch checks.</summary>
+        private static readonly HashSet<TransactionType> VerifiedContractCallTypes = new()
+        {
+            TransactionType.NFT_TX, TransactionType.NFT_MINT, TransactionType.NFT_BURN,
+            TransactionType.FTKN_MINT, TransactionType.FTKN_TX, TransactionType.FTKN_BURN,
+            TransactionType.TKNZ_MINT, TransactionType.TKNZ_TX, TransactionType.TKNZ_BURN,
+            TransactionType.SC_MINT, TransactionType.SC_TX, TransactionType.SC_BURN,
+            TransactionType.TKNZ_WD_ARB, TransactionType.TKNZ_WD_OWNER,
+        };
+
+        /// <summary>
+        /// The refusal VerifyTX's function dispatch gives a rewriting call (<see cref="ContractRewritingFunctions"/>) from
+        /// an address that may not make it: Update() and Transfer() from anyone but the stored contract's owner, and the
+        /// Evolve functions from anyone but its minter or to anyone but its owner; and any of them on a locked contract, or
+        /// Update() and Transfer() on one with a next owner assigned. The rules that read a contract body run
+        /// before that dispatch, so this runs ahead of them and a call the dispatch refuses never has a body read for it.
+        /// The call is read exactly as the dispatch reads it and the same stored record is checked, so the dispatch refuses
+        /// every call this refuses: only which refusal comes first changes. Reads the contract's header, never its body.
+        /// Null when the rule passes.
+        /// </summary>
+        public static string? RewriteSenderRefusal(Transaction tx, long dataReaderHeight)
+        {
+            if (tx?.Data == null || !VerifiedContractCallTypes.Contains(tx.TransactionType)) return null;
+            string? function = "", uid = "";
+            var read = false;
+            if (ConsensusData.IsStrict(dataReaderHeight))
+            {
+                (function, uid) = CallOf(ConsensusData.TryRead(tx.Data, out var root, out _) ? root : null);
+                read = true;
+            }
+            try
+            {
+                if (!read)
+                {
+                    var first = ConsensusData.ParseArrayNoDates(tx.Data, dataReaderHeight)![0];
+                    function = (string?)first["Function"];
+                    uid = (string?)first["ContractUID"];
+                    read = true;
+                }
+            }
+            catch { }
+            try
+            {
+                if (!read)
+                {
+                    var obj = ConsensusData.ParseObjectNoDates(tx.Data, dataReaderHeight);
+                    uid = obj["ContractUID"]?.ToObject<string?>();
+                    function = obj["Function"]?.ToObject<string?>();
+                }
+            }
+            catch { }
+            if (function == null || !ContractRewritingFunctions.Contains(function)) return null;
+            var stored = SmartContractStateTrei.GetSmartContractHeader(uid!);
+            if (stored == null) return null; // the dispatch refuses a missing contract itself
+            // In the dispatch's order for each function; the locked and next-owner checks are the dispatch's too.
+            return function switch
+            {
+                "Update()" when tx.FromAddress != stored.OwnerAddress => "You are attempting to update a SC you don't own.",
+                "Update()" when stored.IsLocked => "You are attempting to update a SC that is locked.",
+                "Update()" when stored.NextOwner != null => "You are attempting to update a SC that has a new owner assigned to it.",
+                "Transfer()" when tx.FromAddress != stored.OwnerAddress => "You are attempting to transfer a Smart contract you don't own.",
+                "Transfer()" when stored.IsLocked => "You are attempting to transfer a Smart contract that is locked.",
+                "Transfer()" when stored.NextOwner != null => "You are attempting to transfer a Smart contract that has a new owner assigned to it.",
+                "Evolve()" when stored.IsLocked => "You are attempting to evolve a Smart contract that is locked.",
+                "Evolve()" when tx.FromAddress != stored.MinterAddress || tx.ToAddress != stored.OwnerAddress => "You are attempting to evolve a Smart contract you don't own.",
+                "Devolve()" when stored.IsLocked => "You are attempting to devolve a Smart contract that is locked.",
+                "Devolve()" when tx.FromAddress != stored.MinterAddress || tx.ToAddress != stored.OwnerAddress => "You are attempting to devolve a Smart contract you don't own.",
+                "ChangeEvolveStateSpecific()" when stored.IsLocked => "You are attempting to evolve/devolve a Smart contract that is locked.",
+                "ChangeEvolveStateSpecific()" when tx.FromAddress != stored.MinterAddress || tx.ToAddress != stored.OwnerAddress => "You are attempting to devolve/evolve a Smart contract you don't own.",
+                _ => null,
+            };
+        }
+
         // ── A vBTC V2 vault is never burned, and its UID is never created twice ─────────────────────────────────
 
         /// <summary>How long after its UID was made a vault may still be created (the UID ends in the time it was made).</summary>
