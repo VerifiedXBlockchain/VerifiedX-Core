@@ -48,6 +48,29 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public bool Unbound { get; set; }
 
         /// <summary>
+        /// For an unbound backup: the leader of the key ceremony this node itself took part in under the backup's id
+        /// (<see cref="FrostSessionStorage.CeremonyLeaderOf"/>), which is the account that then creates the vault. Empty
+        /// when this node knows of no such ceremony. Kept on this node only; it is not part of what is sent back.
+        /// </summary>
+        public string CeremonyLeader { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Unbound backups of one owner that are kept for each ceremony leader, whatever else is stored for that owner:
+        /// the leader's newest. Any funded account can lead ceremonies with a validator, and each one that finishes has
+        /// that validator send a backup; without room of its own, the backup of one leader's ceremony gave way to those
+        /// of another's. An owner creating vaults has one or two awaiting their contract at a time.
+        /// </summary>
+        public const int MaxReservedBackupsPerLeader = 2;
+
+        /// <summary>
+        /// How many leaders have such room for one owner on this node. When more have backups here, it goes to those
+        /// whose accounts hold most on chain (read now; an earlier backup first among equals), so taking it from a
+        /// vault's creator takes this many accounts that each hold as much as the creator, for as long as it lasts. The
+        /// backups of the others are kept or removed as any unbound backup is.
+        /// </summary>
+        public const int MaxReservedLeaders = 16;
+
+        /// <summary>
         /// Most unbound backups one owner keeps on this node once they are past <see cref="UnboundGraceSeconds"/>; storing
         /// another then removes the owner's oldest. Each contract on
         /// chain holds one backup per owner, but ids that name no contract were unlimited: one registered validator could
@@ -359,7 +382,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 var db = GetDb();
                 // What is held is judged by its group key alone: its blob is not read for that.
-                var held = OfContractAndOwner(backup.SmartContractUID, backup.OwnerAddress).Select(x => new { x.Id, x.GroupPublicKey }).FirstOrDefault();
+                var held = OfContractAndOwner(backup.SmartContractUID, backup.OwnerAddress).Select(x => new { x.Id, x.GroupPublicKey, x.CeremonyLeader }).FirstOrDefault();
                 var existing = held == null ? null : new FrostPeerKeyBackup { Id = held.Id, GroupPublicKey = held.GroupPublicKey };
 
                 if (existing == null)
@@ -375,6 +398,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         return false;
                     }
                     backup.Id = existing.Id;
+                    // The same backup sent again after this node's session for its ceremony is gone keeps the leader it was stored with.
+                    if (backup.Unbound && string.IsNullOrEmpty(backup.CeremonyLeader)) backup.CeremonyLeader = held!.CeremonyLeader ?? "";
                     db.UpdateSafe(backup);
                 }
 
@@ -396,19 +421,33 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// kept up to <see cref="MaxUnboundBackupsWithinGrace"/>, the newest going first. A backup about to be removed
         /// whose id has since come to name a contract (<paramref name="namesAContract"/>) whose snapshot this node is
         /// in (<see cref="OutsideSnapshot"/>) is kept as that contract's instead.
+        /// The backups kept for their ceremony's leader (<see cref="MaxReservedBackupsPerLeader"/>,
+        /// <see cref="MaxReservedLeaders"/>) are apart from all this: they are neither counted nor removed here.
         /// Returns how many were removed.
         /// </summary>
         public static int TrimUnbound(string ownerAddress, Func<string, bool> namesAContract) =>
             TrimUnbound(ownerAddress, namesAContract, TimeUtil.GetTime());
 
-        internal static int TrimUnbound(string ownerAddress, Func<string, bool> namesAContract, long now)
+        internal static int TrimUnbound(string ownerAddress, Func<string, bool> namesAContract, long now, Func<string, decimal>? balanceOf = null)
         {
             try
             {
                 var db = GetDb();
                 // Counted by when each was stored: the blobs are not read for that.
-                var unbound = OfOwner(ownerAddress).Where(x => x.Unbound).Select(x => new { x.Id, x.SmartContractUID, x.StoredTimestamp }).ToList()
+                var unbound = OfOwner(ownerAddress).Where(x => x.Unbound).Select(x => new { x.Id, x.SmartContractUID, x.StoredTimestamp, x.CeremonyLeader }).ToList()
                     .OrderByDescending(x => x.StoredTimestamp).ThenByDescending(x => x.Id).ToList();
+
+                // Each leader's newest, for the leaders that have room of their own: balances are read only when more
+                // leaders have backups here than have room.
+                var byLeader = unbound.Where(x => !string.IsNullOrEmpty(x.CeremonyLeader)).GroupBy(x => x.CeremonyLeader, StringComparer.Ordinal).ToList();
+                if (byLeader.Count > MaxReservedLeaders)
+                {
+                    var read = balanceOf ?? (a => StateData.GetSpecificAccountStateTrei(a)?.Balance ?? 0M);
+                    byLeader = byLeader.Select(g => (Group: g, Balance: read(g.Key))).OrderByDescending(x => x.Balance).ThenBy(x => x.Group.Min(r => r.Id))
+                        .Take(MaxReservedLeaders).Select(x => x.Group).ToList();
+                }
+                var reserved = new HashSet<long>(byLeader.SelectMany(g => g.Take(MaxReservedBackupsPerLeader)).Select(x => x.Id));
+                unbound = unbound.Where(x => !reserved.Contains(x.Id)).ToList();
                 var young = unbound.Where(x => now - x.StoredTimestamp < UnboundGraceSeconds).ToList();
                 var old = unbound.Where(x => now - x.StoredTimestamp >= UnboundGraceSeconds).ToList();
 

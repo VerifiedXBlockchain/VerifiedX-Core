@@ -125,6 +125,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>Its coordinator gave it up (<c>POST /frost/dkg/abort/{sessionId}</c>): it holds no place and its secrets are gone.</summary>
         public bool IsAborted { get; set; }
 
+        /// <summary>
+        /// What the participant list and the participants' keys were last counted for (<see cref="FrostSessionStorage.DkgHeldBytes"/>),
+        /// with the list and table counted: they are set at the start and do not change, and every request that takes
+        /// room counts every session.
+        /// </summary>
+        internal (object? List, int Count, object? Keys, int KeyCount, long Bytes) ParticipantBytes;
+
         public DKGSession()
         {
             ParticipantAddresses = new List<string>();
@@ -650,8 +657,17 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             var v = Math.Clamp(validators, 1, PlannedMaxValidators);
             var coefficients = (long)Math.Ceiling(v * 0.67);
-            return 2L * v * (coefficients * 66 + 512) + 2048L * v;
+            return 2L * v * (coefficients * 66 + 512) + 2048L * v + DkgSessionBaseBytes + HonestSessionTextBytes + v * HonestParticipantBytes;
         }
+
+        /// <summary>
+        /// What a session holds for each participant beside its commitment and shares (<see cref="DkgHeldBytes"/>): its
+        /// address in the list, its key, the one-time key its share was sealed with, and its place in each table.
+        /// </summary>
+        public const long HonestParticipantBytes = 2048;
+
+        /// <summary>What a session holds once, beside its tables: its ids, its leader, where it came from, and its result.</summary>
+        public const long HonestSessionTextBytes = 8192;
 
         /// <summary>
         /// The leaders the holders' and casters' room is for: the active validators, and the casters (a caster leads there
@@ -704,11 +720,43 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        /// <summary>About what a session holds in memory, as text.</summary>
-        public static long DkgHeldBytes(DKGSession s) => 2L * (
-            s.Round1Commitments.Values.Sum(v => (long)(v?.Length ?? 0)) + s.ReceivedSharesJson.Values.Sum(v => (long)(v?.Length ?? 0))
-            + (s.GeneratedSharesJson?.Length ?? 0) + (s.Round1SecretPackage?.Length ?? 0) + (s.Round2Secret?.Length ?? 0)
-            + (s.FinalKeyPackage?.Length ?? 0) + (s.FinalPubkeyPackage?.Length ?? 0));
+        /// <summary>
+        /// What a session holds before anything is kept in it: itself and its seven tables, each made with a lock for
+        /// every processor.
+        /// </summary>
+        public static long DkgSessionBaseBytes => 1024 + 7L * (512 + 40L * Environment.ProcessorCount);
+
+        /// <summary>What a kept text holds beside its characters: the string itself and its place in a list or a table.</summary>
+        public const int DkgTextOverheadBytes = 64;
+
+        private static long DkgText(string? text) => text == null ? 0 : 2L * text.Length + DkgTextOverheadBytes;
+
+        private static long DkgTexts(IEnumerable<KeyValuePair<string, string>> table) => table.Sum(e => DkgText(e.Key) + DkgText(e.Value));
+
+        private static long DkgParticipantBytes(DKGSession s)
+        {
+            var counted = s.ParticipantBytes;
+            int count = s.ParticipantAddresses?.Count ?? 0, keyCount = s.ParticipantKeys.Count;
+            if (ReferenceEquals(counted.List, s.ParticipantAddresses) && counted.Count == count && ReferenceEquals(counted.Keys, s.ParticipantKeys) && counted.KeyCount == keyCount)
+                return counted.Bytes;
+            var bytes = (s.ParticipantAddresses?.Sum(DkgText) ?? 0) + DkgTexts(s.ParticipantKeys);
+            s.ParticipantBytes = (s.ParticipantAddresses, count, s.ParticipantKeys, keyCount, bytes);
+            return bytes;
+        }
+
+        /// <summary>
+        /// About what a session holds in memory: everything kept with it, from its start on. The participant list and
+        /// each participant's key are kept from the start, so a session that never went further holds them too, and
+        /// they are most of what such a session holds.
+        /// </summary>
+        public static long DkgHeldBytes(DKGSession s) => DkgSessionBaseBytes
+            + DkgText(s.SessionId) + DkgText(s.SmartContractUID) + DkgText(s.LeaderAddress) + DkgText(s.SourceIp) + DkgText(s.RekeyOf)
+            + DkgText(s.ContentSigner) + DkgText(s.StartRemoteIp) + DkgText(s.StartBodyHash)
+            + DkgParticipantBytes(s) + DkgTexts(s.SealEphemerals)
+            + DkgTexts(s.Round1Commitments) + DkgTexts(s.ReceivedSharesJson) + s.Round3Verifications.Keys.Sum(DkgText)
+            + DkgText(s.GeneratedSharesJson) + DkgText(s.Round1SecretPackage) + DkgText(s.Round2Secret)
+            + DkgText(s.FinalKeyPackage) + DkgText(s.FinalPubkeyPackage)
+            + DkgText(s.GroupPublicKey) + DkgText(s.TaprootAddress) + DkgText(s.DKGProof);
 
         /// <summary>
         /// Whether a session may be dropped to make room: it holds no place (finished, given up, or without progress for
@@ -796,6 +844,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             s.GeneratedSharesJson = null;
             s.ReceivedSharesJson.Clear();
             s.ReceivedShares.Clear();
+            // Nothing is asked of a given-up ceremony again (a later attempt runs under a new session id, and this one's
+            // id stays refused as a start already used): it is not kept, so what it held is free at once.
+            if (s.SessionId != null) DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(s.SessionId, s));
             return true;
         }
 
@@ -1221,6 +1272,25 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (!HasLeaderSignedDkgForContract(session.SmartContractUID, session.LeaderAddress, session.SessionId)) return true;
             if (DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(session.SessionId, session))) AbortDkg(session);
             return false;
+        }
+
+        /// <summary>
+        /// The leader of the key ceremony this validator took part in under <paramref name="smartContractUID"/> with
+        /// <paramref name="participant"/>: the leader of the one it finished with <paramref name="groupPublicKey"/>, else
+        /// the leader of every session it holds under that id when they have one leader. Null when it holds none, or
+        /// sessions of several leaders with none finished for that key.
+        /// </summary>
+        public static string? CeremonyLeaderOf(string? smartContractUID, string? participant, string? groupPublicKey)
+        {
+            if (string.IsNullOrEmpty(smartContractUID) || string.IsNullOrEmpty(participant)) return null;
+            static string Key(string? k) => (k ?? "").Trim().StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? k!.Trim().Substring(2) : (k ?? "").Trim();
+            var held = DKGSessions.Values.Where(s => string.Equals(s.SmartContractUID, smartContractUID, StringComparison.Ordinal)
+                && !string.IsNullOrEmpty(s.LeaderAddress) && s.ParticipantAddresses != null && s.ParticipantAddresses.Contains(participant)).ToList();
+            var finished = held.Where(s => s.IsCompleted && Key(groupPublicKey).Length > 0 && string.Equals(Key(s.GroupPublicKey), Key(groupPublicKey), StringComparison.OrdinalIgnoreCase))
+                .Select(s => s.LeaderAddress).Distinct(StringComparer.Ordinal).ToList();
+            if (finished.Count == 1) return finished[0];
+            var leaders = held.Select(s => s.LeaderAddress).Distinct(StringComparer.Ordinal).ToList();
+            return leaders.Count == 1 ? leaders[0] : null;
         }
 
         /// <summary>Pure cap rule, testable without touching the storage.</summary>
