@@ -661,10 +661,22 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return 2L * v * (coefficients * 66 + 512) + 2048L * v;
         }
 
+        /// <summary>
+        /// The leaders the holders' and casters' room is for: the active validators, and the casters (a caster leads there
+        /// whether or not the registry names it), each with <see cref="MAX_SIGNING_SESSIONS_PER_LEADER"/> places. A caster
+        /// the registry also names is counted twice, which only makes the room larger.
+        /// </summary>
+        /// <summary>The holders' and casters' room as a start is judged against now.</summary>
+        internal static int HoldersRoomNow() => SigningRoomForValidators(ActiveValidatorCount());
+
         private static int ActiveValidatorCount()
         {
-            try { return VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorCount(); }
-            catch { return 0; }
+            var validators = 0;
+            try { validators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorCount(); }
+            catch { }
+            int casters;
+            lock (Globals.KnownCastersLock) casters = Globals.KnownCasters.Count;
+            return validators + casters + Globals.BootstrapCasterAddresses.Count;
         }
         private static readonly object DkgMemoryGate = new();
         /// <summary>Room taken for state a session is about to keep, until it keeps it (<see cref="MakeRoomForDkgState"/>).</summary>

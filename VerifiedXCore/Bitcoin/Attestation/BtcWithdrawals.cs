@@ -427,8 +427,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void ShownWithoutAHolder(VaultCoinRow coin, BtcCoinEffect spend, IReadOnlyList<BtcCoinEffect> effects, Transaction report, long vfxHeight, LiteDatabase? db)
         {
             var ofARow = false;
+            // Only a row with a pin of this transaction can match: those are read through the pin index (not every row of
+            // the vault, in every state, once for each coin a transaction spends), and walked as before, state by state in
+            // the enum's order, each state's rows as they stand when it is reached, by reference.
+            var pinnedBy = BtcAttestStore.WithdrawalsPinnedBy(coin.SmartContractUID, spend.Txid, db).Select(r => r.Ref).ToList();
             foreach (var state in Enum.GetValues<VaultWithdrawalState>())
-                foreach (var row in BtcAttestStore.WithdrawalsOf(coin.SmartContractUID, state, db).OrderBy(r => r.Ref, StringComparer.Ordinal))
+                foreach (var row in pinnedBy.Select(r => BtcAttestStore.Withdrawal(r, db)).Where(r => r != null && r.State == state).Select(r => r!)
+                             .OrderBy(r => r.Ref, StringComparer.Ordinal).ToList())
                 {
                     var pin = row.Pins.FirstOrDefault(p => !p.IsRelease && p.Txid == spend.Txid && p.Inputs.Contains(spend.Outpoint));
                     if (pin == null) continue;
@@ -541,7 +546,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.IsBridgeExit) return TryPinExit(row, vfxHeight, db); // with the exit's other vaults, or not at all
             if (row.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
-            if (ClaimRememberedPayment(row, vfxHeight, db)) return true; // paid already, by a transaction the chain had not seen a request for
+            VaultShortfall? figure = null; // the vault's figures, read once for this row: nothing below writes before its share is set
+            if (ClaimRememberedPayment(row, vfxHeight, db, ref figure)) return true; // paid already, by a transaction the chain had not seen a request for
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.
             if (BtcVaultKeys.CannotSignRefusal(row.SmartContractUID, db) is { } cannotSign)
@@ -554,7 +560,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 NoteWaiting(row, ownVault, db);
                 return false;
             }
-            row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db);
+            row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, out var reason, db);
             if (tx == null)
             {
@@ -672,12 +678,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 throw new System.IO.IOException($"Withdrawal {row.Ref} settled by {txid} but its request row is missing.");
             // Completed is what the owner's balance adds back (VBTCWithdrawalRequest.GetCompletedWithdrawalAmount): the
             // Bitcoin has left the vault's coins in this same block, so the two always move together.
+            var wasCompleted = request.IsCompleted && request.Status == VBTCWithdrawalStatus.Completed;
             request.Status = VBTCWithdrawalStatus.Completed;
             request.IsCompleted = true;
             request.BTCTxHash = txid;
             request.CompletionTxHash = report?.Hash;
             request.CompletionTimestamp = report?.Timestamp;
             VBTCWithdrawalRequest.Save(request, true);
+            if (!wasCompleted) VaultFigures.AddCompleted(row.SmartContractUID, request.Amount, db);
             VBTCWithdrawalRequest.SaveCompletionRecord(request.TransactionHash, request.SmartContractUID, report?.Hash, report?.Timestamp); // the report is its completion
             NoteOnLocalRecord(request, completed: true);
             SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} completed by Bitcoin transaction {txid} (reported in {report?.Hash}).", "BtcWithdrawals.Settle()");

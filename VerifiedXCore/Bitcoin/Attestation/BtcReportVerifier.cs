@@ -117,6 +117,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else if (report.BlockHeight > meta.EventsThroughHeight)
                     return BtcReportOutcome.Fail("a backfill report is for a block whose events were already reported");
             }
+            if (report.ReplaceAbove == 0 && report.BlockHeight == 0 && QuietRangeRefusal(report, meta, db) is { } quietRefusal)
+                return BtcReportOutcome.Fail(quietRefusal);
             if (report.ReplaceAbove != 0)
             {
                 // A header replacement's copy: its headers are now the stored ones (fourth review, round 4).
@@ -340,6 +342,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// What state alone refuses of a quiet report, before its signatures: the checks the quiet branch below makes, read
+        /// from the same values. Its range is fixed by state, so a copy of one already mined names a block its range has
+        /// moved past. The header it must name is the stored one, or the one of its own headers that lands at that height
+        /// (the branch below reads the same one once its headers are accepted). Null when these checks pass.
+        /// </summary>
+        private static string? QuietRangeRefusal(BtcReport report, AttestationMetaRow meta, LiteDatabase db)
+        {
+            if (report.Scope != BtcReport.ScopeAll || report.Events.Count != 0 || report.Part != 1 || !report.Final || report.CarriesCoinbaseProof)
+                return "a report without a block carries headers only";
+            if (meta.PendingNextPart != 0) return "a quiet report cannot interrupt a multi-part report";
+            var quietThrough = meta.EventsThroughHeight + BtcAttestRules.QuietBlocks;
+            string? named = null;
+            if (quietThrough <= meta.TipHeight)
+                named = BtcAttestStore.HeaderAt(quietThrough, db)?.Hash;
+            else if (quietThrough - meta.TipHeight - 1 < report.Headers.Count
+                     && BtcHeader.TryParse(report.Headers[(int)(quietThrough - meta.TipHeight - 1)], out var carried) && carried != null)
+                named = carried.Hash;
+            if (report.BlockHash == null || !string.Equals(named, report.BlockHash, StringComparison.Ordinal))
+                return $"a quiet report names the hash of the last block of its range (block {quietThrough})";
+            return null;
+        }
+
+        /// <summary>
         /// Decides whether a rewind is valid (plan section 7). A rewind is for a Bitcoin reorganisation that reaches
         /// blocks whose vault events this chain has already applied: it names the last height the two branches share,
         /// carries the headers of the branch that replaced the rest, and takes the applied events back. It rests on
@@ -533,15 +558,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (s == null || string.IsNullOrEmpty(s.ValidatorAddress) || string.IsNullOrEmpty(s.Signature)) return "a signature is empty";
                 if (!members.Contains(s.ValidatorAddress)) return $"{s.ValidatorAddress} is not a signer in epoch {report.SignerEpoch}";
                 if (!seen.Add(s.ValidatorAddress)) return $"{s.ValidatorAddress} signed twice";
-                if (!SignatureService.VerifySignature(s.ValidatorAddress, message, s.Signature)) return $"the signature of {s.ValidatorAddress} is not valid";
             }
             var required = BtcAttestRules.RequiredSignatures(set.Addresses.Count);
             var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(seen, vfxHeight, db);
             var counted = seen.Count - slashed.Count;
-            if (counted >= required) return null;
-            return slashed.Count == 0
-                ? $"{seen.Count} signature(s); {required} of {set.Addresses.Count} are required"
-                : $"{counted} signature(s) count, and {slashed.Count} more from slashed signers count for nothing; {required} of {set.Addresses.Count} are required";
+            // Too few signers count whatever their signatures say: refused before any of them is checked.
+            if (counted < required)
+                return slashed.Count == 0
+                    ? $"{seen.Count} signature(s); {required} of {set.Addresses.Count} are required"
+                    : $"{counted} signature(s) count, and {slashed.Count} more from slashed signers count for nothing; {required} of {set.Addresses.Count} are required";
+            foreach (var s in signatures)
+                if (!SignatureHolds(s.ValidatorAddress, message, s.Signature)) return $"the signature of {s.ValidatorAddress} is not valid";
+            return null;
+        }
+
+        /// <summary>
+        /// Signatures found valid over a report or a payment booking's attestation, by message, signer and signature, so
+        /// that each is checked once however many transactions carry it: these transactions have no sender and pay no fee,
+        /// and anyone can wrap a public one (or the signatures of one still short of its quorum) in new transactions. A check under way is shared by every copy
+        /// that asks for the same signature meanwhile. Only signatures in their one spelling are kept: their verdict does
+        /// not depend on the height they are judged at. One found not valid is not kept.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<bool>> CheckedSignatures = new(StringComparer.Ordinal);
+        internal const int MaxCheckedSignatures = 32_768;
+
+        internal static bool SignatureHolds(string address, string message, string signature)
+        {
+            if (string.IsNullOrEmpty(address) || string.IsNullOrEmpty(signature))
+                return SignatureService.VerifySignature(address, message, signature);
+            var halves = signature.Split('.', 2);
+            if (halves.Length != 2 || !VerifiedXCore.Services.SignatureSpelling.IsCanonical(halves[0], halves[1]))
+                return SignatureService.VerifySignature(address, message, signature);
+            var key = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{message}|{address}|{signature}")));
+            if (CheckedSignatures.Count >= MaxCheckedSignatures) CheckedSignatures.Clear();
+            var check = CheckedSignatures.GetOrAdd(key, _ => new Lazy<bool>(() => SignatureService.VerifySignature(address, message, signature), LazyThreadSafetyMode.ExecutionAndPublication));
+            var valid = check.Value;
+            if (!valid) CheckedSignatures.TryRemove(new KeyValuePair<string, Lazy<bool>>(key, check));
+            return valid;
         }
     }
 }

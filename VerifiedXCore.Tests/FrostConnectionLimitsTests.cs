@@ -176,6 +176,49 @@ namespace VerifiedXCore.Tests
             Assert.False(Connect(limits, UnfundedValidatorIp).Admitted);
         }
 
+        /// <summary>
+        /// A funded validator that moves its registered address has the validator room at the new one only once it has held it
+        /// for AddressSettleBlocks blocks: moving it every few seconds through many addresses buys no room at any of them.
+        /// </summary>
+        [Fact]
+        public void A_validator_that_moves_its_address_has_the_room_there_only_once_it_has_held_it_a_while()
+        {
+            const string MovedIp = "203.0.113.50";
+            Assert.Contains(ValidatorIp, FrostConnectionLimits.FundedValidatorAddresses()!);            // new: at once
+
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = 150, Hash = "h150", Transactions = new List<Transaction> { Register("xConnValidator", MovedIp, "r150") } });
+            Globals.LastBlock = new Block { Height = 160 };
+            VBTCValidatorRegistry.InvalidateCache();
+            var justMoved = FrostConnectionLimits.FundedValidatorAddresses()!;
+            Assert.DoesNotContain(MovedIp, justMoved);       // not yet the validator's room
+            Assert.DoesNotContain(ValidatorIp, justMoved);   // and the old address is not its address any more
+
+            Globals.LastBlock = new Block { Height = 150 + FrostConnectionLimits.AddressSettleBlocks };
+            VBTCValidatorRegistry.InvalidateCache();
+            Assert.Contains(MovedIp, FrostConnectionLimits.FundedValidatorAddresses()!);              // held for the window
+            Assert.Equal(FrostConnectionLimits.PerValidator, ConnectMany(ServerLimits(), Enumerable.Repeat(MovedIp, FrostConnectionLimits.PerValidator + 5)).Count);
+        }
+
+        /// <summary>
+        /// Funded validators holding their own limit each, forty of them (more than the old room for every validator
+        /// together), leave another funded validator its own room.
+        /// </summary>
+        [Fact]
+        public void A_group_of_funded_validators_at_their_limits_leaves_every_other_validator_its_room()
+        {
+            var group = Enumerable.Range(0, 40).Select(i => ($"xGroup{i:D2}", $"192.0.2.{i + 10}")).ToList();
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = 11, Hash = "h11", Transactions = group.Select((g, i) => Register(g.Item1, g.Item2, $"r11-{i}")).ToList() });
+            foreach (var (address, _) in group)
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = address, Balance = 5_000M, Nonce = 0 });
+            VBTCValidatorRegistry.InvalidateCache();
+            var limits = ServerLimits();
+            var held = ConnectMany(limits, group.SelectMany(g => Enumerable.Repeat(g.Item2, FrostConnectionLimits.PerValidator)));
+            Assert.Equal(group.Count * FrostConnectionLimits.PerValidator, held.Count);
+            Assert.True(held.Count > 512);
+            foreach (var c in held) c.StartRequest(); // none is idle: none can be closed to make room
+            Assert.Equal(FrostConnectionLimits.PerValidator, ConnectMany(limits, Enumerable.Repeat(ValidatorIp, FrostConnectionLimits.PerValidator + 3)).Count);
+        }
+
         [Fact]
         public void A_validators_room_follows_the_registry_and_is_kept_only_while_the_registry_cannot_be_read()
         {

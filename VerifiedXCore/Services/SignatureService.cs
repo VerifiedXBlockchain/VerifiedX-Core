@@ -29,14 +29,8 @@ namespace VerifiedXCore.Services
 
                 //5. validate new signature
                 var sigScriptArray = sigScript.Split('.', 2);
-                var pubKeyDecoded = HexByteUtility.ByteToHex(Base58Utility.Base58Decode(sigScriptArray[1]));
-                
-                //This is a patch for sigs with 0000 start point.
-                if (pubKeyDecoded.Length / 2 == 63)
-                {
-                    pubKeyDecoded = "00" + pubKeyDecoded;
-                }                
-                
+                var pubKeyDecoded = SignatureSpelling.KeyHexAsRead(HexByteUtility.ByteToHex(Base58Utility.Base58Decode(sigScriptArray[1])));
+
                 var pubKeyByte = HexByteUtility.HexToByte(pubKeyDecoded);
                 var publicKey = PublicKey.fromString(pubKeyByte);
                 var verifyCheck = Ecdsa.verify(message, Signature.fromBase64(sigScriptArray[0]), publicKey);
@@ -108,13 +102,7 @@ namespace VerifiedXCore.Services
                 // From CanonicalSignatureHeight a signature is taken in its one spelling only (SignatureSpelling).
                 if (SignatureSpelling.StrictNow() && !SignatureSpelling.IsCanonical(sigScriptArray[0], sigScriptArray[1]))
                     return false;
-                var pubKeyDecoded = HexByteUtility.ByteToHex(Base58Utility.Base58Decode(sigScriptArray[1]));
-
-                //This is a patch for sigs with 0000 start point. remove lock after update has been achieved.
-                if (pubKeyDecoded.Length / 2 == 63)
-                {
-                    pubKeyDecoded = "00" + pubKeyDecoded;
-                }
+                var pubKeyDecoded = SignatureSpelling.KeyHexAsRead(HexByteUtility.ByteToHex(Base58Utility.Base58Decode(sigScriptArray[1])));
 
                 var pubKeyByte = HexByteUtility.HexToByte(pubKeyDecoded);
                 var publicKey = PublicKey.fromString(pubKeyByte);
@@ -191,9 +179,9 @@ namespace VerifiedXCore.Services
     /// From <see cref="Globals.CanonicalSignatureHeight"/> the verifier takes only the spelling the signer writes: the sig
     /// half exactly as its decoded DER encodes again, the key half exactly as its key encodes (a key whose first byte is
     /// zero may also be written without its leading "1", as some wallets do and the verifier has always accepted). The
-    /// height judged is the block's being validated or applied; with none, the next block's. Low s is not required:
-    /// signers outside the node do not all write it, and (r, s) and (r, n - s) are one signature's two forms of nearly one
-    /// length, neither of which changes a hash.
+    /// height judged is the block's being validated or applied; with none, the next block's. Low s is not part of the
+    /// spelling, which is also held to signatures made before any signer wrote it; from <see cref="Globals.CanonicalReadsHeight"/>
+    /// a transaction's own signature has it (<see cref="HasLowS"/>), as every wallet and the node now write it.
     /// </summary>
     public static class SignatureSpelling
     {
@@ -221,6 +209,57 @@ namespace VerifiedXCore.Services
         public static bool StrictAt(long height) => height >= Globals.CanonicalSignatureHeight;
 
         public static bool StrictNow() => StrictAt(JudgedHeight());
+
+        /// <summary>
+        /// The signer's key, as hex, the way the verifier reads it from the Base58 decode, which drops every leading zero byte.
+        /// One dropped byte was always put back; from <see cref="Globals.CanonicalReadsHeight"/> (judged as
+        /// <see cref="JudgedHeight"/>) every one is, so a key whose first two or more bytes are zero (about one in 65,536)
+        /// reads as its 64 bytes and can sign. Below the height a key is read as before.
+        /// </summary>
+        public static string KeyHexAsRead(string decodedHex)
+        {
+            if (decodedHex.Length < 128 && JudgedHeight() >= Globals.CanonicalReadsHeight)
+                return decodedHex.PadLeft(128, '0');
+            return decodedHex.Length / 2 == 63 ? "00" + decodedHex : decodedHex;
+        }
+
+        /// <summary>
+        /// Whether the signature half's s is the low one of its two forms, (r, s) and (r, n - s), which verify alike under one
+        /// hash. False when it does not read.
+        /// </summary>
+        public static bool HasLowS(string? sigScript)
+        {
+            try
+            {
+                var sigHalf = (sigScript ?? "").Split('.', 2)[0];
+                if (sigHalf.Length == 0) return false;
+                var s = Signature.fromBase64(sigHalf).s;
+                return s.Sign > 0 && s <= Curves.secp256k1.N / 2;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// A signature as the node writes it: the low form of s, its DER in its one encoding, and the signer's whole 64-byte
+        /// key (each leading zero byte a leading "1"). The same signature by the same key over the same hash, so it verifies
+        /// wherever the one given does. Unchanged when it does not read.
+        /// </summary>
+        public static string NodeForm(string? sigScript)
+        {
+            try
+            {
+                var halves = (sigScript ?? "").Split('.', 2);
+                if (halves.Length != 2 || halves[0].Length == 0) return sigScript ?? "";
+                var sig = Signature.fromBase64(halves[0]);
+                var n = Curves.secp256k1.N;
+                var key = BoundedDecode.Base58(halves[1], 64);
+                if (key.Length > 64) return sigScript!;
+                var whole = new byte[64];
+                key.CopyTo(whole, 64 - key.Length);
+                return new Signature(sig.r, sig.s > n / 2 ? n - sig.s : sig.s).toBase64() + "." + Base58Utility.Base58Encode(whole);
+            }
+            catch { return sigScript ?? ""; }
+        }
 
         /// <summary>Whether the two halves are the one spelling of what they decode to. Never throws.</summary>
         public static bool IsCanonical(string sigHalf, string keyHalf)

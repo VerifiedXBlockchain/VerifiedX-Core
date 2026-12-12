@@ -81,17 +81,23 @@ namespace VerifiedXCore.Tests
         // ── The size of what is kept ──────────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// One read span holds 135 Bitcoin-exit burns with 129,028-character destinations: about 17 MB of destinations, past
-        /// the database's limit for one document. The caster reads past them, saves its cursor, and keeps reading: a burn
-        /// in the next blocks is read and kept. A burn kept earlier with an over-long destination is dropped from the list.
+        /// 135 Bitcoin-exit burns with 129,028-character destinations, about 17 MB of destinations together, past the
+        /// database's limit for one document. They are spread over Base blocks so that each read span's answer stays
+        /// within what a provider's answer may hold (<see cref="BaseRpc.MaxAnswerBytes"/>): the watch reads every one of
+        /// them, and kept they would fill the document past its limit over a few polls. The caster reads past them, saves
+        /// its cursor each poll, and keeps reading: a burn in the next blocks is read and kept. A burn kept earlier with
+        /// an over-long destination is dropped from the list.
         /// </summary>
         [Fact]
         public async Task BurnsWithOverLongDestinations_AreNotKept_AndTheWatchSavesItsCursorAndReadsOn()
         {
             const long b = 1_000_000;
+            const int count = 135;
+            const long apart = 400; // ten to a 4,000-block read span
+            const long last = b + (count - 1) * apart;
             Globals.IsBlockCaster = true;
             var all = Providers(2);
-            all.At(b + 10);
+            all.At(last + 10);
             var state = Cursor;
             state.LastScannedBlock = b - 10;
             state.OpenBurns.Add(new OpenBridgeBurn
@@ -102,22 +108,27 @@ namespace VerifiedXCore.Tests
             BridgeExitSyncState.Save(state);
 
             var longDestination = "tb1q" + new string('q', 129_024);
-            foreach (var burn in Enumerable.Range(0, 135).Select(_ => Burn()).ToList())
-                all.AddBurn(burn, Contract, vfxExit: false, 30_000, longDestination, blockNumber: b);
+            // Each log carries its destination hex-encoded: a span's answer (at most eleven of them) fits what a provider
+            // may answer, and all of them kept would not fit in one document.
+            Assert.True(11L * (2 * longDestination.Length + 2_000) < BaseRpc.MaxAnswerBytes);
+            Assert.True((long)count * longDestination.Length > 16_683_050);
+            for (var i = 0; i < count; i++)
+                all.AddBurn(Burn(), Contract, vfxExit: false, 30_000, longDestination, blockNumber: b + i * apart);
 
-            // A caster that has just started reads the restart's stretch first, then the range with the burns.
-            await PollUntil(b + 10, maxPolls: 15);
+            // A caster that has just started reads the restart's stretch first, then the ranges with the burns.
+            var taken = await PollUntil(last + 10, maxPolls: 40);
 
+            Assert.Equal(count, taken);
             Assert.Empty(Cursor.OpenBurns);
-            Assert.Equal(all[0].HashAt(b + 10), Cursor.LastScannedBlockHash);
+            Assert.Equal(all[0].HashAt(last + 10), Cursor.LastScannedBlockHash);
 
             // The watch reads on, and a burn with a real address is read and kept for a restart.
             var real = Burn();
-            all.AddBurn(real, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: b + 15);
-            all.At(b + 20);
-            Assert.Equal(1, await PollUntil(b + 20, maxPolls: 3));
+            all.AddBurn(real, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: last + 15);
+            all.At(last + 20);
+            Assert.Equal(1, await PollUntil(last + 20, maxPolls: 3));
             var kept = Assert.Single(Cursor.OpenBurns);
-            Assert.Equal((real, b + 15, BtcDestination), (kept.BurnId, kept.BaseBlock, kept.Destination));
+            Assert.Equal((real, last + 15, BtcDestination), (kept.BurnId, kept.BaseBlock, kept.Destination));
             Assert.True(kept.CanBeRetaken);
         }
 

@@ -33,6 +33,23 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         internal const string NonCanonicalReference = "WithdrawalRequestHash must be written exactly as the chain records the payment";
 
+        /// <summary>
+        /// Whether <paramref name="uid"/> names a vault or a key exactly as the chain records it. A UID that names nothing
+        /// this node knows passes: the rules that follow refuse it for that.
+        /// </summary>
+        internal static bool IsUidAsRecorded(string? uid)
+        {
+            if (string.IsNullOrEmpty(uid)) return true;
+            try
+            {
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) is { } key)
+                    return string.Equals(key.KeyUID, uid, StringComparison.Ordinal) || string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal);
+                var recorded = VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID;
+                return recorded == null || string.Equals(recorded, uid, StringComparison.Ordinal);
+            }
+            catch { return true; } // state that cannot be read names nothing: the rules that follow refuse the start
+        }
+
         public static (bool Ok, string Reason) Authorize(FrostSigningStartRequest request)
         {
             try
@@ -921,9 +938,25 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// vault, four addresses could keep every older vault's owner out until those vaults freeze (fifth review, round
         /// 25), and counted with the key holders instead, a few owners' addresses took the holders' room.
         /// </summary>
+        /// <remarks>
+        /// A holder of the key that is no longer an active validator is counted as a requester too. The holders' and
+        /// casters' room is sized by the active validators (eight places each): former validators that kept a share
+        /// could lead there as well, and enough of them filled it, so every later start led by a holder or a caster was
+        /// refused on that validator. With only active validators and casters in it, the room is full only when every
+        /// one of them holds its eight, so a leader with fewer always has a place.
+        /// </remarks>
         internal static bool LedByRequester(string? leaderAddress, string? keyUid) =>
             !string.IsNullOrEmpty(leaderAddress) && keyUid != null
-            && !Attestation.BtcWithdrawalSigner.SignersOf(keyUid).Contains(leaderAddress, StringComparer.Ordinal)
+            && !(Attestation.BtcWithdrawalSigner.SignersOf(keyUid).Contains(leaderAddress, StringComparer.Ordinal) && IsActiveValidator(leaderAddress))
             && !IsKnownCaster(leaderAddress);
+
+        /// <summary>Whether the registry counts the address among the active validators (the set the holders' room is sized by).</summary>
+        internal static bool IsActiveValidator(string address)
+        {
+            // Read at the tip from the chain (cached per block), synced or not: the room's own count does not turn every holder
+            // into a requester while this node catches up.
+            try { return Globals.LastBlock != null && Services.VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock.Height).Any(v => string.Equals(v.ValidatorAddress, address, StringComparison.Ordinal)); }
+            catch { return false; }
+        }
     }
 }

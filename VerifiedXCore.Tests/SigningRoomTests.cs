@@ -277,6 +277,18 @@ namespace VerifiedXCore.Tests
             return ids;
         }
 
+        /// <summary>Registers validators in a block at <paramref name="height"/>, as the registry reads them.</summary>
+        private static void RegisterAt(long height, IEnumerable<V> validators) =>
+            BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+            {
+                Height = height, Hash = $"h{height}-{Guid.NewGuid():N}",
+                Transactions = validators.Select((v, i) => new VfxTx
+                {
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = $"r{height}-{i}",
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = "10.0.0.1", FrostPublicKey = v.Pub, IsS3C = false }),
+                }).ToList(),
+            });
+
         // ── The tests ───────────────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -287,8 +299,9 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AFewLeadersOfOneVaultsWithdrawals_LeaveTheRoomOfEveryOtherVault()
         {
-            await Start();
             var few = Enumerable.Range(0, 5).Select(_ => NewKey()).ToList();
+            RegisterAt(20, few); // holders of the key that are validators
+            await Start();
             var theirs = await CreateVault(Tip + 1, keyHolders: Signers.Concat(few));
             var other = await CreateVault(Tip + 1, keyHolders: Signers);
             await Deposit(theirs.Script, coins: 100, sats: 2_000);
@@ -337,6 +350,39 @@ namespace VerifiedXCore.Tests
             Assert.All(few, holder => Assert.Equal(FrostSessionStorage.MAX_SIGNING_SESSIONS_PER_LEADER, theirPlaces.Count(s => s.LeaderAddress == holder.Address)));
             Assert.Equal(FrostSessionStorage.MAX_REQUESTER_LED_SIGNING_SESSIONS_PER_VAULT, theirPlaces.Count(s => s.LedByRequester));
             Assert.All(theirPlaces, s => Assert.Equal(theirs.Uid, s.VaultUID));
+        }
+
+        /// <summary>
+        /// Holders of a key that are no longer validators lead in their vault's requester places, not in the room of the
+        /// active validators and casters: 64 of them at a leader's limit (512 starts, past the least room there is) used to
+        /// fill that room, and every later start led by a holder or a caster was refused. A holder that is a validator is
+        /// still served.
+        /// </summary>
+        [Fact]
+        public async Task AKeysFormerHolders_DoNotFillTheRoomOfTheActiveValidators()
+        {
+            await Start();
+            const int each = FrostSessionStorage.MAX_SIGNING_SESSIONS_PER_LEADER;
+            var former = Enumerable.Range(0, 64).Select(_ => NewKey()).ToList();             // hold a share, registered nowhere
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers.Concat(former));
+            await Deposit(vault.Script, coins: each, sats: 2_000);
+            var (request, pinned) = await Withdraw(vault.Uid, each * 0.00002M);
+            Assert.Equal(each, pinned.Inputs.Count);
+            HoldShare(vault.Uid);
+            Serve();
+            Assert.False(FrostSigningAuthorization.IsActiveValidator(former[0].Address));
+            Assert.True(FrostSigningAuthorization.IsActiveValidator(Signers[0].Address));
+
+            var at = Now;
+            foreach (var holder in former)
+                for (var input = 0; input < each; input++)
+                    await Post(StartOf(vault.Uid, vault.Script, request.Hash, pinned, holder, input, at));
+            var theirs = Places();
+            Assert.All(theirs, s => Assert.True(s.LedByRequester));
+            Assert.Equal(FrostSessionStorage.MAX_REQUESTER_LED_SIGNING_SESSIONS_PER_VAULT, theirs.Count);
+
+            for (var input = 0; input < each; input++)
+                await Taken(StartOf(vault.Uid, vault.Script, request.Hash, pinned, Signers[0], input));
         }
 
         /// <summary>
@@ -628,7 +674,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, pinned.Inputs.Count);
             HoldShare(vault.Uid);
             Serve();
-            var holdersRoom = FrostSessionStorage.SigningRoomForValidators(VBTCValidatorRegistry.GetActiveValidatorCount());
+            var holdersRoom = FrostSessionStorage.HoldersRoomNow(); // the validators and the casters, as the route counts them
             const int requestersRoom = FrostSessionStorage.MAX_REQUESTER_LED_SIGNING_SESSIONS;
             Assert.True(holdersRoom > FrostSessionStorage.MAX_SIGNING_SESSIONS_HELD, "the validator set here is large enough for the holders' room alone to pass the finished sessions kept");
             FrostSigningStartRequest ByHolder(int which) => StartOf(vault.Uid, vault.Script, request.Hash, pinned, validators[which]);

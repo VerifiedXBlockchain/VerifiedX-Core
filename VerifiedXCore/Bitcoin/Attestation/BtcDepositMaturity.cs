@@ -44,8 +44,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>What the Bitcoin block at <paramref name="bitcoinHeight"/> credited to every vault, its vaults' own change left out.</summary>
+        /// From <see cref="Globals.VaultFiguresHeight"/> it is one row kept in state (<see cref="VaultFigures"/>): reading
+        /// every coin a block made, for every coin of every vault whose maturity is asked, let anyone who paid many small
+        /// outputs to any vault slow every node.
         public static long BlockCreditSats(long bitcoinHeight, LiteDatabase? db = null) =>
-            Coins(db).Find(c => c.CreatedInHeight == bitcoinHeight)
+            VaultFigures.CreditSats(bitcoinHeight, db)
+            ?? Coins(db).Find(c => c.CreatedInHeight == bitcoinHeight)
                 .Where(c => !c.VaultMade && c.Status != VaultCoinStatus.Orphaned)
                 .Sum(c => c.ValueSats);
 
@@ -64,7 +68,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             public readonly LiteDatabase? Db;
             public readonly Dictionary<long, long> Credits;
-            public readonly Dictionary<long, Dictionary<(string Txid, string Vault), List<VaultCoinRow>>> SpentIn = new();
             public readonly Dictionary<string, long> Known = new(StringComparer.Ordinal);
             public Reading(LiteDatabase? db, Dictionary<long, long> credits) { Db = db; Credits = credits; }
         }
@@ -85,23 +88,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return from;
         }
 
-        /// <summary>The coins of the same vault that the transaction which made <paramref name="coin"/> spent, all spent in the coin's block.</summary>
+        /// <summary>
+        /// The coins of the same vault that the transaction which made <paramref name="coin"/> spent, all spent in the coin's
+        /// block. Read through the index on the spending transaction: only that transaction's inputs, not every coin any
+        /// vault spent in the block.
+        /// </summary>
         private static List<VaultCoinRow> InputsOf(VaultCoinRow coin, Reading reading)
         {
-            if (!reading.SpentIn.TryGetValue(coin.CreatedInHeight, out var bySpender))
-            {
-                bySpender = new Dictionary<(string Txid, string Vault), List<VaultCoinRow>>();
-                foreach (var spent in Coins(reading.Db).Find(c => c.SpentInHeight == coin.CreatedInHeight))
-                {
-                    if (spent.SpentByTxid == null) continue;
-                    var key = (spent.SpentByTxid, spent.SmartContractUID);
-                    if (!bySpender.TryGetValue(key, out var list)) bySpender[key] = list = new List<VaultCoinRow>();
-                    list.Add(spent);
-                }
-                reading.SpentIn[coin.CreatedInHeight] = bySpender;
-            }
             var txid = coin.Outpoint[..coin.Outpoint.LastIndexOf(':')];
-            return bySpender.TryGetValue((txid, coin.SmartContractUID), out var inputs) ? inputs : new List<VaultCoinRow>();
+            return Coins(reading.Db).Find(c => c.SpentByTxid == txid)
+                .Where(c => c.SpentByTxid == txid && c.SpentInHeight == coin.CreatedInHeight && c.SmartContractUID == coin.SmartContractUID)
+                .ToList();
         }
 
         /// <summary>
@@ -130,9 +127,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var now = meta.EventsThroughHeight + BtcAttestRules.Depth;
             var reading = new Reading(db, new Dictionary<long, long>());                    // each block, each coin, read once
             long young = 0;
-            foreach (var coin in Coins(db).Find(c => c.CreatedInHeight > now - MostRequired))
+            // Only this vault's recent coins are read (indexed by vault and height), not every vault's.
+            foreach (var coin in BtcAttestStore.CoinsOfVaultMadeAbove(scUID, now - MostRequired, db))
             {
-                if (!string.Equals(coin.SmartContractUID, scUID, StringComparison.Ordinal) || coin.CreditedAtVfxHeight == 0) continue;
+                if (coin.CreditedAtVfxHeight == 0) continue;
                 if (coin.Status != VaultCoinStatus.Unspent && coin.Status != VaultCoinStatus.Pinned) continue;
                 if (Mature(coin, meta, reading)) continue;
                 if (BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0) continue;

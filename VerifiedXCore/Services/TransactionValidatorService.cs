@@ -655,6 +655,16 @@ namespace VerifiedXCore.Services
             if (contractCallError != null)
                 return (txResult, contractCallError);
 
+            // A rewrite from an address the function dispatch below refuses is refused here, before any rule reads a body.
+            var rewriteSenderError = LedgerIntegrityRules.RewriteSenderRefusal(txRequest, dataReaderHeight);
+            if (rewriteSenderError != null)
+                return (txResult, rewriteSenderError);
+
+            // A vBTC amount or fee rate is a JSON number, never text its readers would convert (from its height).
+            var amountSpellingError = LedgerIntegrityRules.AmountsAreNumbers(txRequest, dataReaderHeight);
+            if (amountSpellingError != null)
+                return (txResult, amountSpellingError);
+
             // NEW-29: a carried contract body must be deterministic and terminate - checked on its syntax tree, before any
             // rule below runs the code.
             var contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
@@ -4873,8 +4883,7 @@ namespace VerifiedXCore.Services
             {
                 var parts = (sigScript ?? "").Split('.', 2);
                 if (parts.Length < 2) return null;
-                var hex = HexByteUtility.ByteToHex(Base58Utility.Base58Decode(parts[1]));
-                if (hex.Length / 2 == 63) hex = "00" + hex;   // the same patch as VerifySignature
+                var hex = SignatureSpelling.KeyHexAsRead(HexByteUtility.ByteToHex(Base58Utility.Base58Decode(parts[1]))); // as VerifySignature reads it
                 var pk = VerifiedXCore.EllipticCurve.PublicKey.fromString(HexByteUtility.HexToByte(hex));
                 return "04" + Convert.ToHexString(pk.toString()).ToLowerInvariant();
             }
@@ -5064,10 +5073,16 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The transaction signature check (over the carried Hash); null when it passes.</summary>
+        internal const string HighSReason = "A transaction's signature must have the low form of s.";
+
         internal static string? SignatureError(Transaction txRequest)
         {
             if (string.IsNullOrEmpty(txRequest.Signature))
                 return "Signature cannot be null.";
+            // From Globals.CanonicalReadsHeight a transaction's signature has the low form of s: the hash does not cover the
+            // signature, and the other form verifies alike, so a relay could store other bytes under the same hash.
+            if (SignatureSpelling.JudgedHeight() >= Globals.CanonicalReadsHeight && !SignatureSpelling.HasLowS(txRequest.Signature))
+                return HighSReason;
             return SignatureService.VerifySignature(txRequest.FromAddress, txRequest.Hash, txRequest.Signature)
                 ? null
                 : "Signature Failed to verify.";
@@ -5143,6 +5158,9 @@ namespace VerifiedXCore.Services
                     return (false, $"lock {a.LockId} is not named by its own id {rec.LockId}");
                 if (a.UnlockAmount > rec.RemainingAmount + (exact ? 0M : 0.00000001M))
                     return (false, $"lock {a.LockId} has {rec.RemainingAmount} remaining, allocation asks {a.UnlockAmount}");
+                // From VaultRemainderMinimumHeight a lock on a watched vault is drawn whole or keeps the vault's smallest position.
+                if (height >= Globals.VaultRemainderMinimumHeight && Bitcoin.Attestation.BtcVaultLedger.LockRemainderRefusal(rec, a.UnlockAmount) is { } remainder)
+                    return (false, remainder);
                 sum += a.UnlockAmount;
             }
             if (Math.Abs(sum - totalAmount) > (exact ? 0M : 0.00000001M)) return (false, $"allocation sum {sum} != total {totalAmount}"); // exact from the path-audit rules (round 14)

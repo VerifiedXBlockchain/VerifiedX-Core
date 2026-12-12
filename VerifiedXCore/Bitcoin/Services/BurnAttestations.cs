@@ -341,6 +341,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (c.BurnType != BtcExit && c.MinPayoutSats != 0) return (null, "only an exit to Bitcoin names a least payout");
 
             var read = await ReadAsync(c.BurnHash, vfxExit: c.BurnType == PoolExit, asker);
+            // A refund is of an exit to Bitcoin or, from Globals.BridgeUnpayableBurnRefundHeight, of an exit to VFX too
+            // small to pay: a burn Base shows is not one to Bitcoin is read as one to VFX.
+            if (c.BurnType == Refund && !read.Ok && !read.NotYet)
+                read = await ReadAsync(c.BurnHash, vfxExit: true, asker);
             if (!read.Ok || read.Info == null) return (null, $"this seat's read of Base does not show the burn: {read.Reason}");
             var info = read.Info;
             if (info.AmountSats != c.AmountSats) return (null, $"Base shows {info.AmountSats} sats burned, not {c.AmountSats}");

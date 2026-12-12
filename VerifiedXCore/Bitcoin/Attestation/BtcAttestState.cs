@@ -419,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VaultFigures.BlockCredits, VaultFigures.Completed, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -436,7 +436,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coins.EnsureIndex(x => x.FreeOf);
             coins.EnsureIndex(x => x.CreatedInHeight);
             coins.EnsureIndex(x => x.SpentInHeight);
+            coins.EnsureIndex(x => x.SpentByTxid); // a change coin's inputs: the coins its transaction spent
             coins.EnsureIndex(x => x.LastModifiedHeight);
+            // A vault's recent coins are read without every other vault's.
+            try { coins.EnsureIndex(CoinVaultCreatedIndexName, CoinVaultCreatedIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Coin vault and height index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            db.GetCollection<VaultFigures.BlockCreditRow>(VaultFigures.BlockCredits).EnsureIndex(x => x.LastModifiedHeight);
+            db.GetCollection<VaultFigures.CompletedRow>(VaultFigures.Completed).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<VaultDepositTotalRow>(Totals).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<AttestationSignerSetRow>(SignerSets).EnsureIndex(x => x.LastModifiedHeight);
             var withdrawals = db.GetCollection<VaultWithdrawalRow>(Withdrawals);
@@ -449,8 +455,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A vault's rows in one state are read without its rows in every other state, which are never deleted.
             try { withdrawals.EnsureIndex(VaultStateIndexName, VaultStateIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal vault and state index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // A vault's shares still owed are read without every other vault's.
+            // The rows with a transaction among their pins: a spend Bitcoin shows is matched to them, not to every row of its vault.
+            try { withdrawals.EnsureIndex(PinTxidIndexName, PinTxidIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(OwedShareIndexName, OwedShareIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal owed-share index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var payments = db.GetCollection<VaultPaymentRow>(Payments);
             payments.EnsureIndex(x => x.SmartContractUID);
+            // A vault's kept payments still claimable are read without the vault's older ones, which are kept for good.
+            try { payments.EnsureIndex(PaymentSeenIndexName, PaymentSeenIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and height index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             payments.EnsureIndex(x => x.BitcoinHeight);
             payments.EnsureIndex(x => x.LastModifiedHeight);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
@@ -573,6 +588,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
             coin.LastModifiedHeight = StateWriteContext.StampHeight;
             d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
+            VaultFigures.OnCoinSaved(coin, previous, d);
 
             long unspent = 0, pinned = 0;
             if (previous != null)
@@ -664,7 +680,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void SaveWithdrawal(VaultWithdrawalRow row, LiteDatabase? db = null)
         {
             row.LastModifiedHeight = StateWriteContext.StampHeight;
-            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Upsert(row);
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
+            col.Upsert(row);
+            VaultClaims.OnWithdrawalSaved(before, row);
         }
 
         /// <summary>
@@ -695,18 +714,53 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The vault's settled withdrawals whose share is still owed back (recorded, not yet paid back). Read through the
-        /// index on <see cref="VaultWithdrawalRow.ShareReturnDueBitcoinHeight"/>, which is above 0 exactly while a share is
-        /// owed: settled rows with nothing owed (nearly all of them) are never loaded.
+        /// The index on a withdrawal whose share is still owed back (<see cref="VaultWithdrawalRow.ShareReturnDueBitcoinHeight"/>
+        /// above 0): its vault UID when that is at most 200 characters, '|long' for a longer one; every row with nothing
+        /// owed under '|none'. A vault's owed shares are then read without stepping through every other row.
+        /// </summary>
+        internal const string OwedShareIndexExpression = "IIF($.ShareReturnDueBitcoinHeight > 0, IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long'), '|none')";
+        internal const string OwedShareIndexName = "OwedShareVault";
+
+        /// <summary>
+        /// The vault's settled withdrawals whose share is still owed back (recorded, not yet paid back). Read through
+        /// <see cref="OwedShareIndexExpression"/>: the rows keyed under the vault, and those of a UID too long to key, each
+        /// checked against the vault. Rows with nothing owed (nearly all of them) and other vaults' owed rows are never
+        /// loaded. A UID asked for that the index does not key (empty, or over 200 characters) is read as before.
         /// </summary>
         public static List<VaultWithdrawalRow> SharesStillOwed(string scUID, LiteDatabase? db = null)
         {
             var d = db ?? Db;
             var collation = d.Collation;
-            return d.GetCollection<VaultWithdrawalRow>(Withdrawals)
-                .Find(LiteDB.Query.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
-                .Where(x => x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
+            var col = d.GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var candidates = string.IsNullOrEmpty(scUID) || scUID.Length > 200
+                ? col.Find(LiteDB.Query.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L))
+                : col.Find(LiteDB.Query.EQ(OwedShareIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(OwedShareIndexExpression, "|long")));
+            return candidates
+                .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
+                .Where(x => x.ShareReturnDueBitcoinHeight > 0 && x.State == VaultWithdrawalState.Settled && x.ShareReturnSats > 0 && x.ShareReturnedAtVfxHeight == 0
                     && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
+                .ToList();
+        }
+
+        /// <summary>The index on every transaction id among a withdrawal's pins (one key per pin).</summary>
+        internal const string PinTxidIndexExpression = "$.Pins[*].Txid";
+        internal const string PinTxidIndexName = "PinTxid";
+
+        /// <summary>
+        /// The withdrawals of the vault <paramref name="scUID"/> (as the database compares it) with a pin of
+        /// <paramref name="txid"/>, whatever their state. Read through <see cref="PinTxidIndexExpression"/>: rows without such
+        /// a pin, the vault's or any other's, are never loaded.
+        /// </summary>
+        public static List<VaultWithdrawalRow> WithdrawalsPinnedBy(string scUID, string txid, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var collation = d.Collation;
+            return d.GetCollection<VaultWithdrawalRow>(Withdrawals)
+                .Find(BsonExpression.Create(PinTxidIndexExpression + " ANY = @0", new BsonValue(txid)))
+                .Where(x => x.Pins.Any(p => p.Txid == txid)
+                    && (string.IsNullOrEmpty(scUID) ? string.IsNullOrEmpty(x.SmartContractUID) && scUID == x.SmartContractUID
+                        : !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0))
+                .GroupBy(x => x.Ref, StringComparer.Ordinal).Select(g => g.First())
                 .ToList();
         }
 
@@ -725,8 +779,70 @@ namespace VerifiedXCore.Bitcoin.Attestation
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Upsert(row);
         }
 
+        /// <summary>
+        /// The index on a coin's vault and the Bitcoin height it was made in: the vault UID (at most 200 characters, '|long'
+        /// for a longer one), then the height as 19 digits, so one vault's coins sort by height.
+        /// </summary>
+        internal const string CoinVaultCreatedIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.CreatedInHeight, 'D19')";
+        internal const string CoinVaultCreatedIndexName = "CoinVaultCreated";
+
+        /// <summary>
+        /// The coins whose vault UID is <paramref name="scUID"/> (compared ordinally, as the maturity read does) made in a
+        /// Bitcoin block above <paramref name="aboveHeight"/>: read through <see cref="CoinVaultCreatedIndexExpression"/>, so
+        /// other vaults' recent coins are not loaded. A UID the index does not key (empty, or over 200 characters) is read
+        /// as before.
+        /// </summary>
+        public static List<VaultCoinRow> CoinsOfVaultMadeAbove(string scUID, long aboveHeight, LiteDatabase? db = null)
+        {
+            var col = (db ?? Db).GetCollection<VaultCoinRow>(Coins);
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || aboveHeight < 0)
+                return col.Find(c => c.CreatedInHeight > aboveHeight).Where(c => string.Equals(c.SmartContractUID, scUID, StringComparison.Ordinal)).ToList();
+            // A range from just below the first height to past every height: a UID equal to this one only as the database
+            // compares it can sort just outside exact bounds; the vault and the height are checked row by row.
+            static string To(string vault) => vault + "|" + new string('9', 20);
+            var from = scUID + "|" + aboveHeight.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            var fromLong = "|long|" + aboveHeight.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            return col.Find(LiteDB.Query.Between(CoinVaultCreatedIndexExpression, from, To(scUID)))
+                .Concat(col.Find(LiteDB.Query.Between(CoinVaultCreatedIndexExpression, fromLong, To("|long"))))
+                .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First())
+                .Where(c => c.CreatedInHeight > aboveHeight && string.Equals(c.SmartContractUID, scUID, StringComparison.Ordinal))
+                .ToList();
+        }
+
         public static List<VaultPaymentRow> PaymentsOf(string scUID, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Find(x => x.SmartContractUID == scUID).ToList();
+
+        /// <summary>
+        /// The index on a kept payment's vault and the VFX height it was seen at: the vault UID (at most 200 characters,
+        /// '|long' for a longer one), then the height as 19 digits, so one vault's payments sort by height.
+        /// </summary>
+        internal const string PaymentSeenIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long') + '|' + FORMAT($.SeenAtVfxHeight, 'D19')";
+        internal const string PaymentSeenIndexName = "PaymentVaultSeen";
+
+        /// <summary>
+        /// The vault's kept payments seen at or above <paramref name="seenFrom"/>: those <see cref="PaymentsOf"/> returns
+        /// with <see cref="VaultPaymentRow.SeenAtVfxHeight"/> at or above it, read through
+        /// <see cref="PaymentSeenIndexExpression"/>, so the vault's older payments are not loaded. A UID the index does not
+        /// key (empty, or over 200 characters) is read as before.
+        /// </summary>
+        public static List<VaultPaymentRow> PaymentsOfSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var col = d.GetCollection<VaultPaymentRow>(Payments);
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || seenFrom < 0)
+                return col.Find(x => x.SmartContractUID == scUID).Where(x => x.SeenAtVfxHeight >= seenFrom).ToList();
+            var collation = d.Collation;
+            // The range starts a height below and ends past every height: a UID equal to this one only as the database
+            // compares it (another case, a character it passes over) can sort just outside exact bounds. The window itself is
+            // applied below, row by row.
+            static string From(string vault, long height) => height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+            static string To(string vault) => vault + "|" + new string('9', 20);
+            return col.Find(LiteDB.Query.Between(PaymentSeenIndexExpression, From(scUID, seenFrom), To(scUID)))
+                .Concat(col.Find(LiteDB.Query.Between(PaymentSeenIndexExpression, From("|long", seenFrom), To("|long"))))
+                .GroupBy(x => x.Id, StringComparer.Ordinal).Select(g => g.First())
+                .Where(x => x.SeenAtVfxHeight >= seenFrom && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
+                .ToList();
+        }
 
         /// <summary>The kept payments confirmed above a Bitcoin height and not yet marked dropped (what a rewind to that height drops).</summary>
         public static List<VaultPaymentRow> PaymentsConfirmedAbove(long bitcoinHeight, LiteDatabase? db = null) =>
@@ -765,6 +881,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 || d.GetCollection<VaultDepositScriptRow>(Scripts).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || d.GetCollection<AttestationSignerSetRow>(SignerSets).Exists(x => x.LastModifiedHeight > vfxHeight)
                 || d.GetCollection<AttestedHeaderRow>(Headers).Exists(x => x.LastModifiedHeight > vfxHeight)
+                || VaultFigures.ChangedAbove(vfxHeight, d)
+                || VaultClaims.ChangedAbove(vfxHeight)
                 || VerifiedXCore.Services.ValidatorBond.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Services.ValidatorSeats.ChangedAbove(vfxHeight, d)
                 || VerifiedXCore.Bitcoin.Services.BurnAttestations.ChangedAbove(vfxHeight, d)
