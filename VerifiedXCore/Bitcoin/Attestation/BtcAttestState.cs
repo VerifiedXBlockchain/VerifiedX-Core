@@ -453,7 +453,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VaultFigures.BlockCredits, VaultFigures.Completed, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VaultFigures.BlockCredits, VaultFigures.Completed, VaultFigures.SweepRates, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -477,6 +477,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Coin vault and height index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             db.GetCollection<VaultFigures.BlockCreditRow>(VaultFigures.BlockCredits).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<VaultFigures.CompletedRow>(VaultFigures.Completed).EnsureIndex(x => x.LastModifiedHeight);
+            db.GetCollection<VaultFigures.SweepRateRow>(VaultFigures.SweepRates).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<VaultDepositTotalRow>(Totals).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<AttestationSignerSetRow>(SignerSets).EnsureIndex(x => x.LastModifiedHeight);
             var withdrawals = db.GetCollection<VaultWithdrawalRow>(Withdrawals);

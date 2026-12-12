@@ -36,6 +36,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The highest fee rate a sweep is first fixed at, and the highest it is raised to, sat/vB.</summary>
         public const long SweepMaxFeeRate = 1_000;
 
+        /// <summary>From Globals.SweepRateRingHeight the highest rate a sweep is first fixed at, sat/vB; raises still go to <see cref="SweepMaxFeeRate"/>.</summary>
+        public const long SweepSampledMaxFeeRate = 100;
+
         /// <summary>Requesters whose paid withdrawals a sweep's rate needs; with fewer it starts at <see cref="SweepFeeRate"/> and is raised by rule.</summary>
         public const int SweepRateSamples = 5;
 
@@ -50,8 +53,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// count: requests that wait or are pinned can be cancelled or never paid, and anyone could steer every sweep's
         /// rate with a few of them at no cost but VFX fees (fourth review, round 2). A paid one costs its Bitcoin fee.
         /// </summary>
+        /// <remarks>
+        /// From <see cref="Globals.SweepRateRingHeight"/> the rate is read from the last paid withdrawals kept in state
+        /// (VaultFigures.SweepRates, one row): their median weighted by amount, between <see cref="SweepFeeRate"/> and
+        /// <see cref="SweepSampledMaxFeeRate"/>. Reading every withdrawal of the last thousand blocks let request spam slow
+        /// every node every thirtieth block, and one sample per requester let fresh addresses set every sweep's rate.
+        /// </remarks>
         public static long SweepRateAt(long vfxHeight, LiteDatabase? db = null)
         {
+            if (vfxHeight >= Globals.SweepRateRingHeight && VaultFigures.SweepRateRing(db) is { } ring)
+            {
+                var live = ring.Samples.Where(s => s.Height > vfxHeight - VaultFigures.SweepRateWindowBlocks).ToList();
+                if (live.Count < SweepRateSamples) return SweepFeeRate;
+                var ordered = live.OrderBy(s => s.Rate).ThenBy(s => s.Ref, StringComparer.Ordinal).ToList();
+                var half = (ordered.Sum(s => s.Weight) + 1) / 2;
+                long seen = 0, median = SweepFeeRate;
+                foreach (var s in ordered)
+                {
+                    seen += s.Weight;
+                    if (seen >= half) { median = s.Rate; break; }
+                }
+                return Math.Clamp(median, SweepFeeRate, SweepSampledMaxFeeRate);
+            }
             // Only the last thousand blocks' rows are read (indexed): every settled row ever kept was read before, for
             // every re-keyed vault every 30 blocks (fourth review).
             var since = vfxHeight - 1_000;
