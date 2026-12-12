@@ -23,6 +23,29 @@ namespace VerifiedXCore.Services
             return (sendable.Where(x => x.Timestamp <= nowUnix - 20).ToList(), sendable.Where(x => x.Timestamp <= nowUnix - 120).ToList());
         }
 
+        /// <summary>Sends a transaction to the peers. Test seam.</summary>
+        internal static Func<Transaction, Task> Send = tx => P2PClient.SendTXMempool(tx);
+
+        /// <summary>
+        /// Sends one waiting transaction unless it has been sent <paramref name="limit"/> times already or its peers refuse it
+        /// for its age now. The age is judged again here, as it is sent: a pass pauses after each send, so a transaction
+        /// young enough when the pass chose it could be past its window by its turn. Returns whether it was sent.
+        /// </summary>
+        internal static async Task<bool> SendOnceAsync(Transaction tx, int limit)
+        {
+            if (BtcAttestTxValidator.TooOldForPeers(tx, TimeUtil.GetTime()))
+                return false;
+            var sent = RebroadcastDict.TryGetValue(tx.Hash, out var count) ? count : 0;
+            if (sent >= limit)
+                return false;
+            RebroadcastDict[tx.Hash] = sent + 1;
+            Globals.TxLastBroadcastTime[tx.Hash] = TimeUtil.GetTime(); // before sending, as the loop always did
+            await Send(tx);
+            return true;
+        }
+
+        internal static void ResetForTests() => RebroadcastDict.Clear();
+
         public static async Task Run()
         {
             while(true)
@@ -48,31 +71,8 @@ namespace VerifiedXCore.Services
                         {
                             foreach (var mempoolEntry in mempool)
                             {
-                                if (RebroadcastDict.TryGetValue(mempoolEntry.Hash, out var rebr))
-                                {
-                                    if (rebr < 3)
-                                    {
-                                        RebroadcastDict[mempoolEntry.Hash] += 1;
-                                        
-                                        // Update last broadcast time before rebroadcasting
-                                        Globals.TxLastBroadcastTime[mempoolEntry.Hash] = TimeUtil.GetTime();
-
-                                        await P2PClient.SendTXMempool(mempoolEntry);//send out to mempool
-                                        
-                                    }
-                                }
-                                else
-                                {
-                                    RebroadcastDict.TryAdd(mempoolEntry.Hash, 1);
-                                    
-                                    // Update last broadcast time before rebroadcasting
-                                    Globals.TxLastBroadcastTime[mempoolEntry.Hash] = TimeUtil.GetTime();
-   
-                                    await P2PClient.SendTXMempool(mempoolEntry);//send out to mempool
-
-                                }
-
-                                await Task.Delay(100); // Slight delay to prevent network flooding;
+                                if (await SendOnceAsync(mempoolEntry, 3))
+                                    await Task.Delay(100); // Slight delay to prevent network flooding;
                             }
                         }
 
@@ -81,31 +81,8 @@ namespace VerifiedXCore.Services
                         {
                             foreach (var mempoolEntry in rebroadcastMempool)
                             {
-                                if (RebroadcastDict.TryGetValue(mempoolEntry.Hash, out var rebr))
-                                {
-                                    if (rebr <= 6)
-                                    {
-                                        RebroadcastDict[mempoolEntry.Hash] += 1;
-
-                                        // Update last broadcast time before rebroadcasting
-                                        Globals.TxLastBroadcastTime[mempoolEntry.Hash] = TimeUtil.GetTime();
-
-                                        await P2PClient.SendTXMempool(mempoolEntry);//send out to mempool
-
-                                    }
-                                }
-                                else
-                                {
-                                    RebroadcastDict.TryAdd(mempoolEntry.Hash, 1);
-
-                                    // Update last broadcast time before rebroadcasting
-                                    Globals.TxLastBroadcastTime[mempoolEntry.Hash] = TimeUtil.GetTime();
-
-                                    await P2PClient.SendTXMempool(mempoolEntry);//send out to mempool
-
-                                }
-
-                                await Task.Delay(100); // Slight delay to prevent network flooding;
+                                if (await SendOnceAsync(mempoolEntry, 7))
+                                    await Task.Delay(100); // Slight delay to prevent network flooding;
                             }
                         }
                     }

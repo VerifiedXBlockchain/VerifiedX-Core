@@ -1,4 +1,6 @@
 using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Utilities;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -44,6 +46,40 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new[] { "waiting", "old" }, first.Select(t => t.Hash));
             Assert.Equal(new[] { "old" }, again.Select(t => t.Hash));
+        }
+
+        [Fact]
+        public async Task EachSend_JudgesTheAgeAgainAsItIsSent_AndCountsOnlyWhatItSends()
+        {
+            var prior = MempoolBroadcastService.Send;
+            var sent = new System.Collections.Generic.List<string>();
+            try
+            {
+                MempoolBroadcastService.ResetForTests();
+                MempoolBroadcastService.Send = tx => { sent.Add(tx.Hash); return Task.CompletedTask; };
+                var now = TimeUtil.GetTime();
+
+                // Chosen while young, past its window by its turn in the pass: not sent, and not counted.
+                var expired = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, "expired", now - BtcAttestTxValidator.MaxAgeAtAdmissionSeconds - 1);
+                Assert.False(await MempoolBroadcastService.SendOnceAsync(expired, 3));
+
+                var fresh = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, "fresh", now - 30);
+                Assert.True(await MempoolBroadcastService.SendOnceAsync(fresh, 3));
+
+                // An ordinary transaction is sent up to the pass's limit, whatever its age.
+                var plain = new Transaction { Hash = "plain-resend", Timestamp = now - 600, TransactionType = TransactionType.TX };
+                for (var i = 0; i < 3; i++)
+                    Assert.True(await MempoolBroadcastService.SendOnceAsync(plain, 3));
+                Assert.False(await MempoolBroadcastService.SendOnceAsync(plain, 3));
+                Assert.True(await MempoolBroadcastService.SendOnceAsync(plain, 7));
+
+                Assert.Equal(new[] { fresh.Hash, "plain-resend", "plain-resend", "plain-resend", "plain-resend" }, sent);
+            }
+            finally
+            {
+                MempoolBroadcastService.Send = prior;
+                MempoolBroadcastService.ResetForTests();
+            }
         }
 
         [Fact]
