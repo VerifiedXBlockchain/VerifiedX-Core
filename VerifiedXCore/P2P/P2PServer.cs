@@ -1,4 +1,4 @@
-using Microsoft.AspNetCore.Http.Features;
+﻿using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
@@ -123,21 +123,14 @@ namespace VerifiedXCore.P2P
             }
 
             if (Globals.MessageLocks.TryGetValue(ipAddress, out var Lock))
-            {                               
-                var prev = Interlocked.Exchange(ref Lock.LastRequestTime, now);               
+            {
+                Lock.RecordRequest(now);
                 if (Lock.ConnectionCount > Globals.MaxConnectionsPerIP)
                     BanService.BanPeer(ipAddress, ipAddress + ": Connection count exceeded limit.  Peer failed to wait for responses before sending new requests.", func.Method.Name);                                        
                 
                 if (Lock.BufferCost + sizeCost > Globals.MaxBufferCostPerIP)
                 {
                     throw new HubException("Too much buffer usage.  Message was dropped.");
-                }
-                if (now - prev < 1000)
-                    Interlocked.Increment(ref Lock.DelayLevel);
-                else
-                {
-                    Interlocked.CompareExchange(ref Lock.DelayLevel, 1, 0);
-                    Interlocked.Decrement(ref Lock.DelayLevel);
                 }
 
                 return await SignalRQueue(Lock, sizeCost, messageType, func);
@@ -149,15 +142,8 @@ namespace VerifiedXCore.P2P
                     return await SignalRQueue(newLock, sizeCost, messageType, func);
                 else
                 {
-                    Lock = Globals.MessageLocks[ipAddress];                    
-                    var prev = Interlocked.Exchange(ref Lock.LastRequestTime, now);
-                    if (now - prev < 1000)
-                        Interlocked.Increment(ref Lock.DelayLevel);
-                    else
-                    {
-                        Interlocked.CompareExchange(ref Lock.DelayLevel, 1, 0);
-                        Interlocked.Decrement(ref Lock.DelayLevel);
-                    }
+                    Lock = Globals.MessageLocks[ipAddress];
+                    Lock.RecordRequest(now);
 
                     return await SignalRQueue(Lock, sizeCost, messageType, func);
                 }
@@ -235,11 +221,13 @@ namespace VerifiedXCore.P2P
                 Interlocked.Increment(ref Globals.GlobalConnectionCount);
 
                 var task = func();
-                if (Lock.DelayLevel == 0)
+                // A block is never held: the peer's other traffic raises its level, and a block held behind its transactions
+                // reached the validators late or not at all. Its single slot and the budgets still bound it.
+                var delayMs = messageType == SignalRMessageType.Block ? 0 : Lock.DelayMs;
+                if (delayMs == 0)
                     return await task;
 
-                var delayTask = Task.Delay(500 * (1 << (Lock.DelayLevel - 1)));
-                await Task.WhenAll(delayTask, task);
+                await Task.WhenAll(Task.Delay(delayMs), task);
                 Result = await task;
             }
             catch (Exception ex)
