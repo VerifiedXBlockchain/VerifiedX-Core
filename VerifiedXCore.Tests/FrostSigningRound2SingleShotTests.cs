@@ -28,7 +28,7 @@ namespace VerifiedXCore.Tests
                 SignerAddresses = new List<string> { Me, Peer },
                 RequiredThreshold = 100,
                 MyKeyPackage = "kp",
-                NonceSecret = "secret-nonce",
+                NonceSecret = new byte[] { (byte)'n', 0 },
             };
             s.Round1Nonces.TryAdd(Me, MyCommitment);
             s.Round1Nonces.TryAdd(Peer, "{\"hiding\":\"cc\",\"binding\":\"dd\"}");
@@ -42,7 +42,7 @@ namespace VerifiedXCore.Tests
 
             Assert.False(s.NonceConsumed);
             Assert.True(s.TryConsumeNonceSecret(out var first));
-            Assert.Equal("secret-nonce", first);
+            Assert.Equal(new byte[] { (byte)'n', 0 }, first);
             Assert.True(s.NonceConsumed);
             Assert.Null(s.NonceSecret);
 

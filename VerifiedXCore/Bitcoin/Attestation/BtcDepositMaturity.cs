@@ -35,12 +35,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The depth <paramref name="coin"/> needs before its owner can spend it, by its own kind and its block's credits.</summary>
         public static int RequiredDepth(VaultCoinRow coin, LiteDatabase? db = null, Dictionary<long, long>? credits = null)
         {
+            if (coin.RequiredDepthAtCredit > 0) return coin.RequiredDepthAtCredit;
             if (coin.IsCoinbase) return Math.Max(BtcAttestRules.Depth, BtcAttestRules.CoinbaseMaturity);
             if (coin.VaultMade) return BtcAttestRules.Depth;
             long credit;
             if (credits == null) credit = BlockCreditSats(coin.CreatedInHeight, db);
             else if (!credits.TryGetValue(coin.CreatedInHeight, out credit)) credits[coin.CreatedInHeight] = credit = BlockCreditSats(coin.CreatedInHeight, db);
             return ForCredit(credit);
+        }
+
+        /// <summary>
+        /// The depth a deposit credited in the Bitcoin block at <paramref name="height"/> needs, fixed when it is credited (from
+        /// <see cref="Globals.DepthAtCreditHeight"/>). An ordinary block (no more than the usual tier, 10 BTC) needs the usual
+        /// depth, whatever came before it. A larger one is counted with the larger blocks of the <see cref="MostRequired"/>
+        /// before it, as one reorganisation would undo them together: for each such earlier block, the depth their sum asks
+        /// less the blocks between, so a deposit split over several blocks is spendable no sooner than made in one, and no
+        /// coin waits past the deepest of them. Ordinary deposits are never held up by others' earlier blocks.
+        /// </summary>
+        public static int DepthAtCredit(long height, Func<long, long> creditOf)
+        {
+            var own = creditOf(height);
+            var depth = ForCredit(own);
+            if (depth <= BtcAttestRules.Depth) return depth;
+            var sum = own;
+            for (var b = height - 1; b > height - MostRequired && b >= 0; b--)
+            {
+                var credit = creditOf(b);
+                if (ForCredit(credit) <= BtcAttestRules.Depth) continue;
+                sum += credit;
+                depth = Math.Max(depth, ForCredit(sum) - (int)(height - b));
+            }
+            return depth;
         }
 
         /// <summary>What the Bitcoin block at <paramref name="bitcoinHeight"/> credited to every vault, its vaults' own change left out.</summary>
@@ -132,6 +157,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (coin.CreditedAtVfxHeight == 0) continue;
                 if (coin.Status != VaultCoinStatus.Unspent && coin.Status != VaultCoinStatus.Pinned) continue;
+                if (coin.BacksNothing) continue;                          // not in the backing to begin with
                 if (Mature(coin, meta, reading)) continue;
                 if (BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0) continue;
                 young += coin.ValueSats;

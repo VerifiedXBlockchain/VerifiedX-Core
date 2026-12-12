@@ -41,7 +41,7 @@ namespace VerifiedXCore.Tests
             /// <summary>Every holder answers Round 2 with text that is not a share.</summary>
             public bool AllGarbled;
             private readonly Dictionary<string, string> _commitments = new();
-            private readonly Dictionary<string, string> _nonceSecrets = new();
+            private readonly Dictionary<string, byte[]> _nonceSecrets = new();
             private Dictionary<string, string>? _shares;
 
             public Holders(Dictionary<string, string> keyPackages, string? cheater)

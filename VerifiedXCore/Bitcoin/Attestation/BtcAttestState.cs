@@ -145,6 +145,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// vault's signers could make it, so nobody outside can double spend it, and it counts at the usual depth.
         /// </summary>
         public bool VaultMade { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.CoinBacksHeight"/>: credited as a coin its vault cannot count on (<see cref="BtcVaultKeys.Backs"/>):
+        /// a payment to a key already replaced, which only that key's holders can move until a sweep brings it to the
+        /// current key, or one worth no more than its input at the sweep rate that the vault did not make. It is still held
+        /// and still swept; it backs no vBTC meanwhile. Fixed when the coin is credited.
+        /// </summary>
+        public bool BacksNothing { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.DepthAtCreditHeight"/>: the Bitcoin depth the coin needs before its owner can spend it or a
+        /// withdrawal can take it, fixed when it is credited (<see cref="BtcDepositMaturity.DepthAtCredit"/>), so credits added
+        /// to its block later (a new vault's backfill) cannot make it young again. 0 for a coin credited before the height,
+        /// whose depth is worked out when read.
+        /// </summary>
+        public int RequiredDepthAtCredit { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -182,6 +196,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// can spend: it is the vault's to pay back before any of it is the owner's.
         /// </summary>
         public long ShareOwedSats { get; set; }
+        /// <summary>
+        /// Of <see cref="HeldSats"/>, the coins credited as backing nothing (<see cref="VaultCoinRow.BacksNothing"/>, from
+        /// <see cref="Globals.CoinBacksHeight"/>). Kept with the other totals, so the backing is one lookup however many such
+        /// coins anyone sends.
+        /// </summary>
+        public long UnbackedSats { get; set; }
         public long LastModifiedHeight { get; set; }
 
         /// <summary>What the vault holds on Bitcoin: unspent coins and coins pinned to a withdrawal not yet confirmed.</summary>
@@ -569,6 +589,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First()).ToList();
         }
 
+        /// <summary>Every vault's coins made in the Bitcoin block at <paramref name="bitcoinHeight"/> (indexed).</summary>
+        public static List<VaultCoinRow> CoinsCreatedIn(long bitcoinHeight, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Find(x => x.CreatedInHeight == bitcoinHeight).Where(c => c.CreatedInHeight == bitcoinHeight).ToList();
+
         /// <summary>The vault's Unspent coins (not pinned, not spent).</summary>
         public static List<VaultCoinRow> FreeCoinsOf(string scUID, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultCoinRow>(Coins).Find(x => x.FreeOf == scUID).Where(c => c.Status == VaultCoinStatus.Unspent && c.SmartContractUID == scUID).ToList();
@@ -590,19 +614,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
             VaultFigures.OnCoinSaved(coin, previous, d);
 
-            long unspent = 0, pinned = 0;
+            long unspent = 0, pinned = 0, unbacked = 0;
             if (previous != null)
             {
                 if (previous.Status == VaultCoinStatus.Unspent) unspent -= previous.ValueSats;
                 else if (previous.Status == VaultCoinStatus.Pinned) pinned -= previous.ValueSats;
+                if (previous.BacksNothing && previous.Status is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned) unbacked -= previous.ValueSats;
             }
             if (coin.Status == VaultCoinStatus.Unspent) unspent += coin.ValueSats;
             else if (coin.Status == VaultCoinStatus.Pinned) pinned += coin.ValueSats;
-            if (unspent == 0 && pinned == 0) return;
+            if (coin.BacksNothing && coin.Status is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned) unbacked += coin.ValueSats;
+            if (unspent == 0 && pinned == 0 && unbacked == 0) return;
 
             var total = Total(coin.SmartContractUID, d);
             total.UnspentSats += unspent;
             total.PinnedSats += pinned;
+            total.UnbackedSats += unbacked;
             total.LastModifiedHeight = StateWriteContext.StampHeight;
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
         }

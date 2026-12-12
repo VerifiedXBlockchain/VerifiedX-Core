@@ -27,6 +27,12 @@ namespace VerifiedXCore.Services
         /// as a replay-guard result rather than a state-trie problem.</summary>
         public const string TX_ALREADY_SENT_REASON = "This transactions has already been sent.";
 
+        /// <summary>The start of the refusal of a transaction whose nonce is not the one its sender's state expects (TXHeightRule4).</summary>
+        public const string InvalidNonceReason = "Invalid transaction nonce";
+
+        /// <summary>Whether a failure reason is that nonce refusal: the sender's state moved, and a transaction built again can pass.</summary>
+        public static bool IsNonceRefusal(string? reason) => reason != null && reason.Contains(InvalidNonceReason, StringComparison.Ordinal);
+
         /// <summary>
         /// Consensus validation for a vBTC V2 multi-contract withdrawal request
         /// (Function "VBTCWithdrawalRequestMultiV2()"). Semantics are exactly those of N single
@@ -539,7 +545,7 @@ namespace VerifiedXCore.Services
                     
                     if (txRequest.Nonce != expectedNonce)
                     {
-                        return (txResult, $"Invalid transaction nonce. Expected: {expectedNonce}, Received: {txRequest.Nonce}");
+                        return (txResult, $"{InvalidNonceReason}. Expected: {expectedNonce}, Received: {txRequest.Nonce}");
                     }
                     
                     // Update processed nonces tracker if provided
