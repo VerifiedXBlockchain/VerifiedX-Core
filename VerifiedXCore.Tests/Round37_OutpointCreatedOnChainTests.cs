@@ -48,6 +48,8 @@ namespace VerifiedXCore.Tests
         private readonly NBitcoin.Transaction _forged;    // spends funding:0 with no valid signature
         private readonly List<LoopbackElectrum> _servers = new();
         private readonly Dictionary<long, string> _headerHex = new();   // headers the servers answer blockchain.block.headers with
+        private readonly Dictionary<string, int?> _confirmsAnswer = new(StringComparer.OrdinalIgnoreCase); // what every server says of a txid's confirmations (null: unknown)
+        private readonly List<NBitcoin.Transaction> _inMempool = new(); // unconfirmed transactions on the address
 
         public Round37_OutpointCreatedOnChainTests()
         {
@@ -89,9 +91,10 @@ namespace VerifiedXCore.Tests
         /// <summary>One Electrum server: its unspent set and its confirmed history (every transaction it can return).</summary>
         private void Server(IEnumerable<string> unspent, params NBitcoin.Transaction[] confirmed)
         {
-            var raw = confirmed.Append(_funding).ToDictionary(Id, t => t.ToHex());
+            var raw = confirmed.Append(_funding).Concat(_inMempool).ToDictionary(Id, t => t.ToHex());
             var unspentRows = unspent.Select(o => new JObject { ["tx_hash"] = o.Split(':')[0], ["tx_pos"] = int.Parse(o.Split(':')[1]), ["height"] = 100, ["value"] = 1 }).ToList();
-            var history = confirmed.Prepend(_funding).Select((t, i) => new JObject { ["tx_hash"] = Id(t), ["height"] = 100 + i }).ToList();
+            var history = confirmed.Prepend(_funding).Select((t, i) => new JObject { ["tx_hash"] = Id(t), ["height"] = 100 + i })
+                .Concat(_inMempool.Select(t => new JObject { ["tx_hash"] = Id(t), ["height"] = 0 })).ToList();
             var server = new LoopbackElectrum(req =>
             {
                 var p = req["params"] as JArray;
@@ -100,6 +103,8 @@ namespace VerifiedXCore.Tests
                     case "server.version": return new JArray("Loopback", "1.4");
                     case "blockchain.scripthash.listunspent": return new JArray(unspentRows);
                     case "blockchain.scripthash.get_history": return new JArray(history);
+                    case "blockchain.transaction.get" when p!.Count > 1 && (bool)p[1]! && _confirmsAnswer.TryGetValue((string)p[0]!, out var confirms):
+                        return confirms.HasValue ? new JObject { ["confirmations"] = confirms.Value } : null;
                     case "blockchain.transaction.get": return raw.TryGetValue((string)p![0]!, out var hex) ? hex : null;
                     // Each confirmed transaction is the only one in its block: an empty branch, position 0.
                     case "blockchain.transaction.get_merkle": return new JObject { ["merkle"] = new JArray(), ["block_height"] = (int)p![1]!, ["pos"] = 0 };
@@ -476,6 +481,147 @@ namespace VerifiedXCore.Tests
             Assert.False(evidence.ProvenDead);
             Assert.False(evidence.Inconclusive);
             Assert.Equal(live, evidence.BtcTxId);
+        }
+
+        /// <summary>
+        /// A transaction this validator signed for a withdrawal on a chain the node has since left (a rewind took the request
+        /// and its fixed transaction; state now holds another for it): on a vault the chain watches, and on one it does not,
+        /// the earlier transaction is judged from Bitcoin before another is signed or the cancellation is voted on. The
+        /// vault's request row is in the store, open.
+        /// </summary>
+        private (string Uid, string Wrh) SignedOnALeftChain(bool watched, string priorTx, string coin)
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1760000002";
+            var wrh = Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant();
+            VerifiedXCore.Models.SmartContractStateTrei.SaveSmartContract(new VerifiedXCore.Models.SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, "xOwner", _vault.ToString()), MinterAddress = "xOwner", OwnerAddress = "xOwner", Nonce = 0,
+            });
+            if (watched)
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
+                    .Insert(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow { SmartContractUID = uid, ScriptHex = _vault.ScriptPubKey.ToHex(), DepositAddress = _vault.ToString(), Generation = 0 });
+            Assert.Equal(watched, VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) != null);
+            Assert.True(VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.Save(new VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest
+            {
+                RequestorAddress = "xOwner", OriginalUniqueId = Guid.NewGuid().ToString("N"), SmartContractUID = uid, TransactionHash = wrh, Amount = 0.0005M,
+                BTCDestination = _elsewhere.ToString(), FeeRate = 10, Timestamp = 1, RequestBlockHeight = 400, Status = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalStatus.Requested,
+            }));
+            Assert.True(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.Record(uid, wrh, priorTx, new[] { coin }));
+            return (uid, wrh);
+        }
+
+        private static Task<(VBTCCancellationVoteService.VoteDecision Decision, string Reason, string? SignedBtcTxId)> Vote(string uid, string wrh) =>
+            VBTCCancellationVoteService.DecideForAsync(new VerifiedXCore.Bitcoin.Models.VBTCWithdrawalCancellation
+            {
+                CancellationUID = Guid.NewGuid().ToString("N"), SmartContractUID = uid, WithdrawalRequestHash = wrh, OwnerAddress = "xOwner",
+            });
+
+        /// <summary>
+        /// Every Electrum server says the earlier transaction is confirmed, or in a mempool; the attested view shows one of its
+        /// coins spent by another transaction, confirmed and buried. It can never confirm: another transaction is signed, and
+        /// the cancellation is approved. The servers' word on the transaction itself does not decide.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 50)]
+        [InlineData(true, 0)]
+        [InlineData(false, 50)]
+        public async Task ASignedTransactionTheAttestedViewShowsDead_IsRetired_WhateverTheServersSayOfIt(bool watched, int serversSay)
+        {
+            var prior = Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant();
+            var (uid, wrh) = SignedOnALeftChain(watched, prior, Coin0);
+            _confirmsAnswer[prior] = serversSay;
+            Recording(Id(_spender));
+            Server(new[] { Coin1 }, _spender);
+            Server(new[] { Coin1 }, _spender);
+
+            var (decision, why, _) = await Vote(uid, wrh);
+            Assert.True(decision == VBTCCancellationVoteService.VoteDecision.Approve, $"{decision}: {why}");
+
+            var newTx = Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant();
+            var (ok, reason) = await VerifiedXCore.Bitcoin.FROST.FrostStartup.CheckPriorSignedTransactionAsync(uid, wrh, newTx, new[] { Coin1 });
+            Assert.True(ok, reason);
+            Assert.Empty(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(uid, wrh));
+        }
+
+        /// <summary>
+        /// The earlier transaction confirmed: its coin is spent by itself and by nothing else, so it paid. Every server says it
+        /// knows nothing of it; no other transaction is signed, and the cancellation is refused naming it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASignedTransactionThatConfirmed_HoldsTheSigning_EvenWhenNoServerKnowsIt(bool watched)
+        {
+            var (uid, wrh) = SignedOnALeftChain(watched, Id(_spender), Coin0);
+            _confirmsAnswer[Id(_spender)] = null;
+            Recording(Id(_spender));
+            Server(new[] { Coin1 }, _spender);
+            Server(new[] { Coin1 }, _spender);
+
+            var (decision, why, signed) = await Vote(uid, wrh);
+            Assert.True(decision == VBTCCancellationVoteService.VoteDecision.RejectSignedTx, $"{decision}: {why}");
+            Assert.Equal(Id(_spender), signed);
+
+            var (ok, reason) = await VerifiedXCore.Bitcoin.FROST.FrostStartup.CheckPriorSignedTransactionAsync(uid, wrh, Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant(), new[] { Coin1 });
+            Assert.False(ok);
+            Assert.Contains(Id(_spender), reason);
+            Assert.Single(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(uid, wrh));
+        }
+
+        /// <summary>
+        /// The durable record names one transaction and the pin another, on the same coin. The recorded one can never confirm:
+        /// the pinned one spent its coin, confirmed. The pinned one paid, so the cancellation is refused naming it (judging
+        /// both on one set of coins, with only the recorded one set aside, read the payment as dead).
+        /// </summary>
+        [Fact]
+        public async Task ARecordAndAPinNamingTwoTransactions_AreEachJudged_AndAConfirmedPinnedOneRefusesTheCancellation()
+        {
+            var recorded = Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant();
+            var (uid, wrh) = SignedOnALeftChain(watched: false, recorded, Coin0);
+            Assert.True(FrostWithdrawalSigningTracker.RestorePin(uid, wrh, Id(_spender), new List<string> { Coin0 }, VerifiedXCore.Utilities.TimeUtil.GetTime()));
+            try
+            {
+                Recording(Id(_spender));
+                Server(new[] { Coin1 }, _spender);
+                Server(new[] { Coin1 }, _spender);
+
+                var (decision, why, signed) = await Vote(uid, wrh);
+                Assert.True(decision == VBTCCancellationVoteService.VoteDecision.RejectSignedTx, $"{decision}: {why}");
+                Assert.Equal(Id(_spender), signed);
+            }
+            finally { FrostWithdrawalSigningTracker.ClearContractPin(uid, "test over"); }
+        }
+
+        /// <summary>
+        /// The earlier transaction can still pay: its coin unspent, or spent only by itself in a mempool (it is missing from the
+        /// unspent set then). Every server says it knows nothing of it; no other transaction is signed, and the cancellation
+        /// is refused naming it.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task ASignedTransactionThatCanStillPay_HoldsTheSigning_EvenWhenNoServerKnowsIt(bool watched, bool inMempool)
+        {
+            var prior = Net.CreateTransaction();
+            prior.Inputs.Add(new OutPoint(_funding.GetHash(), 0));
+            prior.Outputs.Add(Money.Satoshis(90_000), _elsewhere);
+            var (uid, wrh) = SignedOnALeftChain(watched, Id(prior), Coin0);
+            _confirmsAnswer[Id(prior)] = null;
+            if (inMempool) _inMempool.Add(prior);
+            var unspent = inMempool ? new[] { Coin1 } : new[] { Coin0, Coin1 };
+            Recording(Id(_spender));
+            Server(unspent);
+            Server(unspent);
+
+            var (decision, why, signed) = await Vote(uid, wrh);
+            Assert.True(decision == VBTCCancellationVoteService.VoteDecision.RejectSignedTx, $"{decision}: {why}");
+            Assert.Equal(Id(prior), signed);
+
+            var (ok, reason) = await VerifiedXCore.Bitcoin.FROST.FrostStartup.CheckPriorSignedTransactionAsync(uid, wrh, Convert.ToHexString(RandomUtils.GetBytes(32)).ToLowerInvariant(), new[] { Coin1 });
+            Assert.False(ok);
+            Assert.Contains(Id(prior), reason);
+            Assert.Single(VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.ForPayment(uid, wrh));
         }
 
         [Fact]
