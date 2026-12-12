@@ -18,7 +18,7 @@ namespace VerifiedXCore.Tests
         private static SigningSession OpenSession(string leader, string hash) => new()
         {
             SessionId = Guid.NewGuid().ToString("N"), LeaderAddress = leader, MessageHash = hash, SmartContractUID = "race-vault", VaultUID = "race-vault",
-            StartTimestamp = Now, LeaderStartTimestamp = Now, NonceSecret = "n",
+            StartTimestamp = Now, LeaderStartTimestamp = Now, NonceSecret = new byte[] { (byte)'n', 0 },
         };
 
         [Fact]

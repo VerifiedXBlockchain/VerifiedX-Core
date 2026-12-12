@@ -160,12 +160,30 @@ namespace VerifiedXCore.Services
 
         private void DoPasswordClearWork(object? state) => VerifiedXCore.Utilities.SafeTask.Forget(DoPasswordClearWorkAsync(state), "ClientCallService.DoPasswordClearWork");
 
-        private async Task DoPasswordClearWorkAsync(object? state)
+        private async Task DoPasswordClearWorkAsync(object? state) => ClearPasswordIfDue();
+
+        private static bool _toldHolderIsLocked;
+
+        internal static void ClearPasswordIfDue()
         {
             if(Globals.IsWalletEncrypted == true)
             {
                 if(string.IsNullOrEmpty(Globals.ValidatorAddress) && Globals.AdjudicateAccount == null && !Globals.NFTsDownloading)
                 {
+                    // A node that stopped validating still signs for the vault keys it holds shares of (a replaced key's
+                    // sweep, withdrawals pinned under it), and its shares open only under the password: it is kept, as
+                    // it is while validating. With no password in memory the operator is told once to unlock.
+                    if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith())
+                    {
+                        if (Globals.EncryptPassword.Length > 0) _toldHolderIsLocked = false;
+                        else if (!_toldHolderIsLocked)
+                        {
+                            _toldHolderIsLocked = true;
+                            LogUtility.Log("This node holds vault key shares sealed under the wallet password and the wallet is locked: it cannot sign for its keys until the wallet is unlocked. Once unlocked it stays unlocked while it holds them.", "ClientCallService.ClearPasswordIfDue");
+                            Console.WriteLine("This node holds vault key shares and its wallet is locked. Unlock the wallet so it can sign for its keys.");
+                        }
+                        return;
+                    }
                     Globals.EncryptPassword.Dispose();
                     Globals.EncryptPassword = new SecureString();
                 }

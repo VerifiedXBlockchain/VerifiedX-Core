@@ -77,6 +77,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long StrandedSinceVfxHeight { get; set; }
         /// <summary>
+        /// From <see cref="Globals.ReplacedKeyCoinsHeight"/>: who could take part in this key's re-key ceremony in the block it
+        /// fell due (<see cref="VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.EligibleSet"/>), saved then. A re-key of it made
+        /// on another branch is judged against it (<see cref="BtcVaultKeys.Refusal"/>): the chain keeps no history of who has
+        /// asked to leave, so it could not be worked out again later. Null while the key is not due, and for a key that fell
+        /// due before the height.
+        /// </summary>
+        public List<string>? EligibleWhenDue { get; set; }
+        /// <summary>
         /// For a key made on another branch to replace one of the vault's replaced keys (a re-key mined only on a branch
         /// the network left, Globals.SiblingKeyHeight): the script of the key it was made to replace. Such a key is never the
         /// vault's current key: it is recorded retired, and what is paid to it is swept to the current key. Null otherwise.
@@ -152,6 +160,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// and still swept; it backs no vBTC meanwhile. Fixed when the coin is credited.
         /// </summary>
         public bool BacksNothing { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.DepthAtCreditHeight"/>: the Bitcoin depth the coin needs before its owner can spend it or a
+        /// withdrawal can take it, fixed when it is credited (<see cref="BtcDepositMaturity.DepthAtCredit"/>), so credits added
+        /// to its block later (a new vault's backfill) cannot make it young again. 0 for a coin credited before the height,
+        /// whose depth is worked out when read.
+        /// </summary>
+        public int RequiredDepthAtCredit { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -382,6 +397,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public List<string>? UnowedPaymentTxids { get; set; }
         /// <summary>Why it is not pinned, or why it was closed. For people; nothing reads it.</summary>
         public string? WaitingReason { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.VaultFeesBookedHeight"/>, for an exit part whose transaction paid an address of its own vault
+        /// (a re-key gave the vault that address after the part was fixed): the Bitcoin fee that transaction cost. It is booked
+        /// so the owner does not bear it, and taken off the locks the part gives back and off its burner's refund.
+        /// </summary>
+        public long OwnVaultFeeSats { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -432,7 +453,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const string Payments = "btc_vault_payments";
 
         /// <summary>Every collection of this layer (state wipe, chain-reference migration, snapshot list).</summary>
-        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VaultFigures.BlockCredits, VaultFigures.Completed, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
+        public static readonly string[] AllCollections = { Headers, Scripts, Coins, Totals, Meta, SignerSets, Withdrawals, Payments, VaultFigures.BlockCredits, VaultFigures.Completed, VaultFigures.SweepRates, VerifiedXCore.Services.ValidatorBond.Collection, VerifiedXCore.Services.ValidatorSeats.Collection, VerifiedXCore.Services.ValidatorSeats.SetsCollection, VerifiedXCore.Services.SlashingEvidence.Collection, VerifiedXCore.Services.SlashDigest.Collection, VerifiedXCore.Bitcoin.Services.BurnAttestations.Collection, VerifiedXCore.Services.CommitteeSeed.Collection, VerifiedXCore.Services.CommitteeSeed.EmergencyCollection, VerifiedXCore.Services.CheckpointCommitment.Collection, VerifiedXCore.Services.Finality.VotesCollection, VerifiedXCore.Services.Finality.CheckpointsCollection };
 
         public static LiteDatabase Db => DbContext.DB_BtcAttest;
 
@@ -456,6 +477,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Coin vault and height index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             db.GetCollection<VaultFigures.BlockCreditRow>(VaultFigures.BlockCredits).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<VaultFigures.CompletedRow>(VaultFigures.Completed).EnsureIndex(x => x.LastModifiedHeight);
+            db.GetCollection<VaultFigures.SweepRateRow>(VaultFigures.SweepRates).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<VaultDepositTotalRow>(Totals).EnsureIndex(x => x.LastModifiedHeight);
             db.GetCollection<AttestationSignerSetRow>(SignerSets).EnsureIndex(x => x.LastModifiedHeight);
             var withdrawals = db.GetCollection<VaultWithdrawalRow>(Withdrawals);
@@ -581,6 +603,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Concat(coins.Find(x => x.SpentInHeight > bitcoinHeight))
                 .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First()).ToList();
         }
+
+        /// <summary>Every vault's coins made in the Bitcoin block at <paramref name="bitcoinHeight"/> (indexed).</summary>
+        public static List<VaultCoinRow> CoinsCreatedIn(long bitcoinHeight, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Find(x => x.CreatedInHeight == bitcoinHeight).Where(c => c.CreatedInHeight == bitcoinHeight).ToList();
 
         /// <summary>The vault's Unspent coins (not pinned, not spent).</summary>
         public static List<VaultCoinRow> FreeCoinsOf(string scUID, LiteDatabase? db = null) =>

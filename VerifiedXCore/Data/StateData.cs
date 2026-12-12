@@ -1423,6 +1423,22 @@ namespace VerifiedXCore.Data
                             continue;
                         }
 
+                        // From Globals.VaultChangingHandsHeight the rule an owner's send is held to when it is mined holds when it
+                        // settles too: a watched vault its sender still owns that is marked for a new owner, or locked, keeps its
+                        // owner's balance for that owner (LedgerIntegrityRules.OwnerKeepsAVaultWholeWhileItChangesHands).
+                        if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
+                            && (asOf?.Height ?? StateWriteContext.StampHeight) >= Globals.VaultChangingHandsHeight
+                            && SmartContractStateTrei.GetSmartContractHeader(vbtcScUID) is { } inTransit
+                            && inTransit.OwnerAddress == rtx.FromAddress && (inTransit.NextOwner != null || inTransit.IsLocked)
+                            && VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(inTransit.SmartContractUID))
+                        {
+                            ErrorLogUtility.LogError($"UpdateTreiFromReserve: vBTC transfer {rtx.Hash} on {vbtcScUID} from its owner {rtx.FromAddress} is not applied: the vault is being transferred or sold.", "StateData.UpdateTreiFromReserve()");
+                            rtx.ReserveTransactionStatus = ReserveTransactionStatus.CalledBack;
+                            await Written(rtxDb.UpdateSafeAsync(rtx), "rtx");
+                            await TransactionData.UpdateTxStatusForAllByHash(rtx.Hash, TransactionStatus.Failed);
+                            continue;
+                        }
+
                         if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0)
                         {
                             ApplyVBTCV2LedgerPair(vbtcScUID, rtx.FromAddress, rtx.ToAddress, vbtcAmount.Value, rtx.Hash);
@@ -3880,7 +3896,8 @@ namespace VerifiedXCore.Data
             if (contract == null) return false;
             if (contract.OwnerAddress == fromAddress)
                 return !VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID)
-                    || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue) >= amount;
+                    || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue,
+                        feesFromHeight: StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0) + 1) >= amount;
             var held = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(contract, fromAddress);
             return held >= amount;
         }

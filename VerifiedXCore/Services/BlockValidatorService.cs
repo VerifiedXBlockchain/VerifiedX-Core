@@ -1472,6 +1472,8 @@ namespace VerifiedXCore.Services
 
                         // Each sibling's contract call is read once for the block, not once per pair of one sender's transactions.
                         var siblingCalls = new TransactionUtility.ScDataOnce();
+                        // What a sender's other transactions in the block call and draw, worked out once per sender.
+                        var siblings = new SameSenderSiblings(block.Transactions, VbtcOutflows, siblingCalls, block.Height >= Globals.VaultBlockTotalExactHeight);
 
                         var heldBeforeTransactions = HeldRecord(); // before any transaction's committee is read
                         foreach (Transaction blkTransaction in orderedTransactions)
@@ -1632,93 +1634,16 @@ namespace VerifiedXCore.Services
                                                     {
                                                         case "Transfer()":
                                                             {
-                                                                var otherTxs = block.Transactions.Where(x => x.FromAddress == blkTransaction.FromAddress && x.Hash != blkTransaction.Hash).ToList();
-                                                                if (otherTxs.Count() > 0)
-                                                                {
-                                                                    foreach (var otx in otherTxs)
-                                                                    {
-                                                                        if (otx.TransactionType == TransactionType.NFT_TX ||
-                                                                            otx.TransactionType == TransactionType.NFT_BURN ||
-                                                                            otx.TransactionType == TransactionType.NFT_MINT || 
-                                                                            otx.TransactionType == TransactionType.TKNZ_TX ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_BURN ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_MINT ||
-                                                                            otx.TransactionType == TransactionType.SC_TX ||
-                                                                            otx.TransactionType == TransactionType.SC_BURN ||
-                                                                            otx.TransactionType == TransactionType.SC_MINT)
-                                                                        {
-                                                                            scUID = (string?)scData["ContractUID"];
-                                                                            if (otx.Data != null)
-                                                                            {
-                                                                                var memscInfo = siblingCalls.Info(otx);
-                                                                                if (memscInfo.Item2)
-                                                                                {
-                                                                                    var ottxDataArray = memscInfo.Item5;
-                                                                                    if (ottxDataArray != null)
-                                                                                    {
-                                                                                        var ottxData = ottxDataArray[0];
-
-                                                                                        var ottxFunction = (string?)ottxData["Function"];
-                                                                                        var ottxscUID = (string?)ottxData["ContractUID"];
-                                                                                        if (!string.IsNullOrWhiteSpace(ottxFunction))
-                                                                                        {
-                                                                                            if (ottxscUID == scUID)
-                                                                                            {
-                                                                                                rejectBlock = true;
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                                    
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
+                                                                // The sender's other contract transactions in the block, each read once for the block.
+                                                                if (siblings.OtherCallOnContract(blkTransaction, (string?)scData["ContractUID"]))
+                                                                    rejectBlock = true;
                                                             }
                                                             break;
                                                         case "Burn()":
                                                             {
-                                                                var otherTxs = block.Transactions.Where(x => x.FromAddress == blkTransaction.FromAddress && x.Hash != blkTransaction.Hash).ToList();
-                                                                if (otherTxs.Count() > 0)
-                                                                {
-                                                                    foreach (var otx in otherTxs)
-                                                                    {
-                                                                        if (otx.TransactionType == TransactionType.NFT_TX ||
-                                                                            otx.TransactionType == TransactionType.NFT_BURN ||
-                                                                            otx.TransactionType == TransactionType.NFT_MINT ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_TX ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_BURN ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_MINT ||
-                                                                            otx.TransactionType == TransactionType.SC_TX ||
-                                                                            otx.TransactionType == TransactionType.SC_BURN ||
-                                                                            otx.TransactionType == TransactionType.SC_MINT)
-                                                                        {
-                                                                            scUID = (string?)scData["ContractUID"];
-                                                                            if (otx.Data != null)
-                                                                            {
-                                                                                var memscInfo = siblingCalls.Info(otx);
-                                                                                if (memscInfo.Item2)
-                                                                                {
-                                                                                    var ottxDataArray = memscInfo.Item5;
-                                                                                    if (ottxDataArray != null)
-                                                                                    {
-                                                                                        var ottxData = ottxDataArray[0];
-
-                                                                                        var ottxFunction = (string?)ottxData["Function"];
-                                                                                        var ottxscUID = (string?)ottxData["ContractUID"];
-                                                                                        if (!string.IsNullOrWhiteSpace(ottxFunction))
-                                                                                        {
-                                                                                            if (ottxscUID == scUID)
-                                                                                            {
-                                                                                                rejectBlock = true;
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
+                                                                // The sender's other contract transactions in the block, each read once for the block.
+                                                                if (siblings.OtherCallOnContract(blkTransaction, (string?)scData["ContractUID"]))
+                                                                    rejectBlock = true;
                                                             }
                                                             break;
                                                         case string i when i == "TokenTransfer()" || i == "TokenBurn()":
@@ -1810,31 +1735,14 @@ namespace VerifiedXCore.Services
                                         var vbtcOutflows = VbtcOutflows(blkTransaction);
                                         if (vbtcOutflows.Any())
                                         {
-                                            var otherVbtcTxs = block.Transactions
-                                                .Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER
-                                                          && x.FromAddress == blkTransaction.FromAddress
-                                                          && x.Hash != blkTransaction.Hash)
-                                                .ToList();
-
                                             foreach (var (vbtcScUID, vbtcAmount) in vbtcOutflows)
                                             {
                                                 if (rejectBlock)
                                                     break;
 
                                                 // Sum all outflows for the same sender + contract in this block
-                                                decimal blockTotal = vbtcAmount;
-                                                bool sameContractSibling = false;
-                                                foreach (var otx in otherVbtcTxs)
-                                                {
-                                                    foreach (var (otxScUID, otxAmount) in VbtcOutflows(otx))
-                                                    {
-                                                        if (otxScUID == vbtcScUID)
-                                                        {
-                                                            blockTotal += otxAmount;
-                                                            sameContractSibling = true;
-                                                        }
-                                                    }
-                                                }
+                                                var blockTotal = siblings.OnVault(blkTransaction, vbtcScUID, vbtcAmount);
+                                                bool sameContractSibling = blockTotal.OthersDraw;
 
                                                 // Reserve single-flight: at most ONE reserve exit per sender+contract
                                                 // may be in flight — a block carrying two is invalid regardless of balance.
@@ -1858,7 +1766,7 @@ namespace VerifiedXCore.Services
                                                         var receivedPlusSent = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.ReceivedPlusSent(scState, blkTransaction.FromAddress);
                                                         decimal vbtcBalance = receivedPlusSent - pendingReserveOut;
 
-                                                        if (blockTotal > vbtcBalance)
+                                                        if (blockTotal.Exceeds(vbtcBalance))
                                                             rejectBlock = true; // vBTC overspend in block
                                                     }
                                                 }

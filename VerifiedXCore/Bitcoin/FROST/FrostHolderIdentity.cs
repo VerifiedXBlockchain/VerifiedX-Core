@@ -135,6 +135,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public static bool HoldsLiveKey(string? address) => !string.IsNullOrEmpty(address) && LiveHolders().Contains(address);
 
+        /// <summary>
+        /// Whether this node holds a share to sign with as a key holder: one filed under the address it is a recorded
+        /// key's holder as. With an encrypted wallet the share is sealed under the wallet password and opens only while
+        /// the password is in memory, so a node that no longer validates keeps the password for as long as this holds,
+        /// as a validator keeps it.
+        /// </summary>
+        public static bool HoldsAShareToSignWith()
+        {
+            var me = Current;
+            return !string.IsNullOrEmpty(me) && FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal));
+        }
+
         /// <summary>Tests only: forgets what is in memory (as a restart does); with <paramref name="onDisk"/>, the stopped address too.</summary>
         internal static void ForgetForTests(bool onDisk = false)
         {

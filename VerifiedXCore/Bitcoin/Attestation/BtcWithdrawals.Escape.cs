@@ -188,8 +188,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             // And a bridge exit's part reopened after its transactions were voided: its wait ends with Bitcoin's height,
-            // whether or not its vault's coins move.
-            foreach (var waiting in InTurn(BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db).Where(w => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0)))
+            // whether or not its vault's coins move. From Globals.DepthAtCreditHeight every waiting exit part: a coin that
+            // was too young to pay it matures with Bitcoin's height too, without a coin of its vault moving.
+            var everyExit = vfxHeight >= Globals.DepthAtCreditHeight;
+            foreach (var waiting in InTurn(BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db).Where(w => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit)))
                 TryPin(waiting, vfxHeight, db);
         }
 

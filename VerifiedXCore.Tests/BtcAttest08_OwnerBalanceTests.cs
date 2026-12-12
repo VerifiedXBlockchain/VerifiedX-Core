@@ -345,6 +345,74 @@ namespace VerifiedXCore.Tests
             finally { Globals.DepositMaturityHeight = prior; }
         }
 
+        private VaultCoinRow DepositCoin(long bitcoinHeight) =>
+            BtcAttestStore.Coin(BtcAttestStore.OutpointKey(_btc.Block(bitcoinHeight).Transactions[1].GetHash().ToString(), 0))!;
+
+        /// <summary>
+        /// From DepthAtCreditHeight a large block is counted with the large blocks before it, as one reorganisation would undo
+        /// them together: 60 BTC and then 60 BTC seven blocks later is 120 BTC, which asks 36 blocks, less the seven between.
+        /// An ordinary block after them waits the usual depth. Below the height each large block is judged alone.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ADepositSplitOverLargeBlocks_WaitsAsMadeInOne_FromTheHeight(bool fromTheHeight)
+        {
+            var prior = (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight);
+            (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = (1, fromTheHeight ? 1 : long.MaxValue);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var first = _btc.Mine(Pay(vault.Script, 60 * Btc));
+                await Report(first);
+                var second = _btc.Mine(Pay(vault.Script, 60 * Btc));
+                await Report(second);
+                var small = _btc.Mine(Pay(vault.Script, 1 * Btc));
+                await Report(small);
+
+                Assert.Equal(12, BtcDepositMaturity.RequiredDepth(DepositCoin(first)));
+                Assert.Equal(fromTheHeight ? 36 - (int)(second - first) : 12, BtcDepositMaturity.RequiredDepth(DepositCoin(second)));
+                Assert.Equal(fromTheHeight ? 36 - (int)(second - first) : 0, DepositCoin(second).RequiredDepthAtCredit);
+                Assert.Equal(BtcAttestRules.Depth, BtcDepositMaturity.RequiredDepth(DepositCoin(small)));   // never held up by others
+            }
+            finally { (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = prior; }
+        }
+
+        /// <summary>
+        /// From DepthAtCreditHeight a coin's depth is fixed when it is credited: a backfill that adds to its block's credits
+        /// later (the scenario above) does not make it, or change made from it, young again. The backfilled coin waits as its
+        /// block's credits ask when it is credited.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_ABackfillDoesNotMakeACreditedCoinYoungAgain()
+        {
+            var prior = (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight);
+            (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = (1, 1);
+            try
+            {
+                await Start();
+                var a = await CreateVault(H1 + 1);
+                var bAddress = NewTaprootAddress();
+                var deposit = Pay(a.Script, 100 * Btc);
+                var h = _btc.Mine(deposit, Pay(ScriptOf(bAddress), 1_000 * Btc));
+                await Report(h);
+                var j = _btc.Mine(Pay(new[] { new OutPoint(deposit.GetHash(), 0) }, (Elsewhere(), 1 * Btc), (a.Script, 99 * Btc - 10_000)));
+                await Report(j);
+                var change = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(_btc.Block(j).Transactions[1].GetHash().ToString(), 1))!;
+                Assert.Equal(h + 12, BtcDepositMaturity.SpendableFrom(change));
+
+                var b = await CreateVault(Tip + 1, bAddress);
+                await Apply(Tip + 1, Signed(Assert.Single(BtcBlockScanner.BuildBackfill(_btc.Block(h), h, b.Uid, 0))));
+                Assert.Equal(1_100 * Btc, BtcDepositMaturity.BlockCreditSats(h));
+                Assert.Equal(h + 12, BtcDepositMaturity.SpendableFrom(BtcAttestStore.Coin(change.Outpoint)!));     // unchanged
+                Assert.Equal(12, BtcDepositMaturity.RequiredDepth(BtcAttestStore.Coin(BtcAttestStore.OutpointKey(deposit.GetHash().ToString(), 0))!));
+                var backfilled = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(_btc.Block(h).Transactions[2].GetHash().ToString(), 0))!;
+                Assert.Equal(BtcDepositMaturity.MostRequired, backfilled.RequiredDepthAtCredit);
+            }
+            finally { (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = prior; }
+        }
+
         /// <summary>Every copy of a coin row carries every field: a field one of them leaves out is lost the first time the coin changes.</summary>
         [Fact]
         public void EveryCopyOfACoinRow_CarriesEveryField()

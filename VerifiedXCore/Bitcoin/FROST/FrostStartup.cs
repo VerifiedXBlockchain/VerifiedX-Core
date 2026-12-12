@@ -152,6 +152,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 /// </summary>
                 endpoints.MapPost("/frost/booking/attest", VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.HandleAsync);
 
+                // A key holder that no longer validates says where it is now, under its own signature, and any node asks
+                // where a holder said it is (FrostHolderEndpoints). The signature is the check: the routes need no caller check.
+                endpoints.MapPost("/frost/holder/address", FrostHolderEndpoints.HandleAnnounceAsync);
+                endpoints.MapGet("/frost/holder/address/{address}", FrostHolderEndpoints.HandleWhereAsync);
+
                 endpoints.MapPost("/frost/btcreport/signature", async context =>
                 {
                     try
@@ -995,7 +1000,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
                             var superseded = FrostSessionStorage.SupersedeOwnDkgSessions(request.SmartContractUID, request.LeaderAddress, request.SessionId, leaderSignedStart);
                             if (superseded > 0)
-                                LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart");
+                                LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart.Started");
 
                             // What this start keeps (its secret package and own commitment) is counted with every other
                             // ceremony's state before the session is kept: starts are ceremonies' state too, and a start
@@ -1074,7 +1079,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
 
                             LogUtility.Log($"[FROST] DKG ceremony started with real FROST crypto. Session: {request.SessionId}, " +
-                                $"ParticipantId: {myParticipantId}/{maxSigners}, MinSigners: {minSigners}", "FrostStartup.DKGStart");
+                                $"ParticipantId: {myParticipantId}/{maxSigners}, MinSigners: {minSigners}", "FrostStartup.DKGStart.Started");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -2820,6 +2825,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var (nonceCommitment, nonceSecret, nonceError) = FrostNative.SignRound1Nonces(keyStore.KeyPackage);
                             if (nonceError != FrostNative.SUCCESS || string.IsNullOrEmpty(nonceCommitment))
                             {
+                                System.Security.Cryptography.CryptographicOperations.ZeroMemory(nonceSecret);
                                 ErrorLogUtility.LogError($"FROST Sign Round 1 nonce generation failed. Error: {nonceError}", "FrostStartup.SignStart");
                                 context.Response.StatusCode = StatusCodes.Status500InternalServerError;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -2849,6 +2855,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // chain watches each holds a share of its key.
                             if (FrostSigningAuthorization.SignerListRefusal(request.SignerAddresses, request.SmartContractUID, storedOrder) is { } signersRefused)
                             {
+                                System.Security.Cryptography.CryptographicOperations.ZeroMemory(nonceSecret); // no session will hold it
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = signersRefused }));
                                 return;
@@ -2915,7 +2922,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                         FrostSigningAuthorization.SigningScope(request.SmartContractUID, request.BtcTxId), request.LeaderAddress, request.BtcTxId);
                                 if (beginBlocked)
                                 {
-                                    FrostSessionStorage.SigningSessions.TryRemove(request.SessionId, out _);
+                                    FrostSessionStorage.DropSigningSession(request.SessionId);
                                     LogUtility.Log($"[FROST Dedup] BLOCKED signing start (at record) for withdrawal {request.WithdrawalRequestHash} input {request.InputIndex}: {beginReason}",
                                         "FrostStartup.SignStart");
                                     context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -2928,7 +2935,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 }
                             }
 
-                            LogUtility.Log($"[FROST] Signing ceremony started with real nonce generation. Session: {request.SessionId}", "FrostStartup.SignStart");
+                            LogUtility.Log($"[FROST] Signing ceremony started with real nonce generation. Session: {request.SessionId}", "FrostStartup.SignStart.Started");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -3233,7 +3240,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
                             // Consume the secret nonce atomically: it is wiped here and can never be used again,
                             // even if share generation below fails (fail closed; the coordinator starts a new session).
-                            if (!session.TryConsumeNonceSecret(out var nonceSecretOnce) || string.IsNullOrEmpty(nonceSecretOnce))
+                            if (!session.TryConsumeNonceSecret(out var nonceSecretOnce) || nonceSecretOnce == null)
                             {
                                 context.Response.StatusCode = StatusCodes.Status409Conflict;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Nonce already consumed for this session; refusing to sign again" }));
@@ -3278,7 +3285,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Store this validator's signature share
                             session.Round2Shares.TryAdd(myAddr, signatureShare);
 
-                            LogUtility.Log($"[FROST] Signing Round 2 signature share generated via native library for session {sessionId}", "FrostStartup.SignRound2");
+                            LogUtility.Log($"[FROST] Signing Round 2 signature share generated via native library for session {sessionId}", "FrostStartup.SignRound2.Signed");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -3430,7 +3437,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var myAddr = session.HolderAddress ?? Globals.ValidatorAddress ?? ""; // the holder the session was started as
                             var shareGenerated = session.Round2Shares.ContainsKey(myAddr);
 
-                            FrostSessionStorage.SigningSessions.TryRemove(request.SessionId, out _);
+                            FrostSessionStorage.DropSigningSession(request.SessionId);
 
                             if (!shareGenerated && !string.IsNullOrEmpty(session.WithdrawalRequestHash))
                             {
@@ -4583,7 +4590,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var room = string.IsNullOrEmpty(kept.RekeyOf) ? "creation's" : "re-key's";
             var why = string.IsNullOrEmpty(kept.RekeyOf) ? "which holds less on chain for each place" : "whose leader does not hold its vault's turn";
             if (gaveUp != null)
-                LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} takes the place of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, {why}.", "FrostStartup.DKGStart");
+                LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} takes the place of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, {why}.", "FrostStartup.DKGStart.Started");
             else if (!settled)
                 LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} found none left to take and is refused.", "FrostStartup.DKGStart");
             return settled;

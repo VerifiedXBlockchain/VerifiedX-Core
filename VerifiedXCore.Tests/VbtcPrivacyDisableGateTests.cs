@@ -32,15 +32,18 @@ namespace VerifiedXCore.Tests
             Globals.VbtcPrivacyDisableHeight = _originalDisableHeight;
         }
 
-        /// <summary>Oversized Data makes VerifyPrivateTX fail deterministically at its first check,
-        /// proving the TX passed (or was stopped by) the disable gate without touching DB state.</summary>
+        /// <summary>A timestamp no node takes makes VerifyPrivateTX fail deterministically at its first check after the
+        /// Data cap (which is judged before the gate), proving the TX passed (or was stopped by) the disable gate without
+        /// touching DB state.</summary>
+        private const string PastTheGate = "The timestamp of this transaction is too old or too far in the future.";
+
         private static Transaction MakeTx(TransactionType type) => new Transaction
         {
             TransactionType = type,
             FromAddress = "someAddress",
             ToAddress = "Shielded_Pool",
             Hash = "vbtc_privacy_gate_test_" + type,
-            Data = new string('A', Globals.MaxPrivateTxDataSize + 1)
+            Data = new string('A', 16)
         };
 
         [Theory]
@@ -71,7 +74,7 @@ namespace VerifiedXCore.Tests
 
             Assert.False(ok);
             Assert.NotEqual(DisabledMessage, message);
-            Assert.Contains("MaxPrivateTxDataSize", message);
+            Assert.Equal(PastTheGate, message);
         }
 
         [Theory]
@@ -104,7 +107,7 @@ namespace VerifiedXCore.Tests
 
             Assert.False(ok);
             Assert.NotEqual(DisabledMessage, message);
-            Assert.Contains("MaxPrivateTxDataSize", message);
+            Assert.Equal(PastTheGate, message);
         }
 
         [Theory]
@@ -150,7 +153,7 @@ namespace VerifiedXCore.Tests
 
             Assert.False(ok);
             Assert.NotEqual(DisabledMessage, message);
-            Assert.Contains("MaxPrivateTxDataSize", message);
+            Assert.Equal(PastTheGate, message);
         }
 
         [Fact]

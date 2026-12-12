@@ -147,10 +147,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A key ceremony as validators run it: a new key UID, a real key, and each participant's attestation.</summary>
-        private static (string KeyUid, string Address, NBitcoin.Script Script, string Proof) Ceremony(string rekeyOf, IEnumerable<V> participants, int threshold, string leader, string? uidOfVault = null)
+        private static (string KeyUid, string Address, NBitcoin.Script Script, string Proof) Ceremony(string rekeyOf, IEnumerable<V> participants, int threshold, string leader, string? uidOfVault = null,
+            long? dueOnOtherBranch = null)
         {
-            // The UID the chain fixes for the vault's next key (its due key's NextKeyHex, and a time).
+            // The UID the chain fixes for the vault's next key (its due key's NextKeyHex, and a time). On another branch the
+            // key may have fallen due at another block.
             var current = BtcAttestStore.ScriptRowForVault(uidOfVault ?? rekeyOf);
+            if (current != null && dueOnOtherBranch != null)
+                current = new VaultDepositScriptRow { SmartContractUID = current.SmartContractUID, Generation = current.Generation, RekeyDueSinceVfxHeight = dueOnOtherBranch.Value };
             var keyUid = current != null ? BtcVaultKeys.NewKeyUid(current) : FrostDkgAttestation.NewContractUid();
             var groupKey = Convert.ToHexString(new Key().PubKey.ToBytes()[1..]).ToLowerInvariant();
             var address = FrostDkgAttestation.DeriveTaprootAddress(groupKey, FrostDkgAttestation.ConsensusNetwork)!;

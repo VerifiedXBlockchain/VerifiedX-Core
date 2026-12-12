@@ -206,6 +206,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             request.BTCTxHash = null;
             VBTCWithdrawalRequest.Save(request, true);
             if (wasCompleted) VaultFigures.AddCompleted(row.SmartContractUID, -request.Amount, db);
+            VaultFigures.OnWithdrawalUnpaid(row, db); // its rate leaves the sweep rate's samples
             VBTCWithdrawalRequest.SaveCompletionRecord(request.TransactionHash, request.SmartContractUID, null, null);
             NoteOnLocalRecordReopened(request);
             SCLogUtility.Log($"Bitcoin rewind to block {bitcoinHeight}: vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} is no longer completed ({paidBy} was in a block Bitcoin dropped); it is pinned again.", "BtcWithdrawals.Unsettle()");
