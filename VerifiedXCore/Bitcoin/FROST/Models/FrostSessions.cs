@@ -85,6 +85,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 _resultAsks.TryRemove(new KeyValuePair<string, int>(key, 0));
         }
 
+        /// <summary>
+        /// The answer this validator gave for the finished session's result, and whether it names the key package's hash.
+        /// A finished session's result does not change, and making it signs twice with this validator's keys, so it is
+        /// made once and given again. Memory only.
+        /// </summary>
+        [Newtonsoft.Json.JsonIgnore]
+        internal (bool WithKeyPackageHash, string Answer)? ResultAnswer { get; set; }
+
         /// <summary>The one-time key each of this validator's shares was sealed with, by recipient identifier (revealed only to settle that recipient's signed report).</summary>
         [Newtonsoft.Json.JsonIgnore]
         public ConcurrentDictionary<string, string> SealEphemerals { get; set; } = new();

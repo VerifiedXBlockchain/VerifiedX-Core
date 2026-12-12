@@ -337,10 +337,11 @@ namespace VerifiedXCore.Tests
         {
             Globals.ValidatorAddress = peer;
             var timestamp = TimeUtil.GetTime();
+            var nonce = FrostKeyBackupService.NewRecoveryNonce();
             var request = JsonConvert.SerializeObject(new
             {
-                RequesterAddress = _me, PeerAddress = peer, Timestamp = timestamp,
-                Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, peer, timestamp), _key, _pub),
+                RequesterAddress = _me, PeerAddress = peer, Timestamp = timestamp, Nonce = nonce,
+                Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, peer, timestamp, nonce), _key, _pub),
             });
             using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
             using var answer = await server.CreateClient().PostAsync("/frost/backup/recover", new StringContent(request, Encoding.UTF8, "application/json"));

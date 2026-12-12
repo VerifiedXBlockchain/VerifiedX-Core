@@ -56,10 +56,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// What a validator signs to ask one peer for its key backups: the peer's address is in it, so the request is
         /// answered by that peer alone, and it has a prefix of its own and no dots, so it is no other message a node
-        /// verifies (a key ceremony's start is signed over "{session}.{leader}.{timestamp}").
+        /// verifies (a key ceremony's start is signed over "{session}.{leader}.{timestamp}"). With <paramref name="nonce"/>
+        /// (<see cref="NewRecoveryNonce"/>) the request is one a peer answers once: the message has a prefix of its own
+        /// then, so it is never the message of a request without one.
         /// </summary>
-        public static string BuildRecoverySignMessage(string requesterAddress, string peerAddress, long timestamp) =>
-            $"vfx-frost-backup-recover|{requesterAddress}|{peerAddress}|{timestamp}";
+        public static string BuildRecoverySignMessage(string requesterAddress, string peerAddress, long timestamp, string? nonce = null) =>
+            string.IsNullOrEmpty(nonce)
+                ? $"vfx-frost-backup-recover|{requesterAddress}|{peerAddress}|{timestamp}"
+                : $"vfx-frost-backup-recover-once|{requesterAddress}|{peerAddress}|{timestamp}|{nonce}";
+
+        /// <summary>A recovery request's nonce: 16 random bytes in lower-case hex (<see cref="FrostPeerKeyBackup.RecoveryNonceChars"/> characters).</summary>
+        public static string NewRecoveryNonce() => Convert.ToHexString(RandomNumberGenerator.GetBytes(FrostPeerKeyBackup.RecoveryNonceChars / 2)).ToLowerInvariant();
 
         #region Encryption / Decryption
 
@@ -887,18 +894,21 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// A recovery request signed now for one peer, which it names (<see cref="BuildRecoverySignMessage"/>); null when
-        /// this node cannot sign. A peer on a build before this one verifies the old message, and refuses it.
+        /// this node cannot sign. Each request carries a nonce of its own under the signature, so a peer answers it once
+        /// and two requests made in the same second are different requests. A peer on a build before this one verifies
+        /// the old message, and refuses it.
         /// </summary>
         private static string? SignedRecoveryRequest(string validatorAddress, string peerAddress)
         {
             var timestamp = TimeUtil.GetTime();
-            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(validatorAddress, BuildRecoverySignMessage(validatorAddress, peerAddress, timestamp));
+            var nonce = NewRecoveryNonce();
+            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(validatorAddress, BuildRecoverySignMessage(validatorAddress, peerAddress, timestamp, nonce));
             if (signature == "ERROR")
             {
                 ErrorLogUtility.LogError("Failed to sign recovery request", "FrostKeyBackupService.RecoverKeysFromPeers");
                 return null;
             }
-            return JsonConvert.SerializeObject(new { RequesterAddress = validatorAddress, PeerAddress = peerAddress, Timestamp = timestamp, Signature = signature });
+            return JsonConvert.SerializeObject(new { RequesterAddress = validatorAddress, PeerAddress = peerAddress, Timestamp = timestamp, Nonce = nonce, Signature = signature });
         }
 
         /// <summary>
