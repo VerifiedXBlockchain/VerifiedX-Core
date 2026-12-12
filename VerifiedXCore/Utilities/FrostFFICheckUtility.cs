@@ -401,6 +401,8 @@ namespace VerifiedXCore.Utilities
             var signingParticipants = new int[] { 0, 1 }; // indices
             var nonceCommitments = new string[signingParticipants.Length];
             var nonceSecrets = new byte[signingParticipants.Length][];
+            // Whichever way this check ends, the nonces it made are cleared: one not used for a signing included.
+            using var clearNonces = new ClearedAtTheEnd(nonceSecrets);
 
             try
             {
@@ -547,5 +549,17 @@ namespace VerifiedXCore.Utilities
         }
 
         #endregion
+
+        /// <summary>Clears every array of a set when the scope that made them ends.</summary>
+        private sealed class ClearedAtTheEnd : IDisposable
+        {
+            private readonly byte[]?[] _arrays;
+            public ClearedAtTheEnd(byte[]?[] arrays) => _arrays = arrays;
+            public void Dispose()
+            {
+                foreach (var array in _arrays)
+                    if (array != null) Array.Clear(array, 0, array.Length);
+            }
+        }
     }
 }
