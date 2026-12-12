@@ -27,6 +27,11 @@ namespace VerifiedXCore.Tests
         private readonly long _priorGate;
         private readonly string _reserve;
         private readonly string _normal;
+        // The senders' keys: VerifyTX judges a sender's signature before the rule.
+        private static PrivateKey _reserveKey = null!;
+        private static string _reservePub = null!;
+        private static PrivateKey _normalKey = null!;
+        private static string _normalPub = null!;
 
         public FundLoss10_ReserveTokenTransferTests()
         {
@@ -41,11 +46,13 @@ namespace VerifiedXCore.Tests
             // Not every key yields the xRBX prefix (the audit's own tests hit this); keep drawing until one does.
             do
             {
-                var k1 = new PrivateKey("secp256k1");
-                _reserve = ReserveAccount.GetHumanAddress("04" + Convert.ToHexString(k1.publicKey().toString()).ToLowerInvariant());
+                _reserveKey = new PrivateKey("secp256k1");
+                _reservePub = "04" + Convert.ToHexString(_reserveKey.publicKey().toString()).ToLowerInvariant();
+                _reserve = ReserveAccount.GetHumanAddress(_reservePub);
             } while (!_reserve.StartsWith("xRBX", StringComparison.Ordinal));
-            var k2 = new PrivateKey("secp256k1");
-            _normal = AccountData.GetHumanAddress("04" + Convert.ToHexString(k2.publicKey().toString()).ToLowerInvariant());
+            _normalKey = new PrivateKey("secp256k1");
+            _normalPub = "04" + Convert.ToHexString(_normalKey.publicKey().toString()).ToLowerInvariant();
+            _normal = AccountData.GetHumanAddress(_normalPub);
         }
 
         public void Dispose()
@@ -60,12 +67,16 @@ namespace VerifiedXCore.Tests
         private static Transaction Token(string from, string function, TransactionType type = TransactionType.FTKN_TX, bool arrayForm = false)
         {
             var body = new { Function = function, ContractUID = "token:1", FromAddress = from, ToAddress = "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH", Amount = 10M };
-            return new Transaction
+            var tx = new Transaction
             {
-                FromAddress = from, ToAddress = "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH", Amount = 0M, Fee = 0.00000100M, Nonce = 0,
-                Timestamp = TimeUtil.GetTime(), TransactionType = type, Hash = Guid.NewGuid().ToString("N"),
+                FromAddress = from, ToAddress = "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH", Amount = 0.0M, Fee = 0.00000100M, Nonce = 0,
+                Timestamp = TimeUtil.GetTime(), TransactionType = type,
                 Data = arrayForm ? JsonConvert.SerializeObject(new[] { body }) : JsonConvert.SerializeObject(body),
             };
+            tx.Build();
+            var reserve = from.StartsWith("xRBX", StringComparison.Ordinal);
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, reserve ? _reserveKey : _normalKey, reserve ? _reservePub : _normalPub);
+            return tx;
         }
 
         /// <summary>Re-audit (9 Oct 2026): the dispatchers run TokenTransfer() under every contract type and in the array Data form; so does the rule.</summary>

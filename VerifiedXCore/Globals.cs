@@ -1568,6 +1568,39 @@ namespace VerifiedXCore
         /// </summary>
         public static long DepthAtCreditHeight = long.MaxValue;
         public const long DepthAtCreditTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a re-key made on another branch for a key this vault has replaced is recorded on the conditions true when
+        /// that key fell due: its UID's first part no longer depends on the block it fell due (BtcVaultKeys.NextKeyHex), its participants
+        /// are judged as the validators stood then, the due time is not asked of it, and the cap counts only such keys holding coins;
+        /// and a sweep may take the coin of an exit part that can be raised no further.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ReplacedKeyCoinsHeight = long.MaxValue;
+        public const long ReplacedKeyCoinsTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the owner's spendable figure keeps back the Bitcoin fees of the vault's sweeps, fixed or still to be fixed
+        /// (BtcWithdrawals.SweepFeesAhead), so they fall on the owner and not on its holders; and an exit part paid to its own vault
+        /// has its fee booked, taken off the locks it gives back and off its burner's refund (VaultWithdrawalRow.OwnVaultFeeSats).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultFeesBookedHeight = long.MaxValue;
+        public const long VaultFeesBookedTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a reserve account's delayed vBTC send is called back at settlement when its vault, still its sender's,
+        /// is marked for a new owner or locked; and a watched vault is not transferred or put on sale while it holds more than
+        /// 10 BTC of deposits not yet buried as deep as their value asks (LedgerIntegrityRules.VaultChangesHandsWithMatureCoins).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultChangingHandsHeight = long.MaxValue;
+        public const long VaultChangingHandsTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a new sweep's fee rate is read from the last 64 paid withdrawals kept in state (VaultFigures.SweepRates),
+        /// as their median weighted by amount, between 10 and 100 sat/vB: no longer by reading every withdrawal of the last 1,000 blocks,
+        /// nor as the lower quartile of one sample per requester, which fresh addresses could move.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SweepRateRingHeight = long.MaxValue;
+        public const long SweepRateRingTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

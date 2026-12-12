@@ -97,7 +97,7 @@ namespace VerifiedXCore.Utilities
                         try
                         {
                             // Counted against its source when it was queued.
-                            await LogFile.AppendAsync(path + content.FileName, content.Text, source: null);
+                            await LogFile.AppendCountedAsync(path + content.FileName, content.Text);
                         }
                         catch (Exception ex)
                         {

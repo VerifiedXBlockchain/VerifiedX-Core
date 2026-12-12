@@ -1,6 +1,8 @@
 using System;
 using System.Threading.Tasks;
 using VerifiedXCore;
+using VerifiedXCore.Data;
+using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using Xunit;
@@ -18,44 +20,64 @@ namespace VerifiedXCore.Tests
         private const string Frozen = "RB3eeBH258arkuePCJf5NMVMSaUyhyy9g6";
         private readonly Block _priorLastBlock;
         private readonly long _priorGate;
+        private readonly long _priorPrivacyGate;
+        // A frozen address this test holds the key of: VerifyTX judges a sender's signature before the freeze.
+        private readonly PrivateKey _frozenKey = new PrivateKey("secp256k1");
+        private readonly string _frozenPub;
+        private readonly string _frozenWithKey;
 
         public FundLoss01b_AddressFreezeTests()
         {
             _priorLastBlock = Globals.LastBlock;
             _priorGate = Globals.AddressFreezeHeight;
+            _priorPrivacyGate = Globals.VbtcPrivacyDisableHeight;
             Globals.AddressFreezeHeight = Gate;
+            Globals.VbtcPrivacyDisableHeight = 0;
+            _frozenPub = "04" + Convert.ToHexString(_frozenKey.publicKey().toString()).ToLowerInvariant();
+            _frozenWithKey = AccountData.GetHumanAddress(_frozenPub);
+            Globals.FrozenAddresses.Add(_frozenWithKey);
         }
 
         public void Dispose()
         {
+            Globals.FrozenAddresses.Remove(_frozenWithKey);
             Globals.LastBlock = _priorLastBlock;
             Globals.AddressFreezeHeight = _priorGate;
+            Globals.VbtcPrivacyDisableHeight = _priorPrivacyGate;
         }
 
-        private static Transaction Send(string from, TransactionType type = TransactionType.TX) => new Transaction
+        /// <summary>A transaction from the frozen address this test holds the key of, signed by it.</summary>
+        private Transaction Send(TransactionType type = TransactionType.TX)
         {
-            TransactionType = type,
-            FromAddress = from,
-            ToAddress = "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH",
-            Amount = 1M,
-            Fee = 0.00000100M,
-            Nonce = 0,
-            Timestamp = Utilities.TimeUtil.GetTime(),
-            Hash = Guid.NewGuid().ToString("N"),
-        };
+            var tx = new Transaction
+            {
+                TransactionType = type,
+                FromAddress = _frozenWithKey,
+                ToAddress = "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH",
+                Amount = 1.0M,
+                Fee = 0.00000100M,
+                Nonce = 0,
+                Timestamp = Utilities.TimeUtil.GetTime(),
+            };
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, _frozenKey, _frozenPub);
+            return tx;
+        }
+
+        private const string PastTheFreeze = "vBTC privacy transactions are temporarily disabled.";
 
         /// <summary>
-        /// A shield whose oversized Data makes VerifyPrivateTX fail deterministically at its first check, which comes
-        /// AFTER the freeze rule: proves a transaction got past (or was stopped by) the freeze without touching any
-        /// database (same device as VbtcPrivacyDisableGateTests).
+        /// A vBTC shield while vBTC privacy is disabled is refused for that right AFTER the freeze rule: proves a
+        /// transaction got past (or was stopped by) the freeze without touching any database. A private transaction
+        /// carries no sender's signature for VerifyTX to judge before the freeze.
         /// </summary>
         private static Transaction DbFreeProbe(string from) => new Transaction
         {
-            TransactionType = TransactionType.VFX_SHIELD,
+            TransactionType = TransactionType.VBTC_V2_SHIELD,
             FromAddress = from,
             ToAddress = "Shielded_Pool",
             Hash = Guid.NewGuid().ToString("N"),
-            Data = new string('A', Globals.MaxPrivateTxDataSize + 1),
+            Data = new string('A', 16),
         };
 
         [Fact]
@@ -72,9 +94,9 @@ namespace VerifiedXCore.Tests
         public async Task FrozenSender_IsRefusedAtGate_WhateverTheType(TransactionType type)
         {
             Globals.LastBlock = new Block { Height = Gate - 1 }; // next block = Gate
-            var (ok, msg) = await TransactionValidatorService.VerifyTX(Send(Frozen, type));
+            var (ok, msg) = await TransactionValidatorService.VerifyTX(Send(type));
             Assert.False(ok);
-            Assert.Equal($"Transactions from {Frozen} are frozen.", msg);
+            Assert.Equal($"Transactions from {_frozenWithKey} are frozen.", msg);
         }
 
         [Fact]
@@ -84,7 +106,7 @@ namespace VerifiedXCore.Tests
             var (ok, msg) = await TransactionValidatorService.VerifyTX(DbFreeProbe(Frozen));
             Assert.False(ok);
             Assert.DoesNotContain("frozen", msg);
-            Assert.Contains("MaxPrivateTxDataSize", msg); // got past the freeze, stopped by the probe's own defect
+            Assert.Equal(PastTheFreeze, msg); // got past the freeze
         }
 
         [Fact]
@@ -93,7 +115,7 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = new Block { Height = Gate + 5000 };
             var (_, historical) = await TransactionValidatorService.VerifyTX(DbFreeProbe(Frozen), blockDownloads: true, blockVerify: true, blockHeight: Gate - 1);
             Assert.DoesNotContain("frozen", historical);
-            Assert.Contains("MaxPrivateTxDataSize", historical);
+            Assert.Equal(PastTheFreeze, historical); // got past the freeze
 
             Globals.LastBlock = new Block { Height = 10 };
             var (ok, atGate) = await TransactionValidatorService.VerifyTX(DbFreeProbe(Frozen), blockVerify: true, blockHeight: Gate);
@@ -107,7 +129,7 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = new Block { Height = Gate + 1 };
             var (_, msg) = await TransactionValidatorService.VerifyTX(DbFreeProbe("RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH"));
             Assert.DoesNotContain("frozen", msg);
-            Assert.Contains("MaxPrivateTxDataSize", msg);
+            Assert.Equal(PastTheFreeze, msg); // got past the freeze
         }
 
         [Fact]
