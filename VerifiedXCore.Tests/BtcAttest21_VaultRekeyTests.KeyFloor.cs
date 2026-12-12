@@ -233,5 +233,80 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.BridgeVaultKeyFloorHeight = prior; }
         }
+        /// <summary>
+        /// From RekeyFloorStepHeight a key due for three days is re-keyed with 80% of the eligible validators, not a
+        /// creation's 90%: with five eligible, four suffice once the key has been due that long, and three never do. Without
+        /// the height, or before the three days, all five are needed, so a tenth of the validators that stay out of every
+        /// ceremony stopped the re-key for good.
+        /// </summary>
+        [Fact]
+        public async Task FromTheStepHeight_AKeyDueForThreeDays_IsReKeyedWith80PercentOfTheEligible()
+        {
+            var (priorFloor, priorStep) = (Globals.BridgeVaultKeyFloorHeight, Globals.RekeyFloorStepHeight);
+            try
+            {
+                // A fifth validator, registered and funded as the four are, so that the eligible count tells 80% from 90%.
+                var fifth = NewKey();
+                AccountData.GetAccounts().InsertSafe(new Account { Address = fifth.Address, PublicKey = fifth.Pub, PrivateKey = "0" + fifth.Key.secret.ToString("x") });
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = 20, Hash = $"h20-{Guid.NewGuid():N}",
+                    Transactions = new List<VfxTx> { Lifecycle(fifth, TransactionType.VBTC_V2_VALIDATOR_REGISTER, 20) } });
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = fifth.Address, Balance = 5_000M, Nonce = 0 });
+                var five = Signers.Append(fifth).ToList();
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+
+                // A key of five holders that signs with three, below the re-key count of four: due from the floor.
+                var key = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                key.Holders = Signers.Select(s => s.Address).Append(NewKey().Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                key.MinSigners = 3;
+                BtcAttestStore.SaveScript(key);
+                Globals.BridgeVaultKeyFloorHeight = Tip + 1;
+                await ToNextEpoch(five);
+                var dueSince = BtcAttestStore.ScriptRowForVault(vault.Uid)!.RekeyDueSinceVfxHeight;
+                Assert.Equal(Tip, dueSince);
+                VfxTx Rekey(IEnumerable<V> participants) =>
+                    RekeyTx(vault.Uid, Ceremony(vault.Uid, participants, FrostDkgAttestation.RekeyThreshold(participants.Count()), Signers[0].Address).Proof);
+
+                // Three days on, without the height: all five are still needed.
+                await Apply(dueSince + FrostDkgAttestation.RekeyStepAfterBlocks);
+                await ToNextEpoch(five);
+                Assert.Equal(dueSince, BtcAttestStore.ScriptRowForVault(vault.Uid)!.RekeyDueSinceVfxHeight);
+                await Refused(Rekey(Signers), "at least 5 of the 5 eligible validators are required");
+
+                // From the height: four of the five, and never three.
+                Globals.RekeyFloorStepHeight = Tip + 1;
+                Assert.True(FrostDkgAttestation.RekeyStepsDown(Tip + 1, dueSince));
+                await Refused(Rekey(Signers.Take(3)), "at least 4 of the 5 eligible validators are required");
+                var rekey = Rekey(Signers);
+                var (ok, why) = await Verify(rekey, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, rekey);
+                var current = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                Assert.Equal(1, current.Generation);
+                Assert.Equal(4, current.Holders.Count);
+            }
+            finally { (Globals.BridgeVaultKeyFloorHeight, Globals.RekeyFloorStepHeight) = (priorFloor, priorStep); }
+        }
+
+        /// <summary>The step: only from the height, only once the key has been due for three days, and to 80% (never lower).</summary>
+        [Fact]
+        public void TheReKeyStep_StartsAfterThreeDaysDue_FromItsHeight_AndStopsAt80Percent()
+        {
+            var prior = Globals.RekeyFloorStepHeight;
+            try
+            {
+                Globals.RekeyFloorStepHeight = 1_000;
+                Assert.True(FrostDkgAttestation.RekeyStepsDown(1_000 + 21_600, 1_000));
+                Assert.False(FrostDkgAttestation.RekeyStepsDown(1_000 + 21_599, 1_000));
+                Assert.False(FrostDkgAttestation.RekeyStepsDown(50_000, 0));                          // not due
+                Assert.False(FrostDkgAttestation.RekeyStepsDown(999, 1));                             // before the height
+                Assert.Equal(0.8, FrostDkgAttestation.RekeyParticipation(30_000, 1_000));
+                Assert.Equal((4, 5, 9, 10, 80), (FrostDkgAttestation.SteppedRekeyParticipants(5), FrostDkgAttestation.PairParticipants(5),
+                    FrostDkgAttestation.SteppedRekeyParticipants(11), FrostDkgAttestation.PairParticipants(11), FrostDkgAttestation.SteppedRekeyParticipants(100)));
+                Assert.Equal(3, FrostDkgAttestation.SteppedRekeyParticipants(2));                     // at least three
+            }
+            finally { Globals.RekeyFloorStepHeight = prior; }
+        }
+
     }
 }

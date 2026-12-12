@@ -148,7 +148,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vault == null) return (false, "the vault is not in state");
             var all = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetPublicValidators(), tip + 1);
             var reachable = await FrostMPCService.ProbeValidatorReachability(all);
-            var share = FrostDkgAttestation.RekeyParticipation(tip + 1);
+            var steppedDown = FrostDkgAttestation.RekeyStepsDown(tip + 1, key.RekeyDueSinceVfxHeight);
+            var share = FrostDkgAttestation.RekeyParticipation(tip + 1, key.RekeyDueSinceVfxHeight);
             var shortfall = FrostDkgAttestation.PreCeremonyShortfall(reachable.Count, false, all.Count, share);
             if (shortfall != null) return (false, shortfall);
 
@@ -159,7 +160,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 rekeyOf: vaultUid, newContractUid: () => BtcVaultKeys.NewKeyUid(key, me));
             var result = run.Result;
             if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");
-            var resultError = FrostDkgAttestation.CeremonyResultError(run.ContractUID!, result.GroupPublicKey, result.TaprootAddress, result.DKGProof, result.ParticipantAddresses, false, me, rekeyOf: vaultUid);
+            var resultError = FrostDkgAttestation.CeremonyResultError(run.ContractUID!, result.GroupPublicKey, result.TaprootAddress, result.DKGProof, result.ParticipantAddresses, false, me, rekeyOf: vaultUid,
+                rekeySteppedDown: steppedDown);
             if (resultError != null) return (false, resultError);
 
             var rekey = new BtcRekey { ContractUID = vaultUid, DKGProof = result.DKGProof ?? "" };

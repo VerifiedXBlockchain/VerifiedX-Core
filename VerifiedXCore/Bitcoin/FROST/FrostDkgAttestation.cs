@@ -277,7 +277,28 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// creation's 90% once the key floor is active, so a key moved by re-key is not weaker than one made new (at 67% of
         /// 100 validators a re-keyed key signed with 45, a new one with 61); 67% before.
         /// </summary>
-        public static double RekeyParticipation(long height) => KeyFloorActive(height) || PairActive(height) ? PublicParticipationShare : RekeyParticipationShare;
+        public static double RekeyParticipation(long height, long dueSince = 0) =>
+            RekeyStepsDown(height, dueSince) ? SteppedRekeyParticipationPercent / 100.0
+            : KeyFloorActive(height) || PairActive(height) ? PublicParticipationShare : RekeyParticipationShare;
+
+        /// <summary>The share of the eligible validators a re-key needs once its key has been due long enough (<see cref="RekeyStepsDown"/>).</summary>
+        public const int SteppedRekeyParticipationPercent = 80;
+
+        /// <summary>How long a key is due before its re-key needs only <see cref="SteppedRekeyParticipationPercent"/>: three days.</summary>
+        public const long RekeyStepAfterBlocks = 21_600;
+
+        /// <summary>
+        /// Whether a re-key judged at <paramref name="height"/>, of a key due since <paramref name="dueSince"/>, needs only
+        /// <see cref="SteppedRekeyParticipationPercent"/> of the eligible validators (from Globals.RekeyFloorStepHeight, once the key has
+        /// been due for <see cref="RekeyStepAfterBlocks"/>). A creation's 90% let a tenth of the validators that stay out of every
+        /// ceremony stop every re-key for good; after the step it takes more than a fifth. The new key still signs with 55% of
+        /// its holders.
+        /// </summary>
+        public static bool RekeyStepsDown(long height, long dueSince) =>
+            height >= Globals.RekeyFloorStepHeight && dueSince > 0 && height - dueSince >= RekeyStepAfterBlocks;
+
+        /// <summary>Participants a re-key needs after the step: 80% of the eligible validators rounded up, in integers, and at least three.</summary>
+        public static int SteppedRekeyParticipants(int eligible) => Math.Max(MinParticipants, (eligible * SteppedRekeyParticipationPercent + 99) / 100);
 
         /// <summary>
         /// The percentage a wallet asks a new vault's key ceremony for when its contract would enter the block at
@@ -494,7 +515,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// After a ceremony, before its deposit address is recorded or shown: null when the contract it produced would pass
         /// the consensus check at the tip (same rule, same validator set), else the reason.
         /// </summary>
-        public static string? CeremonyResultError(string contractUid, string? groupPublicKey, string? taprootAddress, string? dkgProof, List<string>? participants, bool isS3C, string owner, string? rekeyOf = null)
+        public static string? CeremonyResultError(string contractUid, string? groupPublicKey, string? taprootAddress, string? dkgProof, List<string>? participants, bool isS3C, string owner, string? rekeyOf = null,
+            bool rekeySteppedDown = false)
         {
             if (!RequiredForNextBlock && rekeyOf == null) return null;
             var feature = new TokenizationV2Feature
@@ -505,7 +527,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             return Validate(feature, contractUid, owner, EligibleAtTip, rekeyOf,
                 requireKeyPackageHash: rekeyOf != null || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
                 requireKeyPossession: isS3C && rekeyOf == null && (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight,
-                pair: PairActive((Globals.LastBlock?.Height ?? -1) + 1), judgedAt: (Globals.LastBlock?.Height ?? -1) + 1);
+                pair: PairActive((Globals.LastBlock?.Height ?? -1) + 1), judgedAt: (Globals.LastBlock?.Height ?? -1) + 1, rekeySteppedDown: rekeySteppedDown);
         }
 
         /// <summary>
@@ -545,7 +567,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// while key ceremonies are stopped (ValidatorSeats.CeremoniesStoppedAt).</param>
         public static string? Validate(TokenizationV2Feature? feature, string contractUid, string owner, Func<List<VBTCValidator>> activeAtPreviousBlock, string? rekeyOf = null, bool requireKeyPackageHash = false,
             bool requireKeyPossession = false, double? rekeyParticipationShare = null, bool pair = false, long? judgedAt = null,
-            IReadOnlyCollection<string>? eligibleAsSaved = null)
+            IReadOnlyCollection<string>? eligibleAsSaved = null, bool rekeySteppedDown = false)
         {
             if (feature == null) return "vBTC V2 contract has no TokenizationV2 data.";
             var groupKey = feature.FrostGroupPublicKey ?? "";
@@ -605,7 +627,8 @@ namespace VerifiedXCore.Bitcoin.FROST
 
             // Participation: a public ceremony includes nearly every eligible validator; an S3C ceremony is its own pool.
             var share = rekeyOf != null ? rekeyParticipationShare ?? RekeyParticipationShare : PublicParticipationShare;
-            var needed = pair ? PairParticipants(eligible.Count) : RequiredParticipants(eligible.Count, share);
+            var needed = rekeyOf != null && rekeySteppedDown ? SteppedRekeyParticipants(eligible.Count)
+                : pair ? PairParticipants(eligible.Count) : RequiredParticipants(eligible.Count, share);
             if (!feature.IsS3C && n < needed)
                 return $"vBTC V2 contract key ceremony had {n} participants; at least {needed} of the {eligible.Count} eligible validators are required.";
 
