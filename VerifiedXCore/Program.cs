@@ -1193,8 +1193,15 @@ namespace VerifiedXCore
             {
                 try
                 {
-                    while (!Globals.Nodes.Any())
-                        await Task.Delay(20);
+                    // With no peer there is no height to compare, but the stall watchdog still runs. This used to wait here
+                    // for a peer, so a node that lost its last one stopped every check below and went silent.
+                    if (!Globals.Nodes.Any())
+                    {
+                        await ChainProgressWatchdog.NoPeersTickAsync(ChainProgressWatchdog.NoP2PPeers, "Program.BlockHeightCheck", "P2P");
+                        await Task.Delay(1000);
+                        continue;
+                    }
+                    ChainProgressWatchdog.PeersSeen(ChainProgressWatchdog.NoP2PPeers);
 
                     await P2PClient.UpdateNodeHeights();
 
