@@ -916,7 +916,24 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Runs a consensus round using lowest-hash-wins tiebreaking.
         /// </summary>
+        /// <summary>The burns whose round is running on this node: the stuck-exit lane runs beside the sweep and leaves them alone.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _activeRounds = new(StringComparer.Ordinal);
+
+        /// <summary>Whether a round for the burn is running here (started and not yet returned, waiting for its turn to execute included).</summary>
+        internal static bool RoundRunning(string baseBurnTxHash) => _activeRounds.ContainsKey(baseBurnTxHash);
+
+        /// <summary>
+        /// A burn's round, at most one at a time on this node. A round can wait long for its turn to execute (ExecutionGate),
+        /// and the stuck-exit lane, which runs beside the sweep (ConsensusTick), must not reset its record and start another.
+        /// </summary>
         private static async Task RunConsensusRound(string baseBurnTxHash)
+        {
+            if (!_activeRounds.TryAdd(baseBurnTxHash, 0)) return;
+            try { await RunConsensusRoundOnce(baseBurnTxHash); }
+            finally { _activeRounds.TryRemove(baseBurnTxHash, out _); }
+        }
+
+        private static async Task RunConsensusRoundOnce(string baseBurnTxHash)
         {
             if (!_processedBurns.TryGetValue(baseBurnTxHash, out var record))
                 return;
@@ -2201,7 +2218,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal static async Task RetryUnminedPoolUnlocks(long currentBlock)
         {
-            foreach (var record in _processedBurns.Values.Where(r => UnlockToRemake(r, currentBlock, stillPooled: InThisMempool) != null).ToList())
+            foreach (var record in _processedBurns.Values.Where(r => !RoundRunning(r.BaseBurnTxHash) && UnlockToRemake(r, currentBlock, stillPooled: InThisMempool) != null).ToList())
             {
                 if (UnlockToRemake(record, currentBlock, VBTCBridgeConsumedBurn.IsBurnUsedAnywhere, InThisMempool) == false) { record.CompletionBroadcastAtBlock = 0; record.RedemptionSeenAtBlock = currentBlock; continue; } // mined
                 LogUtility.Log($"[BurnExitConsensus] Pool unlock {record.CompletionVfxTxHash} for burn {record.BaseBurnTxHash} was not mined ({currentBlock - record.CompletionBroadcastAtBlock} blocks, still in the mempool: {InThisMempool(record.CompletionVfxTxHash)}); made again.", "BurnExitConsensusService.RetryUnminedPoolUnlocks()");
@@ -2236,7 +2253,9 @@ namespace VerifiedXCore.Bitcoin.Services
                              r.Status == BurnExitStatus.ConsensusReached ||
                              r.Status == BurnExitStatus.VfxTxCreated ||
                              r.Status == BurnExitStatus.FrostInProgress) &&
-                            currentBlock - Math.Max(r.DetectedAtBlock, r.StateSinceBlock) > STUCK_EXIT_BLOCK_THRESHOLD)
+                            currentBlock - Math.Max(r.DetectedAtBlock, r.StateSinceBlock) > STUCK_EXIT_BLOCK_THRESHOLD
+                            // A round still running here (waiting for its turn to execute) is not stuck: it is left to finish.
+                            && !RoundRunning(r.BaseBurnTxHash))
                 .ToList();
 
             foreach (var stuck in stuckExits)

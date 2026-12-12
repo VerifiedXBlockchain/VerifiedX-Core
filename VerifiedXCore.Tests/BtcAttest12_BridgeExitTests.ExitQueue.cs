@@ -56,12 +56,13 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, stuckRuns);                                                  // one lane turn at a time
 
             release.SetResult();
-            for (var i = 0; i < 50 && stuckRuns < 2; i++)
-            {
-                await Task.Delay(20);
-                await BurnExitConsensusService.ConsensusTick(stuck, pending);
-            }
+            for (var i = 0; i < 100 && !LaneIdle(); i++) await Task.Delay(10);        // the first turn has ended
+            await BurnExitConsensusService.ConsensusTick(stuck, pending);
+            for (var i = 0; i < 100 && stuckRuns < 2; i++) await Task.Delay(10);
             Assert.Equal(2, stuckRuns);                                                  // the next turn once it ended
+
+            static bool LaneIdle() => typeof(BurnExitConsensusService).GetField("_stuckExitLane", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .GetValue(null) is not Task lane || lane.IsCompleted;
         }
     }
 }
