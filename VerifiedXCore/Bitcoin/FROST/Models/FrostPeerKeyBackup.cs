@@ -357,6 +357,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             nonce != null && nonce.Length == RecoveryNonceChars && nonce.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
         /// <summary>
+        /// What a request without a nonce is remembered by: its timestamp, the only thing that differs between two such
+        /// requests of one requester to this peer. Never the text of a nonce.
+        /// </summary>
+        public static string NoNonceRequest(long timestamp) => "at:" + timestamp;
+
+        /// <summary>
         /// Requests of one requester remembered at once. A recovery asks a peer a few times in the minutes a request stays
         /// valid; a requester that has this many remembered is refused until some have expired.
         /// </summary>
@@ -369,7 +375,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static readonly Dictionary<string, Dictionary<string, long>> SeenRecoveryRequests = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// Records a recovery request whose signature, over its nonce, has been checked. A request is answered once: the
+        /// Records a recovery request whose signature has been checked, under its nonce or <see cref="NoNonceRequest"/>. A request is answered once: the
         /// same one sent again, by its requester or by anyone it passed, is <see cref="RecoveryRequestNote.SeenBefore"/>
         /// for as long as its timestamp is accepted, and is refused before it takes a place or counts as one of the
         /// requester's answers. Only signed requests are recorded, each requester's up to

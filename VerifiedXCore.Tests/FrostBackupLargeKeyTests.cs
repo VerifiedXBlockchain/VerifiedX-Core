@@ -251,10 +251,11 @@ namespace VerifiedXCore.Tests
                 }
 
                 var timestamp = TimeUtil.GetTime();
+                var nonce = FrostKeyBackupService.NewRecoveryNonce();
                 var request = JsonConvert.SerializeObject(new
                 {
-                    RequesterAddress = _me, PeerAddress = Peer, Timestamp = timestamp,
-                    Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, Peer, timestamp), _key, _pub),
+                    RequesterAddress = _me, PeerAddress = Peer, Timestamp = timestamp, Nonce = nonce,
+                    Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, Peer, timestamp, nonce), _key, _pub),
                 });
                 using var answer = await _peer.CreateClient().PostAsync("/frost/backup/recover", new StringContent(request, Encoding.UTF8, "application/json"));
                 Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
@@ -271,10 +272,11 @@ namespace VerifiedXCore.Tests
         private string SignedRecovery()
         {
             var timestamp = TimeUtil.GetTime();
+            var nonce = FrostKeyBackupService.NewRecoveryNonce();
             return JsonConvert.SerializeObject(new
             {
-                RequesterAddress = _me, PeerAddress = Peer, Timestamp = timestamp,
-                Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, Peer, timestamp), _key, _pub),
+                RequesterAddress = _me, PeerAddress = Peer, Timestamp = timestamp, Nonce = nonce,
+                Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, Peer, timestamp, nonce), _key, _pub),
             });
         }
 

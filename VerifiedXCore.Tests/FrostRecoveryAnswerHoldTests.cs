@@ -101,9 +101,10 @@ namespace VerifiedXCore.Tests
                 }));
         }
 
-        private string SignedRecovery()
+        /// <summary>A request as a requester on the build before nonces signs it.</summary>
+        private string SignedWithoutNonce(long? at = null)
         {
-            var timestamp = TimeUtil.GetTime();
+            var timestamp = at ?? TimeUtil.GetTime();
             return JsonConvert.SerializeObject(new
             {
                 RequesterAddress = _me, PeerAddress = Peer, Timestamp = timestamp,
@@ -180,16 +181,55 @@ namespace VerifiedXCore.Tests
             KeepBackups(1);
             using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
             var client = server.CreateClient();
+            var answers = FrostPeerKeyBackup.AnswersInProgress;
+            var before = answers.Held;
+            var now = TimeUtil.GetTime();
 
-            var older = await Post(client, SignedRecovery());
+            var request = SignedWithoutNonce(now - 2);
+            var older = await Post(client, request);
             Assert.Equal(HttpStatusCode.OK, older.Status);
             Assert.Contains("vault-held:0", older.Body);
-            Assert.Equal(0, FrostPeerKeyBackup.RecoveryRequestsRemembered(_me));
+
+            // The same request again, more often than the requester may be answered in a window: each refused, with no
+            // backup, no place and none of the requester's answers used.
+            for (var i = 0; i < 3 * FrostPeerKeyBackup.RecoveryAnswersPerRequesterAWindow; i++)
+            {
+                var copy = await Post(client, request);
+                Assert.Equal(HttpStatusCode.Conflict, copy.Status);
+                Assert.DoesNotContain("vault-held", copy.Body);
+            }
+            Assert.Equal(before, answers.Held);
+            Assert.Equal(1, FrostPeerKeyBackup.RecoveryRequestsRemembered(_me));
+
+            // Its own later requests, signed a second or more apart as its rounds are, are answered: as many as its
+            // window still holds.
+            for (var i = 1; i < FrostPeerKeyBackup.RecoveryAnswersPerRequesterAWindow; i++)
+                Assert.Equal(HttpStatusCode.OK, (await Post(client, SignedWithoutNonce(now - 2 + i))).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await Post(client, SignedWithoutNonce(now + 30))).Status);
 
             // A request signed with a nonce is not one without it: its signature does not hold when the nonce is left out.
             var stripped = Newtonsoft.Json.Linq.JObject.Parse(SignedOnce());
             stripped.Remove("Nonce");
             Assert.Equal(HttpStatusCode.Forbidden, (await Post(client, stripped.ToString())).Status);
+        }
+
+        [Fact]
+        public async Task A_request_without_a_nonce_is_remembered_only_when_it_is_the_requesters_own()
+        {
+            KeepBackups(1);
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            var at = TimeUtil.GetTime();
+
+            var unsigned = Newtonsoft.Json.Linq.JObject.Parse(SignedWithoutNonce(at));
+            unsigned["Signature"] = "not-a-signature";
+            Assert.Equal(HttpStatusCode.Forbidden, (await Post(client, unsigned.ToString())).Status);
+            Assert.Equal(0, FrostPeerKeyBackup.RecoveryRequestsRemembered());
+
+            // The requester's own request of that second is answered: nothing above took its place. One with a nonce,
+            // signed in the same second, is another request.
+            Assert.Equal(HttpStatusCode.OK, (await Post(client, SignedWithoutNonce(at))).Status);
+            Assert.Equal(HttpStatusCode.OK, (await Post(client, SignedOnce(at))).Status);
         }
 
         [Fact]
@@ -253,7 +293,7 @@ namespace VerifiedXCore.Tests
         /// <summary>Sends a signed recovery request on a new connection that takes in little at a time, and reads nothing of the answer.</summary>
         private async Task<TcpClient> AskWithoutReadingAsync(int port)
         {
-            var body = SignedRecovery();
+            var body = SignedOnce();
             var client = new TcpClient { ReceiveBufferSize = 8 * 1024 };
             await client.ConnectAsync(IPAddress.Loopback, port);
             await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
@@ -333,7 +373,7 @@ namespace VerifiedXCore.Tests
             {
                 // As the owner's node reads a peer's answer, at once.
                 using (var http = new HttpClient())
-                using (var answer = await http.PostAsync($"http://127.0.0.1:{port}/frost/backup/recover", new StringContent(SignedRecovery(), Encoding.UTF8, "application/json")))
+                using (var answer = await http.PostAsync($"http://127.0.0.1:{port}/frost/backup/recover", new StringContent(SignedOnce(), Encoding.UTF8, "application/json")))
                 {
                     Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
                     var read = await FrostKeyBackupService.ReadRecoveryAnswerAsync(await answer.Content.ReadAsStreamAsync(), namesAContract: _ => true);
@@ -375,7 +415,7 @@ namespace VerifiedXCore.Tests
             var client = server.CreateClient();
             async Task<HttpStatusCode> Ask()
             {
-                using var answer = await client.PostAsync("/frost/backup/recover", new StringContent(SignedRecovery(), Encoding.UTF8, "application/json"));
+                using var answer = await client.PostAsync("/frost/backup/recover", new StringContent(SignedOnce(), Encoding.UTF8, "application/json"));
                 var text = await answer.Content.ReadAsStringAsync();
                 if (answer.StatusCode == HttpStatusCode.OK) Assert.Contains("vault-held:0", text);
                 return answer.StatusCode;

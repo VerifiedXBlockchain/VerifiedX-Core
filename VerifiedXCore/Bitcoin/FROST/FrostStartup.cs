@@ -3711,12 +3711,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            // A request with a nonce is answered once. Its signature covers the nonce and has just been
-                            // checked, so only the requester's own requests are remembered; the same one sent again is
-                            // refused here, before it takes a place or counts as one of the requester's answers.
-                            if (!string.IsNullOrEmpty(nonce))
+                            // A request is answered once. Its signature has just been checked, so only the requester's own
+                            // requests are remembered; the same one sent again is refused here, before it takes a place or
+                            // counts as one of the requester's answers. A request is known by its nonce, which its signature
+                            // covers; one without a nonce (a requester on an earlier build) by its timestamp, which is all
+                            // that tells two of its requests to this peer apart.
                             {
-                                var noted = FrostPeerKeyBackup.NoteRecoveryRequest(requesterAddress, nonce, timestamp, now);
+                                var noted = FrostPeerKeyBackup.NoteRecoveryRequest(requesterAddress, string.IsNullOrEmpty(nonce) ? FrostPeerKeyBackup.NoNonceRequest(timestamp) : nonce, timestamp, now);
                                 if (noted != FrostPeerKeyBackup.RecoveryRequestNote.New)
                                 {
                                     var again = noted == FrostPeerKeyBackup.RecoveryRequestNote.SeenBefore;
