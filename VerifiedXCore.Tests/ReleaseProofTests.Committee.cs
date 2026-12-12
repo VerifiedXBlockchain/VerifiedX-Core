@@ -152,6 +152,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A certificate another caster passed on is kept as received. One longer than a probe carries, with entries that
+        /// are empty or name nobody among its padding, goes in the probe with only the entries that count: the caster
+        /// that holds it goes on probing, and its seat check reads the certificate too.
+        /// </summary>
+        [Fact]
+        public async Task AProbeOfAPaddedCertificateWithEntriesThatNameNobody_CarriesTheEntriesThatCount()
+        {
+            await StartTheChain(5);
+            var (_, z) = ReSigned(Proof.Valid);
+            var counted = z.ConsensusCertificate!.Attestations.Select(a => a.CasterAddress).ToList();
+            var padding = Enumerable.Range(0, 18).Select(_ => Entry(NewKey(), Says(z))).ToList();
+            padding[3] = null!;
+            padding[7] = new CasterAttestation { CasterAddress = null!, Signature = "sig" };
+            z.ConsensusCertificate.Attestations = padding.Concat(z.ConsensusCertificate.Attestations).ToList();
+            Assert.True(z.ConsensusCertificate.Attestations.Count > 16);
+
+            var probe = VreeService.ProbeCertificate(z)!;
+
+            Assert.Equal(Quorum, probe.Attestations.Count);
+            Assert.All(probe.Attestations, a => Assert.Contains(a.CasterAddress, counted));
+            var header = Header(z);
+            header.ConsensusCertificate = probe;
+            Assert.True(ConsensusCertificateVerifier.HasValidProbeCertificate(header));
+
+            // The seat check reads the stored certificate as received: an entry that is empty is nobody's.
+            var (active, detail) = CasterSeatService.ChainAbsence(_members[0].Address, z.Height, _ => z, 0, 60);
+            Assert.True(active, detail);
+        }
+
+        /// <summary>
         /// The witnesses an entry carries are not signed, so whoever holds a re-signer's text can hand it in first with a proof
         /// that proves nothing. Where the block is in hand, the copy with a proof that passes replaces it, and is what the
         /// store serves; a later copy that does not pass changes nothing. Without the block, or below ReleaseProofHeight
