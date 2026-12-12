@@ -254,6 +254,9 @@ namespace VerifiedXCore.Tests
             small.BtcDestination = "bc1qdest";
             var payable = Due("0x" + new string('2', 64), "0xBurner", 1, min / 100_000_000M, btc);
             payable.BtcDestination = "bc1qdest";
+            // No store holds the burns (a store an earlier test closed is not "none": it is a fault, and throws).
+            var store = VerifiedXCore.Data.DbContext.DB_VBTCWithdrawalRequests;
+            VerifiedXCore.Data.DbContext.DB_VBTCWithdrawalRequests = null;
             try
             {
                 Globals.BridgeBurnRefundHeight = 500;
@@ -288,7 +291,7 @@ namespace VerifiedXCore.Tests
                 Globals.BridgeBurnRefundHeight = long.MaxValue;
                 Assert.Null(BurnExitConsensusService.UnlockToRemake(small, 600, burnUsed: _ => false));
             }
-            finally { Globals.BridgeBurnRefundHeight = prior; }
+            finally { Globals.BridgeBurnRefundHeight = prior; VerifiedXCore.Data.DbContext.DB_VBTCWithdrawalRequests = store; }
         }
 
         /// <summary>
