@@ -126,6 +126,7 @@ namespace VerifiedXCore.Tests
         {
             SmartContractUID = contract, ValidatorAddress = _me, KeyPackage = "share-of-" + contract, PubkeyPackage = "pkp-" + contract,
             GroupPublicKey = GroupKey, ParticipantOrderJson = holders.Length == 0 ? "" : JsonConvert.SerializeObject(holders),
+            CreatedTimestamp = TimeUtil.GetTime(), // as a ceremony's end and a restore both write it
         };
 
         /// <summary>The vault is on chain, with the validators its key ceremony took.</summary>
@@ -309,6 +310,132 @@ namespace VerifiedXCore.Tests
                 FrostKeyBackupService.ResetAwaitingVaultForTests();
             }
         }
+
+        // ---- the look for vaults come on chain: what it reads and follows ----
+
+        /// <summary>A key record written as a ceremony's end writes it, without the send that follows the save.</summary>
+        private static long Filed(string uid, long created)
+        {
+            var records = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            return records.Insert(new FrostValidatorKeyStore { SmartContractUID = uid, ValidatorAddress = "xMe", KeyPackage = "share-of-" + uid, GroupPublicKey = GroupKey, CreatedTimestamp = created }).AsInt64;
+        }
+
+        private async Task FollowingShares(Func<Task> test)
+        {
+            var priorFrost = Globals.IsFrostValidator;
+            Globals.IsFrostValidator = true;
+            FrostKeyBackupService.ResetAwaitingVaultForTests();
+            try { await test(); }
+            finally
+            {
+                Globals.IsFrostValidator = priorFrost;
+                FrostKeyBackupService.ResetAwaitingVaultForTests();
+            }
+        }
+
+        [Fact]
+        public Task A_look_follows_the_shares_of_the_last_days_ceremonies_however_many_older_ones_are_held() => FollowingShares(async () =>
+        {
+            var now = TimeUtil.GetTime();
+            // Ceremonies of earlier days whose vaults were never minted: their records stay for good.
+            for (var i = 0; i < 40; i++) Filed($"never-minted:{i}", now - FrostKeyBackupService.AwaitVaultSeconds - 3600 - i);
+            Filed("made-an-hour-ago:1", now - 3600);
+
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync(now));
+            Assert.Equal(1, FrostKeyBackupService.AwaitingVaultCount);
+
+            // More of them change nothing for the next look, which reads only what was added.
+            for (var i = 40; i < 60; i++) Filed($"never-minted:{i}", now - FrostKeyBackupService.AwaitVaultSeconds - 3600 - i);
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync(now + 120));
+            Assert.Equal(1, FrostKeyBackupService.AwaitingVaultCount);
+        });
+
+        [Fact]
+        public Task A_look_reads_only_the_records_added_since_the_look_before() => FollowingShares(async () =>
+        {
+            var now = TimeUtil.GetTime();
+            var first = Filed("held-before:1", now - 10 * 24 * 3600);
+            var second = Filed("held-before:2", now - 10 * 24 * 3600);
+            Assert.Equal(new[] { first, second }, FrostValidatorKeyStore.RecordsAfter(0).Select(r => r.Id));
+            Assert.Equal(new[] { second }, FrostValidatorKeyStore.RecordsAfter(first).Select(r => r.Id));
+            Assert.Empty(FrostValidatorKeyStore.RecordsAfter(second));
+
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync(now));
+
+            // A record the look has read is not read again: were it, this one would now read as made and minted since.
+            var records = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            var read = records.FindById(first);
+            read.SmartContractUID = "vault-read-again:1";
+            read.ValidatorAddress = _me;
+            read.CreatedTimestamp = now + 60;
+            Assert.True(records.Update(read));
+            Mint(read.SmartContractUID, _me, HolderA, HolderB);
+
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync(now + 120));
+            Assert.Empty(_peers.SentTo());
+            Assert.Equal(0, FrostKeyBackupService.AwaitingVaultCount);
+        });
+
+        [Fact]
+        public Task A_share_whose_vault_is_not_on_chain_is_looked_up_less_often_as_it_ages_and_no_more_after_a_day() => FollowingShares(async () =>
+        {
+            var now = TimeUtil.GetTime();
+            var share = Share("vault-minted-hours-later:1", _me, HolderA, HolderB);
+            share.CreatedTimestamp = now - 2 * 3600;
+            Assert.True(FrostValidatorKeyStore.SaveKeyPackage(share));
+            Filed("never-minted:1", now - FrostKeyBackupService.AwaitVaultSeconds + 600);
+            await Until(() => _peers.SentTo().Length >= 2);
+            await Task.Delay(300);
+            lock (_peers.Stored) _peers.Stored.Clear();
+
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync(now));
+            Assert.Equal(2, FrostKeyBackupService.AwaitingVaultCount);
+            Mint(share.SmartContractUID, _me, HolderA, HolderB);
+
+            // Two hours old, it is looked up again four minutes on, not at the next look.
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync(now + 120));
+            Assert.Empty(_peers.SentTo());
+            Assert.Equal(1, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync(now + 240));
+            Assert.Equal(new[] { HolderA, HolderB }, _peers.SentTo());
+
+            // The other, a day old and never minted, is followed no longer; the six-hourly re-broadcast still sends it.
+            Assert.Equal(1, FrostKeyBackupService.AwaitingVaultCount);
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync(now + 3600));
+            Assert.Equal(0, FrostKeyBackupService.AwaitingVaultCount);
+        });
+
+        /// <summary>
+        /// A vault's later key is filed under an id of its own, which is no contract: its share is sent again once the
+        /// chain records the key, as a new vault's is once the vault is minted.
+        /// </summary>
+        [Fact]
+        public Task A_rekeys_share_is_sent_again_as_soon_as_the_chain_records_its_key() => FollowingShares(async () =>
+        {
+            var keyUid = new string('a', 32) + ":1760000000123456";
+            var share = Share(keyUid, _me, HolderA, HolderB);
+            Assert.True(FrostValidatorKeyStore.SaveKeyPackage(share));
+            await Until(() => _peers.SentTo().Length >= 2);
+            await Task.Delay(300);
+            lock (_peers.Stored) _peers.Stored.Clear();
+
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+            Assert.Empty(_peers.SentTo());
+
+            // The re-key is mined: the vault's second key, under that id, with its holders.
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow>(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts)
+                .Insert(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow
+                {
+                    ScriptHex = "5120" + new string('b', 64), SmartContractUID = "vault-rekeyed:1", KeyUID = keyUid, Generation = 1,
+                    Holders = new List<string> { _me, HolderA, HolderB }, MinSigners = 2, GroupKeyHex = GroupKey,
+                });
+
+            Assert.Equal(1, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+            Assert.Equal(new[] { HolderA, HolderB }, _peers.SentTo());
+
+            lock (_peers.Stored) _peers.Stored.Clear();
+            Assert.Equal(0, await FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync());
+            Assert.Empty(_peers.SentTo());
+        });
 
         // ---- a peer ----
 
@@ -503,6 +630,228 @@ namespace VerifiedXCore.Tests
             var kept = FrostPeerKeyBackup.GetBackup(_me, vault);
             Assert.NotNull(kept);
             Assert.False(kept!.Unbound);
+        }
+
+        // ── Room kept for a ceremony's leader ─────────────────────────────────────────────────
+
+        private readonly List<DKGSession> _ceremonies = new();
+
+        /// <summary>This node took part in a ceremony under <paramref name="uid"/>, led by <paramref name="leader"/>, with the owner.</summary>
+        private void TookPartIn(string uid, string leader, bool finished = true)
+        {
+            var session = new DKGSession
+            {
+                SessionId = Guid.NewGuid().ToString(), SmartContractUID = uid, LeaderAddress = leader, ParticipantAddresses = new List<string> { _me, PublicA, PublicB },
+                StartTimestamp = TimeUtil.GetTime(), LastProgressTimestamp = TimeUtil.GetTime(), IsCompleted = finished, GroupPublicKey = finished ? GroupKey : null,
+            };
+            Assert.True(FrostSessionStorage.DKGSessions.TryAdd(session.SessionId, session));
+            _ceremonies.Add(session);
+        }
+
+        private void ForgetCeremonies()
+        {
+            foreach (var s in _ceremonies) FrostSessionStorage.DKGSessions.TryRemove(s.SessionId, out _);
+            _ceremonies.Clear();
+        }
+
+        private async Task<HttpStatusCode> StoreAfterCeremony(string uid, string leader)
+        {
+            TookPartIn(uid, leader);
+            return await StoreAt(PublicA, uid);
+        }
+
+        private List<string> Held() => FrostPeerKeyBackup.GetBackupsForOwner(_me).Select(b => b.SmartContractUID).ToList();
+
+        [Fact]
+        public async Task A_ceremonys_backup_is_kept_for_its_leader_when_another_leaders_ceremonies_fill_the_owners_room()
+        {
+            try
+            {
+                // One account leads ceremony after ceremony with this owner: its backups fill what the owner may have awaiting a contract.
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + FrostPeerKeyBackup.MaxReservedBackupsPerLeader; i++)
+                    Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("junk-ceremony:" + i, "xLeadsJunk"));
+                // One more of that leader takes the place of one of its own: the owner's room holds no more than it did.
+                Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("junk-ceremony:one-more", "xLeadsJunk"));
+                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + FrostPeerKeyBackup.MaxReservedBackupsPerLeader, Held().Count);
+
+                // A vault's creator finishes its ceremony: the backup is stored all the same.
+                Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("vault-being-created:1", "xVaultCreator"));
+                Assert.Equal("xVaultCreator", FrostPeerKeyBackup.GetBackup(_me, "vault-being-created:1")!.CeremonyLeader);
+
+                // And stays, past the grace time, whatever the other leader's ceremonies store after it.
+                Age(FrostPeerKeyBackup.UnboundGraceSeconds);
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + FrostPeerKeyBackup.MaxReservedBackupsPerLeader; i++)
+                    await StoreAfterCeremony("later-junk-ceremony:" + i, "xLeadsJunk");
+
+                Assert.Contains("vault-being-created:1", Held());
+                Assert.Contains("vault-being-created:1", await RecoveredFrom(PublicA));
+                // What is held for the owner stays bounded: the shared room and the two leaders' own.
+                Assert.True(Held().Count <= FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + 2 * FrostPeerKeyBackup.MaxReservedBackupsPerLeader, Held().Count.ToString());
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        [Fact]
+        public async Task A_leaders_room_holds_its_newest_ceremonies_and_its_earlier_ones_are_kept_as_any_other()
+        {
+            try
+            {
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
+                    Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "ceremony-of-no-known-leader:" + i));
+                // The shared room is full. A leader's ceremonies still have its own room, for its newest.
+                for (var i = 0; i < FrostPeerKeyBackup.MaxReservedBackupsPerLeader; i++)
+                {
+                    Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("creators-vault:" + i, "xVaultCreator"));
+                    Age(10);
+                }
+                // One more of the same leader: it is stored, and the leader's earliest goes to the shared room, which has none left for it.
+                Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("creators-vault:newest", "xVaultCreator"));
+
+                var held = Held();
+                Assert.Contains("creators-vault:newest", held);
+                Assert.Contains("creators-vault:1", held);
+                Assert.DoesNotContain("creators-vault:0", held);
+                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + FrostPeerKeyBackup.MaxReservedBackupsPerLeader, held.Count);
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        [Fact]
+        public async Task When_more_leaders_have_backups_than_have_room_the_room_goes_to_those_holding_most_on_chain()
+        {
+            try
+            {
+                var accounts = StateData.GetAccountStateTrei();
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
+                    Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "ceremony-of-no-known-leader:" + i));
+                // As many leaders as have room, each holding 5 VFX, each with one ceremony's backup.
+                for (var i = 0; i < FrostPeerKeyBackup.MaxReservedLeaders; i++)
+                {
+                    accounts.InsertSafe(new AccountStateTrei { Key = "xLeader" + i, Balance = 5M, Nonce = 0 });
+                    Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("ceremony-of-leader:" + i, "xLeader" + i));
+                }
+
+                // One more leader holding less: its backup has no room of its own, and the shared room is full.
+                accounts.InsertSafe(new AccountStateTrei { Key = "xHoldsLess", Balance = 1M, Nonce = 0 });
+                Assert.Equal((HttpStatusCode)429, await StoreAfterCeremony("ceremony-of-holds-less:1", "xHoldsLess"));
+                // One holding the same as those already there: they came first.
+                accounts.InsertSafe(new AccountStateTrei { Key = "xHoldsTheSame", Balance = 5M, Nonce = 0 });
+                Assert.Equal((HttpStatusCode)429, await StoreAfterCeremony("ceremony-of-holds-the-same:1", "xHoldsTheSame"));
+                Assert.All(Enumerable.Range(0, FrostPeerKeyBackup.MaxReservedLeaders), i => Assert.Contains("ceremony-of-leader:" + i, Held()));
+
+                // A vault's creator holding more than they do: its backup is stored, in the place of one of theirs.
+                accounts.InsertSafe(new AccountStateTrei { Key = "xVaultCreator", Balance = 6M, Nonce = 0 });
+                Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("vault-being-created:2", "xVaultCreator"));
+
+                var held = Held();
+                Assert.Contains("vault-being-created:2", held);
+                Assert.Equal(FrostPeerKeyBackup.MaxReservedLeaders - 1, held.Count(u => u.StartsWith("ceremony-of-leader:")));
+                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + FrostPeerKeyBackup.MaxReservedLeaders, held.Count);
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        /// <summary>
+        /// A vault minted after its ceremony whose backup was never sent again still reads here as awaiting a contract.
+        /// It does not hold a leader's room against a ceremony that does await one.
+        /// </summary>
+        [Fact]
+        public async Task Backups_of_vaults_minted_since_do_not_hold_the_leaders_room_against_a_new_ceremony()
+        {
+            try
+            {
+                var accounts = StateData.GetAccountStateTrei();
+                for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
+                    Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "ceremony-of-no-known-leader:" + i));
+                // As many leaders as have room, each holding more than the next one will; then their vaults are minted,
+                // and none of the backups is sent again.
+                for (var i = 0; i < FrostPeerKeyBackup.MaxReservedLeaders; i++)
+                {
+                    accounts.InsertSafe(new AccountStateTrei { Key = "xMinted" + i, Balance = 5M, Nonce = 0 });
+                    Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("vault-minted-since:" + i, "xMinted" + i));
+                }
+                for (var i = 0; i < FrostPeerKeyBackup.MaxReservedLeaders; i++) Mint("vault-minted-since:" + i, _me, PublicA, HolderA);
+                Assert.All(FrostPeerKeyBackup.GetBackupsForOwner(_me).Where(b => b.SmartContractUID.StartsWith("vault-minted-since:")), b => Assert.True(b.Unbound));
+
+                // A new leader, holding less than they do, finishes a ceremony: its backup is kept.
+                accounts.InsertSafe(new AccountStateTrei { Key = "xNewLeader", Balance = 1M, Nonce = 0 });
+                Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("vault-being-created:4", "xNewLeader"));
+
+                var held = FrostPeerKeyBackup.GetBackupsForOwner(_me);
+                Assert.True(Assert.Single(held, b => b.SmartContractUID == "vault-being-created:4").Unbound);
+                var minted = held.Where(b => b.SmartContractUID.StartsWith("vault-minted-since:")).ToList();
+                Assert.Equal(FrostPeerKeyBackup.MaxReservedLeaders, minted.Count);   // none was lost
+                Assert.All(minted, b => Assert.False(b.Unbound));                     // and none still awaits a contract
+                Assert.Equal(FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace, held.Count(b => b.SmartContractUID.StartsWith("ceremony-of-no-known-leader:")));
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        /// <summary>The chain is asked about a leader's backups only when more leaders have backups than have room.</summary>
+        [Fact]
+        public void A_store_asks_the_chain_about_leaders_backups_only_when_more_leaders_have_them_than_have_room()
+        {
+            Globals.ValidatorAddress = PublicA;
+            var now = TimeUtil.GetTime();
+            void Row(string uid, string leader) => Assert.True(FrostPeerKeyBackup.SaveBackup(new FrostPeerKeyBackup
+            {
+                OwnerAddress = _me, SmartContractUID = uid, EncryptedBlob = "blob", PlaintextHash = new string('a', 64), GroupPublicKey = GroupKey,
+                Unbound = true, StoredTimestamp = now, CeremonyLeader = leader,
+            }));
+            var asked = new List<string>();
+            bool OnChain(string uid) { asked.Add(uid); return false; }
+
+            for (var i = 0; i < FrostPeerKeyBackup.MaxReservedLeaders; i++) Row("ceremony:" + i, "xLeader" + i);
+            FrostPeerKeyBackup.TrimUnbound(_me, OnChain, now, _ => 1M);
+            Assert.Empty(asked);
+
+            Row("ceremony:one-more", "xOneMoreLeader");
+            FrostPeerKeyBackup.TrimUnbound(_me, OnChain, now, _ => 1M);
+            Assert.Equal(FrostPeerKeyBackup.MaxReservedLeaders + 1, asked.Count); // each once
+            Assert.Equal(asked.Count, asked.Distinct().Count());
+        }
+
+        [Fact]
+        public async Task A_backup_sent_again_after_this_nodes_session_is_gone_keeps_its_leader()
+        {
+            try
+            {
+                Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("vault-being-created:3", "xVaultCreator"));
+                ForgetCeremonies(); // an hour on, the session is no longer held
+
+                // The owner's periodic re-broadcast, still before the vault is on chain.
+                Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "vault-being-created:3"));
+                Assert.Equal("xVaultCreator", FrostPeerKeyBackup.GetBackup(_me, "vault-being-created:3")!.CeremonyLeader);
+
+                // Once the vault is minted the backup is the vault's, and no leader's.
+                Mint("vault-being-created:3", _me, PublicA, HolderA);
+                Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "vault-being-created:3"));
+                var kept = FrostPeerKeyBackup.GetBackup(_me, "vault-being-created:3")!;
+                Assert.False(kept.Unbound);
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        [Fact]
+        public void The_leader_of_a_ceremony_is_the_one_this_node_finished_it_under_or_the_only_one_it_holds_a_session_of()
+        {
+            try
+            {
+                Assert.Null(FrostSessionStorage.CeremonyLeaderOf("ceremony-not-taken-part-in:1", _me, GroupKey));
+
+                // Not finished here yet when the owner's backup arrives: the session's leader.
+                TookPartIn("ceremony-under-way:1", "xLeaderA", finished: false);
+                Assert.Equal("xLeaderA", FrostSessionStorage.CeremonyLeaderOf("ceremony-under-way:1", _me, GroupKey));
+                Assert.Null(FrostSessionStorage.CeremonyLeaderOf("ceremony-under-way:1", "xNotAParticipant", GroupKey));
+
+                // Sessions of two leaders under one id: the one finished with the backup's key, else neither.
+                TookPartIn("ceremony-under-way:1", "xLeaderB", finished: false);
+                Assert.Null(FrostSessionStorage.CeremonyLeaderOf("ceremony-under-way:1", _me, GroupKey));
+                TookPartIn("ceremony-under-way:1", "xLeaderB", finished: true);
+                Assert.Equal("xLeaderB", FrostSessionStorage.CeremonyLeaderOf("ceremony-under-way:1", _me, "0x" + GroupKey.ToUpperInvariant()));
+                Assert.Null(FrostSessionStorage.CeremonyLeaderOf("ceremony-under-way:1", _me, "02" + new string('e', 64)));
+            }
+            finally { ForgetCeremonies(); }
         }
     }
 }

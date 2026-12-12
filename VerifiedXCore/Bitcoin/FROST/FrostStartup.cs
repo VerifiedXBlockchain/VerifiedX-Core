@@ -828,7 +828,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // minimum age (FrostDkgAttestation.EligibleAtTip, the list the contract's ceremony is checked
                             // against). The registry above also lists validators that are not; a ceremony with one of them
                             // ends in a key the chain refuses.
-                            var eligibleParticipants = new HashSet<string>(FrostDkgAttestation.EligibleAtTip().Where(v => v.IsActive).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+                            var eligibleAtTip = FrostDkgAttestation.EligibleAtTip().Where(v => v.IsActive).ToList();
+                            var eligibleParticipants = new HashSet<string>(eligibleAtTip.Select(v => v.ValidatorAddress), StringComparer.Ordinal);
                             var notEligible = request.ParticipantAddresses.FirstOrDefault(a => !eligibleParticipants.Contains(a));
                             if (notEligible != null)
                             {
@@ -838,6 +839,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     Success = false,
                                     Message = $"Participant {notEligible} is not a vBTC validator that counts for a key ceremony (active, funded and bonded for the minimum age)"
                                 }));
+                                return;
+                            }
+
+                            // And all of one class: the chain counts a participant only if it is of the vault's class, public
+                            // or S3C, and judges a re-key's key as a public vault's. A ceremony that mixes the two, or a
+                            // re-key's with an S3C validator, ends in a key the chain refuses.
+                            if (FrostDkgAttestation.ParticipantClassRefusal(eligibleAtTip, request.ParticipantAddresses, !string.IsNullOrEmpty(request.RekeyOf)) is { } classRefusal)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = classRefusal }));
                                 return;
                             }
 
@@ -3584,6 +3595,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 StoredTimestamp = now,
                                 // An id that names no contract on chain (nor a later key of a watched vault): counted per owner (#274, C-162).
                                 Unbound = string.IsNullOrEmpty(FrostDkgGuard.ResolveOnChainGroupPublicKey(smartContractUID)),
+                                CeremonyLeader = FrostSessionStorage.CeremonyLeaderOf(smartContractUID, ownerAddress, groupPublicKey) ?? "",
                             };
 
                             if (!FrostPeerKeyBackup.SaveBackup(backup))

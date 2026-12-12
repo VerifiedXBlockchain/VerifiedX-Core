@@ -361,11 +361,21 @@ namespace VerifiedXCore.Bitcoin.Services
 
         #region Broadcast
 
-        /// <summary>Whether the chain holds no contract under this id: a ceremony's id before its vault is minted. False when that cannot be read.</summary>
+        /// <summary>
+        /// Whether the chain holds nothing under this id: a ceremony's id before its vault is minted, or a re-key's
+        /// before its key is recorded (a vault's later key is filed under an id of its own, which is no contract).
+        /// False when that cannot be read.
+        /// </summary>
         private static bool NotOnChainYet(string smartContractUID)
         {
-            try { return VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(smartContractUID) == null; }
+            try { if (VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(smartContractUID) != null) return false; }
             catch { return false; }
+            try
+            {
+                var key = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(smartContractUID);
+                return !(key != null && key.Generation > 0 && string.Equals(key.KeyUID, smartContractUID, StringComparison.Ordinal));
+            }
+            catch { return true; } // no key can be read under it: as an id with no contract
         }
 
         /// <summary>
@@ -1145,16 +1155,29 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const int OnChainResendGiveUpSeconds = 6 * 3600;
 
         /// <summary>
-        /// This node's shares and their send once their vault is on chain: 0 while no contract is on chain under the id,
-        /// then the time it was first found on chain and still owed, and <see cref="SentAfterMint"/> once a peer stored it
-        /// (or it was left to the re-broadcast).
+        /// How long after a share was made its id is looked up for a vault come on chain. A ceremony's vault is minted
+        /// soon after it or never; past this the share is left to the six-hourly re-broadcast, so the shares followed are
+        /// those of the last day's ceremonies, however many records of earlier ones are held.
         /// </summary>
-        private static readonly ConcurrentDictionary<string, long> _awaitingVault = new(StringComparer.Ordinal);
-        private const long SentAfterMint = -1;
-        private static long _lastOnChainLook;
+        internal const int AwaitVaultSeconds = 24 * 3600;
 
         /// <summary>
-        /// One look over this node's shares. A share whose id names no contract on chain is remembered; one remembered that
+        /// This node's shares followed for their send once their vault is on chain. <c>OwedSince</c> is 0 while no
+        /// contract is on chain under the id, then the time it was first found on chain and still owed; a share is
+        /// followed no longer once a peer stored it (or it was left to the re-broadcast). <c>LookAt</c> is when an id not
+        /// on chain is next looked up: every look in its first hour, then at intervals that grow with its age.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, (long OwedSince, long Created, long LookAt)> _awaitingVault = new(StringComparer.Ordinal);
+        private static long _lastOnChainLook;
+        /// <summary>The newest key record a look has read: the next reads only those added after it.</summary>
+        private static long _lastKeyRecordSeen;
+
+        /// <summary>How many shares are followed now.</summary>
+        internal static int AwaitingVaultCount => _awaitingVault.Count;
+
+        /// <summary>
+        /// One look over this node's shares. Only the records added since the look before are read (the first look reads
+        /// all of them once). A share whose id names no contract on chain is followed; one followed that
         /// has since come on chain, or one saved since the last look whose vault is already on chain (saved and minted
         /// between two looks), has its backup sent now, to its vault's snapshot, rather than at the next six-hourly
         /// re-broadcast. A peer holds a backup sent before the mint as unbound, where junk ceremonies of the same owner can
@@ -1162,30 +1185,39 @@ namespace VerifiedXCore.Bitcoin.Services
         /// A share stays owed until a peer stores it (none reachable, or every one refusing, is tried again at the next
         /// look), for at most <see cref="OnChainResendGiveUpSeconds"/>. Returns how many were sent.
         /// </summary>
-        internal static async Task<int> SendBackupsOfVaultsNowOnChainAsync()
+        internal static async Task<int> SendBackupsOfVaultsNowOnChainAsync(long? nowSeconds = null)
         {
             if (!Globals.IsFrostValidator || string.IsNullOrEmpty(Globals.ValidatorAddress)) return 0;
-            var now = TimeUtil.GetTime();
+            var now = nowSeconds ?? TimeUtil.GetTime();
             var since = _lastOnChainLook == 0 ? now : _lastOnChainLook;
             _lastOnChainLook = now;
-            var held = FrostValidatorKeyStore.HeldContractUids();
-            var cameOnChain = new List<string>();
-            foreach (var (uid, created) in held)
+            foreach (var (id, uid, created) in FrostValidatorKeyStore.RecordsAfter(_lastKeyRecordSeen))
             {
-                if (NotOnChainYet(uid)) { _awaitingVault.TryAdd(uid, 0); continue; }
-                if (!_awaitingVault.TryGetValue(uid, out var owedSince))
+                _lastKeyRecordSeen = Math.Max(_lastKeyRecordSeen, id);
+                if (created < since && now - created > AwaitVaultSeconds) continue; // an old ceremony's: not followed, on chain or not
+                if (_awaitingVault.ContainsKey(uid)) continue;
+                if (NotOnChainYet(uid)) _awaitingVault[uid] = (0, created, now);
+                else if (created >= since) _awaitingVault[uid] = (now, created, now); // made and minted since the last look
+            }
+            var cameOnChain = new List<string>();
+            foreach (var (uid, followed) in _awaitingVault.ToList())
+            {
+                var owedSince = followed.OwedSince;
+                if (owedSince == 0)
                 {
-                    if (created < since) continue;      // made before the last look, when its vault was on chain already
-                    owedSince = 0;
+                    if (followed.LookAt > now) continue;
+                    var age = now - followed.Created;
+                    if (NotOnChainYet(uid))
+                    {
+                        if (age > AwaitVaultSeconds) _awaitingVault.TryRemove(uid, out _);
+                        else _awaitingVault[uid] = (0, followed.Created, age <= 3600 ? now : now + age / 30);
+                        continue;
+                    }
+                    _awaitingVault[uid] = (owedSince = now, followed.Created, now);
                 }
-                if (owedSince == SentAfterMint) continue;
-                if (owedSince == 0) _awaitingVault[uid] = owedSince = now;
-                if (now - owedSince > OnChainResendGiveUpSeconds) { _awaitingVault[uid] = SentAfterMint; continue; }
+                if (now - owedSince > OnChainResendGiveUpSeconds) { _awaitingVault.TryRemove(uid, out _); continue; }
                 cameOnChain.Add(uid);
             }
-            var heldSet = new HashSet<string>(held.Select(h => h.Uid), StringComparer.Ordinal);
-            foreach (var gone in _awaitingVault.Keys.Where(u => !heldSet.Contains(u)).ToList())
-                _awaitingVault.TryRemove(gone, out _);
             if (cameOnChain.Count == 0) return 0;
 
             var validators = VBTCValidatorRegistry.GetActiveValidators();
@@ -1194,10 +1226,10 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var uid in cameOnChain)
             {
                 var keyStore = FrostValidatorKeyStore.GetKeyPackage(uid, Globals.ValidatorAddress);
-                if (keyStore == null) { _awaitingVault[uid] = SentAfterMint; continue; }
+                if (keyStore == null) { _awaitingVault.TryRemove(uid, out _); continue; }
                 var (success, _, fail) = await SmartBroadcastBackupToValidators(Globals.ValidatorAddress, uid, keyStore, validators);
                 if (success == 0) continue;
-                _awaitingVault[uid] = SentAfterMint;
+                _awaitingVault.TryRemove(uid, out _);
                 sent++;
                 LogUtility.Log($"[FROST Backup] {uid} is now on chain: its backup was sent to {success} peer(s), {fail} failed.",
                     "FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync");
@@ -1219,7 +1251,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        internal static void ResetAwaitingVaultForTests() { _awaitingVault.Clear(); _lastOnChainLook = 0; }
+        internal static void ResetAwaitingVaultForTests() { _awaitingVault.Clear(); _lastOnChainLook = 0; _lastKeyRecordSeen = 0; }
 
         /// <summary>
         /// Periodic cleanup loop. Runs every 24 hours to remove backups for validators
