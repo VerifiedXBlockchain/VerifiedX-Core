@@ -1593,6 +1593,14 @@ namespace VerifiedXCore
         /// </summary>
         public static long VaultChangingHandsHeight = long.MaxValue;
         public const long VaultChangingHandsTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a new sweep's fee rate is read from the last 64 paid withdrawals kept in state (VaultFigures.SweepRates),
+        /// as their median weighted by amount, between 10 and 100 sat/vB: no longer by reading every withdrawal of the last 1,000 blocks,
+        /// nor as the lower quartile of one sample per requester, which fresh addresses could move.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SweepRateRingHeight = long.MaxValue;
+        public const long SweepRateRingTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
