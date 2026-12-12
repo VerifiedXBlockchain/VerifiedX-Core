@@ -121,7 +121,8 @@ namespace VerifiedXCore.Services
             {
                 if (!Globals.IsLocalBootstrapCaster || !BootstrapCoordinationService.AgreementActive)
                     return;
-                var head = CasterMembershipStore.GetCurrent();
+                // From the membership chain's start the reset extends the chain's record (CasterMembershipStore.HeadToExtend).
+                var head = CasterMembershipStore.HeadToExtend();
                 if (head == null)
                     return; // no record → genesis minting handles it
                 // The validators already ratified a replacement for this stall: it outranks a reset of it, for as long as a
