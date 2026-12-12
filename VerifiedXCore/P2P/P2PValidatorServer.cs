@@ -625,6 +625,11 @@ namespace VerifiedXCore.P2P
                     return false;
                 });
             }
+            catch (NodeStateFaultException ex)
+            {
+                // A fault of this node's own store while it judged what the peer sent: no verdict on it, so no ban.
+                ErrorLogUtility.LogError($"ReceiveBlockVal: not judged now, this node could not read its own state: {ex.Message}", "P2PValidatorServer.ReceiveBlockVal()");
+            }
             catch (Exception ex)
             {
                 // HAL-024 Fix: Log exceptions and ban peer for security-critical method
@@ -731,6 +736,11 @@ namespace VerifiedXCore.P2P
                         }
                     }
                 }
+            }
+            catch (NodeStateFaultException ex)
+            {
+                // A fault of this node's own store while it judged what the peer sent: no verdict on it, so no ban.
+                ErrorLogUtility.LogError($"ReceiveQueueBlockVal: not judged now, this node could not read its own state: {ex.Message}", "P2PValidatorServer.ReceiveQueueBlockVal()");
             }
             catch (Exception ex)
             {
@@ -1081,6 +1091,11 @@ namespace VerifiedXCore.P2P
 
                     return "";
                 });
+            }
+            catch (NodeStateFaultException ex)
+            {
+                // A fault of this node's own store while it judged what the peer sent: no verdict on it, so no ban.
+                ErrorLogUtility.LogError($"SendTxToMempoolVals: not judged now, this node could not read its own state: {ex.Message}", "P2PValidatorServer.SendTxToMempoolVals()");
             }
             catch (Exception ex)
             {

@@ -293,6 +293,56 @@ namespace VerifiedXCore.Tests
             Assert.Equal(block.Height, Tip);
         }
 
+        private static VerifiedXCore.P2P.P2PValidatorServer ValidatorHubCalledFrom(string ip)
+        {
+            var context = new Moq.Mock<Microsoft.AspNetCore.SignalR.HubCallerContext>();
+            var features = new Microsoft.AspNetCore.Http.Features.FeatureCollection();
+            var connection = new Moq.Mock<Microsoft.AspNetCore.Http.Features.IHttpConnectionFeature>();
+            connection.Setup(x => x.RemoteIpAddress).Returns(System.Net.IPAddress.Parse(ip));
+            features.Set(connection.Object);
+            context.Setup(x => x.Features).Returns(features);
+            context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
+            return new VerifiedXCore.P2P.P2PValidatorServer { Context = context.Object };
+        }
+
+        /// <summary>
+        /// A peer relays a transaction to the validator hub while this node's bridge store fails as it is judged: the
+        /// transaction is not taken for now, and the peer is not banned or penalised for this node's fault, whether it is
+        /// a peer this node dialled (its handler runs directly) or any other.
+        /// </summary>
+        [Fact]
+        public async Task AStoreFaultWhileARelayedTransactionIsJudged_BansNoPeer()
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Assert.True(CasterMembershipStore.TryAppend(_new, out var why, fromSync: true), why);
+            var redeemed = DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeConsumedBurn.CollectionName);
+            VBTCBridgeConsumedBurn.GetCollection();
+            var dialled = "198.51.100.23";
+            var stranger = "198.51.100.24";
+            Globals.AdjNodes.TryAdd(dialled, new AdjNodeInfo());
+            var damaged = new List<LiteDB.BsonValue>();
+            try
+            {
+                foreach (var ip in new[] { dialled, stranger })
+                {
+                    var unlock = Unlock(_casters.Take(2));
+                    var burn = VBTCBridgeConsumedBurn.Normalize(JObject.Parse(unlock.Data)["ExitBurnTxHash"]!.ToObject<string>());
+                    damaged.Add(redeemed.Insert(new LiteDB.BsonDocument { ["BaseBurnTxHash"] = burn, ["BlockHeight"] = "not a height", ["TxType"] = "POOL_UNLOCK" }));
+
+                    var answer = await ValidatorHubCalledFrom(ip).SendTxToMempoolVals(unlock);
+
+                    Assert.NotEqual("ATMP", answer);
+                    Assert.Null(TransactionData.GetPool().FindOne(x => x.Hash == unlock.Hash));
+                    Assert.NotEqual(true, Peers.GetPeer(ip)?.IsBanned);
+                }
+            }
+            finally
+            {
+                foreach (var id in damaged) redeemed.Delete(id);
+                Globals.AdjNodes.TryRemove(dialled, out _);
+            }
+        }
+
         /// <summary>
         /// Peers that only say they hold a newer record change nothing: the refusal stands as it did, the block's producer
         /// can still be left out for it, and nothing holds the node. With the record in hand the same block is taken at
