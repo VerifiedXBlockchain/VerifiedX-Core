@@ -1,4 +1,5 @@
-﻿using VerifiedXCore.Data;
+﻿using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Utilities;
@@ -10,6 +11,18 @@ namespace VerifiedXCore.Services
     {
         static SemaphoreSlim MempoolBroadcastServiceLock = new SemaphoreSlim(1, 1);
         private static ConcurrentDictionary<string, int> RebroadcastDict = new ConcurrentDictionary<string, int>();
+        /// <summary>
+        /// The waiting transactions this pass sends out: those 20 seconds old or more, and again those two minutes old or
+        /// more, leaving out any its peers refuse for its age. An attestation transaction is admitted only within
+        /// <see cref="BtcAttestTxValidator.MaxAgeAtAdmissionSeconds"/> of its timestamp, so every re-send of one past that
+        /// was refused by each peer it reached. It stays in this node's pool as before.
+        /// </summary>
+        internal static (List<Transaction> First, List<Transaction> Again) ToSend(IEnumerable<Transaction> pool, long nowUnix)
+        {
+            var sendable = pool.Where(x => !BtcAttestTxValidator.TooOldForPeers(x, nowUnix)).ToList();
+            return (sendable.Where(x => x.Timestamp <= nowUnix - 20).ToList(), sendable.Where(x => x.Timestamp <= nowUnix - 120).ToList());
+        }
+
         public static async Task Run()
         {
             while(true)
@@ -27,14 +40,10 @@ namespace VerifiedXCore.Services
                 {
                     await StartupService.ClearStaleMempool();
 
-                    var timeCheckForStartBroadcast = TimeUtil.GetTime(-20);
-                    var currentTimeMinusTwoMins = TimeUtil.GetTime(0,-2);
-
                     var mempoolList = TransactionData.GetMempool();
                     if (mempoolList != null)
                     {
-                        var mempool = mempoolList.Where(x => x.Timestamp <= timeCheckForStartBroadcast).ToList();
-                        var rebroadcastMempool = mempoolList.Where(x => x.Timestamp <= currentTimeMinusTwoMins).ToList();
+                        var (mempool, rebroadcastMempool) = ToSend(mempoolList, TimeUtil.GetTime());
                         if (mempool.Count() > 0)
                         {
                             foreach (var mempoolEntry in mempool)
