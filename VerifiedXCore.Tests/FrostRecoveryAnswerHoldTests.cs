@@ -111,6 +111,136 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>A request as the requester's node signs it now: with a nonce of its own under the signature.</summary>
+        private string SignedOnce(long? timestamp = null, string? nonce = null, PrivateKey? signedBy = null)
+        {
+            var at = timestamp ?? TimeUtil.GetTime();
+            nonce ??= FrostKeyBackupService.NewRecoveryNonce();
+            var key = signedBy ?? _key;
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            return JsonConvert.SerializeObject(new
+            {
+                RequesterAddress = _me, PeerAddress = Peer, Timestamp = at, Nonce = nonce,
+                Signature = SignatureService.CreateSignature(FrostKeyBackupService.BuildRecoverySignMessage(_me, Peer, at, nonce), key, pub),
+            });
+        }
+
+        private static async Task<(HttpStatusCode Status, string Body)> Post(HttpClient client, string request)
+        {
+            using var answer = await client.PostAsync("/frost/backup/recover", new StringContent(request, Encoding.UTF8, "application/json"));
+            return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
+        }
+
+        [Fact]
+        public async Task A_signed_recovery_request_is_answered_once_and_its_copies_use_none_of_the_requesters_count()
+        {
+            KeepBackups(1);
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            var answers = FrostPeerKeyBackup.AnswersInProgress;
+            var before = answers.Held;
+
+            var request = SignedOnce();
+            var first = await Post(client, request);
+            Assert.Equal(HttpStatusCode.OK, first.Status);
+            Assert.Contains("vault-held:0", first.Body);
+
+            // The same request again, more often than the requester may be answered in a window: each refused, with no
+            // backup, no place and none of the requester's answers used.
+            for (var i = 0; i < 3 * FrostPeerKeyBackup.RecoveryAnswersPerRequesterAWindow; i++)
+            {
+                var copy = await Post(client, request);
+                Assert.Equal(HttpStatusCode.Conflict, copy.Status);
+                Assert.DoesNotContain("vault-held", copy.Body);
+            }
+            Assert.Equal(before, answers.Held);
+            Assert.Equal(1, FrostPeerKeyBackup.RecoveryRequestsRemembered(_me));
+
+            // The requester's own next requests are answered, as many as its window still holds.
+            for (var i = 1; i < FrostPeerKeyBackup.RecoveryAnswersPerRequesterAWindow; i++)
+                Assert.Equal(HttpStatusCode.OK, (await Post(client, SignedOnce())).Status);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await Post(client, SignedOnce())).Status);
+        }
+
+        [Fact]
+        public async Task Two_requests_signed_in_the_same_second_are_both_answered()
+        {
+            KeepBackups(1);
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            var second = TimeUtil.GetTime();
+
+            Assert.Equal(HttpStatusCode.OK, (await Post(client, SignedOnce(second))).Status);
+            Assert.Equal(HttpStatusCode.OK, (await Post(client, SignedOnce(second))).Status);
+        }
+
+        [Fact]
+        public async Task A_request_without_a_nonce_from_a_requester_on_an_earlier_build_is_still_answered()
+        {
+            KeepBackups(1);
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+
+            var older = await Post(client, SignedRecovery());
+            Assert.Equal(HttpStatusCode.OK, older.Status);
+            Assert.Contains("vault-held:0", older.Body);
+            Assert.Equal(0, FrostPeerKeyBackup.RecoveryRequestsRemembered(_me));
+
+            // A request signed with a nonce is not one without it: its signature does not hold when the nonce is left out.
+            var stripped = Newtonsoft.Json.Linq.JObject.Parse(SignedOnce());
+            stripped.Remove("Nonce");
+            Assert.Equal(HttpStatusCode.Forbidden, (await Post(client, stripped.ToString())).Status);
+        }
+
+        [Fact]
+        public async Task A_request_that_is_not_the_requesters_own_is_not_remembered()
+        {
+            KeepBackups(1);
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            var nonce = FrostKeyBackupService.NewRecoveryNonce();
+
+            // Signed by another key, signed over another nonce, and not signed at all.
+            Assert.Equal(HttpStatusCode.Forbidden, (await Post(client, SignedOnce(nonce: nonce, signedBy: new PrivateKey("secp256k1")))).Status);
+            var otherNonce = Newtonsoft.Json.Linq.JObject.Parse(SignedOnce());
+            otherNonce["Nonce"] = nonce;
+            Assert.Equal(HttpStatusCode.Forbidden, (await Post(client, otherNonce.ToString())).Status);
+            var unsigned = Newtonsoft.Json.Linq.JObject.Parse(SignedOnce(nonce: nonce));
+            unsigned["Signature"] = "not-a-signature";
+            Assert.Equal(HttpStatusCode.Forbidden, (await Post(client, unsigned.ToString())).Status);
+            Assert.Equal(0, FrostPeerKeyBackup.RecoveryRequestsRemembered());
+
+            // A nonce in any other form is refused before anything is looked up.
+            foreach (var malformed in new[] { new string('A', 32), new string('a', 31), new string('a', 33), new string('g', 32), new string('a', 5000) })
+            {
+                var bad = Newtonsoft.Json.Linq.JObject.Parse(SignedOnce(nonce: nonce));
+                bad["Nonce"] = malformed;
+                Assert.Equal(HttpStatusCode.BadRequest, (await Post(client, bad.ToString())).Status);
+            }
+            Assert.Equal(0, FrostPeerKeyBackup.RecoveryRequestsRemembered());
+
+            // The requester's own request under that nonce is answered: nothing above took its place.
+            Assert.Equal(HttpStatusCode.OK, (await Post(client, SignedOnce(nonce: nonce))).Status);
+        }
+
+        [Fact]
+        public void Requests_are_remembered_while_their_timestamps_are_accepted_and_no_more_than_a_bounded_number_for_each_requester()
+        {
+            const long now = 3_000_000;
+            string Nonce(int i) => i.ToString("x").PadLeft(FrostPeerKeyBackup.RecoveryNonceChars, '0');
+            for (var i = 0; i < FrostPeerKeyBackup.RecoveryRequestsRememberedPerRequester; i++)
+                Assert.Equal(FrostPeerKeyBackup.RecoveryRequestNote.New, FrostPeerKeyBackup.NoteRecoveryRequest("xAsksOften", Nonce(i), now, now));
+            Assert.Equal(FrostPeerKeyBackup.RecoveryRequestNote.SeenBefore, FrostPeerKeyBackup.NoteRecoveryRequest("xAsksOften", Nonce(0), now, now + 300));
+            Assert.Equal(FrostPeerKeyBackup.RecoveryRequestNote.TooMany, FrostPeerKeyBackup.NoteRecoveryRequest("xAsksOften", Nonce(1000), now + 1, now + 1));
+            Assert.Equal(FrostPeerKeyBackup.RecoveryRequestsRememberedPerRequester, FrostPeerKeyBackup.RecoveryRequestsRemembered("xAsksOften"));
+            // Another requester is not held up by it, and the same nonce under another requester is another request.
+            Assert.Equal(FrostPeerKeyBackup.RecoveryRequestNote.New, FrostPeerKeyBackup.NoteRecoveryRequest("xAnother", Nonce(0), now, now));
+
+            // Once the remembered requests' timestamps are no longer accepted they make room.
+            Assert.Equal(FrostPeerKeyBackup.RecoveryRequestNote.New, FrostPeerKeyBackup.NoteRecoveryRequest("xAsksOften", Nonce(1000), now + 301, now + 301));
+            Assert.Equal(1, FrostPeerKeyBackup.RecoveryRequestsRemembered("xAsksOften"));
+        }
+
         private static IHost Server(int port)
         {
             var limits = new FrostConnectionLimits(() => Array.Empty<string>());

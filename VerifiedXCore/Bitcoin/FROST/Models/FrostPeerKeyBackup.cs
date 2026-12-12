@@ -289,6 +289,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             Interlocked.Exchange(ref _pruneStoreRequestsAt, 4096);
             lock (StoreRequestsOfOwners) StoreRequestsOfOwners.Clear();
             lock (RecoveryAnswersOfRequesters) RecoveryAnswersOfRequesters.Clear();
+            lock (SeenRecoveryRequests) SeenRecoveryRequests.Clear();
         }
 
         /// <summary>
@@ -347,6 +348,65 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         public static bool TakeRecoveryAnswer(string requesterAddress, long nowSeconds) =>
             TakeInWindow(RecoveryAnswersOfRequesters, requesterAddress, nowSeconds, RecoveryAnswerWindowSeconds, RecoveryAnswersPerRequesterAWindow);
+
+        /// <summary>The length of a recovery request's nonce: 16 bytes in lower-case hex.</summary>
+        public const int RecoveryNonceChars = 32;
+
+        /// <summary>Whether <paramref name="nonce"/> is a recovery request's nonce as a requester's node writes it.</summary>
+        public static bool IsRecoveryNonce(string? nonce) =>
+            nonce != null && nonce.Length == RecoveryNonceChars && nonce.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+        /// <summary>
+        /// Requests of one requester remembered at once. A recovery asks a peer a few times in the minutes a request stays
+        /// valid; a requester that has this many remembered is refused until some have expired.
+        /// </summary>
+        public const int RecoveryRequestsRememberedPerRequester = 32;
+
+        /// <summary>What <see cref="NoteRecoveryRequest"/> found.</summary>
+        public enum RecoveryRequestNote { New, SeenBefore, TooMany }
+
+        /// <summary>The recovery requests taken while their timestamps are in the window: by requester, each nonce with its request's timestamp.</summary>
+        private static readonly Dictionary<string, Dictionary<string, long>> SeenRecoveryRequests = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Records a recovery request whose signature, over its nonce, has been checked. A request is answered once: the
+        /// same one sent again, by its requester or by anyone it passed, is <see cref="RecoveryRequestNote.SeenBefore"/>
+        /// for as long as its timestamp is accepted, and is refused before it takes a place or counts as one of the
+        /// requester's answers. Only signed requests are recorded, each requester's up to
+        /// <see cref="RecoveryRequestsRememberedPerRequester"/>, and each until its timestamp has left the window.
+        /// </summary>
+        public static RecoveryRequestNote NoteRecoveryRequest(string requesterAddress, string nonce, long timestamp, long nowSeconds)
+        {
+            lock (SeenRecoveryRequests)
+            {
+                if (!SeenRecoveryRequests.TryGetValue(requesterAddress, out var seen))
+                {
+                    // Requesters whose requests have all expired make room.
+                    if (SeenRecoveryRequests.Count >= CountedKeysBeforePruning)
+                        foreach (var done in SeenRecoveryRequests.Where(r => r.Value.Values.All(t => nowSeconds - t > StoreRequestWindowSeconds)).Select(r => r.Key).ToList())
+                            SeenRecoveryRequests.Remove(done);
+                    SeenRecoveryRequests[requesterAddress] = seen = new Dictionary<string, long>(StringComparer.Ordinal);
+                }
+                if (seen.ContainsKey(nonce)) return RecoveryRequestNote.SeenBefore;
+                if (seen.Count >= RecoveryRequestsRememberedPerRequester)
+                {
+                    // A request whose timestamp is no longer accepted cannot be sent again: it need not be remembered.
+                    foreach (var old in seen.Where(s => nowSeconds - s.Value > StoreRequestWindowSeconds).Select(s => s.Key).ToList())
+                        seen.Remove(old);
+                    if (seen.Count >= RecoveryRequestsRememberedPerRequester) return RecoveryRequestNote.TooMany;
+                }
+                seen[nonce] = timestamp;
+                return RecoveryRequestNote.New;
+            }
+        }
+
+        /// <summary>How many recovery requests are remembered, of one requester or of all.</summary>
+        internal static int RecoveryRequestsRemembered(string? requesterAddress = null)
+        {
+            lock (SeenRecoveryRequests)
+                return requesterAddress == null ? SeenRecoveryRequests.Values.Sum(s => s.Count)
+                    : SeenRecoveryRequests.TryGetValue(requesterAddress, out var seen) ? seen.Count : 0;
+        }
 
         /// <summary>One more for <paramref name="key"/> in its current window of <paramref name="windowSeconds"/>, unless it has had <paramref name="most"/>.</summary>
         private static bool TakeInWindow(Dictionary<string, (long WindowStart, int Taken)> table, string key, long nowSeconds, long windowSeconds, int most)

@@ -3657,11 +3657,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var peerAddress = VerifiedXCore.Utilities.BoundedJson.TextOf(request["PeerAddress"], FrostRequestBodyLimits.NameBytes);
                             var timestamp = request["Timestamp"]?.ToObject<long>() ?? 0;
                             var signature = VerifiedXCore.Utilities.BoundedJson.TextOf(request["Signature"], FrostRequestBodyLimits.SignatureBytes);
+                            // A request's own nonce, under its signature. A requester on a build before nonces sends none.
+                            var nonce = VerifiedXCore.Utilities.BoundedJson.TextOf(request["Nonce"], FrostPeerKeyBackup.RecoveryNonceChars);
 
                             if (string.IsNullOrEmpty(requesterAddress) || string.IsNullOrEmpty(signature))
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Missing required fields" }));
+                                return;
+                            }
+                            // Held to the form a requester's node writes before it is used in anything.
+                            if (!string.IsNullOrEmpty(nonce) && !FrostPeerKeyBackup.IsRecoveryNonce(nonce))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "The nonce is not 32 lower-case hex characters" }));
                                 return;
                             }
 
@@ -3692,7 +3701,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This request is not for this validator" }));
                                 return;
                             }
-                            var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildRecoverySignMessage(requesterAddress, peerAddress, timestamp);
+                            var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildRecoverySignMessage(requesterAddress, peerAddress, timestamp, nonce);
                             var sigValid = SignatureService.VerifySignature(requesterAddress, signMessage, signature);
                             if (!sigValid)
                             {
@@ -3700,6 +3709,21 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid signature" }));
                                 return;
+                            }
+
+                            // A request with a nonce is answered once. Its signature covers the nonce and has just been
+                            // checked, so only the requester's own requests are remembered; the same one sent again is
+                            // refused here, before it takes a place or counts as one of the requester's answers.
+                            if (!string.IsNullOrEmpty(nonce))
+                            {
+                                var noted = FrostPeerKeyBackup.NoteRecoveryRequest(requesterAddress, nonce, timestamp, now);
+                                if (noted != FrostPeerKeyBackup.RecoveryRequestNote.New)
+                                {
+                                    var again = noted == FrostPeerKeyBackup.RecoveryRequestNote.SeenBefore;
+                                    context.Response.StatusCode = again ? StatusCodes.Status409Conflict : StatusCodes.Status429TooManyRequests;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = again ? "This recovery request was already received." : "Too many recovery requests from this validator; ask again later." }));
+                                    return;
+                                }
                             }
 
                             // Retrieve all stored backups for this owner
