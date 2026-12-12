@@ -57,8 +57,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             && BtcAttestStore.ScriptRowsForVault(row.SmartContractUID, db).Any(k => string.Equals(k.ScriptHex, scriptHex, StringComparison.OrdinalIgnoreCase));
 
         /// <summary>Whether a transaction already settled a row of the vault: one transaction pays one, whichever of its coins is looked at.</summary>
+        /// The transaction that settled a row is always among its pins (a pin is never removed), so the rows read are those
+        /// the pin index finds for it, not every settled row the vault has ever had, once for each coin.
         private static bool PaidAlready(string vault, string txid, LiteDatabase? db) =>
-            BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Settled, db).Any(r => r.SettledTxid == txid);
+            BtcAttestStore.WithdrawalsPinnedBy(vault, txid, db).Any(r => r.State == VaultWithdrawalState.Settled && r.SettledTxid == txid);
 
         /// <summary>The spends of one transaction in a report's effects: the vault coins it spent, and what they held.</summary>
         private static (List<string> Inputs, long Sats) SpendsOf(string txid, string vault, IReadOnlyList<BtcCoinEffect> effects)
@@ -82,9 +84,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var open = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting, db).Concat(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned, db))
                 .OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal);
             var leftTheVault = LeftTheVault(vault, inputSats, spend.Outputs, db);
+            VaultShortfall? figure = null; // read once: nothing is written until a row takes the payment
             foreach (var row in open)
             {
-                ShareOfWaiting(row, leftTheVault, vfxHeight, db);
+                ShareOfWaiting(row, leftTheVault, vfxHeight, db, ref figure);
                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db);
                 if (paid == null) continue;
                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
@@ -122,10 +125,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// left the vault and settled nothing yet (<paramref name="leftTheVaultSats"/>): it is not counted as part of the
         /// shortfall, or a payment smaller than the row is owed would look like enough.
         /// </summary>
-        private static void ShareOfWaiting(VaultWithdrawalRow row, long leftTheVaultSats, long vfxHeight, LiteDatabase? db)
+        /// <paramref name="figure"/> is the vault's figures, read on the first row that needs them and kept by the caller for
+        /// the rows after it: the same as reading them for each row, as nothing is written in between.
+        private static void ShareOfWaiting(VaultWithdrawalRow row, long leftTheVaultSats, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
         {
             if (vfxHeight >= Globals.VaultShortfallSharedFromStartHeight && row.State == VaultWithdrawalState.Waiting && !row.IsSweep)
-                row.ShortfallShareSats = ShareLeftUnpaid(row, vfxHeight, db, leftTheVaultSats);
+                row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), leftTheVaultSats);
         }
 
         /// <summary>What a transaction took out of a vault: the coins it spent less what it paid back to an address of the vault.</summary>
@@ -139,14 +144,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// A waiting row takes the payment a transaction already made for its destination and amount, if the vault has one
         /// kept and still claimable: settled by it, nothing fixed. True when it did.
         /// </summary>
-        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        private static bool ClaimRememberedPayment(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
         {
             if (!BtcAttestRules.PaysByDestination(vfxHeight) || row.State != VaultWithdrawalState.Waiting || row.IsSweep || string.IsNullOrEmpty(row.DestinationScriptHex)) return false;
-            foreach (var payment in BtcAttestStore.PaymentsOf(row.SmartContractUID, db)
-                         .Where(p => p.ClaimedByRef == null && !p.Dropped && p.SeenAtVfxHeight >= vfxHeight - BtcAttestRules.RememberedPaymentBlocks)
+            // The vault's figures are read once (the caller keeps them): nothing is written until a payment pays the row.
+            foreach (var payment in BtcAttestStore.PaymentsOfSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db)
+                         .Where(p => p.ClaimedByRef == null && !p.Dropped)
                          .OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
             {
-                ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, payment.InputSats, payment.Outputs, db), vfxHeight, db);
+                ShareOfWaiting(row, LeftTheVault(row.SmartContractUID, payment.InputSats, payment.Outputs, db), vfxHeight, db, ref figure);
                 var paid = PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db);
                 if (paid == null) continue;
                 payment.ClaimedByRef = row.Ref;

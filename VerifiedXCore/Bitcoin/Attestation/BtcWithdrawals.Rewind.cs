@@ -200,10 +200,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (request == null)
                 // As in Settle: gone only by a fault of this node's store. OnRewind reports it and passes it on.
                 throw new System.IO.IOException($"Withdrawal {row.Ref} was un-completed by a Bitcoin rewind but its request row is missing.");
+            var wasCompleted = request.IsCompleted && request.Status == VBTCWithdrawalStatus.Completed;
             request.Status = VBTCWithdrawalStatus.Requested;
             request.IsCompleted = false;
             request.BTCTxHash = null;
             VBTCWithdrawalRequest.Save(request, true);
+            if (wasCompleted) VaultFigures.AddCompleted(row.SmartContractUID, -request.Amount, db);
             VBTCWithdrawalRequest.SaveCompletionRecord(request.TransactionHash, request.SmartContractUID, null, null);
             NoteOnLocalRecordReopened(request);
             SCLogUtility.Log($"Bitcoin rewind to block {bitcoinHeight}: vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} is no longer completed ({paidBy} was in a block Bitcoin dropped); it is pinned again.", "BtcWithdrawals.Unsettle()");

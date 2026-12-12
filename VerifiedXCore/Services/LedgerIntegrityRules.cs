@@ -763,7 +763,7 @@ namespace VerifiedXCore.Services
             if (VBTCWithdrawalRequest.GetVBTCWithdrawalRequestDb() is { } requests
                 && VBTCWithdrawalRequest.RowsOfContract(requests, uid).Any(x => x.TransactionHash != null && x.TransactionHash != ""))
                 return again;
-            if (VBTCBridgeLockState.GetCollection().Exists(x => x.SmartContractUID == uid))
+            if (VBTCBridgeLockState.AnyOfVault(uid))
                 return again;
 
             var colon = uid.LastIndexOf(':');
