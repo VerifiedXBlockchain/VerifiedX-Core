@@ -34,11 +34,12 @@ namespace VerifiedXCore.Tests
     {
         private sealed class Caster
         {
-            public PrivateKey Key { get; } = new("secp256k1");
+            public PrivateKey Key { get; }
             public string Pub { get; }
             public string Address { get; }
-            public Caster()
+            public Caster(System.Numerics.BigInteger? secret = null)
             {
+                Key = new PrivateKey("secp256k1", secret);
                 Pub = "04" + Convert.ToHexString(Key.publicKey().toString()).ToLowerInvariant();
                 Address = AccountData.GetHumanAddress(Pub);
             }
@@ -72,7 +73,7 @@ namespace VerifiedXCore.Tests
         private readonly string _run = Guid.NewGuid().ToString("N");
         private readonly List<string> _burns = new();
         private readonly List<string> _members = new();
-        private readonly Caster _me = new();
+        private Caster _me = new();
 
         public BurnExitRoundTests()
         {
@@ -84,10 +85,8 @@ namespace VerifiedXCore.Tests
             DbContext.Initialize();
             Globals.LastBlock = new Block { Height = 960 };
             Globals.BlockCasters = new ConcurrentBag<Peers>();
-            AccountData.GetAccounts().InsertSafe(new Account { Address = _me.Address, PublicKey = _me.Pub, PrivateKey = "0" + _me.Key.secret.ToString("x") });
-            Globals.ValidatorAddress = _me.Address;
             Globals.IsBlockCaster = true;
-            Join(_me);
+            BecomeMe(_me);
         }
 
         public void Dispose()
@@ -179,17 +178,23 @@ namespace VerifiedXCore.Tests
 
         private static string HashOf(Caster c, string burn) => BridgeCasterConsensus.ComputeProposalHash(c.Address, burn, TimeUtil.GetTime());
 
-        /// <summary>Casters whose proposals for the burn have lower hashes than this node's in the current election window, lowest first.</summary>
-        private List<Caster> LowerThanMe(string burn, int count)
+        /// <summary>This node validates as <paramref name="c"/>: its account holds the key, and it is of the committee.</summary>
+        private void BecomeMe(Caster c)
         {
-            var mine = HashOf(_me, burn);
-            var lower = new List<Caster>();
-            while (lower.Count < count)
-            {
-                var c = new Caster();
-                if (string.Compare(HashOf(c, burn), mine, StringComparison.OrdinalIgnoreCase) < 0) lower.Add(c);
-            }
-            return lower.OrderBy(c => HashOf(c, burn), StringComparer.OrdinalIgnoreCase).ToList();
+            AccountData.GetAccounts().InsertSafe(new Account { Address = c.Address, PublicKey = c.Pub, PrivateKey = "0" + c.Key.secret.ToString("x") });
+            Globals.ValidatorAddress = c.Address;
+            _me = Join(c);
+        }
+
+        /// <summary>
+        /// <paramref name="count"/> + 1 new casters ranked by their hash for the burn in the current election window: this
+        /// node becomes the highest, and the others are returned lowest first.
+        /// </summary>
+        private List<Caster> MeAndLower(string burn, int count)
+        {
+            var ranked = Enumerable.Range(0, count + 1).Select(_ => new Caster()).OrderBy(c => HashOf(c, burn), StringComparer.OrdinalIgnoreCase).ToList();
+            BecomeMe(ranked[^1]);
+            return ranked.Take(count).ToList();
         }
 
         /// <summary>
@@ -225,7 +230,7 @@ namespace VerifiedXCore.Tests
             var record = Track(1);
             var burn = record.BaseBurnTxHash;
             await AwayFromAWindowEdge();
-            var handler = Join(LowerThanMe(burn, 1)[0]);
+            var handler = Join(MeAndLower(burn, 1)[0]);
             var early = Join(new Caster());
             var onTime = new List<Caster>();
             while (2 + onTime.Count + 1 < RequiredCasterSignatures) onTime.Add(Join(new Caster()));
@@ -318,7 +323,7 @@ namespace VerifiedXCore.Tests
             var record = Track(3);
             var burn = record.BaseBurnTxHash;
             await AwayFromAWindowEdge();
-            var lower = LowerThanMe(burn, 2);
+            var lower = MeAndLower(burn, 2);
             var hidden = Join(lower[0]); var next = Join(lower[1]);
             var sideA = Join(new Caster()); var sideB = Join(new Caster());
 
@@ -363,19 +368,60 @@ namespace VerifiedXCore.Tests
             var elected = casters[0].Address;
 
             var agreed = casters.Take(3).Select(c => Confirmation(c, burn, elected, now)).ToList();
-            Assert.Null(NotSeenByAll(record, agreed, now, committee));
+            Assert.Null(NotSeenByAll(record, agreed, proposals, now, committee));
 
             // One caster names another handler: nobody is passed over.
             var oneApart = agreed.Append(Confirmation(casters[3], burn, casters[4].Address, now)).ToList();
-            Assert.Null(NotSeenByAll(record, oneApart, now, committee));
+            Assert.Null(NotSeenByAll(record, oneApart, proposals, now, committee));
 
             // Two do: the one named with the lowest hash was not held by them.
             var twoApart = oneApart.Append(Confirmation(casters[4], burn, casters[4].Address, now)).ToList();
-            Assert.Equal(elected, NotSeenByAll(record, twoApart, now, committee));
+            Assert.Equal(elected, NotSeenByAll(record, twoApart, proposals, now, committee));
+
+            // A handler named whose proposal this node does not hold: it cannot rank them, and concludes nothing.
+            Assert.Null(NotSeenByAll(record, twoApart, proposals.Where(p => p.ProposerCasterAddress != casters[4].Address), now, committee));
 
             // Every proposer passed over: the election still has one.
             foreach (var c in casters) record.PassedOverHandlers[c.Address] = 960;
             Assert.Equal(elected, ElectHandler(record, proposals, committee));
+        }
+
+        /// <summary>
+        /// Two casters whose rounds started either side of an election window's boundary hold the same proposals and
+        /// confirmations: they pass over the same caster, the one whose signed proposal hash is lowest, as their elections
+        /// rank it. Ranked by each caster's own window, they passed over different casters and kept the elections split.
+        /// </summary>
+        [Fact]
+        public void CastersWhoseRoundsStartedEitherSideOfAWindowBoundary_PassOverTheSameCaster()
+        {
+            var record = Track(6);
+            var burn = record.BaseBurnTxHash;
+            const long boundary = 1_700_000_400; // a multiple of the election window
+            Assert.Equal(0, boundary % BridgeCasterConsensus.ELECTION_WINDOW_SECONDS);
+            string Hash(Caster c, long at) => BridgeCasterConsensus.ComputeProposalHash(c.Address, burn, at);
+            bool Lower(Caster x, Caster y, long at) => string.Compare(Hash(x, at), Hash(y, at), StringComparison.OrdinalIgnoreCase) < 0;
+
+            // Two handlers whose order is not the same in the windows either side of the boundary: fixed keys, a bounded search.
+            var keys = Enumerable.Range(1, 40).Select(i => new Caster(new System.Numerics.BigInteger(1_000_003 + i))).ToList();
+            var a = keys[0];
+            var b = keys.Skip(1).First(k => Lower(a, k, boundary - 1) != Lower(a, k, boundary));
+            var confirmers = keys.Skip(1).Where(k => k != b).Take(4).ToList();
+            foreach (var c in keys) Join(c);
+            var committee = new HashSet<string>(keys.Select(k => k.Address), StringComparer.Ordinal);
+
+            // The proposals both casters hold, each signed in the window before the boundary; two confirmations for each handler.
+            var proposals = new[] { Proposal(a, burn, boundary - 30), Proposal(b, burn, boundary - 30) };
+            var held = new[]
+            {
+                Confirmation(confirmers[0], burn, a.Address, boundary), Confirmation(confirmers[1], burn, a.Address, boundary),
+                Confirmation(confirmers[2], burn, b.Address, boundary), Confirmation(confirmers[3], burn, b.Address, boundary),
+            };
+            var signedLowest = Lower(a, b, boundary - 30) ? a.Address : b.Address;
+
+            var before = NotSeenByAll(record, held, proposals, boundary - 5, committee);
+            var after = NotSeenByAll(record, held, proposals, boundary + 5, committee);
+            Assert.Equal(signedLowest, before);
+            Assert.Equal(before, after);
         }
 
         // ── The stuck-exit timer ─────────────────────────────────────────────────────────────────────────────
@@ -393,7 +439,7 @@ namespace VerifiedXCore.Tests
             var record = Track(5, r => r.FailedRounds = 5);
             var burn = record.BaseBurnTxHash;
             await AwayFromAWindowEdge();
-            var handler = Join(LowerThanMe(burn, 1)[0]);
+            var handler = Join(MeAndLower(burn, 1)[0]);
             var voters = new List<Caster>();
             while (2 + voters.Count < RequiredCasterSignatures) voters.Add(Join(new Caster()));
 

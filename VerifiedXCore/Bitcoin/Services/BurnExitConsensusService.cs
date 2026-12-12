@@ -1007,7 +1007,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (confirmations.Count < RequiredCasterSignatures)
             {
                 // The casters elected different handlers: the one some of them did not see is passed over from now on.
-                if (NotSeenByAll(record, confirmDict.Values, proposalTimestamp, countingCommittee) is { } unseen)
+                if (NotSeenByAll(record, confirmDict.Values, proposalDict.Values, proposalTimestamp, countingCommittee) is { } unseen)
                 {
                     record.PassedOverHandlers[unseen] = Globals.LastBlock?.Height ?? 0;
                     LogUtility.Log($"[BurnExitConsensus] {baseBurnTxHash}: the casters elected different handlers; {unseen}, whose proposal not all of them held, is passed over in its elections for {PassOverBlocks} blocks.", "BurnExitConsensusService");
@@ -1133,23 +1133,28 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// After a round short of the threshold, the proposer some casters did not hold when they elected, or null. A caster
-        /// elects the lowest hash among the proposals it holds, and a proposer's hash for a burn is the same for every caster
-        /// within an election window: when this round's confirmations name different handlers, the one named with the lowest
-        /// hash in this round's window was not held by the casters that named another, and passing it over lets the next
-        /// rounds agree. Only when at least two committee casters named another handler: one caster's confirmation alone has
-        /// nobody passed over. Only this round's committee confirmations for the burn as the record holds it are read, one
-        /// per caster (its newest).
+        /// elects the lowest signed hash among the proposals it holds: when this round's confirmations name different
+        /// handlers, the one whose proposal held here has the lowest hash was not held by the casters that named another,
+        /// and passing it over lets the next rounds agree. Ranked by the proposals' own signed hashes, as the election ranks
+        /// them, so casters holding the same proposals pass over the same caster whenever their rounds started. Only when
+        /// this node holds a proposal of every handler named, and at least two committee casters named another handler than
+        /// the lowest: one caster's confirmation alone has nobody passed over. Only this round's committee confirmations for
+        /// the burn as the record holds it are read, one per caster (its newest).
         /// </summary>
-        internal static string? NotSeenByAll(ProcessedBurnRecord record, IEnumerable<BurnExitConfirmation> held, long roundStartedAt, HashSet<string> committee)
+        internal static string? NotSeenByAll(ProcessedBurnRecord record, IEnumerable<BurnExitConfirmation> held, IEnumerable<BurnExitProposal> proposals,
+            long roundStartedAt, HashSet<string> committee)
         {
             var named = held
                 .Where(c => c.Timestamp >= roundStartedAt - BridgeCasterConsensus.PROPOSAL_MAX_SKEW_SECONDS && committee.Contains(c.AgreedHandlerAddress ?? "")
                     && IsVoteForTheBurn(record, c, committee))
                 .ToList();
-            var lowest = named.Select(c => c.AgreedHandlerAddress).Distinct(StringComparer.Ordinal)
-                .OrderBy(h => BridgeCasterConsensus.ComputeProposalHash(h, record.BaseBurnTxHash, roundStartedAt), StringComparer.OrdinalIgnoreCase)
-                .FirstOrDefault();
-            if (lowest == null) return null;
+            var handlers = named.Select(c => c.AgreedHandlerAddress).Distinct(StringComparer.Ordinal).ToList();
+            if (handlers.Count < 2) return null;
+            var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var p in proposals)
+                if (p != null && !string.IsNullOrEmpty(p.ProposerCasterAddress)) hashes[p.ProposerCasterAddress] = p.ProposerHash ?? "";
+            if (handlers.Any(h => !hashes.ContainsKey(h))) return null; // not all ranked here: nothing is concluded
+            var lowest = handlers.OrderBy(h => hashes[h], StringComparer.OrdinalIgnoreCase).ThenBy(h => h, StringComparer.Ordinal).First();
             var namedAnother = named.Where(c => c.AgreedHandlerAddress != lowest).Select(c => c.ConfirmingCasterAddress).Distinct(StringComparer.Ordinal).Count();
             return namedAnother >= 2 ? lowest : null;
         }
