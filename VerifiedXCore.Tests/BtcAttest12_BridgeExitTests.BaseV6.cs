@@ -564,5 +564,88 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BaseValidatorSyncService.V6Step.Execute, BaseValidatorSyncService.PendingStep(eta, eta + BaseValidatorSyncService.ProposalGraceSeconds));
             Assert.Equal(BaseValidatorSyncService.V6Step.Propose, BaseValidatorSyncService.PendingStep(eta, eta + BaseValidatorSyncService.ProposalGraceSeconds + 1));
         }
+
+        /// <summary>
+        /// The V6 change's network for the left-out tests: <paramref name="seats"/> seats, the first three on the contract with
+        /// an outsider that leaves; the rest are added. Returns the keys, the network, the validator in turn and what was sent.
+        /// </summary>
+        private async Task<(List<V> Keys, Dictionary<string, string> At, BaseSignerSetTests.ValidatorNetwork Network, V First, string Contract, string Outsider)> V6ChangeNetwork(int seats, string name)
+        {
+            await Start();
+            if (BlockchainData.GetBlockByHeight(1) == null)
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 1, Hash = "change-point-1", Transactions = new List<VerifiedXCore.Models.Transaction>() });
+            var keys = Enumerable.Range(0, seats).Select(_ => NewKey()).ToList();
+            var at = new Dictionary<string, string>();
+            for (var i = 0; i < keys.Count; i++)
+            {
+                var v = keys[i];
+                at[$"10.0.7.{i + 1}"] = v.Address;
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+                {
+                    Height = 30 + i, Hash = $"reg{30 + i}-{Guid.NewGuid():N}",
+                    Transactions = new List<VerifiedXCore.Models.Transaction> { new()
+                    {
+                        TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = "rg" + i,
+                        Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = $"10.0.7.{i + 1}", FrostPublicKey = v.Pub, IsS3C = false }),
+                    } },
+                });
+            }
+            VBTCValidatorRegistry.InvalidateCache();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 4 * BaseValidatorSyncService.SubmitTurnBlocks; i++) await Apply(Tip + 1);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var outsider = "0x" + new string('d', 40);
+            var seed = VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(1)!;
+            var first = keys.Take(3).OrderBy(k => BaseSignerSetPolicy.RankOf(seed, Base(k)), StringComparer.Ordinal).First();
+            return (keys, at, new BaseSignerSetTests.ValidatorNetwork(at), first, ContractFor(name), outsider);
+        }
+
+        /// <summary>
+        /// On the V6 contract, end to end: three added seats that stop answering one round after another no longer
+        /// stop the change's additions after three rounds; the two that keep answering go in with the removal.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_AddedSeatsDroppingOutRoundAfterRound_DoNotStopTheOthers()
+        {
+            var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(8, nameof(FromTheV6Height_AddedSeatsDroppingOutRoundAfterRound_DoNotStopTheOthers));
+            using var seats = new SeatsInForce(keys, rolesHeight: 1);
+            using var v6 = new V6From(1);
+            using var asValidator = new AsValidator(first, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(keys[0]), Base(keys[1]), Base(keys[2]), outsider }, VbtcbTypedData.MessageVersionV6, 3, 5));
+            // keys[3] answers nothing, keys[4] only its first request, keys[5] only its first two; keys[6] and keys[7] stay.
+            var answersFor = new Dictionary<string, int> { [at.Single(x => x.Value == keys[3].Address).Key] = 0,
+                [at.Single(x => x.Value == keys[4].Address).Key] = 1, [at.Single(x => x.Value == keys[5].Address).Key] = 2 };
+            var requests = new Dictionary<string, int>();
+            network.Refuses = (ip, _) =>
+            {
+                if (!answersFor.TryGetValue(ip, out var answers)) return false;
+                lock (requests) { requests[ip] = requests.TryGetValue(ip, out var n) ? n + 1 : 1; return requests[ip] > answers; }
+            };
+            var sent = new List<(string Function, object[] Args)>();
+            var (priorFactory, priorSubmit, priorEta) = (Globals.HttpClientFactory, BaseValidatorSyncService.SubmitForTests, BaseValidatorSyncService.PendingChangeEtaForTests);
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, args) => { lock (sent) sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            BaseValidatorSyncService.PendingChangeEtaForTests = () => Task.FromResult<System.Numerics.BigInteger?>(0);
+            try
+            {
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                await BaseValidatorSyncService.SyncOnceAsync();
+                System.Threading.SpinWait.SpinUntil(() => BaseSignerSetTests.ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("proposeValidatorChange", fn);
+                var add = new[] { Base(keys[6]), Base(keys[7]) }.OrderBy(a => a, StringComparer.Ordinal).ToList();
+                Assert.Equal(add, (List<string>)args[0]);
+                Assert.Equal(new[] { outsider }, (List<string>)args[1]);
+            }
+            finally
+            {
+                Globals.HttpClientFactory = priorFactory;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.PendingChangeEtaForTests = priorEta;
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+            }
+        }
     }
 }

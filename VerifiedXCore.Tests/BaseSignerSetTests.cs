@@ -499,6 +499,11 @@ namespace VerifiedXCore.Tests
             public readonly HashSet<string> Down = new();
             /// <summary>By IP: nodes that take a request and never answer it.</summary>
             public readonly HashSet<string> Silent = new();
+            /// <summary>
+            /// Whether the node at an IP (first argument) does not answer a request from the node with a VFX address (second): a
+            /// node that answers some nodes and not others.
+            /// </summary>
+            public Func<string, string, bool>? Refuses;
             /// <summary>One node answers at a time: each answers as Globals.ValidatorAddress, which the process has one of.</summary>
             private readonly System.Threading.SemaphoreSlim _oneAnswering = new(1, 1);
             /// <summary>
@@ -524,6 +529,7 @@ namespace VerifiedXCore.Tests
                     var ip = request.RequestUri!.Host;
                     if (_net.Down.Contains(ip) || _net._addressAt(ip) is not { } address) throw new System.Net.Http.HttpRequestException("unreachable");
                     if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
+                    if (_net.Refuses?.Invoke(ip, Globals.ValidatorAddress) == true) throw new System.Net.Http.HttpRequestException("refused");
                     var body = await request.Content!.ReadAsStringAsync(ct);
                     var turn = _answering.Value ? _net._oneAskedWhileAnswering : _net._oneAnswering;
                     await turn.WaitAsync(ct);
@@ -2129,6 +2135,38 @@ namespace VerifiedXCore.Tests
         }
 
         // ── Newcomers that pick whom they answer ─────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Newcomers that stop answering one round after another no longer stop the epoch's additions after
+        /// three rounds. Each costs one round, and the rounds go on while the list still loses someone, so the newcomers
+        /// that keep answering go in. Run on the routine all three senders (validators, casters, the V6 change) share.
+        /// </summary>
+        [Fact]
+        public async Task NewcomersDroppingOutRoundAfterRound_CostARoundEach_AndTheRestGoIn()
+        {
+            var full = Enumerable.Range(1, 6).Select(i => "0x" + i.ToString("x").PadLeft(40, '0')).ToArray();
+            var leaveAfter = new Dictionary<string, int> { [full[0]] = 0, [full[1]] = 1, [full[2]] = 2, [full[3]] = 3 };   // answers this many rounds, then stops
+            var asked = new Dictionary<string, int>();
+            var rounds = 0;
+            byte[] DigestOf(string[] list) { rounds++; return System.Text.Encoding.UTF8.GetBytes(string.Join(",", list)); }
+            Func<string, CancellationToken, Task<string?>> AskFor(string[] list, byte[] digest) => (m, _) =>
+            {
+                lock (asked) asked[m] = asked.TryGetValue(m, out var n) ? n + 1 : 1;
+                return Task.FromResult(leaveAfter.TryGetValue(m, out var stays) && asked[m] > stays ? null : $"{m}|{string.Join(",", list)}");
+            };
+            var (list, own, overFull) = await BaseValidatorSyncService.SeatSignaturesAsync(full, DigestOf, AskFor, _ => true);
+            Assert.Equal(new[] { full[4], full[5] }, list);
+            Assert.Equal(5, rounds);                                                  // one round per newcomer that left, and the last
+            Assert.Equal(list, own.Keys.OrderBy(k => k, StringComparer.Ordinal));
+            Assert.All(own, kv => Assert.Equal($"{kv.Key}|{string.Join(",", list)}", kv.Value));   // each over the list that is sent
+            Assert.Equal(full.Skip(1), overFull.Keys.OrderBy(k => k, StringComparer.Ordinal));     // the first round's, over the full list
+
+            // Nobody answers: nothing to add, after one round.
+            rounds = 0;
+            var none = await BaseValidatorSyncService.SeatSignaturesAsync(full, DigestOf, (_, _) => (_, _) => Task.FromResult<string?>(null), _ => true);
+            Assert.Empty(none.List);
+            Assert.Equal(1, rounds);
+        }
 
         /// <summary>
         /// A newcomer whose read of the contract is out of date (an admin change just went through) no longer

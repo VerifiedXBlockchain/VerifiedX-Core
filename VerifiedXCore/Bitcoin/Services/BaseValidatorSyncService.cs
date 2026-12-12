@@ -696,10 +696,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         ipOf.TryAdd(b, c.IPAddress);
             var ask = leftOut.Where(c => !(_leftOutAnswers.TryGetValue(Key(c), out var known) && now - known.At < TimeSpan.FromMinutes(1)) && ipOf.ContainsKey(c)).ToList();
             var fullList = full.ToArray();
+            var body = RequestBody(action, fullList, removes, epoch, nonce);
             // Every candidate asked is waited for, to the deadline: a check cut short because another signed first would
             // be kept as "did not answer", and a member could then leave out only that one.
             var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(ask,
-                (c, ct) => AskAsync(ipOf[c], action, fullList, epoch, nonce, fullDigest, c, removes, ct),
+                (c, ct) => AskAsync(ipOf[c], action, fullList, epoch, nonce, fullDigest, c, removes, ct, body: body),
                 signature => signature != null, enough: ask.Count, perPeer: LeftOutDeadline, grace: TimeSpan.Zero);
             foreach (var c in ask)
                 _leftOutAnswers[Key(c)] = (DateTime.UtcNow, answers.TryGetValue(c, out var signature) && signature != null, epoch);
@@ -789,22 +790,15 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             // Each newcomer signs its own addition over the exact list; one that does not answer waits for the next epoch.
-            var adds = plan.Adds.ToArray();
-            var own = new Dictionary<string, string>();
-            var allSigned = false;
-            for (var round = 0; round < 3 && adds.Length > 0 && !allSigned; round++)
+            byte[] AddDigest(string[] list) => VbtcbTypedData.AddValidatorsDigest(list, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
+            Func<string, CancellationToken, Task<string?>> AskSeat(string[] list, byte[] digest)
             {
-                own.Clear();
-                var digest = VbtcbTypedData.AddValidatorsDigest(adds, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-                var list = adds;
-                foreach (var (a, sig) in await AskEachAsync(list.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "ADD", list, epoch, nonce, digest, m, cancel: ct)))
-                    own[a] = sig;
-                allSigned = own.Count == adds.Length;
-                if (!allSigned) adds = adds.Where(own.ContainsKey).ToArray();   // signed over the longer list: asked again
+                var body = RequestBody("ADD", list, null, epoch, nonce);
+                return (m, ct) => AskAsync(ipOf[m], "ADD", list, epoch, nonce, digest, m, cancel: ct, body: body);
             }
-            if (!allSigned || adds.Length == 0) return;
-            var memberSigs = await CollectAsync("ADD", adds, epoch, nonce, members, ipOf, myBase, view,
-                VbtcbTypedData.AddValidatorsDigest(adds, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress));
+            var (adds, own, _) = await SeatSignaturesAsync(plan.Adds.ToArray(), AddDigest, AskSeat, ipOf.ContainsKey);
+            if (adds.Length == 0) return;
+            var memberSigs = await CollectAsync("ADD", adds, epoch, nonce, members, ipOf, myBase, view, AddDigest(adds));
             if (!UserBridgeMintService.Enough(view, view.RequiredMintSignatures, memberSigs.Keys))
             {
                 LogUtility.Log($"[BaseValidatorSync] Addition for epoch {epoch}: {Tally(view, memberSigs)}.", "BaseValidatorSyncService");
@@ -923,19 +917,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // Each added validator signs the same change itself. One that does not answer is left out and the others are asked
             // again over the shorter list (what they signed was the longer one's digest); it waits for a later change point.
-            var own = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var allSigned = add.Length == 0;
-            for (var round = 0; round < 3 && add.Length > 0 && !allSigned; round++)
+            Func<string, CancellationToken, Task<string?>> AskSeat(string[] list, byte[] digest)
             {
-                own.Clear();
-                var list = add;
-                var roundDigest = VbtcbTypedData.ProposeValidatorChangeDigest(list, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-                foreach (var (a, sig) in await AskEachAsync(list.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "CHANGE", list, changePoint, nonce, roundDigest, m, remove, ct)))
-                    own[a] = sig;
-                allSigned = own.Count == list.Length;
-                if (!allSigned) add = list.Where(own.ContainsKey).ToArray();
+                var body = RequestBody("CHANGE", list, remove, changePoint, nonce);
+                return (m, ct) => AskAsync(ipOf[m], "CHANGE", list, changePoint, nonce, digest, m, remove, ct, body);
             }
-            if (!allSigned) add = Array.Empty<string>();
+            var (signedAdd, own, _) = await SeatSignaturesAsync(add, list => VbtcbTypedData.ProposeValidatorChangeDigest(list, remove, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress),
+                AskSeat, ipOf.ContainsKey);
+            add = signedAdd;
             if (add.Length < change.Add.Count)
                 LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {add.Length} of {change.Add.Count} new validators signed their own seat; the others wait.", "BaseValidatorSyncService");
 
@@ -1152,29 +1141,21 @@ namespace VerifiedXCore.Bitcoin.Services
         private static async Task<bool> SendCasterChangeAsync(BaseSignerSetPolicy.CasterPlan plan, BaseBridgeService.SignerView view, long epoch,
             string nonce, List<string> members, Dictionary<string, string> ipOf, string myBase)
         {
-            var add = plan.Add.ToArray();
             var remove = plan.Remove.ToArray();
-            var seat = new Dictionary<string, string>();
-            var allSigned = add.Length == 0;
-            for (var round = 0; round < 3 && add.Length > 0 && !allSigned; round++)
+            byte[] CasterDigest(string[] list) => VbtcbTypedData.UpdateCastersDigest(list, remove, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
+            Func<string, CancellationToken, Task<string?>> AskSeat(string[] list, byte[] digest)
             {
-                seat.Clear();
-                var roundDigest = VbtcbTypedData.UpdateCastersDigest(add, remove, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-                var list = add;
-                foreach (var (a, sig) in await AskEachAsync(list.Where(ipOf.ContainsKey), (m, ct) => AskAsync(ipOf[m], "CASTERS", list, epoch, nonce, roundDigest, m, remove, ct)))
-                    seat[a] = sig;
-                allSigned = seat.Count == add.Length;
-                if (!allSigned) add = add.Where(seat.ContainsKey).ToArray();   // signed over the longer list: asked again
+                var body = RequestBody("CASTERS", list, remove, epoch, nonce);
+                return (m, ct) => AskAsync(ipOf[m], "CASTERS", list, epoch, nonce, digest, m, remove, ct, body);
             }
-            if (!allSigned) add = Array.Empty<string>();
+            var (add, seat, _) = await SeatSignaturesAsync(plan.Add.ToArray(), CasterDigest, AskSeat, ipOf.ContainsKey);
             var after = view.CasterList.Count - remove.Length + add.Length;
             if (add.Length + remove.Length == 0 || after < BaseSignerSetPolicy.MinCasters || after > BaseSignerSetPolicy.MaxCasters)
             {
                 LogUtility.Log($"[BaseValidatorSync] Caster change for epoch {epoch}: {plan.Add.Count - add.Length} new casters did not sign their own seat; nothing to send yet.", "BaseValidatorSyncService");
                 return false;
             }
-            var digest = VbtcbTypedData.UpdateCastersDigest(add, remove, epoch, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-            var sigs = await CollectAsync("CASTERS", add, epoch, nonce, members, ipOf, myBase, view, digest, remove,
+            var sigs = await CollectAsync("CASTERS", add, epoch, nonce, members, ipOf, myBase, view, CasterDigest(add), remove,
                 signed => UserBridgeMintService.EnoughForCasterChange(view, signed));
             if (!UserBridgeMintService.EnoughForCasterChange(view, sigs.Keys))
             {
@@ -1205,9 +1186,10 @@ namespace VerifiedXCore.Bitcoin.Services
             // The members are asked together and the wait ends once the signatures that have come meet the thresholds. Asked
             // one after another, each member that did not answer added its whole deadline to the collection.
             var asked = members.Where(m => !sigs.ContainsKey(m) && ipOf.ContainsKey(m)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var body = RequestBody(action, targets, removes, epoch, nonce);
             var signedSoFar = new HashSet<string>(sigs.Keys, StringComparer.OrdinalIgnoreCase);
             var answers = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked,
-                async (m, ct) => (Member: m, Signature: await AskAsync(ipOf[m], action, targets, epoch, nonce, digest, m, removes, ct)),
+                async (m, ct) => (Member: m, Signature: await AskAsync(ipOf[m], action, targets, epoch, nonce, digest, m, removes, ct, body)),
                 answer =>
                 {
                     if (answer.Signature == null) return false;
@@ -1232,15 +1214,45 @@ namespace VerifiedXCore.Bitcoin.Services
             return asked.Where(m => answers.TryGetValue(m, out var signature) && signature != null).Select(m => (m, answers[m]!)).ToList();
         }
 
+        /// <summary>
+        /// The additions' own signatures over the list that is sent. Each round asks every addition on the list as it stands;
+        /// one that does not sign is left out and the rest are asked again over the shorter list (what they signed was the
+        /// longer one's digest). The rounds go on while the list still loses someone, so additions that stop answering one
+        /// after another each cost a round and leave the others to go in: at most one round per addition, and the list the
+        /// last round asked for is signed by everyone on it (or empty). The first round's signatures, over the full list,
+        /// are returned too. <paramref name="askFor"/> gives, for a list and its digest, how
+        /// each addition is asked (the request built once for all of them).
+        /// </summary>
+        internal static async Task<(string[] List, Dictionary<string, string> Own, Dictionary<string, string> OverFull)> SeatSignaturesAsync(
+            string[] full, Func<string[], byte[]> digestOf, Func<string[], byte[], Func<string, CancellationToken, Task<string?>>> askFor, Func<string, bool> reachable)
+        {
+            var list = full;
+            var own = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string>? overFull = null;
+            while (list.Length > 0)
+            {
+                var asked = list;
+                var digest = digestOf(asked);
+                own = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (a, sig) in await AskEachAsync(asked.Where(reachable), askFor(asked, digest)))
+                    own[a] = sig;
+                overFull ??= new Dictionary<string, string>(own, StringComparer.OrdinalIgnoreCase);
+                if (asked.All(own.ContainsKey)) break;
+                list = asked.Where(own.ContainsKey).ToArray();
+            }
+            return (list, own, overFull ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        }
+
         private static string Tally(BaseBridgeService.SignerView view, Dictionary<string, string> sigs) =>
             $"{view.Validators.Count(sigs.ContainsKey)}/{view.RequiredMintSignatures} validator and {view.CasterList.Count(sigs.ContainsKey)}/{view.RequiredCasterSignatures} caster signatures";
 
         /// <summary>One validator's signature over the digest, or null when it refuses, cannot be reached, or signs with another key.</summary>
-        private static async Task<string?> AskAsync(string ip, string action, string[] targets, long epoch, string nonce, byte[] digest, string expectedSigner, string[]? removes = null, CancellationToken cancel = default)
+        private static async Task<string?> AskAsync(string ip, string action, string[] targets, long epoch, string nonce, byte[] digest, string expectedSigner, string[]? removes = null, CancellationToken cancel = default,
+            string? body = null)
         {
             try
             {
-                var body = Newtonsoft.Json.JsonConvert.SerializeObject(SignedRequest(action, targets, removes, epoch, nonce));
+                body ??= RequestBody(action, targets, removes, epoch, nonce);
                 var text = await VerifiedXCore.Utilities.NodeHttp.PostForShortReplyAsync($"http://{ip.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignValidatorUpdate", body, cancel);
                 if (text == null) return null;
                 if (text.TrimStart().StartsWith("\"")) text = Newtonsoft.Json.JsonConvert.DeserializeObject<string>(text) ?? "";
@@ -1249,6 +1261,10 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             catch { return null; }
         }
+
+        /// <summary>A request as this node sends it (<see cref="SignedRequest"/>), built once for every node a batch asks.</summary>
+        private static string RequestBody(string action, string[] targets, string[]? removes, long epoch, string nonce) =>
+            Newtonsoft.Json.JsonConvert.SerializeObject(SignedRequest(action, targets, removes, epoch, nonce));
 
         /// <summary>Sends the change from this validator's Base address (it pays the gas); a send the contract would refuse stops at the estimate.</summary>
         /// <summary>Sends one contract call from this validator's Base address. False when nothing was sent, or it reverted.</summary>
