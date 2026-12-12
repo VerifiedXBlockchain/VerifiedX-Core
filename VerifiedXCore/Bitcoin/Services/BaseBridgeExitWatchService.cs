@@ -261,6 +261,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var rescan in Rescans)
                     if (rescan.Number > readAfter && rescan.Cursor < state.LastScannedBlock)
                         state.MoveTo(rescan.Cursor);
+                // Moved back while this node does not handle burns (a rescan, a change of the chain), the stretch it reads
+                // again is read back once it does.
+                if (_cursorWhenNotHandling is { } notHandlingSince)
+                    _cursorWhenNotHandling = Math.Min(notHandlingSince, state.LastScannedBlock);
                 BridgeExitSyncState.Save(state);
             }
         }
@@ -282,6 +286,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 previousBlock = state.LastScannedBlock;
                 state.MoveTo(Math.Max(0, fromBlock - 1));
                 BridgeExitSyncState.Save(state);
+                // Moved back while this node does not handle burns, the stretch is read back once it does.
+                if (_cursorWhenNotHandling is { } notHandlingSince)
+                    _cursorWhenNotHandling = Math.Min(notHandlingSince, state.LastScannedBlock);
                 // A poll already under way read the cursor before this and saves where it got to when it ends: it is told.
                 Rescans.Add((++_rescanNumber, state.LastScannedBlock));
                 // The list stays short without forgetting what an unfinished poll still needs: the two oldest become
@@ -704,12 +711,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // A block the cursor moved past without reading it is read again on its own, one in turn about every
             // UnreadRetrySeconds, never two polls running (the cursor's own reading goes on in between), and only while
             // this node is a caster, which hands its burns on. One above the cursor (a rescan, a rewind or a change of
-            // the chain moved it back) is left to the cursor, which reads it on its way, and is kept again if it fails.
-            state.UnreadBlocks.RemoveAll(b => b > state.LastScannedBlock);
+            // the chain moved it back) is left to the cursor, which reads it on its way. A block leaves the list only
+            // when a caster has read it and kept and handed on every burn in it, whichever read that was.
             long? unread = null;
             var retryNow = TimeUtil.GetTime();
             if (Globals.IsBlockCaster && !_retriedLastPoll && retryNow - _unreadRetriedAt >= UnreadRetrySeconds
-                && state.UnreadBlocks.FindIndex(b => b <= latest) is var next && next >= 0)
+                && state.UnreadBlocks.FindIndex(b => b <= state.LastScannedBlock && b <= latest) is var next && next >= 0)
             {
                 unread = state.UnreadBlocks[next];
                 _unreadRetriedAt = retryNow;
@@ -736,8 +743,9 @@ namespace VerifiedXCore.Bitcoin.Services
             var providerAtFault = false;
             // Whether a burn that was read could not be handled (this node's failing): the range is narrowed, as before.
             var handlingFailed = false;
-            // Whether a burn was read while this node was not a caster, so neither kept nor handed on.
-            var notHandedOn = false;
+            // Whether a burn was read while this node was not a caster, so neither kept nor handed on: a block kept to be
+            // read again is not cleared by such a read.
+            var notHandedOn = !Globals.IsBlockCaster;
 
             // Both kinds of burn are read before either is handled: a burn's id counts every bridge burn of its transaction
             // (BaseBridgeService.BurnId). A provider that could not read one kind has not read the range.
@@ -991,19 +999,22 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // The block is not passed over: it is kept and read again on its own until enough providers read it, so a
                 // burn in it is taken then. With the list full, the cursor waits here.
-                if (state.UnreadBlocks.Count >= BridgeExitSyncState.MaxUnreadBlocks)
+                if (!state.UnreadBlocks.Contains(from) && state.UnreadBlocks.Count >= BridgeExitSyncState.MaxUnreadBlocks)
                 {
                     _singleBlockFailures = SingleBlockFailuresBeforeSkip - 1;
                     ErrorLogUtility.LogError($"[BaseBridgeExit] Base block {from} could not be read {SingleBlockFailuresBeforeSkip} times and {BridgeExitSyncState.MaxUnreadBlocks} other blocks are waiting to be read again; the watch waits at this block. Configure Base providers that serve these blocks' logs.",
                         "BaseBridgeExitWatchService.PollOnceInternal");
                     return (processed, state.LastScannedBlock, "A Base block cannot be read and too many others wait to be read again; waiting at this block");
                 }
-                state.UnreadBlocks.Add(from);
+                if (!state.UnreadBlocks.Contains(from)) state.UnreadBlocks.Add(from);
                 ErrorLogUtility.LogError($"[BaseBridgeExit] Base block {from} could not be read {SingleBlockFailuresBeforeSkip} times; reading on past it, and reading it again on its own until the providers serve it.",
                     "BaseBridgeExitWatchService.PollOnceInternal");
             }
             _singleBlockFailures = 0;
 
+            // A block kept to be read again that the cursor has now read, as a caster that kept and handed on every burn
+            // in the range, is cleared.
+            if (!scanFailed && !notHandedOn) state.UnreadBlocks.RemoveAll(b => b >= from && b <= to);
             if (scanFailed) state.MoveTo(to); // moved past, not read: its hash is not known
             else state.Advance(to, endHash);
             SaveCursorFromPoll(state);

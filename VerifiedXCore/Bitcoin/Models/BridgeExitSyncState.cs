@@ -69,7 +69,8 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>
         /// Base blocks the cursor moved past without their logs being read: the providers failed on the block alone many
         /// times while they read the next. Each is read again on its own until enough providers read it, and is cleared
-        /// then, or when the cursor is moved back below it and so reads it again. At most <see cref="MaxUnreadBlocks"/>; while the list is full, the
+        /// only by a read made while the node is a caster that kept and handed on every burn in it (that read, or the
+        /// cursor's after a rescan moved it back). At most <see cref="MaxUnreadBlocks"/>; while the list is full, the
         /// cursor waits at a block that cannot be read instead of moving past it (BaseBridgeExitWatchService).
         /// </summary>
         public List<long> UnreadBlocks { get; set; } = new();

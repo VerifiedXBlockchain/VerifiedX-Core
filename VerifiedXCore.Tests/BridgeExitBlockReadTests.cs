@@ -227,6 +227,77 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A caster reads far past a block kept to be read again, then stops being a caster. An operator rescans from the
+        /// block, and the node, not a caster, reads it and catches up again without keeping or handing on its burn: the
+        /// block stays kept. Once the node is a caster again, the block is read again and its burn is taken and kept.
+        /// </summary>
+        [Fact]
+        public async Task ARescanOverAKeptBlock_WhileNotACaster_DoesNotClearIt_AndItsBurnIsTakenOnceACasterAgain()
+        {
+            const long b = 10_000_000;
+            var all = Providers(2);
+            all.At(b + 20);
+            var state = Cursor;
+            state.LastScannedBlock = b - 1;
+            BridgeExitSyncState.Save(state);
+            var stuck = Burn();
+            all.AddBurn(stuck, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b + 5);
+            var refusing = true;
+            RefuseLogsOf(all, b + 5, () => refusing);
+            await PollUntil(b + 20, maxPolls: 120);
+            var far = b + 20 + 2 * BaseBridgeExitWatchService.RestartRewindBlocks;
+            all.At(far);
+            await PollUntil(far, maxPolls: 60);
+            Assert.Equal(new[] { b + 5 }, Cursor.UnreadBlocks.ToArray());
+
+            // Not a caster any more; the providers serve the block, and an operator rescans from it.
+            Globals.IsBlockCaster = false;
+            await Poll(1);
+            refusing = false;
+            Assert.True(BaseBridgeExitWatchService.RescanFromBlock(b + 5).Success);
+            await PollUntil(far, maxPolls: 60);
+            Assert.False(Taken(stuck));
+            Assert.Equal(new[] { b + 5 }, Cursor.UnreadBlocks.ToArray());
+
+            // A caster again: the block is read again and its burn taken and kept.
+            Globals.IsBlockCaster = true;
+            await PollUntil(far, maxPolls: 60);
+            await Poll(2);
+            Assert.True(Taken(stuck));
+            Assert.Empty(Cursor.UnreadBlocks);
+            Assert.Equal(b + 5, Cursor.OpenBurns.Single(o => o.BurnId == stuck).BaseBlock);
+        }
+
+        /// <summary>
+        /// A node that is not a caster is rescanned by its operator from a block far behind its cursor, and reads the burn
+        /// there without handing it on. Once it becomes a caster, it reads back from where the rescan put the cursor, not
+        /// only the usual stretch below where it stood before the rescan, and the burn is taken.
+        /// </summary>
+        [Fact]
+        public async Task ARescanWhileNotACaster_IsReadBackOnceTheNodeBecomesOne()
+        {
+            const long x = 11_000_000;
+            Globals.IsBlockCaster = false;
+            var far = x + 2 * BaseBridgeExitWatchService.RestartRewindBlocks;
+            var all = Providers(2);
+            all.At(far);
+            var state = Cursor;
+            state.LastScannedBlock = far;
+            BridgeExitSyncState.Save(state);
+            var burn = Burn();
+            all.AddBurn(burn, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: x);
+            await Poll(1);
+
+            Assert.True(BaseBridgeExitWatchService.RescanFromBlock(x).Success);
+            await PollUntil(far, maxPolls: 60);
+            Assert.False(Taken(burn));
+
+            Globals.IsBlockCaster = true;
+            await PollUntil(far, maxPolls: 60);
+            Assert.True(Taken(burn));
+        }
+
+        /// <summary>
         /// The providers fail every log read for a while (an outage: the cursor waits at its block), then the block at the
         /// cursor once more for each of them, and then serve everything. The burn in that block is taken; the outage's
         /// failures moved the cursor past the block at most, they did not lose it.
