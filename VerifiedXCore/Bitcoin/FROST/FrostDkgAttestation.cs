@@ -509,6 +509,25 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// Who may take part in a key ceremony judged for <paramref name="judgedAt"/>: every active validator of the class
+        /// that holds the validator balance; from the seats' roles height a public ceremony's are the seats instead (bonded,
+        /// aged 30 days, public). Less, from the burn height, an address slashed before it, and from Globals.MigrateFirstHeight
+        /// a seat that asked to leave: its keys move without it (ValidatorSeats.Leaving; empty below the height). What
+        /// <see cref="Validate"/> judges participants against, and what a key falling due saves for later (BtcVaultKeys.CheckHealth).
+        /// </summary>
+        public static HashSet<string> EligibleSet(bool isS3C, long? judgedAt, Func<List<VerifiedXCore.Bitcoin.Models.VBTCValidator>> activeAtPreviousBlock)
+        {
+            var bySeats = !isS3C && judgedAt.HasValue && judgedAt.Value >= Globals.SeatRolesHeight;
+            var eligible = bySeats
+                ? new HashSet<string>(VerifiedXCore.Services.ValidatorSeats.SetInForceAt(judgedAt!.Value)?.Members ?? new List<string>(), StringComparer.Ordinal)
+                : new HashSet<string>(activeAtPreviousBlock().Where(v => v != null && v.IsActive && v.IsS3C == isS3C && !string.IsNullOrEmpty(v.ValidatorAddress))
+                    .Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+            if (judgedAt.HasValue) eligible.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(eligible, judgedAt.Value));
+            if (bySeats) eligible.ExceptWith(VerifiedXCore.Services.ValidatorSeats.Leaving(judgedAt!.Value));
+            return eligible;
+        }
+
+        /// <summary>
         /// Consensus check for a TokenizationV2 contract created at some height by <paramref name="owner"/> (the transaction
         /// sender); null when it passes. <paramref name="activeAtPreviousBlock"/> returns the funded vBTC validator set
         /// derived from committed state up to height - 1 (deterministic on every node); it is read only after the cheap
@@ -525,7 +544,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// participants are the seats in force there, its participation is counted against their number, and none is taken
         /// while key ceremonies are stopped (ValidatorSeats.CeremoniesStoppedAt).</param>
         public static string? Validate(TokenizationV2Feature? feature, string contractUid, string owner, Func<List<VBTCValidator>> activeAtPreviousBlock, string? rekeyOf = null, bool requireKeyPackageHash = false,
-            bool requireKeyPossession = false, double? rekeyParticipationShare = null, bool pair = false, long? judgedAt = null)
+            bool requireKeyPossession = false, double? rekeyParticipationShare = null, bool pair = false, long? judgedAt = null,
+            IReadOnlyCollection<string>? eligibleAsSaved = null)
         {
             if (feature == null) return "vBTC V2 contract has no TokenizationV2 data.";
             var groupKey = feature.FrostGroupPublicKey ?? "";
@@ -574,18 +594,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             // roles height a public ceremony's participants are the seats instead: bonded, aged 30 days, public, and not
             // decided by whose heartbeats were mined.
             var bySeats = !feature.IsS3C && judgedAt.HasValue && judgedAt.Value >= Globals.SeatRolesHeight;
-            if (bySeats && VerifiedXCore.Services.ValidatorSeats.CeremoniesStoppedAt(judgedAt!.Value))
+            if (eligibleAsSaved == null && bySeats && VerifiedXCore.Services.ValidatorSeats.CeremoniesStoppedAt(judgedAt!.Value))
                 return CeremoniesStoppedReason;
-            var eligible = bySeats
-                ? new HashSet<string>(VerifiedXCore.Services.ValidatorSeats.SetInForceAt(judgedAt!.Value)?.Members ?? new List<string>(), StringComparer.Ordinal)
-                : new HashSet<string>(activeAtPreviousBlock().Where(v => v != null && v.IsActive && v.IsS3C == feature.IsS3C && !string.IsNullOrEmpty(v.ValidatorAddress))
-                    .Select(v => v.ValidatorAddress), StringComparer.Ordinal);
-            // From the burn height a slashed address takes no part in a ceremony from the block after its slash: the re-key an
-            // ejection causes must not hand it a new share.
-            if (judgedAt.HasValue) eligible.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(eligible, judgedAt.Value));
-            // From Globals.MigrateFirstHeight a seat that asked to leave takes no share of a new key either: its keys move
-            // without it (ValidatorSeats.Leaving; empty below the height).
-            if (bySeats) eligible.ExceptWith(VerifiedXCore.Services.ValidatorSeats.Leaving(judgedAt!.Value));
+            // A set saved when the key fell due (VaultDepositScriptRow.EligibleWhenDue) is the one the ceremony was made for.
+            var eligible = eligibleAsSaved != null ? new HashSet<string>(eligibleAsSaved, StringComparer.Ordinal)
+                : EligibleSet(feature.IsS3C, judgedAt, activeAtPreviousBlock);
             var notEligible = canonical.FirstOrDefault(p => !eligible.Contains(p));
             if (notEligible != null)
                 return $"vBTC V2 contract key ceremony participant {notEligible} is not an eligible validator.";

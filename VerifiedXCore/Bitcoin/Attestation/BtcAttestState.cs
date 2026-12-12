@@ -77,6 +77,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long StrandedSinceVfxHeight { get; set; }
         /// <summary>
+        /// From <see cref="Globals.ReplacedKeyCoinsHeight"/>: who could take part in this key's re-key ceremony in the block it
+        /// fell due (<see cref="VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.EligibleSet"/>), saved then. A re-key of it made
+        /// on another branch is judged against it (<see cref="BtcVaultKeys.Refusal"/>): the chain keeps no history of who has
+        /// asked to leave, so it could not be worked out again later. Null while the key is not due, and for a key that fell
+        /// due before the height.
+        /// </summary>
+        public List<string>? EligibleWhenDue { get; set; }
+        /// <summary>
         /// For a key made on another branch to replace one of the vault's replaced keys (a re-key mined only on a branch
         /// the network left, Globals.SiblingKeyHeight): the script of the key it was made to replace. Such a key is never the
         /// vault's current key: it is recorded retired, and what is paid to it is swept to the current key. Null otherwise.

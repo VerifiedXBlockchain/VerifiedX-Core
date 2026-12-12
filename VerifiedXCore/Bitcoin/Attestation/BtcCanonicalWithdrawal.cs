@@ -270,8 +270,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A coin worth no more than the fee its input adds is left where it is: anyone could send a vault dust and have
             // every sweep spend more on it than it holds (fourth review, round 3). It goes with a later sweep when fees fall.
             var free = FreeCoins(from, meta, db).Where(c => WorthItsInput(c.ValueSats, feeRate)).ToList();
+            // From Globals.ReplacedKeyCoinsHeight the coin of an exit part that can be raised no further is taken too, as a
+            // withdrawal paying more takes it on the current key: on a replaced key no withdrawal can, and the sweep is its
+            // only way out. When the sweep confirms the part is void and fixed again on the vault's coins, as for any taker.
+            var exitsToo = vfxHeight >= Globals.ReplacedKeyCoinsHeight;
             var takeable = BtcWithdrawals.TakeableCoins(from.SmartContractUID, feeRate, vfxHeight, db)
-                .Where(t => IsUnder(t.Coin, from, db) && t.Holders.All(h => !h.IsSweep && !h.IsBridgeExit)).ToList();
+                .Where(t => IsUnder(t.Coin, from, db) && t.Holders.All(h => !h.IsSweep && (!h.IsBridgeExit || exitsToo))).ToList();
             BtcCanonicalTx? Try(List<VaultCoinRow> coins, out string? why)
             {
                 var chosen = coins.OrderByDescending(c => c.ValueSats).ThenBy(c => c.CreatedInHeight).ThenBy(c => c.Outpoint, StringComparer.Ordinal).Take(MaxInputs).ToList();
