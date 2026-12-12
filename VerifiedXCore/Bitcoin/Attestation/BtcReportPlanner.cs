@@ -442,13 +442,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (row.CreatedAtVfxHeight > _sweepScripts)
                             SweepAgainFrom(Math.Max(row.WatchFromBitcoinHeight, meta.CheckpointHeight + 1));
                 // Only when a report was applied since the last look: nothing else adds a coin, and a coin a withdrawal let
-                // go of is unspent again without any block holding something new for it. A coin credited in a block the
+                // go of is unspent again without any block holding something new for it. Any coin not spent counts: one
+                // credited may be held for a withdrawal or a sweep by the time it is looked at (the report that credits it
+                // pins it for one waiting), and a spend of it is still unrecorded. A coin credited in a block the
                 // sweep set aside, or in one it has not reached yet, is looked for from that block, below the floor too:
                 // the blocks after it were swept, or are skipped, as of before the coin was recorded, so a spend of it
                 // there was not seen.
                 if (coins > _sweepCoins && reported > _sweepReported)
                     foreach (var row in db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Find(x => x.LastModifiedHeight > _sweepCoins))
-                        if (row.Status == VaultCoinStatus.Unspent && row.CreatedInHeight < meta.EventsThroughHeight)
+                        if (row.Status != VaultCoinStatus.Spent && row.Status != VaultCoinStatus.Orphaned && row.CreatedInHeight < meta.EventsThroughHeight)
                             SweepAgainFrom(_setAside.Contains(row.CreatedInHeight) || row.CreatedInHeight >= _sweepFrom
                                 ? Math.Max(row.CreatedInHeight, meta.CheckpointHeight + 1)
                                 : Math.Max(row.CreatedInHeight, floor));
@@ -494,20 +496,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _sweepFrom++;
             }
 
-            // The backfill of this turn: the same on every signer that set aside the same blocks, whatever its clock. One
-            // swept by now (reported, or found clean once fetched) or above the events-through height after a rewind is let
-            // go, and the turn's next one taken.
+            // The backfill of this turn: the first owed in the turn's order, the same on every signer that set aside the same
+            // blocks, whatever its clock. One swept by now (reported, or found clean once fetched) or above the
+            // events-through height after a rewind is let go. One this node has not fetched is queued and passed over for
+            // the turn, as every signer missing it does: the signers holding it offer it, and those missing it agree on
+            // the next, instead of offering nothing for the whole turn.
             var turn = tipHeight / TurnBlocks;
-            while (_setAside.Count > 0)
+            foreach (var height in _setAside.OrderBy(h => TurnRank(turn, h), StringComparer.Ordinal).ToList())
             {
-                var height = _setAside.OrderBy(h => TurnRank(turn, h), StringComparer.Ordinal).First();
                 if (height > meta.EventsThroughHeight)
                 {
                     _setAside.Remove(height);
                     continue;
                 }
                 var block = view.BlockAt(height);
-                if (block == null) return; // queued: offered once it is fetched
+                if (block == null) continue; // queued: offered once it is fetched
                 var owed = Owed(block, height, epoch, db);
                 if (owed == null)
                 {

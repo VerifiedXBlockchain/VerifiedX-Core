@@ -4,11 +4,15 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using NBitcoin;
+using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Attestation.Net;
+using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 using BtcBlock = NBitcoin.Block;
+using VfxTx = VerifiedXCore.Models.Transaction;
 
 namespace VerifiedXCore.Tests
 {
@@ -365,7 +369,7 @@ namespace VerifiedXCore.Tests
             _btc.Mine(Pay(a.Script, 1_000), deposit);
             _btc.MineEmpty(BtcAttestRules.Depth);
             await Drive(new BtcReportPlanner(), view);
-            var b = await CreateVault(Tip + 1, bAddress);
+            var b = await CreateVault(Tip + 1, bAddress, keyHolders: Signers);
             await AdvanceTo(Tip + 3 * BtcAttestRules.EpochBlocks);
 
             var spentAt = _btc.Mine(Pay(new[] { new OutPoint(deposit, 0) }, (Elsewhere(), 10_000)));
@@ -422,6 +426,70 @@ namespace VerifiedXCore.Tests
             Assert.Equal(spentAt, forSpend?.BlockHeight);
             await Apply(Tip + 1, Signed(forSpend!));
             Assert.Equal(0, BtcAttestStore.Total(b.Uid).HeldSats);
+        }
+
+        /// <summary>A withdrawal request by the vaults' owner, to an address outside them.</summary>
+        private VfxTx WithdrawalRequest(string vault, decimal amount)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Minter.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Amount = amount, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }),
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);
+            return tx;
+        }
+
+        [Fact]
+        public async Task ACoinCreditedAndHeldForAWithdrawal_BeforeASignersSweepReachesIt_IsLookedForFromItsBlock()
+        {
+            await Start();
+            var view = new View(_btc);
+            var (b, spentAt) = await ADepositSpentAboveItsKeysWindow(view);
+            // Quiet days only (the vault's key holders stay validators, so the vault can still pay out).
+            await MineOnlyTheQuietReports(new BtcReportPlanner(), view, days: 3);
+            Assert.True(spentAt < Meta.EventsThroughHeight - BtcReportPlanner.SweepBack);
+
+            var signer = new BtcReportPlanner();
+            view.Withheld.Add(Checkpoint + 1);
+            Assert.Null(Offered(signer, view));
+
+            // The others credit the deposit, and a withdrawal holds the coin before this signer plans again.
+            await CreditTheDeposit(b, spentAt, new View(_btc));
+            var request = WithdrawalRequest(b.Uid, 0.00005M);
+            var (ok, why) = await Verify(request, Tip + 1);
+            Assert.True(ok, why);
+            await Apply(Tip + 1, request);
+            Assert.Equal(VaultCoinStatus.Pinned, BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll().Single(x => x.SmartContractUID == b.Uid).Status);
+
+            Assert.Null(Offered(signer, view));
+            view.Withheld.Clear();
+            var forSpend = Offered(signer, view);
+            Assert.Equal(spentAt, forSpend?.BlockHeight);
+            await Apply(Tip + 1, Signed(forSpend!));
+            Assert.Equal(VaultCoinStatus.Spent, BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll().Single(x => x.SmartContractUID == b.Uid).Status);
+        }
+
+        [Fact]
+        public async Task ATurnsBlockThisSignerCannotFetch_IsPassedOver_AndTheNextOwedIsOffered()
+        {
+            await Start();
+            var view = new View(_btc);
+            var (b, c) = await TwoVaultsOwedBackfills(new BtcReportPlanner(), view);
+            var signer = new BtcReportPlanner();
+            var first = Offered(signer, view)!;
+
+            // The turn's block is no longer held here: this signer offers the next owed one rather than nothing, and a
+            // signer holding it still offers it.
+            view.Withheld.Add(first.BlockHeight);
+            var next = Offered(signer, view);
+            Assert.NotNull(next);
+            Assert.NotEqual(first.Scope, next!.Scope);
+            Assert.Contains(next.Scope, new[] { b.Uid, c.Uid });
+            Assert.Equal(first.Scope, Offered(new BtcReportPlanner(), new View(_btc))!.Scope);
         }
 
         [Fact]
