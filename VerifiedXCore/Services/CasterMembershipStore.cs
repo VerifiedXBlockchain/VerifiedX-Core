@@ -505,8 +505,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// From the membership chain's start: puts an election or a seed reset that seats this node and extends the chain's
-        /// record (<see cref="HeadToExtend"/>) in place of the records this node holds from its sequence up, none of which a block
-        /// carries. A committee that stalled after signing a record no block has carried yet is replaced by an election made on
+        /// record (<see cref="HeadToExtend"/>) in place of the run records (promotions, demotions, departures, holds) this node
+        /// holds from its sequence up, none of which a block carries. A committee that stalled after signing a record no block has carried yet is replaced by an election made on
         /// the chain's record; its members must hold that election to make its first block. Called under the store's lock.
         /// </summary>
         private static bool ReplacesUncarried(CasterMembershipRecord candidate, out string reason)
@@ -524,6 +524,10 @@ namespace VerifiedXCore.Services
             if (col == null) return false;
             var held = col.Query().Where(x => x.RecordSeq >= candidate.RecordSeq).ToList();
             if (held.Count == 0 || held.Any(r => string.Equals(r.RecordHash, candidate.RecordHash, StringComparison.OrdinalIgnoreCase))) return false;
+            // Only records a block carries in a run (promotions, demotions, departures, holds) are put aside here. An election or
+            // reset held at or above the sequence is a sibling the existing rules choose between (a later rung over an earlier
+            // one): a late announce of an earlier rung must not put back a committee a later rung replaced.
+            if (held.Any(r => !MembershipChain.IsRunType(r.ChangeType))) return false;
             if (!ValidateSuccessor(onChain, candidate, out reason)) return false;
             foreach (var r in held.Where(r => r.RecordSeq != candidate.RecordSeq)) col.Delete(r.RecordSeq);
             col.Upsert(candidate.RecordSeq, candidate);

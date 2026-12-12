@@ -26,6 +26,7 @@ namespace VerifiedXCore.Tests
             var priorHeight = Globals.MembershipChainHeight;
             var priorAnchor = Globals.MembershipAnchorRecordHash;
             var priorValidator = Globals.ValidatorAddress;
+            var priorReplace = Globals.VreeRungReplaceHeight;
             try
             {
                 StallAt(H - 10, 400);
@@ -65,6 +66,19 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(election.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
                 Assert.Equal(election.RecordHash, CasterMembershipStore.GetBySeq(HeadSeq + 1)!.RecordHash);
 
+                // A later rung that replaces a member is not undone by a late announce of rung 0: the rules for rungs decide.
+                Globals.VreeRungReplaceHeight = 1;                                                     // scheme 2: rung 1 replaces one member of rung 0
+                StallAt(H, VreeElection.ElectSeconds + VreeElection.RungSeconds + 5);
+                var later = VreeService.CurrentView()!;
+                var rung0 = VreeElection.Composition(later.Epoch.Ranked, null);
+                var rung1 = Signed(later.Build(1, new[] { rung0[0] }), later.Epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal).Take(later.Epoch.RatifyNeeded).Select(Of));
+                var lateRung0 = Signed(later.Build(0), later.Epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal).Take(later.Epoch.RatifyNeeded).Select(Of));
+                var both = rung1.Casters.Select(c => c.Address).Intersect(lateRung0.Casters.Select(c => c.Address)).First();
+                Store(rung1);
+                Globals.ValidatorAddress = both;
+                CasterMembershipStore.TryAppend(lateRung0, out _);
+                Assert.Equal(rung1.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+
                 // A node the election does not seat keeps what it holds until the block that carries the election comes.
                 Store(Signed(demotion, _committee.Take(4)));
                 Globals.ValidatorAddress = _electors.First(e => election.Casters.All(c => c.Address != e.Address)).Address;
@@ -76,6 +90,7 @@ namespace VerifiedXCore.Tests
                 Globals.MembershipChainHeight = priorHeight;
                 Globals.MembershipAnchorRecordHash = priorAnchor;
                 Globals.ValidatorAddress = priorValidator;
+                Globals.VreeRungReplaceHeight = priorReplace;
                 MembershipChain.ResetForTests();
             }
         }
