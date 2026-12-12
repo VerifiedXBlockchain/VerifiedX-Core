@@ -321,6 +321,9 @@ namespace VerifiedXCore.Data
             var vaultLedger = DB_SmartContractStateTrei.GetCollection<VaultLedgerEntry>(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.CollectionName);
             vaultLedger.EnsureIndexSafe(x => x.ContractUid, false);
             vaultLedger.EnsureIndexSafe(x => x.LastModifiedHeight, false);
+            // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.
+            DB_SmartContractStateTrei.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultClaims.ClaimRow>(VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName)
+                .EnsureIndexSafe(x => x.LastModifiedHeight, false);
             // Not indexed by owner or token owner: an owner change writes the text a transaction names (TokenContractOwnerChange
             // takes any string), LiteDB refuses an index key over 1,023 bytes and the write was lost on a node with the
             // index and kept on one without it (round 33 added them, round 34 drops them where a node built them).

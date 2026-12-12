@@ -149,6 +149,8 @@ namespace VerifiedXCore
             Globals.TrustModelRepairHeight = Globals.IsTestNet ? Globals.TrustModelRepairTestnetHeight : Globals.TrustModelRepairHeight;
             Globals.ContractReadLimitsHeight = Globals.IsTestNet ? Globals.ContractReadLimitsTestnetHeight : Globals.ContractReadLimitsHeight;
             Globals.BridgeUnpayableBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeUnpayableBurnRefundTestnetHeight : Globals.BridgeUnpayableBurnRefundHeight;
+            Globals.VaultFiguresHeight = Globals.IsTestNet ? Globals.VaultFiguresTestnetHeight : Globals.VaultFiguresHeight;
+            // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
             Globals.CommitteeSeedDeadlineBlocks = Globals.CommitteeSeedDeadlineStandardBlocks;
@@ -421,12 +423,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetContractReadLimitsHeight = 120_000;
         /// <summary>
-        /// Marigold's height for refunds of bridge burns with an unpayable destination or below the smallest position
-        /// (Globals.BridgeUnpayableBurnRefundHeight). Added with Marigold's tip about 111,500 on 11 December 2026, so a later
-        /// block again: 120,000 leaves about a day (7,200 blocks a day) to upgrade every Marigold node first. Move it if the
-        /// devnet is near it before the rollout.
+        /// Marigold's height for the rules answering ChainSecurity's second report (December 2026): above its tip on the
+        /// day they merge, so no block mined before every node ran them is judged by them. Marigold's tip was 110,422 on
+        /// 11 December 2026 and moves about 7,200 a day; checked against the tip on merge day.
         /// </summary>
-        public const long CustomTestNetBridgeUnpayableBurnRefundHeight = 120_000;
+        public const long CustomTestNetReportV2RulesHeight = 135_000;
         /// <summary>
         /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
         /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
@@ -585,7 +586,9 @@ namespace VerifiedXCore
             Globals.KeyShareHoldHeight = CustomTestNetKeyShareHoldHeight;
             Globals.TrustModelRepairHeight = CustomTestNetTrustModelRepairHeight;
             Globals.ContractReadLimitsHeight = CustomTestNetContractReadLimitsHeight;
-            Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetBridgeUnpayableBurnRefundHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
+            // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
             Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;
