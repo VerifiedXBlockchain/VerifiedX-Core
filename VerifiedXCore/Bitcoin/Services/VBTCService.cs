@@ -377,9 +377,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         /// <remarks>From Globals.VaultFeesBookedHeight less the fees the vault's sweeps will pay (BtcWithdrawals.SweepFeesAhead):
         /// they fall on the owner's figure, so the owner cannot spend them first.</remarks>
-        public static decimal AttestedOwnerSpendable(SmartContractStateTrei scState, string ownerAddress, long currentHeight) =>
+        /// <param name="feesFromHeight">The block the sweep-fee rule is judged at, when <paramref name="currentHeight"/> is not one
+        /// (a caller that reads the ledger as of every height).</param>
+        public static decimal AttestedOwnerSpendable(SmartContractStateTrei scState, string ownerAddress, long currentHeight, long? feesFromHeight = null) =>
             Attestation.BtcAttestBalance.DepositBtc(scState.SmartContractUID) + GetOwnerLedgerBalance(scState, ownerAddress, currentHeight)
-            - (currentHeight >= Globals.VaultFeesBookedHeight ? Attestation.BtcWithdrawals.SweepFeesAhead(scState.SmartContractUID) / Attestation.BtcAttestBalance.SatsPerBtc : 0M);
+            - ((feesFromHeight ?? currentHeight) >= Globals.VaultFeesBookedHeight ? Attestation.BtcWithdrawals.SweepFeesAhead(scState.SmartContractUID) / Attestation.BtcAttestBalance.SatsPerBtc : 0M);
 
         /// <summary>
         /// The sum of the ledger positions below zero held by addresses other than <paramref name="ownerAddress"/> (a former

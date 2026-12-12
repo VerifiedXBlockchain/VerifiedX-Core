@@ -3880,7 +3880,8 @@ namespace VerifiedXCore.Data
             if (contract == null) return false;
             if (contract.OwnerAddress == fromAddress)
                 return !VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID)
-                    || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue) >= amount;
+                    || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue,
+                        feesFromHeight: StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0) + 1) >= amount;
             var held = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(contract, fromAddress);
             return held >= amount;
         }

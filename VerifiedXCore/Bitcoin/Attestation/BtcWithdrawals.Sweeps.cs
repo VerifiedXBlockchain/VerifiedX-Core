@@ -159,7 +159,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The Bitcoin fees the vault's sweeps will pay, in sats: each fixed sweep's newest transaction's fee, and for coins a
         /// sweep will move that none is fixed for yet (free coins worth their input under a replaced key, or under the current
-        /// key once it is due; not under a stranded key, which no sweep can move) the fee of sweeping them at
+        /// key once it is due; not under a stranded key, which no sweep can move; and the change a payment fixed on such a key's
+        /// coins will return to it) the fee of sweeping them at
         /// <see cref="SweepFeeRate"/>. From <see cref="Globals.VaultFeesBookedHeight"/> it is kept back from what the owner can
         /// spend (VBTCService.AttestedOwnerSpendable): a sweep's fee falls on the owner's figure when it is paid, and an owner
         /// who had spent it all left the vault short and every later payment cut. 0 for a vault with one key not due.
@@ -174,21 +175,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (keys.Count < 2 && !currentDue) return 0;
             long fees = 0;
             var fixedFor = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var sweep in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db).Where(r => r.IsSweep))
-            {
-                var live = sweep.Pins.LastOrDefault(p => !p.Dead);
-                if (live == null) continue;
-                fees += live.FeeSats;
-                fixedFor.UnionWith(live.Inputs);
-            }
             var toMove = new Dictionary<string, int>(StringComparer.Ordinal);
+            bool Moves(VaultDepositScriptRow? key) =>
+                key != null && key.StrandedSinceVfxHeight <= 0 && (key.RetiredAtVfxHeight > 0 || (currentDue && key.ScriptHex == current.ScriptHex));
+            foreach (var pinned in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
+            {
+                var live = pinned.Pins.LastOrDefault(p => !p.Dead);
+                if (live == null) continue;
+                if (pinned.IsSweep)
+                {
+                    fees += live.FeeSats;
+                    fixedFor.UnionWith(live.Inputs);
+                    continue;
+                }
+                // A payment fixed on coins of a key that is moving returns its change to that key, and a sweep moves it on.
+                var key = live.Inputs.Count == 0 ? null : BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(live.Inputs[0], db), db);
+                if (Moves(key) && BtcCanonicalWithdrawal.WorthItsInput(live.ChangeSats, SweepFeeRate))
+                    toMove[key!.ScriptHex] = (toMove.TryGetValue(key.ScriptHex, out var n) ? n : 0) + 1;
+            }
             foreach (var coin in BtcAttestStore.FreeCoinsOf(scUID, db))
             {
                 if (fixedFor.Contains(coin.Outpoint) || !BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, SweepFeeRate)) continue;
                 var key = BtcAttestStore.ScriptRowOfCoin(coin, db);
-                if (key == null || key.StrandedSinceVfxHeight > 0) continue;
-                if (key.RetiredAtVfxHeight > 0 || (currentDue && key.ScriptHex == current.ScriptHex))
-                    toMove[key.ScriptHex] = (toMove.TryGetValue(key.ScriptHex, out var n) ? n : 0) + 1;
+                if (Moves(key))
+                    toMove[key!.ScriptHex] = (toMove.TryGetValue(key.ScriptHex, out var n) ? n : 0) + 1;
             }
             foreach (var count in toMove.Values)
                 for (var left = count; left > 0; left -= BtcCanonicalWithdrawal.MaxInputs)
