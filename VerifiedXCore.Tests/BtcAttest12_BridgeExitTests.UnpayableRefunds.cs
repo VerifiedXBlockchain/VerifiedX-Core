@@ -318,6 +318,87 @@ namespace VerifiedXCore.Tests
             finally { Globals.BridgeUnpayableBurnRefundHeight = gate; }
         }
 
+        /// <summary>The votes of a round on <paramref name="record"/> as the handler holds them, for what it agrees to do at the next block.</summary>
+        private void HoldVotesForTheRoundNow(BurnExitConsensusService.ProcessedBurnRecord record)
+        {
+            var next = Tip + 1;
+            var ts = TimeUtil.GetTime();
+            record.ConsensusAction = BurnExitConsensusService.RoundAction(record, next);
+            record.ConsensusVotes = Signers.Select(v => new CasterConsensusVote
+            {
+                CasterAddress = v.Address, BaseBurnTxHash = record.BaseBurnTxHash, BurnType = BurnExitConsensusService.RoundBurnType(record, next), Timestamp = ts,
+                Signature = VerifiedXCore.Services.SignatureService.CreateSignature(BurnExitConsensusService.RoundVoteMessage(record, ts, next), v.Key, v.Pub),
+            }).ToList();
+            record.HandlerCasterAddress = Signers[0].Address;
+            record.Status = BurnExitConsensusService.BurnExitStatus.ConsensusReached;
+        }
+
+        /// <summary>
+        /// A small exit to VFX can turn from an unlock into a refund while its handler waits its turn (the destination's
+        /// position goes, so no unlock can pay it), or back (it gains one). The votes held are for what the round agreed
+        /// to do: the handler gives them up and the burn goes to a fresh round at once, rather than sending a transaction
+        /// they do not carry and giving the burn up.
+        /// </summary>
+        [Fact]
+        public async Task VotesForAnUnlockOrARefund_AreGivenUpForAFreshRound_WhenTheBurnWouldNowBePaidTheOtherWay()
+        {
+            var gate = Globals.BridgeUnpayableBurnRefundHeight;
+            var positions = Globals.VaultMinimumPositionHeight;
+            try
+            {
+                Globals.VaultMinimumPositionHeight = H1;
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnRefundHeight = Tip + 1;
+                Globals.BridgeUnpayableBurnRefundHeight = Tip + 1;
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                await Lock(vault.Uid, 0.003M);
+                await Mine(Transfer(vault.Uid, 0.0002M)); // the holder keeps a position: a small unlock to it can be paid
+
+                // Votes for an unlock; the holder's position goes before the handler sends it.
+                var unlock = VfxExitRecord(NewBurn(), BelowSmallestPosition, _holder.Address);
+                HoldVotesForTheRoundNow(unlock);
+                Assert.Equal("POOL_EXIT", unlock.ConsensusAction);
+                Assert.True(BurnExitConsensusService.VotesAreFor(unlock, BurnExitConsensusService.RoundAction(unlock, Tip + 1), Tip + 1));
+                var stranger = NewKey();
+                await Mine(Transfer(vault.Uid, 0.0002M, from: _holder, to: stranger));
+                Assert.Equal($"{BridgeCasterConsensus.RefundBurnType}:{VBTCBridgeRefundState.BelowSmallestPositionReason}", BurnExitConsensusService.RoundAction(unlock, Tip + 1));
+                await BurnExitConsensusService.ExecuteExitTransaction(unlock);
+                Assert.Equal(BurnExitConsensusService.BurnExitStatus.Pending, unlock.Status); // not given up
+                Assert.Empty(unlock.ConsensusVotes);
+                Assert.Equal("", unlock.ConsensusAction);
+                Assert.Equal("", unlock.HandlerCasterAddress);
+                Assert.Equal(0, unlock.NextAttemptAt);
+                Assert.Empty(TransactionData.GetPool().FindAll().Where(t => t.TransactionType is TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK or TransactionType.VBTC_V2_BRIDGE_BURN_REFUND));
+
+                // The other way: votes for a refund; the destination gains a position before the handler sends it.
+                var refund = VfxExitRecord(NewBurn(), BelowSmallestPosition, _holder.Address);
+                HoldVotesForTheRoundNow(refund);
+                Assert.StartsWith(BridgeCasterConsensus.RefundBurnType, refund.ConsensusAction);
+                await Mine(Transfer(vault.Uid, 0.0002M)); // from the vault's owner
+                Assert.Equal("POOL_EXIT", BurnExitConsensusService.RoundAction(refund, Tip + 1));
+                await BurnExitConsensusService.ExecuteExitTransaction(refund);
+                Assert.Equal(BurnExitConsensusService.BurnExitStatus.Pending, refund.Status);
+                Assert.Empty(refund.ConsensusVotes);
+                Assert.Equal(0, refund.NextAttemptAt);
+                Assert.Empty(TransactionData.GetPool().FindAll().Where(t => t.TransactionType is TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK or TransactionType.VBTC_V2_BRIDGE_BURN_REFUND));
+
+                // Votes held before the round's action was kept are judged by their vote type.
+                var older = VfxExitRecord(NewBurn(), BelowSmallestPosition, NewKey().Address);
+                HoldVotesForTheRoundNow(older);
+                older.ConsensusAction = "";
+                Assert.True(BurnExitConsensusService.VotesAreFor(older, BurnExitConsensusService.RoundAction(older, Tip + 1), Tip + 1));
+                older.ConsensusVotes.ForEach(v => v.BurnType = "POOL_EXIT");
+                Assert.False(BurnExitConsensusService.VotesAreFor(older, BurnExitConsensusService.RoundAction(older, Tip + 1), Tip + 1));
+            }
+            finally
+            {
+                Globals.BridgeUnpayableBurnRefundHeight = gate;
+                Globals.VaultMinimumPositionHeight = positions;
+            }
+        }
+
         [Fact]
         public async Task ASmallExitToVfxThatAnUnlockCanPay_IsPaidByTheUnlock_NotRefunded()
         {

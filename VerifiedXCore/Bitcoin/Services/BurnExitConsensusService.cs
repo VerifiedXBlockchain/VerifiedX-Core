@@ -111,6 +111,12 @@ namespace VerifiedXCore.Bitcoin.Services
             /// destination it was judged for (VfxExitCannotBePaid): planned once a block, not at each vote it reads.
             /// </summary>
             [Newtonsoft.Json.JsonIgnore] internal (long Height, decimal Amount, string Destination, bool CannotPay)? VfxExitPayableCheck { get; set; }
+
+            /// <summary>
+            /// What the round whose votes the record holds agreed to do (<see cref="RoundAction"/>): an unlock or exit, or a
+            /// refund and its reason. Empty when no round's votes are held, or they were held before this was kept.
+            /// </summary>
+            public string ConsensusAction { get; set; } = "";
         }
 
         /// <summary>Backoff after the burn could not be verified on Base (RPC unreachable).</summary>
@@ -593,6 +599,33 @@ namespace VerifiedXCore.Bitcoin.Services
             return cannotPay;
         }
 
+        /// <summary>What a round on the burn agrees to do for the block at <paramref name="nextHeight"/>: a refund and its reason, or its exit type.</summary>
+        internal static string RoundAction(ProcessedBurnRecord r, long nextHeight) =>
+            RefundReasonFor(r, nextHeight) is { } reason ? $"{BridgeCasterConsensus.RefundBurnType}:{reason}" : BurnTypeString(r.ExitType);
+
+        /// <summary>
+        /// Whether the votes the record holds were collected for <paramref name="action"/>, what the burn would be paid by
+        /// now. A small exit to VFX can turn from an unlock into a refund, or back, while its handler waits (another exit
+        /// draws the lock that would pay it, or its destination gains a position): votes for the one are no votes for the
+        /// other. Votes held without their action are judged by their vote type.
+        /// </summary>
+        internal static bool VotesAreFor(ProcessedBurnRecord r, string action, long nextHeight)
+        {
+            if (r.ConsensusAction.Length > 0) return r.ConsensusAction == action;
+            var votedType = r.ConsensusVotes.FirstOrDefault()?.BurnType;
+            return votedType == null || votedType == RoundBurnType(r, nextHeight);
+        }
+
+        /// <summary>The burn goes back for a fresh round at once: the votes held are given up, the burn is not.</summary>
+        internal static void StartAFreshRound(ProcessedBurnRecord r)
+        {
+            r.ConsensusVotes.Clear();
+            r.ConsensusAction = "";
+            r.HandlerCasterAddress = "";
+            r.Status = BurnExitStatus.Pending;
+            r.NextAttemptAt = 0;
+        }
+
         /// <summary>The vote type of the burn's round: a refund's, or its exit type's.</summary>
         internal static string RoundBurnType(ProcessedBurnRecord r, long nextHeight) =>
             RefundReasonFor(r, nextHeight) != null ? BridgeCasterConsensus.RefundBurnType : BurnTypeString(r.ExitType);
@@ -963,6 +996,7 @@ namespace VerifiedXCore.Bitcoin.Services
             record.FailedRounds = 0;
 
             record.Status = BurnExitStatus.ConsensusReached;
+            record.ConsensusAction = RoundAction(record, VBTCService.NextBlockHeight);
             record.ConsensusVotes = VotesOf(confirmations, record.ExitType, RoundBurnType(record, VBTCService.NextBlockHeight));
 
             LogUtility.Log($"[BurnExitConsensus] Consensus reached for {baseBurnTxHash}. Handler: {winner.ProposerCasterAddress}, Votes: {confirmations.Count}", "BurnExitConsensusService");
@@ -1148,15 +1182,19 @@ namespace VerifiedXCore.Bitcoin.Services
             MinPayoutSats = !refund && r.ExitType == BurnExitType.BtcExit ? r.MinPayoutSats : 0,
         };
 
-        private static async Task ExecuteExitTransaction(ProcessedBurnRecord record)
+        internal static async Task ExecuteExitTransaction(ProcessedBurnRecord record)
         {
             try
             {
                 LogUtility.Log($"[BurnExitConsensus] Executing exit type={record.ExitType} for burn={record.BaseBurnTxHash}, amount={record.Amount}", "BurnExitConsensusService");
 
+                // The votes are for what the round agreed to do: if the burn would now be paid otherwise (an unlock turned
+                // into a refund, or back), they are given up for a fresh round, not sent and refused.
+                var next = VBTCService.NextBlockHeight;
+                if (VotesNoLongerFit(record, next)) return;
+
                 // From the seats' roles height two thirds of P attest the burn before it pays out (TM-X2): the handler asks
                 // them, and sends the exit once their attestation is mined.
-                var next = VBTCService.NextBlockHeight;
                 if (BurnAttestations.Active(next)
                     && await BurnAttestations.EnsureAttestedAsync(ClaimOf(record, RefundReasonFor(record, next) != null)) is { } waits)
                 {
@@ -1164,8 +1202,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[BurnExitConsensus] Exit for burn {record.BaseBurnTxHash} waits: {waits}; planned again in {wait} s.", "BurnExitConsensusService");
                     return;
                 }
+                // Asked again after the wait for the attestation: the chain may have moved meanwhile.
+                next = VBTCService.NextBlockHeight;
+                if (VotesNoLongerFit(record, next)) return;
 
-                if (RefundReasonFor(record, VBTCService.NextBlockHeight) is { } refundReason)
+                if (RefundReasonFor(record, next) is { } refundReason)
                     await ExecuteBurnRefund(record, refundReason);
                 else if (record.ExitType == BurnExitType.VfxPoolUnlock)
                     await ExecuteVfxPoolUnlock(record);
@@ -1177,6 +1218,16 @@ namespace VerifiedXCore.Bitcoin.Services
                 record.Status = BurnExitStatus.Failed;
                 ErrorLogUtility.LogError($"[BurnExitConsensus] ExecuteExitTransaction error: {ex.Message}", "BurnExitConsensusService");
             }
+        }
+
+        /// <summary>Whether the record's votes are not for what the burn would be paid by now; if so it goes back for a fresh round.</summary>
+        private static bool VotesNoLongerFit(ProcessedBurnRecord record, long next)
+        {
+            var action = RoundAction(record, next);
+            if (VotesAreFor(record, action, next)) return false;
+            LogUtility.Log($"[BurnExitConsensus] Burn {record.BaseBurnTxHash} would now be paid by {action}, not what its votes were for ({(record.ConsensusAction.Length > 0 ? record.ConsensusAction : record.ConsensusVotes.FirstOrDefault()?.BurnType)}); a new round will be held.", "BurnExitConsensusService");
+            StartAFreshRound(record);
+            return true;
         }
 
         /// <summary>
@@ -1234,6 +1285,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
             if (allocations == null || allocations.Count == 0)
             {
+                // From Globals.BridgeUnpayableBurnRefundHeight a small exit no unlock can pay is refunded: its unlock votes
+                // are given up for a refund round.
+                if (RefundReasonFor(record, VBTCService.NextBlockHeight) != null)
+                {
+                    LogUtility.Log($"[BurnExitConsensus] VfxPoolUnlock {record.BaseBurnTxHash} can no longer be paid by an unlock; a refund round will be held.", "BurnExitConsensusService.ExecuteVfxPoolUnlock()");
+                    StartAFreshRound(record);
+                    return;
+                }
                 record.Status = BurnExitStatus.Failed;
                 ErrorLogUtility.LogError($"[BurnExitConsensus] No pool liquidity for VfxPoolUnlock {record.BaseBurnTxHash}, amount={record.Amount}",
                     "BurnExitConsensusService.ExecuteVfxPoolUnlock()");
