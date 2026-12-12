@@ -263,6 +263,14 @@ namespace VerifiedXCore.Bitcoin.Services
         public const int MaxDkgAttempts = 64;
 
         /// <summary>
+        /// Attempts of a web wallet's ceremony: each is a session its owner signed beforehand, and the coordinator cannot give
+        /// up its failed ones on the participants (only a leader's own key signs that), so each holds its place there for two
+        /// minutes, and a leader's places are bounded by this (FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER). A ceremony
+        /// led by a key on this node gives up each failed attempt and runs up to <see cref="MaxDkgAttempts"/>.
+        /// </summary>
+        public const int MaxPreSignedDkgAttempts = 6;
+
+        /// <summary>
         /// Participants that failed a key ceremony coordinated by this node, until when, and why. A later ceremony leaves
         /// them out from the start (while the participation floor still holds), instead of spending attempts finding them
         /// again: the mainnet validators that never finish failed every ceremony at its last step. Only a fault a
@@ -307,7 +315,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var run = new FrostDkgRun();
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
-            var attempts = preSignedAuths is { Count: > 0 } ? Math.Min(MaxDkgAttempts, preSignedAuths.Count) : MaxDkgAttempts;
+            var attempts = preSignedAuths is { Count: > 0 } ? Math.Min(MaxPreSignedDkgAttempts, preSignedAuths.Count) : MaxDkgAttempts;
             var participants = validators.GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First()).ToList();
             progressCallback?.Invoke(0, 5);
 
