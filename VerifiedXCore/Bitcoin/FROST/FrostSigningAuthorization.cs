@@ -968,8 +968,15 @@ namespace VerifiedXCore.Bitcoin.FROST
             catch { return false; }
         }
 
-        /// <summary>An S3C vault's own key; a re-key's key is judged as a public vault's.</summary>
-        private static bool IsS3CKey(string keyUid) =>
-            Attestation.BtcVaultKeys.KeyRow(keyUid) == null && Services.VBTCChainView.GetVault(keyUid)?.Feature?.IsS3C == true;
+        /// <summary>
+        /// An S3C vault's own key (generation 0); a re-key's key is judged as a public vault's. Every watched vault has a key
+        /// row, S3C ones included, so the row alone does not tell a re-key from a vault's own key: its generation does.
+        /// </summary>
+        private static bool IsS3CKey(string keyUid)
+        {
+            var row = Attestation.BtcVaultKeys.KeyRow(keyUid);
+            if (row != null && row.Generation > 0) return false;
+            return Services.VBTCChainView.GetVault(row?.SmartContractUID ?? keyUid)?.Feature?.IsS3C == true;
+        }
     }
 }

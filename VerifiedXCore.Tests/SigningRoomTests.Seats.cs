@@ -74,5 +74,44 @@ namespace VerifiedXCore.Tests
                 (Globals.SeatPopulationHeight, Globals.SeatChangePointBlocks, Globals.SeatRolesHeight) = priorHeights;
             }
         }
+
+        /// <summary>
+        /// An S3C vault's holders are S3C validators, not seats: from the height they lead in the holders' room while the
+        /// registry counts them active, and a seat holding no S3C share is no leader of an S3C key there. Every watched vault
+        /// has a key row, so the row alone must not make an S3C vault's own key a public one.
+        /// </summary>
+        [Fact]
+        public async Task FromTheSeatsRolesHeight_AnS3CVaultsHolders_AreItsS3CValidators_NotTheSeats()
+        {
+            var priorHeights = (Globals.SeatPopulationHeight, Globals.SeatChangePointBlocks, Globals.SeatRolesHeight);
+            try
+            {
+                var s3c = Enumerable.Range(0, 3).Select(_ => NewKey()).ToList();
+                RegisterAt(20, s3c, isS3C: true);
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: s3c, isS3C: true);
+                Assert.NotNull(VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(vault.Uid));   // watched: its own key has a row
+                await Deposit(vault.Script, coins: 2, sats: 2_000);
+                var (request, pinned) = await Withdraw(vault.Uid, 2 * 0.00002M);
+                HoldShare(vault.Uid);
+                Serve();
+
+                SeatsFromNextBlock(Signers.Select(s => s.Address));
+
+                Assert.True(FrostSigningAuthorization.LeadsInTheHoldersRoom(s3c[0].Address, vault.Uid));
+                Assert.False(FrostSigningAuthorization.LeadsInTheHoldersRoom(Signers[0].Address, vault.Uid));
+                int casters;
+                lock (Globals.KnownCastersLock) casters = Globals.KnownCasters.Count;
+                Assert.Equal(FrostSessionStorage.SigningRoomForValidators(Signers.Count + s3c.Count + casters + Globals.BootstrapCasterAddresses.Count),
+                    FrostSessionStorage.HoldersRoomNow());
+
+                var byHolder = await Taken(StartOf(vault.Uid, vault.Script, request.Hash, pinned, s3c[0], 0));
+                Assert.False(FrostSessionStorage.SigningSessions[byHolder.SessionId].LedByRequester);
+            }
+            finally
+            {
+                (Globals.SeatPopulationHeight, Globals.SeatChangePointBlocks, Globals.SeatRolesHeight) = priorHeights;
+            }
+        }
     }
 }
