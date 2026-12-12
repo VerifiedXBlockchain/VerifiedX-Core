@@ -37,7 +37,7 @@ namespace VerifiedXCore.Tests
         private readonly Dictionary<string, string> _keyPackages;
         private readonly string _pubkeyPackage;
         private readonly Dictionary<string, string> _commitments = new();
-        private readonly Dictionary<string, string> _nonceSecrets = new();
+        private readonly Dictionary<string, byte[]> _nonceSecrets = new();
 
         public FrostRound2CommitmentSetTests()
         {
@@ -157,9 +157,13 @@ namespace VerifiedXCore.Tests
         public async Task TheHonestSet_IsSigned_AndItsShareAggregates()
         {
             var signers = new List<string> { "xAlpha", "xBravo", "xCharlie" };
+            var myNonce = _nonceSecrets[Me];
+            Assert.Contains(myNonce, b => b != 0);
             var (code, body, session) = await Round2(signers, SetOf(signers.ToArray()));
             Assert.Equal(System.Net.HttpStatusCode.OK, code);
             Assert.True(session.NonceConsumed);
+            Assert.Null(session.NonceSecret);
+            Assert.All(myNonce, b => Assert.Equal(0, b)); // signed with once, then zeroed
             var myShare = (string)JObject.Parse(body)["SignatureShare"]!;
 
             var ids = FrostMPCService.BuildAddressToFrostIdentifierMap(Holders);
