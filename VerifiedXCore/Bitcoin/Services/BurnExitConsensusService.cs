@@ -217,8 +217,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 try
                 {
                     PruneExpiredRecords();
-                    await CheckForStuckExits();
-                    await ProcessPendingBurns();
+                    await ConsensusTick(CheckForStuckExits, ProcessPendingBurns);
                 }
                 catch (Exception ex)
                 {
@@ -226,6 +225,25 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 await Task.Delay(CONSENSUS_CHECK_INTERVAL_MS, ct);
             }
+        }
+
+        private static Task? _stuckExitLane;
+
+        /// <summary>
+        /// One turn of the loop. The retries of exits that stopped (CheckForStuckExits) run in a lane of their own, one turn of
+        /// them at a time: they run their rounds one after another, and run first they held every round for a burn newly
+        /// alerted by another caster until the last of them ended (after a restart, one for each exit the chain holds
+        /// failed). New burns' rounds start each turn whatever the lane is doing.
+        /// </summary>
+        internal static async Task ConsensusTick(Func<Task> stuckCheck, Func<Task> processPending)
+        {
+            if (_stuckExitLane == null || _stuckExitLane.IsCompleted)
+                _stuckExitLane = Task.Run(async () =>
+                {
+                    try { await stuckCheck(); }
+                    catch (Exception ex) { ErrorLogUtility.LogError($"[BurnExitConsensus] Stuck-exit check: {ex.Message}", "BurnExitConsensusService.ConsensusTick()"); }
+                });
+            await processPending();
         }
 
         /// <summary>
@@ -314,6 +332,8 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var exit in exits)
             {
                 if ((exit.IsComplete && !exit.IsFailedRecord) || string.IsNullOrEmpty(exit.BaseBurnTxHash) || !Attestation.BtcWithdrawals.IsWatchedExit(exit)) continue; // a failed exit is closed too
+                // A failed exit whose burn the chain has refunded is finished: the refund is the end of the burn.
+                if (exit.IsFailedRecord && IsBurnRefundedOnChain(exit.BaseBurnTxHash)) continue;
                 _processedBurns[exit.BaseBurnTxHash] = new ProcessedBurnRecord
                 {
                     BaseBurnTxHash = exit.BaseBurnTxHash,
@@ -2185,13 +2205,18 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (UnlockToRemake(record, currentBlock, VBTCBridgeConsumedBurn.IsBurnUsedAnywhere, InThisMempool) == false) { record.CompletionBroadcastAtBlock = 0; record.RedemptionSeenAtBlock = currentBlock; continue; } // mined
                 LogUtility.Log($"[BurnExitConsensus] Pool unlock {record.CompletionVfxTxHash} for burn {record.BaseBurnTxHash} was not mined ({currentBlock - record.CompletionBroadcastAtBlock} blocks, still in the mempool: {InThisMempool(record.CompletionVfxTxHash)}); made again.", "BurnExitConsensusService.RetryUnminedPoolUnlocks()");
-                record.CompletionBroadcastAtBlock = 0;
-                record.Status = BurnExitStatus.Pending;
-                record.IsRefund = false; // the round decides again whether the burn is refunded or paid
-                record.DetectedAtBlock = currentBlock;
-                record.HandlerCasterAddress = "";
-                record.ConsensusVotes.Clear();
-                record.CompletionVfxTxHash = "";
+                // Reset under the record's lock, pending last: this runs beside the sweep's rounds (ConsensusTick), and a round
+                // the sweep started on a half-reset record would lose what it gathered.
+                lock (record.Sync)
+                {
+                    record.CompletionBroadcastAtBlock = 0;
+                    record.IsRefund = false; // the round decides again whether the burn is refunded or paid
+                    record.DetectedAtBlock = currentBlock;
+                    record.HandlerCasterAddress = "";
+                    record.ConsensusVotes.Clear();
+                    record.CompletionVfxTxHash = "";
+                    record.Status = BurnExitStatus.Pending;
+                }
                 await RunConsensusRound(record.BaseBurnTxHash);
             }
         }
@@ -2298,10 +2323,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     stuck.PassedOverHandlers[stuck.HandlerCasterAddress] = currentBlock;
                     LogUtility.Log($"[BurnExitConsensus] {stuck.BaseBurnTxHash}: handler {stuck.HandlerCasterAddress} did not bring the exit on chain; it is passed over in its elections for {PassOverBlocks} blocks.", "BurnExitConsensusService");
                 }
-                stuck.Status = BurnExitStatus.Pending;
-                stuck.DetectedAtBlock = currentBlock;
-                stuck.HandlerCasterAddress = "";
-                stuck.ConsensusVotes.Clear();
+                lock (stuck.Sync) // pending last, under the lock: the sweep's rounds run beside this lane (ConsensusTick)
+                {
+                    stuck.DetectedAtBlock = currentBlock;
+                    stuck.HandlerCasterAddress = "";
+                    stuck.ConsensusVotes.Clear();
+                    stuck.Status = BurnExitStatus.Pending;
+                }
                 await RunConsensusRound(stuck.BaseBurnTxHash);
             }
         }
