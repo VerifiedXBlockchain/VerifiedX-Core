@@ -939,24 +939,44 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// 25), and counted with the key holders instead, a few owners' addresses took the holders' room.
         /// </summary>
         /// <remarks>
-        /// A holder of the key that is no longer an active validator is counted as a requester too. The holders' and
-        /// casters' room is sized by the active validators (eight places each): former validators that kept a share
-        /// could lead there as well, and enough of them filled it, so every later start led by a holder or a caster was
-        /// refused on that validator. With only active validators and casters in it, the room is full only when every
-        /// one of them holds its eight, so a leader with fewer always has a place.
+        /// A holder of the key that is not one of the room's leaders for its key's class is counted as a requester too
+        /// (<see cref="LeadsInTheHoldersRoom"/>). The holders' and casters' room is sized by those leaders (eight places
+        /// each): former validators that kept a share could lead there as well, and enough of them filled it, so every
+        /// later start led by a holder or a caster was refused on that validator. With only the leaders and casters in it,
+        /// the room is full only when every one of them holds its eight, so a leader with fewer always has a place.
         /// </remarks>
         internal static bool LedByRequester(string? leaderAddress, string? keyUid) =>
             !string.IsNullOrEmpty(leaderAddress) && keyUid != null
-            && !(Attestation.BtcWithdrawalSigner.SignersOf(keyUid).Contains(leaderAddress, StringComparer.Ordinal) && IsActiveValidator(leaderAddress))
+            && !(Attestation.BtcWithdrawalSigner.SignersOf(keyUid).Contains(leaderAddress, StringComparer.Ordinal) && LeadsInTheHoldersRoom(leaderAddress, keyUid))
             && !IsKnownCaster(leaderAddress);
 
-        /// <summary>Whether the registry counts the address among the active validators (the set the holders' room is sized by).</summary>
-        internal static bool IsActiveValidator(string address)
+        /// <summary>
+        /// Whether the address is one of the holders' room's leaders for the class of <paramref name="keyUid"/> (the set the
+        /// room is sized by, FrostDkgAttestation.SigningLeadersAtTip): a seat for a public key or a re-key's key, an active S3C
+        /// validator for an S3C vault's key; below SeatRolesHeight an active validator, for either.
+        /// </summary>
+        internal static bool LeadsInTheHoldersRoom(string address, string keyUid)
         {
-            // Read at the tip from the chain (cached per block), synced or not: the room's own count does not turn every holder
-            // into a requester while this node catches up.
-            try { return Globals.LastBlock != null && Services.VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock.Height).Any(v => string.Equals(v.ValidatorAddress, address, StringComparison.Ordinal)); }
+            // Read at the tip from the chain, synced or not: the room's own count does not turn every holder into a requester
+            // while this node catches up.
+            try
+            {
+                if (Globals.LastBlock == null) return false;
+                var leaders = FrostDkgAttestation.SigningLeadersAtTip();
+                return (IsS3CKey(keyUid) ? leaders.S3CHolders : leaders.PublicHolders).Contains(address);
+            }
             catch { return false; }
+        }
+
+        /// <summary>
+        /// An S3C vault's own key (generation 0); a re-key's key is judged as a public vault's. Every watched vault has a key
+        /// row, S3C ones included, so the row alone does not tell a re-key from a vault's own key: its generation does.
+        /// </summary>
+        private static bool IsS3CKey(string keyUid)
+        {
+            var row = Attestation.BtcVaultKeys.KeyRow(keyUid);
+            if (row != null && row.Generation > 0) return false;
+            return Services.VBTCChainView.GetVault(row?.SmartContractUID ?? keyUid)?.Feature?.IsS3C == true;
         }
     }
 }
