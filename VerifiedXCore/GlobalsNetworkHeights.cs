@@ -154,6 +154,7 @@ namespace VerifiedXCore
             Globals.BridgeUnpayableBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeUnpayableBurnRefundTestnetHeight : Globals.BridgeUnpayableBurnRefundHeight;
             Globals.VaultFiguresHeight = Globals.IsTestNet ? Globals.VaultFiguresTestnetHeight : Globals.VaultFiguresHeight;
             Globals.SharedCoinReplacementHeight = Globals.IsTestNet ? Globals.SharedCoinReplacementTestnetHeight : Globals.SharedCoinReplacementHeight;
+            Globals.VaultBlockTotalExactHeight = Globals.IsTestNet ? Globals.VaultBlockTotalExactTestnetHeight : Globals.VaultBlockTotalExactHeight;
             Globals.VaultUidBoundHeight = Globals.IsTestNet ? Globals.VaultUidBoundTestnetHeight : Globals.VaultUidBoundHeight;
             Globals.TakeoverPayoutBoundHeight = Globals.IsTestNet ? Globals.TakeoverPayoutBoundTestnetHeight : Globals.TakeoverPayoutBoundHeight;
             Globals.CoinBacksHeight = Globals.IsTestNet ? Globals.CoinBacksTestnetHeight : Globals.CoinBacksHeight;
@@ -600,6 +601,7 @@ namespace VerifiedXCore
             Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
             Globals.SharedCoinReplacementHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultBlockTotalExactHeight = CustomTestNetReportV2RulesHeight;
             Globals.TokenIconFormatHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultUidBoundHeight = CustomTestNetReportV2RulesHeight;
             Globals.TakeoverPayoutBoundHeight = CustomTestNetReportV2RulesHeight;

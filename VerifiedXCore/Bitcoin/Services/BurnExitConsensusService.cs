@@ -64,6 +64,13 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>The least payout the holder named on Base (Globals.ExitMinPayoutHeight), as read from the burn; 0 when none.</summary>
             public long MinPayoutSats { get; set; }
             public long DetectedAtBlock { get; set; }
+            /// <summary>
+            /// The VFX height the record entered its current round state at (a round started, consensus reached, an exit
+            /// sent, signing begun); 0 before. The stuck-exit check counts from it or from DetectedAtBlock, whichever is
+            /// later: counted from detection alone, a burn whose rounds took more than the threshold to agree was taken
+            /// for stuck as soon as they did.
+            /// </summary>
+            public long StateSinceBlock { get; set; }
             public DateTime DetectedAt { get; set; } = DateTime.UtcNow;
             public string HandlerCasterAddress { get; set; } = "";
             public List<CasterConsensusVote> ConsensusVotes { get; set; } = new();
@@ -81,6 +88,11 @@ namespace VerifiedXCore.Bitcoin.Services
             public string BtcWithdrawalsJson { get; set; } = "";
             /// <summary>Serialized PoolUnlockAllocation list — the original allocations reserved by EXIT_TO_BTC.</summary>
             public string AllocationsJson { get; set; } = "";
+            /// <summary>
+            /// The parts of a Bitcoin exit whose vaults could not pay, until the FAIL transaction that gives their locks back
+            /// is mined. The exit's completion is not sent before (FailedPartsClosed).
+            /// </summary>
+            public List<PoolUnlockAllocation> FailedParts { get; set; } = new();
             /// <summary>Unix seconds before which no new consensus round is attempted (backoff after a transient failure).</summary>
             public long NextAttemptAt { get; set; }
             /// <summary>Rounds in a row that did not reach the threshold: how long the next retry waits (RetryDelaySeconds).</summary>
@@ -117,6 +129,14 @@ namespace VerifiedXCore.Bitcoin.Services
             /// refund and its reason. Empty when no round's votes are held, or they were held before this was kept.
             /// </summary>
             public string ConsensusAction { get; set; } = "";
+
+            /// <summary>
+            /// Committee casters this burn's elections pass over (<see cref="ElectHandler"/>) for
+            /// <see cref="PassOverBlocks"/> blocks: one whose proposal not every caster held when it elected
+            /// (<see cref="NotSeenByAll"/>), and one elected whose exit never reached the chain (CheckForStuckExits). With
+            /// the block height it was passed over at.
+            /// </summary>
+            [Newtonsoft.Json.JsonIgnore] internal ConcurrentDictionary<string, long> PassedOverHandlers { get; } = new(StringComparer.Ordinal);
         }
 
         /// <summary>Backoff after the burn could not be verified on Base (RPC unreachable).</summary>
@@ -484,8 +504,9 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool NotSentIsRetried(ProcessedBurnRecord record, string? reason, string what)
         {
             // Base not answering when the transaction's burn was looked up again is no verdict on the burn either: asked
-            // again later, as the look-up before the round is.
-            if (!TransactionData.IsMempoolRefusal(reason) && !BaseCouldNotBeRead(reason)) return false;
+            // again later, as the look-up before the round is. Nor is this caster's own nonce falling behind its state
+            // (another of its transactions mined meanwhile): built again, it takes the new one.
+            if (!TransactionData.IsMempoolRefusal(reason) && !BaseCouldNotBeRead(reason) && !VerifiedXCore.Services.TransactionValidatorService.IsNonceRefusal(reason)) return false;
             var wait = NoteShortRound(record, TimeUtil.GetTime());
             LogUtility.Log($"[BurnExitConsensus] {what} for burn {record.BaseBurnTxHash} not sent ({reason}); planned again in {wait} s.",
                 "BurnExitConsensusService");
@@ -884,6 +905,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (record.Status != BurnExitStatus.Pending)
                     return;
                 record.Status = BurnExitStatus.InConsensus;
+                record.StateSinceBlock = Globals.LastBlock?.Height ?? 0;
             }
 
             // Step 0: SECURITY / LIVENESS — verify the burn on Base ourselves BEFORE proposing or voting.
@@ -949,7 +971,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // Only committee casters can be elected handler (intake already filters; defend here too).
             var electionCommittee = ExitCommittee();
-            var winnerAddress = BridgeCasterConsensus.SelectHandler(allProposals.Select(p => (p.ProposerCasterAddress, p.ProposerHash)), electionCommittee);
+            var winnerAddress = ElectHandler(record, allProposals, electionCommittee);
             if (winnerAddress == null)
             {
                 record.Status = BurnExitStatus.Pending;
@@ -985,10 +1007,17 @@ namespace VerifiedXCore.Bitcoin.Services
             // Step 6: Wait for confirmations
             await Task.Delay(CONFIRMATION_WAIT_MS);
 
-            var confirmations = CountableConfirmations(record, confirmDict.Values, winner.ProposerCasterAddress, proposalTimestamp, ExitCommittee());
+            var countingCommittee = ExitCommittee();
+            var confirmations = CountableConfirmations(record, confirmDict.Values, winner.ProposerCasterAddress, proposalTimestamp, countingCommittee);
 
             if (confirmations.Count < RequiredCasterSignatures)
             {
+                // The casters elected different handlers: the one some of them did not see is passed over from now on.
+                if (NotSeenByAll(record, confirmDict.Values, proposalDict.Values, proposalTimestamp, countingCommittee) is { } unseen)
+                {
+                    record.PassedOverHandlers[unseen] = Globals.LastBlock?.Height ?? 0;
+                    LogUtility.Log($"[BurnExitConsensus] {baseBurnTxHash}: the casters elected different handlers; {unseen}, whose proposal not all of them held, is passed over in its elections for {PassOverBlocks} blocks.", "BurnExitConsensusService");
+                }
                 var wait = NoteShortRound(record, TimeUtil.GetTime());
                 LogUtility.Log($"[BurnExitConsensus] Insufficient confirmations for {baseBurnTxHash}: {confirmations.Count}/{RequiredCasterSignatures}; retry in {wait}s", "BurnExitConsensusService");
                 return;
@@ -996,6 +1025,7 @@ namespace VerifiedXCore.Bitcoin.Services
             record.FailedRounds = 0;
 
             record.Status = BurnExitStatus.ConsensusReached;
+            record.StateSinceBlock = Globals.LastBlock?.Height ?? 0;
             record.ConsensusAction = RoundAction(record, VBTCService.NextBlockHeight);
             record.ConsensusVotes = VotesOf(confirmations, record.ExitType, RoundBurnType(record, VBTCService.NextBlockHeight));
 
@@ -1068,16 +1098,71 @@ namespace VerifiedXCore.Bitcoin.Services
         /// and is not counted. Counted, it made up the threshold, the exit was refused before broadcast, and the handler
         /// gave the burn up.
         /// </summary>
+        /// <remarks>
+        /// From Globals.BridgeVotesBoundToAttemptHeight only a confirmation stamped within the times the exit's admission
+        /// takes a vote at now (BridgeCasterConsensus.AttemptFor) is counted: one stamped further ahead than a transaction
+        /// may be made up the threshold, the exit was refused before broadcast, and the handler gave the burn up.
+        /// </remarks>
         internal static List<BurnExitConfirmation> CountableConfirmations(ProcessedBurnRecord record, IEnumerable<BurnExitConfirmation> held, string winner,
             long roundStartedAt, HashSet<string> committee)
         {
-            var burnType = BurnTypeString(record.ExitType);
-            var amountSats = (long)(record.Amount * 100_000_000M);
-            var destination = record.ExitType == BurnExitType.VfxPoolUnlock ? record.VfxDestinationAddress : record.BtcDestination;
+            // A pool unlock's burn has no exit on chain, so naming it asks what admission asks of a pool unlock's votes.
+            var (admitted, refusal) = BridgeCasterConsensus.AttemptFor(winner, record.BaseBurnTxHash, VBTCService.NextBlockHeight, null, null);
+            if (refusal != null) return new List<BurnExitConfirmation>(); // admission would take no vote now: the round falls short and is tried again
             return ConfirmationsOfThisRound(held, winner, roundStartedAt)
-                .Where(c => BridgeCasterConsensus.VerifyConfirmation(c.ConfirmingCasterAddress, record.BaseBurnTxHash, burnType, amountSats, destination,
-                    c.Timestamp, c.Signature, committee, RoundVoteMessage(record, c.Timestamp, VBTCService.NextBlockHeight)).Ok)
+                .Where(c => admitted == null || (c.Timestamp >= admitted.NotBefore && c.Timestamp <= admitted.NotAfter))
+                .Where(c => IsVoteForTheBurn(record, c, committee))
                 .ToList();
+        }
+
+        /// <summary>Whether a committee caster's confirmation carries its vote for the burn as <paramref name="record"/> now holds it.</summary>
+        private static bool IsVoteForTheBurn(ProcessedBurnRecord record, BurnExitConfirmation c, HashSet<string> committee) =>
+            BridgeCasterConsensus.VerifyConfirmation(c.ConfirmingCasterAddress, record.BaseBurnTxHash, BurnTypeString(record.ExitType), (long)(record.Amount * 100_000_000M),
+                record.ExitType == BurnExitType.VfxPoolUnlock ? record.VfxDestinationAddress : record.BtcDestination,
+                c.Timestamp, c.Signature, committee, RoundVoteMessage(record, c.Timestamp, VBTCService.NextBlockHeight)).Ok;
+
+        /// <summary>How many VFX blocks a caster is passed over in a burn's elections (<see cref="ProcessedBurnRecord.PassedOverHandlers"/>): about an hour.</summary>
+        internal const long PassOverBlocks = 300;
+
+        /// <summary>
+        /// The handler a round elects: the lowest hash among the committee's proposals (BridgeCasterConsensus.SelectHandler),
+        /// leaving out the casters passed over for this burn in the last <see cref="PassOverBlocks"/> blocks
+        /// (<see cref="ProcessedBurnRecord.PassedOverHandlers"/>), unless that leaves none.
+        /// </summary>
+        internal static string? ElectHandler(ProcessedBurnRecord record, IEnumerable<BurnExitProposal> proposals, HashSet<string> committee)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            var all = proposals.Select(p => (p.ProposerCasterAddress, p.ProposerHash)).ToList();
+            return BridgeCasterConsensus.SelectHandler(all.Where(p => !(record.PassedOverHandlers.TryGetValue(p.ProposerCasterAddress, out var at) && tip - at <= PassOverBlocks)), committee)
+                ?? BridgeCasterConsensus.SelectHandler(all, committee);
+        }
+
+        /// <summary>
+        /// After a round short of the threshold, the proposer some casters did not hold when they elected, or null. A caster
+        /// elects the lowest signed hash among the proposals it holds: when this round's confirmations name different
+        /// handlers, the one whose proposal held here has the lowest hash was not held by the casters that named another,
+        /// and passing it over lets the next rounds agree. Ranked by the proposals' own signed hashes, as the election ranks
+        /// them, so casters holding the same proposals pass over the same caster whenever their rounds started. Only when
+        /// this node holds a proposal of every handler named, and at least two committee casters named another handler than
+        /// the lowest: one caster's confirmation alone has nobody passed over. Only this round's committee confirmations for
+        /// the burn as the record holds it are read, one per caster (its newest).
+        /// </summary>
+        internal static string? NotSeenByAll(ProcessedBurnRecord record, IEnumerable<BurnExitConfirmation> held, IEnumerable<BurnExitProposal> proposals,
+            long roundStartedAt, HashSet<string> committee)
+        {
+            var named = held
+                .Where(c => c.Timestamp >= roundStartedAt - BridgeCasterConsensus.PROPOSAL_MAX_SKEW_SECONDS && committee.Contains(c.AgreedHandlerAddress ?? "")
+                    && IsVoteForTheBurn(record, c, committee))
+                .ToList();
+            var handlers = named.Select(c => c.AgreedHandlerAddress).Distinct(StringComparer.Ordinal).ToList();
+            if (handlers.Count < 2) return null;
+            var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var p in proposals)
+                if (p != null && !string.IsNullOrEmpty(p.ProposerCasterAddress)) hashes[p.ProposerCasterAddress] = p.ProposerHash ?? "";
+            if (handlers.Any(h => !hashes.ContainsKey(h))) return null; // not all ranked here: nothing is concluded
+            var lowest = handlers.OrderBy(h => hashes[h], StringComparer.OrdinalIgnoreCase).ThenBy(h => h, StringComparer.Ordinal).First();
+            var namedAnother = named.Where(c => c.AgreedHandlerAddress != lowest).Select(c => c.ConfirmingCasterAddress).Distinct(StringComparer.Ordinal).Count();
+            return namedAnother >= 2 ? lowest : null;
         }
 
         /// <summary>Handle proposal from another caster.</summary>
@@ -1106,12 +1191,27 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             var dict = _proposals.GetOrAdd(proposal.BaseBurnTxHash, _ => new ConcurrentDictionary<string, BurnExitProposal>());
+            dict.TryGetValue(proposal.ProposerCasterAddress, out var before);
             // The newest of a proposer's proposals is held: a peer's older one replayed across a window boundary gave
             // receivers different hashes for one proposer and split the election (round 25).
             if (!KeepNewest(dict, proposal.ProposerCasterAddress, proposal, p => p.Timestamp))
                 return;
             LogUtility.Log($"[BurnExitConsensus] Proposal from {proposal.ProposerCasterAddress} for {proposal.BaseBurnTxHash}", "BurnExitConsensusService");
+            // Passed on to the other casters: one shown to only some casters reaches the rest from them.
+            if (Globals.IsBlockCaster && IsRelayed(proposal, before))
+                _ = BroadcastToAllCasters("BurnExitProposal", proposal, except: proposal.ProposerCasterAddress);
         }
+
+        /// <summary>
+        /// Whether a proposal this node has just taken is passed on to the other casters: when it held none from that
+        /// proposer for the burn, one of another election window (another hash), or one at least
+        /// <see cref="RetryBackoffBaseSeconds"/> older (a later round's). A proposer's newer proposals are passed on at most
+        /// that often.
+        /// </summary>
+        internal static bool IsRelayed(BurnExitProposal taken, BurnExitProposal? before) =>
+            before == null
+            || Math.Max(0, taken.Timestamp) / BridgeCasterConsensus.ELECTION_WINDOW_SECONDS != Math.Max(0, before.Timestamp) / BridgeCasterConsensus.ELECTION_WINDOW_SECONDS
+            || taken.Timestamp - before.Timestamp >= RetryBackoffBaseSeconds;
 
         /// <summary>Handle confirmation from another caster.</summary>
         public static void HandleBurnExitConfirmation(BurnExitConfirmation confirmation)
@@ -1477,6 +1577,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Step 3: Broadcast VFX EXIT_TO_BTC to reserve FIFO on-chain (no BtcWithdrawals yet)
                 // ----------------------------------------------------------------
                 record.Status = BurnExitStatus.VfxTxCreated;
+                record.StateSinceBlock = Globals.LastBlock?.Height ?? 0;
                 var exitResult = await VBTCService.CreateBridgeExitToBTCTx(
                     ownerAddress,
                     record.Amount,
@@ -1590,6 +1691,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     else
                     {
+                        // Not sent because another transaction of this caster waits (or its nonce fell behind): tried again shortly.
+                        if (NotSentIsRetried(record, failResult.TxHashOrError, "FAIL TX for retry"))
+                            return;
                         ErrorLogUtility.LogError($"[BurnExitConsensus] FAIL TX for retry failed: {failResult.TxHashOrError}. Cannot retry safely.",
                             "BurnExitConsensusService.ExecuteBtcExit()");
                         record.Status = BurnExitStatus.Failed;
@@ -1653,6 +1757,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     try
                     {
                         record.Status = BurnExitStatus.FrostInProgress;
+                        record.StateSinceBlock = Globals.LastBlock?.Height ?? 0;
 
                         var syntheticHash = Attestation.BtcWithdrawals.ExitSigningReference(record.BaseBurnTxHash, scUID); // the signers' canonical spelling
 
@@ -1766,6 +1871,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     else
                     {
+                        // Not sent because another transaction of this caster waits (or its nonce fell behind): the exit, still
+                        // confirmed and not paid, comes back shortly to the retry path, which sends the FAIL TX first.
+                        if (NotSentIsRetried(record, failResult.TxHashOrError, "FAIL TX"))
+                            return;
                         ErrorLogUtility.LogError($"[BurnExitConsensus] FAIL TX broadcast failed: {failResult.TxHashOrError}. Locks remain deducted on-chain.",
                             "BurnExitConsensusService.ExecuteBtcExit()");
                     }
@@ -1797,37 +1906,18 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     LogUtility.Log($"[BurnExitConsensus] Partial FROST failure: {btcWithdrawals.Count} succeeded, {failedAllocations.Count} allocation(s) failed. Broadcasting FAIL TX for failed locks.",
                         "BurnExitConsensusService.ExecuteBtcExit()");
-
-                    try
-                    {
-                        var partialFailResult = await VBTCService.CreateBridgeExitToBTCFailTx(
-                            ownerAddress,
-                            record.BaseBurnTxHash,
-                            record.CompletionVfxTxHash,
-                            failedAllocations,
-                            $"Partial FROST failure: {failedAllocations.Count} lock(s) failed");
-
-                        if (partialFailResult.Success)
-                        {
-                            LogUtility.Log($"[BurnExitConsensus] Partial FAIL TX broadcast: {partialFailResult.TxHashOrError}. Failed locks will be restored/blacklisted on-chain.",
-                                "BurnExitConsensusService.ExecuteBtcExit()");
-                            // The completion waits for the failure to be mined: mined first, it closed the exit and the
-                            // failure was refused, leaving the failed parts' locks drawn for good (fifth review, round 22).
-                            if (!await WaitForVfxTxConfirmation(partialFailResult.TxHashOrError, 300_000))
-                                LogUtility.Log("[BurnExitConsensus] Partial FAIL TX not confirmed in time; completing anyway.", "BurnExitConsensusService.ExecuteBtcExit()");
-                        }
-                        else
-                        {
-                            ErrorLogUtility.LogError($"[BurnExitConsensus] Partial FAIL TX broadcast failed: {partialFailResult.TxHashOrError}. Failed locks remain deducted.",
-                                "BurnExitConsensusService.ExecuteBtcExit()");
-                        }
-                    }
-                    catch (Exception partialFailEx)
-                    {
-                        ErrorLogUtility.LogError($"[BurnExitConsensus] Partial FAIL TX exception: {partialFailEx.Message}",
-                            "BurnExitConsensusService.ExecuteBtcExit()");
-                    }
+                    record.FailedParts = failedAllocations;
                 }
+            }
+
+            // The completion waits for the failed parts' FAIL to be mined: mined first, it closed the exit and the failure
+            // was refused, leaving the failed parts' locks drawn for good (fifth review, round 22). Not yet: the stuck-exit
+            // check sends what is missing later, and only the FAIL and the completion; the Bitcoin payments are not made again.
+            if (!await FailedPartsClosed(record, ownerAddress, 300_000))
+            {
+                LogUtility.Log($"[BurnExitConsensus] BTC exit {record.BaseBurnTxHash}: the completion waits for the failed parts' FAIL TX to be mined.",
+                    "BurnExitConsensusService.ExecuteBtcExit()");
+                return;
             }
 
             LogUtility.Log($"[BurnExitConsensus] BTC exit: {btcWithdrawals.Count} BTC tx(s) broadcast, total={totalWithdrawnBtc} BTC. Now broadcasting VFX EXIT_TO_BTC_COMPLETE.",
@@ -1855,6 +1945,57 @@ namespace VerifiedXCore.Bitcoin.Services
                 "BurnExitConsensusService.ExecuteBtcExit()");
         }
 
+        /// <summary>
+        /// Whether a Bitcoin exit's completion may be sent: no part of it is still waiting for the FAIL that gives back the
+        /// locks its vaults could not pay (<see cref="ProcessedBurnRecord.FailedParts"/>). Until the chain holds that
+        /// FAIL, it is sent (again, when it is not waiting in the pool), and the completion waits; this node waits up to
+        /// <paramref name="waitMs"/> for it to be mined. A FAIL a rule refuses is given up as before, and the completion goes.
+        /// </summary>
+        internal static async Task<bool> FailedPartsClosed(ProcessedBurnRecord record, string ownerAddress, int waitMs)
+        {
+            var failed = record.FailedParts;
+            if (failed.Count == 0) return true;
+            if (FailedPartsGivenBack(record.BaseBurnTxHash, failed))
+            {
+                record.FailedParts = new();
+                return true;
+            }
+
+            var sent = await VBTCService.CreateBridgeExitToBTCFailTx(ownerAddress, record.BaseBurnTxHash, record.CompletionVfxTxHash, failed,
+                $"Partial FROST failure: {failed.Count} lock(s) failed");
+            if (!sent.Success)
+            {
+                // Its FAIL, or another transaction of this caster, waits in the pool, or its nonce fell behind: tried again.
+                if (TransactionData.IsMempoolRefusal(sent.TxHashOrError) || VerifiedXCore.Services.TransactionValidatorService.IsNonceRefusal(sent.TxHashOrError))
+                {
+                    LogUtility.Log($"[BurnExitConsensus] FAIL TX for the unpaid parts of burn {record.BaseBurnTxHash} not sent yet ({sent.TxHashOrError}).", "BurnExitConsensusService");
+                    return false;
+                }
+                ErrorLogUtility.LogError($"[BurnExitConsensus] FAIL TX for the unpaid parts of burn {record.BaseBurnTxHash} refused: {sent.TxHashOrError}. Failed locks remain deducted.",
+                    "BurnExitConsensusService");
+                record.FailedParts = new();
+                return true;
+            }
+            LogUtility.Log($"[BurnExitConsensus] FAIL TX for the unpaid parts of burn {record.BaseBurnTxHash}: {sent.TxHashOrError}. Failed locks will be restored on-chain.",
+                "BurnExitConsensusService");
+            if (waitMs <= 0 || !await WaitForVfxTxConfirmation(sent.TxHashOrError, waitMs) || !FailedPartsGivenBack(record.BaseBurnTxHash, failed))
+                return false;
+            record.FailedParts = new();
+            return true;
+        }
+
+        /// <summary>
+        /// Whether the chain has taken <paramref name="failed"/> out of the burn's open exit (its FAIL is mined), or holds no
+        /// open exit for the burn, so a completion has nothing to wait for.
+        /// </summary>
+        private static bool FailedPartsGivenBack(string burn, List<PoolUnlockAllocation> failed)
+        {
+            var exit = VBTCBridgeBtcExitState.GetByBurnTxHash(burn);
+            if (exit == null || exit.IsComplete) return true;
+            var planned = Attestation.BtcWithdrawals.AllocationsOf(exit);
+            return !failed.Any(f => planned.Any(p => p.LockId == f.LockId && p.UnlockAmount == f.UnlockAmount));
+        }
+
         private static async Task<bool> WaitForVfxTxConfirmation(string txHash, int timeoutMs)
         {
             var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
@@ -1876,13 +2017,13 @@ namespace VerifiedXCore.Bitcoin.Services
         private static async Task BroadcastBurnAlert(BurnAlert alert) =>
             await BroadcastToAllCasters("BurnAlert", alert);
 
-        private static async Task BroadcastToAllCasters<T>(string endpoint, T payload)
+        private static async Task BroadcastToAllCasters<T>(string endpoint, T payload, string? except = null)
         {
             var casters = Globals.BlockCasters.ToList();
             var json = JsonConvert.SerializeObject(payload);
 
             var tasks = casters
-                .Where(c => c.ValidatorAddress != Globals.ValidatorAddress && !string.IsNullOrEmpty(c.PeerIP))
+                .Where(c => c.ValidatorAddress != Globals.ValidatorAddress && (except == null || c.ValidatorAddress != except) && !string.IsNullOrEmpty(c.PeerIP))
                 .Select(async c =>
                 {
                     try
@@ -2070,7 +2211,7 @@ namespace VerifiedXCore.Bitcoin.Services
                              r.Status == BurnExitStatus.ConsensusReached ||
                              r.Status == BurnExitStatus.VfxTxCreated ||
                              r.Status == BurnExitStatus.FrostInProgress) &&
-                            currentBlock - r.DetectedAtBlock > STUCK_EXIT_BLOCK_THRESHOLD)
+                            currentBlock - Math.Max(r.DetectedAtBlock, r.StateSinceBlock) > STUCK_EXIT_BLOCK_THRESHOLD)
                 .ToList();
 
             foreach (var stuck in stuckExits)
@@ -2114,6 +2255,13 @@ namespace VerifiedXCore.Bitcoin.Services
                             }).ToList();
                         }
 
+                        // The parts its vaults could not pay are given back first: the completion waits for their FAIL.
+                        if (!await FailedPartsClosed(stuck, ownerAddress, 0))
+                        {
+                            stuck.DetectedAtBlock = currentBlock;
+                            continue;
+                        }
+
                         var completeResult = await VBTCService.CreateBridgeExitToBTCCompleteTx(
                             ownerAddress,
                             stuck.BaseBurnTxHash,
@@ -2143,6 +2291,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 LogUtility.Log($"[BurnExitConsensus] Stuck exit: {stuck.BaseBurnTxHash} (status={stuck.Status}). Retrying.", "BurnExitConsensusService");
+                // Another caster was elected with the votes and its exit has not reached the chain since: it is passed over
+                // in this burn's later elections.
+                if (stuck.Status == BurnExitStatus.ConsensusReached && stuck.HandlerCasterAddress.Length > 0 && stuck.HandlerCasterAddress != Globals.ValidatorAddress)
+                {
+                    stuck.PassedOverHandlers[stuck.HandlerCasterAddress] = currentBlock;
+                    LogUtility.Log($"[BurnExitConsensus] {stuck.BaseBurnTxHash}: handler {stuck.HandlerCasterAddress} did not bring the exit on chain; it is passed over in its elections for {PassOverBlocks} blocks.", "BurnExitConsensusService");
+                }
                 stuck.Status = BurnExitStatus.Pending;
                 stuck.DetectedAtBlock = currentBlock;
                 stuck.HandlerCasterAddress = "";

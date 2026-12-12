@@ -664,6 +664,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         CasterConsensusVotes = casterConsensusVotes
                     });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(signerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var poolUnlockTx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -671,7 +676,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = signerAddress,
                     Amount = VerifiedXCore.Services.LedgerIntegrityRules.SpellForNextBlock(0M, legacy: 0.00M),
                     Fee = VerifiedXCore.Services.LedgerIntegrityRules.SpellForNextBlock(0M, legacy: 0.00M),
-                    Nonce = AccountStateTrei.GetNextNonce(signerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
                     Data = txData
                 };

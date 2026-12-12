@@ -53,6 +53,26 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BurnExitConsensusService.BurnExitStatus.Failed, failed.Status);
         }
 
+        /// <summary>
+        /// The caster's own nonce falling behind its state (another of its transactions mined between building and checking)
+        /// is no verdict on the burn either: built again, the transaction takes the new nonce. The burn is planned again,
+        /// through the pool unlock's and the Bitcoin exit's failure branches alike, not given up.
+        /// </summary>
+        [Fact]
+        public void A_burn_whose_exit_was_refused_for_its_nonce_is_planned_again()
+        {
+            var refusal = "TX Verify Failed: Invalid transaction nonce. Expected: 6, Received: 5";
+            Assert.True(VerifiedXCore.Services.TransactionValidatorService.IsNonceRefusal(refusal));
+
+            var unlock = Record();
+            Assert.True(BurnExitConsensusService.NotSentIsRetried(unlock, refusal, "VFX pool unlock"));
+            Assert.Equal(BurnExitConsensusService.BurnExitStatus.Pending, unlock.Status);
+
+            var exit = Record();
+            BurnExitConsensusService.NoteExitNotSent(exit, refusal);
+            Assert.Equal(BurnExitConsensusService.BurnExitStatus.Pending, exit.Status);
+        }
+
         [Fact]
         public void A_burn_whose_exit_a_rule_refused_is_left_to_fail()
         {
