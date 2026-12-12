@@ -571,6 +571,9 @@ namespace VerifiedXCore.Services
         {
             reason = "";
             if (candidate == null) { reason = "null candidate"; return false; }
+            // An empty entry signs nothing: a record that holds one is refused as a record, where reading its signer was
+            // an error that ended whatever was checking the record, the records of other peers with it.
+            if (candidate.Signatures != null && candidate.Signatures.Contains(null!)) { reason = "a signature entry is empty"; return false; }
             if (FieldHoldingTheSeparator(candidate) is { } field) { reason = $"{field} holds the payload separator '|'"; return false; }
 
             if (candidate.RecordSeq == 0)
