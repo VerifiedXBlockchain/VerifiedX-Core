@@ -1561,6 +1561,14 @@ namespace VerifiedXCore
         public static long CoinBacksHeight = long.MaxValue;
         public const long CoinBacksTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a credited coin's required depth is fixed when it is credited (VaultCoinRow.RequiredDepthAtCredit),
+        /// from its block's credits and the large credits of the blocks before it (BtcDepositMaturity.DepthAtCredit), and a coin
+        /// not yet that deep is left out of every withdrawal, exit and sweep (BtcCanonicalWithdrawal.FreeCoins).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DepthAtCreditHeight = long.MaxValue;
+        public const long DepthAtCreditTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a re-key made on another branch for a key this vault has replaced is recorded on the conditions true when
         /// that key fell due: its UID's first part no longer depends on the block it fell due (BtcVaultKeys.NextKeyHex), its participants
         /// are judged as the validators stood then, the due time is not asked of it, and the cap counts only such keys holding coins;
