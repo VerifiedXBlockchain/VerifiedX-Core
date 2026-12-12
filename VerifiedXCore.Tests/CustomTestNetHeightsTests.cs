@@ -613,7 +613,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void ReportV2Rules_AreUnsetOnMainnetAndTestnet_AndStartTogetherOnMarigold()
         {
-            var gates = new[] { nameof(Globals.VaultFiguresHeight), nameof(Globals.BridgeUnpayableBurnRefundHeight), nameof(Globals.CanonicalReadsHeight), nameof(Globals.TokenIconFormatHeight), nameof(Globals.SaleBuyerCapHeight), nameof(Globals.SharedCoinReplacementHeight), nameof(Globals.VaultUidBoundHeight), nameof(Globals.TakeoverPayoutBoundHeight), /* v2 gates */, nameof(Globals.VaultBlockTotalExactHeight) };
+            var gates = new[] { nameof(Globals.VaultFiguresHeight), nameof(Globals.BridgeUnpayableBurnRefundHeight), nameof(Globals.CanonicalReadsHeight), nameof(Globals.TokenIconFormatHeight), nameof(Globals.SaleBuyerCapHeight), nameof(Globals.SharedCoinReplacementHeight), nameof(Globals.VaultUidBoundHeight), nameof(Globals.TakeoverPayoutBoundHeight), nameof(Globals.VaultBlockTotalExactHeight), /* v2 gates */ };
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();
