@@ -214,7 +214,7 @@ namespace VerifiedXCore.Utilities
         public static string? Refusal(string? text, JsonShape shape, Type? model = null)
         {
             if (string.IsNullOrEmpty(text)) return null;
-            var buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetMaxByteCount(text.Length));
+            var buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(text)); // its own bytes: the most a text of its length could take is three times as many
             try
             {
                 var length = Encoding.UTF8.GetBytes(text, 0, text.Length, buffer, 0);

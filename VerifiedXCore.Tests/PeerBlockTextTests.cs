@@ -186,5 +186,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(7, blocks!.Count);
             Assert.All(blocks, block => Assert.Equal(1_800, block.Transactions.Count));
         }
+
+        [Fact]
+        public void ARefusedBlockList_IsBannedForWhatItWas()
+        {
+            // A list whose text is not that of blocks is not called oversized.
+            var padded = ("[" + FullText + "," + Padded() + "]").ToCompress();
+            var notBlocks = Assert.Throws<InvalidDataException>(() => P2PClient.DecodeBlockSpan(padded));
+            Assert.Equal("Block list text is not that of a list of blocks", P2PClient.BlockSpanBanReason(notBlocks));
+            var notJson = Assert.Throws<InvalidDataException>(() => P2PClient.DecodeBlockSpan("[{\"Height\":1,}]".ToCompress()));
+            Assert.Equal("Block list text is not that of a list of blocks", P2PClient.BlockSpanBanReason(notJson));
+
+            // One that expands past the bound still is.
+            using var packed = new MemoryStream();
+            using (var gzip = new System.IO.Compression.GZipStream(packed, System.IO.Compression.CompressionLevel.Optimal))
+                gzip.Write(new byte[P2PClient.MaxRemoteDecompressedBytes + 1024]);
+            var oversized = Assert.Throws<InvalidDataException>(() => P2PClient.DecodeBlockSpan(Convert.ToBase64String(packed.ToArray())));
+            Assert.Equal("Oversized compressed block span", P2PClient.BlockSpanBanReason(oversized));
+        }
     }
 }
