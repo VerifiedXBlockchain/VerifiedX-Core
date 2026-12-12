@@ -1073,9 +1073,15 @@ namespace VerifiedXCore.Bitcoin.Services
             async Task<bool> SendAsync(string[] list, System.Collections.Concurrent.ConcurrentDictionary<string, string>? handedBack)
             {
                 if (list.Length + remove.Length == 0) return false;
-                if (BaseSignerSetPolicy.LeftAfter(view.Validators, remove, list.Length, alsoLeaving) < BaseSignerSetPolicy.MinValidators) return false;
+                // A list that would leave the contract below its minimum is not sent; while newcomers are missing from it,
+                // the validators are still asked, for the seat signatures they hand back (they check the newcomers left out
+                // before they judge the minimum), so the change can be sent with them.
+                var belowMinimum = BaseSignerSetPolicy.LeftAfter(view.Validators, remove, list.Length, alsoLeaving) < BaseSignerSetPolicy.MinValidators;
+                var gathering = handedBack != null && list.Length < full.Length;
+                if (belowMinimum && !gathering) return false;
                 var memberSigs = await CollectAsync("CHANGE", list, changePoint, nonce, members, ipOf, myBase, view, ChangeDigest(list), remove,
-                    leftOutSigned: list.Length < full.Length ? handedBack : null, handedBackOver: SeatDigest);
+                    leftOutSigned: gathering ? handedBack : null, handedBackOver: SeatDigest);
+                if (belowMinimum) return false;
                 if (!UserBridgeMintService.Enough(view, view.RequiredMintSignatures, memberSigs.Keys))
                 {
                     LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint} ({list.Length} added, {remove.Length} removed): {view.Validators.Count(memberSigs.ContainsKey)}/{view.RequiredMintSignatures} validator signatures.", "BaseValidatorSyncService");

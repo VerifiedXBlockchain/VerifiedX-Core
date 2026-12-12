@@ -751,6 +751,31 @@ namespace VerifiedXCore.Tests
             Assert.Equal(keys.Skip(3).Select(Base).OrderBy(a => a, StringComparer.Ordinal), (List<string>)args[0]);
         }
 
+        /// <summary>
+        /// With seat signatures, a replacement whose shorter list would leave the contract below its minimum still gathers the
+        /// seat signature the validators hand back: three on the contract, two of them leaving, and two newcomers, one of
+        /// which signs only for the validators that check it. Both newcomers join with the two removals.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_WithSeatSignatures_AReplacementAtTheMinimum_GathersTheSeatItLacks()
+        {
+            var (keys, at, network, first, contract, _) = await V6ChangeNetwork(5, nameof(FromTheV6Height_WithSeatSignatures_AReplacementAtTheMinimum_GathersTheSeatItLacks));
+            using var seats = new SeatsInForce(new[] { first }.Concat(keys.Skip(3)), rolesHeight: 1);   // the seats: the one in turn and the two newcomers
+            using var v6 = new V6From(1);
+            using var asValidator = new AsValidator(first, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            string IpOf(V v) => at.Single(x => x.Value == v.Address).Key;
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(keys.Take(3).Select(Base).ToList(), VbtcbTypedData.MessageVersionV6, 2, 5, SeatSignatures: true));
+            var selective = keys.Skip(3).OrderBy(Base, StringComparer.Ordinal).First();
+            network.Refuses = (ip, asker) => ip == IpOf(selective) && asker == first.Address;
+            var sent = await ProposedV6(network);
+            var (fn, args) = Assert.Single(sent);
+            Assert.Equal("proposeValidatorChange", fn);
+            Assert.Equal(keys.Skip(3).Select(Base).OrderBy(a => a, StringComparer.Ordinal), (List<string>)args[0]);
+            Assert.Equal(keys.Take(3).Where(k => k != first).Select(Base).OrderBy(a => a, StringComparer.Ordinal), (List<string>)args[1]);
+        }
+
         /// <summary>One pass of the V6 sender as the validator in turn, with no change pending; what it sent.</summary>
         private static async Task<List<(string Function, object[] Args)>> ProposedV6(BaseSignerSetTests.ValidatorNetwork network)
         {
