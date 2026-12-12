@@ -666,6 +666,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             var proof = FrostDkgAttestation.ParseProof(rekey.DKGProof);
             if (proof == null) return "the re-key carries no key ceremony proof";
+            // One text per proof, so a pending re-key cannot be copied with its proof re-spelled or padded under another hash:
+            // the text the proof parses to, no key-possession terms (a re-key's ceremony writes none, and nothing reads them),
+            // the attestations in the participants' order, each signature as the node writes it.
+            if (vfxHeight >= Globals.CanonicalReadsHeight
+                && (proof.Attestations == null || proof.Participants == null || proof.Attestations.Any(a => a == null)
+                    || !string.Equals(FrostDkgAttestation.Encode(proof), rekey.DKGProof, StringComparison.Ordinal)
+                    || proof.Round1Proofs != null
+                    || !proof.Attestations.Select(a => a.ValidatorAddress).SequenceEqual(proof.Participants, StringComparer.Ordinal)
+                    || proof.Attestations.Any(a => !string.Equals(VerifiedXCore.Services.SignatureSpelling.NodeForm(a.Signature), a.Signature, StringComparison.Ordinal))))
+                return "the re-key's key ceremony proof is not in its canonical form";
             var keyUid = proof.ContractUID ?? "";
             // The new key's UID is one of its own: the ceremony ran under it and its holders file their shares under it.
             if (!LooksLikeContractUid(keyUid)) return "the new key's UID is not a UID";

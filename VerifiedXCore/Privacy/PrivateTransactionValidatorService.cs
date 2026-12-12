@@ -172,10 +172,9 @@ namespace VerifiedXCore.Privacy
 
             if (PrivateTransactionTypes.IsTransparentShield(txRequest.TransactionType))
             {
-                if (string.IsNullOrEmpty(txRequest.Signature))
-                    return (false, "Signature cannot be null.");
-                if (!SignatureService.VerifySignature(txRequest.FromAddress, txRequest.Hash, txRequest.Signature))
-                    return (false, "Signature Failed to verify.");
+                // The transparent transaction's check, low s included (TransactionValidatorService.SignatureError).
+                if (TransactionValidatorService.SignatureError(txRequest) is { } shieldSignatureError)
+                    return (false, shieldSignatureError);
             }
             else
             {

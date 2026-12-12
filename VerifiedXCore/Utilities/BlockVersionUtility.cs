@@ -136,13 +136,7 @@ namespace VerifiedXCore.Utilities
                 var validatorProof = block.ValidatorAnswer;
                 var validatorPubKey = block.ValidatorSignature.Split(".")[1];
 
-                var pubKeyDecoded = HexByteUtility.ByteToHex(Base58Utility.Base58Decode(validatorPubKey));
-
-                //This is a patch for sigs with 0000 start point. remove lock after update has been achieved.
-                if (pubKeyDecoded.Length / 2 == 63)
-                {
-                    pubKeyDecoded = "00" + pubKeyDecoded;
-                }
+                var pubKeyDecoded = Services.SignatureSpelling.KeyHexAsRead(HexByteUtility.ByteToHex(Base58Utility.Base58Decode(validatorPubKey)));
 
                 var pubKeyByte = HexByteUtility.HexToByte(pubKeyDecoded);
                 var publicKey = PublicKey.fromString(pubKeyByte);
