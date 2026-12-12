@@ -176,6 +176,8 @@ namespace VerifiedXCore.Utilities
                     return exit ? "This validator already has an exit waiting to be mined."
                         : "This validator already has a registration or heartbeat waiting to be mined.";
             }
+            if (VerifiedXCore.Bitcoin.Services.VBTCService.PaddedTransferRefusal(tx) is { } padded)
+                return padded;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FirstCopyRefusal(tx) is { } copy)
                 return copy;
             if (EvidencePendingRefusal(tx) is { } evidence)
