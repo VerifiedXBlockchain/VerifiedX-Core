@@ -70,22 +70,15 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// Null when every token icon in the contract bodies a transaction carries passes <see cref="Refusal"/>, else why
-        /// one does not. A body is read as every reader of it reads it (SmartContractMain.GenerateSmartContractInMemory); a
-        /// body that cannot be read that way gives no reader a token icon and is passed over.
+        /// Null when every token icon in a contract, as a body was read (SmartContractMain.GenerateSmartContractInMemory),
+        /// passes <see cref="Refusal"/>, else why one does not. A body that could not be read gives no reader a token icon.
         /// </summary>
-        public static string? CarriedBodiesRefusal(IEnumerable<string> bodies)
+        public static string? ContractRefusal(SmartContractMain? contract)
         {
-            foreach (var body in bodies)
+            foreach (var feature in contract?.Features ?? new List<SmartContractFeatures>())
             {
-                SmartContractMain? contract;
-                try { contract = SmartContractMain.GenerateSmartContractInMemory(body); }
-                catch { continue; }
-                foreach (var feature in contract?.Features ?? new List<SmartContractFeatures>())
-                {
-                    if (feature?.FeatureName == FeatureName.Token && feature.FeatureFeatures is TokenFeature token && Refusal(token.TokenImageBase) is { } refusal)
-                        return refusal;
-                }
+                if (feature?.FeatureName == FeatureName.Token && feature.FeatureFeatures is TokenFeature token && Refusal(token.TokenImageBase) is { } refusal)
+                    return refusal;
             }
             return null;
         }
@@ -144,8 +137,9 @@ namespace VerifiedXCore.Utilities
             return false;
         }
 
-        // A JPEG: SOI, then marker segments each with its length within the bytes, a frame header (SOF) with a size before
-        // the first scan (SOS), each scan's data read through to the next marker, and EOI as the last two bytes.
+        // A JPEG: SOI, then marker segments each with its length within the bytes, a frame header (SOF) with a size and 1 to
+        // 4 components before the first scan (SOS), each scan's header naming 1 to 4 components and followed by data that is
+        // read through to the next marker, and EOI as the last two bytes.
         private static bool IsJpeg(ReadOnlySpan<byte> b)
         {
             if (b.Length < 4 || b[0] != 0xFF || b[1] != 0xD8 || b[^2] != 0xFF || b[^1] != 0xD9)
@@ -173,17 +167,27 @@ namespace VerifiedXCore.Utilities
                 {
                     if (segmentLength < 8)
                         return false;
+                    var frameComponents = b[pos + 7];
+                    if (frameComponents < 1 || frameComponents > 4 || segmentLength != 8 + 3 * frameComponents)
+                        return false;
                     var height = (b[pos + 3] << 8) | b[pos + 4];
                     var width = (b[pos + 5] << 8) | b[pos + 6];
                     if (width == 0 || height == 0 || width > MaxSide || height > MaxSide)
                         return false;
                     sawFrame = true;
                 }
+                if (marker == 0xDA)
+                {
+                    if (!sawFrame || segmentLength < 3)
+                        return false;
+                    var scanComponents = b[pos + 2];
+                    if (scanComponents < 1 || scanComponents > 4 || segmentLength != 6 + 2 * scanComponents)
+                        return false;
+                }
                 pos += segmentLength;
                 if (marker == 0xDA)
                 {
-                    if (!sawFrame)
-                        return false;
+                    var dataStart = pos;
                     // The scan's data: 0xFF is followed by 0x00 (a stuffed byte), a restart marker or more 0xFF; any other
                     // marker ends the data.
                     while (true)
@@ -194,6 +198,8 @@ namespace VerifiedXCore.Utilities
                         var next = b[pos + 1];
                         if (next == 0x00 || (next >= 0xD0 && next <= 0xD7)) { pos += 2; continue; }
                         if (next == 0xFF) { pos++; continue; }
+                        if (pos == dataStart)
+                            return false; // a scan with no data
                         if (next == 0xD9)
                             return pos + 2 == b.Length;
                         break; // another segment (a progressive JPEG's next table or scan)

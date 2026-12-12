@@ -1304,8 +1304,15 @@ namespace VerifiedXCore.Services
                     // refused, so no reader that falls back on a body it cannot run ever meets one a limit stopped.
                     // Always at admission, in a block from ContractRunLimitsHeight (and from ContractReadLimitsHeight, where
                     // the read also counts against the transaction's ContractReadBudget).
-                    if ((!inBlock || height >= Globals.ContractRunLimitsHeight || readLimits) && VerifiedXCore.Trillium.ContractRunLimits.StoppedBy(body) is { } stopped)
+                    // From Globals.TokenIconFormatHeight a token icon in the body is empty or a small PNG or JPEG image
+                    // (TokenIconFormat), judged on this same read: wallets draw it for every holder.
+                    var runRead = !inBlock || height >= Globals.ContractRunLimitsHeight || readLimits;
+                    var iconRule = height >= Globals.TokenIconFormatHeight;
+                    SmartContractMain? read = null;
+                    if ((runRead || iconRule) && VerifiedXCore.Trillium.ContractRunLimits.StoppedBy(body, out read) is { } stopped && runRead)
                         return $"Contract code costs more to run than a contract may: {stopped}";
+                    if (iconRule && TokenIconFormat.ContractRefusal(read) is { } badIcon)
+                        return badIcon;
                 }
                 catch (Exception ex)
                 {

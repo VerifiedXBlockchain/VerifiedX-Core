@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using ImageMagick;
 using Newtonsoft.Json;
@@ -97,6 +98,15 @@ namespace VerifiedXCore.Tests
             return image.ToByteArray(MagickFormat.Jpeg);
         }
 
+        // Where a JPEG's first scan header (FF DA) starts.
+        private static int IndexOfScan(byte[] jpeg)
+        {
+            for (var i = 2; i < jpeg.Length - 1; i++)
+                if (jpeg[i] == 0xFF && jpeg[i + 1] == 0xDA)
+                    return i;
+            throw new InvalidOperationException("no scan");
+        }
+
         private string NextUid() => $"{++_uidCounter:x32}:17902{_uidCounter:00000}";
 
         private Transaction Deploy(string uid, string? icon, string? iconUrl = null)
@@ -170,6 +180,11 @@ namespace VerifiedXCore.Tests
             // A JPEG with other bytes and a second end marker after it, and a PNG whose image data is empty.
             await Refused(B64(jpeg.Concat(webp).Concat(new byte[] { 0xFF, 0xD9 }).ToArray()), "PNG or JPEG");
             await Refused(B64(WithEmptyImageData(png)), "PNG or JPEG");
+            // A JPEG whose scan has no header fields, and one whose scan header is followed straight by its end marker.
+            var sos = IndexOfScan(jpeg);
+            await Refused(B64(jpeg.Take(sos).Concat(new byte[] { 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9 }).ToArray()), "PNG or JPEG");
+            var sosLength = (jpeg[sos + 2] << 8) | jpeg[sos + 3];
+            await Refused(B64(jpeg.Take(sos + 2 + sosLength).Concat(new byte[] { 0xFF, 0xD9 }).ToArray()), "PNG or JPEG");
             // A JPEG under a PNG data: prefix.
             await Refused("data:image/png;base64," + B64(jpeg), "type its data: prefix names");
             // A well-formed PNG larger than the cap (a long text chunk, which compresses, so the deploy is within the
@@ -246,6 +261,39 @@ namespace VerifiedXCore.Tests
             var pngMint = ContractTx("Mint()", TransactionType.NFT_MINT, pngUid, VbtcTestContracts.TokenContractData(pngUid, _owner.Address, 1000, tokenImageBase: B64(Image(MagickFormat.Png))));
             var (pngOk, pngWhy) = await TransactionValidatorService.VerifyTX(pngMint);
             Assert.True(pngOk, pngWhy);
+        }
+
+        /// <summary>
+        /// The icon rule judges a carried body on the read the contract-body rules already make of it: switching the rule on
+        /// reads no body more often, whether or not the body has a token feature.
+        /// </summary>
+        [Fact]
+        public async Task TheIconRule_ReadsNoBodyAgain()
+        {
+            async Task<int> Reads(Transaction tx)
+            {
+                var reads = 0;
+                SmartContractMain.DecompileForTests = _ => Interlocked.Increment(ref reads);
+                try
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                    Assert.True(ok, why);
+                }
+                finally { SmartContractMain.DecompileForTests = null; }
+                return reads;
+            }
+
+            var tokenUid = NextUid();
+            var tokenMint = ContractTx("Mint()", TransactionType.NFT_MINT, tokenUid, VbtcTestContracts.TokenContractData(tokenUid, _owner.Address, 1000, tokenImageBase: B64(Image(MagickFormat.Png))));
+            var plainUid = NextUid();
+            var plainMint = ContractTx("Mint()", TransactionType.NFT_MINT, plainUid, VbtcTestContracts.BuildContractData(plainUid, _owner.Address, null));
+
+            Globals.TokenIconFormatHeight = long.MaxValue;
+            var tokenReadsOff = await Reads(tokenMint);
+            var plainReadsOff = await Reads(plainMint);
+            Globals.TokenIconFormatHeight = 101;
+            Assert.Equal(tokenReadsOff, await Reads(tokenMint));
+            Assert.Equal(plainReadsOff, await Reads(plainMint));
         }
 
         private void PutTokenOnChain(string uid, string? icon)

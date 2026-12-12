@@ -666,12 +666,6 @@ namespace VerifiedXCore.Services
             if (contractBodyError != null)
                 return (txResult, contractBodyError);
 
-            // From the token icon height a token icon in any carried contract body (a deploy, a mint, or a body that replaces
-            // one) is empty or a small PNG or JPEG image: wallets draw it for every holder.
-            if ((blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.TokenIconFormatHeight
-                && TokenIconFormat.CarriedBodiesRefusal(LedgerIntegrityRules.CarriedContractBodies(txRequest.Data)) is { } tokenIconError)
-                return (txResult, tokenIconError);
-
             // NEW-26 (follow-up): a vBTC V2 vault's code (deposit address, DKG data) never changes after creation.
             var vaultCodeError = LedgerIntegrityRules.VaultCodeUnchanged(txRequest);
             if (vaultCodeError != null)
