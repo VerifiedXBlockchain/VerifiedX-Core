@@ -589,6 +589,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First()).ToList();
         }
 
+        /// <summary>Every vault's coins made in the Bitcoin block at <paramref name="bitcoinHeight"/> (indexed).</summary>
+        public static List<VaultCoinRow> CoinsCreatedIn(long bitcoinHeight, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Find(x => x.CreatedInHeight == bitcoinHeight).Where(c => c.CreatedInHeight == bitcoinHeight).ToList();
+
         /// <summary>The vault's Unspent coins (not pinned, not spent).</summary>
         public static List<VaultCoinRow> FreeCoinsOf(string scUID, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultCoinRow>(Coins).Find(x => x.FreeOf == scUID).Where(c => c.Status == VaultCoinStatus.Unspent && c.SmartContractUID == scUID).ToList();

@@ -259,6 +259,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var depths = new Dictionary<long, int>();
                 depthOf = h => depths.TryGetValue(h, out var d) ? d : depths[h] = BtcDepositMaturity.DepthAtCredit(h, CreditOf);
                 foreach (var h in pending.Keys.ToList()) depthOf(h);                       // every credit read before any write
+                // A block too large for one report comes in parts, each with its own credits: a later part of the forward scan
+                // raises what the block's earlier parts fixed. None of the block's coins is spendable before its last part
+                // moves the events-through height past it, so this makes no spendable coin young. A backfill never does it.
+                if (report.Scope == BtcReport.ScopeAll)
+                    foreach (var h in pending.Keys.OrderBy(h => h).ToList())
+                    {
+                        var depth = depthOf(h);
+                        foreach (var earlier in BtcAttestStore.CoinsCreatedIn(h, db)
+                                     .Where(c => !c.VaultMade && !c.IsCoinbase && c.RequiredDepthAtCredit > 0 && c.RequiredDepthAtCredit < depth)
+                                     .OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList())
+                        {
+                            var raised = Clone(earlier);
+                            raised.RequiredDepthAtCredit = depth;
+                            BtcAttestStore.SaveCoin(raised, earlier, db);
+                        }
+                    }
             }
 
             foreach (var effect in outcome.Effects)
