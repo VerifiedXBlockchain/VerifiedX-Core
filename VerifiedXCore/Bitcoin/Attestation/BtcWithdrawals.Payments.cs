@@ -39,9 +39,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!string.Equals(output.ScriptHex, row.DestinationScriptHex, StringComparison.OrdinalIgnoreCase) || output.Sats < BtcCanonicalWithdrawal.DustSats) continue;
                 if (PaysOwnVault(row, output.ScriptHex, vfxHeight, db)) continue;
                 var amount = output.Sats + feeSats;
-                if (amount <= OwedSats(row) && amount >= PayableSats(row) - BtcCanonicalWithdrawal.DustSats) return output;
+                if (amount <= OwedSats(row) && amount >= PayableSats(row) - BtcCanonicalWithdrawal.DustSats && PaysAtLeastItsOwn(row, output.Sats, vfxHeight)) return output;
             }
             return null;
+        }
+
+        /// <summary>
+        /// From <see cref="Globals.TakeoverPayoutBoundHeight"/>: whether <paramref name="paidSats"/> to the row's destination is
+        /// at least what the row's own fixed transactions pay it (the least of them, its most raised) and, for an exit part, at
+        /// least its share of the holder's minimum payout. The fee of a transaction the chain did not fix for the row was
+        /// bounded only by the row's amount: a withdrawal that took a stuck withdrawal's coin, asking for its amount to its
+        /// address at a far higher fee rate, settled it with a payout almost all spent on miner fees, and was itself refunded.
+        /// Refused here, the stuck row's transactions die with its coin and it is refunded in full; the taker is paid by its
+        /// own transaction. A row never fixed (paid by a transaction signed for it before a rewind) has nothing to hold to.
+        /// </summary>
+        private static bool PaysAtLeastItsOwn(VaultWithdrawalRow row, long paidSats, long vfxHeight)
+        {
+            if (vfxHeight < Globals.TakeoverPayoutBoundHeight) return true;
+            if (row.IsBridgeExit && row.MinPayoutShareSats > 0 && paidSats < row.MinPayoutShareSats) return false;
+            var own = row.Pins.Where(p => !p.IsRelease && p.DestinationSats > 0).Select(p => p.DestinationSats).ToList();
+            return own.Count == 0 || paidSats >= own.Min();
         }
 
         /// <summary>

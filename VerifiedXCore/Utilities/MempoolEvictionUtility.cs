@@ -107,7 +107,7 @@ namespace VerifiedXCore.Utilities
             // A transaction valid only until a deadline may also displace same-rated ordinary entries: otherwise a pool
             // kept full of same-rated transfers holds it out until the deadline passes.
             var deadlineBound = IsDeadlineBound(tx);
-            // A transaction that pays a fee may also displace fee-free registrations and heartbeats, whatever their rating:
+            // A transaction that pays a fee may also displace fee-free registrations, heartbeats and exits, whatever their rating:
             // otherwise a pool kept full of free ones refuses every transfer rated below them (a transfer under 0.1 VFX).
             var paysFee = tx.Fee > 0M;
 
@@ -169,10 +169,12 @@ namespace VerifiedXCore.Utilities
                 return $"This address already has {VerifiedXCore.Services.TransactionValidatorService.MaxPendingBridgeLocksPerSender} bridge locks waiting to be mined. Send more once they are in a block.";
             if (IsFeeFreeValidatorLifecycle(tx))
             {
+                var exit = tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT;
                 if (CalculateTransactionSize(tx) > MaxValidatorLifecycleBytes)
-                    return $"A validator registration or heartbeat is at most {MaxValidatorLifecycleBytes} bytes.";
+                    return $"A validator {(exit ? "exit" : "registration or heartbeat")} is at most {MaxValidatorLifecycleBytes} bytes.";
                 if (ValidatorLifecyclePending(tx))
-                    return "This validator already has a registration or heartbeat waiting to be mined.";
+                    return exit ? "This validator already has an exit waiting to be mined."
+                        : "This validator already has a registration or heartbeat waiting to be mined.";
             }
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FirstCopyRefusal(tx) is { } copy)
                 return copy;
@@ -231,30 +233,50 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// The largest validator registration or heartbeat the mempool takes, serialised as it is measured for the pool. An
-        /// honest heartbeat (two IP addresses, the FROST and Base keys, a signature) is under 2 KB, and a registration
-        /// carries less; the fee is zero, so any larger is room in the pool taken for free. A node-local rule: what a block
-        /// may hold is unchanged.
+        /// The largest validator registration, heartbeat or exit the mempool takes, serialised as it is measured for the
+        /// pool. An honest heartbeat (two IP addresses, the FROST and Base keys, a signature) is under 2 KB, and a
+        /// registration or an exit carries less; the fee is zero, so any larger is room in the pool taken for free. A
+        /// node-local rule: what a block may hold is unchanged.
         /// </summary>
         internal const long MaxValidatorLifecycleBytes = 4096;
 
-        /// <summary>The validator registration and heartbeat: fee-free, and one per sender is all a block takes.</summary>
+        /// <summary>The validator registration, heartbeat and exit: fee-free, and one per sender is all that can be mined
+        /// (a block takes one registration or heartbeat per sender, and a validator that has exited cannot exit again).</summary>
         internal static bool IsFeeFreeValidatorLifecycle(Transaction tx) =>
-            (tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER)
+            (tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER
+                || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT)
             && tx.Fee == 0M;
 
         /// <summary>
-        /// Whether another registration or heartbeat from <paramref name="tx"/>'s sender is already in the mempool. A block
-        /// takes one per sender (TransactionData.ProcessTxPool), so a second one would only wait, taking room for free.
+        /// Whether another transaction of <paramref name="tx"/>'s kind from its sender is already in the mempool: for a
+        /// registration or heartbeat, another registration or heartbeat (a block takes one per sender,
+        /// TransactionData.ProcessTxPool); for an exit, another exit (once one is mined the rest are refused). A second one
+        /// would only wait, taking room for free. An exit is not held out by a waiting registration or heartbeat, nor they
+        /// by it. A waiting exit whose nonce is below its sender's can never be mined (another of the sender's transactions
+        /// took that nonce): it is dropped here and does not count, so it cannot hold out the exit that can.
         /// </summary>
         private static bool ValidatorLifecyclePending(Transaction tx)
         {
             if (string.IsNullOrEmpty(tx.FromAddress)) return false;
             var pool = TransactionData.GetPool();
             if (pool == null) return false;
-            return pool.Find(x => x.FromAddress == tx.FromAddress)
-                .Any(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash
-                    && (x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER));
+            var others = pool.Find(x => x.FromAddress == tx.FromAddress).Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList();
+            if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_EXIT)
+                return others.Any(x => x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT || x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER);
+
+            var nonce = StateData.GetSpecificAccountStateTrei(tx.FromAddress)?.Nonce ?? 0;
+            var pending = false;
+            foreach (var w in others.Where(x => x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT))
+            {
+                if (w.Nonce >= nonce)
+                {
+                    pending = true;
+                    continue;
+                }
+                pool.DeleteManySafe(x => x.Hash == w.Hash);
+                LogUtility.Log($"Validator exit {w.Hash} from {w.FromAddress} is stale (nonce {w.Nonce} is below its sender's): dropped from the pool.", "MempoolEvictionUtility.ValidatorLifecyclePending()");
+            }
+            return pending;
         }
 
         /// <summary>
@@ -463,7 +485,7 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         /// <param name="sameRatedOrdinaryToo">Entries rated the same as <paramref name="onlyRatedBelow"/> may go too, unless
         /// they are themselves deadline-bound and among their sender's first <see cref="ProtectedPerSender"/> such entries.</param>
-        /// <param name="feeFreeLifecycleToo">Fee-free registrations and heartbeats may go too, whatever their rating.</param>
+        /// <param name="feeFreeLifecycleToo">Fee-free registrations, heartbeats and exits may go too, whatever their rating.</param>
         private static List<Transaction>? PlanEviction(int targetCount, long targetSize, TransactionRating? onlyRatedBelow, long? knownTotalSize, long? mustFitBytes, bool sameRatedOrdinaryToo = false, bool feeFreeLifecycleToo = false)
         {
             var mempool = TransactionData.GetPool();
