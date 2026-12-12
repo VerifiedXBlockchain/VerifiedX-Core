@@ -1601,6 +1601,14 @@ namespace VerifiedXCore
         /// </summary>
         public static long SweepRateRingHeight = long.MaxValue;
         public const long SweepRateRingTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a block more than MembershipChain.StartWindowBlocks past MembershipChainHeight is refused unless the
+        /// membership chain has started below it or starts with it (its run begins with the anchor record): a chain that never
+        /// carries the anchor no longer goes on with its blocks exempt from the caster certificate.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long MembershipChainStartRequiredHeight = long.MaxValue;
+        public const long MembershipChainStartRequiredTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
