@@ -118,6 +118,47 @@ namespace VerifiedXCore.Tests
             Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
         }
 
+        /// <summary>
+        /// A record with an empty entry among its signatures is that peer's bad record and nothing more: it is refused,
+        /// and the record the other peers hold is adopted. Reading the empty entry's signer was an error that ended the
+        /// whole pull, so nothing was adopted from anyone.
+        /// </summary>
+        [Fact]
+        public void ARecordWithAnEmptySignatureEntryFromOnePeer_IsRefused_AndTheOthersRecordIsAdopted()
+        {
+            TipAt(Effective + 50);
+            var record = Successor(Effective);
+            // The real next record with an empty entry added, as its JSON reads with a null in the list.
+            var withNull = Newtonsoft.Json.JsonConvert.DeserializeObject<CasterMembershipRecord>(
+                Newtonsoft.Json.JsonConvert.SerializeObject(record).Replace("\"Signatures\":[", "\"Signatures\":[null,"))!;
+            Assert.Contains(null, withNull.Signatures);
+
+            Assert.False(CasterMembershipStore.ValidateSuccessor(_head, withNull, out var reason));
+            Assert.Equal("a signature entry is empty", reason);
+            Assert.True(CasterMembershipStore.ValidateSuccessor(_head, record, out _));
+
+            foreach (var responses in new[]
+            {
+                new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", withNull), From("10.0.0.3", record) },
+                new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", record), From("10.0.0.3", withNull) },
+            })
+                Assert.Null(CasterDiscoveryService.ContestedSeq(HeadSeq, responses));
+            Assert.Equal(1, CasterDiscoveryService.AdoptResponses(HeadSeq, new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", withNull), From("10.0.0.3", record) }));
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>Alone, such a record adopts nothing and ends nothing.</summary>
+        [Fact]
+        public void ARecordWithAnEmptySignatureEntry_Alone_AdoptsNothing()
+        {
+            TipAt(Effective + 50);
+            var withNull = Successor(Effective);
+            withNull.Signatures.Insert(0, null!);
+
+            Assert.Equal(0, CasterDiscoveryService.AdoptResponses(HeadSeq, new List<(string, long, List<CasterMembershipRecord>)> { From("10.0.0.2", withNull) }));
+            Assert.Equal(HeadSeq, CasterMembershipStore.GetCurrent()!.RecordSeq);
+        }
+
         [Fact]
         public void AMadeUpRecordFromOnePeer_DoesNotContestTheRecordTheOthersHold()
         {
