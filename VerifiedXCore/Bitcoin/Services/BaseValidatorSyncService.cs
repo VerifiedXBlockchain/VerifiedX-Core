@@ -135,7 +135,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var removing = casters ? (req.RemoveAddresses ?? Array.Empty<string>()).Select(t => (t ?? "").Trim()).ToArray() : Array.Empty<string>();
             if (!cancel && (targets.Length + removing.Length == 0 || targets.Concat(removing).Any(t => !BaseSignerSetPolicy.IsAddress(t)))) return (null, "Invalid target address");
 
-            var view = await SignerViewForSigningAsync();
+            var view = await SignerViewForSigningAsync(req.AdminNonce);
             if (view == null) return (null, "Could not read the Base contract");
             if (view.MessageVersion != VbtcbTypedData.MessageVersion) return (null, AdminChangesNotSignedReason);
             if (!casters && !cancel && view.CasterList.Count == 0) return (null, NoCastersYetReason);
@@ -233,7 +233,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var remove = (req.RemoveAddresses ?? Array.Empty<string>()).Select(t => (t ?? "").Trim().ToLowerInvariant()).ToArray();
             if (add.Length + remove.Length == 0 || add.Concat(remove).Any(t => !BaseSignerSetPolicy.IsAddress(t))) return (null, "Invalid target address");
 
-            var view = await SignerViewForSigningAsync();
+            var view = await SignerViewForSigningAsync(req.AdminNonce);
             if (view == null) return (null, "Could not read the Base contract");
             if (view.MessageVersion != VbtcbTypedData.MessageVersionV6) return (null, "CHANGE is the V6 contract's message");
             if (req.AdminNonce != view.AdminNonce.ToString()) return (null, "Admin nonce is not the contract's");
@@ -279,7 +279,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (req.VfxBlockHeight != epoch) return (null, "VfxBlockHeight is not the current epoch boundary");
             if (tip - epoch < BaseSignerSetPolicy.SettleBlocks) return (null, "The epoch boundary is not settled yet");
             if (BaseBridgeAttestationService.NotReadyToAttest() is { } notReady) return (null, notReady);
-            var view = await SignerViewForSigningAsync();
+            var view = await SignerViewForSigningAsync(req.AdminNonce);
             if (view == null) return (null, "Could not read the Base contract");
             if (view.MessageVersion != VbtcbTypedData.MessageVersionV6) return (null, "This node vetoes for the V6 contract from the V6 height");
             if (req.AdminNonce != view.AdminNonce.ToString()) return (null, "Admin nonce is not the contract's");
@@ -321,7 +321,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!targets.SequenceEqual(targets.OrderBy(t => t, StringComparer.Ordinal).Distinct()))
                 return (null, "A V6 removal names its validators in ascending address order, each once");
 
-            var view = await SignerViewForSigningAsync();
+            var view = await SignerViewForSigningAsync(req.AdminNonce);
             if (view == null) return (null, "Could not read the Base contract");
             if (view.MessageVersion != VbtcbTypedData.MessageVersionV6) return (null, $"{Ejected} is the V6 contract's message");
             if (req.AdminNonce != view.AdminNonce.ToString()) return (null, "Admin nonce is not the contract's");
@@ -370,16 +370,29 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static (DateTime At, string Contract, Task<BaseBridgeService.SignerView?> View)? SignerViewCache;
 
         /// <summary>
+        /// The soonest a request naming a higher admin nonce than the read held has the contract read again
+        /// (<see cref="SignerViewForSigningAsync"/>).
+        /// </summary>
+        internal static readonly TimeSpan SignerViewRefreshAfter = TimeSpan.FromSeconds(1);
+
+        /// <summary>
         /// The contract as SignValidatorUpdate judges it. The route is open to anyone, so requests share one read for a few
         /// seconds rather than each making its own Base calls; a nonce read a moment late only makes the signature one the
-        /// contract refuses.
+        /// contract refuses. A request naming a higher admin nonce than the read held (the contract's only grows: the read is
+        /// out of date, or the request is wrong) has it read again, at most once every <see cref="SignerViewRefreshAfter"/>:
+        /// otherwise a newcomer whose read was out of date gave no signature for its own seat for up to
+        /// <see cref="SignerViewSeconds"/>, to the member collecting and to the nodes checking it alike, and a member asking
+        /// just then had it left out of the additions.
         /// </summary>
-        private static Task<BaseBridgeService.SignerView?> SignerViewForSigningAsync()
+        private static Task<BaseBridgeService.SignerView?> SignerViewForSigningAsync(string? requestNonce = null)
         {
             lock (SignerViewLock)
             {
                 var contract = BaseBridgeService.ContractAddress ?? "";
-                if (SignerViewCache is { } c && c.Contract == contract && (DateTime.UtcNow - c.At).TotalSeconds < SignerViewSeconds)
+                if (SignerViewCache is { } c && c.Contract == contract && (DateTime.UtcNow - c.At).TotalSeconds < SignerViewSeconds
+                    && !(c.View.IsCompletedSuccessfully && c.View.Result is { } held && DateTime.UtcNow - c.At >= SignerViewRefreshAfter
+                         && requestNonce is { Length: > 0 and <= 78 } && System.Numerics.BigInteger.TryParse(requestNonce, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var asked)
+                         && asked > held.AdminNonce))
                     return c.View;
                 var view = BaseBridgeService.ReadSignerViewAsync();
                 SignerViewCache = (DateTime.UtcNow, contract, view);

@@ -2127,5 +2127,51 @@ namespace VerifiedXCore.Tests
                 Balance(_new2, 5_000M);
             }
         }
+
+        // ── Newcomers that pick whom they answer ─────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A newcomer whose read of the contract is out of date (an admin change just went through) no longer
+        /// refuses its own seat until its read expires, to the member collecting and to the nodes checking it alike, so a
+        /// member asking just then cannot have it left out. A request naming a higher admin nonce than the read held has the
+        /// contract read again, at most once a second; a lower one never does.
+        /// </summary>
+        [Fact]
+        public async Task ANewcomerWhoseContractReadIsOutOfDate_ReadsItAgain_ForAHigherNonce()
+        {
+            var reads = 0;
+            var nonce = 7;
+            BaseValidatorSyncService.SignerViewCache = null;
+            BaseBridgeService.ReadSignerViewForTests = () =>
+            {
+                Interlocked.Increment(ref reads);
+                return Task.FromResult<BaseBridgeService.SignerView?>(new BaseBridgeService.SignerView(new[] { _me.Base, _seed2.Base, _seed3.Base }, 4, 2, nonce,
+                    new[] { _me.Base, _seed2.Base, _seed3.Base }, 2));
+            };
+            var first = BaseSignerSetPolicy.ForEpoch(Epoch, new[] { _me.Base, _seed2.Base, _seed3.Base })!.Adds.Single();
+            var newcomer = first == _new1.Base ? _new1 : _new2;
+            Globals.ValidatorAddress = newcomer.Address;
+            SignedBy(newcomer, await Ask("ADD", new[] { first }, Epoch, 7), VbtcbTypedData.AddValidatorsDigest(new[] { first }, Epoch, 7, 8453, Proxy));
+            Assert.Equal(1, reads);
+
+            nonce = 8;                                                                // an admin change went through on Base
+            Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 8)));   // the read is under a second old
+            Assert.Equal(1, reads);
+            var held = BaseValidatorSyncService.SignerViewCache!.Value;
+            BaseValidatorSyncService.SignerViewCache = (held.At - BaseValidatorSyncService.SignerViewRefreshAfter, held.Contract, held.View);
+            SignedBy(newcomer, await Ask("ADD", new[] { first }, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(new[] { first }, Epoch, 8, 8453, Proxy));
+            Assert.Equal(2, reads);
+
+            // A lower nonce never reads again, and a higher one at most once a second, however often it is asked.
+            Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 7)));
+            for (var i = 0; i < 5; i++) Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 9)));
+            Assert.Equal(2, reads);
+            held = BaseValidatorSyncService.SignerViewCache!.Value;
+            BaseValidatorSyncService.SignerViewCache = (held.At - BaseValidatorSyncService.SignerViewRefreshAfter, held.Contract, held.View);
+            Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 7)));
+            Assert.Equal(2, reads);
+            for (var i = 0; i < 5; i++) Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 9)));
+            Assert.Equal(3, reads);
+        }
     }
 }
