@@ -56,6 +56,15 @@ namespace VerifiedXCore.Utilities
         public static readonly JsonShape Requests = new(MaxDepth: 64, MaxItems: int.MaxValue, MaxContainers: BoundedJson.ValidatorApi.MaxContainers, MaxStringBytes: int.MaxValue);
 
         /// <summary>
+        /// Why a text another node sent as a block, or as a list of blocks, is not built into one, or null when it may
+        /// be. The text is a block as the size checks measure it, where each object and list takes at least 30 bytes
+        /// (<see cref="MaxBlockContainers"/>): a block of any height holds no more of them than its text has room for,
+        /// and neither does a list of blocks. An entry that is no more than <c>{}</c> is three bytes of the text.
+        /// </summary>
+        public static string? BlockTextRefusal(string? text) => string.IsNullOrEmpty(text) ? null
+            : BoundedJson.Refusal(text, new JsonShape(MaxDepth: 64, MaxItems: int.MaxValue, MaxContainers: text.Length / 30 + 16, MaxStringBytes: int.MaxValue));
+
+        /// <summary>
         /// Refuses a message from the hub that is longer than <see cref="MaxMessageBytes"/> or holds more than
         /// <see cref="Replies"/>; the connection then ends.
         /// </summary>

@@ -49,6 +49,13 @@ namespace VerifiedXCore.Services
                     return;
                 }
 
+                // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
+                if (Utilities.PeerReplyLimits.BlockTextRefusal(blockJson) is { } refusal)
+                {
+                    LogUtility.Log($"[ForkCorrection] Rejecting correction from {casterIP}: its text is no block ({refusal}).", "ForkCorrectionService");
+                    return;
+                }
+
                 var correctBlock = JsonConvert.DeserializeObject<Block>(blockJson);
                 if (correctBlock == null)
                 {
