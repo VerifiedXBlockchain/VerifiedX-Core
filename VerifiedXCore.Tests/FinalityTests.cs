@@ -296,9 +296,11 @@ namespace VerifiedXCore.Tests
         {
             var priorSubmit = FinalityVoteService.Submit;
             var priorCaster = Globals.IsBlockCaster;
+            var priorCasters = Globals.BlockCasters;
             var submitted = new List<Transaction>();
             try
             {
+                Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>();   // no turns: this caster gathers at once
                 await ApplyThrough(622);
                 var votes = _seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray();
                 foreach (var v in votes) Assert.Null(FinalityVotePool.Receive(v.Vote.Text, v.Signature));
@@ -309,7 +311,7 @@ namespace VerifiedXCore.Tests
                 var carried = Finality.Parse(submitted.Single().Data, 623)!;
                 Assert.Equal(new[] { _seats[1].Address, _seats[2].Address }.OrderBy(a => a, StringComparer.Ordinal), carried.Select(c => c.Vote.Voter).OrderBy(a => a, StringComparer.Ordinal));
             }
-            finally { FinalityVoteService.Submit = priorSubmit; Globals.IsBlockCaster = priorCaster; }
+            finally { FinalityVoteService.Submit = priorSubmit; Globals.IsBlockCaster = priorCaster; Globals.BlockCasters = priorCasters; }
         }
     }
 }
