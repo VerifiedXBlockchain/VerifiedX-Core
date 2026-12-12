@@ -508,5 +508,120 @@ namespace VerifiedXCore.Tests
                 FrostHolderIdentity.ForgetForTests(onDisk: true);
             }
         }
+
+        [Fact]
+        public async Task AHolderThatStoppedValidating_IsLockedAgainByTheTimer_OnceNoKeyOfItsHoldsCoins()
+        {
+            const string password = "correct horse 12";
+            const string share = "{\"header\":{\"version\":0},\"identifier\":\"04\",\"signing_share\":\"5ecre7\"}";
+            var (vault, old, _) = await ReKeyedWithCoinsUnderTheOldKey();
+            var gone = Signers[3];
+            var prior = (Globals.ValidatorAddress, Globals.IsWalletEncrypted, Globals.EncryptPassword, Globals.AdjudicateAccount, Globals.NFTsDownloading, Globals.PasswordClearTime);
+            SecureString Typed() { var typed = new SecureString(); foreach (var c in password) typed.AppendChar(c); return typed; }
+            try
+            {
+                TestWalletKeystore.Ensure(password);
+                Globals.IsWalletEncrypted = true;
+                Globals.EncryptPassword = Typed();
+                Globals.AdjudicateAccount = null!;
+                Globals.NFTsDownloading = false;
+                Globals.PasswordClearTime = 10;
+                Assert.True(FrostValidatorKeyStore.SaveKeyPackage(new FrostValidatorKeyStore
+                {
+                    SmartContractUID = vault, ValidatorAddress = gone.Address, KeyPackage = share, PubkeyPackage = "pkp|" + vault,
+                    GroupPublicKey = old.GroupKeyHex, CreatedTimestamp = TimeUtil.GetTime(),
+                }));
+                Globals.ValidatorAddress = "";
+                FrostHolderIdentity.ForgetForTests(onDisk: true);
+
+                // Its old key still has coins to sweep: the password stays, and its operator is told so.
+                ClientCallService.ClearPasswordIfDue();
+                Assert.True(Globals.EncryptPassword.Length > 0);
+                Assert.Equal("while this node holds a share of a vault key that holds coins", ClientCallService.PasswordKeptFor());
+
+                // The sweep confirms. It is a recorded holder still, with its share, of a key that holds nothing: there is
+                // nothing left to sign for, and the timer locks its wallet as it locks any other.
+                await ConfirmEverySweep(vault);
+                Assert.Equal(0, BtcVaultKeys.HeldUnder(BtcAttestStore.ScriptRow(old.ScriptHex)!));
+                FrostHolderIdentity.ForgetForTests();
+                Assert.Contains(gone.Address, FrostHolderIdentity.RecordedHolders());
+                Assert.Equal(gone.Address, FrostHolderIdentity.Current);
+                Assert.Equal("for up to 10 minutes", ClientCallService.PasswordKeptFor());
+                ClientCallService.ClearPasswordIfDue();
+                Assert.Equal(0, Globals.EncryptPassword.Length);
+                Assert.True(KeystoreCrypto.IsSealed(FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage));
+
+                // Coins paid to that key later are again its holders' to move: unlocked, it stays unlocked and can sign.
+                await Deposit(ScriptOf(old), 100_000);
+                FrostHolderIdentity.ForgetForTests();
+                Globals.EncryptPassword = Typed();
+                ClientCallService.ClearPasswordIfDue();
+                Assert.True(Globals.EncryptPassword.Length > 0);
+                Assert.Equal(share, FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage);
+
+                // A validator is told what holds for it.
+                Globals.ValidatorAddress = Signers[0].Address;
+                Assert.Equal("while this node validates", ClientCallService.PasswordKeptFor());
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.IsWalletEncrypted, Globals.EncryptPassword, Globals.AdjudicateAccount, Globals.NFTsDownloading, Globals.PasswordClearTime) = prior;
+                WalletEncryptionService.ResetPasswordChecks();
+                FrostHolderIdentity.ForgetForTests(onDisk: true);
+            }
+        }
+
+        [Fact]
+        public async Task TheSignaturesOneSourceHasCheckedAMinute_AreBounded_AndAnotherSourceIsNotHeldUp()
+        {
+            await Start();
+            await CreateVault(H1 + 1, keyHolders: Signers);
+            var holder = Signers[3];
+            const string busy = "52.1.1.1";
+            var at = TimeUtil.GetTime();
+            var now = 1_000_000L;
+            var priorNow = BtcReportSignatureBudget.NowMs;
+            BtcReportSignatureBudget.Clear();
+            BtcReportSignatureBudget.NowMs = () => now;
+            FrostHolderIdentity.ForgetForTests();
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            try
+            {
+                // A request that is refused before its signature is read takes nothing from its source's minute.
+                for (var i = 0; i < 2 * BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                    Assert.Equal(HttpStatusCode.Forbidden, (await Announce(server, AnnounceQuery(holder, busy, at - 2 * FrostHolderEndpoints.FreshSeconds), busy)).Code);
+
+                // One source has a minute's signatures checked: none is the holder's.
+                for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                {
+                    var forged = await Announce(server, AnnounceQuery(holder, busy, at, signedBy: Signers[0]), busy);
+                    Assert.Equal(HttpStatusCode.Forbidden, forged.Code);
+                    Assert.Contains("signature is not the holder's", forged.Body["Message"]!.ToString());
+                }
+
+                // Its next is refused unchecked: even the holder's own word is not kept.
+                var refused = await Announce(server, AnnounceQuery(holder, busy, at), busy);
+                Assert.Equal(HttpStatusCode.TooManyRequests, refused.Code);
+                Assert.False((bool)refused.Body["Success"]!);
+                Assert.Contains("too many signatures", refused.Body["Message"]!.ToString());
+                Assert.Null(KeptFor(holder));
+
+                // The holder, at its own address, is kept as ever.
+                var kept = await Announce(server, AnnounceQuery(holder, MovedTo, at), MovedTo);
+                Assert.True(kept.Code == HttpStatusCode.OK && (bool)kept.Body["Success"]!, kept.Body.ToString());
+                Assert.Equal(MovedTo, KeptFor(holder));
+
+                // A minute on, the first source's are checked again.
+                now += 60_000;
+                Assert.Equal(HttpStatusCode.OK, (await Announce(server, AnnounceQuery(holder, busy, at + 1), busy)).Code);
+                Assert.Equal(busy, KeptFor(holder));
+            }
+            finally
+            {
+                BtcReportSignatureBudget.NowMs = priorNow;
+                BtcReportSignatureBudget.Clear();
+                FrostHolderIdentity.ForgetForTests();
+            }
+        }
     }
 }

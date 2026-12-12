@@ -139,6 +139,15 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static readonly object TakeGate = new();
 
         /// <summary>
+        /// Why a holder's word is not checked once its source has had its signatures of the minute checked
+        /// (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.ChecksPerSourceAMinute"/>). The route
+        /// takes no caller check, so without it one host could keep a validator's cores busy checking junk. A holder
+        /// has one signature checked by each validator every <see cref="AnnounceEvery"/>, and one more after a restart;
+        /// it is asked at its address on one port, so one address is one holder's.
+        /// </summary>
+        public const string NoBudgetReason = "too many signatures to check from this source; send it again later";
+
+        /// <summary>
         /// A network address as it is kept and signed: one a validator may register (a public IPv4 address, the only kind
         /// a ceremony asks a signer at), in its plain form.
         /// </summary>
@@ -151,8 +160,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// kept, only under its own signature, and only its newest word. With <paramref name="arrivedFrom"/> (the holder's
         /// own request) the address it names is the one the request came from, and its time is now: nobody is pointed
         /// at a machine that did not ask for it. Handed on by another node (null), the signature alone decides.
+        /// <paramref name="mayCheck"/>, when given, is asked just before the signature would be checked, and a false
+        /// answer refuses it unchecked (a caller's budget).
         /// </summary>
-        public static string? Take(string? address, string? ipAddress, long timestamp, string? signature, string? arrivedFrom)
+        public static string? Take(string? address, string? ipAddress, long timestamp, string? signature, string? arrivedFrom, Func<bool>? mayCheck = null)
         {
             var rows = Rows();
             if (rows == null) return "the store is not open";
@@ -168,6 +179,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (!string.Equals(arrivedFrom, ipAddress, StringComparison.Ordinal)) return "the request came from another address";
             }
             if (rows.FindById(address) is { } known && known.AnnouncedAt >= timestamp) return "a word as new is held";
+            if (mayCheck != null && !mayCheck()) return NoBudgetReason;
             if (!VerifiedXCore.Services.SignatureService.VerifySignature(address, Message(address, ipAddress!, timestamp), signature))
                 return "the signature is not the holder's";
             lock (TakeGate)
@@ -199,8 +211,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return;
             }
             else
-                refusal = Take(address, ip, long.TryParse(query["timestamp"], out var at) ? at : 0, query["signature"], from);
-            context.Response.StatusCode = refusal == null ? StatusCodes.Status200OK : StatusCodes.Status403Forbidden;
+                refusal = Take(address, ip, long.TryParse(query["timestamp"], out var at) ? at : 0, query["signature"], from,
+                    mayCheck: () => VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForHolderAddress(context.Connection.RemoteIpAddress));
+            context.Response.StatusCode = refusal == null ? StatusCodes.Status200OK
+                : refusal == NoBudgetReason ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
             await context.Response.WriteAsync(JsonConvert.SerializeObject(refusal == null
                 ? new { Success = true, Message = "", SeenAt = from }
                 : new { Success = false, Message = "Not kept: " + refusal + ".", SeenAt = (string?)null }));
