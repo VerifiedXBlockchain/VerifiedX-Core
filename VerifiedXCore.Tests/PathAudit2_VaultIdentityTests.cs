@@ -44,6 +44,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorRule = Globals.PathAuditRulesHeight;
         private readonly long _priorRecord = Globals.BitcoinAttestationRecordHeight;
         private readonly long _priorBurnRule = Globals.VaultBurnRuleHeight;
+        private readonly long _priorUidBound = Globals.VaultUidBoundHeight;
         private readonly (long Height, long Prior, long At) _priorRuleTimes = (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime);
         private readonly (PrivateKey Key, string Pub, string Address) _owner = NewKey();
         private readonly List<(PrivateKey Key, string Pub, string Address)> _validators = Enumerable.Range(0, 10).Select(_ => NewKey()).ToList();
@@ -92,6 +93,7 @@ namespace VerifiedXCore.Tests
             Globals.PathAuditRulesHeight = _priorRule;
             Globals.BitcoinAttestationRecordHeight = _priorRecord;
             Globals.VaultBurnRuleHeight = _priorBurnRule;
+            Globals.VaultUidBoundHeight = _priorUidBound;
             (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime) = _priorRuleTimes;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -387,6 +389,28 @@ namespace VerifiedXCore.Tests
             Assert.Contains("made before the present rules started", why);
             var fromAfter = UidMade(30 * 60);
             (ok, why) = await Verify(Create(fromAfter, Body(fromAfter, VaultFeature(fromAfter))), Rule);
+            Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// From Globals.VaultUidBoundHeight block validation refuses a vault created under a UID that was not made from the
+        /// creating address (FrostDkgAttestation.NewContractUid(owner)), so a UID seen in another owner's key ceremony
+        /// cannot be taken first. The creator's own UID is accepted, and below the height nothing changes.
+        /// </summary>
+        [Fact]
+        public async Task AVaultUnderAUidMadeForAnotherAddress_IsRefusedByBlockValidation_FromTheHeight()
+        {
+            Globals.VaultBurnRuleHeight = DkgRule;   // as released: long before this rule, on every network
+            Globals.VaultUidBoundHeight = Rule;
+            var someoneElses = FrostDkgAttestation.NewContractUid(_validators[0].Address);
+            var (ok, why) = await Verify(Create(someoneElses, Body(someoneElses, VaultFeature(someoneElses))), Rule);
+            Assert.False(ok);
+            Assert.Contains("made from its owner's address", why);
+            (ok, why) = await Verify(Create(someoneElses, Body(someoneElses, VaultFeature(someoneElses))), Rule - 1);
+            Assert.True(ok, "below the height: " + why);
+
+            var own = FrostDkgAttestation.NewContractUid(_owner.Address);
+            (ok, why) = await Verify(Create(own, Body(own, VaultFeature(own))), Rule);
             Assert.True(ok, why);
         }
 
