@@ -81,7 +81,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>A booking of <paramref name="request"/> by the payment <paramref name="txid"/> of <paramref name="scUID"/>, as a transaction.</summary>
         public static Transaction Create(Transaction request, string scUID, string txid, IEnumerable<Attestation>? attestations = null) =>
             BtcAttestTxValidator.Create(TransactionType.VBTC_V2_PAYMENT_BOOKED,
-                new BtcPaymentBooking { ContractUID = scUID, Txid = txid, Request = JsonConvert.SerializeObject(request), Attestations = (attestations ?? Enumerable.Empty<Attestation>()).ToList() }.ToCanonicalJson());
+                new BtcPaymentBooking { ContractUID = scUID, Txid = txid, Request = RequestText(request), Attestations = (attestations ?? Enumerable.Empty<Attestation>()).ToList() }.ToCanonicalJson());
+
+        /// <summary>
+        /// The one text of a withdrawal request a booking carries: the request's signed fields as JSON, in the order the
+        /// transaction writes them, its signature as the node writes it (SignatureSpelling.NodeForm: the hash does not cover
+        /// the signature, and its other forms verify alike), and none of this node's own records of it (its id, height,
+        /// rating or status). From
+        /// <see cref="Globals.CanonicalReadsHeight"/> a booking's Request is exactly this text of what it reads as, so a
+        /// pending booking cannot be copied with its request re-ordered, re-spaced or padded under another hash.
+        /// </summary>
+        public static string RequestText(Transaction request) => JsonConvert.SerializeObject(new Transaction
+        {
+            Hash = request.Hash, ToAddress = request.ToAddress, FromAddress = request.FromAddress, Amount = request.Amount,
+            Nonce = request.Nonce, Fee = request.Fee, Timestamp = request.Timestamp, Data = request.Data, UnlockTime = request.UnlockTime,
+            Signature = VerifiedXCore.Services.SignatureSpelling.NodeForm(request.Signature), TransactionType = request.TransactionType,
+        });
 
         /// <summary>The hash of the request a booking carries, or null when it does not read.</summary>
         public static string? RequestHashOf(BtcPaymentBooking booking) =>
@@ -134,6 +149,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { return $"the booked request does not parse: {ex.Message}"; }
             if (request == null || request.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
                 return "a booking carries a withdrawal request";
+            if (vfxHeight >= Globals.CanonicalReadsHeight && !string.Equals(RequestText(request), booking.Request, StringComparison.Ordinal))
+                return "the booked request is not in its canonical form";
             if (string.IsNullOrEmpty(request.Hash) || !string.Equals(request.Hash, request.GetHash(), StringComparison.Ordinal))
                 return "the booked request's hash is not the hash of its content";
             if (string.IsNullOrEmpty(request.FromAddress) || string.IsNullOrEmpty(request.Signature)

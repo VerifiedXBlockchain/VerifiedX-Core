@@ -711,6 +711,17 @@ namespace VerifiedXCore
         public const long StrictBookingAttestationsTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height the last reads that took more than one spelling of a value take one: a transaction's signature has
+        /// the low form of s, a signer's key whose first two or more bytes are zero is read as its 64 bytes, the block's bridge
+        /// guard reads a transaction's Data with every string kept as written (no dates in the node's time zone), a vBTC
+        /// amount or fee rate in Data is a JSON number (a whole one for sats and fee rates), and a payment booking's request
+        /// and a re-key's ceremony proof are each the one text of what they read as. Unset (long.MaxValue) on mainnet and
+        /// testnet until the release that activates it.
+        /// </summary>
+        public static long CanonicalReadsHeight = long.MaxValue;
+        public const long CanonicalReadsTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
         /// "1"s in its key, no whitespace or stray bits in its Base64, no longer DER lengths or padded integers. Unset
         /// (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
