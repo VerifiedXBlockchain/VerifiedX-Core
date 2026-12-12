@@ -9,7 +9,8 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// An emergency election is made on the record the membership chain carries.
+    /// An emergency election is made on the record the membership chain carries, and its rung 0 is collected for as long as
+    /// its members answer.
     /// </summary>
     public partial class VreeElectionTests
     {
@@ -77,6 +78,40 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorAddress = priorValidator;
                 MembershipChain.ResetForTests();
             }
+        }
+
+        /// <summary>
+        /// Rung 0 is collected for as long as its members answer, not only in the two minutes after it opens. After a stall that
+        /// outlasted them (a maintenance hold of fifteen minutes), with every member of rung 0 answering, no later rung exists
+        /// under scheme 2 and every elector still signs rung 0: the collector takes it up. With one of its members found down
+        /// it does not (a later rung replaces that member), nor without a fresh survey.
+        /// </summary>
+        [Fact]
+        public void AfterALongStall_RungZeroIsStillCollected_WhileItsMembersAnswer()
+        {
+            var prior = Globals.VreeRungReplaceHeight;
+            try
+            {
+                Globals.VreeRungReplaceHeight = 1;
+                StallAt(H, 900);
+                var view = View();
+                Assert.True(view.ClockRung > 1);
+                Assert.Null(VreeElection.SignRefusal(view, 0, Allowed()));                       // every elector still signs it
+
+                var answering = new VreeElection.SignFacts { IsElector = true, CommitteeUnreachable = true, SurveyFresh = true };
+                Assert.Contains(0, VreeService.RungsToCollect(view, answering));
+                var rung0 = VreeElection.Composition(view.Epoch.Ranked, null);
+                var oneDown = new VreeElection.SignFacts { IsElector = true, CommitteeUnreachable = true, SurveyFresh = true, Down = new HashSet<string>(new[] { rung0[2] }, StringComparer.Ordinal) };
+                Assert.DoesNotContain(0, VreeService.RungsToCollect(view, oneDown));
+                var stale = new VreeElection.SignFacts { IsElector = true, CommitteeUnreachable = true, SurveyFresh = false };
+                Assert.DoesNotContain(0, VreeService.RungsToCollect(view, stale));
+                Assert.Equal(new[] { view.ClockRung, view.ClockRung - 1 }, VreeService.RungsToCollect(view, stale));
+
+                // In its first two minutes rung 0 is collected as before, and only once.
+                StallAt(H, VreeElection.ElectSeconds + 5);
+                Assert.Equal(new[] { 0 }, VreeService.RungsToCollect(View(), answering));
+            }
+            finally { Globals.VreeRungReplaceHeight = prior; }
         }
     }
 }

@@ -398,8 +398,9 @@ namespace VerifiedXCore.Services
                 return;
 
             // Rung r starts when r opens by this member's own clock, and r-1 stays open behind it. The signer's tolerance
-            // is the signer's: a collector working ahead of the clock would ratify two rungs every time.
-            foreach (var rung in new[] { view.ClockRung, view.ClockRung - 1 })
+            // is the signer's: a collector working ahead of the clock would ratify two rungs every time. Rung 0 stays open
+            // while its members answer (RungsToCollect).
+            foreach (var rung in RungsToCollect(view, FactsFor(view, self)))
             {
                 if (rung < 0 || view.RungClosed(rung) != null) continue;
                 // Scheme 2: a later rung passes over members found down, agreed on before anyone signs (CollectLaterRungAsync).
@@ -412,6 +413,22 @@ namespace VerifiedXCore.Services
                 if (!members.Contains(self)) continue;
                 await CollectRungAsync(view, rung, self, view.ReplacesUnreachable(rung) ? new List<string>() : null);
             }
+        }
+
+        /// <summary>
+        /// The rungs this node collects now: the one open by its own clock and the one before. Under scheme 2 also rung 0 once
+        /// the clock has passed it, while this node's fresh survey finds none of its members down: a later rung only replaces
+        /// members found down, so with all of rung 0's answering no later rung exists, and every elector still signs rung 0.
+        /// Collected only in the two minutes after it opened, rung 0 was never collected again after a stall that outlasted
+        /// them (a maintenance hold of more than about seven minutes), and the chain stayed halted.
+        /// </summary>
+        internal static List<int> RungsToCollect(VreeElection.ElectionView view, VreeElection.SignFacts facts)
+        {
+            var rungs = new List<int> { view.ClockRung, view.ClockRung - 1 };
+            if (!rungs.Contains(0) && !view.IsRotation && view.ReplacesUnreachable(0) && facts.SurveyFresh
+                && !VreeElection.Composition(view.Epoch.Ranked, null).Any(facts.Down.Contains))
+                rungs.Add(0);
+            return rungs.Where(r => r >= 0).Distinct().ToList();
         }
 
         /// <summary>A later rung's members collect it in turn, this far apart: the first at once, the next if it has not by then.</summary>
