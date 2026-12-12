@@ -211,6 +211,13 @@ namespace VerifiedXCore.P2P
             // decoded payload, so it counts against the per-peer and global budgets like a running one.
             ReserveBufferCost(Lock, sizeCost);
 
+            // The delay runs from the request's arrival, so the time it waits for a slot counts toward it. Started once the
+            // slot was taken, a burst's later requests waited out every earlier batch's delay before their own and passed
+            // the caller's timeout. A block is never held: the peer's other traffic raises its level, and a block held
+            // behind its transactions reached the validators late or not at all. Its single slot and the budgets still bound it.
+            var delayMs = messageType == SignalRMessageType.Block ? 0 : Lock.DelayMs;
+            var held = delayMs == 0 ? Task.CompletedTask : Task.Delay(delayMs);
+
             T Result = default;
             try
             {
@@ -221,13 +228,7 @@ namespace VerifiedXCore.P2P
                 Interlocked.Increment(ref Globals.GlobalConnectionCount);
 
                 var task = func();
-                // A block is never held: the peer's other traffic raises its level, and a block held behind its transactions
-                // reached the validators late or not at all. Its single slot and the budgets still bound it.
-                var delayMs = messageType == SignalRMessageType.Block ? 0 : Lock.DelayMs;
-                if (delayMs == 0)
-                    return await task;
-
-                await Task.WhenAll(Task.Delay(delayMs), task);
+                await Task.WhenAll(held, task);
                 Result = await task;
             }
             catch (Exception ex)

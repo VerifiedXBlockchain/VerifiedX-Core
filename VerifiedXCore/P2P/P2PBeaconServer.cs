@@ -623,6 +623,10 @@ namespace VerifiedXCore.P2P
 
         private static async Task<T> SignalRQueue<T>(MessageLock Lock, int sizeCost, Func<Task<T>> func)
         {
+            // As P2PServer's queue: the delay runs from the request's arrival, so waiting for the slot counts toward it.
+            var delayMs = Lock.DelayMs;
+            var held = delayMs == 0 ? Task.CompletedTask : Task.Delay(delayMs);
+
             T Result = default;
             try
             {
@@ -635,11 +639,7 @@ namespace VerifiedXCore.P2P
                 Interlocked.Add(ref Globals.GlobalBufferCost, sizeCost);
 
                 var task = func();
-                var delayMs = Lock.DelayMs;
-                if (delayMs == 0)
-                    return await task;
-
-                await Task.WhenAll(Task.Delay(delayMs), task);
+                await Task.WhenAll(held, task);
                 Result = await task;
             }
             catch { }

@@ -97,6 +97,27 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ABurstOverSeveralBatchesOfSlots_IsAllAnsweredWithinTheCallersTimeout()
+        {
+            const string ip = "10.61.0.6";
+            const int calls = 75;   // three batches of the peer's 25 transaction slots
+            var watch = Stopwatch.StartNew();
+            var answeredAt = new TimeSpan[calls];
+            var burst = Enumerable.Range(0, calls)
+                .Select(i => P2PServer.SignalRQueue(Context(ip), 1024, SignalRMessageType.Transaction, () => Task.FromResult(i))
+                    .ContinueWith(t => { answeredAt[i] = watch.Elapsed; return t.Result; }))
+                .ToList();
+
+            var all = Task.WhenAll(burst);
+            Assert.Same(all, await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(20))));
+            Assert.Equal(Enumerable.Range(0, calls), await all);
+            // The delay counts from arrival: a later batch does not wait out the earlier batches' delays on top of its own
+            // (that took 12 s here, past the relays' 10 s).
+            var slowest = answeredAt.Max();
+            Assert.True(slowest < Answered, $"the slowest answer took {slowest}");
+        }
+
+        [Fact]
         public async Task APeerThatClimbedHigh_IsAnsweredWithinTheCeiling()
         {
             const string ip = "10.61.0.2";
