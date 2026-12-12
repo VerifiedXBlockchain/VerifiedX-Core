@@ -226,6 +226,178 @@ namespace VerifiedXCore.Tests
             finally { FrostHolderIdentity.ForgetForTests(); }
         }
 
+        /// <summary>Validators that take their time: each request is answered after <see cref="Delay"/>, by <see cref="Answer"/> for its path and query.</summary>
+        private sealed class Slow : HttpMessageHandler
+        {
+            public TimeSpan Delay = TimeSpan.Zero;
+            public Func<Uri, string> Answer = _ => "";
+            public int Asked, Open, MostOpen;
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+            {
+                Interlocked.Increment(ref Asked);
+                var open = Interlocked.Increment(ref Open);
+                int most;
+                while (open > (most = Volatile.Read(ref MostOpen)) && Interlocked.CompareExchange(ref MostOpen, open, most) != most) { }
+                try { await Task.Delay(Delay, cancel); }
+                finally { Interlocked.Decrement(ref Open); }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Answer(request.RequestUri!)) };
+            }
+        }
+
+        [Fact]
+        public async Task AHolderThatLeftAndMoved_AndLeads_AsksItselfForItsShareWhereItIsNow()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 200_000);
+            var request = await Mine(Request(vault.Uid, 0.001M));
+            var pin = Assert.Single(Row(request, vault.Uid).Pins);
+            var gone = Signers[3];
+            var askedAt = new List<Dictionary<string, string>>();
+            var prior = (Globals.ValidatorAddress, Globals.IsChainSynced, BtcWithdrawalSigner.Reachable, BtcWithdrawalSigner.SignedCopyOnBitcoin, BtcWithdrawalSigner.SignAndBroadcast);
+            Globals.IsChainSynced = true;
+            BtcWithdrawalSigner.Reachable = list => Task.FromResult(list);
+            BtcWithdrawalSigner.SignedCopyOnBitcoin = _ => Task.FromResult<NBitcoin.Transaction?>(null);
+            BtcWithdrawalSigner.CeremonyForTests = (signers, threshold) =>
+            {
+                askedAt.Add(signers.ToDictionary(v => v.ValidatorAddress, v => v.IPAddress));
+                return Task.FromResult((false, "", "", "not signed", (FrostCeremonyOutcome?)null));
+            };
+            FrostHolderIdentity.ForgetForTests(onDisk: true);
+            FrostHolderEndpoints.ForgetFoundForTests();
+            try
+            {
+                // It exits and runs on, as the holder, on a node of its own: where it validated is all that node has for it.
+                await ToNextEpoch(Signers.Take(3), leaving: new[] { gone });
+                VBTCValidatorRegistry.InvalidateCache();
+                AccountData.GetAccounts().InsertSafe(new Account { Address = gone.Address, PublicKey = gone.Pub, PrivateKey = gone.Key.secret.ToString("x") });
+                Globals.ValidatorAddress = "";
+                Globals.NetworkValidators[gone.Address] = new NetworkValidator { Address = gone.Address, IPAddress = "10.0.0.1" };
+                Assert.Equal(gone.Address, FrostHolderIdentity.Current);
+                async Task Lead() { BtcWithdrawalSigner.ForgetAttempts(); await BtcWithdrawalSigner.TickAsync(gone.Address, Math.Max(Tip, pin.PinnedAtVfxHeight + 10 * BtcWithdrawalSigner.TurnBlocks)); }
+                await Lead();
+                Assert.Equal("10.0.0.1", askedAt[^1][gone.Address]);
+
+                // The validators, on their own machines, keep what it says; so does its own node.
+                FrostPeerHttp.ShortHandlerForTests = new Answering { Answer = JsonConvert.SerializeObject(new { Success = true, Message = "", SeenAt = MovedTo }) };
+                await FrostHolderEndpoints.KeepFoundAsync(gone.Address);
+
+                // Leading, it asks itself for its share where it is now, as it asks every other holder.
+                await Lead();
+                Assert.Equal(MovedTo, askedAt[^1][gone.Address]);
+
+                // A word no validator kept is not kept here either.
+                DbContext.DB_vBTC.DropCollection(FrostHolderEndpoints.Collection);
+                Globals.NetworkValidators.TryRemove(gone.Address, out _);
+                FrostHolderEndpoints.ForgetFoundForTests();
+                FrostPeerHttp.ShortHandlerForTests = new Answering { Answer = JsonConvert.SerializeObject(new { Success = false, Message = "Not kept.", SeenAt = MovedTo }) };
+                await FrostHolderEndpoints.KeepFoundAsync(gone.Address);
+                Assert.Null(KeptFor(gone));
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.IsChainSynced, BtcWithdrawalSigner.Reachable, BtcWithdrawalSigner.SignedCopyOnBitcoin, BtcWithdrawalSigner.SignAndBroadcast) = prior;
+                BtcWithdrawalSigner.CeremonyForTests = null;
+                BtcWithdrawalSigner.ForgetAttempts();
+                BtcWithdrawalSigner.ForgetWithheld();
+                FrostPeerHttp.ShortHandlerForTests = null;
+                Globals.NetworkValidators.TryRemove(gone.Address, out _);
+                FrostHolderEndpoints.ForgetFoundForTests();
+                FrostHolderIdentity.ForgetForTests(onDisk: true);
+            }
+        }
+
+        [Fact]
+        public async Task ValidatorsSlowToAnswer_DoNotHoldUpTheSignerLoop_AndTheHoldersAreStillFound()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 200_000);
+            var left = Signers.Skip(2).ToList();
+            var me = Signers[0].Address;
+            await ToNextEpoch(Signers.Take(2), leaving: left);
+            VBTCValidatorRegistry.InvalidateCache();
+            foreach (var holder in left) Globals.NetworkValidators.TryRemove(holder.Address, out _);
+            var prior = (Globals.ValidatorAddress, Globals.IsChainSynced);
+            Globals.ValidatorAddress = me;
+            Globals.IsChainSynced = true;
+            FrostHolderIdentity.ForgetForTests();
+            FrostHolderEndpoints.ForgetFoundForTests();
+            DbContext.DB_vBTC.DropCollection(FrostHolderEndpoints.Collection);
+            var now = TimeUtil.GetTime();
+            var validators = new Slow
+            {
+                Delay = TimeSpan.FromSeconds(2),
+                Answer = uri =>
+                {
+                    var holder = left.Single(h => uri.AbsolutePath.EndsWith("/" + h.Address, StringComparison.Ordinal));
+                    return JsonConvert.SerializeObject(new { Success = true, Address = holder.Address, IPAddress = MovedTo, Timestamp = now, Signature = Word(holder, MovedTo, now) });
+                },
+            };
+            NodeHttp.PeerHandlerForTests = validators;
+            try
+            {
+                // The signer loop's call comes back at once; the asking goes on apart from it.
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                FrostHolderEndpoints.KeepFound(me);
+                Assert.True(clock.ElapsedMilliseconds < 1_000, $"the call took {clock.ElapsedMilliseconds} ms");
+                var pass = FrostHolderEndpoints.KeepingFound;
+                Assert.False(pass.IsCompleted);
+                Assert.All(left, h => Assert.Null(KeptFor(h)));
+
+                // While a pass runs the loop's next calls start no other, due or not.
+                FrostHolderEndpoints.ForgetFoundForTests();
+                FrostHolderEndpoints.KeepFound(me);
+                Assert.Same(pass, FrostHolderEndpoints.KeepingFound);
+
+                // The pass ends in its own time, with every holder found, both asked for side by side.
+                await pass;
+                Assert.All(left, h => Assert.Equal(MovedTo, KeptFor(h)));
+                var asked = VBTCValidatorRegistry.GetActiveValidators().Count(v => v.ValidatorAddress != me);   // each is asked for each holder
+                Assert.Equal(left.Count * asked, validators.Asked);
+                Assert.Equal(left.Count * asked, validators.MostOpen);
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2 * left.Count), $"the pass took {clock.Elapsed}");
+
+                // Once it has ended, a pass that is due starts again.
+                FrostHolderEndpoints.ForgetFoundForTests();
+                FrostHolderEndpoints.KeepFound(me);
+                Assert.NotSame(pass, FrostHolderEndpoints.KeepingFound);
+                await FrostHolderEndpoints.KeepingFound;
+            }
+            finally
+            {
+                try { await FrostHolderEndpoints.KeepingFound; } catch { }
+                (Globals.ValidatorAddress, Globals.IsChainSynced) = prior;
+                NodeHttp.PeerHandlerForTests = null;
+                FrostHolderEndpoints.ForgetFoundForTests();
+                FrostHolderIdentity.ForgetForTests();
+            }
+        }
+
+        [Fact]
+        public async Task ManyHoldersAreAskedFor_AFewAtOnce_NotOneAfterAnother()
+        {
+            await Start();
+            var prior = Globals.IsChainSynced;
+            FrostHolderEndpoints.ForgetFoundForTests();
+            var validators = new Slow { Delay = TimeSpan.FromMilliseconds(300), Answer = _ => "{\"Success\":false}" };
+            NodeHttp.PeerHandlerForTests = validators;
+            try
+            {
+                var holders = Enumerable.Range(0, 3 * FrostHolderEndpoints.LookUpsAtOnce).Select(_ => NewKey().Address).ToList();
+                var peers = new List<VBTCValidator> { new() { ValidatorAddress = Signers[0].Address, IPAddress = "52.0.0.1" } };
+                await FrostHolderEndpoints.LookUpAsync(holders, peers);
+                Assert.Equal(holders.Count, validators.Asked);
+                Assert.Equal(FrostHolderEndpoints.LookUpsAtOnce, validators.MostOpen);
+            }
+            finally
+            {
+                Globals.IsChainSynced = prior;
+                NodeHttp.PeerHandlerForTests = null;
+                FrostHolderEndpoints.ForgetFoundForTests();
+            }
+        }
+
         [Fact]
         public async Task ANodeWithNoWordOfAHolderThatLeft_AsksTheValidators_AndKeepsOnlyWhatTheHolderSigned()
         {

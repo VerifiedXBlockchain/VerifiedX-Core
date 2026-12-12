@@ -131,6 +131,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         public const long FreshSeconds = 300;
         /// <summary>Active validators asked where a holder is, picked anew each time.</summary>
         public const int LookUpPeers = 8;
+        /// <summary>Holders asked for at once: with <see cref="LookUpPeers"/>, at most 32 requests open, one to a validator for each.</summary>
+        public const int LookUpsAtOnce = 4;
         /// <summary>The longest a text of these requests is: an address or a network address, and a signature.</summary>
         private const int NameChars = FrostRequestBodyLimits.NameBytes, SignatureChars = FrostRequestBodyLimits.SignatureBytes;
 
@@ -224,12 +226,33 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static string? _myAddress;
         private static readonly ConcurrentDictionary<string, DateTime> AskedFor = new(StringComparer.Ordinal);
 
+        private static int _keepingFound;
+        /// <summary>The pass started last by <see cref="KeepFound"/>, for tests to wait on.</summary>
+        internal static Task KeepingFound { get; private set; } = Task.CompletedTask;
+
+        /// <summary>
+        /// Starts <see cref="KeepFoundAsync"/> apart from its caller, one pass at a time. Called by the signer loop of
+        /// every validator and holder, which never waits for it: validators that do not answer cost this pass their
+        /// deadlines, and nothing that is signed.
+        /// </summary>
+        public static void KeepFound(string me)
+        {
+            if (DateTime.UtcNow - _keptFoundAt < AnnounceEvery) return;
+            if (Interlocked.CompareExchange(ref _keepingFound, 1, 0) != 0) return;
+            KeepingFound = Task.Run(async () =>
+            {
+                try { await KeepFoundAsync(me); }
+                finally { Interlocked.Exchange(ref _keepingFound, 0); }
+            });
+            SafeTask.Forget(KeepingFound, "FrostHolderEndpoints.KeepFound");
+        }
+
         /// <summary>
         /// At most once per <see cref="AnnounceEvery"/>: this node, when it holds shares and no longer validates, says where
         /// it is to every active validator, and it asks a few of them where the other holders that left said they are.
-        /// Called by the signer loop of every validator and holder; a failure here never stops that loop.
+        /// A failure is logged and ends the pass.
         /// </summary>
-        public static async Task KeepFoundAsync(string me)
+        internal static async Task KeepFoundAsync(string me)
         {
             if (DateTime.UtcNow - _keptFoundAt < AnnounceEvery) return;
             try
@@ -247,6 +270,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Says where this holder is to <paramref name="peers"/>; returns how many kept it. The address signed is the one
         /// most of them see its requests come from: when that is not the one just signed, it is signed and sent once more.
+        /// What a validator kept this node keeps too, by the same checks: when it leads, it is asked for its own share
+        /// like every other holder, at the address held here.
         /// </summary>
         internal static async Task<int> AnnounceAsync(string me, List<VBTCValidator> peers)
         {
@@ -276,7 +301,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 }, a => a.Kept, enough: peers.Count, perPeer: NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);
                 var seen = answers.Values.Where(a => IsPlainAddress(a.SeenAt)).GroupBy(a => a.SeenAt, StringComparer.Ordinal).OrderByDescending(g => g.Count()).FirstOrDefault();
                 if (attempt > 0 || seen == null || seen.Key == ip || seen.Count() * 2 <= answers.Count)
-                    return answers.Values.Count(a => a.Kept);
+                {
+                    var kept = answers.Values.Count(a => a.Kept);
+                    if (kept > 0) Take(me, ip, timestamp, signature, arrivedFrom: ip);
+                    return kept;
+                }
                 _myAddress = seen.Key;
             }
         }
@@ -285,6 +314,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Asks up to <see cref="LookUpPeers"/> of <paramref name="peers"/> where each of <paramref name="holders"/> that
         /// is not among them said it is, when this node has no word of it from the last two rounds, and keeps what checks
         /// out (<see cref="Take"/>). A node that started after a holder left, or that validators do not send to, finds it so.
+        /// <see cref="LookUpsAtOnce"/> holders are asked for side by side: one whose validators do not answer holds up
+        /// only its own place.
         /// </summary>
         internal static async Task LookUpAsync(IEnumerable<string> holders, List<VBTCValidator> peers)
         {
@@ -297,18 +328,25 @@ namespace VerifiedXCore.Bitcoin.FROST
                 .Distinct(StringComparer.Ordinal).ToList();
             if (wanted.Count == 0) return;
             var asked = peers.OrderBy(_ => Random.Shared.Next()).Take(LookUpPeers).ToList();
-            foreach (var holder in wanted)
+            using var places = new SemaphoreSlim(LookUpsAtOnce);
+            await Task.WhenAll(wanted.Select(async holder =>
             {
-                AskedFor[holder] = now;
-                await PeerAsk.AskAsync(asked, async (peer, ct) =>
+                await places.WaitAsync();
+                try
                 {
-                    var text = await NodeHttp.GetForShortReplyAsync(Url(peer, "/frost/holder/address/" + Uri.EscapeDataString(holder)), ct);
-                    if (text == null) return false;
-                    var answer = BoundedJson.Parse(text, FrostRequestBodyLimits.SmallShape);
-                    return string.Equals(BoundedJson.TextOf(answer["Address"], NameChars), holder, StringComparison.Ordinal)
-                        && Take(holder, BoundedJson.TextOf(answer["IPAddress"], NameChars), (long?)answer["Timestamp"] ?? 0, BoundedJson.TextOf(answer["Signature"], SignatureChars), arrivedFrom: null) == null;
-                }, kept => kept, enough: 1, perPeer: NodeHttp.PeerReplyTimeout, grace: TimeSpan.FromSeconds(1));
-            }
+                    AskedFor[holder] = DateTime.UtcNow;
+                    await PeerAsk.AskAsync(asked, async (peer, ct) =>
+                    {
+                        var text = await NodeHttp.GetForShortReplyAsync(Url(peer, "/frost/holder/address/" + Uri.EscapeDataString(holder)), ct);
+                        if (text == null) return false;
+                        var answer = BoundedJson.Parse(text, FrostRequestBodyLimits.SmallShape);
+                        return string.Equals(BoundedJson.TextOf(answer["Address"], NameChars), holder, StringComparison.Ordinal)
+                            && Take(holder, BoundedJson.TextOf(answer["IPAddress"], NameChars), (long?)answer["Timestamp"] ?? 0, BoundedJson.TextOf(answer["Signature"], SignatureChars), arrivedFrom: null) == null;
+                    }, kept => kept, enough: 1, perPeer: NodeHttp.PeerReplyTimeout, grace: TimeSpan.FromSeconds(1));
+                }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Asking where holder {holder} is failed: {ex.Message}", "FrostHolderEndpoints.LookUpAsync"); }
+                finally { places.Release(); }
+            }));
         }
 
         /// <summary>Tests only: forgets when this node last announced and asked, and the address it learnt for itself.</summary>
