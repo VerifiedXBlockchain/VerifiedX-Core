@@ -1504,6 +1504,13 @@ namespace VerifiedXCore
         public static long VaultFiguresHeight = long.MaxValue;
         public const long VaultFiguresTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a watched vault whose state keeps MaxCancelledSaleBuyers buyers of cancelled keyless sales takes no new
+        /// sale start (it can still change hands by Transfer()): each such cancel adds its buyer to the vault's document for good.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SaleBuyerCapHeight = long.MaxValue;
+        public const long SaleBuyerCapTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vBTC V2 vault's UID is made from its owner's address: the part before its time is the hash of the owner,
         /// the time and a counter (FrostDkgAttestation.UidBoundTo), so nobody but the owner can create a vault under the UID its key
         /// ceremony ran under, and a node with no record of the vault cannot hand out another's deposit address under it.
