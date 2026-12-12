@@ -117,7 +117,7 @@ namespace VerifiedXCore.P2P
                 throw new HubException("Server at maximum capacity. Too many global connections.");
             }
 
-            if (Globals.GlobalBufferCost + sizeCost > Globals.MaxGlobalBufferCost)
+            if (Globals.PeerRequestBytes + sizeCost > Globals.MaxPeerRequestBytesAllIPs)
             {
                 throw new HubException("Server at maximum capacity. Too much global buffer usage.");
             }
@@ -170,7 +170,7 @@ namespace VerifiedXCore.P2P
         }
 
         /// <summary>
-        /// Atomically adds a request's cost to its peer's budget and to the global budget, or throws without
+        /// Atomically adds a request's cost to its peer's budget and to the peer hubs' total, or throws without
         /// charging either when one of them would be exceeded. The caller releases the cost when the request ends.
         /// </summary>
         private static void ReserveBufferCost(MessageLock Lock, int sizeCost)
@@ -187,9 +187,9 @@ namespace VerifiedXCore.P2P
             }
             while (Interlocked.CompareExchange(ref Lock.BufferCost, current + sizeCost, current) != current);
 
-            if (Interlocked.Add(ref Globals.GlobalBufferCost, sizeCost) > Globals.MaxGlobalBufferCost)
+            if (Interlocked.Add(ref Globals.PeerRequestBytes, sizeCost) > Globals.MaxPeerRequestBytesAllIPs)
             {
-                Interlocked.Add(ref Globals.GlobalBufferCost, -sizeCost);
+                Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
                 Interlocked.Add(ref Lock.BufferCost, -sizeCost);
                 throw new HubException("Server at maximum capacity. Too much global buffer usage.");
             }
@@ -245,7 +245,7 @@ namespace VerifiedXCore.P2P
                     
                     // HAL-054 Fix: Release global resources
                     Interlocked.Decrement(ref Globals.GlobalConnectionCount);
-                    Interlocked.Add(ref Globals.GlobalBufferCost, -sizeCost);
+                    Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
                     
                     semaphore.Release(); 
                 } 

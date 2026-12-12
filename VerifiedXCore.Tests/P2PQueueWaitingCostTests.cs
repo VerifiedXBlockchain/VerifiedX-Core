@@ -21,14 +21,17 @@ namespace VerifiedXCore.Tests
 
         private readonly int _priorGlobalConnections;
         private readonly long _priorGlobalBuffer;
+        private readonly long _priorBeaconBuffer;
         private readonly Account? _priorAdjudicateAccount;
 
         public P2PQueueWaitingCostTests()
         {
             _priorGlobalConnections = Globals.GlobalConnectionCount;
-            _priorGlobalBuffer = Globals.GlobalBufferCost;
+            _priorGlobalBuffer = Globals.PeerRequestBytes;
+            _priorBeaconBuffer = Globals.GlobalBufferCost;
             _priorAdjudicateAccount = Globals.AdjudicateAccount;
             Globals.GlobalConnectionCount = 0;
+            Globals.PeerRequestBytes = 0;
             Globals.GlobalBufferCost = 0;
             Globals.MessageLocks.Clear();
             Globals.AdjNodes.Clear();
@@ -40,7 +43,8 @@ namespace VerifiedXCore.Tests
         {
             Globals.MessageLocks.Clear();
             Globals.GlobalConnectionCount = _priorGlobalConnections;
-            Globals.GlobalBufferCost = _priorGlobalBuffer;
+            Globals.PeerRequestBytes = _priorGlobalBuffer;
+            Globals.GlobalBufferCost = _priorBeaconBuffer;
             Globals.AdjudicateAccount = _priorAdjudicateAccount;
         }
 
@@ -61,7 +65,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(5, refused);
             Assert.Equal(10, requests.Count(t => !t.IsCompleted));
             Assert.True(peer.BufferCost <= Globals.MaxPeerRequestBytesPerIP, $"peer budget charged {peer.BufferCost}");
-            Assert.Equal(10L * OneMb, Globals.GlobalBufferCost);
+            Assert.Equal(10L * OneMb, Globals.PeerRequestBytes);
 
             Interlocked.Exchange(ref peer.DelayLevel, 0);
             gate.SetResult(true);
@@ -69,7 +73,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(await admitted);
 
             Assert.Equal(0, peer.BufferCost);
-            Assert.Equal(0L, Globals.GlobalBufferCost);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
         }
 
         [Fact]
@@ -78,16 +82,16 @@ namespace VerifiedXCore.Tests
             var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             const int cost = 1_600_000;
 
-            // 30 peers, three requests each (one running, two waiting): 144 MB asked of a 100 MB budget.
+            // 50 peers, three requests each (one running, two waiting): 240 MB asked of a 200 MB budget.
             var requests = new List<Task<bool>>();
-            for (var p = 0; p < 30; p++)
+            for (var p = 0; p < 50; p++)
                 for (var i = 0; i < 3; i++)
                     requests.Add(Send($"10.43.0.{p + 1}", cost, SignalRMessageType.Block, gate.Task));
 
             var refused = requests.Count(t => t.IsFaulted && t.Exception!.InnerException is HubException);
             Assert.True(refused > 0, "requests past the global budget must be refused");
-            Assert.True(Globals.GlobalBufferCost <= Globals.MaxGlobalBufferCost, $"global budget charged {Globals.GlobalBufferCost}");
-            Assert.Equal((long)(requests.Count - refused) * cost, Globals.GlobalBufferCost);
+            Assert.True(Globals.PeerRequestBytes <= Globals.MaxPeerRequestBytesAllIPs, $"global budget charged {Globals.PeerRequestBytes}");
+            Assert.Equal((long)(requests.Count - refused) * cost, Globals.PeerRequestBytes);
 
             foreach (var peer in Globals.MessageLocks.Values)
                 Interlocked.Exchange(ref peer.DelayLevel, 0);
@@ -95,7 +99,7 @@ namespace VerifiedXCore.Tests
             foreach (var admitted in requests.Where(t => !t.IsFaulted))
                 Assert.True(await admitted);
 
-            Assert.Equal(0L, Globals.GlobalBufferCost);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
             Assert.All(Globals.MessageLocks.Values, peer => Assert.Equal(0, peer.BufferCost));
         }
 
@@ -110,7 +114,7 @@ namespace VerifiedXCore.Tests
 
             await Assert.ThrowsAsync<HubException>(() => Send(ip, 6 * OneMb, SignalRMessageType.Block, gate.Task));
             Assert.Equal(6 * OneMb, peer.BufferCost);
-            Assert.Equal(6L * OneMb, Globals.GlobalBufferCost);
+            Assert.Equal(6L * OneMb, Globals.PeerRequestBytes);
 
             Interlocked.Exchange(ref peer.DelayLevel, 0);
             gate.SetResult(true);
@@ -133,7 +137,7 @@ namespace VerifiedXCore.Tests
             Assert.True(await Send(ip, 1024, SignalRMessageType.Transaction, Task.FromResult(true)));
 
             Assert.Equal(0, peer.BufferCost);
-            Assert.Equal(0L, Globals.GlobalBufferCost);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
             Assert.Equal(0, Globals.GlobalConnectionCount);
         }
 
@@ -146,7 +150,7 @@ namespace VerifiedXCore.Tests
                 Send(ip, Globals.MaxPeerRequestBytesPerIP + 1, SignalRMessageType.Block, Task.FromResult(true)));
 
             Assert.Equal(0, Globals.MessageLocks[ip].BufferCost);
-            Assert.Equal(0L, Globals.GlobalBufferCost);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
         }
 
         [Fact]
@@ -158,7 +162,7 @@ namespace VerifiedXCore.Tests
             var running = 0;
             var refused = 0;
 
-            // 150 peers at once, 2 MB each: 300 MB asked of a 100 MB budget, with the admissions racing.
+            // 150 peers at once, 2 MB each: 300 MB asked of a 200 MB budget, with the admissions racing.
             var requests = Enumerable.Range(1, peers).Select(p => Task.Run(async () =>
             {
                 try
@@ -181,13 +185,13 @@ namespace VerifiedXCore.Tests
                 await Task.Delay(10);
 
             Assert.Equal(peers, running + refused);
-            Assert.True((long)running * cost <= Globals.MaxGlobalBufferCost, $"{running} requests admitted");
-            Assert.Equal((long)running * cost, Globals.GlobalBufferCost);
+            Assert.True((long)running * cost <= Globals.MaxPeerRequestBytesAllIPs, $"{running} requests admitted");
+            Assert.Equal((long)running * cost, Globals.PeerRequestBytes);
 
             gate.SetResult(true);
             await Task.WhenAll(requests);
 
-            Assert.Equal(0L, Globals.GlobalBufferCost);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
             Assert.All(Globals.MessageLocks.Values, peer => Assert.Equal(0, peer.BufferCost));
         }
 
@@ -299,6 +303,100 @@ namespace VerifiedXCore.Tests
             Assert.Equal(more.Length, dropped);
             Assert.Equal(held, heldAfter);
             Assert.Equal(0, peer.BufferCost);
+        }
+
+        /// <summary>Twenty IPs, each with one request of its whole budget under way on the peer hubs.</summary>
+        private static List<Task<bool>> TwentyPeersAtTheirFullBudget(Task<bool> work) => Enumerable.Range(1, 20)
+            .Select(p => Send($"10.50.0.{p}", Globals.MaxPeerRequestBytesPerIP, SignalRMessageType.Block, work)).ToList();
+
+        [Fact]
+        public async Task TwentyPeersAtTheirFullBudget_AreAdmitted_AndTheNextRequestIsRefused()
+        {
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var requests = TwentyPeersAtTheirFullBudget(gate.Task);
+
+            Assert.DoesNotContain(requests, t => t.IsFaulted);
+            Assert.Equal(Globals.MaxPeerRequestBytesAllIPs, Globals.PeerRequestBytes);
+            Assert.Equal(20L * Globals.MaxPeerRequestBytesPerIP, Globals.PeerRequestBytes);
+
+            // The total is full: one more request, from an IP with nothing under way, is refused and charges nothing.
+            var next = Send("10.50.0.21", 1024, SignalRMessageType.Query, gate.Task);
+            Assert.True(next.IsFaulted && next.Exception!.InnerException is HubException, "a request past the peer hubs' total must be refused");
+            Assert.Equal(Globals.MaxPeerRequestBytesAllIPs, Globals.PeerRequestBytes);
+            Assert.True(!Globals.MessageLocks.TryGetValue("10.50.0.21", out var refused) || refused.BufferCost == 0);
+
+            gate.SetResult(true);
+            foreach (var request in requests)
+                Assert.True(await request);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
+            Assert.Equal(0, Globals.GlobalConnectionCount);
+        }
+
+        [Fact]
+        public async Task PeerRequestsFillingTheirTotal_LeaveTheBeaconHubItsOwn()
+        {
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var requests = TwentyPeersAtTheirFullBudget(gate.Task);
+            Assert.Equal(Globals.MaxPeerRequestBytesAllIPs, Globals.PeerRequestBytes);
+
+            // Nothing of it is counted against the beacon hub, which answers.
+            Assert.Equal(0L, Globals.GlobalBufferCost);
+            Assert.Equal("answered", await P2PBeaconServer.SignalRQueue(Context("10.51.0.1"), 1024, () => Task.FromResult("answered")));
+            Assert.Equal(0L, Globals.GlobalBufferCost);
+            Assert.Equal(Globals.MaxPeerRequestBytesAllIPs, Globals.PeerRequestBytes);
+
+            gate.SetResult(true);
+            foreach (var request in requests)
+                Assert.True(await request);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
+        }
+
+        [Fact]
+        public async Task BeaconRequestsFillingTheirTotal_LeaveThePeerHubsTheirOwn()
+        {
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            // Twenty IPs with 5 MB each under way on the beacon hub: its 100 MB, and it refuses the next.
+            var beacon = Enumerable.Range(1, 20)
+                .Select(p => P2PBeaconServer.SignalRQueue(Context($"10.52.0.{p}"), Globals.MaxBufferCostPerIP, () => gate.Task)).ToList();
+            Assert.Equal(Globals.MaxGlobalBufferCost, Globals.GlobalBufferCost);
+            await Assert.ThrowsAsync<HubException>(() => P2PBeaconServer.SignalRQueue(Context("10.52.0.21"), 1024, () => Task.FromResult(true)));
+
+            // Nothing of it is counted against the peer hubs, which take a block and a transaction.
+            Assert.Equal(0L, Globals.PeerRequestBytes);
+            Assert.True(await Send("10.53.0.1", 2 * OneMb, SignalRMessageType.Block, Task.FromResult(true)));
+            Assert.True(await Send("10.53.0.2", 1024, SignalRMessageType.Transaction, Task.FromResult(true)));
+            Assert.Equal(0L, Globals.PeerRequestBytes);
+            Assert.Equal(Globals.MaxGlobalBufferCost, Globals.GlobalBufferCost);
+
+            gate.SetResult(true);
+            foreach (var request in beacon)
+                Assert.True(await request);
+            Assert.Equal(0L, Globals.GlobalBufferCost);
+        }
+
+        [Fact]
+        public async Task RequestThatThrows_GivesBackWhatItHeld_OnBothCounts()
+        {
+            const string ip = "10.54.0.1";
+
+            // The queue logs a handler's failure and answers nothing; what the request held is free again.
+            var answer = await P2PServer.SignalRQueue<string?>(Context(ip), 3 * OneMb, SignalRMessageType.Block,
+                async () => { await Task.Yield(); throw new InvalidOperationException("handler failed"); });
+
+            Assert.Null(answer);
+            Assert.Equal(0, Globals.MessageLocks[ip].BufferCost);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
+            Assert.Equal(0L, Globals.GlobalBufferCost);
+            Assert.Equal(0, Globals.GlobalConnectionCount);
+
+            // One that throws before it first waits, too.
+            Assert.Null(await P2PServer.SignalRQueue<string?>(Context(ip), 3 * OneMb, SignalRMessageType.Transaction,
+                () => throw new InvalidOperationException("handler failed")));
+            Assert.Equal(0, Globals.MessageLocks[ip].BufferCost);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
+            Assert.Equal(0, Globals.GlobalConnectionCount);
         }
 
         private static Task<bool> Send(string ip, int cost, SignalRMessageType type, Task<bool> work)
