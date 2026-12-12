@@ -308,5 +308,56 @@ namespace VerifiedXCore.Tests
             finally { Globals.RekeyFloorStepHeight = prior; }
         }
 
+        /// <summary>
+        /// The step with the pair live, as devnet runs: a re-key judged under the pair (90% of the eligible, 55% of the holders)
+        /// needs only 80% of the eligible once its key has been due for three days, and the new key still signs with the
+        /// pair's 55% of its holders.
+        /// </summary>
+        [Fact]
+        public async Task UnderThePair_TheStepLowersOnlyTheParticipation_AndTheNewKeySignsAtThePairsCount()
+        {
+            var (priorFloor, priorPair, priorStep) = (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight, Globals.RekeyFloorStepHeight);
+            try
+            {
+                var fifth = NewKey();
+                AccountData.GetAccounts().InsertSafe(new Account { Address = fifth.Address, PublicKey = fifth.Pub, PrivateKey = "0" + fifth.Key.secret.ToString("x") });
+                BlockchainData.GetBlocks().InsertSafe(new Block { Height = 20, Hash = $"h20-{Guid.NewGuid():N}",
+                    Transactions = new List<VfxTx> { Lifecycle(fifth, TransactionType.VBTC_V2_VALIDATOR_REGISTER, 20) } });
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = fifth.Address, Balance = 5_000M, Nonce = 0 });
+                var five = Signers.Append(fifth).ToList();
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+
+                // A key of six holders at the pair's count (four), two of them gone: four count, with one to spare it is due.
+                var key = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                key.Holders = Signers.Select(s => s.Address).Concat(new[] { NewKey().Address, NewKey().Address }).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                key.MinSigners = FrostDkgAttestation.PairThreshold(6);
+                BtcAttestStore.SaveScript(key);
+                (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight) = (Tip + 1, Tip + 1);
+                await ToNextEpoch(five);
+                var dueSince = BtcAttestStore.ScriptRowForVault(vault.Uid)!.RekeyDueSinceVfxHeight;
+                Assert.Equal(Tip, dueSince);
+                VfxTx Rekey(IEnumerable<V> participants) =>
+                    RekeyTx(vault.Uid, Ceremony(vault.Uid, participants, FrostDkgAttestation.PairThreshold(participants.Count()), Signers[0].Address).Proof);
+
+                // Three days on: under the pair alone all five are needed; from the step height four, signing with the pair's three.
+                await Apply(dueSince + FrostDkgAttestation.RekeyStepAfterBlocks);
+                await ToNextEpoch(five);
+                await Refused(Rekey(Signers), "at least 5 of the 5 eligible validators are required");
+                Globals.RekeyFloorStepHeight = Tip + 1;
+                await Refused(Rekey(Signers.Take(3)), "at least 4 of the 5 eligible validators are required");
+                var participants = Signers.ToList();
+                var rekey = Rekey(participants);
+                var (ok, why) = await Verify(rekey, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, rekey);
+                var current = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                Assert.Equal(1, current.Generation);
+                Assert.Equal(FrostDkgAttestation.PairThreshold(4), current.MinSigners);
+                Assert.Equal(4, current.Holders.Count);
+            }
+            finally { (Globals.BridgeVaultKeyFloorHeight, Globals.VaultKeyPairHeight, Globals.RekeyFloorStepHeight) = (priorFloor, priorPair, priorStep); }
+        }
+
     }
 }
