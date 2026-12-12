@@ -88,7 +88,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // reads it the same way), and an exit to VFX too small for a holder's first position on a watched vault.
             if (refund.Reason == VBTCBridgeRefundState.UnpayableBtcDestinationReason && height >= Globals.BridgeUnpayableBurnRefundHeight)
             {
-                if (string.IsNullOrWhiteSpace(refund.Destination)) return "A refund for an unpayable destination carries the burn's Bitcoin destination.";
+                // The destination as Base gives it, trimmed: one that is empty or only spaces is no address and is refunded.
                 return Attestation.BtcCanonicalWithdrawal.TryDestinationScript(refund.Destination, out _)
                     ? $"The destination {refund.Destination} is a Bitcoin address on this network: the burn can be paid by an exit; it is not refunded."
                     : null;

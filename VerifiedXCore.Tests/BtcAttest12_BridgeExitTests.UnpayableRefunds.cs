@@ -112,6 +112,69 @@ namespace VerifiedXCore.Tests
             finally { Globals.BridgeUnpayableBurnRefundHeight = gate; }
         }
 
+        /// <summary>
+        /// The contract takes a destination of spaces; Base gives it trimmed, empty. From the height such a burn is refunded
+        /// like any destination no exit pays: kept and handed to the casters, put to a refund round, and taken by the chain
+        /// with its destination as Base gives it (or as burned). Below the height it is refused as before.
+        /// </summary>
+        [Fact]
+        public async Task ABitcoinExitToAnEmptyOrBlankDestination_IsRefunded_FromTheHeight()
+        {
+            var gate = Globals.BridgeUnpayableBurnRefundHeight;
+            var priorContract = BaseBridgeService.ContractAddress;
+            var priorEvents = BaseBridgeService.BurnEventsForTests;
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnRefundHeight = Tip + 1;
+                const long sats = 400_000;
+
+                // Kept for a restart with its empty destination, so it is handed back to the casters.
+                var kept = new OpenBridgeBurn { BurnId = NewBurn(), ExitType = BurnExitConsensusService.BurnExitType.BtcExit, Amount = sats / 100_000_000M, Burner = Burner, Destination = "" };
+                Assert.True(kept.CanBeRetaken);
+                Assert.False(new OpenBridgeBurn { BurnId = NewBurn(), ExitType = BurnExitConsensusService.BurnExitType.VfxPoolUnlock, Amount = 0.001M, Burner = Burner, Destination = "" }.CanBeRetaken);
+
+                foreach (var blank in new[] { "", new string(' ', 26) })
+                {
+                    var burn = NewBurn();
+                    var record = BtcExitRecord(burn, sats, blank.Trim());
+
+                    Globals.BridgeUnpayableBurnRefundHeight = long.MaxValue;
+                    Assert.Null(BurnExitConsensusService.RefundReasonFor(record, Tip + 1));
+                    await RefusedInBlock(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, blank), "is not refunded for the reason");
+                    Globals.BridgeUnpayableBurnRefundHeight = Tip + 2;
+                    Assert.False((await Verify(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, blank), Tip + 1)).Ok);
+
+                    Globals.BridgeUnpayableBurnRefundHeight = Tip + 1;
+                    Assert.Equal(VBTCBridgeRefundState.UnpayableBtcDestinationReason, BurnExitConsensusService.RefundReasonFor(record, Tip + 1));
+                    var ts = TimeUtil.GetTime();
+                    Assert.Equal(BridgeCasterConsensus.BuildRefundVoteMessage(burn, sats, Burner, "", ts), BurnExitConsensusService.RoundVoteMessage(record, ts, Tip + 1));
+
+                    // At admission it is checked against the burn as Base gives it, trimmed.
+                    BaseBridgeService.ContractAddress = "0x" + new string('d', 40);
+                    var onBase = new BaseBridgeService.BurnEventInfo { AmountSats = sats, Destination = "", Burner = Burner };
+                    BaseBridgeService.BurnEventsForTests = (id, vfx) => id == burn && !vfx ? (true, onBase, "") : (false, null, "No matching burn event emitted by the bridge contract");
+                    var (admitted, why) = await VerifiedXCore.Services.TransactionValidatorService.VerifyTX(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, blank));
+                    Assert.True(admitted, why);
+                    BaseBridgeService.ContractAddress = priorContract;
+                    BaseBridgeService.BurnEventsForTests = priorEvents;
+
+                    await Mine(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, blank));
+                    Assert.Equal(VBTCBridgeRefundState.UnpayableBtcDestinationReason, VBTCBridgeRefundState.Get(burn)!.Reason);
+                }
+                // A refund naming no destination at all is for the empty one: its votes are over it.
+                var unnamed = NewBurn();
+                await Mine(RefundNaming(unnamed, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, null));
+            }
+            finally
+            {
+                Globals.BridgeUnpayableBurnRefundHeight = gate;
+                BaseBridgeService.ContractAddress = priorContract;
+                BaseBridgeService.BurnEventsForTests = priorEvents;
+            }
+        }
+
         [Fact]
         public async Task ABitcoinExitToAnAddressOnThisNetwork_IsNotRefundedForItsDestination_AndTheVotesBindTheDestination()
         {
@@ -130,8 +193,6 @@ namespace VerifiedXCore.Tests
                 await RefusedInBlock(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, BtcDest), "is a Bitcoin address on this network");
                 Assert.Null(BurnExitConsensusService.RefundReasonFor(BtcExitRecord(burn, sats, BtcDest), Tip + 1));
                 Assert.Equal("BTC_EXIT", BurnExitConsensusService.RoundBurnType(BtcExitRecord(burn, sats, BtcDest), Tip + 1));
-                // A refund for the reason names the destination.
-                await RefusedInBlock(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, null), "carries the burn's Bitcoin destination");
                 // The votes are over the destination the refund names: votes over another, or over none, do not count.
                 const string votesRejected = "Caster consensus votes rejected for the bridge burn refund";
                 await RefusedInBlock(RefundNaming(burn, sats, VBTCBridgeRefundState.UnpayableBtcDestinationReason, bad, votedDestination: UnpayableDestinations[1]), votesRejected);
