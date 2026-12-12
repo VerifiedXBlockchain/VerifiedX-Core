@@ -397,6 +397,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public List<string>? UnowedPaymentTxids { get; set; }
         /// <summary>Why it is not pinned, or why it was closed. For people; nothing reads it.</summary>
         public string? WaitingReason { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.VaultFeesBookedHeight"/>, for an exit part whose transaction paid an address of its own vault
+        /// (a re-key gave the vault that address after the part was fixed): the Bitcoin fee that transaction cost. It is booked
+        /// so the owner does not bear it, and taken off the locks the part gives back and off its burner's refund.
+        /// </summary>
+        public long OwnVaultFeeSats { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 

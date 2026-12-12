@@ -653,6 +653,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return;
                 }
                 foreach (var pin in row.Pins) pin.Dead = true; // every one spends the coins this one spent
+                // From Globals.VaultFeesBookedHeight its fee is kept on the part: booked, and taken off what it gives back (VoidExitPart).
+                if (vfxHeight >= Globals.VaultFeesBookedHeight && shown != null) row.OwnVaultFeeSats = shown.FeeSats;
                 Close(row, VaultWithdrawalState.Void, vfxHeight, db, why);
                 return;
             }

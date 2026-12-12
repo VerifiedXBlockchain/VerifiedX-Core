@@ -1577,6 +1577,14 @@ namespace VerifiedXCore
         /// </summary>
         public static long ReplacedKeyCoinsHeight = long.MaxValue;
         public const long ReplacedKeyCoinsTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the owner's spendable figure keeps back the Bitcoin fees of the vault's sweeps, fixed or still to be fixed
+        /// (BtcWithdrawals.SweepFeesAhead), so they fall on the owner and not on its holders; and an exit part paid to its own vault
+        /// has its fee booked, taken off the locks it gives back and off its burner's refund (VaultWithdrawalRow.OwnVaultFeeSats).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultFeesBookedHeight = long.MaxValue;
+        public const long VaultFeesBookedTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

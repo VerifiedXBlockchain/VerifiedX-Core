@@ -575,7 +575,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void RecordPartRefund(VBTCBridgeBtcExitState exit, VaultWithdrawalRow part, long vfxHeight)
         {
-            var owed = OwedSats(part);
+            var owed = OwedSats(part) - part.OwnVaultFeeSats;
             if (owed <= 0) return;
             VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
             {
@@ -706,11 +706,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return;
             }
 
+            // A part that paid its own vault cost the vault that transaction's fee: from Globals.VaultFeesBookedHeight it is taken off
+            // the locks the part gives back (and off its burner's refund, RecordPartRefund) and booked as paid out for the
+            // exit, so neither the vault's owner nor its holders bear it.
+            // Only where what the part still owes is refunded to its burner (from ExitPartUnpaidRefundHeight, with the burner
+            // known): the part counts as paid less that refund, and its exit is not failed (a failed burn is exited again in
+            // full, from locks that would then be short by the fee). Otherwise its locks come back in full, as before.
+            var feeBooked = neverPayable && row.OwnVaultFeeSats > 0 && vfxHeight >= Globals.ExitPartUnpaidRefundHeight
+                && !string.IsNullOrEmpty(exit.BaseBurner) && !exit.IsComplete;
+            if (neverPayable && row.OwnVaultFeeSats > 0 && !feeBooked)
+            {
+                row.OwnVaultFeeSats = 0;
+                BtcAttestStore.SaveWithdrawal(row, db);
+            }
+            var feeLeft = feeBooked ? row.OwnVaultFeeSats : 0;
             foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID), new[] { row }))
-                GiveBackVoided(allocation, vfxHeight, why);
+            {
+                var given = allocation;
+                if (feeLeft > 0)
+                {
+                    var take = Math.Min(feeLeft, SatsOf(allocation.UnlockAmount));
+                    feeLeft -= take;
+                    BtcAttestStore.AddSettledExit(row.SmartContractUID, take, db);
+                    given = new PoolUnlockAllocation { LockId = allocation.LockId, SmartContractUID = allocation.SmartContractUID, UnlockAmount = allocation.UnlockAmount - take / 100_000_000M };
+                    if (given.UnlockAmount <= 0) continue;
+                }
+                GiveBackVoided(given, vfxHeight, why);
+            }
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
             var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
-            if (!anyOpen && !anyPaid && !exit.IsComplete)
+            if (!anyOpen && !anyPaid && !exit.IsComplete && !feeBooked)
             {
                 // A part fixed again earlier (waiting, with dead pins) goes with the exit: it is made again from other locks.
                 foreach (var refixed in others.Where(p => p.State == VaultWithdrawalState.Waiting && p.Pins.Count > 0))
