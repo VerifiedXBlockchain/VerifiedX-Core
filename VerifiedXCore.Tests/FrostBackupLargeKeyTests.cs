@@ -243,7 +243,7 @@ namespace VerifiedXCore.Tests
             var others = new List<IDisposable>();
             try
             {
-                for (var i = 0; i < 3; i++)
+                for (var i = 0; i < FrostPeerKeyBackup.AnswersAtOncePerValidator - 1; i++)
                 {
                     var place = FrostPeerKeyBackup.AnswersInProgress.Hold(_me, FrostPeerKeyBackup.AnswerBatchBytes, null);
                     Assert.True(place.Granted);
@@ -330,7 +330,7 @@ namespace VerifiedXCore.Tests
                     held.Add(place);
                     own++;
                 }
-                Assert.InRange(own, 4, 16);
+                Assert.Equal(FrostPeerKeyBackup.AnswersAtOncePerValidator, own);
 
                 // Its next request is told to ask again, from every network it tries.
                 foreach (var ip in new[] { "198.51.100.7", "203.0.113.7", "192.0.2.7", "100.64.3.7", "45.33.1.7" })

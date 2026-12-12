@@ -211,5 +211,55 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.OK, next);
             Assert.Contains("\"Success\":true", nextBody);
         }
+
+        [Fact]
+        public async Task An_owner_past_its_store_requests_for_the_minute_is_refused_before_any_contract_runs()
+        {
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            async Task<(HttpStatusCode Status, string Body)> Send(string body)
+            {
+                var answer = await client.PostAsync("/frost/backup/store", new StringContent(body, Encoding.UTF8, "application/json"));
+                return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
+            }
+
+            // As many requests as an owner may send in a minute, each signed anew: every one reads its contract and is stored.
+            var now = TimeUtil.GetTime();
+            for (var i = 0; i < FrostPeerKeyBackup.StoreRequestsPerOwnerAMinute; i++)
+            {
+                var (status, body) = await Send(OwnerSignedBody(Vault, now - 120 + i));
+                Assert.True(status == HttpStatusCode.OK, $"request {i}: {(int)status} {body}");
+            }
+            var runs = _contractRuns;
+            Assert.True(runs >= FrostPeerKeyBackup.StoreRequestsPerOwnerAMinute);
+
+            // The next ones, also signed anew, for this vault and for another: refused, and no contract runs for them.
+            var (over, overBody) = await Send(OwnerSignedBody(Vault, now + 121));
+            Assert.Equal(HttpStatusCode.TooManyRequests, over);
+            Assert.Contains("Too many store requests", overBody);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(OwnerSignedBody(VaultElsewhere, now + 122))).Status);
+            Assert.Equal(runs, _contractRuns);
+
+            // A request without the owner's signature uses none of the owner's count, and another owner has its own.
+            Assert.True(FrostPeerKeyBackup.TakeStoreRequest("xAnotherOwner", now));
+        }
+
+        [Fact]
+        public void An_owners_store_requests_are_counted_by_the_minute()
+        {
+            const long start = 1_000_000;
+            for (var i = 0; i < FrostPeerKeyBackup.StoreRequestsPerOwnerAMinute; i++)
+                Assert.True(FrostPeerKeyBackup.TakeStoreRequest("xOwnerA", start + i % 60));
+            Assert.False(FrostPeerKeyBackup.TakeStoreRequest("xOwnerA", start + 59));
+            Assert.True(FrostPeerKeyBackup.TakeStoreRequest("xOwnerB", start + 59));   // each owner has its own count
+
+            // An owner sending every backup it holds again, two a second for as long as it takes, is never refused.
+            for (var second = 0; second < 600; second++)
+                for (var i = 0; i < 2; i++)
+                    Assert.True(FrostPeerKeyBackup.TakeStoreRequest("xOwnerC", start + second));
+
+            // The next minute is a new count.
+            Assert.True(FrostPeerKeyBackup.TakeStoreRequest("xOwnerA", start + 60));
+        }
     }
 }

@@ -125,7 +125,7 @@ namespace VerifiedXCore.Tests
                     places.Add(place);
                     fits++;
                 }
-                Assert.InRange(fits, 4, 16);
+                Assert.Equal(FrostPeerKeyBackup.AnswersAtOncePerValidator, fits);
                 var other = answers.Hold("xValidatorB", FrostPeerKeyBackup.AnswerBatchBytes, null);
                 places.Add(other);
                 Assert.True(other.Granted); // another validator is not held up by it

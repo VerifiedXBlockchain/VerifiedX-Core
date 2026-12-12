@@ -81,8 +81,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var current = BtcAttestRules.EpochOf(tipHeight);
             if (epoch < 0 || (epoch != current && epoch != current - 1))
                 return (false, $"epoch {epoch} is not the current epoch ({current}) or the one before it");
-            var set = BtcAttestStore.SignerSet(epoch, db);
-            if (set == null || !set.Addresses.Contains(address, StringComparer.Ordinal))
+            var signers = SignerAddresses(epoch, tipHeight, db);
+            if (signers == null || !signers.Contains(address))
                 return (false, $"{address} is not a signer in epoch {epoch}");
             // A signer's signature already held for this report is not checked again: copies of it (hundreds in one
             // answer from another validator) cost nothing (fourth review, round 2).
@@ -107,6 +107,46 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return (true, "");
         }
 
+        /// <summary>The signers of the epochs asked about at one tip (its height and block hash), as read from one database.</summary>
+        private sealed record SignerSetsAtTip(LiteDatabase Db, long Height, string Hash, ConcurrentDictionary<long, HashSet<string>> ByEpoch);
+        private static SignerSetsAtTip? _signerSets; // a reference: read and replaced atomically
+
+        /// <summary>Tests only: how many times an epoch's signer set was read from the database.</summary>
+        internal static int SignerSetReadsForTests;
+
+        /// <summary>
+        /// The addresses of an epoch's signer set, or null when none is stored. Every signature handed to this node asks,
+        /// refused ones included, and the stored record also holds its members' endorsements, so from the node's own
+        /// database it is read once for each epoch at a tip: a set changes only as a block is applied or undone, and
+        /// either gives the node another tip. Read each time from a database that is handed in, and while the tip named
+        /// is not this node's last block.
+        /// </summary>
+        private static HashSet<string>? SignerAddresses(long epoch, long tipHeight, LiteDatabase? db)
+        {
+            var last = Globals.LastBlock;
+            var own = db == null ? BtcAttestStore.Db : null;
+            if (own == null || last == null || last.Height != tipHeight || string.IsNullOrEmpty(last.Hash))
+                return ReadSignerAddresses(epoch, db);
+            var held = _signerSets;
+            if (held == null || !ReferenceEquals(held.Db, own) || held.Height != tipHeight || !string.Equals(held.Hash, last.Hash, StringComparison.Ordinal))
+                _signerSets = held = new SignerSetsAtTip(own, tipHeight, last.Hash, new ConcurrentDictionary<long, HashSet<string>>());
+            if (held.ByEpoch.TryGetValue(epoch, out var signers)) return signers;
+            signers = ReadSignerAddresses(epoch, null);
+            // An epoch without a stored set is asked for again: its set may be stored by the block being applied.
+            if (signers != null) held.ByEpoch[epoch] = signers;
+            return signers;
+        }
+
+        private static HashSet<string>? ReadSignerAddresses(long epoch, LiteDatabase? db)
+        {
+            Interlocked.Increment(ref SignerSetReadsForTests);
+            var set = BtcAttestStore.SignerSet(epoch, db);
+            return set == null ? null : new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+        }
+
+        /// <summary>Drops the signer sets kept from the node's own database: one of them has been written, or all were removed.</summary>
+        internal static void ForgetSignerSets() => _signerSets = null;
+
         /// <summary>The signatures held for a report, in address order.</summary>
         public static List<BtcReportSignature> For(string reportHash, long epoch) =>
             ByReport.TryGetValue(Key(reportHash, epoch), out var held)
@@ -119,6 +159,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Planned.Clear();
             KnownInvalid.Clear();
             JunkAnswers.Clear();
+            ForgetSignerSets();
         }
 
         /// <summary>

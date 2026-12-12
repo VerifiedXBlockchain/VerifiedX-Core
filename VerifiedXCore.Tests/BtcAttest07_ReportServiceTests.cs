@@ -346,6 +346,112 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1, BtcReportSignatureBudget.RegistryReadsForTests - before);
         }
 
+        /// <summary>
+        /// An epoch's signer set is read from the database once per tip, however many signatures are posted to the route,
+        /// refused ones included: the stored record also holds the members' endorsements, and reading it for every post
+        /// cost far more than refusing the post.
+        /// </summary>
+        [Fact]
+        public async Task TheSignatureRoute_ReadsAnEpochsSignerSetOncePerTip()
+        {
+            await Start();
+            var priorLibrary = Globals.FrostFFIAvailable;
+            Globals.FrostFFIAvailable = true;
+            try
+            {
+                var hash = new string('d', 64);
+                BtcReportSignatures.NotePlanned(hash);
+                using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+                var client = server.CreateClient();
+                async Task<JObject> Post(V signer, string reportHash)
+                {
+                    var body = JsonConvert.SerializeObject(new BtcReportSignatureMessage
+                    {
+                        ReportHash = reportHash, SignerEpoch = 0, ValidatorAddress = signer.Address,
+                        Signature = SignatureService.CreateSignature(BtcReport.SigningMessage(reportHash), signer.Key, signer.Pub),
+                    });
+                    var answer = await client.PostAsync("/frost/btcreport/signature", new StringContent(body, Encoding.UTF8, "application/json"));
+                    Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+                    return JObject.Parse(await answer.Content.ReadAsStringAsync());
+                }
+
+                var stranger = NewKey();
+                var before = BtcReportSignatures.SignerSetReadsForTests;
+                for (var i = 0; i < 100; i++)
+                {
+                    // Well-formed signatures of an address outside the set, for the planned report and for others.
+                    var refused = await Post(stranger, i % 2 == 0 ? hash : i.ToString("x").PadLeft(64, 'e'));
+                    Assert.False(refused.Value<bool>("Success"));
+                    Assert.Contains("is not a signer", refused.Value<string>("Message"));
+                }
+                var member = await Post(Signers[1], hash);
+                Assert.True(member.Value<bool>("Success"), member.Value<string>("Message"));
+                Assert.Equal(1, BtcReportSignatures.SignerSetReadsForTests - before);
+
+                // The next block is another tip: the set is read for it once more, and no more than that.
+                await Apply(Tip + 1);
+                Assert.True((await Post(Signers[2], hash)).Value<bool>("Success"));
+                Assert.False((await Post(stranger, hash)).Value<bool>("Success"));
+                Assert.Equal(2, BtcReportSignatures.SignerSetReadsForTests - before);
+            }
+            finally { Globals.FrostFFIAvailable = priorLibrary; }
+        }
+
+        /// <summary>
+        /// The signer set kept for a tip is the stored one: when the record is written, removed, taken back with a block's
+        /// writes or copied back from a snapshot, the next signature is judged by the record as it then is.
+        /// </summary>
+        [Fact]
+        public async Task ASignerSetThatChanges_IsReadAgain_HoweverItChanged()
+        {
+            await Start();
+            var joins = NewKey();
+            string Sig(V v, string h) => SignatureService.CreateSignature(BtcReport.SigningMessage(h), v.Key, v.Pub);
+            var n = 0;
+            (bool Ok, string Why) Hand(V signer)
+            {
+                var hash = (n++).ToString("x").PadLeft(64, 'a');
+                BtcReportSignatures.NotePlanned(hash);
+                return BtcReportSignatures.Accept(hash, 0, signer.Address, Sig(signer, hash), Tip);
+            }
+            AttestationSignerSetRow With(bool joined)
+            {
+                var row = BtcAttestStore.SignerSet(0)!;
+                row.Addresses = Signers.Select(s => s.Address).Concat(joined ? new[] { joins.Address } : Array.Empty<string>()).ToList();
+                return row;
+            }
+
+            Assert.True(Hand(Signers[0]).Ok);
+            Assert.Contains("is not a signer", Hand(joins).Why);
+
+            // Written: the set now holds the address.
+            BtcAttestStore.SaveSignerSet(With(joined: true));
+            Assert.True(Hand(joins).Ok);
+
+            // Written in a block's writes that are then taken back.
+            BtcAttestStore.SaveSignerSet(With(joined: false));
+            Assert.Contains("is not a signer", Hand(joins).Why);
+            BtcAttestStore.Db.BeginTrans();
+            BtcAttestStore.SaveSignerSet(With(joined: true));
+            Assert.True(Hand(joins).Ok);
+            DbContext.Rollback("test", "a block's writes taken back");
+            Assert.Contains("is not a signer", Hand(joins).Why);
+
+            // Removed with the rest of the layer's tables: nobody is a signer while no set is stored.
+            BtcAttestStore.SaveSignerSet(With(joined: true));
+            await StateSnapshotService.UpdateCycleAsync(Tip);
+            var slot = StateSnapshotService.GetSlots().First(x => x.Height == Tip);
+            Assert.True(Hand(Signers[1]).Ok);
+            VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
+            Assert.Contains("is not a signer", Hand(Signers[1]).Why);
+            Assert.Contains("is not a signer", Hand(joins).Why);
+
+            // Copied back from a snapshot: the set is the snapshot's.
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+            Assert.True(Hand(Signers[1]).Ok);
+            Assert.True(Hand(joins).Ok);
+        }
+
         /// <summary>A member's own budget is its alone: another member's address posting under its name takes the shared one.</summary>
         [Fact]
         public async Task TheSignatureRoute_AMembersBudget_IsTakenOnlyFromTheAddressItIsRegisteredAt()

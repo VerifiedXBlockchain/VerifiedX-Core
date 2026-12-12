@@ -92,9 +92,36 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// validator that asked (the request is signed by it) and for the node. A request signed once could be sent many
         /// times at once, each answer held while a slow reader took it. One that does not fit is answered 503 before
         /// anything is read for it, and may be asked again. A validator's answers never wait on another validator's, and
-        /// no one validator holds more than a quarter of the node's room, from however many networks it asks.
+        /// one validator holds <see cref="AnswersAtOncePerValidator"/> places of the node's room, from however many
+        /// networks it asks.
         /// </summary>
-        internal static readonly BoundedJsonBodies.BodiesInProgress AnswersInProgress = new(perSource: 32L * 1024 * 1024, total: 128L * 1024 * 1024);
+        internal static readonly BoundedJsonBodies.BodiesInProgress AnswersInProgress = new(perSource: AnswersAtOncePerValidator * AnswerBatchBytes, total: 128L * 1024 * 1024);
+
+        /// <summary>
+        /// Recovery answers one validator may be sent at once. A recovering validator asks a peer once and waits for the
+        /// answer: one place for that, and one for a request it sends again while the earlier connection is still closing.
+        /// With more, a few validators that read their answers slowly held every place of the node.
+        /// </summary>
+        public const int AnswersAtOncePerValidator = 2;
+
+        /// <summary>
+        /// The slowest a recovery answer may be read before the connection is closed and its place given back: the pace a
+        /// request body has to arrive at (<see cref="VerifiedXCore.Bitcoin.FROST.FrostConnectionLimits.MinRequestBodyBytesPerSecond"/>).
+        /// The server's own minimum, a few hundred bytes a second, let one answer hold its place for hours. A requester
+        /// gives a peer <see cref="VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.AnswerDeadline"/> for the whole
+        /// answer, so a reader slower than this would not have finished a long answer anyway. Settable for tests only.
+        /// </summary>
+        internal static int MinAnswerBytesPerSecond = VerifiedXCore.Bitcoin.FROST.FrostConnectionLimits.MinRequestBodyBytesPerSecond;
+
+        /// <summary>How long a write of a recovery answer may stand still before the pace above is applied to it.</summary>
+        internal static readonly TimeSpan AnswerStallGrace = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// The longest one recovery answer holds its place, however it is read: twice what a requester gives a peer to
+        /// answer in full (<see cref="VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.AnswerDeadline"/>), so no
+        /// answer a requester is still waiting for is cut short. Settable for tests only.
+        /// </summary>
+        internal static TimeSpan AnswerHoldLimit = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.AnswerDeadline * 2;
 
         /// <summary>
         /// Rows a recovery answer reads and writes at a time. The answer is written batch by batch, so serving one holds
@@ -193,9 +220,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>
         /// Writes the owner's recovery answer, <c>{"Success":true,"Backups":[...]}</c>, to <paramref name="body"/>, reading
-        /// and writing <see cref="AnswerBatchRows"/> backups at a time. Returns how many were sent.
+        /// and writing <see cref="AnswerBatchRows"/> backups at a time. Returns how many were sent. Ends early, throwing,
+        /// once <paramref name="stop"/> is signalled.
         /// </summary>
-        public static async Task<int> WriteRecoveryAnswerAsync(Stream body, string ownerAddress)
+        public static async Task<int> WriteRecoveryAnswerAsync(Stream body, string ownerAddress, CancellationToken stop = default)
         {
             var ids = GetBackupIdsForOwner(ownerAddress);
             var sent = 0;
@@ -208,6 +236,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             await json.WriteStartArrayAsync();
             foreach (var batch in ids.Chunk(AnswerBatchRows))
             {
+                stop.ThrowIfCancellationRequested(); // nobody is reading any more: nothing further is read for the answer
                 foreach (var b in GetBackupsWithinLimits(batch))
                 {
                     await json.WriteStartObjectAsync();
@@ -254,7 +283,48 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>Tests only.</summary>
-        internal static void ForgetStoreRequests() { SeenStoreRequests.Clear(); Interlocked.Exchange(ref _pruneStoreRequestsAt, 4096); }
+        internal static void ForgetStoreRequests()
+        {
+            SeenStoreRequests.Clear();
+            Interlocked.Exchange(ref _pruneStoreRequestsAt, 4096);
+            lock (StoreRequestsOfOwners) StoreRequestsOfOwners.Clear();
+        }
+
+        /// <summary>
+        /// Store requests of one owner that go on to the contract they name, a minute. Each reads the contract's snapshot
+        /// and its key, which runs the contract, so an owner signing new requests without end would keep this node
+        /// running contracts. An owner's node sends one backup for each key it holds: at most two a second when it sends
+        /// them all again (at start, and every few hours), and one more as a ceremony ends or its vault comes on chain.
+        /// This is twice that pace, so an owner's own backups are never refused.
+        /// </summary>
+        public const int StoreRequestsPerOwnerAMinute = 240;
+
+        /// <summary>Each owner's count in its current minute. An owner here signed its request and is a validator or a key's holder.</summary>
+        private static readonly Dictionary<string, (long WindowStart, int Taken)> StoreRequestsOfOwners = new(StringComparer.Ordinal);
+        private const int StoreOwnersBeforePruning = 1024;
+
+        /// <summary>
+        /// Counts a store request of <paramref name="ownerAddress"/> that is about to read its contract. False when the
+        /// owner has had <see cref="StoreRequestsPerOwnerAMinute"/> in the current minute: the request is then refused
+        /// before any contract runs.
+        /// </summary>
+        public static bool TakeStoreRequest(string ownerAddress, long nowSeconds)
+        {
+            lock (StoreRequestsOfOwners)
+            {
+                if (!StoreRequestsOfOwners.TryGetValue(ownerAddress, out var entry) || nowSeconds - entry.WindowStart >= 60 || nowSeconds < entry.WindowStart)
+                {
+                    // Only finished minutes make room: an owner inside its minute keeps its count.
+                    if (StoreRequestsOfOwners.Count >= StoreOwnersBeforePruning)
+                        foreach (var done in StoreRequestsOfOwners.Where(o => nowSeconds - o.Value.WindowStart >= 60 || nowSeconds < o.Value.WindowStart).Select(o => o.Key).ToList())
+                            StoreRequestsOfOwners.Remove(done);
+                    entry = (nowSeconds, 0);
+                }
+                if (entry.Taken >= StoreRequestsPerOwnerAMinute) return false;
+                StoreRequestsOfOwners[ownerAddress] = (entry.WindowStart, entry.Taken + 1);
+                return true;
+            }
+        }
 
         /// <summary>
         /// Why a backup with these fields is not kept, or null. Each field is held to what the owner's node writes: a row

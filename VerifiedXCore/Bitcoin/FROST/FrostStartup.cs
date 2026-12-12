@@ -3538,6 +3538,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // An owner's requests go on to the contract a bounded number of times a minute, counted once
+                            // the request is known to be the owner's own and new: nobody else can use up its count.
+                            if (!FrostPeerKeyBackup.TakeStoreRequest(ownerAddress, now))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Too many store requests from this owner; send it again later." }));
+                                return;
+                            }
+
                             // S3C §8: residency — this node stores a backup ONLY for a contract whose
                             // DKG snapshot it belongs to. Enforces "S3C key material lives only on S3C
                             // infra" regardless of who broadcasts. Legacy no-snapshot contracts: accept.
@@ -3690,10 +3699,17 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // The place is held only while the answer is being read at a real pace, and never past the
+                            // limit: a reader slower than that has its connection closed, and the place is given back.
+                            if (context.Features.Get<Microsoft.AspNetCore.Server.Kestrel.Core.Features.IHttpMinResponseDataRateFeature>() is { } answerPace)
+                                answerPace.MinDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(FrostPeerKeyBackup.MinAnswerBytesPerSecond, FrostPeerKeyBackup.AnswerStallGrace);
+                            using var heldTooLong = new CancellationTokenSource(FrostPeerKeyBackup.AnswerHoldLimit);
+                            using var closeAtLimit = heldTooLong.Token.Register(() => { try { context.Abort(); } catch { } });
+
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             context.Response.ContentType = "application/json";
                             int sent;
-                            try { sent = await FrostPeerKeyBackup.WriteRecoveryAnswerAsync(context.Response.Body, requesterAddress); }
+                            try { sent = await FrostPeerKeyBackup.WriteRecoveryAnswerAsync(context.Response.Body, requesterAddress, context.RequestAborted); }
                             catch (Exception ex) when (context.Response.HasStarted)
                             {
                                 // Part of the answer is sent: it cannot be turned into an error, so the connection is closed.
@@ -4452,13 +4468,20 @@ namespace VerifiedXCore.Bitcoin.FROST
             // different commitments leaves them with different packages, and no proof (fourth review, round 3).
             // Only where consensus asks for it (a re-key, a creation from the rules' height): before, a validator
             // signing it while others did not failed honest creations during a rolling upgrade (round 4).
-            var keyPackageHash = !string.IsNullOrEmpty(session.RekeyOf) || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight
-                ? FrostDkgAttestation.KeyPackageHash(session.FinalPubkeyPackage) : null;
+            var withKeyPackageHash = !string.IsNullOrEmpty(session.RekeyOf) || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight;
+            // Made once for a finished session and given again: nothing it says changes, and making it signs twice.
+            if (session.ResultAnswer is { } given && given.WithKeyPackageHash == withKeyPackageHash)
+                return (StatusCodes.Status200OK, given.Answer);
+            var keyPackageHash = withKeyPackageHash ? FrostDkgAttestation.KeyPackageHash(session.FinalPubkeyPackage) : null;
             var attestation = FrostDkgAttestation.SignLocal(session.SmartContractUID, session.GroupPublicKey, session.TaprootAddress,
                 session.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(session.ParticipantAddresses?.Count ?? 0, session.RequiredThreshold, session.RekeyOf),
                 session.ParticipantAddresses, session.RekeyOf, keyPackageHash);
 
-            return (StatusCodes.Status200OK, JsonConvert.SerializeObject(new
+            // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
+            var possession = string.IsNullOrEmpty(session.RekeyOf)
+                ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null;
+
+            var answer = JsonConvert.SerializeObject(new
             {
                 Success = true,
                 Message = "DKG result retrieved",
@@ -4469,11 +4492,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 DKGProof = session.DKGProof,
                 Attestation = attestation,
                 PublicKeyPackageHash = keyPackageHash,
-                // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
-                Possession = string.IsNullOrEmpty(session.RekeyOf)
-                    ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null,
+                Possession = possession,
                 IsCompleted = session.IsCompleted
-            }, Formatting.Indented));
+            }, Formatting.Indented);
+            // Kept only when it is whole: an answer without the attestation (the key not in the store yet) or without a
+            // creation's possession proof is made again when next asked for.
+            if (attestation != null && (possession != null || !string.IsNullOrEmpty(session.RekeyOf)))
+                session.ResultAnswer = (withKeyPackageHash, answer);
+            return (StatusCodes.Status200OK, answer);
         }
 
         /// <summary>
