@@ -693,6 +693,7 @@ namespace VerifiedXCore.Data
 
         public static void CloseDB()
         {
+            Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed
             DB.Dispose();
             DB_Mempool.Dispose();
             DB_Wallet.Dispose();

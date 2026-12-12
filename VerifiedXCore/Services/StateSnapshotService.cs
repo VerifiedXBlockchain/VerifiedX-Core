@@ -576,6 +576,23 @@ namespace VerifiedXCore.Services
         /// <summary>Test seam: runs on the background task once it has copied the slot it is given.</summary>
         internal static Action<int>? BackgroundCopyDoneForTests;
 
+        /// <summary>
+        /// Before the stores close: a background copy is told to stop (it is dropped, and its slot retaken after the next
+        /// start) and waited for, so none of its reads is left open on a closed store.
+        /// </summary>
+        public static void StopRebuild()
+        {
+            var rebuild = _rebuild;
+            if (rebuild == null) return;
+            Interlocked.Increment(ref _stateGeneration);
+            try
+            {
+                if (!rebuild.Copy.Wait(TimeSpan.FromSeconds(30)))
+                    ErrorLogUtility.LogError($"[Snapshot] Background copy of slot {rebuild.SlotId} did not stop within 30 s.", "StateSnapshotService.StopRebuild");
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Snapshot] Background copy of slot {rebuild.SlotId} ended with {ex.Message}.", "StateSnapshotService.StopRebuild"); }
+        }
+
         /// <summary>Tests: forgets a rebuild left by an earlier test's stores.</summary>
         internal static void ForgetRebuildForTests() => _rebuild = null;
 
