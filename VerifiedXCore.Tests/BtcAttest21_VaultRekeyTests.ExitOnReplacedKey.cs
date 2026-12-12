@@ -18,9 +18,10 @@ namespace VerifiedXCore.Tests
         /// takes it, at twice the part's rate: when the sweep confirms, the part is void and its coin is the current key's.
         /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task AnExitPartStuckOnAReplacedKey_GivesItsCoinToTheSweep_FromTheHeight(bool fromTheHeight)
+        [InlineData(true, 25_186L)]    // its raises stop when the fee would leave too little to pay
+        [InlineData(true, 500_000L)]   // raised to the end, past the sweep's own ceiling
+        [InlineData(false, 25_186L)]
+        public async Task AnExitPartStuckOnAReplacedKey_GivesItsCoinToTheSweep_FromTheHeight(bool fromTheHeight, long partSats)
         {
             var prior = (Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight, Globals.BridgeIntraBlockGuardHeight, Globals.BridgeVoidKeepsLocksHeight);
             (Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight) = (fromTheHeight ? 1 : long.MaxValue, 1);
@@ -35,14 +36,14 @@ namespace VerifiedXCore.Tests
                 var coin = BtcAttestStore.OutpointKey(deposit.GetHash().ToString(), 0);
                 var lockId = Guid.NewGuid().ToString("N");
                 await Mine(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_BRIDGE_LOCK,
-                    new { Function = "VBTCBridgeLock()", ContractUID = vault.Uid, LockId = lockId, Amount = 0.00025186M, AmountSats = 25_186L, EvmDestination = "0x" + new string('a', 40) }));
+                    new { Function = "VBTCBridgeLock()", ContractUID = vault.Uid, LockId = lockId, Amount = partSats / 100_000_000M, AmountSats = partSats, EvmDestination = "0x" + new string('a', 40) }));
                 var burn = "0x" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
                 var exit = SignedBy(caster, caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, new
                 {
                     Function = "VBTCBridgeExitToBTC()", ContractUID = vault.Uid, LockId = lockId,
-                    Amount = 0.00025186M, AmountSats = 25_186L, TotalAmount = 0.00025186M, TotalAmountSats = 25_186L,
+                    Amount = partSats / 100_000_000M, AmountSats = partSats, TotalAmount = partSats / 100_000_000M, TotalAmountSats = partSats,
                     BtcDestination = BtcDest, BaseBurnTxHash = burn,
-                    Allocations = new List<PoolUnlockAllocation> { new() { LockId = lockId, SmartContractUID = vault.Uid, UnlockAmount = 0.00025186M } },
+                    Allocations = new List<PoolUnlockAllocation> { new() { LockId = lockId, SmartContractUID = vault.Uid, UnlockAmount = partSats / 100_000_000M } },
                 });
                 exit.Fee = 0; exit.Build(); exit.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(exit.Hash, caster.Key, caster.Pub);
                 await Mine(exit);
@@ -58,9 +59,13 @@ namespace VerifiedXCore.Tests
 
                 // Raised by rule as far as it can be, and then unconfirmed for the stuck window.
                 long Looks(long from) => from % BtcAttestRules.TakeRetryBlocks == 0 ? from : from + BtcAttestRules.TakeRetryBlocks - from % BtcAttestRules.TakeRetryBlocks;
-                for (var i = 0; i <= BtcWithdrawals.ExitPartBearsDoublings + 1; i++)
+                for (var seen = -1; Part(partRef).Pins.Count != seen;)
+                {
+                    seen = Part(partRef).Pins.Count;
                     await AdvanceTo(Looks(Part(partRef).Pins[^1].PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks));
+                }
                 var newest = Part(partRef).Pins[^1];
+                if (partSats > 100_000) Assert.True(newest.FeeRate > BtcWithdrawals.SweepMaxFeeRate / 2, $"raised to {newest.FeeRate}");
                 await AdvanceTo(Looks(newest.PinnedAtVfxHeight + BtcAttestRules.StuckPinBlocks) + BtcAttestRules.TakeRetryBlocks);
 
                 var sweeps = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Where(w => w.IsSweep && w.SweepFromScriptHex == old.ScriptHex).ToList();
@@ -80,7 +85,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(!after.Pins.Any(p => !p.Dead && p.Inputs.Contains(coin)) && after.State != VaultWithdrawalState.Settled,
                     $"{after.State}: {after.WaitingReason}");
                 var current = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
-                Assert.True(BtcVaultKeys.HeldUnder(current) > 900_000);                    // the coin is the current key's now
+                Assert.Equal(1_000_000 - pin.FeeSats, BtcVaultKeys.HeldUnder(current));    // the coin is the current key's now, less the sweep's fee
             }
             finally
             {

@@ -416,12 +416,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (row.IsBridgeExit)
                 {
                     // From Globals.ReplacedKeyCoinsHeight an exit part on the replaced key that can be raised no further: the sweep
-                    // outbids it at twice its rate, at most the sweep's ceiling (BtcCanonicalWithdrawal.BuildSweep takes its coin).
+                    // outbids it at twice its rate, at most the rate any withdrawal may pay (an exit part is raised up to that one,
+                    // past the sweep's own ceiling); BtcCanonicalWithdrawal.BuildSweep takes its coin. Its fee falls on the owner's
+                    // figure, as every sweep's does; the coin otherwise paid nobody.
                     if (vfxHeight < Globals.ReplacedKeyCoinsHeight || !IsStuck(row, long.MaxValue, vfxHeight, db)) continue;
                     var live = row.Pins.LastOrDefault(p => !p.Dead);
                     if (live == null || !live.Inputs.Any(i => BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(i, db), db)?.ScriptHex == old.ScriptHex)) continue;
                     var pays = live.FeeRate > 0 ? live.FeeRate : row.FeeRate;
-                    var outbid = Math.Min(2 * pays, SweepMaxFeeRate);
+                    var outbid = Math.Min(2 * pays, BtcCanonicalWithdrawal.MaxFeeRate);
                     if (outbid > pays) best = Math.Max(best, outbid);
                     continue;
                 }
