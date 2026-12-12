@@ -297,7 +297,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Where(e => string.Equals(FROST.FrostSigningAuthorization.VaultOf(e.ScUID), scUID, StringComparison.Ordinal))
                 .Select(e => e.BtcTxId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             return BtcAttestStore.PaymentsOf(scUID).Where(p => p.ClaimedByRef == null && !p.Dropped)
-                .Where(p => Refusal(new BtcPaymentBooking { ContractUID = scUID, Txid = p.Txid, Request = JsonConvert.SerializeObject(request) }, vfxHeight, out _, requireAttestations: false) == null)
+                .Where(p => Refusal(new BtcPaymentBooking { ContractUID = scUID, Txid = p.Txid, Request = RequestText(request) }, vfxHeight, out _, requireAttestations: false) == null)
                 .OrderBy(p => signedHere.Contains(p.Txid) ? 0 : 1).ThenBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal)
                 .ToList();
         }

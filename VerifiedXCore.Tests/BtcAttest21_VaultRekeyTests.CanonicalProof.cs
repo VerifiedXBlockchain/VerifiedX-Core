@@ -72,6 +72,20 @@ namespace VerifiedXCore.Tests
                     Assert.Contains("the re-key's key ceremony proof is not in its canonical form", (await TransactionValidatorService.VerifyTX(copy)).Item2);
                 }
 
+                // A proof with its lists missing or holding empty entries is refused like any other, in the proof's own text.
+                Globals.CanonicalReadsHeight = Tip + 1;
+                var noAttestations = Parsed();
+                noAttestations.Participants = new();
+                noAttestations.Attestations = null!;
+                var emptyEntry = Parsed();
+                emptyEntry.Attestations[0] = null!;
+                var noSignature = Parsed();
+                noSignature.Attestations[0].Signature = null!;
+                var noParticipants = Parsed();
+                noParticipants.Participants = null!;
+                foreach (var malformed in new[] { noAttestations, emptyEntry, noSignature, noParticipants })
+                    await Refused(RekeyTx(vault.Uid, FrostDkgAttestation.Encode(malformed)), "the re-key's key ceremony proof is not in its canonical form");
+
                 // The proof the ceremony writes is taken from the height, and installs the new key.
                 Globals.CanonicalReadsHeight = Tip + 1;
                 var (ok, why) = await Verify(honest, Tip + 1);
