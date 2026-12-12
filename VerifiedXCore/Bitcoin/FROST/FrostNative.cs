@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.FROST
@@ -76,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
         public static extern int frost_sign_round2_signature(
             [MarshalAs(UnmanagedType.LPStr)] string keyPackageJson,
-            [MarshalAs(UnmanagedType.LPStr)] string nonceSecret,
+            byte[] nonceSecret, // the terminated text, read where it is held: a string would be copied for the call and the copy left unwiped
             [MarshalAs(UnmanagedType.LPStr)] string nonceCommitmentsJson,
             [MarshalAs(UnmanagedType.LPStr)] string messageHashHex,
             out IntPtr outSignatureShare);
@@ -115,7 +116,16 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// Helper to convert IntPtr to string and free the memory
         /// </summary>
-        public static string PtrToStringAndFree(IntPtr ptr)
+        public static string PtrToStringAndFree(IntPtr ptr) => TakeString(ptr, frost_free_string);
+
+        /// <summary>
+        /// What a text the library gave is overwritten with before it goes back. Not zero: the library finds the end of
+        /// the buffer it frees by its terminator, so the terminator stays where it is and every byte before it is replaced.
+        /// </summary>
+        internal const byte WipedFill = 0x20;
+
+        /// <summary>Reads the text at <paramref name="ptr"/>, then overwrites the buffer and hands it to <paramref name="release"/>.</summary>
+        internal static string TakeString(IntPtr ptr, Action<IntPtr> release)
         {
             if (ptr == IntPtr.Zero)
                 return string.Empty;
@@ -127,8 +137,47 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             finally
             {
-                frost_free_string(ptr);
+                WipeText(ptr);
+                release(ptr);
             }
+        }
+
+        /// <summary>
+        /// Reads a secret text at <paramref name="ptr"/> into bytes its holder can zero, terminator included, then
+        /// overwrites the buffer and hands it to <paramref name="release"/>. No string is made of it: a string cannot be
+        /// cleared. The array is pinned, so the collector never moves it and leaves no copy behind.
+        /// </summary>
+        internal static byte[] TakeSecret(IntPtr ptr, Action<IntPtr> release)
+        {
+            if (ptr == IntPtr.Zero)
+                return Array.Empty<byte>();
+
+            try
+            {
+                var length = TextLength(ptr);
+                var held = GC.AllocateArray<byte>(length + 1, pinned: true);
+                Marshal.Copy(ptr, held, 0, length);
+                return held;
+            }
+            finally
+            {
+                WipeText(ptr);
+                release(ptr);
+            }
+        }
+
+        private static int TextLength(IntPtr ptr)
+        {
+            var length = 0;
+            while (Marshal.ReadByte(ptr, length) != 0) length++;
+            return length;
+        }
+
+        /// <summary>Overwrites the terminated text at <paramref name="ptr"/> with <see cref="WipedFill"/>, leaving its terminator.</summary>
+        internal static void WipeText(IntPtr ptr)
+        {
+            for (var i = 0; Marshal.ReadByte(ptr, i) != 0; i++)
+                Marshal.WriteByte(ptr, i, WipedFill);
         }
 
         /// <summary>
@@ -165,11 +214,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Wrapper for Signing Round 2 - Generate signature share
+        /// Wrapper for Signing Round 2 - Generate signature share. A nonce signs once: <paramref name="nonceSecret"/>
+        /// (as <see cref="SignRound1Nonces"/> gave it) is zeroed when this returns, whatever the outcome.
         /// </summary>
         public static (string signatureShare, int errorCode) SignRound2Signature(
             string keyPackageJson,
-            string nonceSecret,
+            byte[] nonceSecret,
             string nonceCommitmentsJson,
             string messageHashHex)
         {
@@ -177,6 +227,10 @@ namespace VerifiedXCore.Bitcoin.FROST
 
             try
             {
+                // The library reads the nonce up to its terminator: bytes without one are not handed to it.
+                if (nonceSecret == null || nonceSecret.Length == 0 || nonceSecret[^1] != 0)
+                    return (string.Empty, ERROR_INVALID_PARAMETER);
+
                 int result = frost_sign_round2_signature(
                     keyPackageJson,
                     nonceSecret,
@@ -194,6 +248,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 ErrorLogUtility.LogError($"SignRound2Signature error: {ex.Message}", "FrostNative.SignRound2Signature");
                 return (string.Empty, ERROR_CRYPTO_ERROR);
+            }
+            finally
+            {
+                if (nonceSecret != null)
+                    CryptographicOperations.ZeroMemory(nonceSecret);
             }
         }
 
@@ -271,9 +330,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Wrapper for Signing Round 1 with automatic memory management
+        /// Wrapper for Signing Round 1 with automatic memory management. The secret nonce comes back as the library's
+        /// terminated text in a pinned array, for <see cref="SignRound2Signature"/>; whoever holds it zeroes it if it is
+        /// never signed with.
         /// </summary>
-        public static (string nonceCommitment, string nonceSecret, int errorCode) SignRound1Nonces(string signingShare)
+        public static (string nonceCommitment, byte[] nonceSecret, int errorCode) SignRound1Nonces(string signingShare)
         {
             IntPtr commitmentPtr = IntPtr.Zero;
             IntPtr secretPtr = IntPtr.Zero;
@@ -283,17 +344,17 @@ namespace VerifiedXCore.Bitcoin.FROST
                 int result = frost_sign_round1_nonces(signingShare, out commitmentPtr, out secretPtr);
                 
                 if (result != SUCCESS)
-                    return (string.Empty, string.Empty, result);
+                    return (string.Empty, Array.Empty<byte>(), result);
 
                 var commitment = PtrToStringAndFree(commitmentPtr);
-                var secret = PtrToStringAndFree(secretPtr);
+                var secret = TakeSecret(secretPtr, frost_free_string);
                 
                 return (commitment, secret, result);
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"SignRound1Nonces error: {ex.Message}", "FrostNative.SignRound1Nonces");
-                return (string.Empty, string.Empty, ERROR_CRYPTO_ERROR);
+                return (string.Empty, Array.Empty<byte>(), ERROR_CRYPTO_ERROR);
             }
         }
 

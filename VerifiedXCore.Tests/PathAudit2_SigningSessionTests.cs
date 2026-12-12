@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
 
         private static SigningSession Finished(SigningSession s)
         {
-            s.NonceSecret = "secret";
+            s.NonceSecret = new byte[] { (byte)'n', 0 };
             Assert.True(s.TryConsumeNonceSecret(out _));
             return s;
         }
@@ -41,11 +41,11 @@ namespace VerifiedXCore.Tests
             {
                 for (var i = 0; i < FrostSessionStorage.MAX_SIGNING_SESSIONS_HELD; i++)
                 {
-                    var done = new SigningSession { SessionId = $"{tag}-done-{i}", LeaderAddress = "flooder", NonceSecret = "n", StartTimestamp = 1_000 + i };
+                    var done = new SigningSession { SessionId = $"{tag}-done-{i}", LeaderAddress = "flooder", NonceSecret = new byte[] { (byte)'n', 0 }, StartTimestamp = 1_000 + i };
                     Assert.True(done.TryConsumeNonceSecret(out _));                                       // its share given
                     FrostSessionStorage.SigningSessions[$"{tag}-done-{i}"] = done;
                 }
-                FrostSessionStorage.SigningSessions[$"{tag}-open"] = new SigningSession { SessionId = $"{tag}-open", LeaderAddress = "holder", NonceSecret = "n", StartTimestamp = 500 };
+                FrostSessionStorage.SigningSessions[$"{tag}-open"] = new SigningSession { SessionId = $"{tag}-open", LeaderAddress = "holder", NonceSecret = new byte[] { (byte)'n', 0 }, StartTimestamp = 500 };
                 Assert.NotNull(FrostSessionStorage.SigningStartRefusal(FrostSessionStorage.SigningSessions.Values.ToList(), null, null));
 
                 FrostSessionStorage.DropFinishedForRoom();
@@ -123,12 +123,12 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < FrostSessionStorage.MAX_SIGNING_SESSIONS_PER_LEADER; i++)
             {
                 var s = Session("leaderA", "tx" + i, 0, hash: "h" + i);
-                s.NonceSecret = "secret";
+                s.NonceSecret = new byte[] { (byte)'n', 0 };
                 Assert.True(s.TryConsumeNonceSecret(out _));
                 open.Add(s);
             }
             Assert.Null(FrostSessionStorage.SigningStartRefusal(open, "leaderA", "next"));
-            var many = Enumerable.Range(0, FrostSessionStorage.MAX_SIGNING_SESSIONS_HELD).Select(i => { var s = Session("l" + i, "t" + i, 0); s.NonceSecret = "x"; s.TryConsumeNonceSecret(out _); return s; }).ToList();
+            var many = Enumerable.Range(0, FrostSessionStorage.MAX_SIGNING_SESSIONS_HELD).Select(i => { var s = Session("l" + i, "t" + i, 0); s.NonceSecret = new byte[] { (byte)'n', 0 }; s.TryConsumeNonceSecret(out _); return s; }).ToList();
             Assert.Contains("Maximum concurrent", FrostSessionStorage.SigningStartRefusal(many, "new", "new"));
         }
 

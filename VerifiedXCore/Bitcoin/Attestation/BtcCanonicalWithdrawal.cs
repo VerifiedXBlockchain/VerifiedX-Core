@@ -153,14 +153,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The vault's coins no withdrawal holds, under its current key, less coinbase outputs too young to spend. A
         /// transaction spends the coins of one key only: each input is signed by its own key's holders, and a key on
-        /// its way out (its coins are being moved to the new one, plan 8.8) is not mixed into a payment.
+        /// its way out (its coins are being moved to the new one, plan 8.8) is not mixed into a payment. Less, for a coin
+        /// whose depth was fixed when credited (<see cref="VaultCoinRow.RequiredDepthAtCredit"/>, from
+        /// <see cref="Globals.DepthAtCreditHeight"/>), one not yet that deep: a withdrawal paid from a deposit its owner cannot
+        /// spend yet would let the owner spend as much elsewhere, and leave the loss on that withdrawal if the deposit is undone.
         /// </summary>
-        private static List<VaultCoinRow> FreeCoins(VaultDepositScriptRow vault, AttestationMetaRow meta, LiteDatabase? db) =>
-            BtcAttestStore.FreeCoinsOf(vault.SmartContractUID, db)
+        private static List<VaultCoinRow> FreeCoins(VaultDepositScriptRow vault, AttestationMetaRow meta, LiteDatabase? db)
+        {
+            var credits = new Dictionary<long, long>();
+            return BtcAttestStore.FreeCoinsOf(vault.SmartContractUID, db)
                 .Where(c => c.ValueSats > 0)
                 .Where(c => !c.IsCoinbase || meta.TipHeight >= c.CreatedInHeight + BtcAttestRules.CoinbaseMaturity)
                 .Where(c => IsUnder(c, vault, db))
+                .Where(c => c.RequiredDepthAtCredit == 0 || BtcDepositMaturity.Mature(c, meta, db, credits))
                 .ToList();
+        }
 
         /// <summary>Whether a coin is held under this key (script) of its vault.</summary>
         internal static bool IsUnder(VaultCoinRow coin, VaultDepositScriptRow key, LiteDatabase? db) =>
