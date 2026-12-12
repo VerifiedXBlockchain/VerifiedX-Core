@@ -28,8 +28,13 @@ namespace VerifiedXCore.Bitcoin.FROST
     {
         /// <summary>Connections one registered validator's address may hold.</summary>
         public const int PerValidator = 16;
-        /// <summary>Connections all registered validators' addresses may hold together.</summary>
-        public const int ValidatorTotal = 512;
+        /// <summary>
+        /// Connections all registered validators' addresses may hold together: each one's own limit, for as many validators
+        /// as a key ceremony can seat (<see cref="FrostDkgAttestation.MaxParticipants"/>). It was 512, so 32 funded
+        /// validators holding their sixteen each filled it, and every other validator was kept out. Now a validator always
+        /// has its own sixteen, whoever else holds theirs.
+        /// </summary>
+        public const int ValidatorTotal = PerValidator * FrostDkgAttestation.MaxParticipants;
         /// <summary>Connections one network that is not a registered validator's address may hold.</summary>
         public const int PerOtherSource = 16;
         /// <summary>Connections all sources that are not registered validators may hold together.</summary>
