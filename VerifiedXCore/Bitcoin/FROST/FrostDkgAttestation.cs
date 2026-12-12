@@ -462,7 +462,24 @@ namespace VerifiedXCore.Bitcoin.FROST
             VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock?.Height ?? -1), (Globals.LastBlock?.Height ?? -1) + 1);
 
         /// <summary>
-        /// Before a ceremony: null when enough validators are reachable for the contract to be accepted, else the reason. A
+        /// Why a ceremony with these participants is not joined for their class, or null. The contract check
+        /// (<see cref="Validate"/>) counts a participant only if it is of the vault's class, public or S3C, and a re-key's
+        /// key is judged as a public vault's: a ceremony naming validators of both classes, or a re-key's naming an S3C
+        /// validator, can only end in a key the chain refuses. <paramref name="eligible"/> is the list the participants
+        /// were found in (<see cref="EligibleAtTip"/>). Judged where the contract check is: for a re-key, and for a
+        /// creation once its contract must carry attestations.
+        /// </summary>
+        public static string? ParticipantClassRefusal(IEnumerable<VBTCValidator> eligible, IReadOnlyCollection<string> participants, bool rekey)
+        {
+            if (!rekey && !RequiredForNextBlock) return null;
+            var s3c = new HashSet<string>(eligible.Where(v => v.IsS3C).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+            var named = participants.Where(s3c.Contains).ToList();
+            if (named.Count == 0) return null;
+            if (rekey) return $"Participant {named[0]} is an S3C validator: a re-key's ceremony is of public validators only.";
+            return named.Count == participants.Count ? null
+                : $"The participants are of both classes ({named.Count} S3C of {participants.Count}): a vault's key ceremony is of public validators only or of S3C validators only.";
+        }
+
         /// public ceremony needs at least 90% of the funded active public validators; an S3C ceremony its whole pool. A
         /// ceremony with fewer could complete and produce a real key whose contract is refused.
         /// </summary>
