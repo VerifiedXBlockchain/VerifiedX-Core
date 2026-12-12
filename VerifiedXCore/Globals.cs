@@ -1460,6 +1460,16 @@ namespace VerifiedXCore
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long TrustModelRepairTestnetHeight = 0;
 
+        // ── ChainSecurity v2 report rules (December 2026) ──
+        /// <summary>
+        /// From this height a watched vault whose state keeps MaxCancelledSaleBuyers buyers of cancelled keyless sales takes no new
+        /// sale start (it can still change hands by Transfer()): each such cancel adds its buyer to the vault's document for good.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SaleBuyerCapHeight = long.MaxValue;
+        public const long SaleBuyerCapTestnetHeight = long.MaxValue;
+        // END ChainSecurity v2 report rules
+
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
         public const long FinalityEpochStandardBlocks = 50L;

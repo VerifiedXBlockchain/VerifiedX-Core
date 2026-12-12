@@ -147,6 +147,8 @@ namespace VerifiedXCore
             Globals.MigrateFirstHeight = Globals.IsTestNet ? Globals.MigrateFirstTestnetHeight : Globals.MigrateFirstHeight;
             Globals.KeyShareHoldHeight = Globals.IsTestNet ? Globals.KeyShareHoldTestnetHeight : Globals.KeyShareHoldHeight;
             Globals.TrustModelRepairHeight = Globals.IsTestNet ? Globals.TrustModelRepairTestnetHeight : Globals.TrustModelRepairHeight;
+            Globals.SaleBuyerCapHeight = Globals.IsTestNet ? Globals.SaleBuyerCapTestnetHeight : Globals.SaleBuyerCapHeight;
+            // END v2 testnet
             Globals.ContractReadLimitsHeight = Globals.IsTestNet ? Globals.ContractReadLimitsTestnetHeight : Globals.ContractReadLimitsHeight;
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -414,6 +416,12 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetTrustModelRepairHeight = 112_900;
         /// <summary>
+        /// Marigold's height for the rules answering ChainSecurity's second report (December 2026): above its tip on the
+        /// day they merge, so no block mined before every node ran them is judged by them. Marigold's tip was 110,422 on
+        /// 11 December 2026 and moves about 5,000 a day; checked against the tip on merge day.
+        /// </summary>
+        public const long CustomTestNetReportV2RulesHeight = 135_000;
+        /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
         /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
@@ -576,6 +584,8 @@ namespace VerifiedXCore
             Globals.MigrateFirstHeight = CustomTestNetMigrateFirstHeight;
             Globals.KeyShareHoldHeight = CustomTestNetKeyShareHoldHeight;
             Globals.TrustModelRepairHeight = CustomTestNetTrustModelRepairHeight;
+            Globals.SaleBuyerCapHeight = CustomTestNetReportV2RulesHeight;
+            // END v2 marigold
             Globals.ContractReadLimitsHeight = CustomTestNetContractReadLimitsHeight;
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
