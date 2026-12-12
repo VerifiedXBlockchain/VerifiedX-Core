@@ -38,9 +38,13 @@ namespace VerifiedXCore.Trillium
         /// stops at a limit, of a run or (within one) of the <see cref="ContractReadBudget"/>; null when it does not. A body
         /// that fails to run for any other reason is not judged here.
         /// </summary>
-        public static string? StoppedBy(string body)
+        public static string? StoppedBy(string body) => StoppedBy(body, out _);
+
+        /// <summary><see cref="StoppedBy(string)"/>, handing back the contract as the run read it (null when it did not).</summary>
+        public static string? StoppedBy(string body, out SmartContractMain? read)
         {
-            try { SmartContractMain.GenerateSmartContractInMemory(body); }
+            read = null;
+            try { read = SmartContractMain.GenerateSmartContractInMemory(body); }
             catch (EvaluationLimitException ex) { return ex.Message; }
             catch (ContractReadLimitException ex) { return ex.Message; }
             catch { }
