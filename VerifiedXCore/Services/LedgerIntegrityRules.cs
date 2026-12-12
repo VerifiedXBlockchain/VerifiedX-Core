@@ -759,6 +759,21 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// From Globals.VaultUidBoundHeight no contract of any kind (a vault, an NFT, a token) is created under a vault UID made
+        /// for another address (FrostDkgAttestation.IsBoundUidForm): a UID seen in an owner's key ceremony, taken first by
+        /// any creation, would make the owner's vault creation fail. Null when the rule passes.
+        /// </summary>
+        public static string? CreatedUidIsNotAnothersVault(Transaction tx, long height)
+        {
+            if (height < Globals.VaultUidBoundHeight) return null;
+            var uid = CreatedContractUid(tx);
+            return uid != null && VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.IsBoundUidForm(uid)
+                   && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.UidBoundTo(uid, tx.FromAddress)
+                ? "This UID is a vBTC V2 vault UID made for another address; only that address creates a contract under it."
+                : null;
+        }
+
+        /// <summary>
         /// No contract is created under the UID of a vault the chain watches or ever watched: its deposit script, its
         /// coins and its withdrawals are kept under that UID and are never deleted. Any creation, at any height (only
         /// these rules write a watched script). Null when the rule passes.
@@ -801,6 +816,10 @@ namespace VerifiedXCore.Services
             var colon = uid.LastIndexOf(':');
             if (colon < 0 || !long.TryParse(uid.AsSpan(colon + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var made))
                 return "A vBTC V2 vault's UID ends in the time it was made (the UID the key ceremony ran under).";
+            // From the height a vault's UID is made from its owner's address: a vault created under another's UID (one seen in
+            // that owner's key ceremony, created first) made the owner's creation fail and its deposit address the creator's.
+            if (height >= Globals.VaultUidBoundHeight && !VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.UidBoundTo(uid, tx.FromAddress))
+                return "A vBTC V2 vault's UID is made from its owner's address: this one was not made for the address creating the vault.";
             if (made > tx.Timestamp + 3600 || made < tx.Timestamp - VaultUidFreshSeconds)
                 return $"This vBTC V2 vault's UID was not made within the last {VaultUidFreshSeconds / 86400} days. Run the key ceremony again for a new vault.";
             if (height >= Globals.PathAuditRulesHeight)
