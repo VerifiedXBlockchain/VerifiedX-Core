@@ -132,6 +132,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (coin.CreditedAtVfxHeight == 0) continue;
                 if (coin.Status != VaultCoinStatus.Unspent && coin.Status != VaultCoinStatus.Pinned) continue;
+                if (coin.BacksNothing) continue;                          // not in the backing to begin with
                 if (Mature(coin, meta, reading)) continue;
                 if (BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0) continue;
                 young += coin.ValueSats;
