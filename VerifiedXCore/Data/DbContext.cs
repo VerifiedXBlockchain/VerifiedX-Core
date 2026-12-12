@@ -221,6 +221,7 @@ namespace VerifiedXCore.Data
         public const string RSRV_VBTC_V2_CANCELLATIONS = "rsrv_vbtc_v2_cancellations";
         public const string RSRV_SNAPSHOT_MANIFEST = "snapshot_manifest";
         public const string RSRV_STATE_TOMBSTONES = "state_tombstones";
+        public const string RSRV_RESERVE_STATUS_CHANGES = "reserve_status_changes";
 
         /// <summary>Whether the config database (which holds the signing record) was on disk when <see cref="Initialize"/> opened it.</summary>
         internal static bool ConfigExistedAtOpen { get; private set; }
