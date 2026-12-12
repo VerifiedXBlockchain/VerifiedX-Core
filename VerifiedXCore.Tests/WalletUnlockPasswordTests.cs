@@ -79,6 +79,33 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task TheUnlockAnswer_SaysHowLongThePasswordIsKept()
+        {
+            var prior = (Globals.ValidatorAddress, Globals.AdjudicateAccount, Globals.PasswordClearTime);
+            VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.ForgetForTests();
+            try
+            {
+                Globals.AdjudicateAccount = null!;
+                Globals.PasswordClearTime = 10;
+
+                // A node that neither validates nor holds a share of a vault key with coins: until the timer next runs.
+                Globals.ValidatorAddress = "";
+                var result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(WalletPw) + "]")[0];
+                Assert.Equal("Password has been stored for about 10 minutes.", (string?)result["Message"]);
+
+                // A validator's is not cleared by the timer.
+                Globals.ValidatorAddress = "xValidator";
+                result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(WalletPw) + "]")[0];
+                Assert.Equal("Password has been stored while this node validates.", (string?)result["Message"]);
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.AdjudicateAccount, Globals.PasswordClearTime) = prior;
+                VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.ForgetForTests();
+            }
+        }
+
+        [Fact]
         public void RefusesUnlock_TellsTheWalletPasswordFromAnyOther()
         {
             Assert.True(WalletEncryptionService.RefusesUnlock("not the password"));

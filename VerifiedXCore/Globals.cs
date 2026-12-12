@@ -2480,6 +2480,13 @@ namespace VerifiedXCore
         public const long MaxGlobalBufferCost = 100000000; // 100MB total buffer across all IPs
         public const int MaxConnectionsPerIP = 200; // Per-IP connection limit
         public const int MaxBufferCostPerIP = 5000000; // 5MB per-IP buffer limit
+        /// <summary>
+        /// What one IP's requests to the peer hubs may hold at once while they wait and run, in bytes of memory. A
+        /// request costs what its decoded block or transaction holds, two bytes a character, so this is the 5 MB of
+        /// text one peer may have under way at those two bytes: the largest block a producer builds costs about
+        /// 2.1 MB and the largest transaction about 0.5 MB.
+        /// </summary>
+        public const int MaxPeerRequestBytesPerIP = 2 * MaxBufferCostPerIP;
 
         #endregion
 

@@ -756,9 +756,15 @@ namespace VerifiedXCore.P2P
         {
             var text = blockSpan.ToDecompress(MaxRemoteDecompressedBytes);
             if (PeerReplyLimits.BlockTextRefusal(text) is { } refusal)
-                throw new InvalidDataException($"A block list is refused: {refusal}.");
+                throw new InvalidDataException($"{BlockListRefused}{refusal}.");
             return JsonConvert.DeserializeObject<List<Block>>(text);
         }
+
+        private const string BlockListRefused = "A block list is refused: ";
+
+        /// <summary>Why the peer that sent a block list <see cref="DecodeBlockSpan"/> refused is banned, as the ban records it.</summary>
+        internal static string BlockSpanBanReason(InvalidDataException refused) =>
+            refused.Message.StartsWith(BlockListRefused, StringComparison.Ordinal) ? "Block list text is not that of a list of blocks" : "Oversized compressed block span";
 
         public static async Task<List<Block>?> GetBlockList((long, long) heightSpan, NodeInfo node) //base example
         {
@@ -788,10 +794,10 @@ namespace VerifiedXCore.P2P
             }
             catch (InvalidDataException ex)
             {
-                // VX-20: a reply that expands past the bound is a peer offence, not a transient error.
+                // VX-20: a reply that expands past the bound, or whose text is not that of blocks, is a peer offence, not a transient error.
                 ErrorLogUtility.LogError($"Block span from {node?.NodeIP} rejected: {ex.Message}", "P2PClient.GetBlockList()");
                 if (!string.IsNullOrEmpty(node?.NodeIP))
-                    BanService.BanPeer(node.NodeIP, "Oversized compressed block span", "P2PClient.GetBlockList()");
+                    BanService.BanPeer(node.NodeIP, BlockSpanBanReason(ex), "P2PClient.GetBlockList()");
             }
             catch (OutOfMemoryException)
             {

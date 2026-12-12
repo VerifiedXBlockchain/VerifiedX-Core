@@ -153,7 +153,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 endpoints.MapPost("/frost/booking/attest", VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.HandleAsync);
 
                 // A key holder that no longer validates says where it is now, under its own signature, and any node asks
-                // where a holder said it is (FrostHolderEndpoints). The signature is the check: the routes need no caller check.
+                // where a holder said it is (FrostHolderEndpoints). The signature is the check: the routes need no caller
+                // check, and the signatures one source may have checked a minute are bounded.
                 endpoints.MapPost("/frost/holder/address", FrostHolderEndpoints.HandleAnnounceAsync);
                 endpoints.MapGet("/frost/holder/address/{address}", FrostHolderEndpoints.HandleWhereAsync);
 

@@ -310,7 +310,7 @@ namespace VerifiedXCore.Commands
         {
             if(Globals.EncryptPassword.Length == 0)
             {
-                Console.WriteLine($"Please enter your encryption password to decrypt wallet for {Globals.PasswordClearTime} minutes.");
+                Console.WriteLine($"Please enter your encryption password to decrypt wallet {ClientCallService.PasswordKeptFor()}.");
                 var pwd = new SecureString();
                 while (true)
                 {
@@ -345,7 +345,7 @@ namespace VerifiedXCore.Commands
                             if (sigVerify)
                             {
                                 VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
-                                Console.WriteLine($"Password has been entered and will be stored for {Globals.PasswordClearTime} minutes.");
+                                Console.WriteLine($"Password has been entered and will be stored {ClientCallService.PasswordKeptFor()}.");
                                 break;
                             }
                             else
