@@ -1,0 +1,104 @@
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Attestation;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// From CoinBacksHeight a coin backs its vault's vBTC only when the vault can spend it (BtcVaultKeys.Backs): a payment to
+    /// a key already replaced backs nothing until its sweep brings it to the current key, a payment worth no more than its
+    /// input at the sweep rate backs nothing, and such a coin under a stranded key no longer stops the vault's bridge locks.
+    /// Coins the vault made (change, sweeps) back as before. Below the height nothing changes.
+    /// </summary>
+    public partial class BtcAttest21_VaultRekeyTests
+    {
+        private static NBitcoin.Script ScriptOf(VaultDepositScriptRow key) => NBitcoin.Script.FromHex(key.ScriptHex);
+
+        private async Task ConfirmEverySweep(string vault)
+        {
+            foreach (var sweep in BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned).Where(w => w.IsSweep).ToList())
+                await SignAndConfirm(sweep.Pins.Last(p => !p.Dead));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task APaymentToAReplacedKey_BacksNothingUntilItsSweep_FromTheHeight(bool fromTheHeight)
+        {
+            var prior = Globals.CoinBacksHeight;
+            try
+            {
+                Globals.CoinBacksHeight = fromTheHeight ? 1 : long.MaxValue;
+                var (vault, old, _) = await ReKeyedWithCoinsUnderTheOldKey();
+                Assert.Equal(200_000, BtcVaultKeys.BackingSats(vault));
+
+                await Deposit(ScriptOf(old), 100_000);
+                Assert.Equal(300_000, BtcAttestStore.Total(vault).HeldSats);
+                Assert.Equal(fromTheHeight ? 200_000 : 300_000, BtcVaultKeys.BackingSats(vault));
+                Assert.Equal(fromTheHeight ? 100_000 : 0, BtcVaultKeys.UnbackedSats(vault));
+
+                // Once swept to the current key it backs: what the vault holds and what backs its vBTC agree again.
+                await ConfirmEverySweep(vault);
+                Assert.Equal(0, BtcVaultKeys.UnbackedSats(vault));
+                Assert.Equal(BtcAttestStore.Total(vault).HeldSats, BtcVaultKeys.BackingSats(vault));
+                Assert.True(BtcVaultKeys.BackingSats(vault) > 290_000);
+            }
+            finally { Globals.CoinBacksHeight = prior; }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ADustCoinUnderAStrandedKey_DoesNotStopTheVaultsLocks_FromTheHeight(bool fromTheHeight)
+        {
+            var prior = (Globals.CoinBacksHeight, Globals.RetiredKeyHealthHeight);
+            try
+            {
+                Globals.CoinBacksHeight = fromTheHeight ? 1 : long.MaxValue;
+                var (vault, old, stillHere) = await ReKeyedWithCoinsUnderTheOldKey();
+                await ConfirmEverySweep(vault);
+                Assert.Equal(0, BtcVaultKeys.HeldUnder(BtcAttestStore.ScriptRow(old.ScriptHex)!));
+                Globals.RetiredKeyHealthHeight = Tip + 1;
+
+                await Deposit(ScriptOf(old), 330);                       // the smallest standard Taproot output
+                await ToNextEpoch(stillHere.Take(2), leaving: stillHere.Skip(2));
+                Assert.True(BtcAttestStore.ScriptRow(old.ScriptHex)!.StrandedSinceVfxHeight > 0);
+                Assert.Equal(330, BtcVaultKeys.StrandedSats(vault));
+
+                if (fromTheHeight)
+                    Assert.Null(BtcVaultKeys.StrandedLockRefusal(vault, Tip + 1));
+                else
+                {
+                    Assert.Contains("retired key", BtcVaultKeys.StrandedLockRefusal(vault, Tip + 1) ?? "");
+                    // Credited before the rule, it stops no lock judged from the rule on: no sweep takes it, so it would for good.
+                    Globals.CoinBacksHeight = Tip + 1;
+                    Assert.Null(BtcVaultKeys.StrandedLockRefusal(vault, Tip + 1));
+                }
+                Assert.Equal(BtcAttestStore.Total(vault).HeldSats - 330, BtcVaultKeys.BackingSats(vault));
+            }
+            finally { (Globals.CoinBacksHeight, Globals.RetiredKeyHealthHeight) = prior; }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ADepositWorthNoMoreThanItsInput_BacksNothing_FromTheHeight(bool fromTheHeight)
+        {
+            var prior = Globals.CoinBacksHeight;
+            try
+            {
+                Globals.CoinBacksHeight = fromTheHeight ? 1 : long.MaxValue;
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 200_000);
+                await Deposit(vault.Script, 575);                        // 57.5 vB at the sweep rate of 10 sat/vB
+                await Deposit(vault.Script, 576);
+                Assert.Equal(200_000 + 575 + 576, BtcAttestStore.Total(vault.Uid).HeldSats);
+                Assert.Equal(fromTheHeight ? 200_576 : 201_151, BtcVaultKeys.BackingSats(vault.Uid));
+                Assert.Equal((fromTheHeight ? 200_576 : 201_151) / 100_000_000M, BtcAttestBalance.DepositBtc(vault.Uid));
+            }
+            finally { Globals.CoinBacksHeight = prior; }
+        }
+    }
+}

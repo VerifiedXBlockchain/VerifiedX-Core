@@ -145,6 +145,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// vault's signers could make it, so nobody outside can double spend it, and it counts at the usual depth.
         /// </summary>
         public bool VaultMade { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.CoinBacksHeight"/>: credited as a coin its vault cannot count on (<see cref="BtcVaultKeys.Backs"/>):
+        /// a payment to a key already replaced, which only that key's holders can move until a sweep brings it to the
+        /// current key, or one worth no more than its input at the sweep rate that the vault did not make. It is still held
+        /// and still swept; it backs no vBTC meanwhile. Fixed when the coin is credited.
+        /// </summary>
+        public bool BacksNothing { get; set; }
+        /// <summary>
+        /// The vault's UID while the coin is held (unspent or pinned) and <see cref="BacksNothing"/>, otherwise null. Indexed,
+        /// so what a vault holds that backs nothing is found without reading every coin. Set by <see cref="BtcAttestStore.SaveCoin"/>.
+        /// </summary>
+        public string? NotBackingOf { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -434,6 +446,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var coins = db.GetCollection<VaultCoinRow>(Coins);
             coins.EnsureIndex(x => x.SmartContractUID);
             coins.EnsureIndex(x => x.FreeOf);
+            coins.EnsureIndex(x => x.NotBackingOf);
             coins.EnsureIndex(x => x.CreatedInHeight);
             coins.EnsureIndex(x => x.SpentInHeight);
             coins.EnsureIndex(x => x.SpentByTxid); // a change coin's inputs: the coins its transaction spent
@@ -586,6 +599,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             coin.Outpoint = coin.Outpoint.ToLowerInvariant();
             coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
+            coin.NotBackingOf = coin.BacksNothing && coin.Status is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned ? coin.SmartContractUID : null;
             coin.LastModifiedHeight = StateWriteContext.StampHeight;
             d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
             VaultFigures.OnCoinSaved(coin, previous, d);
