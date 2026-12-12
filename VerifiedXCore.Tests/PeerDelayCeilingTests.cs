@@ -19,15 +19,18 @@ namespace VerifiedXCore.Tests
     {
         private readonly int _priorGlobalConnections;
         private readonly long _priorGlobalBuffer;
+        private readonly long _priorPeerBytes;
         private readonly Account? _priorAdjudicateAccount;
 
         public PeerDelayCeilingTests()
         {
             _priorGlobalConnections = Globals.GlobalConnectionCount;
             _priorGlobalBuffer = Globals.GlobalBufferCost;
+            _priorPeerBytes = Globals.PeerRequestBytes;
             _priorAdjudicateAccount = Globals.AdjudicateAccount;
             Globals.GlobalConnectionCount = 0;
             Globals.GlobalBufferCost = 0;
+            Globals.PeerRequestBytes = 0;
             Globals.MessageLocks.Clear();
             Globals.AdjNodes.Clear();
             Globals.Nodes.Clear();
@@ -39,6 +42,7 @@ namespace VerifiedXCore.Tests
             Globals.MessageLocks.Clear();
             Globals.GlobalConnectionCount = _priorGlobalConnections;
             Globals.GlobalBufferCost = _priorGlobalBuffer;
+            Globals.PeerRequestBytes = _priorPeerBytes;
             Globals.AdjudicateAccount = _priorAdjudicateAccount;
         }
 
