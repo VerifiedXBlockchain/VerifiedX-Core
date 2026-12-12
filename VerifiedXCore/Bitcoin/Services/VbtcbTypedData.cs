@@ -34,6 +34,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly byte[] MintTypeHashV6 = Keccak("Mint(address to,uint256 amount,string lockId,uint256 nonce,uint256 vfxHeight,bytes32 vfxBlockHash)");
         private static readonly byte[] ProposeValidatorChangeTypeHash = Keccak("ProposeValidatorChange(address[] add,address[] remove,uint256 vfxBlockHeight,uint256 adminNonce)");
         private static readonly byte[] ProposeRemovalTypeHashV6 = Keccak("ProposeRemoval(address[] validators,uint256 vfxBlockHeight,uint256 adminNonce)");
+        private static readonly byte[] AcceptSeatTypeHash = Keccak("AcceptSeat(address validator,uint256 vfxBlockHeight,uint256 adminNonce)");
 
         public static byte[] DomainSeparator(long chainId, string contractAddress, int version = MessageVersion) =>
             Keccak(Concat(DomainTypeHash, DomainNameHash, version == MessageVersionV6 ? DomainVersionHashV6 : DomainVersionHash, Uint(chainId), Address(contractAddress)));
@@ -53,6 +54,13 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>V6's proposeValidatorChange: the validators added and removed (each list ascending), the VFX height they are judged at, the admin nonce.</summary>
         public static byte[] ProposeValidatorChangeDigest(IEnumerable<string> add, IEnumerable<string> remove, long vfxBlockHeight, BigInteger adminNonce, long chainId, string contractAddress) =>
             Digest(chainId, contractAddress, Keccak(Concat(ProposeValidatorChangeTypeHash, AddressList(add), AddressList(remove), Uint(vfxBlockHeight), Uint(adminNonce))), MessageVersionV6);
+
+        /// <summary>
+        /// A new validator's own signature in a V6 proposeValidatorChange, on a contract that reports SEAT_SIGNATURES: its seat
+        /// alone at the VFX height and admin nonce, so it holds whichever of the others the change adds.
+        /// </summary>
+        public static byte[] AcceptSeatDigest(string validator, long vfxBlockHeight, BigInteger adminNonce, long chainId, string contractAddress) =>
+            Digest(chainId, contractAddress, Keccak(Concat(AcceptSeatTypeHash, Address(validator), Uint(vfxBlockHeight), Uint(adminNonce))), MessageVersionV6);
 
         /// <summary>V6's proposeRemoval: validators only (V6 has no casters).</summary>
         public static byte[] ProposeRemovalDigestV6(IEnumerable<string> validators, long vfxBlockHeight, BigInteger adminNonce, long chainId, string contractAddress) =>

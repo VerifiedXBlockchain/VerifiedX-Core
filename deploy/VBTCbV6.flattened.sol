@@ -5275,6 +5275,9 @@ contract vBTCb is ERC20Upgradeable, UUPSUpgradeable {
     /// @notice How long after it becomes executable a pending proposal can still be executed.
     uint256 public constant PROPOSAL_GRACE_PERIOD = 14 days;
     uint256 public constant MESSAGE_VERSION = 6;
+    /// @notice A new validator signs AcceptSeat, its own seat alone, rather than the change that adds it (see
+    ///         proposeValidatorChange). Read by nodes to tell this build from the first V6 build.
+    uint256 public constant SEAT_SIGNATURES = 1;
     /// @notice The smallest burn, to Bitcoin or to VFX: the smallest part a VFX vault pays in an exit, and the smallest lock VFX bridges.
     uint256 public constant MIN_BTC_EXIT_SATS = 25_186;
     /// @notice Bits for cancelPendingKinds.
@@ -5294,6 +5297,8 @@ contract vBTCb is ERC20Upgradeable, UUPSUpgradeable {
         keccak256("ProposeValidatorChange(address[] add,address[] remove,uint256 vfxBlockHeight,uint256 adminNonce)");
     bytes32 private constant PROPOSE_REMOVAL_TYPEHASH =
         keccak256("ProposeRemoval(address[] validators,uint256 vfxBlockHeight,uint256 adminNonce)");
+    bytes32 private constant ACCEPT_SEAT_TYPEHASH =
+        keccak256("AcceptSeat(address validator,uint256 vfxBlockHeight,uint256 adminNonce)");
     bytes32 private constant PROPOSE_UPGRADE_TYPEHASH =
         keccak256("ProposeUpgrade(address implementation,uint256 adminNonce)");
     bytes32 private constant PROPOSE_UPGRADE_DELAY_TYPEHASH =
@@ -5509,8 +5514,10 @@ contract vBTCb is ERC20Upgradeable, UUPSUpgradeable {
 
     /**
      * @notice Proposes one change to the list: validators to add and validators to remove, each in ascending address
-     *         order. Needs 2/3 of the validators, and each new validator signs the same message itself, so no seat goes
-     *         to an address whose key nobody holds. It waits upgradeDelay(); anyone executes it then.
+     *         order. Needs 2/3 of the validators, and each new validator signs AcceptSeat for its own seat at the same
+     *         VFX height and admin nonce, so no seat goes to an address whose key nobody holds. A seat signature names no
+     *         other validator, so it holds whichever of the others the change adds. It waits upgradeDelay(); anyone
+     *         executes it then.
      * @param newValidatorSignatures one per added validator, in the same order.
      */
     function proposeValidatorChange(
@@ -5537,7 +5544,8 @@ contract vBTCb is ERC20Upgradeable, UUPSUpgradeable {
             require(add[i] > last, NotInAscendingOrder()); // also rejects address(0) and a repeat
             last = add[i];
             require(!isValidator[add[i]], AlreadyAValidator());
-            (address own, ECDSA.RecoverError error, ) = ECDSA.tryRecover(digest, newValidatorSignatures[i]);
+            bytes32 seat = _hashTypedData(keccak256(abi.encode(ACCEPT_SEAT_TYPEHASH, add[i], vfxBlockHeight, adminNonce)));
+            (address own, ECDSA.RecoverError error, ) = ECDSA.tryRecover(seat, newValidatorSignatures[i]);
             require(error == ECDSA.RecoverError.NoError && own == add[i], NewValidatorDidNotSign());
         }
         last = address(0);
