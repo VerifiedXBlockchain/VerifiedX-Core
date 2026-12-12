@@ -215,6 +215,20 @@ namespace VerifiedXCore.Tests
         /// <summary>The block at the recording height: the Bitcoin view starts and the first signer set is stored.</summary>
         protected static Task Start() => Apply(H1);
 
+        /// <summary>What <paramref name="work"/> returns, and how many signature checks it ran (each held up by <paramref name="slowBy"/>).</summary>
+        protected static async Task<(T Result, int Checks)> CountingChecks<T>(Func<Task<T>> work, int slowBy = 0)
+        {
+            var checks = 0;
+            var prior = SignatureService.BeforeVerifyForTests;
+            SignatureService.BeforeVerifyForTests = () =>
+            {
+                System.Threading.Interlocked.Increment(ref checks);
+                if (slowBy > 0) System.Threading.Thread.Sleep(slowBy);
+            };
+            try { return (await work(), checks); }
+            finally { SignatureService.BeforeVerifyForTests = prior; }
+        }
+
         /// <summary>
         /// Creates a vBTC V2 vault on chain (a contract creation applied in a block) and returns its identity.
         /// <paramref name="keyHolders"/> are the validators that hold its key shares (the four funded validators when given).

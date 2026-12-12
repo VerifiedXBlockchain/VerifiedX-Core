@@ -39,6 +39,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (BtcAttestStore.GetMeta(db) == null)
                     Initialize(vfxHeight, db);
+                VaultFigures.OnBlockStart(vfxHeight, db); // first: every write after it moves the totals
                 if (BtcAttestRules.IsEpochStart(vfxHeight))
                     StoreSignerSet(vfxHeight, db);
                 // Which vault keys have too few holders left (plan 8.8). Every 100 blocks: an exit takes effect in less than

@@ -259,7 +259,10 @@ namespace VerifiedXCore.Bitcoin.Services
             return isV2;
         }
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string DataDigest, bool IsV1)> _vbtcV1ContractCache = new();
+        // ReadAt: the chain height the code was handed when it answered (an evolving contract), or null when it was handed
+        // none. An answer read at one height is not the answer at another: a block is judged at the block before it, a
+        // transaction outside a block at this node's tip.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string DataDigest, long? ReadAt, bool IsV1)> _vbtcV1ContractCache = new();
 
         /// <summary>
         /// NEW-28: a legacy V1 vBTC (arbiter tokenization) contract - the code stored in the state trei declares the
@@ -276,9 +279,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // contract, and is not run to ask. (Not cached under the rule: the cache has no place for which rule answered.)
             if (RuleHeight >= Globals.PathAuditRulesHeight && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData))
                 return false;
-            if (_vbtcV1ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest)
+            if (_vbtcV1ContractCache.TryGetValue(scState.SmartContractUID, out var cached) && cached.DataDigest == digest
+                && (cached.ReadAt == null || cached.ReadAt == VerifiedXCore.Services.ContractClock.HeightNow()))
                 return cached.IsV1;
 
+            var mark = VerifiedXCore.Services.ContractClock.HeightMark;
+            var heightBefore = VerifiedXCore.Services.ContractClock.HeightNow();
             bool isV1;
             try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData)); }
             catch (Exception ex) when (!DecompileFaultIsNodeLocal(ex)) // a fault of this node's disk is passed on, as for V2
@@ -288,7 +294,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 isV1 = false;
             }
 
-            _vbtcV1ContractCache[scState.SmartContractUID] = (digest, isV1);
+            // Kept only when it was read at one height: outside a block the tip can move while the code runs.
+            var readAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
+            if (readAt == null || (readAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
+                _vbtcV1ContractCache[scState.SmartContractUID] = (digest, readAt, isV1);
             return isV1;
         }
 
@@ -314,7 +323,10 @@ namespace VerifiedXCore.Bitcoin.Services
             decimal ledgerBalance = 0M;
             ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scState, ownerAddress);
 
-            ledgerBalance += VBTCWithdrawalRequest.GetCompletedWithdrawalAmount(ownerAddress, scState.SmartContractUID, currentHeight);
+            // From VaultFiguresHeight a watched vault's completed withdrawals are one total kept in state, not every completed
+            // request the vault ever had (read on every owner figure, and so on every retry of every waiting request).
+            ledgerBalance += Attestation.VaultFigures.CompletedBtc(scState.SmartContractUID, currentHeight)
+                             ?? VBTCWithdrawalRequest.GetCompletedWithdrawalAmount(ownerAddress, scState.SmartContractUID, currentHeight);
 
             // Ex-owner correction (tester MTI#9), same activation as the all-requesters add-back above. That add-back makes
             // the owner's figure equal to "deposit minus what every other address holds on the ledger", and it assumes no
@@ -3557,7 +3569,8 @@ namespace VerifiedXCore.Bitcoin.Services
             string baseBurner,
             long amountSats,
             string reason,
-            IReadOnlyList<CasterConsensusVote>? casterConsensusVotes)
+            IReadOnlyList<CasterConsensusVote>? casterConsensusVotes,
+            string? destination = null)
         {
             try
             {
@@ -3565,15 +3578,27 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (account == null)
                     return (false, $"Account not found: {ownerAddress}");
 
-                var txData = JsonConvert.SerializeObject(new
-                {
-                    Function = "VBTCBridgeBurnRefund()",
-                    BaseBurnTxHash = baseBurnTxHash,
-                    BaseBurner = (baseBurner ?? "").Trim().ToLowerInvariant(),
-                    AmountSats = amountSats,
-                    Reason = reason,
-                    CasterConsensusVotes = casterConsensusVotes
-                });
+                // A refund for a destination no exit can pay names that destination (Globals.BridgeUnpayableBurnRefundHeight).
+                var txData = destination == null
+                    ? JsonConvert.SerializeObject(new
+                    {
+                        Function = "VBTCBridgeBurnRefund()",
+                        BaseBurnTxHash = baseBurnTxHash,
+                        BaseBurner = (baseBurner ?? "").Trim().ToLowerInvariant(),
+                        AmountSats = amountSats,
+                        Reason = reason,
+                        CasterConsensusVotes = casterConsensusVotes
+                    })
+                    : JsonConvert.SerializeObject(new
+                    {
+                        Function = "VBTCBridgeBurnRefund()",
+                        BaseBurnTxHash = baseBurnTxHash,
+                        BaseBurner = (baseBurner ?? "").Trim().ToLowerInvariant(),
+                        AmountSats = amountSats,
+                        Reason = reason,
+                        Destination = destination,
+                        CasterConsensusVotes = casterConsensusVotes
+                    });
 
                 var tx = new Transaction
                 {

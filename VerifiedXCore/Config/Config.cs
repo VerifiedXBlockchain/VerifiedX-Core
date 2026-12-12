@@ -36,6 +36,8 @@ namespace VerifiedXCore.Config
 		public bool BoundRequestBodies { get; set; } = true;
 		public int PasswordClearTime { get; set; }
         public bool AutoDownloadNFTAsset { get; set; }
+        /// <summary>The most the node keeps in its NFT asset folder when it downloads another asset, in MiB.</summary>
+        public long NFTAssetStorageMaxMB { get; set; } = Beacon.BeaconClient.DefaultStoredAssetMB;
         public bool IgnoreIncomingNFTs { get; set; }
 		public string? MotherAddress { get; set; }
 		public string? MotherPassword { get; set; }
@@ -172,6 +174,7 @@ namespace VerifiedXCore.Config
                 config.ChainEpochs = dict.ContainsKey("ChainEpochs") ? dict["ChainEpochs"] : null;
 
                 config.AutoDownloadNFTAsset = dict.ContainsKey("AutoDownloadNFTAsset") ? Convert.ToBoolean(dict["AutoDownloadNFTAsset"]) : false;
+                config.NFTAssetStorageMaxMB = dict.ContainsKey("NFTAssetStorageMaxMB") ? Convert.ToInt64(dict["NFTAssetStorageMaxMB"]) : Beacon.BeaconClient.DefaultStoredAssetMB;
                 config.IgnoreIncomingNFTs = dict.ContainsKey("IgnoreIncomingNFTs") ? Convert.ToBoolean(dict["IgnoreIncomingNFTs"]) : false;
 			config.RejectAssetExtensionTypes = new List<string>();
                 config.ElmahFileStore = dict.ContainsKey("ElmahFileStore") ? Convert.ToInt32(dict["ElmahFileStore"]) : 1000;
@@ -296,6 +299,7 @@ namespace VerifiedXCore.Config
 					Globals.RejectAssetExtensionTypes.Add(type);
 			Globals.IgnoreIncomingNFTs = config.IgnoreIncomingNFTs;
 			Globals.AutoDownloadNFTAsset = config.AutoDownloadNFTAsset;
+			Beacon.BeaconClient.MaxStoredAssetBytes = Math.Clamp(config.NFTAssetStorageMaxMB, 0, long.MaxValue / (1024 * 1024)) * 1024 * 1024;
 			Globals.LogAPI = config.LogAPI;
 			Globals.RefuseToCallSeed = config.RefuseToCallSeed;
 			Globals.OpenAPI = Globals.OpenAPI != true ? config.OpenAPI : true;

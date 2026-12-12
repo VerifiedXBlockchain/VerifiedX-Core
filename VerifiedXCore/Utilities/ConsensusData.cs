@@ -101,6 +101,15 @@ namespace VerifiedXCore.Utilities
         {
             if (height < Globals.DataDatesAsTextHeight)
                 return JObject.Parse(data!);
+            return ParseObjectNoDates(data);
+        }
+
+        /// <summary>
+        /// Data as an object, read exactly as <c>JObject.Parse</c> reads it except that a string stays the string it is, at
+        /// any height (see <see cref="ParseObjectNoDates(string?, long)"/>).
+        /// </summary>
+        public static JObject ParseObjectNoDates(string? data)
+        {
             using var reader = new JsonTextReader(new StringReader(data!)) { DateParseHandling = DateParseHandling.None };
             var result = JObject.Load(reader);
             while (reader.Read()) { } // as JObject.Parse: the reader refuses anything after the object but a comment

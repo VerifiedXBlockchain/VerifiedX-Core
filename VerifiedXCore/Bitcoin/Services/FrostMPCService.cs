@@ -34,6 +34,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>The longest one holder is waited for when it is asked again for a share it has not sent.</summary>
         internal static TimeSpan SharePollDeadline = TimeSpan.FromSeconds(10);
         /// <summary>
+        /// The longest Round 2 of one session lasts, from the moment the commitment set is sent: a holder gives its share
+        /// in a few seconds. Whoever has given none when it ends is named as withholding it, while the run the session is
+        /// part of still has time to say so.
+        /// </summary>
+        internal static TimeSpan SigningRound2Window = TimeSpan.FromSeconds(20);
+        /// <summary>
+        /// Once half of a session's signers have given their shares, how much longer the others get. A holder that gives
+        /// its share later than that in every session is named and left out, where it used to slow each one down unnamed.
+        /// </summary>
+        internal static TimeSpan SigningRound2Grace = TimeSpan.FromSeconds(10);
+        /// <summary>
         /// The deadline of the run this ceremony is part of (a transaction signed input after input), when its caller
         /// set one: the ceremony stops waiting when it passes.
         /// </summary>
@@ -841,7 +852,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         return;
                     }
                     var json = JObject.Parse(responseBody);
-                    var sharesData = json["Success"]?.Value<bool>() == true ? json["GeneratedShares"]?.ToString() : null;
+                    // A dealer's shares are one text; a list sent in their place is written out no further than an entry
+                    // a recipient opens, and is refused by each recipient as longer than that.
+                    var sharesData = json["Success"]?.Value<bool>() == true ? VerifiedXCore.Utilities.BoundedJson.TextOf(json["GeneratedShares"], FrostDkgBlame.MaxDealerEntryLength) : null;
                     if (string.IsNullOrEmpty(sharesData))
                     {
                         generationFailures[validator.ValidatorAddress] = "did not generate Round 2 shares";
@@ -944,7 +957,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 {
                                     var signature = signatures?[p.Name]?.Type == JTokenType.String ? (string?)signatures[p.Name] : null;
                                     accusations.Add((validator.ValidatorAddress, p.Name, signature));
-                                    LogUtility.Log($"[FROST MPC] {validator.ValidatorAddress} reports the share from {p.Name}: {p.Value}",
+                                    LogUtility.Log($"[FROST MPC] {validator.ValidatorAddress} reports the share from {p.Name}: {VerifiedXCore.Utilities.BoundedJson.TextOf(p.Value, VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.ReferenceBytes)}",
                                         "FrostMPCService.CoordinateShareDistribution");
                                 }
                     }
@@ -987,7 +1000,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (sharesByRecipient.TryGetValue(d.Accuser, out var batch) && batch.TryGetValue(d.Accused, out var dealerMap) && idByAddress.TryGetValue(d.Accuser, out var accuserId)
                         && dealerMap.Length <= FrostDkgBlame.MaxDealerEntryLength) // a recipient refuses a longer entry unopened: the dealer's doing (round 12)
                     {
-                        try { sealedShare = JObject.Parse(dealerMap)[accuserId]?.ToString(); } catch { }
+                        try { sealedShare = VerifiedXCore.Utilities.BoundedJson.TextOf(JObject.Parse(dealerMap)[accuserId], dealerMap.Length); } catch { }
                         var url = $"http://{byAddress[d.Accused].IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/reveal/{sessionId}";
                         var body = JsonConvert.SerializeObject(new { Accuser = d.Accuser, Signature = d.Signature });
                         string? ephemeral = null;
@@ -995,7 +1008,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         {
                             // Asked again on a reset or a "busy" answer: one lost request settled the report against the dealer.
                             var response = await SendRetryingBusy(_ceremonyHttpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(body, Encoding.UTF8, "application/json") });
-                            ephemeral = response.IsSuccessStatusCode ? JObject.Parse(await response.Content.ReadAsStringAsync())["EphemeralKey"]?.ToString() : null;
+                            ephemeral = response.IsSuccessStatusCode ? VerifiedXCore.Utilities.BoundedJson.TextOf(JObject.Parse(await response.Content.ReadAsStringAsync())["EphemeralKey"], VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.ReferenceBytes) : null;
                         }
                         catch (Exception ex) { LogUtility.Log($"[FROST MPC] {d.Accused} did not reveal for the report by {d.Accuser}: {ex.Message}", "FrostMPCService.CoordinateShareDistribution"); }
                         if (ephemeral == null) return (d.Accuser, d.Accused, Good: false, Settled: false);
@@ -1720,6 +1733,10 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static bool IsSigningCommitment(string? json)
         {
             if (string.IsNullOrEmpty(json) || json.Length > VerifiedXCore.Bitcoin.FROST.Models.SigningSession.MaxCommitmentChars) return false;
+            // A commitment is sent on to every signer as a text inside the commitment set, and a signer takes a set no
+            // longer than its entries may be: one that grows past an entry's length when written there (it can be padded
+            // with characters that are escaped) is no commitment.
+            if (JsonConvert.ToString(json).Length > VerifiedXCore.Bitcoin.FROST.Models.SigningSession.MaxCommitmentChars) return false;
             try
             {
                 if (JToken.Parse(json) is not JObject o || o.Count != 3) return false;
@@ -1864,6 +1881,19 @@ namespace VerifiedXCore.Bitcoin.Services
                 var noncePayload = JsonConvert.SerializeObject(nonces);
                 var round2BodySignature = LocalLeaderSignature(leaderAddress, FrostDkgLeaderAuth.SigningRound2Message(sessionId, noncePayload));
                 var postSuccessCount = 0;
+                // One window for the whole round, shortened once half of the signers have given their shares.
+                var began = System.Diagnostics.Stopwatch.StartNew();
+                using var round2 = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                round2.CancelAfter(SigningRound2Window);
+                var half = (validators.Count + 1) / 2;
+                var graceRuns = false;
+                void ShareTaken() // called holding the lock on shares
+                {
+                    if (graceRuns || shares.Count < half || shares.Count >= validators.Count) return;
+                    graceRuns = true;
+                    if (SigningRound2Window - began.Elapsed <= SigningRound2Grace) return; // the window ends sooner
+                    try { round2.CancelAfter(SigningRound2Grace); } catch (ObjectDisposedException) { }
+                }
                 var postTasks = validators.Select(async validator =>
                 {
                     try
@@ -1874,7 +1904,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         AddLeaderAuthHeaders(round2Req, leaderAddress, startTimestamp, startSignature);
                         // A watched vault's session takes Round 2 on the leader's signature over the nonce set (round 18).
                         if (round2BodySignature != null) round2Req.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.SigningContentHeader, round2BodySignature);
-                        using var postDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                        using var postDeadline = CancellationTokenSource.CreateLinkedTokenSource(round2.Token);
                         postDeadline.CancelAfter(SigningPeerDeadline);
                         var response = await _httpClient.SendAsync(round2Req, postDeadline.Token);
                         
@@ -1901,6 +1931,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                             if (!shares.ContainsKey(validator.ValidatorAddress))
                                             {
                                                 shares[validator.ValidatorAddress] = share;
+                                                ShareTaken();
                                                 LogUtility.Log($"[FROST MPC] Extracted signature share from POST response for {validator.ValidatorAddress}",
                                                     "FrostMPCService.CollectSigningRound2Shares");
                                             }
@@ -1931,7 +1962,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         return false;
                     }
                 });
-                var postResults = await Task.WhenAll(postTasks);
+                // A holder whose answer to Round 2 does not arrive may have made its share all the same: the answers are
+                // waited for only until the first request for missing shares is due, and holders are then asked for their
+                // shares while their answers are still awaited, within the same window.
+                var posted = Task.WhenAll(postTasks);
+                await Task.WhenAny(posted, Task.Delay(2000));
 
                 LogUtility.Log($"[FROST MPC] Sign Round 2 broadcast: {postSuccessCount}/{validators.Count} accepted, {shares.Count} shares extracted from POST responses",
                     "FrostMPCService.CollectSigningRound2Shares");
@@ -1941,6 +1976,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     LogUtility.Log($"[FROST MPC] All {shares.Count} signature shares collected from POST responses — skipping GET polling",
                         "FrostMPCService.CollectSigningRound2Shares");
+                    await posted;
                     return shares;
                 }
 
@@ -1953,7 +1989,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 for (int attempt = 0; attempt < maxAttempts; attempt++)
                 {
-                    await Task.Delay(pollDelaysMs[attempt]);
+                    // When the round's window ends, the holders still without a share are not asked again.
+                    try { await Task.Delay(pollDelaysMs[attempt], round2.Token); }
+                    catch (OperationCanceledException) { break; }
 
                     // FIND-015 Fix: Collect signature shares using actual server response format
                     // Server GET /frost/sign/share/{sessionId} returns {Success, SessionId, Shares: {addr:data}, ...}
@@ -1967,7 +2005,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/sign/share/{sessionId}";
                             using var shareReq = new HttpRequestMessage(HttpMethod.Get, url);
                             AddLeaderAuthHeaders(shareReq, leaderAddress, startTimestamp, startSignature);
-                            using var pollDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                            using var pollDeadline = CancellationTokenSource.CreateLinkedTokenSource(round2.Token);
                             pollDeadline.CancelAfter(SharePollDeadline);
                             var response = await _httpClient.SendAsync(shareReq, pollDeadline.Token);
                             
@@ -1985,7 +2023,10 @@ namespace VerifiedXCore.Bitcoin.Services
                                         // Its own share only, as for the commitments.
                                         var data = sharesObj[validator.ValidatorAddress]?.Value<string>();
                                         if (IsSignatureShare(data) && !shares.ContainsKey(validator.ValidatorAddress))
+                                        {
                                             shares[validator.ValidatorAddress] = data;
+                                            ShareTaken();
+                                        }
                                     }
                                 }
                             }
@@ -2005,6 +2046,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         break;
                 }
 
+                // The round is over: an answer still awaited is given up.
+                round2.Cancel();
+                await posted;
+                // The run's own deadline is not this round's: when it passes, nobody is judged by what had come so far.
+                cancel.ThrowIfCancellationRequested();
                 LogUtility.Log($"[FROST MPC] Final signature share collection: {shares.Count}/{validators.Count}", "FrostMPCService.CollectSigningRound2Shares");
                 // None at all is an answer too: every holder in the set withheld its share, and is named for it (null was
                 // read as nothing to judge, and nobody was named).

@@ -179,17 +179,33 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static TimeSpan RpcTimeout = TimeSpan.FromSeconds(20);
 
-        private static Web3 Client(string url)
+        /// <summary>
+        /// The longest answer read from a provider. What the node asks for is short: a block with its transactions'
+        /// hashes, a receipt, a contract's code or state, and the bridge contract's own events over a range of blocks
+        /// the burn watch narrows when a read fails. The RPC library set no limit, so a provider could answer any call
+        /// with as much as it could send within <see cref="RpcTimeout"/>, and all of it was held and turned into
+        /// objects. A longer answer now fails its call, as an answer that does not come does.
+        /// </summary>
+        internal static long MaxAnswerBytes = 4L * 1024 * 1024;
+
+        /// <summary>
+        /// The longest answer read when the burn watch has narrowed its read to one block: the bridge contract's events
+        /// in one block are as long as the block's gas pays for, and the watch must read them to pass the block. This is
+        /// room for a block of nothing else several times today's. The watch reads one block at a time only once the
+        /// providers it needs could not read more, which one provider cannot bring about alone.
+        /// </summary>
+        internal static long MaxOneBlockAnswerBytes = 64L * 1024 * 1024;
+
+        /// <summary>The JSON-RPC client for one provider: its answers are buffered whole, up to <see cref="MaxAnswerBytes"/>.</summary>
+        private static Nethereum.JsonRpc.Client.RpcClient Rpc(string url, long? maxAnswerBytes = null)
         {
             Nethereum.JsonRpc.Client.ClientBase.ConnectionTimeout = RpcTimeout;
-            return new Web3(url);
+            return new Nethereum.JsonRpc.Client.RpcClient(new Uri(url), VerifiedXCore.Utilities.NodeHttp.NewBaseProviderClient(maxAnswerBytes ?? MaxAnswerBytes));
         }
 
-        private static Web3 Client(Account account, string url)
-        {
-            Nethereum.JsonRpc.Client.ClientBase.ConnectionTimeout = RpcTimeout;
-            return new Web3(account, url);
-        }
+        private static Web3 Client(string url) => new Web3(Rpc(url));
+
+        private static Web3 Client(Account account, string url) => new Web3(account, Rpc(url));
 
         // ── The chain id ─────────────────────────────────────────────────────────────────
 
@@ -382,14 +398,15 @@ namespace VerifiedXCore.Bitcoin.Services
         /// asked of each of <paramref name="providers"/> for itself, at once. Nothing is thrown: each provider's
         /// answer, or why it has none, is returned.
         /// </summary>
-        public static async Task<IReadOnlyList<BaseProviderRead<T>>> AuthorizingEachAsync<T>(IEnumerable<string> providers, Func<Web3, Task<T>> read) =>
+        /// <param name="maxAnswerBytes">The longest answer read for this read's calls, where it is not <see cref="MaxAnswerBytes"/>.</param>
+        public static async Task<IReadOnlyList<BaseProviderRead<T>>> AuthorizingEachAsync<T>(IEnumerable<string> providers, Func<Web3, Task<T>> read, long? maxAnswerBytes = null) =>
             await Task.WhenAll(providers.Select(async url =>
             {
                 try
                 {
                     var (check, reason) = await CheckChainAsync(url);
                     if (check != BaseProviderCheck.OnBase) return new BaseProviderRead<T>(url, false, default, true, reason);
-                    return new BaseProviderRead<T>(url, true, await read(Client(url)), false, "");
+                    return new BaseProviderRead<T>(url, true, await read(maxAnswerBytes == null ? Client(url) : new Web3(Rpc(url, maxAnswerBytes))), false, "");
                 }
                 catch (BaseProviderException ex) { return new BaseProviderRead<T>(url, false, default, true, ex.Message); }
                 catch (Exception ex) { return new BaseProviderRead<T>(url, false, default, false, ex.Message); }
