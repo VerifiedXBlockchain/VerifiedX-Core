@@ -751,6 +751,9 @@ namespace VerifiedXCore
             // Caster attestation loop kept for backwards compatibility — but user nodes now handle minting directly via UserBridgeMintService.
             _ = Task.Run(Bitcoin.Services.BaseBridgeAttestationService.ProcessPendingAttestationsLoop);
 
+            // VBTCb: a holder's node takes up again its own locks whose mint on Base stopped short (failed, or sent and not followed).
+            _ = Task.Run(Bitcoin.Services.UserBridgeMintService.RecheckLoop);
+
             // vBTC.b: contract validators keep the Base contract's validator set in step with VFX (from BaseBridgeV4Height)
             _ = Task.Run(Bitcoin.Services.BaseValidatorSyncService.ValidatorSyncLoop);
 
