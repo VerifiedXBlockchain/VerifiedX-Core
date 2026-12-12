@@ -124,6 +124,8 @@ namespace VerifiedXCore.Utilities
                     var height = ReadUInt32(b, pos + 12);
                     if (width == 0 || height == 0 || width > MaxSide || height > MaxSide)
                         return false;
+                    if (!IsPngHeader(b[pos + 16], b[pos + 17], b[pos + 18], b[pos + 19], b[pos + 20]))
+                        return false;
                     first = false;
                 }
                 else if (IsType(type, "IHDR"))
@@ -207,6 +209,20 @@ namespace VerifiedXCore.Utilities
                     }
                 }
             }
+        }
+
+        // The IHDR fields after the size: a bit depth its colour type allows, compression and filter method 0, and interlace
+        // method 0 or 1 (the only values the PNG specification defines).
+        private static bool IsPngHeader(byte bitDepth, byte colourType, byte compression, byte filter, byte interlace)
+        {
+            var depthAllowed = colourType switch
+            {
+                0 => bitDepth is 1 or 2 or 4 or 8 or 16,
+                3 => bitDepth is 1 or 2 or 4 or 8,
+                2 or 4 or 6 => bitDepth is 8 or 16,
+                _ => false,
+            };
+            return depthAllowed && compression == 0 && filter == 0 && interlace <= 1;
         }
 
         private static uint ReadUInt32(ReadOnlySpan<byte> b, int at) =>

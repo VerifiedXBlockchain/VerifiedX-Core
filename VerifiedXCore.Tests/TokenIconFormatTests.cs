@@ -180,6 +180,14 @@ namespace VerifiedXCore.Tests
             // A JPEG with other bytes and a second end marker after it, and a PNG whose image data is empty.
             await Refused(B64(jpeg.Concat(webp).Concat(new byte[] { 0xFF, 0xD9 }).ToArray()), "PNG or JPEG");
             await Refused(B64(WithEmptyImageData(png)), "PNG or JPEG");
+            // A PNG whose header names a compression, filter or interlace method, or a bit depth for its colour type, that
+            // PNG does not define (IHDR's fields after the size sit at bytes 24 to 28).
+            foreach (var (at, value) in new[] { (26, (byte)1), (27, (byte)1), (28, (byte)2), (24, (byte)3), (25, (byte)5) })
+            {
+                var broken = (byte[])png.Clone();
+                broken[at] = value;
+                await Refused(B64(broken), "PNG or JPEG");
+            }
             // A JPEG whose scan has no header fields, and one whose scan header is followed straight by its end marker.
             var sos = IndexOfScan(jpeg);
             await Refused(B64(jpeg.Take(sos).Concat(new byte[] { 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9 }).ToArray()), "PNG or JPEG");
