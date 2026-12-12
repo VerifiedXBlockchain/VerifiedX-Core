@@ -90,6 +90,14 @@ namespace VerifiedXCore.Bitcoin.Services
             && ((Globals.LastBlock?.Height ?? 0) - chainLock.LockBlockHeight < MintAttestationDepth
                 || VerifiedXCore.Services.Finality.BitcoinActRefusal(chainLock.LockBlockHeight) != null);
 
+        /// <summary>
+        /// The places the lines of a signature given are logged from, apart from the routes' other lines. A log keeps only
+        /// so many lines a minute from one place (LogFile.MaxLinesPerSourceAMinute), and anyone can have a request
+        /// refused: under one place, refusals used the minute up and the line of a signature given was not written.
+        /// </summary>
+        internal const string SignedMintLogSource = "BaseBridgeAttestationService.HandleMintAttestationRequest.Signed";
+        internal const string SignedRefundLogSource = "BaseBridgeAttestationService.HandleRefundAttestationRequestAsync.Signed";
+
         public static Task<(bool success, string? signatureHex, string? error)> HandleMintAttestationRequest(MintAttestationRequest request)
         {
             const string TAG = "BaseBridgeAttestationService.HandleMintAttestationRequest";
@@ -225,7 +233,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 var sigHex = typed ? ValidatorEthKeyService.SignDigestHex(hash, privBytes) : ValidatorEthKeyService.EthSignMessageHex(hash, privBytes);
                 
-                LogUtility.Log($"[BridgeAttest] SIGNED successfully. lockId={request.LockId}, sig={sigHex?.Substring(0, Math.Min(20, sigHex?.Length ?? 0))}..., signerBase={derivedBaseAddr}", TAG);
+                LogUtility.Log($"[BridgeAttest] SIGNED successfully. lockId={request.LockId}, sig={sigHex?.Substring(0, Math.Min(20, sigHex?.Length ?? 0))}..., signerBase={derivedBaseAddr}", SignedMintLogSource);
 
                 return Task.FromResult<(bool, string?, string?)>((true, sigHex, null));
             }
@@ -293,7 +301,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (privHex.Length % 2 != 0) privHex = "0" + privHex;
                 var digest = VbtcbTypedData.RefundDigest(refund.BaseBurner, refund.AmountSats, refund.RefundId, request.ChainId, BaseBridgeService.ContractAddress, request.MessageVersion);
                 var sigHex = ValidatorEthKeyService.SignDigestHex(digest, BoundedDecode.Hex(privHex, 33));
-                LogUtility.Log($"[BridgeAttest] Signed refund {refund.RefundId}: to={refund.BaseBurner}, amount={refund.AmountSats}", TAG);
+                LogUtility.Log($"[BridgeAttest] Signed refund {refund.RefundId}: to={refund.BaseBurner}, amount={refund.AmountSats}", SignedRefundLogSource);
                 return (true, sigHex, null);
             }
             catch (Exception ex)
