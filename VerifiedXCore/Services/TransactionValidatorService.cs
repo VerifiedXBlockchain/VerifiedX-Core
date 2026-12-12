@@ -348,6 +348,40 @@ namespace VerifiedXCore.Services
             if (blockHeight == null && !blockVerify && !blockDownloads)
                 LedgerIntegrityRules.SpellAsABlockCarriesIt(txRequest);
 
+            // The rules below look up chain state once for each contract, vault or lock the data names. Before any of
+            // them: a private or attestation transaction is within its own cap, and every other transaction is signed by
+            // its sender and names no more entries than its kind allows. Each is a check the transaction must pass
+            // further down (or first of all in its own validator) to be accepted, so only the order of refusals changes.
+            if (PrivateTransactionTypes.IsPrivateTransaction(txRequest.TransactionType))
+            {
+                if (txRequest.Data != null && txRequest.Data.Length > Globals.MaxPrivateTxDataSize)
+                    return (false, $"Private transaction Data exceeds MaxPrivateTxDataSize ({Globals.MaxPrivateTxDataSize}).");
+            }
+            else if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(txRequest.TransactionType))
+            {
+                // Measured as BtcAttestTxValidator.Verify measures it.
+                if (!VerifyTXSize(blockHeight == null ? AsCarriedInABlock(txRequest) : txRequest, VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.MaxReportTxBytes))
+                    return (false, $"This transaction is too large. Max size allowed is {VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.MaxReportTxBytes / 1024} kb.");
+            }
+            else
+            {
+                // Evidence at admission: the cheap structural checks first (size, form, kind, window, the signer's bond, the
+                // offence's record), before the sender's account and signature, and long before the check's own signature and
+                // membership reads below. Node-local: a block is judged as before, by SlashingEvidence.Check.
+                if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE && blockHeight == null && !blockVerify && !blockDownloads
+                    && SlashingEvidence.AdmissionRefusal(txRequest, (Globals.LastBlock?.Height ?? 0) + 1) is { Refusal: { } admissionRefusal } admissionVerdict)
+                {
+                    EvidenceAdmission.Note(admissionVerdict.ForGood);
+                    return (false, admissionRefusal);
+                }
+                if (!StandardHashMatches(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
+                    return (txResult, "This transactions hash is not equal to the original hash.");
+                if (SignatureError(txRequest) is { } senderSignatureError)
+                    return (txResult, senderSignatureError);
+                if (EntryLimitRefusal(txRequest, dataReaderHeight) is { } entryLimitRefusal)
+                    return (txResult, entryLimitRefusal);
+            }
+
             // NEW-10: contract UIDs are exact (creation format; references equal the stored record's UID).
             var contractUidError = LedgerIntegrityRules.ContractUids(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
             if (contractUidError != null)
@@ -470,16 +504,6 @@ namespace VerifiedXCore.Services
             // A cancellation on such a vault has passed its whole rule just above; the vote-based rules below are not its.
             var watchedCancel = txRequest.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_CANCEL
                 && VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.IsWatched(txRequest);
-
-            // Evidence at admission: the cheap structural checks first (size, form, kind, window, the signer's bond, the
-            // offence's record), before the sender's account and signature, and long before the check's own signature and
-            // membership reads below. Node-local: a block is judged as before, by SlashingEvidence.Check.
-            if (txRequest.TransactionType == TransactionType.VALIDATOR_EVIDENCE && blockHeight == null && !blockVerify && !blockDownloads
-                && SlashingEvidence.AdmissionRefusal(txRequest, (Globals.LastBlock?.Height ?? 0) + 1) is { Refusal: { } admissionRefusal } admissionVerdict)
-            {
-                EvidenceAdmission.Note(admissionVerdict.ForGood);
-                return (false, admissionRefusal);
-            }
 
             var accStTrei = StateData.GetAccountStateTrei();
             var from = StateData.GetSpecificAccountStateTrei(txRequest.FromAddress);
@@ -5076,6 +5100,36 @@ namespace VerifiedXCore.Services
             newTxnModZero.Build();
 
             return newTxnModZero.Hash.Equals(txRequest.Hash);
+        }
+
+        /// <summary>
+        /// Why a multi-contract vBTC withdrawal request or transfer names more inputs than its kind allows, or null: the
+        /// limits VerifyTX checks further down, read from the data as those checks read it, for the rules that look up
+        /// each input before them. Data it cannot read is left to the transaction's own rules.
+        /// </summary>
+        internal static string? EntryLimitRefusal(Transaction txRequest, long height)
+        {
+            if (txRequest.Data == null)
+                return null;
+            try
+            {
+                if (txRequest.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
+                {
+                    var jobj = ConsensusData.ParseObjectNoDates(txRequest.Data, height);
+                    if (jobj["Function"]?.ToObject<string>() == Bitcoin.Services.VBTCService.MultiWithdrawalFunction
+                        && jobj["Inputs"] is JArray inputs && inputs.Count > Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs)
+                        return $"Multi-contract vBTC withdrawal exceeds the maximum of {Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs} inputs.";
+                }
+                else if (txRequest.TransactionType == TransactionType.VBTC_V2_TRANSFER)
+                {
+                    var jobj = ConsensusData.ParseObject(txRequest.Data, height);
+                    if (jobj["Function"]?.ToObject<string>() == Bitcoin.Services.VBTCService.MultiTransferFunction && height >= Globals.V2TransferMultiHeight
+                        && jobj["Inputs"] is JArray inputs && inputs.Count > Bitcoin.Services.VBTCService.MaxMultiTransferInputs)
+                        return $"Multi-contract vBTC transfer exceeds the maximum of {Bitcoin.Services.VBTCService.MaxMultiTransferInputs} inputs.";
+                }
+            }
+            catch { }
+            return null;
         }
 
         /// <summary>The recipient rule: one of the base sentinels, or a whole address. Null when it passes.</summary>

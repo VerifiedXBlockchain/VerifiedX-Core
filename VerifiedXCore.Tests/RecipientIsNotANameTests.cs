@@ -95,7 +95,16 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = new Block { Height = Height - 1, Timestamp = TimeUtil.GetTime() };
             try
             {
-                var tx = To("averyveryverylongregisteredname1.vfx", type);
+                // Signed by its sender: VerifyTX judges the signature before the recipient.
+                var key = new PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                var tx = new Transaction
+                {
+                    Timestamp = TimeUtil.GetTime(), FromAddress = AccountData.GetHumanAddress(pub), ToAddress = "averyveryverylongregisteredname1.vfx",
+                    Amount = 0.0M, Fee = 0.00001M, Nonce = 0, TransactionType = type, Data = "{}",
+                };
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
                 var (blockOk, blockWhy) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, Height);
                 Assert.False(blockOk);
                 Assert.Equal(LedgerIntegrityRules.RecipientIsANameReason, blockWhy);
