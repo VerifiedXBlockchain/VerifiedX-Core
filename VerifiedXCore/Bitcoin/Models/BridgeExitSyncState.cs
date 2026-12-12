@@ -109,7 +109,11 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>The Bitcoin address of a Bitcoin exit, or the VFX address of a pool unlock.</summary>
         public string Destination { get; set; } = "";
 
-        /// <summary>Whether the burn's fields were kept, so it can be handed back without reading Base.</summary>
-        public bool CanBeRetaken => ExitType != null && Amount > 0 && Burner.Length > 0 && Destination.Length > 0;
+        /// <summary>
+        /// Whether the burn's fields were kept, so it can be handed back without reading Base. A Bitcoin exit may have burned
+        /// to a destination that is empty once trimmed (Globals.BridgeUnpayableBurnRefundHeight refunds it).
+        /// </summary>
+        public bool CanBeRetaken => ExitType != null && Amount > 0 && Burner.Length > 0
+            && (Destination.Length > 0 || ExitType == VerifiedXCore.Bitcoin.Services.BurnExitConsensusService.BurnExitType.BtcExit);
     }
 }
