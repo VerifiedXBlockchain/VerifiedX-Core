@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Models;
@@ -44,20 +45,27 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VaultWithdrawalState.Pinned, taker.State);
                 Assert.True(taker.Pins[0].DestinationSats < ownPayout / 2, $"the taker pays {taker.Pins[0].DestinationSats} against {ownPayout}");
 
+                var victimBefore = await Spendable(vault.Uid, _holder);
+                var takerBefore = await Spendable(vault.Uid, Minter);
                 await SignAndConfirm(taker.Pins[0]);
                 var victimAfter = WithdrawalRow(stuck, vault.Uid);
                 var takerAfter = WithdrawalRow(take, vault.Uid);
                 if (fromTheHeight)
                 {
-                    Assert.NotEqual(VaultWithdrawalState.Settled, victimAfter.State);           // refunded, not "paid" a sliver
+                    // Refunded in full, not "paid" a sliver: its transactions died with its coin.
+                    Assert.Equal(VaultWithdrawalState.Void, victimAfter.State);
+                    Assert.True(victimAfter.Pins.All(p => p.Dead));
                     Assert.Equal(VaultWithdrawalState.Settled, takerAfter.State);               // paid by its own transaction
                     Assert.Equal(taker.Pins[0].Txid, takerAfter.SettledTxid);
+                    Assert.Equal(victimBefore + 0.005M, await Spendable(vault.Uid, _holder));   // the whole amount back
+                    Assert.Equal(takerBefore, await Spendable(vault.Uid, Minter));              // the taker's stays spent
                 }
                 else
                 {
                     Assert.Equal(VaultWithdrawalState.Settled, victimAfter.State);              // as before: settled by the taker's
                     Assert.Equal(taker.Pins[0].Txid, victimAfter.SettledTxid);
-                    Assert.NotEqual(VaultWithdrawalState.Settled, takerAfter.State);
+                    Assert.Equal(VaultWithdrawalState.Void, takerAfter.State);                  // and the taker refunded
+                    Assert.Equal(victimBefore, await Spendable(vault.Uid, _holder));
                 }
             }
             finally
@@ -85,7 +93,8 @@ namespace VerifiedXCore.Tests
                     DestinationScriptHex = dest, State = VaultWithdrawalState.Pinned,
                 };
                 part.Pins.Add(new VaultPin { Txid = new string('a', 64), DestinationSats = 27_000 });   // its own, raised as far as it goes
-                var outputs = new[] { new BtcTxOutput { ScriptHex = dest, Sats = 26_920 } };
+                // Above the part's own transaction's payout, below its share of the minimum: only the minimum refuses it.
+                var outputs = new[] { new BtcTxOutput { ScriptHex = dest, Sats = 27_500 } };
                 Globals.TakeoverPayoutBoundHeight = long.MaxValue;
                 Assert.NotNull(BtcWithdrawals.PaidOutput(part, outputs, 30_000, 100, null));              // as before
                 Globals.TakeoverPayoutBoundHeight = 1;
