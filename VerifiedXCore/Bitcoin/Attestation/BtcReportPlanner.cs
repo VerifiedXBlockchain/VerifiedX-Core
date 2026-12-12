@@ -49,7 +49,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// <item>Otherwise both of these, when they exist:
     ///   <list type="bullet">
     ///   <item>a backfill: an already-reported block holds something unrecorded for a vault (a deposit mined before
-    ///   the vault was created), lowest block first;</item>
+    ///   the vault was created), the one every signer picks for the turn of VFX blocks the tip is in;</item>
     ///   <item>the forward report: the first buried block above the events-through height that holds a vault event,
     ///   with the headers through that block plus the depth and no further; or, when a whole quiet range holds none
     ///   and is buried, the quiet report.</item>
@@ -63,33 +63,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
     public sealed class BtcReportPlanner
     {
         /// <summary>
-        /// How far below the events-through height a newly started validator looks for unrecorded events. Within the
-        /// blocks a node keeps and a pruned peer serves (288); a vault created while the validator runs is swept from its
-        /// own first watched block, however far the events-through height has moved since.
+        /// How far below the events-through height a newly started validator looks for unrecorded events, besides the
+        /// windows chain state names (<see cref="ReadWindows"/>): within the blocks a node keeps. A vault created while the
+        /// validator runs is swept from its own first watched block, however far the events-through height has moved since.
         /// </summary>
         public const int SweepBack = BtcAttestRules.QuietBlocks + 96;
 
-        /// <summary>The blocks a pruned peer serves: on a first run, a vault watched from within them is swept from its first watched block.</summary>
-        public const int ServedBlocks = 288;
-
         /// <summary>
-        /// On a first run (no saved position), a key recorded within this many VFX blocks is swept from its first watched
-        /// block, however far back that is (about four days). An owed backfill is a recent key's: a deposit sent before its
-        /// vault was created, or a payment to a key made on another branch (watched from when the key it replaced fell due:
-        /// further back than a pruned peer serves, and longer than a validator puts a re-key back for, SignedRequestCarry).
-        /// Sweeping every key's history instead would fetch every Bitcoin block since the checkpoint.
-        /// </summary>
-        public const int RecentKeyVfxBlocks = 30_000;
-
-        /// <summary>
-        /// How long the sweep stays on one block (not fetched yet, or its backfill offered and not reported) before it sets
-        /// the block aside and goes on: one backfill that cannot gather enough signatures held up every later one.
+        /// How long the sweep waits for a block this node has not fetched before it sets the block aside and goes on: a
+        /// block no source serves does not hold up the ones after it. Only this node's fetching is timed by it; which owed
+        /// backfill is offered is not (<see cref="TurnBlocks"/>).
         /// </summary>
         internal static TimeSpan StepOverAfter = TimeSpan.FromMinutes(10);
         /// <summary>Blocks set aside at most; with as many, the sweep waits on the block it is on.</summary>
         public const int MaxSetAside = 256;
-        /// <summary>The clock the sweep's waits are measured by. Replaceable for tests.</summary>
+        /// <summary>The clock the wait for a block not fetched is measured by. Replaceable for tests.</summary>
         internal Func<DateTime> Now = () => DateTime.UtcNow;
+
+        /// <summary>
+        /// VFX blocks in one turn of the owed backfills (about ten minutes). In each turn every signer offers the same one
+        /// of the blocks set aside (<see cref="TurnRank"/>), whatever its clock and whenever it found them; the next turn
+        /// may pick another, so one that cannot gather enough signatures does not hold up the rest.
+        /// </summary>
+        public const int TurnBlocks = 60;
 
         /// <summary>
         /// The buried blocks found to hold no vault event, each with what it was found empty against: its hash, the newest
@@ -109,16 +105,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The VFX block the stamps last seen were written by (height and hash): if it is no longer on the chain, the state was rebuilt.</summary>
         private long _anchorHeight = -1;
         private string? _anchorHash;
-        /// <summary>Blocks the sweep stepped over while their backfill was still owed or they were not fetched; tried again in turn once it is through.</summary>
+        /// <summary>Blocks the sweep went past while their backfill was still owed or they were not fetched; one is offered per turn.</summary>
         private readonly SortedSet<long> _setAside = new();
         private long _waitingAt = -1;
         private DateTime _waitingSince;
-        private int _revisit;
+        /// <summary>
+        /// Ranges at or above the sweep's position, ascending and apart, that the sweep goes past unread: no key's or coin's
+        /// window reaches into them (<see cref="ReadWindows"/>). Read once per run of the process and after a reset.
+        /// </summary>
+        private readonly List<(long From, long To)> _skip = new();
+        private bool _windowsRead;
+        /// <summary>
+        /// After the windows are read, the first look (the floor through the events-through height, blocks a node holds) is
+        /// gone through once ahead of the sweep, so a recent backfill is offered while older blocks are still being
+        /// fetched; -1 when done. The sweep goes through those blocks again when it gets there.
+        /// </summary>
+        private long _firstLookFrom = -1;
 
         /// <summary>
         /// Where the backfill sweep's position is kept between runs of the process (a file of this node's own, not chain
-        /// state); null keeps it in memory only. A sweep still owed when the process stops is otherwise forgotten: a new
-        /// process looks back a fixed distance, and a vault watched from further back was never swept again.
+        /// state); null keeps it in memory only. It is a shortcut, never the only record of what is owed: without it a new
+        /// process sweeps every window chain state names (<see cref="ReadWindows"/>) from the first, which is slower.
         /// </summary>
         private readonly Func<string?>? _positionFile;
         private bool _positionRead;
@@ -189,12 +196,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             catch (Exception ex)
             {
-                PositionProblem = $"the backfill sweep's position cannot be saved ({ex.Message}); a restart now may not offer a backfill still owed";
-                // Said, at most once an hour: while it lasts, a restart looks back the fixed distance only.
+                PositionProblem = $"the backfill sweep's position cannot be saved ({ex.Message}); a restart now sweeps every window chain state names again, from the first";
+                // Said, at most once an hour: while it lasts, a restart sweeps from the first window again.
                 if (DateTime.UtcNow - _positionFailureLogged < TimeSpan.FromHours(1)) return;
                 _positionFailureLogged = DateTime.UtcNow;
                 PositionFailuresLogged++;
-                VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The report planner's backfill sweep position could not be saved: {ex.Message}. Until it can, a backfill still owed may not be offered again after a restart.", "BtcReportPlanner.WritePosition()");
+                VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The report planner's backfill sweep position could not be saved: {ex.Message}. Until it can, a restart sweeps every window chain state names again, which takes longer.", "BtcReportPlanner.WritePosition()");
             }
         }
 
@@ -209,6 +216,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _sweepReported = -1;
             _anchorHeight = -1;
             _anchorHash = null;
+            _skip.Clear();
+            _windowsRead = false;
+            _firstLookFrom = -1;
         }
 
         /// <summary>
@@ -406,47 +416,40 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// Looks through reported blocks for events no report recorded. Only where something can have appeared: from a
-        /// newly registered vault's first watched block, or from the block of a coin a backfill has just added (its
-        /// spend may sit in a later reported block). A block that is no longer held is queued and the sweep goes on
-        /// from it next time; it never holds up the forward report.
+        /// Looks through reported blocks for events no report recorded. Only where something can have appeared: within a
+        /// key's or a coin's window (<see cref="ReadWindows"/>), from a newly registered vault's first watched block, or from
+        /// the block of a coin a backfill has just added (its spend may sit in a later reported block). A block found to owe
+        /// a backfill is set aside and the sweep goes on; one of the blocks set aside is offered per turn (<see cref="TurnRank"/>).
+        /// A block that is not held is queued; it never holds up the forward report.
         /// </summary>
         private void PlanBackfill(BtcPlan plan, IBtcChainView view, AttestationMetaRow meta, long epoch, long tipHeight, long scripts, long coins, long reported, LiteDatabase db)
         {
             var floor = Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - SweepBack);
-            if (_sweepFrom < 0)
+            var firstLook = _sweepFrom < 0;
+            if (!_windowsRead)
             {
-                // First run of this process (or after a reset): what was swept before is not known. A vault created shortly
-                // before may still be owed a backfill below the floor (one quiet report moves the events-through height 144
-                // at once); started at the floor alone, a third of the signers restarting lost it for good (fifth review,
-                // round 14). Vaults watched from within the blocks still served are swept from their first watched block.
-                _sweepFrom = floor;
-                var reach = Math.Max(meta.CheckpointHeight + 1, meta.EventsThroughHeight - ServedBlocks + 1);
-                foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.WatchFromBitcoinHeight >= reach && x.WatchFromBitcoinHeight < floor))
-                    _sweepFrom = Math.Min(_sweepFrom, row.WatchFromBitcoinHeight);
-                // And a key recorded lately from its first watched block, however far back: a start with no saved position
-                // (the first on a build that keeps one, a new data folder, a save that failed) is where a backfill owed to it
-                // was otherwise lost.
-                var since = tipHeight - RecentKeyVfxBlocks;
-                foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.CreatedAtVfxHeight > since && x.WatchFromBitcoinHeight < floor))
-                    _sweepFrom = Math.Min(_sweepFrom, Math.Max(row.WatchFromBitcoinHeight, meta.CheckpointHeight + 1));
+                // First pass of this process, or after the state went back: what to sweep is read from chain state. A saved
+                // position the state still fits says only that the blocks below it were found clean.
+                _windowsRead = true;
+                ReadWindows(meta, floor, db);
             }
-            else
+            if (!firstLook)
             {
                 // Only a key row made since the last look (a new vault, a re-key's new key): a health check or a re-key also
                 // writes old rows again, and each sent every validator's sweep back to that vault's creation (round 13).
                 if (scripts > _sweepScripts)
                     foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.LastModifiedHeight > _sweepScripts))
                         if (row.CreatedAtVfxHeight > _sweepScripts)
-                            _sweepFrom = Math.Min(_sweepFrom, Math.Max(row.WatchFromBitcoinHeight, meta.CheckpointHeight + 1));
+                            SweepAgainFrom(Math.Max(row.WatchFromBitcoinHeight, meta.CheckpointHeight + 1));
                 // Only when a report was applied since the last look: nothing else adds a coin, and a coin a withdrawal let
                 // go of is unspent again without any block holding something new for it. A coin credited in a block the
-                // sweep set aside is looked for from that block, below the floor too: the blocks after it were swept
-                // before the coin was recorded, so a spend of it there was not seen.
+                // sweep set aside, or in one it has not reached yet, is looked for from that block, below the floor too:
+                // the blocks after it were swept, or are skipped, as of before the coin was recorded, so a spend of it
+                // there was not seen.
                 if (coins > _sweepCoins && reported > _sweepReported)
                     foreach (var row in db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Find(x => x.LastModifiedHeight > _sweepCoins))
                         if (row.Status == VaultCoinStatus.Unspent && row.CreatedInHeight < meta.EventsThroughHeight)
-                            _sweepFrom = Math.Min(_sweepFrom, _setAside.Contains(row.CreatedInHeight)
+                            SweepAgainFrom(_setAside.Contains(row.CreatedInHeight) || row.CreatedInHeight >= _sweepFrom
                                 ? Math.Max(row.CreatedInHeight, meta.CheckpointHeight + 1)
                                 : Math.Max(row.CreatedInHeight, floor));
             }
@@ -457,49 +460,162 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // a new vault's watched blocks below it were skipped once the events-through height moved on (a quiet report
             // moves it 144 at once), and a deposit there was never credited (fourth review, round 12).
 
+            while (_firstLookFrom >= 0 && _firstLookFrom <= meta.EventsThroughHeight && _setAside.Count < MaxSetAside)
+            {
+                var recent = view.BlockAt(_firstLookFrom);
+                if (recent == null) break; // queued: looked at next time, and by the sweep in any case
+                if (Owed(recent, _firstLookFrom, epoch, db) != null) _setAside.Add(_firstLookFrom);
+                _firstLookFrom++;
+            }
+
             while (_sweepFrom <= meta.EventsThroughHeight)
             {
-                var block = view.BlockAt(_sweepFrom);
-                var owed = block == null ? null : Owed(block, _sweepFrom, epoch, db);
-                if (block != null && owed == null)
+                if (_skip.Count > 0 && _skip[0].From <= _sweepFrom)
                 {
-                    _sweepFrom++;
+                    _sweepFrom = Math.Max(_sweepFrom, _skip[0].To + 1);
+                    _skip.RemoveAt(0);
                     continue;
                 }
-                // Waiting on this block: it is not fetched yet, or its backfill is offered and not reported yet. Past
-                // StepOverAfter it is set aside and the sweep goes on, so a backfill that cannot gather enough signatures
-                // (or a block no peer serves) does not hold up the ones after it.
-                if (StillWaiting(_sweepFrom) || _setAside.Count >= MaxSetAside)
+                var block = view.BlockAt(_sweepFrom);
+                if (block == null)
                 {
-                    if (owed != null) plan.With(BtcPlannedReport.Backfill, owed);
-                    return;
+                    // Not fetched yet: waited for, then set aside past StepOverAfter, so a block no peer serves does not
+                    // hold up the ones after it.
+                    if (StillWaiting(_sweepFrom) || _setAside.Count >= MaxSetAside) break;
+                    _setAside.Add(_sweepFrom);
                 }
-                _setAside.Add(_sweepFrom);
+                else if (Owed(block, _sweepFrom, epoch, db) != null)
+                {
+                    // Owed: set aside and offered in its turns, not waited on, so one backfill that cannot gather enough
+                    // signatures does not hold up the ones after it.
+                    if (_setAside.Count >= MaxSetAside) break;
+                    _setAside.Add(_sweepFrom);
+                }
                 _sweepFrom++;
             }
 
-            // Through: the blocks set aside are tried again, in turn, each for StepOverAfter at a time.
+            // The backfill of this turn: the same on every signer that set aside the same blocks, whatever its clock. One
+            // swept by now (reported, or found clean once fetched) or above the events-through height after a rewind is let
+            // go, and the turn's next one taken.
+            var turn = tipHeight / TurnBlocks;
             while (_setAside.Count > 0)
             {
-                var height = _setAside.ElementAt(_revisit % _setAside.Count);
-                var block = height > meta.EventsThroughHeight ? null : view.BlockAt(height);
-                var owed = block == null ? null : Owed(block, height, epoch, db);
-                if (height > meta.EventsThroughHeight || (block != null && owed == null))
+                var height = _setAside.OrderBy(h => TurnRank(turn, h), StringComparer.Ordinal).First();
+                if (height > meta.EventsThroughHeight)
                 {
-                    _setAside.Remove(height);           // swept by now, or above the events-through height after a rewind
+                    _setAside.Remove(height);
                     continue;
                 }
-                if (StillWaiting(height))
+                var block = view.BlockAt(height);
+                if (block == null) return; // queued: offered once it is fetched
+                var owed = Owed(block, height, epoch, db);
+                if (owed == null)
                 {
-                    if (owed != null) plan.With(BtcPlannedReport.Backfill, owed);
-                    return;
+                    _setAside.Remove(height);
+                    continue;
                 }
-                _revisit++;
-                if (_revisit % _setAside.Count == 0) return; // each had its turn this round
+                plan.With(BtcPlannedReport.Backfill, owed);
+                return;
             }
         }
 
-        /// <summary>The first backfill owed in a reported block; null when the block holds nothing unrecorded.</summary>
+        /// <summary>
+        /// Where a backfill can be owed, read from chain state alone, for a sweep that does not know what was swept before
+        /// (a first run with no usable saved position, or after the state went back). The blocks between the windows are
+        /// put in <see cref="_skip"/>; the sweep starts at the lowest window, or keeps a saved position above it.
+        /// <list type="bullet">
+        /// <item>A key: from its first watched block through the attested tip at the last VFX block a report signed before
+        /// the key was recorded can be applied in. Every block above that was reported with the key watched. (The attested
+        /// tip then is at or above the events-through height then: a header replacement keeps the stamps at and below the
+        /// height it shares, and blocks above a rewind are reported forward again.)</item>
+        /// <item>A coin not spent: from its block through the attested tip at the last VFX block a report signed before it
+        /// was credited can be applied in (counted from its last write for a coin credited before that was recorded, which
+        /// is later). A spend above that was seen by a forward report.</item>
+        /// <item>The first look: from <paramref name="floor"/> through the events-through height.</item>
+        /// </list>
+        /// A key or coin recorded later re-opens the sweep from its start (<see cref="SweepAgainFrom"/>).
+        /// </summary>
+        private void ReadWindows(AttestationMetaRow meta, long floor, LiteDatabase db)
+        {
+            _skip.Clear();
+            var through = meta.EventsThroughHeight;
+            var lowest = _sweepFrom < 0 ? meta.CheckpointHeight + 1 : _sweepFrom;
+
+            // The attested tip at a VFX height: the highest header stamped at or before it.
+            var stamps = db.GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers).FindAll()
+                .Select(h => (At: h.AttestedAtVfxHeight, h.Height)).OrderBy(s => s.At).ToList();
+            var highest = new long[stamps.Count];
+            for (var i = 0; i < stamps.Count; i++) highest[i] = Math.Max(i == 0 ? meta.CheckpointHeight : highest[i - 1], stamps[i].Height);
+            long AttestedTipAt(long vfxHeight)
+            {
+                int lo = 0, hi = stamps.Count - 1, found = -1;
+                while (lo <= hi)
+                {
+                    var mid = (lo + hi) / 2;
+                    if (stamps[mid].At <= vfxHeight) { found = mid; lo = mid + 1; }
+                    else hi = mid - 1;
+                }
+                return found < 0 ? meta.CheckpointHeight : highest[found];
+            }
+
+            // A report signed before a key or coin was recorded is good for its epoch and the next (CheckSignatures), and
+            // one signed on a short-lived branch that lacked it for one epoch more: until then a report applied may still
+            // leave it out.
+            static long LastApplyOfAnEarlierReport(long vfxHeight) =>
+                Globals.BitcoinAttestationRecordHeight + (Math.Max(BtcAttestRules.EpochOf(vfxHeight), 0) + 3) * BtcAttestRules.EpochBlocks - 1;
+
+            var windows = new List<(long From, long To)> { (floor, through) };
+            foreach (var row in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll())
+                windows.Add((row.WatchFromBitcoinHeight, AttestedTipAt(LastApplyOfAnEarlierReport(row.CreatedAtVfxHeight))));
+            foreach (var row in db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll().Where(x => x.Status != VaultCoinStatus.Spent && x.Status != VaultCoinStatus.Orphaned))
+                windows.Add((row.CreatedInHeight, AttestedTipAt(LastApplyOfAnEarlierReport(row.CreditedAtVfxHeight > 0 ? row.CreditedAtVfxHeight : row.LastModifiedHeight))));
+
+            var merged = new List<(long From, long To)>();
+            foreach (var (from, to) in windows
+                .Select(w => (From: Math.Max(w.From, lowest), To: Math.Min(w.To, through)))
+                .Where(w => w.From <= w.To).OrderBy(w => w.From))
+            {
+                if (merged.Count > 0 && from <= merged[^1].To + 1) merged[^1] = (merged[^1].From, Math.Max(merged[^1].To, to));
+                else merged.Add((from, to));
+            }
+            _firstLookFrom = Math.Max(floor, lowest);
+            if (merged.Count == 0)
+            {
+                if (_sweepFrom < 0) _sweepFrom = floor;
+                return;
+            }
+            if (_sweepFrom < 0) _sweepFrom = merged[0].From;
+            else if (_sweepFrom < merged[0].From) _skip.Add((_sweepFrom, merged[0].From - 1));
+            for (var i = 1; i < merged.Count; i++) _skip.Add((merged[i - 1].To + 1, merged[i].From - 1));
+            if (merged[^1].To < through) _skip.Add((merged[^1].To + 1, through));
+        }
+
+        /// <summary>Something new may be owed from <paramref name="from"/> through the events-through height: swept from there, nothing above it skipped.</summary>
+        private void SweepAgainFrom(long from)
+        {
+            _sweepFrom = Math.Min(_sweepFrom, from);
+            for (var i = _skip.Count - 1; i >= 0 && _skip[i].To >= from; i--)
+            {
+                if (_skip[i].From < from) _skip[i] = (_skip[i].From, from - 1);
+                else _skip.RemoveAt(i);
+            }
+        }
+
+        /// <summary>
+        /// The order of the blocks set aside in a turn: the lowest is offered. A hash of the turn and the block, so each block
+        /// set aside comes first in its share of turns, and signers whose lists differ by a block (one not swept yet, or one
+        /// reported that a signer has not looked at again) still offer the same backfill unless that block is the turn's.
+        /// Within a block, the vault with the lowest UID (<see cref="Owed"/>).
+        /// </summary>
+        internal static string TurnRank(long turn, long height)
+        {
+            var bytes = new byte[16];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(bytes, turn);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(bytes.AsSpan(8), height);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        }
+
+        /// <summary>The first backfill owed in a reported block, for the vault with the lowest UID; null when the block holds nothing unrecorded.</summary>
         private static BtcReport? Owed(NBitcoin.Block block, long height, long epoch, LiteDatabase db)
         {
             foreach (var vault in BtcBlockScanner.VaultsWithUnrecordedEvents(block, height, db))
@@ -508,7 +624,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return null;
         }
 
-        /// <summary>Whether the sweep has waited on <paramref name="height"/> for less than <see cref="StepOverAfter"/> (it starts waiting now if it was on another).</summary>
+        /// <summary>Whether the sweep has waited for <paramref name="height"/> to be fetched for less than <see cref="StepOverAfter"/> (it starts waiting now if it was on another).</summary>
         private bool StillWaiting(long height)
         {
             if (_waitingAt != height)

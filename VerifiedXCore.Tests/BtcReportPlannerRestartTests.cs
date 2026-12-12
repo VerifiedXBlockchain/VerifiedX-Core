@@ -36,13 +36,15 @@ namespace VerifiedXCore.Tests
         {
             private readonly Btc _chain;
             public readonly List<long> Read = new();
+            /// <summary>Blocks this node has not managed to fetch.</summary>
+            public readonly HashSet<long> Withheld = new();
             public View(Btc chain) { _chain = chain; }
             public long TipHeight => _chain.Tip;
             public BtcHeader? HeaderAt(long height) => height >= Checkpoint - 11 && height <= TipHeight ? _chain.Header(height) : null;
             public BtcBlock? BlockAt(long height)
             {
                 Read.Add(height);
-                return height >= Checkpoint - 11 && height <= TipHeight ? _chain.Block(height) : null;
+                return height >= Checkpoint - 11 && height <= TipHeight && !Withheld.Contains(height) ? _chain.Block(height) : null;
             }
         }
 
@@ -111,11 +113,11 @@ namespace VerifiedXCore.Tests
             // The backfill is not mined (too few signers offer it) while three quiet days are: the vault's watched
             // blocks are now further below the events-through height than a new process looks back on its own.
             await MineOnlyTheQuietReports(firstRun, view, days: 3);
-            Assert.True(depositsAt < Meta.EventsThroughHeight - BtcReportPlanner.ServedBlocks);
+            Assert.True(depositsAt < Meta.EventsThroughHeight - 288); // further back than a pruned peer serves
             Assert.Contains(firstRun.Plan(view, Tip).Reports, r => r.Kind == BtcPlannedReport.Backfill);
 
             // A process with no saved position (the first on a build that keeps one, a new data folder) finds it too: the
-            // vault's key is recent, so it is swept from its first watched block.
+            // vault's key's window is read from chain state and swept.
             Assert.Contains(new BtcReportPlanner().Plan(view, Tip).Reports, r => r.Kind == BtcPlannedReport.Backfill);
 
             // The validator restarts: it offers the backfill again, and the deposits are credited.
@@ -139,7 +141,7 @@ namespace VerifiedXCore.Tests
             // The process is down. A vault is created, owed a backfill, and three quiet days are mined by the others.
             var b = await CreateVault(Tip + 1, bAddress);
             await MineOnlyTheQuietReports(new BtcReportPlanner(), view, days: 3);
-            Assert.True(depositsAt < Meta.EventsThroughHeight - BtcReportPlanner.ServedBlocks);
+            Assert.True(depositsAt < Meta.EventsThroughHeight - 288); // further back than a pruned peer serves
 
             Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(NewProcess(), view));
             Assert.Equal(5_000, BtcAttestStore.Total(b.Uid).HeldSats);
@@ -212,47 +214,269 @@ namespace VerifiedXCore.Tests
             Assert.EndsWith(" -", File.ReadAllText(file)); // nothing set aside
         }
 
-        [Fact]
-        public async Task ABackfillThatGathersTooFewSignatures_IsSetAside_SoLaterOnesAreOffered_AndComesBackAfter()
+        /// <summary>
+        /// Two vaults, B and C, are created after payments to their addresses were reported in two blocks: each is owed
+        /// a backfill. Returns them.
+        /// </summary>
+        private async Task<((string Uid, string Address, Script Script) B, (string Uid, string Address, Script Script) C)> TwoVaultsOwedBackfills(BtcReportPlanner planner, View view)
         {
-            await Start();
-            var view = new View(_btc);
-            var now = DateTime.UtcNow;
-            var planner = NewProcess();
-            planner.Now = () => now;
-            // Two vaults, B and C, are created after payments to their addresses were reported in two blocks.
             var a = await CreateVault(Tip + 1);
             var (bAddress, cAddress) = (NewTaprootAddress(), NewTaprootAddress());
-            var bAt = _btc.Mine(Pay(a.Script, 1_000), Pay(ScriptOf(bAddress), 11_000), Pay(ScriptOf(bAddress), 22_000));
+            _btc.Mine(Pay(a.Script, 1_000), Pay(ScriptOf(bAddress), 11_000), Pay(ScriptOf(bAddress), 22_000));
             var cAt = _btc.Mine(Pay(a.Script, 1_000), Pay(ScriptOf(cAddress), 33_000));
             _btc.MineEmpty(BtcAttestRules.Depth);
             await Drive(planner, view);
             var b = await CreateVault(Tip + 1, bAddress);
             var c = await CreateVault(Tip + 1, cAddress);
             Assert.True(cAt <= Meta.EventsThroughHeight);
-            BtcReport? Offered(BtcReportPlanner p) => p.Plan(view, Tip).Reports.FirstOrDefault(r => r.Kind == BtcPlannedReport.Backfill)?.Report;
+            return (b, c);
+        }
 
-            // B's backfill is offered and never mined (too few signers offer it): C's waits behind it, for a while.
-            Assert.Equal(b.Uid, Offered(planner)!.Scope);
-            now += BtcReportPlanner.StepOverAfter - TimeSpan.FromSeconds(1);
-            Assert.Equal(b.Uid, Offered(planner)!.Scope);
+        private BtcReport? Offered(BtcReportPlanner planner, View view) =>
+            planner.Plan(view, Tip).Reports.FirstOrDefault(r => r.Kind == BtcPlannedReport.Backfill)?.Report;
 
-            // Then B's block is set aside and C's backfill is offered, and mined.
-            now += TimeSpan.FromSeconds(2);
-            var forC = Offered(planner)!;
-            Assert.Equal(c.Uid, forC.Scope);
-            await Apply(Tip + 1, Signed(forC));
-            Assert.Equal(33_000, BtcAttestStore.Total(c.Uid).HeldSats);
+        /// <summary>The chain moves to the first block of the next turn of owed backfills.</summary>
+        private Task NextTurn() => AdvanceTo((Tip / BtcReportPlanner.TurnBlocks + 1) * BtcReportPlanner.TurnBlocks);
 
-            // Through the rest, B's is offered again; a restart keeps it set aside.
-            Assert.Equal(b.Uid, Offered(planner)!.Scope);
+        [Fact]
+        public async Task OwedBackfills_AreOfferedInTurnsOfVfxBlocks_SoOneThatGathersTooFewSignaturesHoldsUpNoOther()
+        {
+            await Start();
+            var view = new View(_btc);
+            var now = DateTime.UtcNow;
+            var planner = NewProcess();
+            planner.Now = () => now;
+            var (b, c) = await TwoVaultsOwedBackfills(planner, view);
+
+            // One of the two is offered for the whole turn, however long the turn takes by this node's clock.
+            var first = Offered(planner, view)!.Scope;
+            Assert.Contains(first, new[] { b.Uid, c.Uid });
+            now += TimeSpan.FromHours(1);
+            Assert.Equal(first, Offered(planner, view)!.Scope);
+
+            // It is never mined (too few signers offer it): in a later turn of VFX blocks the other one is offered, and mined.
+            var other = first == b.Uid ? c : b;
+            BtcReport? forOther = null;
+            for (var turn = 0; turn < 30 && forOther == null; turn++)
+            {
+                await NextTurn();
+                var offered = Offered(planner, view)!;
+                if (offered.Scope == other.Uid) forOther = offered;
+            }
+            Assert.NotNull(forOther);
+            await Apply(Tip + 1, Signed(forOther!));
+            Assert.Equal(33_000, BtcAttestStore.Total(other.Uid).HeldSats);
+
+            // The first is offered again; a restart keeps it set aside.
+            Assert.Equal(first, Offered(planner, view)!.Scope);
             var restarted = NewProcess();
             restarted.Now = () => now;
-            var forB = Offered(restarted)!;
-            Assert.Equal(b.Uid, forB.Scope);
-            await Apply(Tip + 1, Signed(forB));
+            var forFirst = Offered(restarted, view)!;
+            Assert.Equal(first, forFirst.Scope);
+            await Apply(Tip + 1, Signed(forFirst));
+            Assert.Equal(33_000, BtcAttestStore.Total(first).HeldSats);
+            Assert.Null(Offered(restarted, view));
+        }
+
+        [Fact]
+        public async Task TwoSignersWithDifferentClocks_OfferTheSameBackfill_AtTheSameVfxHeight()
+        {
+            await Start();
+            var view = new View(_btc);
+            var (b, c) = await TwoVaultsOwedBackfills(new BtcReportPlanner(), view);
+
+            // Signer 1 found the owed blocks a while ago by its clock; signer 2 starts now. Neither knows when the other did.
+            var now = DateTime.UtcNow;
+            var signer1 = new BtcReportPlanner { Now = () => now };
+            var signer2 = new BtcReportPlanner { Now = () => now + BtcReportPlanner.StepOverAfter + TimeSpan.FromSeconds(1) };
+            Offered(signer1, view);
+            signer1.Now = () => now + BtcReportPlanner.StepOverAfter + TimeSpan.FromSeconds(1);
+
+            var seen = new HashSet<string>();
+            for (var turn = 0; turn < 12; turn++)
+            {
+                var one = Offered(signer1, view)!.Scope;
+                Assert.Equal(one, Offered(signer2, view)!.Scope);
+                seen.Add(one);
+                await NextTurn();
+            }
+            // And the turns give each its share: neither waits behind the other for good.
+            Assert.Equal(new[] { b.Uid, c.Uid }.OrderBy(u => u), seen.OrderBy(u => u));
+        }
+
+        /// <summary>
+        /// The VFX chain moves on further than a run of the validator could cover by how recently a key was made, and
+        /// quiet days move the events-through height far above the vault's watched blocks.
+        /// </summary>
+        private async Task LongAfter(BtcReportPlanner planner, View view)
+        {
+            await MineOnlyTheQuietReports(planner, view, days: 3);
+            await AdvanceTo(Tip + 31_000);
+        }
+
+        [Fact]
+        public async Task ABackfillOwedToAnOldKey_IsOfferedByASignerStartingWithNoSavedPosition()
+        {
+            await Start();
+            var view = new View(_btc);
+            var (b, depositsAt) = await AVaultOwedABackfill(new BtcReportPlanner(), view);
+            // Past the last block a report signed before B could be mined in: the attested tip then ends B's key's window.
+            await AdvanceTo(Tip + 3 * BtcAttestRules.EpochBlocks);
+            var keyWindowEnds = Meta.TipHeight;
+            await LongAfter(new BtcReportPlanner(), view);
+            Assert.True(depositsAt < Meta.EventsThroughHeight - 288);
+
+            // A new data folder: no saved position. The key's window is read from chain state and swept, and only the
+            // windows are: none of the blocks between the key's window and the first look.
+            view.Read.Clear();
+            var process = NewProcess();
+            Assert.Equal(b.Uid, Offered(process, view)?.Scope);
+            Assert.DoesNotContain(view.Read, h => h > keyWindowEnds && h < Meta.EventsThroughHeight - BtcReportPlanner.SweepBack);
+
+            Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(process, view));
             Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
-            Assert.Null(Offered(restarted));
+        }
+
+        [Fact]
+        public async Task ABackfillOwedToAnOldKey_IsOfferedAfterTheStateWentBack()
+        {
+            await Start();
+            var view = new View(_btc);
+            var (b, depositsAt) = await AVaultOwedABackfill(new BtcReportPlanner(), view);
+            await LongAfter(new BtcReportPlanner(), view);
+
+            // The saved position was reached against a state further on than this one (rebuilt from an earlier point since).
+            File.WriteAllText(BtcReportService.SweepPositionFile(), $"2 {Meta.EventsThroughHeight + 1} {Tip + 1000} {Tip + 1000} {Tip + 1000} - -");
+
+            Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(NewProcess(), view));
+            Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
+        }
+
+        /// <summary>
+        /// Vault B is recorded after a payment to its address was reported. The payment is spent after B is recorded and
+        /// after any report signed before B could still be mined, while B's backfill is still owed: the forward reports
+        /// see no coin to spend, so the spend sits above B's key's window. Returns B and the spend's block.
+        /// </summary>
+        private async Task<((string Uid, string Address, Script Script) B, long SpentAt)> ADepositSpentAboveItsKeysWindow(View view)
+        {
+            var a = await CreateVault(Tip + 1);
+            var bAddress = NewTaprootAddress();
+            var deposit = Pay(ScriptOf(bAddress), 11_000);
+            _btc.Mine(Pay(a.Script, 1_000), deposit);
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            await Drive(new BtcReportPlanner(), view);
+            var b = await CreateVault(Tip + 1, bAddress);
+            await AdvanceTo(Tip + 3 * BtcAttestRules.EpochBlocks);
+
+            var spentAt = _btc.Mine(Pay(new[] { new OutPoint(deposit, 0) }, (Elsewhere(), 10_000)));
+            await MineOnlyTheQuietReports(new BtcReportPlanner(), view, days: 1);
+            Assert.True(spentAt <= Meta.EventsThroughHeight);
+            return (b, spentAt);
+        }
+
+        private async Task CreditTheDeposit((string Uid, string Address, Script Script) b, long spentAt, View view)
+        {
+            var forDeposit = Offered(new BtcReportPlanner(), view)!;
+            Assert.Equal(b.Uid, forDeposit.Scope);
+            Assert.True(forDeposit.BlockHeight < spentAt);
+            await Apply(Tip + 1, Signed(forDeposit));
+            Assert.Equal(11_000, BtcAttestStore.Total(b.Uid).HeldSats);
+        }
+
+        [Fact]
+        public async Task ASpendOfABackfilledCoin_AboveItsKeysWindow_IsRecordedByASignerStartingWithNoSavedPosition()
+        {
+            await Start();
+            var view = new View(_btc);
+            var (b, spentAt) = await ADepositSpentAboveItsKeysWindow(view);
+            // The deposit is credited, and the spend's backfill is never mined.
+            await CreditTheDeposit(b, spentAt, view);
+            await LongAfter(new BtcReportPlanner(), view);
+            Assert.True(spentAt < Meta.EventsThroughHeight - 288);
+
+            // A signer with no saved position reads the coin's window from chain state and records the spend.
+            var forSpend = Offered(new BtcReportPlanner(), view);
+            Assert.Equal(spentAt, forSpend?.BlockHeight);
+            await Apply(Tip + 1, Signed(forSpend!));
+            Assert.Equal(0, BtcAttestStore.Total(b.Uid).HeldSats);
+        }
+
+        [Fact]
+        public async Task ACoinCreditedWhileASignersSweepIsStillBelowIt_IsLookedForFromItsBlock()
+        {
+            await Start();
+            var view = new View(_btc);
+            var (b, spentAt) = await ADepositSpentAboveItsKeysWindow(view);
+            await LongAfter(new BtcReportPlanner(), view);
+
+            // A signer starts with no saved position; its sweep waits on an old block it has not fetched yet.
+            var signer = new BtcReportPlanner();
+            view.Withheld.Add(Checkpoint + 1);
+            Assert.Null(Offered(signer, view));
+
+            // Meanwhile the others credit the deposit. When the signer's sweep goes on, it finds the spend after it.
+            await CreditTheDeposit(b, spentAt, new View(_btc));
+            Assert.Null(Offered(signer, view));
+            view.Withheld.Clear();
+            var forSpend = Offered(signer, view);
+            Assert.Equal(spentAt, forSpend?.BlockHeight);
+            await Apply(Tip + 1, Signed(forSpend!));
+            Assert.Equal(0, BtcAttestStore.Total(b.Uid).HeldSats);
+        }
+
+        [Fact]
+        public async Task AReportSignedBeforeAKeyWasRecordedAndMinedAfter_LeavesABackfillThatASignerWithNoSavedPositionOffers()
+        {
+            await Start();
+            var view = new View(_btc);
+            // A payment to K's address is mined before K exists, and a quiet report over its block is signed then.
+            var kAddress = NewTaprootAddress();
+            var depositAt = _btc.Mine(Pay(ScriptOf(kAddress), 44_000));
+            _btc.MineEmpty(BtcAttestRules.QuietBlocks + BtcAttestRules.Depth);
+            var quiet = new BtcReportPlanner().Plan(view, Tip).Reports.First(r => r.Kind == BtcPlannedReport.Quiet).Report;
+
+            // K is recorded; the quiet report is mined after it, so K's payment was reported without K being watched.
+            var k = await CreateVault(Tip + 1, kAddress);
+            Assert.True(depositAt > Meta.TipHeight);
+            await Apply(Tip + 1, Signed(quiet));
+            Assert.True(depositAt <= Meta.EventsThroughHeight);
+            await LongAfter(new BtcReportPlanner(), view);
+
+            Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(new BtcReportPlanner(), view));
+            Assert.Equal(44_000, BtcAttestStore.Total(k.Uid).HeldSats);
+        }
+
+        [Fact]
+        public async Task ARecentBackfill_IsOfferedWhileOlderBlocksAreStillBeingFetched()
+        {
+            await Start();
+            var view = new View(_btc);
+            // An old vault, watched from the first block after the checkpoint; days later, a new one owed a backfill.
+            await CreateVault(Tip + 1);
+            await MineOnlyTheQuietReports(new BtcReportPlanner(), view, days: 3);
+            var (b, depositsAt) = await AVaultOwedABackfill(new BtcReportPlanner(), view);
+            Assert.True(depositsAt >= Meta.EventsThroughHeight - BtcReportPlanner.SweepBack);
+            Assert.True(Checkpoint + 1 < Meta.EventsThroughHeight - BtcReportPlanner.SweepBack);
+
+            // A signer with no saved position has not fetched the old vault's first watched block yet.
+            view.Withheld.Add(Checkpoint + 1);
+            var signer = new BtcReportPlanner();
+            Assert.Equal(b.Uid, Offered(signer, view)?.Scope);
+        }
+
+        [Fact]
+        public async Task WithAUsableSavedPosition_TheBlocksBelowItAreNotReadAgain()
+        {
+            await Start();
+            var view = new View(_btc);
+            var firstRun = NewProcess();
+            var (b, _) = await AVaultOwedABackfill(firstRun, view);
+            Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(firstRun, view));
+            Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
+
+            view.Read.Clear();
+            Assert.Empty(NewProcess().Plan(view, Tip).Reports);
+            Assert.DoesNotContain(view.Read, h => h <= Meta.EventsThroughHeight);
         }
 
         [Fact]
