@@ -1560,6 +1560,15 @@ namespace VerifiedXCore
         /// </summary>
         public static long CoinBacksHeight = long.MaxValue;
         public const long CoinBacksTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a re-key made on another branch for a key this vault has replaced is recorded on the conditions true when
+        /// that key fell due: its UID's first part no longer depends on the block it fell due (BtcVaultKeys.NextKeyHex), its participants
+        /// are judged as the validators stood then, the due time is not asked of it, and the cap counts only such keys holding coins;
+        /// and a sweep may take the coin of an exit part that can be raised no further.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long ReplacedKeyCoinsHeight = long.MaxValue;
+        public const long ReplacedKeyCoinsTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

@@ -692,7 +692,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return $"vault {rekey.ContractUID}'s key is not due for replacement";
             // The key the new one was made to replace: the vault's current key, or the replaced one it was made for.
             var replaced = siblingOf ?? current;
-            if (siblingOf != null && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex) >= MaxSiblingsPerKey)
+            // From Globals.ReplacedKeyCoinsHeight a sibling is judged on the conditions true when the key it replaces fell due
+            // (the branch it was mined on made it then), and the cap counts only siblings holding coins: one that holds
+            // nothing keeps no Bitcoin from the vault.
+            var asWhenDue = siblingOf != null && vfxHeight >= Globals.ReplacedKeyCoinsHeight;
+            if (siblingOf != null && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db)
+                    .Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex && (!asWhenDue || HeldUnder(k, db) > 0)) >= MaxSiblingsPerKey)
                 return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
             var vault = VBTCChainView.GetVault(rekey.ContractUID);
             if (vault == null) return $"vault {rekey.ContractUID} is not in state";
@@ -738,6 +743,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // re-keys that way in its apply too, so one it carries is applied, not passed over; the time binds from the next block.
             if (vfxHeight == Globals.RekeyDueTimeBackfillHeight && replaced.RekeyDueSinceVfxHeight < Globals.RekeyDueTimeHeight)
                 dueTime = 0;
+            // A sibling's key fell due at a block of the other branch, whose time this branch does not have. It is never the
+            // vault's key (recorded retired: what is paid to it is swept to the current key), so it is not held to one.
+            if (asWhenDue) dueTime = 0;
             if (dueTime > 0 && long.TryParse(KeyUidTime(keyUid), out var made)
                 && made < dueTime - Globals.MaxFutureSkewSeconds - 3600)
                 return "the new key's ceremony was run before the key fell due";
@@ -755,12 +763,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // validation reads that state and apply reads it after the block's earlier transactions, and a participant's
             // exit placed before the re-key in the same block made apply skip a re-key validation had accepted.
             var eligibleBefore = vfxHeight >= Globals.RekeyEligibleBeforeBlockHeight;
+            // A sibling's participants, from Globals.ReplacedKeyCoinsHeight, as the validators stood when its key fell due: one
+            // that has left since does not make the Bitcoin paid to the key on the other branch unreachable.
+            var judgedAt = asWhenDue ? siblingOf!.RekeyDueSinceVfxHeight : vfxHeight;
             var ceremonyError = FrostDkgAttestation.Validate(feature, keyUid, proof.Owner ?? "",
-                () => eligibleBefore
+                () => asWhenDue
+                    ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleWhenDue(VBTCValidatorRegistry.GetActiveValidatorsAt(judgedAt - 1), judgedAt)
+                    : eligibleBefore
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
                     : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
-                rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(vfxHeight),
-                pair: FrostDkgAttestation.PairActive(vfxHeight), judgedAt: vfxHeight);
+                rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(judgedAt),
+                pair: FrostDkgAttestation.PairActive(judgedAt), judgedAt: judgedAt);
             if (ceremonyError != null) return ceremonyError;
 
             string scriptHex;
@@ -867,11 +880,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The first part of the UID of a due key's successor, fixed by the chain when the key fell due: a hash of the
         /// vault, the generation and the block it fell due. No contract can be created under it while the key is due
-        /// (<see cref="DueKeyClaiming"/>), and no proof can be made for it before it falls due.
+        /// (<see cref="DueKeyClaiming"/>), and no proof can be made for it before it falls due. For a key that fell due from
+        /// <see cref="Globals.ReplacedKeyCoinsHeight"/>, of the vault and the generation only: the key can fall due at
+        /// another block on another branch, and a re-key made there must still name this key (<see cref="SiblingTarget"/>).
+        /// A re-key of the current key is still held to its ceremony having run after the key fell due here.
         /// </summary>
         public static string NextKeyHex(VaultDepositScriptRow key) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-                $"VFX-VAULT-REKEY|{key.SmartContractUID}|{key.Generation + 1}|{key.RekeyDueSinceVfxHeight}")))[..32].ToLowerInvariant();
+                key.RekeyDueSinceVfxHeight >= Globals.ReplacedKeyCoinsHeight
+                    ? $"VFX-VAULT-REKEY|{key.SmartContractUID}|{key.Generation + 1}"
+                    : $"VFX-VAULT-REKEY|{key.SmartContractUID}|{key.Generation + 1}|{key.RekeyDueSinceVfxHeight}")))[..32].ToLowerInvariant();
 
         private static long _lastKeyUidTime;
 
