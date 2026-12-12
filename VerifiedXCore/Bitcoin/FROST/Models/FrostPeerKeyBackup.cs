@@ -296,6 +296,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return null;
         }
 
+        /// <summary>Why a store request's ceremony leader is not taken, or null: when one is named, it is an address.</summary>
+        public static string? LeaderRefusal(string? ceremonyLeader)
+        {
+            if (string.IsNullOrEmpty(ceremonyLeader)) return null;
+            return ceremonyLeader.Length <= MaxIdChars && AddressValidateUtility.ValidateRBXAddress(ceremonyLeader) ? null : "CeremonyLeader is not an address.";
+        }
+
         private static bool IsHex(string text)
         {
             foreach (var c in text)

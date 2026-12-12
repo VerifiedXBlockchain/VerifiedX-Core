@@ -1309,9 +1309,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// The leader of the key ceremony this validator took part in under <paramref name="smartContractUID"/> with
         /// <paramref name="participant"/>: the leader of the one it finished with <paramref name="groupPublicKey"/>, else
         /// the leader of every session it holds under that id when they have one leader. Null when it holds none, or
-        /// sessions of several leaders with none finished for that key.
+        /// sessions of several leaders with none finished for that key. With <paramref name="finishedOnly"/>, only the
+        /// leader of a ceremony it finished with that key: what this validator knows at first hand.
         /// </summary>
-        public static string? CeremonyLeaderOf(string? smartContractUID, string? participant, string? groupPublicKey)
+        public static string? CeremonyLeaderOf(string? smartContractUID, string? participant, string? groupPublicKey, bool finishedOnly = false)
         {
             if (string.IsNullOrEmpty(smartContractUID) || string.IsNullOrEmpty(participant)) return null;
             static string Key(string? k) => (k ?? "").Trim().StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? k!.Trim().Substring(2) : (k ?? "").Trim();
@@ -1320,6 +1321,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             var finished = held.Where(s => s.IsCompleted && Key(groupPublicKey).Length > 0 && string.Equals(Key(s.GroupPublicKey), Key(groupPublicKey), StringComparison.OrdinalIgnoreCase))
                 .Select(s => s.LeaderAddress).Distinct(StringComparer.Ordinal).ToList();
             if (finished.Count == 1) return finished[0];
+            if (finishedOnly) return null;
             var leaders = held.Select(s => s.LeaderAddress).Distinct(StringComparer.Ordinal).ToList();
             return leaders.Count == 1 ? leaders[0] : null;
         }

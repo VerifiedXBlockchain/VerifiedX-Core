@@ -811,6 +811,219 @@ namespace VerifiedXCore.Tests
             Assert.Equal(asked.Count, asked.Distinct().Count());
         }
 
+        // ── The leader the owner names in its store request ───────────────────────────────────
+
+        private static string NewAddress()
+        {
+            var key = new PrivateKey("secp256k1");
+            return AccountData.GetHumanAddress("04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant());
+        }
+
+        /// <summary>
+        /// A store request from the owner naming its ceremony's leader, at the real route of this node, which is
+        /// <paramref name="peer"/>. <paramref name="sent"/> is the leader the request carries when it is not the one signed.
+        /// </summary>
+        private async Task<HttpStatusCode> StoreNaming(string peer, string contract, string leader, string? sent = null, bool dropField = false)
+        {
+            Globals.ValidatorAddress = peer;
+            var timestamp = TimeUtil.GetTime();
+            var blob = FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(Encoding.UTF8.GetBytes($"backup of {contract} #{++_stores}"));
+            var hash = new string('a', 64);
+            var message = FrostKeyBackupService.BuildStoreSignMessage(_me, contract, timestamp, 1, GroupKey, hash, blob, leader);
+            var request = JObject.FromObject(new
+            {
+                OwnerAddress = _me, SmartContractUID = contract, EncryptedBlob = blob, PlaintextHash = hash, GroupPublicKey = GroupKey,
+                CeremonyLeader = sent ?? leader, Version = 1, Timestamp = timestamp, Signature = SignatureService.CreateSignature(message, _key, _pub),
+            });
+            if (dropField) request.Remove("CeremonyLeader");
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            return (await server.CreateClient().PostAsync("/frost/backup/store", new StringContent(request.ToString(), Encoding.UTF8, "application/json"))).StatusCode;
+        }
+
+        [Fact]
+        public async Task A_peer_with_no_session_of_the_ceremony_keeps_the_backup_for_the_leader_the_owner_named()
+        {
+            var creator = NewAddress();
+            var junkLeader = NewAddress();
+            // Another leader's ceremonies fill what the owner may have awaiting a contract on this peer, which holds no session of any of them.
+            for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + FrostPeerKeyBackup.MaxReservedBackupsPerLeader; i++)
+                Assert.Equal(HttpStatusCode.OK, await StoreNaming(PublicA, "junk-ceremony:" + i, junkLeader));
+
+            // The vault creator's ceremony: stored, and filed under the leader the owner named.
+            Assert.Equal(HttpStatusCode.OK, await StoreNaming(PublicA, "vault-being-created:5", creator));
+            Assert.Equal(creator, FrostPeerKeyBackup.GetBackup(_me, "vault-being-created:5")!.CeremonyLeader);
+
+            Age(FrostPeerKeyBackup.UnboundGraceSeconds);
+            for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + FrostPeerKeyBackup.MaxReservedBackupsPerLeader; i++)
+                await StoreNaming(PublicA, "later-junk-ceremony:" + i, junkLeader);
+
+            Assert.Contains("vault-being-created:5", Held());
+            Assert.Contains("vault-being-created:5", await RecoveredFrom(PublicA));
+            Assert.True(Held().Count <= FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace + 2 * FrostPeerKeyBackup.MaxReservedBackupsPerLeader, Held().Count.ToString());
+        }
+
+        [Fact]
+        public async Task A_request_that_names_no_leader_is_stored_and_filed_as_before()
+        {
+            // No session here: no leader, and the owner's room for such backups is the shared one.
+            for (var i = 0; i < FrostPeerKeyBackup.MaxUnboundBackupsWithinGrace; i++)
+                Assert.Equal(HttpStatusCode.OK, await StoreAt(PublicA, "ceremony:" + i));
+            Assert.Equal("", FrostPeerKeyBackup.GetBackup(_me, "ceremony:0")!.CeremonyLeader ?? "");
+            Assert.Equal((HttpStatusCode)429, await StoreAt(PublicA, "one-too-many:2"));
+
+            try
+            {
+                // With a session of its own, this node's session names the leader.
+                Assert.Equal(HttpStatusCode.OK, await StoreAfterCeremony("ceremony-this-node-took-part-in:1", "xItsLeader"));
+                Assert.Equal("xItsLeader", FrostPeerKeyBackup.GetBackup(_me, "ceremony-this-node-took-part-in:1")!.CeremonyLeader);
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        [Fact]
+        public async Task A_request_whose_leader_was_changed_or_removed_after_signing_is_refused()
+        {
+            var signed = NewAddress();
+            Assert.Equal(HttpStatusCode.Forbidden, await StoreNaming(PublicA, "ceremony-changed:1", signed, sent: NewAddress()));
+            Assert.Equal(HttpStatusCode.Forbidden, await StoreNaming(PublicA, "ceremony-changed:2", signed, dropField: true));
+            // A leader is an address.
+            Assert.Equal(HttpStatusCode.BadRequest, await StoreNaming(PublicA, "ceremony-changed:3", "not-an-address"));
+            Assert.Equal(HttpStatusCode.BadRequest, await StoreNaming(PublicA, "ceremony-changed:4", new string('x', FrostPeerKeyBackup.MaxIdChars + 1)));
+            Assert.Empty(Held());
+
+            // Unchanged, it is stored.
+            Assert.Equal(HttpStatusCode.OK, await StoreNaming(PublicA, "ceremony-changed:1", signed));
+            Assert.Equal(signed, FrostPeerKeyBackup.GetBackup(_me, "ceremony-changed:1")!.CeremonyLeader);
+        }
+
+        [Fact]
+        public async Task The_ceremony_this_node_finished_itself_decides_the_leader_before_the_owners_word_and_a_session_not_finished_after_it()
+        {
+            try
+            {
+                var named = NewAddress();
+                TookPartIn("ceremony-finished-here:1", "xLedItHere");
+                Assert.Equal(HttpStatusCode.OK, await StoreNaming(PublicA, "ceremony-finished-here:1", named));
+                Assert.Equal("xLedItHere", FrostPeerKeyBackup.GetBackup(_me, "ceremony-finished-here:1")!.CeremonyLeader);
+
+                TookPartIn("ceremony-not-finished-here:1", "xOpenedItHere", finished: false);
+                Assert.Equal(HttpStatusCode.OK, await StoreNaming(PublicA, "ceremony-not-finished-here:1", named));
+                Assert.Equal(named, FrostPeerKeyBackup.GetBackup(_me, "ceremony-not-finished-here:1")!.CeremonyLeader);
+            }
+            finally { ForgetCeremonies(); }
+        }
+
+        /// <summary>
+        /// The other validators as the owner's node reaches them: one answers at this build's real store route, one as a
+        /// build that knows only the request without a leader (it checks the signature over that message alone).
+        /// </summary>
+        private sealed class MixedPeers : HttpMessageHandler
+        {
+            private readonly HttpClient _thisBuild;
+            private readonly string _earlierBuildHost;
+            public readonly List<(string Host, JObject Body, HttpStatusCode Answer)> Requests = new();
+            public MixedPeers(HttpClient thisBuild, string earlierBuildHost) { _thisBuild = thisBuild; _earlierBuildHost = earlierBuildHost; }
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var text = await request.Content!.ReadAsStringAsync(ct);
+                var body = JObject.Parse(text);
+                HttpResponseMessage answer;
+                if (request.RequestUri!.Host != _earlierBuildHost)
+                    answer = await _thisBuild.PostAsync("/frost/backup/store", new StringContent(text, Encoding.UTF8, "application/json"), ct);
+                else
+                {
+                    var message = FrostKeyBackupService.BuildStoreSignMessage((string)body["OwnerAddress"]!, (string)body["SmartContractUID"]!, (long)body["Timestamp"]!,
+                        (int)body["Version"]!, (string?)body["GroupPublicKey"], (string?)body["PlaintextHash"], (string)body["EncryptedBlob"]!);
+                    answer = SignatureService.VerifySignature((string)body["OwnerAddress"]!, message, (string)body["Signature"]!)
+                        ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(new { Success = true,
+                            StoredHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes((string)body["EncryptedBlob"]!))).ToLower() }), Encoding.UTF8, "application/json") }
+                        : new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("{\"Success\":false,\"Message\":\"Invalid signature\"}", Encoding.UTF8, "application/json") };
+                }
+                lock (Requests) Requests.Add((request.RequestUri.Host, body, answer.StatusCode));
+                return answer;
+            }
+        }
+
+        [Fact]
+        public async Task The_owners_node_names_the_leader_of_its_own_ceremony_and_a_peer_on_an_earlier_build_still_stores_the_backup()
+        {
+            var leader = NewAddress();
+            var share = Share("vault-being-created:6", _me, HolderA, HolderB);
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var earlierBuild = _addressOfIp.Single(a => a.Value == HolderB).Key;
+            var thisBuild = _addressOfIp.Single(a => a.Value == HolderA).Key;
+            var peers = new MixedPeers(server.CreateClient(), earlierBuild);
+            FrostKeyBackupService.BackupHttpForTests = new HttpClient(peers);
+            try
+            {
+                // The owner's node finished the ceremony, under this leader.
+                var session = new DKGSession
+                {
+                    SessionId = Guid.NewGuid().ToString(), SmartContractUID = share.SmartContractUID, LeaderAddress = leader, ParticipantAddresses = new List<string> { _me, HolderA, HolderB },
+                    StartTimestamp = TimeUtil.GetTime(), LastProgressTimestamp = TimeUtil.GetTime(), IsCompleted = true, GroupPublicKey = GroupKey,
+                };
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(session.SessionId, session));
+                _ceremonies.Add(session);
+                Assert.Equal(leader, FrostKeyBackupService.CeremonyLeaderToName(_me, share.SmartContractUID, share));
+                Globals.ValidatorAddress = HolderA; // the node answering at the real route
+
+                var (stored, failed) = await FrostKeyBackupService.BroadcastBackupToValidators(_me, share.SmartContractUID, share, VBTCValidatorRegistry.GetActiveValidators());
+
+                Assert.Equal((2, 0), (stored, failed));
+                List<(string Host, JObject Body, HttpStatusCode Answer)> requests;
+                lock (peers.Requests) requests = peers.Requests.ToList();
+                // This build's peer: one request, naming the leader, stored and filed under it.
+                var taken = Assert.Single(requests, r => r.Host == thisBuild);
+                Assert.Equal(leader, (string?)taken.Body["CeremonyLeader"]);
+                Assert.Equal(HttpStatusCode.OK, taken.Answer);
+                // The earlier build's peer: the request naming the leader is refused for its signature, and the one without is stored.
+                var toEarlier = requests.Where(r => r.Host == earlierBuild).ToList();
+                Assert.Equal(2, toEarlier.Count);
+                Assert.Equal(leader, (string?)toEarlier[0].Body["CeremonyLeader"]);
+                Assert.Equal(HttpStatusCode.Forbidden, toEarlier[0].Answer);
+                Assert.Null(toEarlier[1].Body["CeremonyLeader"]);
+                Assert.Equal(HttpStatusCode.OK, toEarlier[1].Answer);
+
+                // A session held no longer (the periodic re-broadcast, hours on): the request without a leader, to every peer, once.
+                ForgetCeremonies();
+                Assert.Null(FrostKeyBackupService.CeremonyLeaderToName(_me, share.SmartContractUID, share));
+                lock (peers.Requests) peers.Requests.Clear();
+                var (resent, _, refailed) = await FrostKeyBackupService.SmartBroadcastBackupToValidators(_me, share.SmartContractUID, share, VBTCValidatorRegistry.GetActiveValidators());
+                Assert.Equal((2, 0), (resent, refailed));
+                lock (peers.Requests) requests = peers.Requests.ToList();
+                Assert.Equal(2, requests.Count);
+                Assert.All(requests, r => Assert.Null(r.Body["CeremonyLeader"]));
+                // The peer that filed it under the leader still does.
+                Globals.ValidatorAddress = HolderA;
+                Assert.Equal(leader, FrostPeerKeyBackup.GetBackup(_me, share.SmartContractUID)!.CeremonyLeader);
+
+                // Once the vault is on chain no leader is named, whatever session is held.
+                _ceremonies.Add(session);
+                Assert.True(FrostSessionStorage.DKGSessions.TryAdd(session.SessionId, session));
+                Mint(share.SmartContractUID, _me, HolderA, HolderB);
+                Assert.Null(FrostKeyBackupService.CeremonyLeaderToName(_me, share.SmartContractUID, share));
+            }
+            finally
+            {
+                ForgetCeremonies();
+                FrostKeyBackupService.BackupHttpForTests = new HttpClient(_peers);
+            }
+        }
+
+        [Fact]
+        public void A_request_naming_a_leader_is_signed_over_a_message_that_is_never_the_one_without()
+        {
+            var plain = FrostKeyBackupService.BuildStoreSignMessage("xOwner", "sc-1", 42, 1, "G", "PH", "blob");
+            Assert.Equal(plain, FrostKeyBackupService.BuildStoreSignMessage("xOwner", "sc-1", 42, 1, "G", "PH", "blob", null));
+            Assert.Equal(plain, FrostKeyBackupService.BuildStoreSignMessage("xOwner", "sc-1", 42, 1, "G", "PH", "blob", ""));
+            var led = FrostKeyBackupService.BuildStoreSignMessage("xOwner", "sc-1", 42, 1, "G", "PH", "blob", "xLeader");
+            Assert.Equal($"{FrostKeyBackupService.StoreWithLeaderPrefix}|xLeader|{plain}", led);
+            Assert.NotEqual(led, FrostKeyBackupService.BuildStoreSignMessage("xOwner", "sc-1", 42, 1, "G", "PH", "blob", "xOther"));
+            // An address has no bar in it, so no owner's message without a leader begins as this one does.
+            Assert.False(VerifiedXCore.Utilities.AddressValidateUtility.ValidateRBXAddress(led.Split('.')[0]));
+        }
+
         [Fact]
         public async Task A_backup_sent_again_after_this_nodes_session_is_gone_keeps_its_leader()
         {

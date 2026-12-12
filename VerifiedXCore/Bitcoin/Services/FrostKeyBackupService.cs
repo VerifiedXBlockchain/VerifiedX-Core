@@ -44,6 +44,61 @@ namespace VerifiedXCore.Bitcoin.Services
         /// garbage blob and overwrite the honest backup on every peer.
         /// </summary>
         public static string BuildStoreSignMessage(string ownerAddress, string smartContractUID, long timestamp,
+            int version, string? groupPublicKey, string? plaintextHash, string encryptedBlob, string? ceremonyLeader)
+        {
+            var message = BuildStoreSignMessage(ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob);
+            return string.IsNullOrEmpty(ceremonyLeader) ? message : $"{StoreWithLeaderPrefix}|{ceremonyLeader}|{message}";
+        }
+
+        /// <summary>
+        /// What begins the signed message of a store request that names its ceremony's leader. A request without one is
+        /// signed over the message alone, which begins with the owner's address: with this prefix and its bars, neither
+        /// message can be read as the other, and a leader cannot be added to or taken from a signed request.
+        /// </summary>
+        public const string StoreWithLeaderPrefix = "vfx-frost-backup-store-led";
+
+        /// <summary>
+        /// The leader of the ceremony a share was made in, as the owner's node names it in a store request: from this
+        /// node's own session of that ceremony, while it holds it and while no contract is on chain under the id (a
+        /// peer sets an unbound backup aside for its leader; a vault's own backup has no use for one). Null otherwise,
+        /// and the request is then sent in the form without a leader.
+        /// </summary>
+        internal static string? CeremonyLeaderToName(string ownerAddress, string smartContractUID, FrostValidatorKeyStore? keyStore) =>
+            NotOnChainYet(smartContractUID)
+                ? VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.CeremonyLeaderOf(smartContractUID, ownerAddress, keyStore?.GroupPublicKey, finishedOnly: true)
+                : null;
+
+        /// <summary>
+        /// Sends a store request to one peer. A request naming its ceremony's leader (<paramref name="namingLeader"/>) is
+        /// sent first when there is one; a peer that refuses it as not allowed (a build that knows only the request
+        /// without a leader finds its signature invalid) is sent <paramref name="plain"/>, which every build takes.
+        /// </summary>
+        private static async Task<HttpResponseMessage> PostStoreAsync(string url, string plain, string? namingLeader)
+        {
+            if (namingLeader != null)
+            {
+                var first = await _backupHttpClient.PostAsync(url, new StringContent(namingLeader, Encoding.UTF8, "application/json"));
+                if (first.StatusCode != System.Net.HttpStatusCode.Forbidden) return first;
+                first.Dispose();
+            }
+            return await _backupHttpClient.PostAsync(url, new StringContent(plain, Encoding.UTF8, "application/json"));
+        }
+
+        /// <summary>The store request naming <paramref name="ceremonyLeader"/>, signed by the owner; null when there is no leader to name or it cannot be signed.</summary>
+        private static string? StoreRequestNamingLeader(string? ceremonyLeader, string ownerAddress, string smartContractUID, long timestamp, string? groupPublicKey, string plaintextHash, string encryptedBlob)
+        {
+            if (string.IsNullOrEmpty(ceremonyLeader)) return null;
+            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(ownerAddress,
+                BuildStoreSignMessage(ownerAddress, smartContractUID, timestamp, BACKUP_VERSION, groupPublicKey, plaintextHash, encryptedBlob, ceremonyLeader));
+            if (string.IsNullOrEmpty(signature) || signature == "ERROR") return null;
+            return JsonConvert.SerializeObject(new
+            {
+                OwnerAddress = ownerAddress, SmartContractUID = smartContractUID, EncryptedBlob = encryptedBlob, PlaintextHash = plaintextHash,
+                Version = BACKUP_VERSION, GroupPublicKey = groupPublicKey ?? "", CeremonyLeader = ceremonyLeader, Timestamp = timestamp, Signature = signature,
+            });
+        }
+
+        public static string BuildStoreSignMessage(string ownerAddress, string smartContractUID, long timestamp,
             int version, string? groupPublicKey, string? plaintextHash, string encryptedBlob)
         {
             // Every field the peer stores is covered: an on-path change to GroupPublicKey (which
@@ -464,6 +519,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     Signature = signature
                 });
 
+                var namingLeader = StoreRequestNamingLeader(CeremonyLeaderToName(validatorAddress, smartContractUID, keyStore),
+                    validatorAddress, smartContractUID, timestamp, keyStore?.GroupPublicKey, plaintextHash, encryptedBlob);
+
                 // Compute expected hash for verification
                 var expectedStoredHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(encryptedBlob))).ToLower();
 
@@ -483,8 +541,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         try
                         {
                             var url = $"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/backup/store";
-                            var content = new StringContent(requestPayload, Encoding.UTF8, "application/json");
-                            var response = await _backupHttpClient.PostAsync(url, content);
+                            var response = await PostStoreAsync(url, requestPayload, namingLeader);
 
                             if (response.IsSuccessStatusCode)
                             {
@@ -627,6 +684,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var signMessage = BuildStoreSignMessage(validatorAddress, smartContractUID, timestamp, BACKUP_VERSION, keyStore?.GroupPublicKey, plaintextHash, encryptedBlob);
                 var signature = VerifiedXCore.Services.SignatureService.AddressSignature(validatorAddress, signMessage);
                 if (signature == "ERROR") return (0, 0, validators.Count);
+                var namingLeader = StoreRequestNamingLeader(CeremonyLeaderToName(validatorAddress, smartContractUID, keyStore),
+                    validatorAddress, smartContractUID, timestamp, keyStore?.GroupPublicKey, plaintextHash, encryptedBlob);
 
                 var expectedStoredHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(encryptedBlob))).ToLower();
 
@@ -652,8 +711,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 Timestamp = timestamp,
                                 Signature = signature
                             });
-                            var storeContent = new StringContent(storePayload, Encoding.UTF8, "application/json");
-                            var storeResponse = await _backupHttpClient.PostAsync(storeUrl, storeContent);
+                            var storeResponse = await PostStoreAsync(storeUrl, storePayload, namingLeader);
 
                             if (storeResponse.IsSuccessStatusCode)
                             {

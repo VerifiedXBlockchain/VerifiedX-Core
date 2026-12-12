@@ -3504,6 +3504,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var signature = VerifiedXCore.Utilities.BoundedJson.TextOf(request["Signature"], FrostRequestBodyLimits.SignatureBytes);
                             // A field sent as a list is read no further than the field may be long, and then refused as too long.
                             var groupPublicKey = VerifiedXCore.Utilities.BoundedJson.TextOf(request["GroupPublicKey"], FrostPeerKeyBackup.MaxGroupKeyChars);
+                            // The leader of the share's ceremony, when the owner's node names it: an address, signed with the rest.
+                            var namedLeader = VerifiedXCore.Utilities.BoundedJson.TextOf(request["CeremonyLeader"], FrostPeerKeyBackup.MaxIdChars);
 
                             // Validate required fields
                             if (string.IsNullOrEmpty(ownerAddress) || string.IsNullOrEmpty(smartContractUID) ||
@@ -3516,7 +3518,8 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // Each field is held to what the owner's node writes, before anything is looked up: what is
                             // stored, logged and later sent back is then no longer than a backup of the largest key, whoever sent it.
-                            if (FrostPeerKeyBackup.FieldRefusal(ownerAddress, smartContractUID, encryptedBlob, plaintextHash, groupPublicKey) is { } fieldRefusal)
+                            if ((FrostPeerKeyBackup.FieldRefusal(ownerAddress, smartContractUID, encryptedBlob, plaintextHash, groupPublicKey)
+                                ?? FrostPeerKeyBackup.LeaderRefusal(namedLeader)) is { } fieldRefusal)
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = fieldRefusal }));
@@ -3546,7 +3549,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Signature must cover the blob (see FrostKeyBackupService.BuildStoreSignMessage).
                             // Checked before the contract is read below: reading a contract's snapshot runs its body.
                             var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildStoreSignMessage(
-                                ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob);
+                                ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob, namedLeader);
                             var sigValid = SignatureService.VerifySignature(ownerAddress, signMessage, signature);
                             if (!sigValid)
                             {
@@ -3595,7 +3598,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 StoredTimestamp = now,
                                 // An id that names no contract on chain (nor a later key of a watched vault): counted per owner (#274, C-162).
                                 Unbound = string.IsNullOrEmpty(FrostDkgGuard.ResolveOnChainGroupPublicKey(smartContractUID)),
-                                CeremonyLeader = FrostSessionStorage.CeremonyLeaderOf(smartContractUID, ownerAddress, groupPublicKey) ?? "",
+                                // The ceremony this node finished itself, then the leader the owner named, then a session this node holds unfinished.
+                                CeremonyLeader = FrostSessionStorage.CeremonyLeaderOf(smartContractUID, ownerAddress, groupPublicKey, finishedOnly: true)
+                                    ?? (string.IsNullOrEmpty(namedLeader) ? null : namedLeader)
+                                    ?? FrostSessionStorage.CeremonyLeaderOf(smartContractUID, ownerAddress, groupPublicKey) ?? "",
                             };
 
                             if (!FrostPeerKeyBackup.SaveBackup(backup))
