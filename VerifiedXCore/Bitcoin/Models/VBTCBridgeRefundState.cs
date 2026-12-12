@@ -66,18 +66,17 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>The refund recorded under exactly this id, or null.</summary>
         public static VBTCBridgeRefundState? Get(string? refundId)
         {
-            if (string.IsNullOrEmpty(refundId)) return null;
-            try { return GetCollection().FindById(refundId); }
-            catch { return null; }
+            if (string.IsNullOrEmpty(refundId) || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
+            // A store that cannot be read throws: "no refund recorded" is an answer only from a store read in full.
+            return NodeStateFaultException.OnRead("the bridge refund records", () => GetCollection().FindById(refundId));
         }
 
         /// <summary>Whether a refund of the whole burn is recorded under any spelling of it (or of the transaction's hash, VBTCBridgeConsumedBurn.Overlaps).</summary>
         public static bool IsBurnRefunded(string? burnId)
         {
             var n = VBTCBridgeConsumedBurn.Normalize(burnId);
-            if (n.Length == 0) return false;
-            try { return GetCollection().FindAll().Any(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n)); }
-            catch { return false; }
+            if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return false; // no store at all holds nothing
+            return NodeStateFaultException.OnRead("the bridge refund records", () => GetCollection().FindAll().Any(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n)));
         }
 
         /// <summary>Records the refund unless one is recorded under its id. A storage fault stops the node as a failed apply.</summary>

@@ -91,12 +91,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return ReadAllocations(exit?.AllocationsJson);
         }
 
-        /// <summary>A list of allocations as this node wrote it to an exit's record; empty when there is none or it cannot be read.</summary>
+        /// <summary>
+        /// A list of allocations as this node wrote it to an exit's record; empty when there is none. A list that does not
+        /// read is a damaged row of this node (it wrote every one from a serialized list) and throws: read as empty, it made
+        /// an exit on watched vaults an unwatched one here alone.
+        /// </summary>
         private static List<PoolUnlockAllocation> ReadAllocations(string? json)
         {
             if (string.IsNullOrWhiteSpace(json)) return new List<PoolUnlockAllocation>();
-            try { return JsonConvert.DeserializeObject<List<PoolUnlockAllocation>>(json) ?? new List<PoolUnlockAllocation>(); }
-            catch { return new List<PoolUnlockAllocation>(); }
+            return VerifiedXCore.Data.NodeStateFaultException.OnRead("a bridge exit's recorded allocations",
+                () => JsonConvert.DeserializeObject<List<PoolUnlockAllocation>>(json) ?? new List<PoolUnlockAllocation>());
         }
 
         /// <summary>
@@ -241,7 +245,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return null;
                 }
             }
-            catch (Exception ex)
+            // What the transaction says that cannot be read is refused; a fault of this node's own store is passed on (in a
+            // block's apply the step fails and the block is flagged), never read as "not refused here".
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsNodeLocalFault(ex))
             {
                 return $"The bridge exit transaction could not be read: {ex.Message}";
             }

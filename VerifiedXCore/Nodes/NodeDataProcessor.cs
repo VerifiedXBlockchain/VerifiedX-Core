@@ -29,6 +29,12 @@ namespace VerifiedXCore.Nodes
                         ErrorLogUtility.LogError($"Oversized or invalid block payload from {ipAddress}. Size: {data?.Length ?? 0} bytes", "NodeDataProcessor.ProcessData");
                         return;
                     }
+                    // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
+                    if (PeerReplyLimits.BlockTextRefusal(data) is { } refusal)
+                    {
+                        ErrorLogUtility.LogError($"Block payload from {ipAddress} is no block: {refusal}.", "NodeDataProcessor.ProcessData");
+                        return;
+                    }
 
                     var nextBlock = JsonConvert.DeserializeObject<Block>(data);
 

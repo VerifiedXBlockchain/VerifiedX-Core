@@ -196,8 +196,40 @@ namespace VerifiedXCore.Tests
             var tx = new Transaction { Hash = padded, ToAddress = padded, FromAddress = padded, Signature = padded, Data = null };
 
             Assert.True(P2PServer.TransactionQueueCost(tx) >= 4 * padded.Length);
-            Assert.Equal(1024 + 10, P2PServer.TransactionQueueCost(new Transaction { Data = "0123456789" }));
+            Assert.Equal(1024 + 20, P2PServer.TransactionQueueCost(new Transaction { Data = "0123456789" }));
             Assert.Equal(1024, P2PServer.TransactionQueueCost(null));
+        }
+
+        [Fact]
+        public void TransactionCost_IsTheMemoryItsDecodedTextHolds()
+        {
+            // A character of decoded text is two bytes in memory, whatever it was on the wire.
+            var data = new string('d', 1_000_000);
+            var tx = new Transaction { Hash = new string('h', 64), ToAddress = new string('t', 34), FromAddress = new string('f', 34), Signature = new string('s', 190), Data = data };
+
+            Assert.Equal(1024 + 2 * (1_000_000 + 64 + 34 + 34 + 190), P2PServer.TransactionQueueCost(tx));
+            Assert.True(P2PServer.TransactionQueueCost(tx) >= sizeof(char) * data.Length);
+        }
+
+        [Fact]
+        public async Task TransactionsOfOnePeer_AreAdmittedUpToThePeerBudgetOfMemory()
+        {
+            const string ip = "10.48.0.1";
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Near the largest a hub message carries: each holds 2.3 MB of text once decoded.
+            var tx = new Transaction { Data = new string('d', 1_150_000) };
+
+            var requests = Enumerable.Range(0, 6)
+                .Select(_ => Send(ip, P2PServer.TransactionQueueCost(tx), SignalRMessageType.Transaction, gate.Task)).ToList();
+
+            var admitted = requests.Count(t => !t.IsFaulted);
+            Assert.Equal(2, admitted);
+            Assert.True((long)admitted * sizeof(char) * tx.Data.Length <= Globals.MaxBufferCostPerIP, "what the admitted requests hold is within the budget");
+
+            Interlocked.Exchange(ref Globals.MessageLocks[ip].DelayLevel, 0);
+            gate.SetResult(true);
+            foreach (var request in requests.Where(t => !t.IsFaulted))
+                Assert.True(await request);
         }
 
         private static Task<bool> Send(string ip, int cost, SignalRMessageType type, Task<bool> work)
