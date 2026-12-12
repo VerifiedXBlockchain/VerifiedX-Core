@@ -1524,6 +1524,14 @@ namespace VerifiedXCore
         public static long SaleBuyerCapHeight = long.MaxValue;
         public const long SaleBuyerCapTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a vBTC V2 vault's UID is made from its owner's address: the part before its time is the hash of the owner,
+        /// the time and a counter (FrostDkgAttestation.UidBoundTo), so nobody but the owner can create a vault under the UID its key
+        /// ceremony ran under, and a node with no record of the vault cannot hand out another's deposit address under it.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultUidBoundHeight = long.MaxValue;
+        public const long VaultUidBoundTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vault coin is credited as backing only when its vault can spend it: not a payment to a key already
         /// replaced, and not one worth no more than its input at the sweep rate unless the vault made it (BtcVaultKeys.Backs);
         /// and a dust coin under a stranded key no longer stops the vault's bridge locks.

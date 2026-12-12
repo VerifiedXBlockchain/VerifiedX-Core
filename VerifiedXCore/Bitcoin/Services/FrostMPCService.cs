@@ -380,7 +380,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 run.Attempts = attempt;
                 var auth = preSignedAuths is { Count: > 0 } ? preSignedAuths[attempt - 1] : null;
                 // A rerun runs under a fresh UID: the one a web wallet's owner delegated for it (TM-K1), else a new one.
-                var contractUid = attempt == 1 ? ceremonyId : (auth?.ContractUid ?? newContractUid?.Invoke() ?? FrostDkgAttestation.NewContractUid());
+                // A creation's rerun UID is made from its owner (FrostDkgAttestation.UidBoundTo); a re-key's names the vault it re-keys.
+                var contractUid = attempt == 1 ? ceremonyId
+                    : (auth?.ContractUid ?? newContractUid?.Invoke() ?? (rekeyOf == null ? FrostDkgAttestation.NewContractUid(ownerAddress) : FrostDkgAttestation.NewContractUid()));
                 var sessionId = !string.IsNullOrEmpty(auth?.SessionId) ? auth!.SessionId : FrostDkgLeaderAuth.NewSessionId(leaderAddress);
                 LogUtility.Log($"[FROST MPC] DKG attempt {attempt}/{attempts}. Ceremony: {ceremonyId}, Contract: {contractUid}, Session: {sessionId}, " +
                     $"Validators: {participants.Count}, Threshold: {threshold}%, PreSigned: {auth != null}", "FrostMPCService.CoordinateDKGCeremony");
