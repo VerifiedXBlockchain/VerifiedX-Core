@@ -64,8 +64,9 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal static string? WithinSourceBudget(string path, string? source, string text)
         {
+            text = OneLine(text);
             if (string.IsNullOrEmpty(source)) return text;
-            var name = source.Length > 128 ? source.Substring(0, 128) : source;
+            var name = Escaped(source.Length > 128 ? source.Substring(0, 128) : source, 0);
             var key = path + "|" + name;
             var minute = Clock() / 60_000;
             if (!Sources.TryGetValue(key, out var count))
@@ -109,13 +110,58 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// <paramref name="text"/> as the one line it is written as. The line breaks a writer puts before its line stay;
+        /// every later line break or other control character (a tab aside) is written as its escape (<c>\n</c>,
+        /// <c>\r</c>, <c>\u001B</c>). A line quotes text a sender chose (a lock id, an address): written as given, a
+        /// line break in it began a line that read as the node's own, and an ESC sequence reached the terminal a log
+        /// is read in. Text with none of these is returned as it is.
+        /// </summary>
+        internal static string OneLine(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            var start = 0;
+            while (start < text.Length && (text[start] == '\r' || text[start] == '\n')) start++;
+            return Escaped(text, start);
+        }
+
+        private static bool BreaksALine(char c) => (char.IsControl(c) && c != '\t') || c == '\u2028' || c == '\u2029';
+
+        /// <summary><paramref name="text"/> with what would break its line, from <paramref name="start"/> on, written as escapes.</summary>
+        private static string Escaped(string text, int start)
+        {
+            var at = start;
+            while (at < text.Length && !BreaksALine(text[at])) at++;
+            if (at == text.Length) return text;
+            // An escape is longer than what it stands for, and a line keeps only a line's length: the line is built no
+            // further than that, whatever the length of the text, and says how much of it was left.
+            const int limit = LogUtility.MaxMessageChars + 512;
+            if (at > limit) at = limit;
+            var line = new System.Text.StringBuilder(Math.Min(text.Length, limit) + 16).Append(text, 0, at);
+            for (; at < text.Length && line.Length < limit; at++)
+            {
+                var c = text[at];
+                if (!BreaksALine(c)) line.Append(c);
+                else if (c == '\n') line.Append("\\n");
+                else if (c == '\r') line.Append("\\r");
+                else line.Append("\\u").Append(((int)c).ToString("X4"));
+            }
+            if (at == text.Length) return line.ToString();
+            var left = text.Length - at + line.Length - LogUtility.MaxMessageChars;
+            line.Length = LogUtility.MaxMessageChars;
+            return line.Append("... [").Append(left).Append(" more characters]").ToString();
+        }
+
+        /// <summary>
         /// Appends <paramref name="text"/> to the log at <paramref name="path"/>. <paramref name="source"/> is the place
         /// the line names itself by, counted against <see cref="MaxLinesPerSourceAMinute"/>; null for a line that names none.
         /// </summary>
-        public static async Task AppendAsync(string path, string text, string? source)
+        public static Task AppendAsync(string path, string text, string? source) =>
+            WithinSourceBudget(path, source, text) is { } within ? AppendCountedAsync(path, within) : Task.CompletedTask;
+
+        /// <summary>Appends what <see cref="WithinSourceBudget"/> gave for a line: it is counted and made one line already.</summary>
+        internal static async Task AppendCountedAsync(string path, string text)
         {
-            if (WithinSourceBudget(path, source, text) is not { } within) return;
-            text = Bounded(within); // cut before waiting: a write waits holding only what will be written
+            text = Bounded(text); // cut before waiting: a write waits holding only what will be written
             var gate = Gates.GetOrAdd(path, _ => new Gate());
             if (Interlocked.Increment(ref gate.Waiting) > MaxWaitingWrites) { Interlocked.Decrement(ref gate.Waiting); return; }
             try
@@ -133,8 +179,12 @@ namespace VerifiedXCore.Utilities
         /// <summary>Appends <paramref name="text"/> to the log at <paramref name="path"/>, waiting for it (<paramref name="source"/> as in <see cref="AppendAsync"/>).</summary>
         public static void Append(string path, string text, string? source)
         {
-            if (WithinSourceBudget(path, source, text) is not { } within) return;
-            text = Bounded(within);
+            if (WithinSourceBudget(path, source, text) is { } within) AppendCounted(path, within);
+        }
+
+        private static void AppendCounted(string path, string text)
+        {
+            text = Bounded(text);
             var gate = Gates.GetOrAdd(path, _ => new Gate());
             if (Interlocked.Increment(ref gate.Waiting) > MaxWaitingWrites) { Interlocked.Decrement(ref gate.Waiting); return; }
             try
@@ -151,7 +201,7 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>Appends each of <paramref name="lines"/>, each followed by a line break.</summary>
         public static void AppendLines(string path, IEnumerable<string> lines) =>
-            Append(path, string.Concat(lines.Select(l => Bounded(l) + Environment.NewLine)), source: null);
+            AppendCounted(path, string.Concat(lines.Select(l => Bounded(Escaped(l ?? "", 0)) + Environment.NewLine)));
 
         /// <summary>The size of the log at <paramref name="path"/>, read from the file system and not from its contents.</summary>
         public static long Length(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
