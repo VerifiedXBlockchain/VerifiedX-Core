@@ -473,8 +473,9 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// From Globals.VaultChangingHandsHeight a watched vault is not transferred (Transfer()) or put on sale (Sale_Start(),
-        /// M_Sale_Start()) while it holds more than <see cref="VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats"/>
+        /// From Globals.VaultChangingHandsHeight a watched vault is not transferred (Transfer()), put on sale (Sale_Start(),
+        /// M_Sale_Start()) or sold (Sale_Complete(), M_Sale_Complete(): a deposit may be credited while the sale is open) while it
+        /// holds more than <see cref="VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats"/>
         /// of deposits not yet buried as deep as their value asks: its seller would be paid in full for Bitcoin a
         /// reorganisation within the wait can still take back, and the buyer would carry that. Up to that amount the risk
         /// is an ordinary deposit's at the usual depth (and anyone can make a vault's small coin young by a large deposit
@@ -485,7 +486,8 @@ namespace VerifiedXCore.Services
             if (height < Globals.VaultChangingHandsHeight || tx?.Data == null) return null;
             var (ok, _, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);
             if (!ok || string.IsNullOrEmpty(uid)) return null;
-            var sale = tx.TransactionType == TransactionType.NFT_SALE && (function == "Sale_Start()" || function == "M_Sale_Start()");
+            var sale = tx.TransactionType == TransactionType.NFT_SALE
+                && (function == "Sale_Start()" || function == "M_Sale_Start()" || function == "Sale_Complete()" || function == "M_Sale_Complete()");
             var move = ContractFunctionTypes.Contains(tx.TransactionType) && function == "Transfer()";
             if (!sale && !move) return null;
             uid = SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID ?? uid;

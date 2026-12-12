@@ -1100,7 +1100,13 @@ namespace VerifiedXCore.Tests
                 if (fromTheHeight)
                 {
                     await RefusedInBlock(TransferVault(vault.Uid, _holder), "not yet buried as deep as their value asks");
+                    // A sale is held to it when it starts and when it completes (a deposit may come in while it is open).
+                    VfxTx Sale(string function, V from) => SignedBy(from, Minter.Address, TransactionType.NFT_SALE,
+                        new { Function = function, ContractUID = vault.Uid, NextOwner = _holder.Address, SoldFor = 1M, KeySign = "k" });
+                    foreach (var (function, from) in new[] { ("M_Sale_Start()", Minter), ("Sale_Start()", Minter), ("M_Sale_Complete()", _holder), ("Sale_Complete()", _holder) })
+                        Assert.Contains("not yet buried", VerifiedXCore.Services.LedgerIntegrityRules.VaultChangesHandsWithMatureCoins(Sale(function, from), Tip + 1) ?? "");
                     while (BtcDepositMaturity.YoungSats(vault.Uid) > 0) await Deposit(vault.Script, 1_000);
+                    Assert.Null(VerifiedXCore.Services.LedgerIntegrityRules.VaultChangesHandsWithMatureCoins(Sale("M_Sale_Complete()", _holder), Tip + 1));
                 }
                 await Mine(TransferVault(vault.Uid, _holder));
                 Assert.Equal(_holder.Address, SmartContractStateTrei.GetSmartContractState(vault.Uid)!.OwnerAddress);
