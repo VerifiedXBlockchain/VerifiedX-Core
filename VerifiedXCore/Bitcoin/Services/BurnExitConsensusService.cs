@@ -499,12 +499,14 @@ namespace VerifiedXCore.Bitcoin.Services
             && StateData.StateAppliedThrough >= minedAt;
 
         /// <summary>
-        /// Whether the exit just run left a transaction to be mined: a Bitcoin exit sent as a VFX transaction or on to its
-        /// FROST signing, or a VFX pool unlock broadcast (complete for this caster, its locks drawn only once it is mined).
+        /// Whether the exit just run left a transaction whose locks the next exit's plan must see drawn: a Bitcoin exit sent
+        /// as a VFX transaction or on to its FROST signing, or a VFX pool unlock broadcast (complete for this caster, its
+        /// locks drawn only once it is mined). A refund draws no lock, so the next exit does not wait for it to be mined.
         /// </summary>
         internal static bool SentAnExit(ProcessedBurnRecord record, long tipBefore) =>
             record.Status is BurnExitStatus.VfxTxCreated or BurnExitStatus.FrostInProgress
-            || (record.Status == BurnExitStatus.Complete && record.CompletionBroadcastAtBlock > 0 && record.CompletionBroadcastAtBlock >= tipBefore);
+            || (record.Status == BurnExitStatus.Complete && !record.IsRefund
+                && record.CompletionBroadcastAtBlock > 0 && record.CompletionBroadcastAtBlock >= tipBefore);
 
         /// <summary>A round short of the threshold: the burn waits (<see cref="RetryDelaySeconds"/>) before it is tried again.</summary>
         internal static long NoteShortRound(ProcessedBurnRecord record, long now)
