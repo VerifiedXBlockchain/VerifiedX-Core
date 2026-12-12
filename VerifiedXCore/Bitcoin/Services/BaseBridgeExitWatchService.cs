@@ -736,6 +736,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var providerAtFault = false;
             // Whether a burn that was read could not be handled (this node's failing): the range is narrowed, as before.
             var handlingFailed = false;
+            // Whether a burn was read while this node was not a caster, so neither kept nor handed on.
+            var notHandedOn = false;
 
             // Both kinds of burn are read before either is handled: a burn's id counts every bridge burn of its transaction
             // (BaseBridgeService.BurnId). A provider that could not read one kind has not read the range.
@@ -850,7 +852,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         var txHash = burnId; // the burn's id: its transaction's hash, with its position when that holds several
 
                         // Kept for a restart until the chain redeems it, also when this read repeats one whose state was not saved.
-                        if (Globals.IsBlockCaster) NoteOpenBurn(state, txHash, (long)(log.BlockNumber?.Value ?? 0),
+                        if (!Globals.IsBlockCaster) notHandedOn = true;
+                        else NoteOpenBurn(state, txHash, (long)(log.BlockNumber?.Value ?? 0),
                             BurnExitConsensusService.BurnExitType.VfxPoolUnlock, (decimal)amount / 100_000_000M, burner, vfxDest);
 
                         if (BurnExitConsensusService.IsAlreadyProcessed(txHash, BurnExitConsensusService.BurnExitType.VfxPoolUnlock, (decimal)amount / 100_000_000M, burner, "", vfxDest))
@@ -907,7 +910,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     var txHash = burnId; // the burn's id: its transaction's hash, with its position when that holds several
 
                     // Kept for a restart until the chain redeems it, also when this read repeats one whose state was not saved.
-                    if (Globals.IsBlockCaster) NoteOpenBurn(state, txHash, (long)(log.BlockNumber?.Value ?? 0),
+                    if (!Globals.IsBlockCaster) notHandedOn = true;
+                    else NoteOpenBurn(state, txHash, (long)(log.BlockNumber?.Value ?? 0),
                         BurnExitConsensusService.BurnExitType.BtcExit, (decimal)amount / 100_000_000M, burner, btcDest);
 
                     if (BurnExitConsensusService.IsAlreadyProcessed(txHash, BurnExitConsensusService.BurnExitType.BtcExit, (decimal)amount / 100_000_000M, burner, btcDest, ""))
@@ -946,14 +950,15 @@ namespace VerifiedXCore.Bitcoin.Services
 
             if (retrying)
             {
-                // Read: cleared. Not read: kept, after the others, and read again in its turn.
+                // Read, and its burns kept and handed on: cleared. Not read, or a burn in it read while this node was not a
+                // caster (its role changed during the read): kept, after the others, and read again in its turn.
                 state.UnreadBlocks.Remove(from);
-                if (scanFailed) state.UnreadBlocks.Add(from);
-                else LogUtility.Log($"[BaseBridgeExit] Base block {from}, which the cursor had moved past without reading it, has now been read.",
+                if (scanFailed || notHandedOn) state.UnreadBlocks.Add(from);
+                else if (!notHandedOn) LogUtility.Log($"[BaseBridgeExit] Base block {from}, which the cursor had moved past without reading it, has now been read.",
                     "BaseBridgeExitWatchService.PollOnceInternal");
                 SaveCursorFromPoll(state);
                 _behind = true; // the cursor's own reading goes on at the next poll
-                return (processed, state.LastScannedBlock, scanFailed
+                return (processed, state.LastScannedBlock, scanFailed || notHandedOn
                     ? $"Base block {from} (moved past earlier) could not be read again yet"
                     : $"Base block {from} (moved past earlier) read");
             }
