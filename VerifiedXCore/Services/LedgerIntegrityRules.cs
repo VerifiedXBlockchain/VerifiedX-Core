@@ -625,6 +625,38 @@ namespace VerifiedXCore.Services
             TransactionType.TKNZ_WD_ARB, TransactionType.TKNZ_WD_OWNER,
         };
 
+        /// <summary>The vBTC transactions whose Data carries amounts and fee rates their senders write.</summary>
+        private static readonly HashSet<TransactionType> VbtcAmountTypes = new()
+        {
+            TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_COIN_PIN,
+            TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
+            TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC,
+        };
+
+        /// <summary>The reason a vBTC amount or fee rate written other than as a JSON number is refused.</summary>
+        internal const string AmountNotANumberReason = "A vBTC transaction's amounts and fee rates are JSON numbers, and its sats and fee rates whole ones.";
+
+        /// <summary>
+        /// From Globals.CanonicalReadsHeight a vBTC transaction's Amount and TotalAmount (and each of its Inputs' Amount and
+        /// its Allocations' UnlockAmount) are JSON numbers, and its AmountSats, TotalAmountSats and FeeRate whole JSON numbers. Their readers convert text too, with thousands
+        /// separators, a sign and spaces ("5,5" read as 55), and round a fraction where a whole number is meant, so one value
+        /// had many spellings and a decimal comma asked for ten times the amount. Null when the rule passes; Data that does
+        /// not read as strict JSON is left to the transaction's own rules.
+        /// </summary>
+        public static string? AmountsAreNumbers(Transaction tx, long height)
+        {
+            if (tx?.Data == null || height < Globals.CanonicalReadsHeight || !VbtcAmountTypes.Contains(tx.TransactionType)) return null;
+            if (!ConsensusData.TryRead(tx.Data, out var root, out _)) return null;
+            static bool Number(JToken? t) => t == null || t.Type is JTokenType.Integer or JTokenType.Float or JTokenType.Null;
+            static bool Whole(JToken? t) => t == null || t.Type is JTokenType.Integer or JTokenType.Null;
+            static bool Read(JToken? t) => t is not JObject o
+                || (Number(o["Amount"]) && Number(o["TotalAmount"]) && Whole(o["AmountSats"]) && Whole(o["TotalAmountSats"]) && Whole(o["FeeRate"])
+                    && (o["Inputs"] is not JArray inputs || inputs.All(i => i is not JObject input || Number(input["Amount"])))
+                    && (o["Allocations"] is not JArray allocations || allocations.All(a => a is not JObject allocation || Number(allocation["UnlockAmount"]))));
+            var ok = root is JArray items ? items.All(Read) : Read(root);
+            return ok ? null : AmountNotANumberReason;
+        }
+
         /// <summary>
         /// The refusal VerifyTX's function dispatch gives a rewriting call (<see cref="ContractRewritingFunctions"/>) from
         /// an address that may not make it: Update() and Transfer() from anyone but the stored contract's owner, and the
@@ -1304,8 +1336,15 @@ namespace VerifiedXCore.Services
                     // refused, so no reader that falls back on a body it cannot run ever meets one a limit stopped.
                     // Always at admission, in a block from ContractRunLimitsHeight (and from ContractReadLimitsHeight, where
                     // the read also counts against the transaction's ContractReadBudget).
-                    if ((!inBlock || height >= Globals.ContractRunLimitsHeight || readLimits) && VerifiedXCore.Trillium.ContractRunLimits.StoppedBy(body) is { } stopped)
+                    // From Globals.TokenIconFormatHeight a token icon in the body is empty or a small PNG or JPEG image
+                    // (TokenIconFormat), judged on this same read: wallets draw it for every holder.
+                    var runRead = !inBlock || height >= Globals.ContractRunLimitsHeight || readLimits;
+                    var iconRule = height >= Globals.TokenIconFormatHeight;
+                    SmartContractMain? read = null;
+                    if ((runRead || iconRule) && VerifiedXCore.Trillium.ContractRunLimits.StoppedBy(body, out read) is { } stopped && runRead)
                         return $"Contract code costs more to run than a contract may: {stopped}";
+                    if (iconRule && TokenIconFormat.ContractRefusal(read) is { } badIcon)
+                        return badIcon;
                 }
                 catch (Exception ex)
                 {

@@ -1,5 +1,6 @@
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.Services
 {
@@ -81,11 +82,14 @@ namespace VerifiedXCore.Bitcoin.Services
             if (tx == null || state == null || !AppliesTo(tx.TransactionType)) return (true, "");
             if (string.IsNullOrWhiteSpace(tx.Data)) return (true, "");
 
-            JObject jobj;
-            try { jobj = JObject.Parse(tx.Data); }
-            catch { return (true, ""); }
-
             var at = height ?? ((Globals.LastBlock?.Height ?? -1) + 1);
+
+            // From Globals.CanonicalReadsHeight Data is read with every string kept as written, as the transaction's own
+            // rules read it: JObject.Parse turned a date-shaped lock id into a date in this node's time zone, so the locks a
+            // block claimed, and whether two of them were one, depended on where the node ran.
+            JObject jobj;
+            try { jobj = at >= Globals.CanonicalReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
+            catch { return (true, ""); }
 
             // Bridge locks claim nothing but room under the ceiling: the block's locks together stay under it
             // (BridgeLockCeiling, from Globals.SeatRolesHeight). Below that height a lock passes as before.

@@ -59,5 +59,38 @@ namespace VerifiedXCore.Tests
             }
             finally { BaseRpc.MaxAnswerBytes = prior; }
         }
+
+        /// <summary>
+        /// One block's events are as long as its gas pays for. A read the caller says is of one block takes an answer up
+        /// to the longer limit it names, and no other read does.
+        /// </summary>
+        [Fact]
+        public async Task AReadOfOneBlock_TakesALongerAnswer_AndOnlyThatReadDoes()
+        {
+            var prior = BaseRpc.MaxAnswerBytes;
+            BaseRpc.MaxAnswerBytes = 256 * 1024;
+            try
+            {
+                var providers = Providers(2);
+                foreach (var p in providers)
+                    p.On = (method, _) => method == "eth_getLogs" ? new JArray(Enumerable.Range(0, 16).Select(_ => Log(32 * 1024))) : null;
+                var block = new NewFilterInput
+                {
+                    FromBlock = new BlockParameter(new HexBigInteger(900)), ToBlock = new BlockParameter(new HexBigInteger(900)), Address = new[] { Contract },
+                };
+
+                var wide = await BaseRpc.AuthorizingEachAsync(providers.Select(p => p.Url), web3 => web3.Eth.Filters.GetLogs.SendRequestAsync(block));
+                Assert.All(wide, r => Assert.False(r.Read));
+
+                var one = await BaseRpc.AuthorizingEachAsync(providers.Select(p => p.Url), web3 => web3.Eth.Filters.GetLogs.SendRequestAsync(block), maxAnswerBytes: 4 * 1024 * 1024);
+                Assert.All(one, r => Assert.True(r.Read, r.Reason));
+                Assert.All(one, r => Assert.Equal(16, r.Value!.Length));
+
+                // And that read's own limit holds too.
+                var over = await BaseRpc.AuthorizingEachAsync(providers.Select(p => p.Url), web3 => web3.Eth.Filters.GetLogs.SendRequestAsync(block), maxAnswerBytes: 512 * 1024);
+                Assert.All(over, r => Assert.False(r.Read));
+            }
+            finally { BaseRpc.MaxAnswerBytes = prior; }
+        }
     }
 }
