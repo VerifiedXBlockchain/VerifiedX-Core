@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
@@ -48,10 +49,14 @@ namespace VerifiedXCore.Tests
         [InlineData(false)]
         public async Task AReKeyWhoseParticipantHasLeftSince_IsRecorded_FromTheHeight(bool fromTheHeight) => await WithSiblingRules(fromTheHeight, async () =>
         {
-            var (vault, _, _, ceremonies) = await DueWithCeremonies(2);
+            var (vault, k0, _, ceremonies) = await DueWithCeremonies(2);
             var (k2, k1) = (ceremonies[0], ceremonies[1]);
             await Mine(RekeyTx(vault, k2.Proof));
             var stillHere = Signers.Take(3).ToList();
+            // Who could take part when the key fell due is saved on it then (from the height), the one leaving below with them.
+            var saved = BtcAttestStore.ScriptRow(k0.ScriptHex)!.EligibleWhenDue;
+            if (fromTheHeight) Assert.Contains(stillHere[2].Address, saved!);
+            else Assert.Null(saved);
             await ToNextEpoch(stillHere.Take(2), leaving: stillHere.Skip(2));   // one of K1's participants leaves
             var tx = RekeyTx(vault, k1.Proof);
             var (ok, why) = await Verify(tx, Tip + 1);
@@ -62,14 +67,59 @@ namespace VerifiedXCore.Tests
             return true;
         });
 
+        /// <summary>
+        /// The other branch's key fell due sooner, its ceremony ran, and the sweep there paid the key before the key fell due
+        /// here. From the height the key is watched from a little before its ceremony's time, so the payment, attested here
+        /// before the due block and more than a day of Bitcoin blocks ago, is still reported and swept to the current key.
+        /// </summary>
         [Fact]
-        public async Task FromTheHeight_TheCapCountsOnlySiblingsHoldingCoins() => await WithSiblingRules(true, async () =>
+        public async Task FromTheHeight_ASiblingPaidBeforeTheKeyFellDueHere_IsWatchedFromItsCeremony() => await WithSiblingRules(true, async () =>
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            var deposit = await Deposit(vault.Script, 200_000);
+            var k0 = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+            var stillHere = Signers.Take(3).ToList();
+            // On the other branch: the key fell due, its ceremony ran, and its sweep paid the new key, Bitcoin timed as now.
+            var there = Ceremony(vault.Uid, stillHere, 2, stillHere[1].Address, dueOnOtherBranch: 1);
+            _btc.Skip((uint)Math.Max(0, VerifiedXCore.Utilities.TimeUtil.GetTime() - _btc.Header(_btc.Tip).Time));
+            var paidAt = _btc.Mine(Pay(new[] { OutputTo(deposit, ScriptOf(k0.DepositAddress)) }, (there.Script, 199_000)));
+            await Report(paidAt);
+            await Quiet();
+            await Quiet();
+            Assert.True(BtcAttestStore.GetMeta()!.EventsThroughHeight - BtcAttestRules.WatchBackBlocks > paidAt);
+
+            // Here the key falls due only now, and this branch re-keys it.
+            await ToNextEpoch(stillHere, leaving: Signers.Skip(3));
+            await Mine(RekeyTx(vault.Uid, Ceremony(vault.Uid, stillHere, 2, stillHere[0].Address).Proof));
+            await Mine(RekeyTx(vault.Uid, there.Proof));
+            var sibling = BtcAttestStore.ScriptRowsForVault(vault.Uid).Single(k => k.KeyUID == there.KeyUid);
+            Assert.True(sibling.WatchFromBitcoinHeight <= paidAt, $"watched from {sibling.WatchFromBitcoinHeight}, paid at {paidAt}");
+
+            var planner = new BtcReportPlanner();
+            for (var i = 0; i < 20 && BtcAttestStore.Total(vault.Uid).HeldSats == 0; i++)
+            {
+                var plan = planner.Plan(new ChainView(_btc), Tip);
+                if (plan.Reports.Count == 0) break;
+                var report = Signed(plan.Reports[0].Report);
+                var (ok, why) = await Verify(report, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, report);
+            }
+            Assert.Equal(199_000, BtcAttestStore.Total(vault.Uid).HeldSats);
+            return true;
+        });
+
+        /// <summary>From the height no cap refuses a re-key made on another branch: a capped one left what was paid to its key with no way back.</summary>
+        [Fact]
+        public async Task FromTheHeight_KeysMadeOnOtherBranches_AreNotCapped() => await WithSiblingRules(true, async () =>
         {
             var (vault, _, _, ceremonies) = await DueWithCeremonies(BtcVaultKeys.MaxSiblingsPerKey + 2);
             await Mine(RekeyTx(vault, ceremonies[0].Proof));
             foreach (var other in ceremonies.Skip(1))
-                await Mine(RekeyTx(vault, other.Proof));                           // none holds a coin: none fills the cap
+                await Mine(RekeyTx(vault, other.Proof));
             Assert.Equal(BtcVaultKeys.MaxSiblingsPerKey + 1, BtcAttestStore.ScriptRowsForVault(vault).Count(k => k.SiblingOfScriptHex != null));
+            Assert.Equal(ceremonies[0].KeyUid, BtcAttestStore.ScriptRowForVault(vault)!.KeyUID);
             return true;
         });
     }

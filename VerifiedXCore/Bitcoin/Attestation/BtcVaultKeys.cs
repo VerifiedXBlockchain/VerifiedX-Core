@@ -170,6 +170,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // hold most keys, and a lookup per key and holder grew with vaults times validators (fourth review, round 2).
             // Nothing changes the bonds while the count runs.
             var healthyByAddress = new Dictionary<string, bool>(StringComparer.Ordinal);
+            // Who a re-key ceremony at this block could include, as a re-key here is judged (Refusal): saved on each key that
+            // falls due in it, from Globals.ReplacedKeyCoinsHeight. Worked out once, only if a key falls due.
+            List<string>? eligibleNow = null;
+            List<string> EligibleNow() => eligibleNow ??= FrostDkgAttestation.Canonical(FrostDkgAttestation.EligibleSet(false, vfxHeight,
+                () => VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db)));
             bool Counts(string address)
             {
                 if (!healthyByAddress.TryGetValue(address, out var counts))
@@ -203,6 +208,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince && key.RekeyDueSinceTimestamp == dueTime) continue;
                 key.HealthyHolders = healthy;
                 key.HealthCheckedAtVfxHeight = vfxHeight;
+                if (dueSince == 0) key.EligibleWhenDue = null;
+                else if (key.RekeyDueSinceVfxHeight == 0 && vfxHeight >= Globals.ReplacedKeyCoinsHeight) key.EligibleWhenDue = EligibleNow();
                 key.RekeyDueSinceVfxHeight = dueSince;
                 key.RekeyDueSinceTimestamp = dueTime;
                 BtcAttestStore.SaveScript(key, db);
@@ -693,11 +700,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The key the new one was made to replace: the vault's current key, or the replaced one it was made for.
             var replaced = siblingOf ?? current;
             // From Globals.ReplacedKeyCoinsHeight a sibling is judged on the conditions true when the key it replaces fell due
-            // (the branch it was mined on made it then), and the cap counts only siblings holding coins: one that holds
-            // nothing keeps no Bitcoin from the vault.
+            // (the branch it was mined on made it then), and no cap refuses it: a cap left the Bitcoin paid to the key past it
+            // with no way back. Each needs a ceremony two thirds of the eligible validators attested, naming this key, and is
+            // recorded retired, so what is paid to it is swept to the current key.
             var asWhenDue = siblingOf != null && vfxHeight >= Globals.ReplacedKeyCoinsHeight;
-            if (siblingOf != null && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db)
-                    .Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex && (!asWhenDue || HeldUnder(k, db) > 0)) >= MaxSiblingsPerKey)
+            if (siblingOf != null && !asWhenDue && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db)
+                    .Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex) >= MaxSiblingsPerKey)
                 return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
             var vault = VBTCChainView.GetVault(rekey.ContractUID);
             if (vault == null) return $"vault {rekey.ContractUID} is not in state";
@@ -763,17 +771,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // validation reads that state and apply reads it after the block's earlier transactions, and a participant's
             // exit placed before the re-key in the same block made apply skip a re-key validation had accepted.
             var eligibleBefore = vfxHeight >= Globals.RekeyEligibleBeforeBlockHeight;
-            // A sibling's participants, from Globals.ReplacedKeyCoinsHeight, as the validators stood when its key fell due: one
-            // that has left since does not make the Bitcoin paid to the key on the other branch unreachable.
-            var judgedAt = asWhenDue ? siblingOf!.RekeyDueSinceVfxHeight : vfxHeight;
+            // A sibling's participants, from Globals.ReplacedKeyCoinsHeight, against who could take part when its key fell due
+            // (saved on the key then): one that has left since does not make the Bitcoin paid to the key on the other branch
+            // unreachable. A key that fell due before the height has nothing saved and is judged as before.
+            var saved = asWhenDue ? siblingOf!.EligibleWhenDue : null;
+            var judgedAt = saved != null ? siblingOf!.RekeyDueSinceVfxHeight : vfxHeight;
             var ceremonyError = FrostDkgAttestation.Validate(feature, keyUid, proof.Owner ?? "",
-                () => asWhenDue
-                    ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleWhenDue(VBTCValidatorRegistry.GetActiveValidatorsAt(judgedAt - 1), judgedAt)
-                    : eligibleBefore
+                () => eligibleBefore
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
                     : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
                 rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(judgedAt),
-                pair: FrostDkgAttestation.PairActive(judgedAt), judgedAt: judgedAt);
+                pair: FrostDkgAttestation.PairActive(judgedAt), judgedAt: judgedAt, eligibleAsSaved: saved);
             if (ceremonyError != null) return ceremonyError;
 
             string scriptHex;
@@ -795,6 +803,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var firstSinceDue = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers)
                     .Find(x => x.LastModifiedHeight >= due).Where(x => x.AttestedAtVfxHeight >= due).Select(x => x.Height).DefaultIfEmpty(long.MaxValue).Min();
                 watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, firstSinceDue));
+                // From Globals.ReplacedKeyCoinsHeight its ceremony may predate this branch's due block (the key fell due sooner
+                // there): it is watched from the first attested header within four hours before the ceremony's time (a
+                // block's time may lag the clock), and no earlier than the key it replaces was.
+                if (asWhenDue && long.TryParse(KeyUidTime(keyUid), out var ceremonyTime))
+                    watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, FirstHeaderFrom(ceremonyTime - 4 * 3600, watchFrom, siblingOf.WatchFromBitcoinHeight, db)));
             }
             newKey = new VaultDepositScriptRow
             {
@@ -807,6 +820,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 SiblingOfScriptHex = siblingOf?.ScriptHex, RetiredAtVfxHeight = siblingOf != null ? vfxHeight : 0,
             };
             return null;
+        }
+
+        /// <summary>
+        /// The lowest attested height below <paramref name="below"/>, and not below <paramref name="floor"/>, whose header and
+        /// every one above it is timed at or after <paramref name="unixTime"/>: read down from <paramref name="below"/>,
+        /// stopping at the first header timed before. <paramref name="below"/> when there is none.
+        /// </summary>
+        private static long FirstHeaderFrom(long unixTime, long below, long floor, LiteDatabase? db)
+        {
+            var headers = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers);
+            var first = below;
+            for (var h = below - 1; h >= Math.Max(floor, 0); h--)
+            {
+                var row = headers.FindById(h);
+                if (row == null || !row.Active) break;
+                try { if (NBitcoin.BlockHeader.Parse(row.Hex, NBitcoin.Network.Main).BlockTime.ToUnixTimeSeconds() < unixTime) break; }
+                catch { break; }
+                first = h;
+            }
+            return first;
         }
 
         /// <summary>Keys made on other branches recorded for one replaced key, at most.</summary>

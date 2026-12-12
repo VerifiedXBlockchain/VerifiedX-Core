@@ -861,18 +861,6 @@ namespace VerifiedXCore.Services
             BurnActive(height) ? validators.Where(v => !SlashedBefore(Row(v.ValidatorAddress, db), height)).ToList() : validators;
 
         /// <summary>
-        /// The validators of <paramref name="active"/> (the set as of the block before <paramref name="height"/>) that a key
-        /// ceremony could include at <paramref name="height"/>, from what the chain keeps of that time: seats in force then,
-        /// aged and not exited before it. The balance is today's only, so it is not asked. For a re-key made on another branch
-        /// for a key since replaced here (Globals.ReplacedKeyCoinsHeight): it is judged as the validators stood when the key fell due.
-        /// </summary>
-        public static List<VBTCValidator> CeremonyEligibleWhenDue(IEnumerable<VBTCValidator> active, long height, LiteDatabase? db = null)
-        {
-            var seated = SeatsOnly(active.Where(v => v != null).ToList(), height);
-            return Active(height) ? seated.Where(v => AgedNotExitedBefore(Row(v.ValidatorAddress, db), height)).ToList() : seated;
-        }
-
-        /// <summary>
         /// <see cref="CeremonyEligible"/> with an exit mined in the block at <paramref name="height"/> itself not counted
         /// against a validator: aged at that height, as <see cref="IsAged"/> judges it (so the validators a ceremony picks
         /// for the next block are the ones it accepts), and not exited before it. A transaction judged in block validation
