@@ -531,5 +531,32 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BurnExitStatus.Pending, record.Status);
         }
 
+        /// <summary>
+        /// The stuck-exit lane runs beside the sweep's rounds. A round waiting a long time for its turn to execute looks stuck
+        /// by its age, and the lane reset its record and started another round on it: it leaves a round still running here alone.
+        /// </summary>
+        [Fact]
+        public async Task TheStuckExitLane_LeavesARoundStillRunningHereAlone()
+        {
+            Globals.IsChainSynced = true;
+            var waiting = Track(61, BurnExitType.VfxPoolUnlock, BurnExitStatus.ConsensusReached, r => { r.HandlerCasterAddress = "xHandler"; r.ConsensusVotes.Add(new CasterConsensusVote()); });
+            Globals.LastBlock = new Block { Height = 900 + 51 };
+            var active = (System.Collections.Concurrent.ConcurrentDictionary<string, byte>)typeof(BurnExitConsensusService)
+                .GetField("_activeRounds", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            Assert.True(active.TryAdd(waiting.BaseBurnTxHash, 0));
+            try
+            {
+                Assert.True(RoundRunning(waiting.BaseBurnTxHash));
+                await StuckCheck();
+                Assert.Equal(BurnExitStatus.ConsensusReached, waiting.Status);       // untouched
+                Assert.Equal("xHandler", waiting.HandlerCasterAddress);
+                Assert.Single(waiting.ConsensusVotes);
+            }
+            finally { active.TryRemove(waiting.BaseBurnTxHash, out _); }
+
+            await StuckCheck();                                                    // once it has returned, it is retried
+            Assert.Equal("", waiting.HandlerCasterAddress);
+        }
+
     }
 }
