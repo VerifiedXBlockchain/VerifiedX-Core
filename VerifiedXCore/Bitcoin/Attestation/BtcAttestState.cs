@@ -152,6 +152,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// and still swept; it backs no vBTC meanwhile. Fixed when the coin is credited.
         /// </summary>
         public bool BacksNothing { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.DepthAtCreditHeight"/>: the Bitcoin depth the coin needs before its owner can spend it or a
+        /// withdrawal can take it, fixed when it is credited (<see cref="BtcDepositMaturity.DepthAtCredit"/>), so credits added
+        /// to its block later (a new vault's backfill) cannot make it young again. 0 for a coin credited before the height,
+        /// whose depth is worked out when read.
+        /// </summary>
+        public int RequiredDepthAtCredit { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -581,6 +588,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Concat(coins.Find(x => x.SpentInHeight > bitcoinHeight))
                 .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First()).ToList();
         }
+
+        /// <summary>Every vault's coins made in the Bitcoin block at <paramref name="bitcoinHeight"/> (indexed).</summary>
+        public static List<VaultCoinRow> CoinsCreatedIn(long bitcoinHeight, LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Find(x => x.CreatedInHeight == bitcoinHeight).Where(c => c.CreatedInHeight == bitcoinHeight).ToList();
 
         /// <summary>The vault's Unspent coins (not pinned, not spent).</summary>
         public static List<VaultCoinRow> FreeCoinsOf(string scUID, LiteDatabase? db = null) =>
