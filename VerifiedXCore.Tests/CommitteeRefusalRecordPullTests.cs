@@ -253,6 +253,97 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The bridge's store fails on this node while the block's pool unlock is judged: the block is not judged. It is not
+        /// noted as refused for its contents, so no caster leaves its producer out for it, no restore is counted towards,
+        /// and once the store answers again the same block is taken. At admission the same fault takes the transaction
+        /// for now without refusing it.
+        /// </summary>
+        [Fact]
+        public async Task ABridgeStoreFaultWhileTheUnlockIsJudged_LeavesTheBlockUnjudged_AndItsProducerIn()
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Assert.True(CasterMembershipStore.TryAppend(_new, out var why, fromSync: true), why);   // the committee that voted
+            var unlock = Unlock(_casters.Take(2));
+            var block = NextBlock(_casters.Take(3), unlock);
+            var counted = BlockValidatorService.ConsecutiveTxFailures;
+            // The record of redeemed burns holds a row for this burn that no longer reads (damaged on this node): the read
+            // the unlock's duplicate check makes fails, and nothing before it in the block's checks reads that row.
+            var burn = VBTCBridgeConsumedBurn.Normalize(JObject.Parse(unlock.Data)["ExitBurnTxHash"]!.ToObject<string>());
+            var redeemed = DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeConsumedBurn.CollectionName);
+            VBTCBridgeConsumedBurn.GetCollection();
+            var damaged = redeemed.Insert(new LiteDB.BsonDocument { ["BaseBurnTxHash"] = burn, ["BlockHeight"] = "not a height", ["TxType"] = "POOL_UNLOCK" });
+            var since = DateTime.UtcNow;
+            try
+            {
+                Assert.Throws<NodeStateFaultException>(() => VBTCBridgeConsumedBurn.IsConsumed(burn));
+                Assert.False(await BlockValidatorService.ValidateBlock(block, false));
+                Assert.DoesNotContain(TxStep, StepsSince(since));                               // not refused for a transaction
+                Assert.False(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+                Assert.False(VerifiedXCore.Nodes.BlockcasterNode.ExcludeProducerOfRefusedBlock(block, triedAtTip: true));
+                Assert.Equal(counted, BlockValidatorService.ConsecutiveTxFailures);
+                Assert.Equal(block.Height - 1, Tip);
+
+                // At admission: no verdict either way, so nothing is refused (and no relayer is penalised for it).
+                await Assert.ThrowsAsync<NodeStateFaultException>(() => TransactionValidatorService.VerifyTX(unlock));
+            }
+            finally { redeemed.Delete(damaged); }
+
+            // The store answers again: the block is asked again and taken.
+            Assert.True(await BlockValidatorService.ValidateBlock(block, false));
+            Assert.Equal(block.Height, Tip);
+        }
+
+        private static VerifiedXCore.P2P.P2PValidatorServer ValidatorHubCalledFrom(string ip)
+        {
+            var context = new Moq.Mock<Microsoft.AspNetCore.SignalR.HubCallerContext>();
+            var features = new Microsoft.AspNetCore.Http.Features.FeatureCollection();
+            var connection = new Moq.Mock<Microsoft.AspNetCore.Http.Features.IHttpConnectionFeature>();
+            connection.Setup(x => x.RemoteIpAddress).Returns(System.Net.IPAddress.Parse(ip));
+            features.Set(connection.Object);
+            context.Setup(x => x.Features).Returns(features);
+            context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
+            return new VerifiedXCore.P2P.P2PValidatorServer { Context = context.Object };
+        }
+
+        /// <summary>
+        /// A peer relays a transaction to the validator hub while this node's bridge store fails as it is judged: the
+        /// transaction is not taken for now, and the peer is not banned or penalised for this node's fault, whether it is
+        /// a peer this node dialled (its handler runs directly) or any other.
+        /// </summary>
+        [Fact]
+        public async Task AStoreFaultWhileARelayedTransactionIsJudged_BansNoPeer()
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Assert.True(CasterMembershipStore.TryAppend(_new, out var why, fromSync: true), why);
+            var redeemed = DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeConsumedBurn.CollectionName);
+            VBTCBridgeConsumedBurn.GetCollection();
+            var dialled = "198.51.100.23";
+            var stranger = "198.51.100.24";
+            Globals.AdjNodes.TryAdd(dialled, new AdjNodeInfo());
+            var damaged = new List<LiteDB.BsonValue>();
+            try
+            {
+                foreach (var ip in new[] { dialled, stranger })
+                {
+                    var unlock = Unlock(_casters.Take(2));
+                    var burn = VBTCBridgeConsumedBurn.Normalize(JObject.Parse(unlock.Data)["ExitBurnTxHash"]!.ToObject<string>());
+                    damaged.Add(redeemed.Insert(new LiteDB.BsonDocument { ["BaseBurnTxHash"] = burn, ["BlockHeight"] = "not a height", ["TxType"] = "POOL_UNLOCK" }));
+
+                    var answer = await ValidatorHubCalledFrom(ip).SendTxToMempoolVals(unlock);
+
+                    Assert.NotEqual("ATMP", answer);
+                    Assert.Null(TransactionData.GetPool().FindOne(x => x.Hash == unlock.Hash));
+                    Assert.NotEqual(true, Peers.GetPeer(ip)?.IsBanned);
+                }
+            }
+            finally
+            {
+                foreach (var id in damaged) redeemed.Delete(id);
+                Globals.AdjNodes.TryRemove(dialled, out _);
+            }
+        }
+
+        /// <summary>
         /// Peers that only say they hold a newer record change nothing: the refusal stands as it did, the block's producer
         /// can still be left out for it, and nothing holds the node. With the record in hand the same block is taken at
         /// once, whatever the peers go on saying.

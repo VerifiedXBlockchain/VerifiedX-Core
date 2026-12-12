@@ -78,9 +78,9 @@ namespace VerifiedXCore.Bitcoin.Models
         public static VBTCBridgeBtcExitState? GetByBurnHash(string baseBurnTxHash)
         {
             var n = NormalizeBurn(baseBurnTxHash);
-            if (n.Length == 0) return null;
-            try { return GetCollection().FindAll().FirstOrDefault(x => NormalizeBurn(x.BaseBurnTxHash) == n); }
-            catch { return null; }
+            if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
+            // A store that cannot be read throws: "no exit recorded" is an answer only from a store read in full.
+            return NodeStateFaultException.OnRead("the bridge exit records", () => GetCollection().FindAll().FirstOrDefault(x => NormalizeBurn(x.BaseBurnTxHash) == n));
         }
 
         /// <summary>Deletes a FAILED record for the burn so a re-exit can create a fresh one. Returns true if one was removed.</summary>
@@ -88,7 +88,14 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             var existing = GetByBurnHash(baseBurnTxHash);
             if (existing == null || !existing.IsFailedRecord) return false;
-            try { return GetCollection().Delete(existing.BaseBurnTxHash); } catch { return false; }
+            try { return GetCollection().Delete(existing.BaseBurnTxHash); }
+            catch (Exception ex)
+            {
+                // A fault of this node's storage stops it as a failed apply, as the other writers here do; the caller still sees false.
+                StateData.NoteApplyStepFailed(StateWriteContext.StampHeight, ex);
+                ErrorLogUtility.LogError($"DeleteFailedRecord: exit {existing.BaseBurnTxHash} not removed: {ex.Message}", "VBTCBridgeBtcExitState.DeleteFailedRecord");
+                return false;
+            }
         }
 
         /// <summary>
