@@ -461,6 +461,8 @@ namespace VerifiedXCore.Controllers
                 if (sc == null)
                     return "null";
 
+                // Before the code is written from it, so neither the contract nor its code carries an icon a wallet may not draw.
+                TokenIconFormat.BlankUndrawableIcons(sc);
                 var result = await SmartContractReaderService.ReadSmartContract(sc);
 
                 var scMain = result.Item2;
@@ -506,7 +508,6 @@ namespace VerifiedXCore.Controllers
                     currentOwner = scState.OwnerAddress;
                 }
 
-                TokenIconFormat.BlankUndrawableIcons(scMain);
                 var scInfo = new[]
                 {
                 new { SmartContract = scMain, SmartContractCode = scCode, CurrentOwner = currentOwner}

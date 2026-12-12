@@ -339,6 +339,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal(TokenSourceGenerator.DefaultImageBase64, IconIn(defaultReply["SmartContractMain"]!));
         }
 
+        /// <summary>
+        /// GetSingleSmartContract answers with the contract and the code written from it: an undrawable icon is in neither,
+        /// and a drawable one is in both.
+        /// </summary>
+        [Fact]
+        public async Task GetSingleSmartContract_LeavesAnUndrawableIconOutOfTheContractAndItsCode()
+        {
+            var webp = B64(Image(MagickFormat.WebP, lossless: true));
+            var webpUid = NextUid();
+            PutTokenOnChain(webpUid, webp);
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(SmartContractStateTrei.GetSmartContractState(webpUid)!.ContractData), null);
+
+            var reply = await new SCV1Controller().GetSingleSmartContract(webpUid);
+            Assert.DoesNotContain(webp, reply);
+            var parsed = JArray.Parse(reply);
+            Assert.Null(IconIn(parsed[0]["SmartContract"]!));
+            Assert.Contains("let TokenImageBase = \"\"", (string)parsed[0]["SmartContractCode"]!);
+
+            var png = B64(Image(MagickFormat.Png));
+            var pngUid = NextUid();
+            PutTokenOnChain(pngUid, png);
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(SmartContractStateTrei.GetSmartContractState(pngUid)!.ContractData), null);
+            var pngParsed = JArray.Parse(await new SCV1Controller().GetSingleSmartContract(pngUid));
+            Assert.Equal(png, IconIn(pngParsed[0]["SmartContract"]!));
+            Assert.Contains(png, (string)pngParsed[0]["SmartContractCode"]!);
+        }
+
         /// <summary>The wallet's token list (GetAllSmartContracts, tokens only) blanks an undrawable icon the same way.</summary>
         [Fact]
         public async Task GetAllSmartContracts_BlanksAnUndrawableIcon()
