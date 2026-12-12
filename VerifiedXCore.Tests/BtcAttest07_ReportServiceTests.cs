@@ -397,6 +397,41 @@ namespace VerifiedXCore.Tests
             finally { Globals.FrostFFIAvailable = priorLibrary; }
         }
 
+        /// <summary>Signatures handed in at the same moment for one epoch at one tip wait for one read of its signer set.</summary>
+        [Fact]
+        public async Task SignaturesHandedInAtOnce_ReadTheSignerSetOnce()
+        {
+            await Start();
+            // A set whose record is long to read, as one with its members' endorsements is.
+            var row = BtcAttestStore.SignerSet(0)!;
+            row.Endorsements = Enumerable.Range(0, 400).ToDictionary(i => "xEndorser" + i, _ => Enumerable.Range(0, 4)
+                .Select(j => new ReportEndorsementEntry { ReportHash = new string((char)('a' + j), 64), Signature = new string('s', 140), AtVfxHeight = Tip }).ToList());
+            BtcAttestStore.SaveSignerSet(row);
+            var stranger = NewKey();
+            var hash = new string('d', 64);
+            BtcReportSignatures.NotePlanned(hash);
+            var signature = SignatureService.CreateSignature(BtcReport.SigningMessage(hash), stranger.Key, stranger.Pub);
+            var tip = Tip;
+
+            const int rounds = 20, callers = 16;
+            var before = BtcReportSignatures.SignerSetReadsForTests;
+            var refused = 0;
+            for (var round = 0; round < rounds; round++)
+            {
+                BtcReportSignatures.ForgetSignerSets();
+                using var together = new Barrier(callers);
+                var threads = Enumerable.Range(0, callers).Select(_ => new Thread(() =>
+                {
+                    together.SignalAndWait();
+                    if (BtcReportSignatures.Accept(hash, 0, stranger.Address, signature, tip).Why.Contains("is not a signer")) Interlocked.Increment(ref refused);
+                })).ToList();
+                threads.ForEach(t => t.Start());
+                threads.ForEach(t => t.Join());
+            }
+            Assert.Equal(rounds * callers, refused);
+            Assert.Equal(rounds, BtcReportSignatures.SignerSetReadsForTests - before);
+        }
+
         /// <summary>
         /// The signer set kept for a tip is the stored one: when the record is written, removed, taken back with a block's
         /// writes or copied back from a snapshot, the next signature is judged by the record as it then is.

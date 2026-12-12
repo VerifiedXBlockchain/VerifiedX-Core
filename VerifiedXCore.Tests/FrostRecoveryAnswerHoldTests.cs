@@ -73,6 +73,7 @@ namespace VerifiedXCore.Tests
             Globals.IsChainSynced = true;
             Globals.ValidatorAddress = Peer;
             VBTCValidatorRegistry.InvalidateCache();
+            FrostPeerKeyBackup.ForgetStoreRequests();
         }
 
         public void Dispose()
@@ -233,6 +234,70 @@ namespace VerifiedXCore.Tests
                 Assert.True(Within(TimeSpan.FromSeconds(5), () => answers.Held == before));
             }
             finally { await host.StopAsync(TimeSpan.FromSeconds(2)); }
+        }
+
+        [Fact]
+        public async Task A_requester_starts_a_bounded_number_of_answers_in_a_window_and_is_answered_again_in_the_next()
+        {
+            KeepBackups(1);
+            var answers = FrostPeerKeyBackup.AnswersInProgress;
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            async Task<HttpStatusCode> Ask()
+            {
+                using var answer = await client.PostAsync("/frost/backup/recover", new StringContent(SignedRecovery(), Encoding.UTF8, "application/json"));
+                var text = await answer.Content.ReadAsStringAsync();
+                if (answer.StatusCode == HttpStatusCode.OK) Assert.Contains("vault-held:0", text);
+                return answer.StatusCode;
+            }
+
+            // A request that finds every place of its validator taken is told to ask again, and uses none of its count.
+            var held = Enumerable.Range(0, FrostPeerKeyBackup.AnswersAtOncePerValidator).Select(_ => answers.Hold(_me, FrostPeerKeyBackup.AnswerBatchBytes, null)).ToList();
+            try
+            {
+                for (var i = 0; i < 2 * FrostPeerKeyBackup.RecoveryAnswersPerRequesterAWindow; i++)
+                    Assert.Equal(HttpStatusCode.ServiceUnavailable, await Ask());
+            }
+            finally { held.ForEach(place => place.Dispose()); }
+
+            // As many answers as a recovery and an operator's own ask for in one window: every one is given.
+            for (var i = 0; i < FrostPeerKeyBackup.RecoveryAnswersPerRequesterAWindow; i++)
+                Assert.Equal(HttpStatusCode.OK, await Ask());
+
+            // More, each signed anew: refused, and no place is kept for them.
+            var before = answers.Held;
+            for (var i = 0; i < 3; i++)
+                Assert.Equal(HttpStatusCode.TooManyRequests, await Ask());
+            Assert.Equal(before, answers.Held);
+            Assert.True(FrostPeerKeyBackup.TakeRecoveryAnswer("xAnotherRequester", TimeUtil.GetTime()));   // each requester has its own count
+
+            // The next window, when a recovery's next round comes: answered again.
+            FrostPeerKeyBackup.AgeCountsForTests(FrostPeerKeyBackup.RecoveryAnswerWindowSeconds);
+            Assert.Equal(HttpStatusCode.OK, await Ask());
+        }
+
+        /// <summary>
+        /// A recovering validator's requests to one peer, as its node sends them: twice in a round, rounds no closer than
+        /// the first wait between them, and an operator's own recovery beside a round. None is refused.
+        /// </summary>
+        [Fact]
+        public void A_recovering_validators_own_rounds_are_never_refused()
+        {
+            Assert.True(FrostPeerKeyBackup.RecoveryAnswerWindowSeconds <= (long)FrostServer.AutoRecoveryFirstRetry.TotalSeconds);
+            const long start = 2_000_000;
+            long at = start, wait = (long)FrostServer.AutoRecoveryFirstRetry.TotalSeconds;
+            for (var round = 0; round < 12; round++)
+            {
+                Assert.True(FrostPeerKeyBackup.TakeRecoveryAnswer("xRecovering", at));            // the round's request
+                Assert.True(FrostPeerKeyBackup.TakeRecoveryAnswer("xRecovering", at + 60));       // asked once more at its end
+                Assert.True(FrostPeerKeyBackup.TakeRecoveryAnswer("xRecovering", at + 90));       // the operator's own recovery
+                Assert.True(FrostPeerKeyBackup.TakeRecoveryAnswer("xRecovering", at + 150));      // and its second ask
+                at += 150 + wait;                                                                 // the wait starts when the round ends
+                wait = Math.Min(wait * 2, (long)FrostServer.AutoRecoveryMaxRetry.TotalSeconds);
+            }
+            Assert.False(FrostPeerKeyBackup.TakeRecoveryAnswer("xSigningWithoutEnd", start) && FrostPeerKeyBackup.TakeRecoveryAnswer("xSigningWithoutEnd", start + 1)
+                && FrostPeerKeyBackup.TakeRecoveryAnswer("xSigningWithoutEnd", start + 2) && FrostPeerKeyBackup.TakeRecoveryAnswer("xSigningWithoutEnd", start + 3)
+                && FrostPeerKeyBackup.TakeRecoveryAnswer("xSigningWithoutEnd", start + 4));
         }
 
         [Fact]

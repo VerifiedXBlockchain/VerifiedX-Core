@@ -108,8 +108,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>The signers of the epochs asked about at one tip (its height and block hash), as read from one database.</summary>
-        private sealed record SignerSetsAtTip(LiteDatabase Db, long Height, string Hash, ConcurrentDictionary<long, HashSet<string>> ByEpoch);
-        private static SignerSetsAtTip? _signerSets; // a reference: read and replaced atomically
+        private sealed record SignerSetsAtTip(LiteDatabase Db, long Height, string Hash, ConcurrentDictionary<long, Lazy<HashSet<string>?>> ByEpoch);
+        private static SignerSetsAtTip? _signerSets; // a reference: read atomically, replaced under the lock below
+        private static readonly object SignerSetsGate = new();
 
         /// <summary>Tests only: how many times an epoch's signer set was read from the database.</summary>
         internal static int SignerSetReadsForTests;
@@ -127,13 +128,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var own = db == null ? BtcAttestStore.Db : null;
             if (own == null || last == null || last.Height != tipHeight || string.IsNullOrEmpty(last.Hash))
                 return ReadSignerAddresses(epoch, db);
+            bool Current(SignerSetsAtTip? sets) => sets != null && ReferenceEquals(sets.Db, own) && sets.Height == tipHeight && string.Equals(sets.Hash, last.Hash, StringComparison.Ordinal);
             var held = _signerSets;
-            if (held == null || !ReferenceEquals(held.Db, own) || held.Height != tipHeight || !string.Equals(held.Hash, last.Hash, StringComparison.Ordinal))
-                _signerSets = held = new SignerSetsAtTip(own, tipHeight, last.Hash, new ConcurrentDictionary<long, HashSet<string>>());
-            if (held.ByEpoch.TryGetValue(epoch, out var signers)) return signers;
-            signers = ReadSignerAddresses(epoch, null);
+            if (!Current(held))
+                lock (SignerSetsGate)
+                {
+                    held = _signerSets;
+                    if (!Current(held))
+                        _signerSets = held = new SignerSetsAtTip(own, tipHeight, last.Hash, new ConcurrentDictionary<long, Lazy<HashSet<string>?>>());
+                }
+            // One read for callers that ask at once: the first reads, the others wait for what it read.
+            var read = held!.ByEpoch.GetOrAdd(epoch, e => new Lazy<HashSet<string>?>(() => ReadSignerAddresses(e, null)));
+            HashSet<string>? signers;
+            try { signers = read.Value; }
+            catch { held.ByEpoch.TryRemove(new KeyValuePair<long, Lazy<HashSet<string>?>>(epoch, read)); throw; }
             // An epoch without a stored set is asked for again: its set may be stored by the block being applied.
-            if (signers != null) held.ByEpoch[epoch] = signers;
+            if (signers == null) held.ByEpoch.TryRemove(new KeyValuePair<long, Lazy<HashSet<string>?>>(epoch, read));
             return signers;
         }
 

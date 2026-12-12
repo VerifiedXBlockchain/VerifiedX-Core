@@ -3551,6 +3551,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // the request is known to be the owner's own and new: nobody else can use up its count.
                             if (!FrostPeerKeyBackup.TakeStoreRequest(ownerAddress, now))
                             {
+                                // Not taken: the same request sent again once the owner has room is judged anew.
+                                FrostPeerKeyBackup.ForgetStoreRequest(signMessage);
                                 context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Too many store requests from this owner; send it again later." }));
                                 return;
@@ -3714,6 +3716,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 answerPace.MinDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(FrostPeerKeyBackup.MinAnswerBytesPerSecond, FrostPeerKeyBackup.AnswerStallGrace);
                             using var heldTooLong = new CancellationTokenSource(FrostPeerKeyBackup.AnswerHoldLimit);
                             using var closeAtLimit = heldTooLong.Token.Register(() => { try { context.Abort(); } catch { } });
+
+                            // A requester starts a bounded number of answers in a window, counted once its signature is
+                            // checked and its place taken: an answer that is not started uses none of its count.
+                            if (!FrostPeerKeyBackup.TakeRecoveryAnswer(requesterAddress, now))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Too many recovery requests from this validator; ask again later." }));
+                                return;
+                            }
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             context.Response.ContentType = "application/json";

@@ -288,6 +288,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             SeenStoreRequests.Clear();
             Interlocked.Exchange(ref _pruneStoreRequestsAt, 4096);
             lock (StoreRequestsOfOwners) StoreRequestsOfOwners.Clear();
+            lock (RecoveryAnswersOfRequesters) RecoveryAnswersOfRequesters.Clear();
         }
 
         /// <summary>
@@ -301,27 +302,67 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>Each owner's count in its current minute. An owner here signed its request and is a validator or a key's holder.</summary>
         private static readonly Dictionary<string, (long WindowStart, int Taken)> StoreRequestsOfOwners = new(StringComparer.Ordinal);
-        private const int StoreOwnersBeforePruning = 1024;
+        private const int CountedKeysBeforePruning = 1024;
 
         /// <summary>
         /// Counts a store request of <paramref name="ownerAddress"/> that is about to read its contract. False when the
         /// owner has had <see cref="StoreRequestsPerOwnerAMinute"/> in the current minute: the request is then refused
         /// before any contract runs.
         /// </summary>
-        public static bool TakeStoreRequest(string ownerAddress, long nowSeconds)
+        public static bool TakeStoreRequest(string ownerAddress, long nowSeconds) =>
+            TakeInWindow(StoreRequestsOfOwners, ownerAddress, nowSeconds, 60, StoreRequestsPerOwnerAMinute);
+
+        /// <summary>
+        /// Takes back the record of a store request (<see cref="NoteStoreRequest"/>) that was then refused for its owner's
+        /// count: it was not taken, so the same request sent again later is judged anew.
+        /// </summary>
+        public static void ForgetStoreRequest(string signedMessage) =>
+            SeenStoreRequests.TryRemove(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(signedMessage))), out _);
+
+        /// <summary>Tests only: every owner's and requester's current window began this many seconds earlier.</summary>
+        internal static void AgeCountsForTests(long seconds)
         {
-            lock (StoreRequestsOfOwners)
+            foreach (var table in new[] { StoreRequestsOfOwners, RecoveryAnswersOfRequesters })
+                lock (table)
+                    foreach (var key in table.Keys.ToList())
+                        table[key] = (table[key].WindowStart - seconds, table[key].Taken);
+        }
+
+        /// <summary>
+        /// Recovery answers one requester may have started in <see cref="RecoveryAnswerWindowSeconds"/>. A recovering
+        /// validator asks a peer once in a round and once more at the round's end when any peer did not answer, and its
+        /// rounds start at least that window apart; an operator's own recovery, run beside them, asks twice more. A
+        /// request refused here is asked again by the next round. Without it a requester signing new requests as its
+        /// answers ended held its places all the time.
+        /// </summary>
+        public const int RecoveryAnswersPerRequesterAWindow = 4;
+        /// <summary>The window of <see cref="RecoveryAnswersPerRequesterAWindow"/>: the shortest wait between two rounds of a validator's recovery.</summary>
+        public const long RecoveryAnswerWindowSeconds = 600;
+
+        private static readonly Dictionary<string, (long WindowStart, int Taken)> RecoveryAnswersOfRequesters = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Counts a recovery answer about to be started for <paramref name="requesterAddress"/>, whose signature has been
+        /// checked. False when it has had <see cref="RecoveryAnswersPerRequesterAWindow"/> in the current window.
+        /// </summary>
+        public static bool TakeRecoveryAnswer(string requesterAddress, long nowSeconds) =>
+            TakeInWindow(RecoveryAnswersOfRequesters, requesterAddress, nowSeconds, RecoveryAnswerWindowSeconds, RecoveryAnswersPerRequesterAWindow);
+
+        /// <summary>One more for <paramref name="key"/> in its current window of <paramref name="windowSeconds"/>, unless it has had <paramref name="most"/>.</summary>
+        private static bool TakeInWindow(Dictionary<string, (long WindowStart, int Taken)> table, string key, long nowSeconds, long windowSeconds, int most)
+        {
+            lock (table)
             {
-                if (!StoreRequestsOfOwners.TryGetValue(ownerAddress, out var entry) || nowSeconds - entry.WindowStart >= 60 || nowSeconds < entry.WindowStart)
+                if (!table.TryGetValue(key, out var entry) || nowSeconds - entry.WindowStart >= windowSeconds || nowSeconds < entry.WindowStart)
                 {
-                    // Only finished minutes make room: an owner inside its minute keeps its count.
-                    if (StoreRequestsOfOwners.Count >= StoreOwnersBeforePruning)
-                        foreach (var done in StoreRequestsOfOwners.Where(o => nowSeconds - o.Value.WindowStart >= 60 || nowSeconds < o.Value.WindowStart).Select(o => o.Key).ToList())
-                            StoreRequestsOfOwners.Remove(done);
+                    // Only finished windows make room: a key inside its window keeps its count.
+                    if (table.Count >= CountedKeysBeforePruning)
+                        foreach (var done in table.Where(o => nowSeconds - o.Value.WindowStart >= windowSeconds || nowSeconds < o.Value.WindowStart).Select(o => o.Key).ToList())
+                            table.Remove(done);
                     entry = (nowSeconds, 0);
                 }
-                if (entry.Taken >= StoreRequestsPerOwnerAMinute) return false;
-                StoreRequestsOfOwners[ownerAddress] = (entry.WindowStart, entry.Taken + 1);
+                if (entry.Taken >= most) return false;
+                table[key] = (entry.WindowStart, entry.Taken + 1);
                 return true;
             }
         }

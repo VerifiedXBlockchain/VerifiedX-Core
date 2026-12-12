@@ -245,6 +245,45 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task A_store_request_refused_for_its_owners_count_is_stored_when_sent_again_in_the_next_minute()
+        {
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            var client = server.CreateClient();
+            async Task<(HttpStatusCode Status, string Body)> Send(string body)
+            {
+                var answer = await client.PostAsync("/frost/backup/store", new StringContent(body, Encoding.UTF8, "application/json"));
+                return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
+            }
+
+            var now = TimeUtil.GetTime();
+            var taken = new List<string>();
+            for (var i = 0; i < FrostPeerKeyBackup.StoreRequestsPerOwnerAMinute; i++)
+            {
+                taken.Add(OwnerSignedBody(Vault, now - 120 + i));
+                Assert.Equal(HttpStatusCode.OK, (await Send(taken[i])).Status);
+            }
+            var late = OwnerSignedBody(Vault, now + 121);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(late)).Status);
+
+            // The owner's next minute. Requests already taken, sent again by anyone, are refused as before and use none
+            // of the owner's count for it.
+            FrostPeerKeyBackup.AgeCountsForTests(60);
+            var runs = _contractRuns;
+            foreach (var body in taken)
+                Assert.Equal(HttpStatusCode.Conflict, (await Send(body)).Status);
+            Assert.Equal(runs, _contractRuns);
+
+            // The request that was told to come back is the same body, and is stored now.
+            var (status, text) = await Send(late);
+            Assert.True(status == HttpStatusCode.OK, $"{(int)status} {text}");
+            Assert.Contains("\"Success\":true", text);
+            Assert.True(_contractRuns > runs);
+            // And every other request of the minute is still the owner's to make.
+            for (var i = 1; i < FrostPeerKeyBackup.StoreRequestsPerOwnerAMinute; i++)
+                Assert.True(FrostPeerKeyBackup.TakeStoreRequest(_owner, TimeUtil.GetTime()));
+        }
+
+        [Fact]
         public void An_owners_store_requests_are_counted_by_the_minute()
         {
             const long start = 1_000_000;
