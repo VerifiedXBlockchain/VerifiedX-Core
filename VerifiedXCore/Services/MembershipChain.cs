@@ -31,6 +31,13 @@ namespace VerifiedXCore.Services
         /// no longer land, and two differently signed records at one sequence are never both carryable.</summary>
         public const int CarryWindowBlocks = 30;
 
+        /// <summary>
+        /// How many blocks past Globals.MembershipChainHeight the chain must have started by (from
+        /// Globals.MembershipChainStartRequiredHeight, <see cref="NotStartedRefusal"/>). Every producer that holds the anchor
+        /// carries it on the first block it makes at or after the height (<see cref="AttachPending"/>).
+        /// </summary>
+        public const long StartWindowBlocks = 1_000;
+
         /// <summary>The most records an ordinary block carries.</summary>
         public const int MaxRunRecords = 8;
 
@@ -242,11 +249,30 @@ namespace VerifiedXCore.Services
         // ── Judging a run ────────────────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// From Globals.MembershipChainStartRequiredHeight, why a block more than <see cref="StartWindowBlocks"/> past
+        /// Globals.MembershipChainHeight is refused because the membership chain has not started: neither below it nor with
+        /// its own run (which then begins with the anchor; <see cref="RunRefusal"/> judges the rest). Until the chain starts a
+        /// downloaded block needs no caster certificate (BlockValidatorService.DownloadNeedsCertificate), so a chain that never
+        /// carried the anchor kept a node that synced it on blocks any producer key could make. The anchor is pinned by hash:
+        /// a chain that carries it is governed by its committee from the block after.
+        /// </summary>
+        public static string? NotStartedRefusal(Block block)
+        {
+            if (!Configured || block.Height < Globals.MembershipChainStartRequiredHeight || block.Height - Globals.MembershipChainHeight <= StartWindowBlocks) return null;
+            if (ChainBefore(block.Height) != null) return null;
+            if (block.MembershipRun is { Count: > 0 } run && run[0] != null
+                && string.Equals(run[0].RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
+                return null;
+            return $"the membership chain has not started {StartWindowBlocks} blocks after block {Globals.MembershipChainHeight}: a block past that follows the anchor record, or carries it";
+        }
+
+        /// <summary>
         /// Why the run <paramref name="block"/> carries is not one this chain can take at its height, or null. Reads the
         /// block, the blocks below it and nothing else: no clock, no tip, no record this node holds.
         /// </summary>
         public static string? RunRefusal(Block block)
         {
+            if (NotStartedRefusal(block) is { } notStarted) return notStarted;
             var run = block.MembershipRun;
             if (run == null || run.Count == 0) return null;
             if (block.Height < Globals.MembershipChainHeight) return null; // not the block's below the height (dropped)
