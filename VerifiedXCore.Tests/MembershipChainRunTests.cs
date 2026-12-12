@@ -145,5 +145,35 @@ namespace VerifiedXCore.Tests
             Assert.True(await Take(NextBlock(Casters.Take(3), new List<CasterMembershipRecord> { demotion, promotion })));
             Assert.Equal(promotion.RecordHash, MembershipChain.RecordFor(Tip + 1)!.RecordHash);
         }
+        /// <summary>
+        /// From MembershipChainStartRequiredHeight a block more than StartWindowBlocks past the chain's height must follow
+        /// the anchor's block or carry the anchor itself: a chain that never carries it no longer goes on with every block
+        /// exempt from the caster certificate. Inside the window, and without the height, such a block is taken as before.
+        /// </summary>
+        [Fact]
+        public async Task FromTheRequiredHeight_ABlockPastTheStartWindow_MustFollowOrCarryTheAnchor()
+        {
+            await StartAtTheHeight();
+            var prior = Globals.MembershipChainStartRequiredHeight;
+            try
+            {
+                Globals.MembershipChainHeight = Tip + 1 - MembershipChain.StartWindowBlocks - 1;   // the next block is the first past the window
+                Assert.Null(MembershipChain.RunRefusal(NextBlock(null, null)));                     // without the rule height: as before
+
+                Globals.MembershipChainStartRequiredHeight = Tip + 1;
+                await Refused(NextBlock(null, null), "has not started");
+
+                Globals.MembershipChainHeight = Tip + 1 - MembershipChain.StartWindowBlocks;       // the next block is the window's last
+                Assert.True(await Take(NextBlock(null, null)));
+
+                Globals.MembershipChainHeight = Tip + 1 - MembershipChain.StartWindowBlocks - 1;
+                var start = NextBlock(null, new List<CasterMembershipRecord> { _anchor });
+                Assert.True(await Take(start));
+                Assert.Equal(_anchor.RecordHash, MembershipChain.RecordFor(start.Height + 1)!.RecordHash);
+                Assert.Null(MembershipChain.NotStartedRefusal(NextBlock(Casters.Take(4), null)));  // the blocks after follow it
+            }
+            finally { Globals.MembershipChainStartRequiredHeight = prior; }
+        }
+
     }
 }

@@ -246,7 +246,9 @@ namespace VerifiedXCore.Tests
             var s = new DKGSession { Round1SecretPackage = new string('s', 100), Round2Secret = new string('r', 50), GeneratedSharesJson = new string('g', 200) };
             s.Round1Commitments["x1"] = new string('c', 1000);
             s.ReceivedSharesJson["x2"] = new string('h', 300);
-            Assert.Equal(2L * (100 + 50 + 200 + 1000 + 300), FrostSessionStorage.DkgHeldBytes(s));
+            // Seven texts (two of them the tables' keys), each with what a kept text holds beside its characters, and the session itself.
+            Assert.Equal(FrostSessionStorage.DkgSessionBaseBytes + 2L * (100 + 50 + 200 + 1000 + 300 + 2 + 2) + 7 * FrostSessionStorage.DkgTextOverheadBytes,
+                FrostSessionStorage.DkgHeldBytes(s));
         }
     }
 }

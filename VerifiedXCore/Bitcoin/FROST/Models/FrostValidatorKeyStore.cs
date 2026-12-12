@@ -474,19 +474,24 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        /// <summary>The ids this node holds shares under, each with when its newest share there was made, read without opening any share.</summary>
-        internal static List<(string Uid, long CreatedTimestamp)> HeldContractUids()
+        /// <summary>
+        /// The records added after record <paramref name="afterId"/>, oldest first: the id each is filed under and when its
+        /// share was made, read without opening any share. Found through the records' own ids, so a caller that follows
+        /// the store reads each record once, when it is new, and not every record held each time.
+        /// </summary>
+        internal static List<(long Id, string Uid, long CreatedTimestamp)> RecordsAfter(long afterId)
         {
             try
             {
-                return GetDb().FindAll().Where(r => !string.IsNullOrEmpty(r.SmartContractUID))
-                    .GroupBy(r => r.SmartContractUID, StringComparer.Ordinal)
-                    .Select(g => (g.Key, g.Max(r => r.CreatedTimestamp))).ToList();
+                return GetDb().Query().Where(x => x.Id > afterId).OrderBy(x => x.Id)
+                    .Select(x => new { x.Id, x.SmartContractUID, x.CreatedTimestamp }).ToList()
+                    .Where(r => !string.IsNullOrEmpty(r.SmartContractUID))
+                    .Select(r => (r.Id, r.SmartContractUID, r.CreatedTimestamp)).ToList();
             }
             catch (Exception ex)
             {
-                ErrorLogUtility.LogError($"Failed to list FROST key package ids: {ex.Message}", "FrostValidatorKeyStore.HeldContractUids");
-                return new List<(string, long)>();
+                ErrorLogUtility.LogError($"Failed to list new FROST key package ids: {ex.Message}", "FrostValidatorKeyStore.RecordsAfter");
+                return new List<(long, string, long)>();
             }
         }
 

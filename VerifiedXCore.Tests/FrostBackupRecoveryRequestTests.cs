@@ -143,7 +143,7 @@ namespace VerifiedXCore.Tests
             return sent.Select(body => (new[] { "xPeerA", "xPeerB" }.FirstOrDefault(peer =>
             {
                 var r = JObject.Parse(body);
-                return SignatureService.VerifySignature(_requester, FrostKeyBackupService.BuildRecoverySignMessage(_requester, peer, r["Timestamp"]!.ToObject<long>()), r["Signature"]!.ToString());
+                return SignatureService.VerifySignature(_requester, FrostKeyBackupService.BuildRecoverySignMessage(_requester, peer, r["Timestamp"]!.ToObject<long>(), (string?)r["Nonce"]), r["Signature"]!.ToString());
             }) ?? "any peer", body)).ToList();
         }
 
@@ -221,6 +221,15 @@ namespace VerifiedXCore.Tests
             // A peer on an earlier build checks the signature over its own message, which this one is not: it refuses.
             var r = JObject.Parse(sentToA);
             Assert.False(SignatureService.VerifySignature(_requester, $"frost-recovery.{_requester}.{r["Timestamp"]}", r["Signature"]!.ToString()));
+
+            // The request carries a nonce of its own under its signature, so the peer answers it once: the same request
+            // sent again is refused. A peer that knows no nonces checks the message without it, and refuses.
+            Assert.True(FrostPeerKeyBackup.IsRecoveryNonce((string?)r["Nonce"]));
+            Assert.NotEqual((string?)r["Nonce"], (string?)JObject.Parse(sent.Single(x => x.For == "xPeerB").Body)["Nonce"]);
+            var (again, againBody) = await AskAs("xPeerA", sentToA);
+            Assert.Equal(HttpStatusCode.Conflict, again);
+            Assert.Null(againBody["Backups"]);
+            Assert.False(SignatureService.VerifySignature(_requester, FrostKeyBackupService.BuildRecoverySignMessage(_requester, "xPeerA", r["Timestamp"]!.ToObject<long>()), r["Signature"]!.ToString()));
         }
     }
 }

@@ -833,7 +833,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // minimum age (FrostDkgAttestation.EligibleAtTip, the list the contract's ceremony is checked
                             // against). The registry above also lists validators that are not; a ceremony with one of them
                             // ends in a key the chain refuses.
-                            var eligibleParticipants = new HashSet<string>(FrostDkgAttestation.EligibleAtTip().Where(v => v.IsActive).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+                            var eligibleAtTip = FrostDkgAttestation.EligibleAtTip().Where(v => v.IsActive).ToList();
+                            var eligibleParticipants = new HashSet<string>(eligibleAtTip.Select(v => v.ValidatorAddress), StringComparer.Ordinal);
                             var notEligible = request.ParticipantAddresses.FirstOrDefault(a => !eligibleParticipants.Contains(a));
                             if (notEligible != null)
                             {
@@ -843,6 +844,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     Success = false,
                                     Message = $"Participant {notEligible} is not a vBTC validator that counts for a key ceremony (active, funded and bonded for the minimum age)"
                                 }));
+                                return;
+                            }
+
+                            // And all of one class: the chain counts a participant only if it is of the vault's class, public
+                            // or S3C, and judges a re-key's key as a public vault's. A ceremony that mixes the two, or a
+                            // re-key's with an S3C validator, ends in a key the chain refuses.
+                            if (FrostDkgAttestation.ParticipantClassRefusal(eligibleAtTip, request.ParticipantAddresses, !string.IsNullOrEmpty(request.RekeyOf)) is { } classRefusal)
+                            {
+                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = classRefusal }));
                                 return;
                             }
 
@@ -3498,6 +3509,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var signature = VerifiedXCore.Utilities.BoundedJson.TextOf(request["Signature"], FrostRequestBodyLimits.SignatureBytes);
                             // A field sent as a list is read no further than the field may be long, and then refused as too long.
                             var groupPublicKey = VerifiedXCore.Utilities.BoundedJson.TextOf(request["GroupPublicKey"], FrostPeerKeyBackup.MaxGroupKeyChars);
+                            // The leader of the share's ceremony, when the owner's node names it: an address, signed with the rest.
+                            var namedLeader = VerifiedXCore.Utilities.BoundedJson.TextOf(request["CeremonyLeader"], FrostPeerKeyBackup.MaxIdChars);
 
                             // Validate required fields
                             if (string.IsNullOrEmpty(ownerAddress) || string.IsNullOrEmpty(smartContractUID) ||
@@ -3510,7 +3523,8 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // Each field is held to what the owner's node writes, before anything is looked up: what is
                             // stored, logged and later sent back is then no longer than a backup of the largest key, whoever sent it.
-                            if (FrostPeerKeyBackup.FieldRefusal(ownerAddress, smartContractUID, encryptedBlob, plaintextHash, groupPublicKey) is { } fieldRefusal)
+                            if ((FrostPeerKeyBackup.FieldRefusal(ownerAddress, smartContractUID, encryptedBlob, plaintextHash, groupPublicKey)
+                                ?? FrostPeerKeyBackup.LeaderRefusal(namedLeader)) is { } fieldRefusal)
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = fieldRefusal }));
@@ -3540,7 +3554,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Signature must cover the blob (see FrostKeyBackupService.BuildStoreSignMessage).
                             // Checked before the contract is read below: reading a contract's snapshot runs its body.
                             var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildStoreSignMessage(
-                                ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob);
+                                ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob, namedLeader);
                             var sigValid = SignatureService.VerifySignature(ownerAddress, signMessage, signature);
                             if (!sigValid)
                             {
@@ -3556,6 +3570,17 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 context.Response.StatusCode = StatusCodes.Status409Conflict;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This store request was already received." }));
+                                return;
+                            }
+
+                            // An owner's requests go on to the contract a bounded number of times a minute, counted once
+                            // the request is known to be the owner's own and new: nobody else can use up its count.
+                            if (!FrostPeerKeyBackup.TakeStoreRequest(ownerAddress, now))
+                            {
+                                // Not taken: the same request sent again once the owner has room is judged anew.
+                                FrostPeerKeyBackup.ForgetStoreRequest(signMessage);
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Too many store requests from this owner; send it again later." }));
                                 return;
                             }
 
@@ -3589,6 +3614,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 StoredTimestamp = now,
                                 // An id that names no contract on chain (nor a later key of a watched vault): counted per owner (#274, C-162).
                                 Unbound = string.IsNullOrEmpty(FrostDkgGuard.ResolveOnChainGroupPublicKey(smartContractUID)),
+                                // The ceremony this node finished itself, then the leader the owner named, then a session this node holds unfinished.
+                                CeremonyLeader = FrostSessionStorage.CeremonyLeaderOf(smartContractUID, ownerAddress, groupPublicKey, finishedOnly: true)
+                                    ?? (string.IsNullOrEmpty(namedLeader) ? null : namedLeader)
+                                    ?? FrostSessionStorage.CeremonyLeaderOf(smartContractUID, ownerAddress, groupPublicKey) ?? "",
                             };
 
                             if (!FrostPeerKeyBackup.SaveBackup(backup))
@@ -3653,11 +3682,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var peerAddress = VerifiedXCore.Utilities.BoundedJson.TextOf(request["PeerAddress"], FrostRequestBodyLimits.NameBytes);
                             var timestamp = request["Timestamp"]?.ToObject<long>() ?? 0;
                             var signature = VerifiedXCore.Utilities.BoundedJson.TextOf(request["Signature"], FrostRequestBodyLimits.SignatureBytes);
+                            // A request's own nonce, under its signature. A requester on a build before nonces sends none.
+                            var nonce = VerifiedXCore.Utilities.BoundedJson.TextOf(request["Nonce"], FrostPeerKeyBackup.RecoveryNonceChars);
 
                             if (string.IsNullOrEmpty(requesterAddress) || string.IsNullOrEmpty(signature))
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Missing required fields" }));
+                                return;
+                            }
+                            // Held to the form a requester's node writes before it is used in anything.
+                            if (!string.IsNullOrEmpty(nonce) && !FrostPeerKeyBackup.IsRecoveryNonce(nonce))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "The nonce is not 32 lower-case hex characters" }));
                                 return;
                             }
 
@@ -3688,7 +3726,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This request is not for this validator" }));
                                 return;
                             }
-                            var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildRecoverySignMessage(requesterAddress, peerAddress, timestamp);
+                            var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildRecoverySignMessage(requesterAddress, peerAddress, timestamp, nonce);
                             var sigValid = SignatureService.VerifySignature(requesterAddress, signMessage, signature);
                             if (!sigValid)
                             {
@@ -3696,6 +3734,22 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid signature" }));
                                 return;
+                            }
+
+                            // A request is answered once. Its signature has just been checked, so only the requester's own
+                            // requests are remembered; the same one sent again is refused here, before it takes a place or
+                            // counts as one of the requester's answers. A request is known by its nonce, which its signature
+                            // covers; one without a nonce (a requester on an earlier build) by its timestamp, which is all
+                            // that tells two of its requests to this peer apart.
+                            {
+                                var noted = FrostPeerKeyBackup.NoteRecoveryRequest(requesterAddress, string.IsNullOrEmpty(nonce) ? FrostPeerKeyBackup.NoNonceRequest(timestamp) : nonce, timestamp, now);
+                                if (noted != FrostPeerKeyBackup.RecoveryRequestNote.New)
+                                {
+                                    var again = noted == FrostPeerKeyBackup.RecoveryRequestNote.SeenBefore;
+                                    context.Response.StatusCode = again ? StatusCodes.Status409Conflict : StatusCodes.Status429TooManyRequests;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = again ? "This recovery request was already received." : "Too many recovery requests from this validator; ask again later." }));
+                                    return;
+                                }
                             }
 
                             // Retrieve all stored backups for this owner
@@ -3711,10 +3765,26 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
+                            // The place is held only while the answer is being read at a real pace, and never past the
+                            // limit: a reader slower than that has its connection closed, and the place is given back.
+                            if (context.Features.Get<Microsoft.AspNetCore.Server.Kestrel.Core.Features.IHttpMinResponseDataRateFeature>() is { } answerPace)
+                                answerPace.MinDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(FrostPeerKeyBackup.MinAnswerBytesPerSecond, FrostPeerKeyBackup.AnswerStallGrace);
+                            using var heldTooLong = new CancellationTokenSource(FrostPeerKeyBackup.AnswerHoldLimit);
+                            using var closeAtLimit = heldTooLong.Token.Register(() => { try { context.Abort(); } catch { } });
+
+                            // A requester starts a bounded number of answers in a window, counted once its signature is
+                            // checked and its place taken: an answer that is not started uses none of its count.
+                            if (!FrostPeerKeyBackup.TakeRecoveryAnswer(requesterAddress, now))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Too many recovery requests from this validator; ask again later." }));
+                                return;
+                            }
+
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             context.Response.ContentType = "application/json";
                             int sent;
-                            try { sent = await FrostPeerKeyBackup.WriteRecoveryAnswerAsync(context.Response.Body, requesterAddress); }
+                            try { sent = await FrostPeerKeyBackup.WriteRecoveryAnswerAsync(context.Response.Body, requesterAddress, context.RequestAborted); }
                             catch (Exception ex) when (context.Response.HasStarted)
                             {
                                 // Part of the answer is sent: it cannot be turned into an error, so the connection is closed.
@@ -4494,13 +4564,20 @@ namespace VerifiedXCore.Bitcoin.FROST
             // different commitments leaves them with different packages, and no proof (fourth review, round 3).
             // Only where consensus asks for it (a re-key, a creation from the rules' height): before, a validator
             // signing it while others did not failed honest creations during a rolling upgrade (round 4).
-            var keyPackageHash = !string.IsNullOrEmpty(session.RekeyOf) || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight
-                ? FrostDkgAttestation.KeyPackageHash(session.FinalPubkeyPackage) : null;
+            var withKeyPackageHash = !string.IsNullOrEmpty(session.RekeyOf) || (Globals.LastBlock?.Height ?? -1) + 1 >= Globals.PathAuditRulesHeight;
+            // Made once for a finished session and given again: nothing it says changes, and making it signs twice.
+            if (session.ResultAnswer is { } given && given.WithKeyPackageHash == withKeyPackageHash)
+                return (StatusCodes.Status200OK, given.Answer);
+            var keyPackageHash = withKeyPackageHash ? FrostDkgAttestation.KeyPackageHash(session.FinalPubkeyPackage) : null;
             var attestation = FrostDkgAttestation.SignLocal(session.SmartContractUID, session.GroupPublicKey, session.TaprootAddress,
                 session.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(session.ParticipantAddresses?.Count ?? 0, session.RequiredThreshold, session.RekeyOf),
                 session.ParticipantAddresses, session.RekeyOf, keyPackageHash);
 
-            return (StatusCodes.Status200OK, JsonConvert.SerializeObject(new
+            // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
+            var possession = string.IsNullOrEmpty(session.RekeyOf)
+                ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null;
+
+            var answer = JsonConvert.SerializeObject(new
             {
                 Success = true,
                 Message = "DKG result retrieved",
@@ -4511,11 +4588,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                 DKGProof = session.DKGProof,
                 Attestation = attestation,
                 PublicKeyPackageHash = keyPackageHash,
-                // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
-                Possession = string.IsNullOrEmpty(session.RekeyOf)
-                    ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null,
+                Possession = possession,
                 IsCompleted = session.IsCompleted
-            }, Formatting.Indented));
+            }, Formatting.Indented);
+            // Kept only when it is whole: an answer without the attestation (the key not in the store yet) or without a
+            // creation's possession proof is made again when next asked for.
+            if (attestation != null && (possession != null || !string.IsNullOrEmpty(session.RekeyOf)))
+                session.ResultAnswer = (withKeyPackageHash, answer);
+            return (StatusCodes.Status200OK, answer);
         }
 
         /// <summary>
