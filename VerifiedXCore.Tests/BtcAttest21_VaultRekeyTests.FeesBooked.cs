@@ -2,6 +2,8 @@ using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using Xunit;
 
@@ -53,6 +55,13 @@ namespace VerifiedXCore.Tests
                 var oneCoin = BtcCanonicalWithdrawal.VSize(1) * BtcWithdrawals.SweepFeeRate;
                 Assert.Equal(oneCoin, BtcWithdrawals.SweepFeesAhead(vault));
                 Assert.Equal(0.002M - (fromTheHeight ? Btc(oneCoin) : 0M), await Spendable(vault, Minter));
+                // Block validation judges an owner's transfer by the same figure: the whole 0.002 is refused from the height.
+                var holder = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder.Address, Balance = 100M, Nonce = 0 });
+                var all = SignedBy(Minter, holder.Address, TransactionType.VBTC_V2_TRANSFER,
+                    new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = Minter.Address, ToAddress = holder.Address, Amount = 0.002M });
+                var (ok, why) = await Verify(all, Tip + 1);
+                Assert.True(ok == !fromTheHeight, why);
                 // A withdrawal fixed on that coin returns its change to the due key, which a sweep then moves: still kept back.
                 var request = await Mine(Request(vault, 0.0005M));
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(request, vault).State);

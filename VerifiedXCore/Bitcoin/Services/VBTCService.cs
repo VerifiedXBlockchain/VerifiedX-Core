@@ -340,7 +340,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// deposit balance and would otherwise be double-counted.
         /// Owner available = ElectrumX deposit balance + this value.
         /// </summary>
-        public static decimal GetOwnerLedgerBalance(SmartContractStateTrei scState, string ownerAddress, long currentHeight)
+        /// <param name="feesFromHeight">The block the sweep-fee rule is judged at, when <paramref name="currentHeight"/> is not one
+        /// (a caller that reads the ledger as of every height).</param>
+        public static decimal GetOwnerLedgerBalance(SmartContractStateTrei scState, string ownerAddress, long currentHeight, long? feesFromHeight = null)
         {
             decimal ledgerBalance = 0M;
             ledgerBalance = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scState, ownerAddress);
@@ -366,7 +368,13 @@ namespace VerifiedXCore.Bitcoin.Services
             // is. The vBTC behind an exit was debited when it was locked for the bridge. So is the Bitcoin fee of a
             // release, which its requester paid out of its refund.
             if (Attestation.BtcAttestBalance.IsAttestedVault(scState.SmartContractUID))
+            {
                 ledgerBalance += Attestation.BtcAttestBalance.OwnerAddBackBtc(scState.SmartContractUID);
+                // From Globals.VaultFeesBookedHeight, less the fees the vault's sweeps will pay (BtcWithdrawals.SweepFeesAhead): they
+                // fall on the owner's figure, so the owner cannot spend them first. Here, where every owner debit's check reads.
+                if ((feesFromHeight ?? currentHeight) >= Globals.VaultFeesBookedHeight)
+                    ledgerBalance -= Attestation.BtcWithdrawals.SweepFeesAhead(scState.SmartContractUID) / Attestation.BtcAttestBalance.SatsPerBtc;
+            }
 
             return ledgerBalance;
         }
@@ -375,13 +383,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The owner's spendable vBTC on a vault whose Bitcoin is attested: the attested coins plus the owner ledger
         /// (docs/PLAN-vBTC-Bitcoin-Attestation.md, 4.2). Read from state only; the same on every node.
         /// </summary>
-        /// <remarks>From Globals.VaultFeesBookedHeight less the fees the vault's sweeps will pay (BtcWithdrawals.SweepFeesAhead):
-        /// they fall on the owner's figure, so the owner cannot spend them first.</remarks>
+        /// <remarks>From Globals.VaultFeesBookedHeight less the fees the vault's sweeps will pay (in <see cref="GetOwnerLedgerBalance"/>).</remarks>
         /// <param name="feesFromHeight">The block the sweep-fee rule is judged at, when <paramref name="currentHeight"/> is not one
         /// (a caller that reads the ledger as of every height).</param>
         public static decimal AttestedOwnerSpendable(SmartContractStateTrei scState, string ownerAddress, long currentHeight, long? feesFromHeight = null) =>
-            Attestation.BtcAttestBalance.DepositBtc(scState.SmartContractUID) + GetOwnerLedgerBalance(scState, ownerAddress, currentHeight)
-            - ((feesFromHeight ?? currentHeight) >= Globals.VaultFeesBookedHeight ? Attestation.BtcWithdrawals.SweepFeesAhead(scState.SmartContractUID) / Attestation.BtcAttestBalance.SatsPerBtc : 0M);
+            Attestation.BtcAttestBalance.DepositBtc(scState.SmartContractUID) + GetOwnerLedgerBalance(scState, ownerAddress, currentHeight, feesFromHeight);
 
         /// <summary>
         /// The sum of the ledger positions below zero held by addresses other than <paramref name="ownerAddress"/> (a former
