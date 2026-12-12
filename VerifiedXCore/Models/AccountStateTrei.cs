@@ -76,5 +76,25 @@ namespace VerifiedXCore.Models
 
             return nonce;
         }
+
+        /// <summary>
+        /// The nonce for a transaction this node builds and signs for its own address (a caster's bridge transactions, a
+        /// validator's heartbeat and exit), and, when it must wait instead, why. Once nonces are enforced (TXHeightRule4) the
+        /// mempool takes a sender's transaction only at the nonce its state expects, so a sender has one transaction waiting
+        /// at a time and the next is built once that one is mined. Counting the waiting one (GetNextNonce) got the next one
+        /// refused by its own check; building it beside the waiting one gave both one nonce, and block building kept only
+        /// one of them. The reason starts with TransactionData.MempoolRefusedPrefix: nothing was sent, and it can clear.
+        /// Before the rule, GetNextNonce's nonce and no wait, as before.
+        /// </summary>
+        public static (long Nonce, string? Waits) NonceForOwnTransaction(string address)
+        {
+            if (Globals.LastBlock.Height <= Globals.TXHeightRule4)
+                return (GetNextNonce(address), null);
+            var nonce = StateData.GetSpecificAccountStateTrei(address)?.Nonce ?? 0;
+            var waiting = Data.TransactionData.GetPool()?.Find(x => x.FromAddress == address && x.Nonce >= nonce).FirstOrDefault();
+            return waiting == null
+                ? (nonce, null)
+                : (nonce, $"{Data.TransactionData.MempoolRefusedPrefix}: transaction {waiting.Hash} of {address} is still waiting to be mined, and the next one is sent once it is.");
+        }
     }
 }

@@ -1043,9 +1043,46 @@ namespace VerifiedXCore.Bitcoin.Services
             return read;
         }
 
+        /// <summary>
+        /// What the given transfers draw on each vault, each amount in the order the transfers and their outflows come.
+        /// A check of one transfer against its sender's others reads every other transfer once here, not once for each
+        /// vault the checked transfer draws on.
+        /// </summary>
+        internal static Dictionary<string, List<decimal>> TransferOutflowsByVault(IEnumerable<Transaction> transfers, long? height = null)
+        {
+            var byVault = new Dictionary<string, List<decimal>>(StringComparer.Ordinal);
+            foreach (var transfer in transfers)
+            {
+                foreach (var (scUid, amount) in GetVbtcV2TransferOutflows(transfer, height))
+                {
+                    if (!byVault.TryGetValue(scUid, out var drawn))
+                        byVault[scUid] = drawn = new List<decimal>();
+                    drawn.Add(amount);
+                }
+            }
+            return byVault;
+        }
+
+        /// <summary>
+        /// Mempool admission (node-local): why a vBTC transfer's Data is too long to wait in the pool, or null. A
+        /// transfer's Data names at most <see cref="MaxMultiTransferInputs"/> vaults and is about 3,000 characters then,
+        /// however it is spaced; longer Data is padding. Outflows are remembered only for Data up to
+        /// <see cref="MaxRememberedOutflowData"/>, so every waiting transfer's outflows are read once, and a check of a
+        /// transfer against its sender's waiting ones does not parse them all again.
+        /// </summary>
+        internal static string? PaddedTransferRefusal(Transaction tx) =>
+            tx.TransactionType == TransactionType.VBTC_V2_TRANSFER && tx.Data != null && tx.Data.Length > MaxRememberedOutflowData
+                ? $"A vBTC transfer's data is at most {MaxRememberedOutflowData} characters."
+                : null;
+
+        private static long _outflowReads;
+        /// <summary>How many times a transfer's Data was parsed for its outflows (not answered from what is remembered).</summary>
+        internal static long OutflowReads => Interlocked.Read(ref _outflowReads);
+
         private static List<(string ScUid, decimal Amount)> ReadVbtcV2TransferOutflows(Transaction tx, bool strict)
         {
             var outflows = new List<(string, decimal)>();
+            Interlocked.Increment(ref _outflowReads);
             try
             {
                 if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER || string.IsNullOrEmpty(tx.Data))
@@ -3546,6 +3583,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     txData = withMore.ToString(Formatting.None);
                 }
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(ownerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var tx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3553,7 +3595,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = ownerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(ownerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC,
                     Data = txData
                 };
@@ -3622,6 +3664,11 @@ namespace VerifiedXCore.Bitcoin.Services
                         CasterConsensusVotes = casterConsensusVotes
                     });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(ownerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var tx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3629,7 +3676,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = ownerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(ownerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_BURN_REFUND,
                     Data = txData
                 };
@@ -3705,6 +3752,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     BtcWithdrawals = btcWithdrawals
                 });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(signerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 // Self-TX signed by the caster. Fee = 0 (enforced by validator). Amount = 0.
                 var completionTx = new Transaction
                 {
@@ -3713,7 +3765,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = signerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(signerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE,
                     Data = txData
                 };
@@ -3739,10 +3791,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, $"TX Verify Failed: {result.Item2}");
                 }
 
-                await TransactionData.AddTxToWallet(completionTx, true);
-                await AccountData.UpdateLocalBalance(signerAddress, completionTx.Fee + completionTx.Amount);
-                await TransactionData.AddToPool(completionTx);
-                await P2PClient.SendTXMempool(completionTx);
+                if (await TransactionData.SubmitOwnTransaction(completionTx, signerAddress, completionTx.Fee + completionTx.Amount) is { } notSent)
+                    return (false, notSent);
 
                 SCLogUtility.Log(
                     $"vBTC V2 Bridge Exit-to-BTC Complete TX broadcast. TxHash: {completionTx.Hash}, BurnHash: {baseBurnTxHash}, BtcTxHash: {btcTxHash}",
@@ -3803,6 +3853,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     Reason = reason
                 });
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction).
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(signerAddress);
+                if (waits != null)
+                    return (false, waits);
+
                 var failTx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -3810,7 +3865,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = signerAddress,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(signerAddress),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
                     Data = txData
                 };
@@ -3828,10 +3883,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!result.Item1)
                     return (false, $"TX Verify Failed: {result.Item2}");
 
-                await TransactionData.AddTxToWallet(failTx, true);
-                await AccountData.UpdateLocalBalance(signerAddress, failTx.Fee + failTx.Amount);
-                await TransactionData.AddToPool(failTx);
-                await P2PClient.SendTXMempool(failTx);
+                if (await TransactionData.SubmitOwnTransaction(failTx, signerAddress, failTx.Fee + failTx.Amount) is { } notSent)
+                    return (false, notSent);
 
                 SCLogUtility.Log(
                     $"vBTC V2 Bridge Exit-to-BTC FAIL TX broadcast. TxHash: {failTx.Hash}, BurnHash: {baseBurnTxHash}, " +

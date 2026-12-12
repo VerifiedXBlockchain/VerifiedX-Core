@@ -1517,6 +1517,18 @@ namespace VerifiedXCore
         public static long SharedCoinReplacementHeight = long.MaxValue;
         public const long SharedCoinReplacementTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height what one sender's vBTC transfers in a block draw on one vault together is the exact sum of
+        /// their amounts, and a sum above the largest decimal refuses the block (SameSenderSiblings.OnVault). Below it the
+        /// amounts are added one by one in the block's order, which rounds, or overflows part way, once the running total
+        /// no longer fits the decimal places of its terms. The two differ only for totals no decimal holds exactly (an
+        /// amount with more decimal places or more digits than any transfer the validator accepts), and only in the last
+        /// digit; the exact sum is read from sums kept per sender and vault, so validating a block takes work in
+        /// proportion to its size whatever its amounts. Not a tightening rule: every node needs it before the height.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultBlockTotalExactHeight = long.MaxValue;
+        public const long VaultBlockTotalExactTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a watched vault whose state keeps MaxCancelledSaleBuyers buyers of cancelled keyless sales takes no new
         /// sale start (it can still change hands by Transfer()): each such cancel adds its buyer to the vault's document for good.
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
@@ -1548,6 +1560,14 @@ namespace VerifiedXCore
         /// </summary>
         public static long CoinBacksHeight = long.MaxValue;
         public const long CoinBacksTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a credited coin's required depth is fixed when it is credited (VaultCoinRow.RequiredDepthAtCredit),
+        /// from its block's credits and the large credits of the blocks before it (BtcDepositMaturity.DepthAtCredit), and a coin
+        /// not yet that deep is left out of every withdrawal, exit and sweep (BtcCanonicalWithdrawal.FreeCoins).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long DepthAtCreditHeight = long.MaxValue;
+        public const long DepthAtCreditTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
