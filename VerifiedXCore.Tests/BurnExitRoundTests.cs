@@ -1,0 +1,429 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using VerifiedXCore;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.EllipticCurve;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
+using Xunit;
+using static VerifiedXCore.Bitcoin.Services.BurnExitConsensusService;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A burn exit's round, as a committee caster runs it: a confirmation counts only when the exit's admission would take
+    /// its time; a proposal this node takes is passed on to the other casters; a proposer that not every caster held when
+    /// it elected, or a handler whose exit never reached the chain, is passed over in the burn's later elections; and the
+    /// stuck-exit check counts from the state a record is in, not from when its burn was first seen. Rounds run through
+    /// RunConsensusRound, proposals and confirmations arrive through HandleBurnExitProposal and HandleBurnExitConfirmation,
+    /// as the validator API routes deliver them, and the stuck check runs as the consensus loop runs it.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class BurnExitRoundTests : IDisposable
+    {
+        private sealed class Caster
+        {
+            public PrivateKey Key { get; } = new("secp256k1");
+            public string Pub { get; }
+            public string Address { get; }
+            public Caster()
+            {
+                Pub = "04" + Convert.ToHexString(Key.publicKey().toString()).ToLowerInvariant();
+                Address = AccountData.GetHumanAddress(Pub);
+            }
+            public string Sign(string message) => VerifiedXCore.Services.SignatureService.CreateSignature(message, Key, Pub);
+        }
+
+        /// <summary>Takes every request to another node and answers it with 200.</summary>
+        private sealed class PeerRequests : HttpMessageHandler
+        {
+            public readonly ConcurrentQueue<(string Url, string Body)> Sent = new();
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                var body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+                Sent.Enqueue((request.RequestUri!.ToString(), body));
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
+            }
+        }
+
+        private const string Destination = "xDestinationAddressForTheUnlock000";
+        private const long AmountSats = 100_000;
+
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath;
+        private readonly bool _priorIsTestNet = Globals.IsTestNet;
+        private readonly Block _priorLastBlock = Globals.LastBlock;
+        private readonly bool _priorIsBlockCaster = Globals.IsBlockCaster;
+        private readonly string _priorValidatorAddress = Globals.ValidatorAddress;
+        private readonly ConcurrentBag<Peers> _priorBlockCasters = Globals.BlockCasters;
+        private readonly long _priorVotesBoundHeight = Globals.BridgeVotesBoundToAttemptHeight;
+        private readonly HttpMessageHandler? _priorPeerHandler = VerifiedXCore.Utilities.NodeHttp.PeerHandlerForTests;
+        private readonly string _run = Guid.NewGuid().ToString("N");
+        private readonly List<string> _burns = new();
+        private readonly List<string> _members = new();
+        private readonly Caster _me = new();
+
+        public BurnExitRoundTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"burn_exit_round_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            _priorCustomPath = Globals.CustomPath;
+            Globals.CustomPath = _tempRoot;
+            Globals.IsTestNet = false; // the keys made here have mainnet addresses, and the fallback committee is this network's seeds
+            DbContext.Initialize();
+            Globals.LastBlock = new Block { Height = 960 };
+            Globals.BlockCasters = new ConcurrentBag<Peers>();
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _me.Address, PublicKey = _me.Pub, PrivateKey = "0" + _me.Key.secret.ToString("x") });
+            Globals.ValidatorAddress = _me.Address;
+            Globals.IsBlockCaster = true;
+            Join(_me);
+        }
+
+        public void Dispose()
+        {
+            BaseBridgeService.BurnEventsForTests = null;
+            foreach (var burn in _burns)
+            {
+                Records.TryRemove(burn, out _);
+                Proposals.TryRemove(burn, out _);
+                Confirmations.TryRemove(burn, out _);
+            }
+            foreach (var member in _members) Globals.BootstrapCasterAddresses.Remove(member);
+            VerifiedXCore.Utilities.NodeHttp.PeerHandlerForTests = _priorPeerHandler;
+            Globals.BridgeVotesBoundToAttemptHeight = _priorVotesBoundHeight;
+            Globals.BlockCasters = _priorBlockCasters;
+            Globals.ValidatorAddress = _priorValidatorAddress;
+            Globals.IsBlockCaster = _priorIsBlockCaster;
+            try { DbContext.CloseDB(); } catch { }
+            Globals.LastBlock = _priorLastBlock;
+            Globals.IsTestNet = _priorIsTestNet;
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static T StaticOf<T>(string field) =>
+            (T)typeof(BurnExitConsensusService).GetField(field, BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+
+        private static ConcurrentDictionary<string, ProcessedBurnRecord> Records => StaticOf<ConcurrentDictionary<string, ProcessedBurnRecord>>("_processedBurns");
+        private static ConcurrentDictionary<string, ConcurrentDictionary<string, BurnExitProposal>> Proposals =>
+            StaticOf<ConcurrentDictionary<string, ConcurrentDictionary<string, BurnExitProposal>>>("_proposals");
+        private static ConcurrentDictionary<string, ConcurrentDictionary<string, BurnExitConfirmation>> Confirmations =>
+            StaticOf<ConcurrentDictionary<string, ConcurrentDictionary<string, BurnExitConfirmation>>>("_confirmations");
+
+        private static Task Round(string burn) =>
+            (Task)typeof(BurnExitConsensusService).GetMethod("RunConsensusRound", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { burn })!;
+
+        private static Task StuckCheck() =>
+            (Task)typeof(BurnExitConsensusService).GetMethod("CheckForStuckExits", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
+
+        /// <summary>Makes the caster a member of the committee (the seed list this network falls back to).</summary>
+        private Caster Join(Caster c)
+        {
+            if (Globals.BootstrapCasterAddresses.Add(c.Address)) _members.Add(c.Address);
+            return c;
+        }
+
+        /// <summary>A pool unlock this node tracks, its fields as Base holds them; Base answers for it with the same burn.</summary>
+        private ProcessedBurnRecord Track(int n, Action<ProcessedBurnRecord>? set = null)
+        {
+            var burn = $"0x{_run}{new string('0', 24)}{n:x8}";
+            _burns.Add(burn);
+            var record = new ProcessedBurnRecord
+            {
+                BaseBurnTxHash = burn, ExitType = BurnExitType.VfxPoolUnlock, Amount = AmountSats / 100_000_000M, VfxDestinationAddress = Destination,
+                BurnerAddress = "0x00000000000000000000000000000000000000aa", DetectedAtBlock = 900, FieldsFromBase = true, FoundOnBase = true,
+            };
+            set?.Invoke(record);
+            Records[burn] = record;
+            return record;
+        }
+
+        private static void BaseHoldsTheBurns() =>
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => vfxExit
+                ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = AmountSats, Destination = Destination, Burner = "0x00000000000000000000000000000000000000aa" }, "")
+                : (false, null, "No matching burn event in receipt");
+
+        private static BurnExitProposal Proposal(Caster c, string burn, long? at = null)
+        {
+            var timestamp = at ?? TimeUtil.GetTime();
+            var hash = BridgeCasterConsensus.ComputeProposalHash(c.Address, burn, timestamp);
+            return new BurnExitProposal
+            {
+                BaseBurnTxHash = burn, ProposerCasterAddress = c.Address, ProposerHash = hash, Timestamp = timestamp,
+                Signature = c.Sign(BridgeCasterConsensus.BuildProposalMessage(burn, c.Address, hash, timestamp)),
+            };
+        }
+
+        /// <summary>The caster's signed confirmation for the burn as this node holds it, electing <paramref name="handler"/>.</summary>
+        private static BurnExitConfirmation Confirmation(Caster c, string burn, string handler, long? at = null)
+        {
+            var timestamp = at ?? TimeUtil.GetTime();
+            return new BurnExitConfirmation
+            {
+                BaseBurnTxHash = burn, ConfirmingCasterAddress = c.Address, AgreedHandlerAddress = handler, Timestamp = timestamp,
+                Signature = c.Sign(RoundVoteMessage(ProcessedBurnForTests(burn)!, timestamp, VBTCService.NextBlockHeight)),
+                HandlerSignature = c.Sign(BridgeCasterConsensus.BuildConfirmationHandlerMessage(burn, c.Address, handler, timestamp)),
+            };
+        }
+
+        private static string HashOf(Caster c, string burn) => BridgeCasterConsensus.ComputeProposalHash(c.Address, burn, TimeUtil.GetTime());
+
+        /// <summary>Casters whose proposals for the burn have lower hashes than this node's in the current election window, lowest first.</summary>
+        private List<Caster> LowerThanMe(string burn, int count)
+        {
+            var mine = HashOf(_me, burn);
+            var lower = new List<Caster>();
+            while (lower.Count < count)
+            {
+                var c = new Caster();
+                if (string.Compare(HashOf(c, burn), mine, StringComparison.OrdinalIgnoreCase) < 0) lower.Add(c);
+            }
+            return lower.OrderBy(c => HashOf(c, burn), StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        /// <summary>
+        /// Waits until the current election window began at least <paramref name="since"/> seconds ago and has at least
+        /// <paramref name="left"/> seconds to run, so the proposals one test makes all draw in it.
+        /// </summary>
+        private static async Task AwayFromAWindowEdge(long since = 0, long left = 45)
+        {
+            long Into() => TimeUtil.GetTime() % BridgeCasterConsensus.ELECTION_WINDOW_SECONDS;
+            while (Into() < since || Into() > BridgeCasterConsensus.ELECTION_WINDOW_SECONDS - left)
+                await Task.Delay(1_000);
+        }
+
+        /// <summary>Until this node's round has elected its handler.</summary>
+        private static async Task UntilElected(ProcessedBurnRecord record)
+        {
+            for (var i = 0; i < 300 && record.HandlerCasterAddress.Length == 0; i++)
+                await Task.Delay(100);
+            Assert.NotEmpty(record.HandlerCasterAddress);
+        }
+
+        // ── Confirmations counted by the exit's own time rule ────────────────────────────────────────────────
+
+        /// <summary>
+        /// A committee caster's correct confirmation stamped minutes ahead was counted, and the exit it completed was then
+        /// refused by admission's time rule, and the burn given up. From Globals.BridgeVotesBoundToAttemptHeight the round
+        /// does not count it: short of the threshold without it, the round is tried again. Below the height it counts as before.
+        /// </summary>
+        [Fact]
+        public async Task AConfirmationStampedFurtherAheadThanAdmissionTakes_IsNotCounted()
+        {
+            BaseHoldsTheBurns();
+            var record = Track(1);
+            var burn = record.BaseBurnTxHash;
+            await AwayFromAWindowEdge();
+            var handler = Join(LowerThanMe(burn, 1)[0]);
+            var early = Join(new Caster());
+            var onTime = new List<Caster>();
+            while (2 + onTime.Count + 1 < RequiredCasterSignatures) onTime.Add(Join(new Caster()));
+            Assert.Equal(RequiredCasterSignatures, 2 + onTime.Count + 1); // with the early vote, exactly the threshold
+            Globals.BridgeVotesBoundToAttemptHeight = VBTCService.NextBlockHeight;
+
+            HandleBurnExitProposal(Proposal(handler, burn));
+            foreach (var c in onTime.Append(handler))
+                HandleBurnExitConfirmation(Confirmation(c, burn, handler.Address));
+            var now = TimeUtil.GetTime();
+            HandleBurnExitConfirmation(Confirmation(early, burn, handler.Address, now + 300)); // five minutes ahead, correctly signed
+            await Round(burn);
+
+            Assert.Equal(BurnExitStatus.Pending, record.Status); // short by the early vote, and tried again
+            Assert.Empty(record.ConsensusVotes);
+            Assert.True(record.NextAttemptAt > now);
+
+            // What is counted is what the exit's admission takes; below the height nothing changes.
+            var held = Confirmations[burn].Values.ToList();
+            var (attempt, _) = BridgeCasterConsensus.AttemptFor(handler.Address, burn, VBTCService.NextBlockHeight, null, null);
+            var counted = CountableConfirmations(record, held, handler.Address, now, ExitCommittee());
+            Assert.Equal(RequiredCasterSignatures - 1, counted.Count);
+            Assert.All(counted, c => Assert.InRange(c.Timestamp, attempt!.NotBefore, attempt.NotAfter));
+            Assert.DoesNotContain(counted, c => c.ConfirmingCasterAddress == early.Address);
+            Globals.BridgeVotesBoundToAttemptHeight = VBTCService.NextBlockHeight + 1;
+            Assert.Equal(RequiredCasterSignatures, CountableConfirmations(record, held, handler.Address, now, ExitCommittee()).Count);
+        }
+
+        // ── Proposals passed on ──────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A proposal reached only the casters its proposer sent it to. A caster passes on a proposal it takes to the
+        /// other casters, not back to its proposer; the same one again, an older one, or one only seconds newer than the
+        /// one it holds from that proposer is not passed on; one a round newer is.
+        /// </summary>
+        [Fact]
+        public async Task AProposalThisNodeTakes_IsPassedOnToTheOtherCasters()
+        {
+            var record = Track(2);
+            var proposer = Join(new Caster()); var other = Join(new Caster());
+            var requests = new PeerRequests();
+            VerifiedXCore.Utilities.NodeHttp.PeerHandlerForTests = requests;
+            Globals.BlockCasters = new ConcurrentBag<Peers>(new[]
+            {
+                new Peers { ValidatorAddress = other.Address, PeerIP = "10.85.4.2" },
+                new Peers { ValidatorAddress = proposer.Address, PeerIP = "10.85.4.3" },
+                new Peers { ValidatorAddress = _me.Address, PeerIP = "10.85.4.1" },
+            });
+            await AwayFromAWindowEdge(since: 15, left: 30);
+            var now = TimeUtil.GetTime();
+            var proposal = Proposal(proposer, record.BaseBurnTxHash, now - 10);
+
+            HandleBurnExitProposal(proposal);
+            for (var i = 0; i < 50 && requests.Sent.IsEmpty; i++) await Task.Delay(100);
+
+            var sent = Assert.Single(requests.Sent);
+            Assert.Equal($"http://10.85.4.2:{Globals.ValAPIPort}/valapi/Validator/BurnExitProposal", sent.Url);
+            Assert.Contains(proposal.Signature, sent.Body);
+
+            HandleBurnExitProposal(proposal);                                                       // the same again
+            HandleBurnExitProposal(Proposal(proposer, record.BaseBurnTxHash, now - 15));            // an older one
+            HandleBurnExitProposal(Proposal(proposer, record.BaseBurnTxHash, now - 5));             // seconds newer: held, not passed on
+            await Task.Delay(500);
+            Assert.Single(requests.Sent);
+            Assert.Equal(now - 5, Proposals[record.BaseBurnTxHash][proposer.Address].Timestamp);
+
+            HandleBurnExitProposal(Proposal(proposer, record.BaseBurnTxHash, now + 25));            // a round newer
+            for (var i = 0; i < 50 && requests.Sent.Count < 2; i++) await Task.Delay(100);
+            Assert.Equal(2, requests.Sent.Count);
+            Assert.All(requests.Sent, r => Assert.StartsWith("http://10.85.4.2:", r.Url));
+
+            // A node that casts no blocks takes part in no round, and passes nothing on.
+            Globals.IsBlockCaster = false;
+            HandleBurnExitProposal(Proposal(proposer, record.BaseBurnTxHash, now + 60));
+            await Task.Delay(500);
+            Assert.Equal(2, requests.Sent.Count);
+        }
+
+        // ── A proposer not seen by all ───────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The caster with the lowest hash showed its proposal to some casters only, late: they elected it, this node and
+        /// the rest elected the next lowest, and neither side had the votes. From this round it is passed over in the burn's
+        /// elections, though its proposal is held and lowest; the caster the others elected is not.
+        /// </summary>
+        [Fact]
+        public async Task AProposerOnlySomeCastersSawInTime_IsPassedOverAfterTheSplitRound()
+        {
+            BaseHoldsTheBurns();
+            var record = Track(3);
+            var burn = record.BaseBurnTxHash;
+            await AwayFromAWindowEdge();
+            var lower = LowerThanMe(burn, 2);
+            var hidden = Join(lower[0]); var next = Join(lower[1]);
+            var sideA = Join(new Caster()); var sideB = Join(new Caster());
+
+            HandleBurnExitProposal(Proposal(next, burn));
+            var round = Round(burn);
+            await UntilElected(record);                                        // this node has elected, and not yet counted
+            Assert.Equal(next.Address, record.HandlerCasterAddress);
+            HandleBurnExitProposal(Proposal(hidden, burn));                    // passed on to this node by a caster that had it
+            HandleBurnExitConfirmation(Confirmation(hidden, burn, hidden.Address));
+            HandleBurnExitConfirmation(Confirmation(sideA, burn, hidden.Address));
+            HandleBurnExitConfirmation(Confirmation(next, burn, next.Address));
+            HandleBurnExitConfirmation(Confirmation(sideB, burn, next.Address));
+            await round;
+
+            Assert.Equal(BurnExitStatus.Pending, record.Status);  // short: neither side has the votes
+            Assert.Equal(new[] { hidden.Address }, record.PassedOverHandlers.Keys);
+
+            var held = Proposals[burn].Values.ToList();
+            Assert.Contains(held, p => p.ProposerCasterAddress == hidden.Address);
+            Assert.Equal(hidden.Address, BridgeCasterConsensus.SelectHandler(held.Select(p => (p.ProposerCasterAddress, p.ProposerHash)), ExitCommittee()));
+            Assert.Equal(next.Address, ElectHandler(record, held, ExitCommittee()));
+
+            // For a while: once PassOverBlocks have passed, it is electable again.
+            Globals.LastBlock = new Block { Height = 960 + PassOverBlocks + 1 };
+            Assert.Equal(hidden.Address, ElectHandler(record, held, ExitCommittee()));
+        }
+
+        /// <summary>
+        /// A round short because casters were away, all of whose confirmations name one handler, passes nobody over; one
+        /// caster naming another handler cannot have the handler the rest elected passed over, two can; and a burn whose
+        /// proposers are all passed over still elects among them.
+        /// </summary>
+        [Fact]
+        public void OnlyASplitElection_PassesAProposerOver()
+        {
+            var record = Track(4);
+            var burn = record.BaseBurnTxHash;
+            var now = TimeUtil.GetTime();
+            var casters = Enumerable.Range(0, 5).Select(_ => Join(new Caster())).OrderBy(c => BridgeCasterConsensus.ComputeProposalHash(c.Address, burn, now), StringComparer.OrdinalIgnoreCase).ToList();
+            var committee = new HashSet<string>(casters.Select(c => c.Address).Append(_me.Address), StringComparer.Ordinal);
+            var proposals = casters.Select(c => Proposal(c, burn, now)).ToList();
+            var elected = casters[0].Address;
+
+            var agreed = casters.Take(3).Select(c => Confirmation(c, burn, elected, now)).ToList();
+            Assert.Null(NotSeenByAll(record, agreed, now, committee));
+
+            // One caster names another handler: nobody is passed over.
+            var oneApart = agreed.Append(Confirmation(casters[3], burn, casters[4].Address, now)).ToList();
+            Assert.Null(NotSeenByAll(record, oneApart, now, committee));
+
+            // Two do: the one named with the lowest hash was not held by them.
+            var twoApart = oneApart.Append(Confirmation(casters[4], burn, casters[4].Address, now)).ToList();
+            Assert.Equal(elected, NotSeenByAll(record, twoApart, now, committee));
+
+            // Every proposer passed over: the election still has one.
+            foreach (var c in casters) record.PassedOverHandlers[c.Address] = 960;
+            Assert.Equal(elected, ElectHandler(record, proposals, committee));
+        }
+
+        // ── The stuck-exit timer ─────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A burn seen at block 900 whose rounds fell short until block 960 reaches consensus there with another caster as
+        /// its handler. The stuck check at 961 leaves it to that handler; it was taken for stuck at once, its handler and
+        /// votes dropped and a new round started. More than the threshold after consensus with no exit on chain, it is
+        /// taken up again, and the handler that did not bring the exit on chain is passed over in its later elections.
+        /// </summary>
+        [Fact]
+        public async Task ABurnThatTookLongToAgree_IsNotTakenForStuckRightAfterItsConsensus()
+        {
+            BaseHoldsTheBurns();
+            var record = Track(5, r => r.FailedRounds = 5);
+            var burn = record.BaseBurnTxHash;
+            await AwayFromAWindowEdge();
+            var handler = Join(LowerThanMe(burn, 1)[0]);
+            var voters = new List<Caster>();
+            while (2 + voters.Count < RequiredCasterSignatures) voters.Add(Join(new Caster()));
+
+            HandleBurnExitProposal(Proposal(handler, burn));
+            foreach (var c in voters.Append(handler))
+                HandleBurnExitConfirmation(Confirmation(c, burn, handler.Address));
+            await Round(burn);
+
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+            Assert.Equal(handler.Address, record.HandlerCasterAddress);
+            Assert.Equal(900, record.DetectedAtBlock);
+
+            Globals.LastBlock = new Block { Height = 961 };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+            Assert.Equal(handler.Address, record.HandlerCasterAddress);
+            Assert.Empty(record.PassedOverHandlers);
+
+            // Fifty blocks after its consensus it still is left; past them, with no exit on chain, it is taken up again.
+            Globals.LastBlock = new Block { Height = 960 + 50 };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => (false, null, "Could not read the receipt"); // the new round waits on Base
+            Globals.LastBlock = new Block { Height = 960 + 51 };
+            await StuckCheck();
+            Assert.Equal(BurnExitStatus.Pending, record.Status);
+            Assert.Empty(record.HandlerCasterAddress);
+            Assert.Empty(record.ConsensusVotes);
+            Assert.Equal(new[] { handler.Address }, record.PassedOverHandlers.Keys);
+        }
+    }
+}
