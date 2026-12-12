@@ -187,18 +187,19 @@ namespace VerifiedXCore.Utilities
                 pos += segmentLength;
                 if (marker == 0xDA)
                 {
-                    var dataStart = pos;
+                    var scanData = false; // a byte of the scan's data, a stuffed 0xFF included (fill bytes are not data)
                     // The scan's data: 0xFF is followed by 0x00 (a stuffed byte), a restart marker or more 0xFF; any other
                     // marker ends the data.
                     while (true)
                     {
                         if (pos >= b.Length - 1)
                             return false;
-                        if (b[pos] != 0xFF) { pos++; continue; }
+                        if (b[pos] != 0xFF) { scanData = true; pos++; continue; }
                         var next = b[pos + 1];
-                        if (next == 0x00 || (next >= 0xD0 && next <= 0xD7)) { pos += 2; continue; }
+                        if (next == 0x00) { scanData = true; pos += 2; continue; }
+                        if (next >= 0xD0 && next <= 0xD7) { pos += 2; continue; }
                         if (next == 0xFF) { pos++; continue; }
-                        if (pos == dataStart)
+                        if (!scanData)
                             return false; // a scan with no data
                         if (next == 0xD9)
                             return pos + 2 == b.Length;

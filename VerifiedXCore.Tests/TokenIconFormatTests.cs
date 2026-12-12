@@ -185,6 +185,7 @@ namespace VerifiedXCore.Tests
             await Refused(B64(jpeg.Take(sos).Concat(new byte[] { 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9 }).ToArray()), "PNG or JPEG");
             var sosLength = (jpeg[sos + 2] << 8) | jpeg[sos + 3];
             await Refused(B64(jpeg.Take(sos + 2 + sosLength).Concat(new byte[] { 0xFF, 0xD9 }).ToArray()), "PNG or JPEG");
+            await Refused(B64(jpeg.Take(sos + 2 + sosLength).Concat(new byte[] { 0xFF, 0xFF, 0xFF, 0xD9 }).ToArray()), "PNG or JPEG");
             // A JPEG under a PNG data: prefix.
             await Refused("data:image/png;base64," + B64(jpeg), "type its data: prefix names");
             // A well-formed PNG larger than the cap (a long text chunk, which compresses, so the deploy is within the
