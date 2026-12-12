@@ -115,11 +115,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static (HashSet<string> Holders, DateTime At)? _live;
         private static readonly TimeSpan LiveFor = TimeSpan.FromSeconds(60);
 
-        /// <summary>The holders of every recorded vault key (current or retired) that still holds coins; worked out at most once a minute.</summary>
-        public static HashSet<string> LiveHolders()
+        /// <summary>
+        /// The holders of every recorded vault key (current or retired) that still holds coins; worked out at most once a
+        /// minute, or now when <paramref name="fresh"/>: coins that arrive do not renew the held answer.
+        /// </summary>
+        public static HashSet<string> LiveHolders(bool fresh = false)
         {
             var cached = _live;
-            if (cached != null && DateTime.UtcNow - cached.Value.At < LiveFor) return cached.Value.Holders;
+            if (!fresh && cached != null && DateTime.UtcNow - cached.Value.At < LiveFor) return cached.Value.Holders;
             var holders = new HashSet<string>(StringComparer.Ordinal);
             if (BtcAttestStore.Db != null)
                 foreach (var key in BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll())
@@ -140,12 +143,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// address it is a holder as, of a recorded key that still holds coins. With an encrypted wallet the share is
         /// sealed under the wallet password and opens only while the password is in memory, so a node that no longer
         /// validates keeps the password for as long as this holds, as a validator keeps it. Once none of its keys holds
-        /// coins there is nothing to sign for, and its wallet locks again like any other.
+        /// coins there is nothing to sign for, and its wallet locks again like any other. With <paramref name="fresh"/>
+        /// the keys' coins are read now.
         /// </summary>
-        public static bool HoldsAShareToSignWith()
+        public static bool HoldsAShareToSignWith(bool fresh = false)
         {
             var me = Current;
-            return HoldsLiveKey(me) && FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal));
+            return !string.IsNullOrEmpty(me) && LiveHolders(fresh).Contains(me) && FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal));
         }
 
         /// <summary>Tests only: forgets what is in memory (as a restart does); with <paramref name="onDisk"/>, the stopped address too.</summary>

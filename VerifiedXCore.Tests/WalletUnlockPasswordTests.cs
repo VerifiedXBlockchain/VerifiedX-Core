@@ -91,7 +91,7 @@ namespace VerifiedXCore.Tests
                 // A node that neither validates nor holds a share of a vault key with coins: until the timer next runs.
                 Globals.ValidatorAddress = "";
                 var result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(WalletPw) + "]")[0];
-                Assert.Equal("Password has been stored for up to 10 minutes.", (string?)result["Message"]);
+                Assert.Equal("Password has been stored for about 10 minutes.", (string?)result["Message"]);
 
                 // A validator's is not cleared by the timer.
                 Globals.ValidatorAddress = "xValidator";

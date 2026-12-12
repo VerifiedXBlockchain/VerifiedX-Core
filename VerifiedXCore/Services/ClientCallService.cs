@@ -174,7 +174,10 @@ namespace VerifiedXCore.Services
                     // coins (a replaced key's sweep, withdrawals pinned under it), and its shares open only under the
                     // password: it is kept until then, as it is while validating. With no password in memory the
                     // operator is told once to unlock.
-                    if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith())
+                    // A held answer that says no is read again now before the password goes: coins may have come
+                    // to a key of this node's since it was worked out.
+                    if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith()
+                        || VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(fresh: true))
                     {
                         if (Globals.EncryptPassword.Length > 0) _toldHolderIsLocked = false;
                         else if (!_toldHolderIsLocked)
@@ -195,14 +198,15 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// How long a password entered now is kept, in the words the operator is told: by the rule
-        /// <see cref="ClearPasswordIfDue"/> applies. The timer runs on its own clock, so the minutes are the longest it stays.
+        /// <see cref="ClearPasswordIfDue"/> applies. The timer runs on its own clock and skips a turn while assets download, so
+        /// the minutes are only about how long it stays.
         /// </summary>
         internal static string PasswordKeptFor()
         {
             if (!string.IsNullOrEmpty(Globals.ValidatorAddress) || Globals.AdjudicateAccount != null) return "while this node validates";
             var holds = false;
-            try { holds = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(); } catch { }
-            return holds ? "while this node holds a share of a vault key that holds coins" : $"for up to {Globals.PasswordClearTime} minutes";
+            try { holds = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith() || VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(fresh: true); } catch { }
+            return holds ? "while this node holds a share of a vault key that holds coins" : $"for about {Globals.PasswordClearTime} minutes";
         }
         #endregion
 

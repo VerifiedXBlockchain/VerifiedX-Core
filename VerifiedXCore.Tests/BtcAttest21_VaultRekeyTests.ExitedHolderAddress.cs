@@ -546,15 +546,19 @@ namespace VerifiedXCore.Tests
                 FrostHolderIdentity.ForgetForTests();
                 Assert.Contains(gone.Address, FrostHolderIdentity.RecordedHolders());
                 Assert.Equal(gone.Address, FrostHolderIdentity.Current);
-                Assert.Equal("for up to 10 minutes", ClientCallService.PasswordKeptFor());
+                Assert.Equal("for about 10 minutes", ClientCallService.PasswordKeptFor());
                 ClientCallService.ClearPasswordIfDue();
                 Assert.Equal(0, Globals.EncryptPassword.Length);
                 Assert.True(KeystoreCrypto.IsSealed(FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage));
 
                 // Coins paid to that key later are again its holders' to move: unlocked, it stays unlocked and can sign.
+                // The answer worked out while the key was empty is still held when the timer next runs: it is not what
+                // the password is cleared on.
+                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
                 await Deposit(ScriptOf(old), 100_000);
-                FrostHolderIdentity.ForgetForTests();
+                Assert.False(FrostHolderIdentity.HoldsLiveKey(gone.Address));
                 Globals.EncryptPassword = Typed();
+                Assert.Equal("while this node holds a share of a vault key that holds coins", ClientCallService.PasswordKeptFor());
                 ClientCallService.ClearPasswordIfDue();
                 Assert.True(Globals.EncryptPassword.Length > 0);
                 Assert.Equal(share, FrostValidatorKeyStore.GetKeyPackage(vault, gone.Address)!.KeyPackage);
