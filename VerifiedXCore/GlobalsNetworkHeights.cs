@@ -49,6 +49,7 @@ namespace VerifiedXCore
             Globals.BridgeVoidKeepsLocksHeight = Globals.IsTestNet ? Globals.BridgeVoidKeepsLocksTestnetHeight : Globals.BridgeVoidKeepsLocksHeight;
             Globals.BridgeFailKeepsLocksHeight = Globals.IsTestNet ? Globals.BridgeFailKeepsLocksTestnetHeight : Globals.BridgeFailKeepsLocksHeight;
             Globals.VaultMinimumPositionHeight = Globals.IsTestNet ? Globals.VaultMinimumPositionTestnetHeight : Globals.VaultMinimumPositionHeight;
+            Globals.VaultRemainderMinimumHeight = Globals.IsTestNet ? Globals.VaultRemainderMinimumTestnetHeight : Globals.VaultRemainderMinimumHeight;
             Globals.RawDataVerbatimHeight = Globals.IsTestNet ? Globals.RawDataVerbatimTestnetHeight : Globals.RawDataVerbatimHeight;
             Globals.ContractBodyKeySpellingHeight = Globals.IsTestNet ? Globals.ContractBodyKeySpellingTestnetHeight : Globals.ContractBodyKeySpellingHeight;
             Globals.ContractRunLimitsHeight = Globals.IsTestNet ? Globals.ContractRunLimitsTestnetHeight : Globals.ContractRunLimitsHeight;
@@ -62,6 +63,7 @@ namespace VerifiedXCore
             Globals.ExitPartUnpaidRefundHeight = Globals.IsTestNet ? Globals.ExitPartUnpaidRefundTestnetHeight : Globals.ExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
+            Globals.StrictBookingAttestationsHeight = Globals.IsTestNet ? Globals.StrictBookingAttestationsTestnetHeight : Globals.StrictBookingAttestationsHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
@@ -324,6 +326,13 @@ namespace VerifiedXCore
         public const long CustomTestNetExitPartUnpaidRefundHeight = 72_000;
 
         /// <summary>
+        /// <see cref="VaultRemainderMinimumHeight"/> on Marigold. Added with Marigold's tip about 111,500 on 11 December 2026,
+        /// so a later block again: 120,000 leaves about a day (7,200 blocks a day) to upgrade every Marigold node first. Move
+        /// it if the devnet is near it before the rollout.
+        /// </summary>
+        public const long CustomTestNetVaultRemainderMinimumHeight = 120_000;
+
+        /// <summary>
         /// Marigold's height for the trust-model rules (the seats, slashing, drawn committees and finality, the Base V6
         /// contract, and the key and exit rules after them): released 10 Dec 2026 at Marigold's tip 106,536, about three
         /// hours ahead.
@@ -392,6 +401,11 @@ namespace VerifiedXCore
         public const long CustomTestNetMigrateFirstHeight = CustomTestNetTrustModelRulesHeight;
         /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): its burn height, as the hold starts no earlier than the burn.</summary>
         public const long CustomTestNetKeyShareHoldHeight = CustomTestNetSlashBurnRulesHeight;
+        /// <summary>
+        /// Marigold's height for the strict booking attestations (Globals.StrictBookingAttestationsHeight): a seat change point
+        /// (107,500 + 32 x 600), about two days past Marigold's tip on 11 December 2026, so every node runs the rule before it.
+        /// </summary>
+        public const long CustomTestNetStrictBookingAttestationsHeight = 126_700;
         /// <summary>
         /// Marigold's height for the trust model's repairs (Globals.TrustModelRepairHeight): the trust model already ran there
         /// without them, so they start above the blocks made before them. A seat change point (107,500 + 9 x 600), four change
@@ -498,6 +512,7 @@ namespace VerifiedXCore
             Globals.ExitPartUnpaidRefundHeight = CustomTestNetExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
             Globals.OrphanedPaymentBookingHeight = CustomTestNetDecemberRulesHeight;
+            Globals.StrictBookingAttestationsHeight = CustomTestNetStrictBookingAttestationsHeight;
             Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
             Globals.ReplacementRealSizeHeight = CustomTestNetDecemberRulesHeight;
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
@@ -537,6 +552,7 @@ namespace VerifiedXCore
             Globals.BridgeVotesBoundToAttemptHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeAllocationsSignableHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockPartMinimumHeight = CustomTestNetLateRulesHeight;
+            Globals.VaultRemainderMinimumHeight = CustomTestNetVaultRemainderMinimumHeight;
             Globals.BaseCasterCatchUpHeight = CustomTestNetBaseCasterCatchUpHeight;
             Globals.MembershipChainHeight = CustomTestNetMembershipChainHeight;
             Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;

@@ -36,17 +36,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return coin.ScriptHex != null ? BtcAttestStore.ScriptRow(coin.ScriptHex, db) : BtcAttestStore.ScriptRowsForVault(payment.SmartContractUID, db).FirstOrDefault();
         }
 
-        /// <summary>Why the attestations do not show the payment was signed for the request, or null: as many valid ones from holders of the paying key as it signs with.</summary>
-        public static string? Refusal(VaultPaymentRow payment, string requestHash, IReadOnlyList<BtcPaymentBooking.Attestation>? attestations, LiteDB.LiteDatabase? db = null)
+        /// <summary>
+        /// Why the attestations do not show the payment was signed for the request, or null: as many valid ones from holders
+        /// of the paying key as it signs with. <paramref name="strict"/> (at admission, and in blocks from
+        /// <see cref="Globals.StrictBookingAttestationsHeight"/>): each address attests once, and every attestation of a
+        /// holder is valid, so the first that is not refuses the booking before the rest are checked. A booking has no
+        /// sender and pays no fee, and a holder's signature over anything else costs a full check all the same. Its builder
+        /// (<see cref="GatherAsync"/>) only ever carries one valid attestation for each holder.
+        /// </summary>
+        public static string? Refusal(VaultPaymentRow payment, string requestHash, IReadOnlyList<BtcPaymentBooking.Attestation>? attestations, LiteDB.LiteDatabase? db = null, bool strict = false)
         {
             var key = PayingKey(payment, db);
             if (key == null) return $"the key that made payment {payment.Txid} is not known";
             var holders = new HashSet<string>(BtcVaultKeys.Holders(key), StringComparer.Ordinal);
             var needed = BtcVaultKeys.MinSigners(key);
             var message = Message(payment.SmartContractUID, payment.Txid, requestHash);
-            var vouched = (attestations ?? new List<BtcPaymentBooking.Attestation>())
-                .Where(a => holders.Contains(a.ValidatorAddress) && VerifiedXCore.Services.SignatureService.VerifySignature(a.ValidatorAddress, message, a.Signature))
-                .Select(a => a.ValidatorAddress).Distinct(StringComparer.Ordinal).Count();
+            var named = new HashSet<string>(StringComparer.Ordinal);
+            var vouchedBy = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var a in attestations ?? new List<BtcPaymentBooking.Attestation>())
+            {
+                if (strict && (a == null || !named.Add(a.ValidatorAddress ?? "")))
+                    return "a booking carries one attestation for each address";
+                if (!holders.Contains(a!.ValidatorAddress)) continue;
+                if (BtcReportVerifier.SignatureHolds(a.ValidatorAddress, message, a.Signature)) vouchedBy.Add(a.ValidatorAddress);
+                else if (strict) return $"the attestation of {a.ValidatorAddress} is not valid";
+            }
+            var vouched = vouchedBy.Count;
             return vouched >= needed ? null
                 : $"{vouched} of the paying key's holders say they signed payment {payment.Txid} for withdrawal request {requestHash}; {needed} are needed";
         }
@@ -123,7 +138,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ? new BtcPaymentBooking.Attestation { ValidatorAddress = peer.ValidatorAddress, Signature = signature } : null;
             }, a => a != null, enough: Math.Max(0, needed - found.Count), perPeer: NodeHttp.PeerReplyTimeout, grace: TimeSpan.Zero);
             found.AddRange(answers.Values.Where(a => a != null)!);
-            return found.OrderBy(a => a.ValidatorAddress, StringComparer.Ordinal).ToList();
+            return found.DistinctBy(a => a.ValidatorAddress, StringComparer.Ordinal).OrderBy(a => a.ValidatorAddress, StringComparer.Ordinal).ToList();
         }
     }
 }

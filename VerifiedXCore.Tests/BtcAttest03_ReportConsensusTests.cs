@@ -22,7 +22,7 @@ namespace VerifiedXCore.Tests
     /// here goes through those two. The Bitcoin side is a chain of real blocks mined at regtest difficulty.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest03_ReportConsensusTests : BtcAttestTestBase
+    public partial class BtcAttest03_ReportConsensusTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032; // the first block of a difficulty interval
         private const long First = Checkpoint + 1;
@@ -1148,7 +1148,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(buriedAt, Meta.TipHeight);
             Assert.Equal(quietThrough, Meta.EventsThroughHeight);
             Assert.Equal(0, BtcAttestStore.Total(vault.Uid).HeldSats);
-            await Refused(quiet, h + 1, "does not extend"); // once
+            await Refused(quiet, h + 1, "names the hash of the last block of its range"); // once: its range has moved on
 
             // The deposit just after the quiet day is reported as usual, with only the header it still needs.
             var report = Forward(at);

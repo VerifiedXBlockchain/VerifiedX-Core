@@ -484,6 +484,17 @@ namespace VerifiedXCore
         public const long VaultMinimumPositionTestnetHeight = 205_615L;
 
         /// <summary>
+        /// From this height the smallest position of a watched vault (BtcVaultLedger.MinPositionBtc) also holds for what is
+        /// left after a block: a bridge allocation (an unlock back to VFX or an exit to Bitcoin) draws a lock on a watched
+        /// vault whole or leaves it at least that much, and a pool unlock's credit to a holder counts in what the block's
+        /// other transactions leave that holder, so it ends the block with nothing or at least that much in either order.
+        /// A tightening rule: a node without it accepts every block a node with it does. Unset (long.MaxValue) on mainnet
+        /// and testnet until the release that activates it; the devnet's value is in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultRemainderMinimumHeight = long.MaxValue;
+        public const long VaultRemainderMinimumTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// The testnet height from which the input, contract-run, bridge-lock-minimum and VRF-mix rules apply together:
         /// RawDataVerbatim, ContractBodyKeySpelling, ContractRunLimits, BridgeLockMinimum, VrfMix, CanonicalInput and
         /// StrictDataReader. Set 25 Nov 2026 at testnet tip 229,833, about three hours ahead at the 12 s block time.
@@ -689,6 +700,15 @@ namespace VerifiedXCore
         /// </summary>
         public static long OrphanedPaymentBookingHeight = long.MaxValue;
         public const long OrphanedPaymentBookingTestnetHeight = 307_500L;
+
+        /// <summary>
+        /// From this height a block's payment booking carries one attestation for each address, and every attestation from a
+        /// holder of the paying key is valid: the first that is not refuses the booking before the rest are checked
+        /// (BtcPaymentBookingAttest.Refusal). Admission applies the rule at every height. Unset (long.MaxValue) on mainnet
+        /// and testnet until the release that activates it.
+        /// </summary>
+        public static long StrictBookingAttestationsHeight = long.MaxValue;
+        public const long StrictBookingAttestationsTestnetHeight = long.MaxValue;
 
         /// <summary>
         /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
