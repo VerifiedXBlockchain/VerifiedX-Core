@@ -2302,12 +2302,21 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Whether the votes a handler holds still serve to send the burn's transaction again: this node is still a caster
-        /// and the handler they agreed to, and they still carry the committee at an age admission takes. They bind the
-        /// burn's amount, destination and handler, not which locks pay, and the chain redeems a burn once.
+        /// and the handler they agreed to, and enough of them to carry the committee are at an age admission takes and sign
+        /// what a vote for the burn signs at the next block (<see cref="RoundVoteMessage"/>). An activation height between
+        /// the round and now can change that message (a Bitcoin exit's vote takes in the burner and the holder's least
+        /// payout from their heights): votes signed before it do not serve. They bind the burn's amount, destination and
+        /// handler, not which locks pay, and the chain redeems a burn once.
         /// </summary>
-        internal static bool VotesStillServe(ProcessedBurnRecord r) =>
-            Globals.IsBlockCaster && !string.IsNullOrEmpty(Globals.ValidatorAddress) && r.HandlerCasterAddress == Globals.ValidatorAddress
-            && VotesCarry(VotesStillAdmitted(r.ConsensusVotes, VBTCService.NextBlockHeight, TimeUtil.GetTime()), ExitCommittee(), RequiredCasterSignatures);
+        internal static bool VotesStillServe(ProcessedBurnRecord r)
+        {
+            if (!Globals.IsBlockCaster || string.IsNullOrEmpty(Globals.ValidatorAddress) || r.HandlerCasterAddress != Globals.ValidatorAddress) return false;
+            var next = VBTCService.NextBlockHeight;
+            var signedForNext = VotesStillAdmitted(r.ConsensusVotes, next, TimeUtil.GetTime())
+                .Where(v => !string.IsNullOrEmpty(v.CasterAddress) && !string.IsNullOrEmpty(v.Signature)
+                    && VerifiedXCore.Services.SignatureService.VerifySignature(v.CasterAddress, RoundVoteMessage(r, v.Timestamp, next), v.Signature));
+            return VotesCarry(signedForNext, ExitCommittee(), RequiredCasterSignatures);
+        }
 
         /// <summary>
         /// Each stuck-exit check: a burn whose transaction from this caster lost a lock to another applied transaction
@@ -2362,6 +2371,15 @@ namespace VerifiedXCore.Bitcoin.Services
                                 await ExecuteExitTransaction(record);
                                 if (SentAnExit(record, tipBefore))
                                     await WaitUntilOnChain(() => SentTransactionIsInABlock(record), MostAnExitHoldsTheTurn, TimeSpan.FromSeconds(1));
+                                // A transaction made again on the round's votes that was not taken does not give the burn up:
+                                // a new round is held for it, as it would have been without the votes.
+                                else if (record.Status == BurnExitStatus.Failed)
+                                {
+                                    LogUtility.Log($"[BurnExitConsensus] {record.BaseBurnTxHash}: made again on the round's votes and not sent; a new round will be held.",
+                                        "BurnExitConsensusService.RemakeExitsThatLostALock()");
+                                    StartAFreshRound(record);
+                                    reuse = false;
+                                }
                             }
                         }
                         finally { ExecutionGate.Release(); }

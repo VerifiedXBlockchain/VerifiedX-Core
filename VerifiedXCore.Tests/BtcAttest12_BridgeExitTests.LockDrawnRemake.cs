@@ -190,26 +190,35 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>
+        /// An exit to Bitcoin of 0.002 on watched vaults, as its handler left it when it was not mined in time: voted for,
+        /// sent from <paramref name="lockId"/> as ExecuteBtcExit sends it, waiting in the mempool.
+        /// </summary>
+        private async Task<(ProcessedBurnRecord Record, string Hash)> SentWatchedExit(string vault, string lockId, List<string> tracked)
+        {
+            var record = BtcExitRecord(NewBurn(), 200_000, BtcDest);
+            record.DetectedAtBlock = Tip;
+            HoldVotesForTheRoundNow(record);
+            TrackedBurns[record.BaseBurnTxHash] = record;
+            tracked.Add(record.BaseBurnTxHash);
+            var plan = new List<PoolUnlockAllocation> { new() { LockId = lockId, SmartContractUID = vault, UnlockAmount = 0.002M } };
+            var (sent, hash) = await VBTCService.CreateBridgeExitToBTCTx(Caster.Address, record.Amount, record.BtcDestination, record.BaseBurnTxHash, plan, null,
+                record.ConsensusVotes, minPayoutSats: VBTCService.NextBlockHeight >= Globals.ExitMinPayoutHeight ? record.MinPayoutSats : 0,
+                baseBurner: VBTCService.NextBlockHeight >= Globals.ExitPartRefundHeight ? record.BurnerAddress : "");
+            Assert.True(sent, hash);
+            record.Status = BurnExitStatus.VfxTxCreated;
+            record.CompletionVfxTxHash = hash;
+            record.AllocationsJson = JsonConvert.SerializeObject(plan);
+            record.SentPlan = plan;
+            return (record, hash);
+        }
+
         [Fact]
         public async Task AnExitOnWatchedVaultsWhoseLockAnotherTransactionDrew_IsMadeAgainAtTheNextCheck()
         {
             await WithTwoLocks(async (vault, first, second, tracked) =>
             {
-                // The exit as its handler left it when it was not mined in time: sent, waiting, on the first lock.
-                var record = BtcExitRecord(NewBurn(), 200_000, BtcDest);
-                record.DetectedAtBlock = Tip;
-                HoldVotesForTheRoundNow(record);
-                TrackedBurns[record.BaseBurnTxHash] = record;
-                tracked.Add(record.BaseBurnTxHash);
-                var plan = new List<PoolUnlockAllocation> { new() { LockId = first, SmartContractUID = vault, UnlockAmount = 0.002M } };
-                var (sent, hash) = await VBTCService.CreateBridgeExitToBTCTx(Caster.Address, record.Amount, record.BtcDestination, record.BaseBurnTxHash, plan, null,
-                    record.ConsensusVotes, minPayoutSats: VBTCService.NextBlockHeight >= Globals.ExitMinPayoutHeight ? record.MinPayoutSats : 0,
-                    baseBurner: VBTCService.NextBlockHeight >= Globals.ExitPartRefundHeight ? record.BurnerAddress : "");
-                Assert.True(sent, hash);
-                record.Status = BurnExitStatus.VfxTxCreated;
-                record.CompletionVfxTxHash = hash;
-                record.AllocationsJson = JsonConvert.SerializeObject(plan);
-                record.SentPlan = plan;
+                var (record, hash) = await SentWatchedExit(vault, first, tracked);
 
                 // Its lock untouched, the check leaves it.
                 await TheStuckExitCheck();
@@ -228,6 +237,40 @@ namespace VerifiedXCore.Tests
                 Assert.Equal("", record.CompletionVfxTxHash);
                 Assert.Equal(BurnExitStatus.Pending, record.Status);
             });
+        }
+
+        /// <summary>
+        /// From Globals.ExitMinPayoutHeight a Bitcoin exit's vote signs the holder's least payout too. Votes a round signed
+        /// before that height do not count for an exit sent after it: the exit made again past it is not sent on them, and
+        /// the burn goes to a new round rather than being given up.
+        /// </summary>
+        [Fact]
+        public async Task AnExitWhoseVotesWereSignedBeforeAHeightThatChangesTheVote_GoesToANewRound_AndIsNotGivenUp()
+        {
+            var priorBinding = Globals.BridgeBurnBindingHeight;
+            try
+            {
+                await WithTwoLocks(async (vault, first, second, tracked) =>
+                {
+                    Globals.BridgeBurnBindingHeight = 1;          // admission checks the exit's votes against what they sign
+                    Globals.ExitMinPayoutHeight = long.MaxValue;  // the round's votes are signed without the least payout
+                    var (record, hash) = await SentWatchedExit(vault, first, tracked);
+
+                    // The lock is drawn in the block from which the vote signs the least payout; the votes are still young.
+                    Globals.ExitMinPayoutHeight = Tip + 1;
+                    await AnotherUnlockDraws(first, vault, 0.002M);
+                    Assert.True(Tip >= Globals.ExitMinPayoutHeight);
+                    await TheStuckExitCheck();
+
+                    Assert.Null(Pooled(hash));
+                    Assert.Empty(PooledFor(record.BaseBurnTxHash));       // nothing sent on votes admission would refuse
+                    Assert.NotEqual(BurnExitStatus.Failed, record.Status);
+                    Assert.Equal(BurnExitStatus.Pending, record.Status);  // a new round: its look-up of the burn on Base waits
+                    Assert.Empty(record.ConsensusVotes);
+                    Assert.Equal("", record.CompletionVfxTxHash);
+                });
+            }
+            finally { Globals.BridgeBurnBindingHeight = priorBinding; }
         }
 
         [Fact]
