@@ -151,10 +151,14 @@ namespace VerifiedXCore.Services
             CasterMembershipService.ReconcileBlockCastersToRecord(head);
         }
 
-        private static VreeElection.ElectionView? CurrentView()
+        /// <summary>
+        /// The election open at this node's tip, on the record an election made now extends (CasterMembershipStore.HeadToExtend):
+        /// from the membership chain's start the chain's record, not a newer one this node holds that no block carries yet.
+        /// </summary>
+        internal static VreeElection.ElectionView? CurrentView()
         {
             var tip = Globals.LastBlock;
-            return tip == null ? null : VreeElection.ViewAt(CasterMembershipStore.GetCurrent(), tip.Height, tip.Hash, VreeElection.StallSeconds(), CasterMembershipStore.GetBySeq, VreeElection.TipTimestampAgeSeconds());
+            return tip == null ? null : VreeElection.ViewAt(CasterMembershipStore.HeadToExtend(), tip.Height, tip.Hash, VreeElection.StallSeconds(), CasterMembershipStore.BySeqToExtend(), VreeElection.TipTimestampAgeSeconds());
         }
 
         // ── Survey: rules 2, 3 and 8 ────────────────────────────────────────────────────────────

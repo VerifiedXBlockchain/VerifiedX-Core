@@ -418,7 +418,7 @@ namespace VerifiedXCore.Services
 
             // BOOTSTRAP-RESET: seed-majority supersession of a stale committee — its own rule.
             if (string.Equals(candidate.ChangeType, CasterMembershipStore.BootstrapResetChangeType, StringComparison.Ordinal))
-                return HandleBootstrapResetSignRequest(request, head);
+                return HandleBootstrapResetSignRequest(request, CasterMembershipStore.HeadToExtend() ?? head);
 
             // Structural derivation checks (signature-quorum check deliberately excluded here).
             if (candidate.RecordSeq != head.RecordSeq + 1) return null;

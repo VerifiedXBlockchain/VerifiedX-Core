@@ -483,6 +483,57 @@ namespace VerifiedXCore.Services
         /// Null when the record era is inactive or the height predates the genesis boundary
         /// (legacy fallback — historical blocks stay valid without committees/certs).
         /// </summary>
+        /// <summary>
+        /// The record an election or a seed reset made now extends. From the membership chain's start: the chain's record in
+        /// force for the next block (MembershipChain.ChainBefore), which is what a block carrying the election or reset is
+        /// judged against (VreeElection.JudgeCarried). A promotion, demotion, departure or hold this node holds and no block
+        /// carries yet (a block carries one only from its effective height) is not built on: an election made over it is
+        /// refused on every node. Before the start, the newest record this node holds.
+        /// </summary>
+        public static CasterMembershipRecord? HeadToExtend()
+        {
+            var next = (Globals.LastBlock?.Height ?? -1) + 1;
+            return MembershipChain.ChainBefore(next) is { Count: > 0 } chain ? chain[^1] : GetCurrent();
+        }
+
+        /// <summary>The records by sequence number as <see cref="HeadToExtend"/> reads them: the chain's from its start, else this node's.</summary>
+        public static Func<long, CasterMembershipRecord?> BySeqToExtend()
+        {
+            var next = (Globals.LastBlock?.Height ?? -1) + 1;
+            return MembershipChain.ChainBefore(next) is { Count: > 0 } chain ? seq => chain.LastOrDefault(r => r.RecordSeq == seq) : GetBySeq;
+        }
+
+        /// <summary>
+        /// From the membership chain's start: puts an election or a seed reset that seats this node and extends the chain's
+        /// record (<see cref="HeadToExtend"/>) in place of the records this node holds from its sequence up, none of which a block
+        /// carries. A committee that stalled after signing a record no block has carried yet is replaced by an election made on
+        /// the chain's record; its members must hold that election to make its first block. Called under the store's lock.
+        /// </summary>
+        private static bool ReplacesUncarried(CasterMembershipRecord candidate, out string reason)
+        {
+            reason = "";
+            if (!VreeElection.IsElectionRecord(candidate) && candidate.ChangeType != BootstrapResetChangeType) return false;
+            var self = Globals.ValidatorAddress;
+            if (string.IsNullOrEmpty(self) || candidate.Casters == null || !candidate.Casters.Any(c => c.Address == self)) return false;
+            var tip = Globals.LastBlock?.Height ?? -1;
+            if (MembershipChain.ChainBefore(tip + 1) is not { Count: > 0 } chain) return false;
+            var onChain = chain[^1];
+            if (candidate.RecordSeq != onChain.RecordSeq + 1 || !string.Equals(candidate.PrevRecordHash, onChain.RecordHash, StringComparison.OrdinalIgnoreCase)) return false;
+            if (EffectiveHeightHasPassed(candidate.EffectiveFromHeight, tip)) return false;
+            var col = Collection();
+            if (col == null) return false;
+            var held = col.Query().Where(x => x.RecordSeq >= candidate.RecordSeq).ToList();
+            if (held.Count == 0 || held.Any(r => string.Equals(r.RecordHash, candidate.RecordHash, StringComparison.OrdinalIgnoreCase))) return false;
+            if (!ValidateSuccessor(onChain, candidate, out reason)) return false;
+            foreach (var r in held.Where(r => r.RecordSeq != candidate.RecordSeq)) col.Delete(r.RecordSeq);
+            col.Upsert(candidate.RecordSeq, candidate);
+            _cachedHead = candidate;
+            VreeElection.NoteRatified(candidate.EpochHash, candidate.RecordHash);
+            CasterLogUtility.Log($"MEMBERSHIP: {candidate.ChangeType} seq={candidate.RecordSeq} on the chain's record replaces {held.Count} record(s) no block carried, from seq {candidate.RecordSeq}.", "MEMBERSHIP");
+            reason = "replaced records no block carries";
+            return true;
+        }
+
         public static CasterMembershipRecord? GetForHeight(long height)
         {
             // From the membership chain's start the chain says which record governs a height, the same on every node
@@ -847,6 +898,8 @@ namespace VerifiedXCore.Services
                 var head = GetCurrent();
                 if (head != null && candidate.RecordSeq <= head.RecordSeq)
                 {
+                    // From the membership chain's start an election or reset on the chain's record goes in over records no block carries.
+                    if (ReplacesUncarried(candidate, out var uncarriedReason)) { reason = uncarriedReason; return true; }
                     // ROTATION-LIVENESS: adopt a canonical sibling of our head (same seq, same
                     // predecessor, same caster set, lower hash) when it carries a valid majority.
                     // Membership is unchanged; only the hash chain converges.
@@ -961,6 +1014,7 @@ namespace VerifiedXCore.Services
             {
                 var head = GetCurrent();
                 reason = "not a sibling of the head";
+                if (head != null && VreeElection.IsElectionRecord(candidate) && candidate.RecordSeq <= head.RecordSeq && ReplacesUncarried(candidate, out reason)) return true;
                 if (head == null || !VreeElection.IsElectionRecord(candidate) || candidate.RecordSeq != head.RecordSeq) return false;
                 var tip = Globals.LastBlock?.Height ?? -1;
                 if (EffectiveHeightHasPassed(head.EffectiveFromHeight, tip)) { reason = "the head is in force"; return false; }
