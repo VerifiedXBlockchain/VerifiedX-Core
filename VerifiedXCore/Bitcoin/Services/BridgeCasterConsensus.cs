@@ -49,6 +49,15 @@ namespace VerifiedXCore.Bitcoin.Services
             $"VFX_BRIDGE_BURN_REFUND|{baseBurnTxHash}|{amountSats}|{(burner ?? string.Empty).Trim().ToLowerInvariant()}|{timestamp}";
 
         /// <summary>
+        /// <see cref="BuildRefundVoteMessage(string, long, string, long)"/> for a refund that names its Bitcoin destination
+        /// (VBTCBridgeRefundState.UnpayableBtcDestinationReason): the destination as read on Base is signed too, so a vote
+        /// counts only for the destination the casters read. Null <paramref name="destination"/>: the plain refund vote.
+        /// </summary>
+        public static string BuildRefundVoteMessage(string baseBurnTxHash, long amountSats, string burner, string? destination, long timestamp) =>
+            destination == null ? BuildRefundVoteMessage(baseBurnTxHash, amountSats, burner, timestamp)
+            : $"VFX_BRIDGE_BURN_REFUND|{baseBurnTxHash}|{amountSats}|{(burner ?? string.Empty).Trim().ToLowerInvariant()}|dest={destination}|{timestamp}";
+
+        /// <summary>
         /// The caster set whose votes count for <paramref name="height"/>. This feeds CONSENSUS
         /// validation, so it must be identical on every node: the signed, hash-chained membership
         /// record governing that height, or — for heights the record era does not cover — the

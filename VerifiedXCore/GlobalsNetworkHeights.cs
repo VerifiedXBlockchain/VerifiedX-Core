@@ -148,6 +148,7 @@ namespace VerifiedXCore
             Globals.KeyShareHoldHeight = Globals.IsTestNet ? Globals.KeyShareHoldTestnetHeight : Globals.KeyShareHoldHeight;
             Globals.TrustModelRepairHeight = Globals.IsTestNet ? Globals.TrustModelRepairTestnetHeight : Globals.TrustModelRepairHeight;
             Globals.ContractReadLimitsHeight = Globals.IsTestNet ? Globals.ContractReadLimitsTestnetHeight : Globals.ContractReadLimitsHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeUnpayableBurnRefundTestnetHeight : Globals.BridgeUnpayableBurnRefundHeight;
             Globals.VaultFiguresHeight = Globals.IsTestNet ? Globals.VaultFiguresTestnetHeight : Globals.VaultFiguresHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
@@ -585,6 +586,7 @@ namespace VerifiedXCore
             Globals.KeyShareHoldHeight = CustomTestNetKeyShareHoldHeight;
             Globals.TrustModelRepairHeight = CustomTestNetTrustModelRepairHeight;
             Globals.ContractReadLimitsHeight = CustomTestNetContractReadLimitsHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
