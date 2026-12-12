@@ -29,6 +29,8 @@ namespace VerifiedXCore.Tests
             "Bitcoin/FROST/FrostHolderEndpoints.cs",
             "Bitcoin/FROST/FrostKeyShareBinding.cs",
             "Bitcoin/FROST/FrostServer.cs",
+            "Bitcoin/FROST/FrostSigningAuthorization.cs",       // which of this node's signing rooms a start counts in (node-local): the
+                                                                // same registry set FrostSessions sizes the holders' room by
             "Bitcoin/FROST/FrostStartup.cs",                    // a participant's own checks of a start
             "Bitcoin/FROST/Models/FrostValidatorKeyStore.cs",
             "Bitcoin/Services/BaseSignerSetPolicy.cs",          // the Base list until the Base contract's list is the seats
