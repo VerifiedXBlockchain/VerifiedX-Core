@@ -332,8 +332,19 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var exit in exits)
             {
                 if ((exit.IsComplete && !exit.IsFailedRecord) || string.IsNullOrEmpty(exit.BaseBurnTxHash) || !Attestation.BtcWithdrawals.IsWatchedExit(exit)) continue; // a failed exit is closed too
-                // A failed exit whose burn the chain has refunded is finished: the refund is the end of the burn.
-                if (exit.IsFailedRecord && IsBurnRefundedOnChain(exit.BaseBurnTxHash)) continue;
+                // A failed exit whose burn the chain has refunded is finished: the refund is the end of the burn. It is held as
+                // a refund the chain carries and watched like one, so a reorganisation that removes the refund puts the burn to
+                // a new round (ReopenUnlocksTheChainLost); the catch-up above may have marked it complete from the exit alone.
+                if (exit.IsFailedRecord && IsBurnRefundedOnChain(exit.BaseBurnTxHash))
+                {
+                    var refunded = _processedBurns.GetOrAdd(exit.BaseBurnTxHash, hash => new ProcessedBurnRecord
+                    {
+                        BaseBurnTxHash = hash, ExitType = BurnExitType.BtcExit, BtcDestination = exit.BtcDestination, Amount = exit.Amount,
+                        BurnerAddress = exit.BaseBurner ?? "", DetectedAtBlock = currentHeight,
+                    });
+                    if (!refunded.IsRefund) FollowRedemptionOnChain(refunded, currentHeight);
+                    continue;
+                }
                 _processedBurns[exit.BaseBurnTxHash] = new ProcessedBurnRecord
                 {
                     BaseBurnTxHash = exit.BaseBurnTxHash,

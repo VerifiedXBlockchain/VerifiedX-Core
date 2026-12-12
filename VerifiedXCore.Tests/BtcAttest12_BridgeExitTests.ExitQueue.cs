@@ -33,6 +33,17 @@ namespace VerifiedXCore.Tests
                 Reason = VBTCBridgeRefundState.BelowSmallestExitReason, VfxTxHash = "refund-tx", VfxHeight = Tip,
             }));
             Assert.Equal(0, BurnExitConsensusService.ReloadUnfinishedWatchedExits(Tip));
+
+            // It is held as the refund the chain carries, and watched like one: if a reorganisation removes the refund, the
+            // burn goes to a new round rather than staying unpaid.
+            var held = BurnExitConsensusService.ProcessedBurnForTests(burn)!;
+            Assert.Equal(BurnExitConsensusService.BurnExitStatus.Complete, held.Status);
+            Assert.True(held.IsRefund);
+            Assert.Equal(Tip, held.RedemptionSeenAtBlock);
+            Assert.Equal(0, BurnExitConsensusService.ReopenUnlocksTheChainLost(Tip + 1, _ => false, _ => false, () => true));      // missing: noted
+            Assert.Equal(1, BurnExitConsensusService.ReopenUnlocksTheChainLost(Tip + 1 + BurnExitConsensusService.RedemptionMissingBlocks, _ => false, _ => false, () => true));
+            Assert.Equal(BurnExitConsensusService.BurnExitStatus.Pending, held.Status);
+            Assert.False(held.IsRefund);
         }
 
         /// <summary>
