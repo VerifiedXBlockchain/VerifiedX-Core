@@ -632,7 +632,8 @@ namespace VerifiedXCore.Nodes
         //7
         public static async Task ReceiveConfirmedBlock(string data, string? senderIp = null)
         {
-            if (string.IsNullOrEmpty(data)) return;
+            // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
+            if (string.IsNullOrEmpty(data) || PeerReplyLimits.BlockTextRefusal(data) != null) return;
 
             var nextBlock = JsonConvert.DeserializeObject<Block>(data);
 
