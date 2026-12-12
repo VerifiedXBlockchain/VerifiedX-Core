@@ -574,32 +574,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.Total(scUID, db).HeldSats - StrandedSats(scUID, db) - UnbackedSats(scUID, db);
 
         /// <summary>
-        /// Whether a coin, as it is credited, is one its vault can count on. A coin the vault made (a withdrawal's change,
-        /// a sweep's output) is: it is part of a coin that backed already, and only the vault's signers could make it, also
-        /// when it comes back to a key replaced meanwhile. A payment from outside is when it is to the vault's current key
-        /// (not to <paramref name="key"/> once retired, which only that key's holders can move until a sweep brings it to the
-        /// current key) and worth more than its input at <see cref="BtcWithdrawals.SweepFeeRate"/>. A coin that is not is still
-        /// held and still swept; it backs nothing (<see cref="VaultCoinRow.BacksNothing"/>, from <see cref="Globals.CoinBacksHeight"/>).
+        /// Whether a coin, as it is credited, is one its vault can count on. A coin the vault made from coins that all backed
+        /// (<paramref name="madeFromBacking"/>: a withdrawal's change, a sweep's output) is: it is part of what backed already,
+        /// also when it comes back to a key replaced meanwhile. Any other coin is when it pays the vault's current key (not
+        /// <paramref name="key"/> once retired, which only that key's holders can move until a sweep brings it to the current
+        /// key) and is worth more than its input at <see cref="BtcWithdrawals.SweepFeeRate"/>; so a coin that backed nothing
+        /// does not come to back by being spent back to a replaced key. A coin that is not is still held and still swept; it
+        /// backs nothing (<see cref="VaultCoinRow.BacksNothing"/>, from <see cref="Globals.CoinBacksHeight"/>).
         /// </summary>
-        public static bool Backs(VaultCoinRow coin, VaultDepositScriptRow? key) =>
-            coin.VaultMade
+        public static bool Backs(VaultCoinRow coin, VaultDepositScriptRow? key, bool madeFromBacking) =>
+            madeFromBacking
             || (!(key?.RetiredAtVfxHeight > 0) && BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, BtcWithdrawals.SweepFeeRate));
 
         /// <summary>
-        /// Sats of the vault's held coins credited as backing nothing (<see cref="VaultCoinRow.BacksNothing"/>), less those under
-        /// a stranded key (<see cref="StrandedSats"/> takes them off already). 0, with only an index read, for a vault with none.
+        /// Sats of the vault's held coins credited as backing nothing (<see cref="VaultDepositTotalRow.UnbackedSats"/>, one
+        /// lookup), less those under a stranded key, which <see cref="StrandedSats"/> takes off already (read only for a vault
+        /// with a stranded key).
         /// </summary>
         public static long UnbackedSats(string? scUID, LiteDatabase? db = null)
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
-            long sats = 0;
-            foreach (var coin in (db ?? BtcAttestStore.Db).GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Find(c => c.NotBackingOf == scUID))
-            {
-                if (coin.SmartContractUID != scUID || !coin.BacksNothing || coin.Status is not (VaultCoinStatus.Unspent or VaultCoinStatus.Pinned)) continue;
-                if (BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0) continue;
-                sats += coin.ValueSats;
-            }
-            return sats;
+            var unbacked = BtcAttestStore.Total(scUID, db).UnbackedSats;
+            return unbacked == 0 ? 0 : unbacked - StrandedSats(scUID, c => c.BacksNothing, db);
         }
 
         /// <summary>

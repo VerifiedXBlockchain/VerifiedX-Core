@@ -47,6 +47,32 @@ namespace VerifiedXCore.Tests
             finally { Globals.CoinBacksHeight = prior; }
         }
 
+        /// <summary>
+        /// A coin that backed nothing does not come to back by being spent: the replaced key's holders paying it back to their
+        /// own key make a coin of the vault (its transaction spent one), still under a key the current one cannot sign for.
+        /// </summary>
+        [Fact]
+        public async Task APaymentToAReplacedKey_SpentBackToThatKey_StillBacksNothing()
+        {
+            var prior = Globals.CoinBacksHeight;
+            try
+            {
+                Globals.CoinBacksHeight = 1;
+                var (vault, old, _) = await ReKeyedWithCoinsUnderTheOldKey();
+                var paid = await Deposit(ScriptOf(old), 100_000);
+                var again = Pay(new[] { new NBitcoin.OutPoint(paid.GetHash(), 0) }, (ScriptOf(old), 99_000));
+                await Report(_btc.Mine(again));
+
+                var coin = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(again.GetHash().ToString(), 0))!;
+                Assert.True(coin.VaultMade);
+                Assert.True(coin.BacksNothing);
+                Assert.Equal(200_000 + 99_000, BtcAttestStore.Total(vault).HeldSats);
+                Assert.Equal(200_000, BtcVaultKeys.BackingSats(vault));
+                Assert.Equal(99_000, BtcVaultKeys.UnbackedSats(vault));
+            }
+            finally { Globals.CoinBacksHeight = prior; }
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
