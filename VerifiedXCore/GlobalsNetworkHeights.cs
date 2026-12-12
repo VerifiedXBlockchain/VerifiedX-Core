@@ -64,6 +64,7 @@ namespace VerifiedXCore
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
             Globals.StrictBookingAttestationsHeight = Globals.IsTestNet ? Globals.StrictBookingAttestationsTestnetHeight : Globals.StrictBookingAttestationsHeight;
+            Globals.TokenIconFormatHeight = Globals.IsTestNet ? Globals.TokenIconFormatTestnetHeight : Globals.TokenIconFormatHeight;
             Globals.CanonicalReadsHeight = Globals.IsTestNet ? Globals.CanonicalReadsTestnetHeight : Globals.CanonicalReadsHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
@@ -593,6 +594,7 @@ namespace VerifiedXCore
             Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
             Globals.SharedCoinReplacementHeight = CustomTestNetReportV2RulesHeight;
+            Globals.TokenIconFormatHeight = CustomTestNetReportV2RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
