@@ -63,8 +63,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight >= Globals.SweepRateRingHeight && VaultFigures.SweepRateRing(db) is { } ring)
             {
-                if (ring.Samples.Count < SweepRateSamples) return SweepFeeRate;
-                var ordered = ring.Samples.OrderBy(s => s.Rate).ToList();
+                var live = ring.Samples.Where(s => s.Height > vfxHeight - VaultFigures.SweepRateWindowBlocks).ToList();
+                if (live.Count < SweepRateSamples) return SweepFeeRate;
+                var ordered = live.OrderBy(s => s.Rate).ThenBy(s => s.Ref, StringComparer.Ordinal).ToList();
                 var half = (ordered.Sum(s => s.Weight) + 1) / 2;
                 long seen = 0, median = SweepFeeRate;
                 foreach (var s in ordered)

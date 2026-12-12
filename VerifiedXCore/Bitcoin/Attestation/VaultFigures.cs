@@ -64,11 +64,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The last paid withdrawals' fee rates, one row: what a new sweep's rate is read from (BtcWithdrawals.SweepRateAt).</summary>
         public const string SweepRates = "btc_sweep_rates";
 
-        /// <summary>Paid withdrawals the ring keeps, the newest.</summary>
+        /// <summary>Paid withdrawals the ring keeps at most: when full, the smallest goes (the oldest of equal ones).</summary>
         public const int SweepRateRingSize = 64;
+
+        /// <summary>VFX blocks a paid withdrawal counts for the sweep rate (about a day): the market it paid has moved on after that.</summary>
+        public const long SweepRateWindowBlocks = 7_200;
 
         public sealed class SweepRateSample
         {
+            /// <summary>The withdrawal's reference: a Bitcoin rewind that undoes its payment takes its sample out, and it is never in twice.</summary>
+            public string Ref { get; set; } = "";
+            /// <summary>The block it was paid in.</summary>
+            public long Height { get; set; }
             public long Rate { get; set; }
             /// <summary>The withdrawal's amount, in sats: a sample counts by what was paid, so splitting one over many addresses gains nothing.</summary>
             public long Weight { get; set; }
@@ -92,23 +99,50 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long PaidRate(VaultWithdrawalRow w) =>
             w.Pins.FirstOrDefault(p => p.Txid == w.SettledTxid)?.FeeRate is > 0 and var r ? r : w.FeeRate;
 
-        /// <summary>Built once from the paid withdrawals' rows (the newest <see cref="SweepRateRingSize"/>), at the height's block start.</summary>
+        /// <summary>
+        /// Built once, at the first block start from the height (every node then holds the same rows): the withdrawals paid in
+        /// the last <see cref="SweepRateWindowBlocks"/>, each added as a payment adds it. From then on only payments and rewinds
+        /// move it, the same on every node, and snapshots keep it.
+        /// </summary>
         private static void BuildSweepRates(LiteDatabase? db)
         {
-            var paid = (db ?? BtcAttestStore.Db).GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Find(x => x.State == VaultWithdrawalState.Settled)
-                .Where(w => w.State == VaultWithdrawalState.Settled && !w.IsSweep && !w.IsBridgeExit)
-                .OrderBy(w => w.ClosedAtVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal)
-                .TakeLast(SweepRateRingSize)
-                .Select(w => new SweepRateSample { Rate = PaidRate(w), Weight = Math.Max(1, w.AmountSats) }).ToList();
-            SweepRateRows(db).Upsert(new SweepRateRow { Samples = paid, LastModifiedHeight = StateWriteContext.StampHeight });
+            var now = StateWriteContext.StampHeight;
+            var ring = new SweepRateRow();
+            foreach (var w in (db ?? BtcAttestStore.Db).GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Find(x => x.State == VaultWithdrawalState.Settled)
+                         .Where(w => w.State == VaultWithdrawalState.Settled && !w.IsSweep && !w.IsBridgeExit && w.ClosedAtVfxHeight > now - SweepRateWindowBlocks)
+                         .OrderBy(w => w.ClosedAtVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal))
+                AddSample(ring, w, now);
+            ring.LastModifiedHeight = now;
+            SweepRateRows(db).Upsert(ring);
         }
 
-        /// <summary>An ordinary withdrawal was paid (BtcWithdrawals.Settle): its rate joins the ring, the oldest leaving it.</summary>
+        /// <summary>
+        /// Adds a paid withdrawal (once: a sample of the same reference is replaced), drops those older than the window, and
+        /// while the ring is over its size takes out the smallest (the oldest of equal ones): many small payments then push
+        /// out only smaller ones, and an honest large one stays until it ages out.
+        /// </summary>
+        private static void AddSample(SweepRateRow ring, VaultWithdrawalRow w, long now)
+        {
+            ring.Samples.RemoveAll(s => s.Ref == w.Ref || s.Height <= now - SweepRateWindowBlocks);
+            ring.Samples.Add(new SweepRateSample { Ref = w.Ref, Height = w.ClosedAtVfxHeight > 0 ? w.ClosedAtVfxHeight : now, Rate = PaidRate(w), Weight = Math.Max(1, w.AmountSats) });
+            while (ring.Samples.Count > SweepRateRingSize)
+                ring.Samples.Remove(ring.Samples.OrderBy(s => s.Weight).ThenBy(s => s.Height).ThenBy(s => s.Ref, StringComparer.Ordinal).First());
+        }
+
+        /// <summary>An ordinary withdrawal was paid (BtcWithdrawals.Settle): its rate joins the ring.</summary>
         internal static void OnWithdrawalPaid(VaultWithdrawalRow w, LiteDatabase? db = null)
         {
             if (w.IsSweep || w.IsBridgeExit || SweepRateRing(db) is not { } ring) return;
-            ring.Samples.Add(new SweepRateSample { Rate = PaidRate(w), Weight = Math.Max(1, w.AmountSats) });
-            if (ring.Samples.Count > SweepRateRingSize) ring.Samples.RemoveRange(0, ring.Samples.Count - SweepRateRingSize);
+            AddSample(ring, w, StateWriteContext.StampHeight);
+            ring.LastModifiedHeight = StateWriteContext.StampHeight;
+            SweepRateRows(db).Upsert(ring);
+        }
+
+        /// <summary>A Bitcoin rewind undid an ordinary withdrawal's payment (BtcWithdrawals.Unsettle): its sample goes.</summary>
+        internal static void OnWithdrawalUnpaid(VaultWithdrawalRow w, LiteDatabase? db = null)
+        {
+            if (w.IsSweep || w.IsBridgeExit || SweepRateRing(db) is not { } ring) return;
+            if (ring.Samples.RemoveAll(s => s.Ref == w.Ref) == 0) return;
             ring.LastModifiedHeight = StateWriteContext.StampHeight;
             SweepRateRows(db).Upsert(ring);
         }
