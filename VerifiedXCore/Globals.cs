@@ -723,6 +723,16 @@ namespace VerifiedXCore
         public const long StrictBookingAttestationsTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a token icon (TokenFeature.TokenImageBase) in any contract body a transaction carries is empty or
+        /// a PNG or JPEG image of at most Utilities.TokenIconFormat.MaxBytes bytes, checked by its signature and structure
+        /// (TokenIconFormat). Wallets draw the icon of every token their addresses hold. A tightening rule: a node without it
+        /// accepts every block a node with it does. Unset (long.MaxValue) on mainnet and testnet until the release that
+        /// activates it; the devnet's value is in GlobalsNetworkHeights.
+        /// </summary>
+        public static long TokenIconFormatHeight = long.MaxValue;
+        public const long TokenIconFormatTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height the last reads that took more than one spelling of a value take one: a transaction's signature has
         /// the low form of s, a signer's key whose first two or more bytes are zero is read as its 64 bytes, the block's bridge
         /// guard reads a transaction's Data with every string kept as written (no dates in the node's time zone), a vBTC
@@ -1493,6 +1503,26 @@ namespace VerifiedXCore
         /// </summary>
         public static long VaultFiguresHeight = long.MaxValue;
         public const long VaultFiguresTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a release or fee raise of a withdrawal whose coins another withdrawal also holds (a takeover)
+        /// must replace that one's transactions on Bitcoin too: a higher fee rate than each by real signed sizes, and a fee
+        /// in all of at least theirs plus its own relay cost (BtcWithdrawals.OtherHoldersRefusal). Below it only the
+        /// withdrawal's own transactions were compared. And a Bitcoin transaction that settled another withdrawal, or paid
+        /// an address of its own vault, is not recorded on a closed withdrawal as an unowed payment. The first is a
+        /// tightening rule: a node without it accepts every block a node with it does. The second changes only that record
+        /// (VaultWithdrawalRow.UnowedPaymentTxids), which no balance or validation reads: a node without it keeps the
+        /// record where a node with it does not. Unset (long.MaxValue) on mainnet and testnet until the release that
+        /// activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SharedCoinReplacementHeight = long.MaxValue;
+        public const long SharedCoinReplacementTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a watched vault whose state keeps MaxCancelledSaleBuyers buyers of cancelled keyless sales takes no new
+        /// sale start (it can still change hands by Transfer()): each such cancel adds its buyer to the vault's document for good.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SaleBuyerCapHeight = long.MaxValue;
+        public const long SaleBuyerCapTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

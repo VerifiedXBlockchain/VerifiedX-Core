@@ -570,7 +570,7 @@ namespace VerifiedXCore.Services
                 var gone = tip.Timestamp - b.Timestamp;
                 if (gone > graceSeconds)
                     return (false, $"no attestation of ours in the last {graceSeconds}s of chain (searched back to {h})");
-                if (b.ConsensusCertificate?.Attestations?.Any(a => a.CasterAddress == self) == true)
+                if (b.ConsensusCertificate?.Attestations?.Any(a => a?.CasterAddress == self) == true)
                     return (true, $"last attested block {h}, {gone}s before the tip");
                 if (h <= seatEffectiveHeight)
                     return (true, $"seat took effect at {seatEffectiveHeight}, {gone}s before the tip");

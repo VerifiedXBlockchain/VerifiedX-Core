@@ -249,6 +249,13 @@ namespace VerifiedXCore.Bitcoin.Services
             public readonly Dictionary<string, string> Failed = new(StringComparer.Ordinal);
             /// <summary>Of <see cref="Failed"/>: the validators that said they had no room (HTTP 429). Left out of this ceremony, not remembered as failing.</summary>
             public readonly HashSet<string> Busy = new(StringComparer.Ordinal);
+            /// <summary>
+            /// Of <see cref="Failed"/>: the validators whose fault is shown by what they themselves gave (a Round 1 commitment or
+            /// Round 2 output that does not hold, a share shown bad or a good one reported bad, another key or package, a
+            /// possession proof or attestation that does not verify, a registered key no share can be sealed to). Only these
+            /// are remembered across ceremonies: a refusal, a timeout or a reset can be anyone's doing.
+            /// </summary>
+            public readonly HashSet<string> Proven = new(StringComparer.Ordinal);
             public string? Error;
             /// <summary>The hash of the start every participant opened its session with (reports are signed over it).</summary>
             public string? StartBodyHash;
@@ -259,15 +266,38 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Attempts per ceremony: each failed attempt drops the participants that caused it, so the participation floor
-        /// bounds the loop; this caps the time. (Mainnet: three attempts were spent on two slow Round 2 answers, one missed
-        /// start and the three validators that never finish.)
+        /// bounds the loop; this caps the time. It was 6: six validators refusing one after another, each only when the
+        /// ones before it had been dropped, spent every attempt while 156 of 162 accepted, and no public vault could be
+        /// created or re-keyed. Now the floor ends a ceremony first: stopping it takes more refusing validators than the
+        /// floor leaves room for (the bound the trust model sets), however they take turns.
         /// </summary>
-        public const int MaxDkgAttempts = 6;
+        public const int MaxDkgAttempts = 64;
+
+        /// <summary>
+        /// Attempts of a web wallet's ceremony signed by its owner alone (below the signed-start height): this node holds no
+        /// key that may give its failed attempts up on the participants, so each holds its place there for two minutes, and a
+        /// leader has <see cref="Bitcoin.FROST.Models.FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER"/> places.
+        /// </summary>
+        public const int MaxPreSignedDkgAttempts = 6;
+
+        /// <summary>
+        /// Attempts of a web wallet's ceremony whose owner delegated it to a coordinator key on this node (from the signed-start
+        /// height): that key gives each failed attempt up on the participants, as a leader's own key does, so the attempts are
+        /// bounded by what the owner signs beforehand (three signatures each), not by the room. Six validators taking turns
+        /// spent all six attempts there was.
+        /// </summary>
+        public const int MaxDelegatedDkgAttempts = 32;
+
+        /// <summary>The attempts a web wallet's owner signs beforehand: more when this node holds a coordinator key to give the failed ones up.</summary>
+        public static int PreSignedAttemptsFor(bool delegated) => delegated ? MaxDelegatedDkgAttempts : MaxPreSignedDkgAttempts;
 
         /// <summary>
         /// Participants that failed a key ceremony coordinated by this node, until when, and why. A later ceremony leaves
         /// them out from the start (while the participation floor still holds), instead of spending attempts finding them
-        /// again: the mainnet validators that never finish failed every ceremony at its last step.
+        /// again: the mainnet validators that never finish failed every ceremony at its last step. Only a fault a
+        /// participant's own output shows is remembered (<see cref="DkgAttempt.Proven"/>): a validator refusing for reasons
+        /// it did not cause (its memory or room taken by others, another leader's ceremony, a tip a block apart) or one
+        /// request lost to a reset was left out of this coordinator's ceremonies for six hours.
         /// </summary>
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Until, string Reason)> RecentDkgFailures = new(StringComparer.Ordinal);
         public const long DkgFailureMemorySeconds = 6 * 3600;
@@ -306,7 +336,9 @@ namespace VerifiedXCore.Bitcoin.Services
             var run = new FrostDkgRun();
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
-            var attempts = preSignedAuths is { Count: > 0 } ? Math.Min(MaxDkgAttempts, preSignedAuths.Count) : MaxDkgAttempts;
+            var attempts = preSignedAuths is { Count: > 0 }
+                ? Math.Min(PreSignedAttemptsFor(preSignedAuths.All(a => a.Coordinator != null)), preSignedAuths.Count)
+                : MaxDkgAttempts;
             var participants = validators.GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First()).ToList();
             progressCallback?.Invoke(0, 5);
 
@@ -372,9 +404,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var (address, reason) in outcome.Failed)
                 {
                     run.Excluded.TryAdd(address, reason);
-                    // A validator with no room for another ceremony did nothing wrong (and anybody can fill its room for a
-                    // while): it sits out this ceremony and is asked again by the next.
-                    if (!outcome.Busy.Contains(address))
+                    // Only a fault its own output shows is remembered; any other failure sits out this ceremony only.
+                    if (outcome.Proven.Contains(address) && !outcome.Busy.Contains(address))
                         RecentDkgFailures[address] = (TimeUtil.GetTime() + DkgFailureMemorySeconds, reason);
                     LogUtility.Log($"[FROST MPC] DKG attempt {attempt}: dropping {address} — {reason}", "FrostMPCService.CoordinateDKGCeremony");
                 }
@@ -429,7 +460,14 @@ namespace VerifiedXCore.Bitcoin.Services
             for (var i = 1; ; i++)
             {
                 using var request = make();
-                var response = await client.SendAsync(request, deadline.Token);
+                HttpResponseMessage response;
+                try { response = await client.SendAsync(request, deadline.Token); }
+                catch (HttpRequestException) when (i < tries && !deadline.IsCancellationRequested)
+                {
+                    // A connection reset or refused: asked again, as a "busy" answer is, within the same deadline.
+                    await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
+                    continue;
+                }
                 if (response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable || i >= tries) return response;
                 response.Dispose();
                 await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
@@ -487,7 +525,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 if (unsealable.Count > 0)
                 {
-                    foreach (var address in unsealable) attempt.Failed[address] = "its registered key does not derive its address (no share can be sealed to it)";
+                    foreach (var address in unsealable) { attempt.Failed[address] = "its registered key does not derive its address (no share can be sealed to it)"; attempt.Proven.Add(address); }
                     attempt.Error = $"{unsealable.Count} of {validators.Count} validators have no usable registered key.";
                     return attempt;
                 }
@@ -517,7 +555,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         LogUtility.Log("[FROST MPC] Round 1 commitment check unavailable (native library); continuing without it.", "FrostMPCService.RunDkgAttempt");
                     else
                         foreach (var address in invalid)
+                        {
                             attempt.Failed[address] = "invalid Round 1 commitment (its form or its proof of knowledge)";
+                            attempt.Proven.Add(address);
+                        }
                 }
                 if (attempt.Failed.Count > 0)
                 {
@@ -529,7 +570,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Round 2: shares generated by each validator and delivered to each recipient.
                 progressCallback?.Invoke(2, 50);
-                await CoordinateShareDistribution(sessionId, validators, commitments, leaderAddress, preSignedAuth, attempt.Failed, attempt.StartBodyHash, keys);
+                await CoordinateShareDistribution(sessionId, validators, commitments, leaderAddress, preSignedAuth, attempt.Failed, attempt.StartBodyHash, keys, attempt.Proven);
                 if (attempt.Failed.Count > 0)
                 {
                     attempt.Error = $"Round 2 failed for {attempt.Failed.Count} of {validators.Count} validators.";
@@ -541,7 +582,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Results: every participant must have finished with the same key and attested it.
                 progressCallback?.Invoke(3, 85);
                 attempt.Result = await AggregateDKGResult(sessionId, contractUid, validators, threshold, leaderAddress, attempt.Failed, rekeyOf,
-                    requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments, reader: reader);
+                    requirePossession: FrostDkgAttestation.PossessionRequiredAtTip(validators.Count > 0 && validators.All(v => v.IsS3C), rekeyOf), round1Commitments: commitments, reader: reader, proven: attempt.Proven);
                 if (attempt.Result == null)
                     await AbortDkgAttempt(sessionId, leaderAddress, validators, preSignedAuth);
                 if (attempt.Result == null)
@@ -567,11 +608,15 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         private static async Task AbortDkgAttempt(string sessionId, string leaderAddress, IEnumerable<VBTCValidator> validators, PreSignedLeaderAuth? preSignedAuth)
         {
-            if (preSignedAuth != null) return;
+            // A web wallet's attempt is given up by the coordinator key its owner delegated it to; one signed by its owner alone
+            // is left to give its places back on its own.
+            if (preSignedAuth != null && preSignedAuth.Coordinator == null) return;
             try
             {
                 var timestamp = TimeUtil.GetTime();
-                var signature = VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDKGAbortRequest.Message(sessionId, leaderAddress, timestamp));
+                var message = FrostDKGAbortRequest.Message(sessionId, leaderAddress, timestamp);
+                var signature = preSignedAuth?.Coordinator != null ? preSignedAuth.Coordinator.Sign(message)
+                    : VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, message);
                 if (string.IsNullOrEmpty(signature) || signature == "F") return;
                 var request = new FrostDKGAbortRequest { SessionId = sessionId, LeaderAddress = leaderAddress, Timestamp = timestamp, LeaderSignature = signature };
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -671,7 +716,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
 
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/start";
-                    var response = await _httpClient.PostAsJsonAsync(url, startRequest);
+                    // Asked again on a reset or a "busy" answer: the same start is answered the same way twice.
+                    var response = await SendRetryingBusy(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(startRequest) });
                     if (!response.IsSuccessStatusCode)
                     {
                         var errorBody = await response.Content.ReadAsStringAsync();
@@ -720,8 +766,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     try
                     {
                         var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/round1/{sessionId}";
-                        using var request = SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader);
-                        var response = await _httpClient.SendAsync(request);
+                        var response = await SendRetryingBusy(_httpClient, () => SignedRead(url, VerifiedXCore.Bitcoin.FROST.FrostReadAuth.DkgRound1, sessionId, reader));
                         if (!response.IsSuccessStatusCode)
                             return;
 
@@ -768,7 +813,8 @@ namespace VerifiedXCore.Bitcoin.Services
             PreSignedLeaderAuth? preSignedAuth,
             Dictionary<string, string> failed,
             string? startBodyHash = null,
-            IReadOnlyDictionary<string, string>? participantKeys = null)
+            IReadOnlyDictionary<string, string>? participantKeys = null,
+            HashSet<string>? proven = null)
         {
             LogUtility.Log($"[FROST MPC] Coordinating share distribution for {validators.Count} validators (parallel)...",
                 "FrostMPCService.CoordinateShareDistribution");
@@ -789,9 +835,14 @@ namespace VerifiedXCore.Bitcoin.Services
                 try
                 {
                     var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/round2/{sessionId}";
-                    using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(commitmentPayload, Encoding.UTF8, "application/json") };
-                    if (round2Signature != null) request.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.ContentSignatureHeader, round2Signature);
-                    var response = await _ceremonyHttpClient.SendAsync(request);
+                    HttpRequestMessage Make()
+                    {
+                        var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(commitmentPayload, Encoding.UTF8, "application/json") };
+                        if (round2Signature != null) request.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.ContentSignatureHeader, round2Signature);
+                        return request;
+                    }
+                    // Asked again on a reset or a "busy" answer (its memory budget, or the session's lock, held a moment).
+                    var response = await SendRetryingBusy(_ceremonyHttpClient, Make);
                     var responseBody = await response.Content.ReadAsStringAsync();
                     if (!response.IsSuccessStatusCode)
                     {
@@ -830,7 +881,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 var others = participantIds.Where(kv => kv.Key != dealer).Select(kv => kv.Value).ToList();
                 var refusal = Round2OutputRefusal(shares, others);
-                if (refusal != null) generationFailures[dealer] = refusal;
+                if (refusal != null) { generationFailures[dealer] = refusal; proven?.Add(dealer); }
             }
 
             if (!generationFailures.IsEmpty)
@@ -951,9 +1002,16 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         try { sealedShare = VerifiedXCore.Utilities.BoundedJson.TextOf(JObject.Parse(dealerMap)[accuserId], dealerMap.Length); } catch { }
                         var url = $"http://{byAddress[d.Accused].IPAddress}:{Globals.FrostValidatorPort}/frost/dkg/reveal/{sessionId}";
-                        var content = new StringContent(JsonConvert.SerializeObject(new { Accuser = d.Accuser, Signature = d.Signature }), Encoding.UTF8, "application/json");
-                        var response = await _ceremonyHttpClient.PostAsync(url, content);
-                        var ephemeral = response.IsSuccessStatusCode ? VerifiedXCore.Utilities.BoundedJson.TextOf(JObject.Parse(await response.Content.ReadAsStringAsync())["EphemeralKey"], VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.ReferenceBytes) : null;
+                        var body = JsonConvert.SerializeObject(new { Accuser = d.Accuser, Signature = d.Signature });
+                        string? ephemeral = null;
+                        try
+                        {
+                            // Asked again on a reset or a "busy" answer: one lost request settled the report against the dealer.
+                            var response = await SendRetryingBusy(_ceremonyHttpClient, () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(body, Encoding.UTF8, "application/json") });
+                            ephemeral = response.IsSuccessStatusCode ? VerifiedXCore.Utilities.BoundedJson.TextOf(JObject.Parse(await response.Content.ReadAsStringAsync())["EphemeralKey"], VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.ReferenceBytes) : null;
+                        }
+                        catch (Exception ex) { LogUtility.Log($"[FROST MPC] {d.Accused} did not reveal for the report by {d.Accuser}: {ex.Message}", "FrostMPCService.CoordinateShareDistribution"); }
+                        if (ephemeral == null) return (d.Accuser, d.Accused, Good: false, Settled: false);
                         commitments.TryGetValue(d.Accused, out var dealerCommitment);
                         good = FrostDkgBlame.DisputedShareIsGood(sealedShare, ephemeral, (participantKeys != null && participantKeys.TryGetValue(d.Accuser, out var accuserKey) ? accuserKey : FrostShareCrypto.VerifiedPublicKey(d.Accuser)), sessionId, accuserId, dealerCommitment);
                     }
@@ -962,12 +1020,32 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     LogUtility.Log($"[FROST MPC] Settling the report by {d.Accuser} against {d.Accused}: {ex.Message}", "FrostMPCService.CoordinateShareDistribution");
                 }
-                return (d.Accuser, d.Accused, Good: good);
+                return (d.Accuser, d.Accused, Good: good, Settled: true);
             }));
-            foreach (var (accuser, accused, good) in verdicts)
+            ApplyDisputeVerdicts(verdicts, failed, proven);
+        }
+
+        /// <summary>
+        /// The verdicts on a ceremony's share reports. A report settled by the share drops the side the share shows at
+        /// fault, and that fault is proven (remembered across ceremonies). One the dealer gave no key for, after being
+        /// asked again, is not settled: the dealer sits out this attempt and is not remembered (one lost request used to
+        /// remember an honest dealer for six hours), and the reporter stays.
+        /// </summary>
+        internal static void ApplyDisputeVerdicts(IEnumerable<(string Accuser, string Accused, bool Good, bool Settled)> verdicts, Dictionary<string, string> failed, HashSet<string>? proven)
+        {
+            foreach (var (accuser, accused, good, settled) in verdicts)
             {
-                if (good) failed.TryAdd(accuser, $"reported a good share from {accused} as bad (shown by the share)");
-                else failed.TryAdd(accused, $"sent {accuser} a share that would not open or did not match its commitment (shown by the share)");
+                if (!settled)
+                {
+                    // Only the dealer that gave no key sits out the attempt (not remembered): a dealer sending bad shares to
+                    // many honest recipients and withholding every key would otherwise take each of them out with it.
+                    failed.TryAdd(accused, $"did not reveal its share for the report by {accuser} (not settled)");
+                    continue;
+                }
+                var shown = good ? accuser : accused;
+                failed.TryAdd(shown, good ? $"reported a good share from {accused} as bad (shown by the share)"
+                    : $"sent {accuser} a share that would not open or did not match its commitment (shown by the share)");
+                proven?.Add(shown);
             }
         }
 
@@ -1030,7 +1108,8 @@ namespace VerifiedXCore.Bitcoin.Services
             string? rekeyOf = null,
             bool requirePossession = false,
             IReadOnlyDictionary<string, string>? round1Commitments = null,
-            (string Caller, Func<string, string?> Sign)? reader = null)
+            (string Caller, Func<string, string?> Sign)? reader = null,
+            HashSet<string>? proven = null)
         {
             LogUtility.Log($"[FROST MPC] Collecting DKG results from {validators.Count} validators...", "FrostMPCService.AggregateDKGResult");
 
@@ -1084,7 +1163,10 @@ namespace VerifiedXCore.Bitcoin.Services
             var taprootAddress = majority.Key.Address;
             var keyPackageHashOfAll = majority.Key.KeyPackageHash;
             foreach (var r in results.Where(r => r.Value.Gpk != groupPublicKey || r.Value.Address != taprootAddress))
+            {
                 failed[r.Key] = "reported a different group key";
+                proven?.Add(r.Key);
+            }
             foreach (var r in results.Where(r => !failed.ContainsKey(r.Key) && r.Value.KeyPackageHash != keyPackageHashOfAll))
                 failed[r.Key] = "finished with a different public key package (it was given other commitments)";
 
@@ -1096,7 +1178,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     round1Commitments != null && round1Commitments.TryGetValue(v.ValidatorAddress, out var commitment) ? commitment : null);
                 if (refusal == null) continue;
                 possession.TryRemove(v.ValidatorAddress, out _);
-                if (requirePossession) failed[v.ValidatorAddress] = refusal;
+                if (requirePossession) { failed[v.ValidatorAddress] = refusal; proven?.Add(v.ValidatorAddress); }
             }
 
             // NEW-26: the address must be the group key's Taproot address (consensus derives it the same way).
@@ -1127,7 +1209,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     && FrostDkgAttestation.Verify(a, contractUid, groupPublicKey, taprootAddress, leaderAddress, signingThreshold, participants, rekeyOf, keyPackageHashOfAll))
                     attestations.Add(a);
                 else
+                {
                     failed[r.Key] = "did not return a valid attestation";
+                    if (a != null) proven?.Add(r.Key); // one it signed that does not hold; none at all may be a lost answer
+                }
             }
             LogUtility.Log($"[FROST MPC] DKG attested by {attestations.Count}/{validators.Count} validators for contract {contractUid}",
                 "FrostMPCService.AggregateDKGResult");

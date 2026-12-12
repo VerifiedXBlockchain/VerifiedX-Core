@@ -788,7 +788,7 @@ namespace VerifiedXCore.Services
             return new ConsensusCertificate
             {
                 BlockHeight = certificate.BlockHeight, BlockHash = certificate.BlockHash, WinnerAddress = certificate.WinnerAddress, PrevHash = certificate.PrevHash,
-                Attestations = certificate.Attestations.Where(a => a != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList(),
+                Attestations = certificate.Attestations.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList(), // an entry that names nobody is none of the counted
             };
         }
 
