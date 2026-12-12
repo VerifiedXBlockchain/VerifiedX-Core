@@ -320,6 +320,9 @@ namespace VerifiedXCore.Services
         /// (and finished by a later cycle) instead of here, and the oldest usable slot is rolled forward meanwhile.</param>
         public static Task UpdateCycleAsync(long height, string? blockHash = null, bool rebuildInBackground = false)
         {
+            // An anchor cycle that went to finishing another slot is this cycle's work instead.
+            if (rebuildInBackground && !_isSnapshotting && Interlocked.Exchange(ref _anchorPending, 0) is var pendingAnchor && pendingAnchor != 0)
+                return UpdateAnchorCycleAsync(height, blockHash, pendingAnchor, rebuildInBackground: true);
             if (_isSnapshotting) return Task.CompletedTask;
             if (height < MinSnapshotHeight) return Task.CompletedTask;
             if (DbContext.DB_Snapshot == null)
@@ -462,7 +465,10 @@ namespace VerifiedXCore.Services
                 var col = SnapshotManifest.GetManifest();
                 if (col == null) return Task.CompletedTask;
                 if (rebuildInBackground && FinishRebuild(height, blockHash))
+                {
+                    Volatile.Write(ref _anchorPending, anchorSlotId); // the next cycle takes this anchor
                     return Task.CompletedTask;
+                }
 
                 var slot = col.FindById(anchorSlotId);
                 if (slot == null)
@@ -550,6 +556,8 @@ namespace VerifiedXCore.Services
         }
 
         private static volatile SlotRebuild? _rebuild;
+        /// <summary>An anchor slot whose cycle finished another slot instead, taken by the next cycle (0: none).</summary>
+        private static int _anchorPending;
         /// <summary>Moved by every replacement of the state outside a block's apply (InvalidateAbove): a copy that overlapped one is discarded.</summary>
         private static int _stateGeneration;
 
@@ -602,7 +610,11 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Tests: forgets a rebuild left by an earlier test's stores.</summary>
-        internal static void ForgetRebuildForTests() => _rebuild = null;
+        internal static void ForgetRebuildForTests()
+        {
+            _rebuild = null;
+            _anchorPending = 0;
+        }
 
         private static bool CopyStampedCollections(SlotRebuild rebuild)
         {

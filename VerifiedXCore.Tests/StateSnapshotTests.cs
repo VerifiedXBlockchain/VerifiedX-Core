@@ -1160,6 +1160,95 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>A fine slot retaken in the background, its copy done, so the next cycle finishes it.</summary>
+        private async Task FineSlotCopiedAndWaiting(long height)
+        {
+            var manifest = SnapshotManifest.GetManifest()!;
+            var broken = StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).OrderBy(x => x.Height).First();
+            broken.Status = SnapshotSlotStatus.Invalid;
+            manifest.Upsert(broken);
+            await BlockPathCycle(height);
+            Assert.True(await StateSnapshotService.RebuildCopy!);
+        }
+
+        private List<string> LiveRows(string coll) =>
+            _live.GetCollection(coll).FindAll().Select(d => d.ToString()).OrderBy(x => x, StringComparer.Ordinal).ToList();
+
+        [Fact]
+        public async Task AnAnchorCycleSpentFinishingAnotherSlot_IsTakenByTheNextCycle_AndRestoresExactly()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("alice", 100m, stamp: 35);
+                WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("settles-at-985")));
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+                _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(60));
+                await StateSnapshotService.UpdateAnchorCycleAsync(60, "canon-60", SnapshotManifest.AnchorSlot1000);
+                Assert.Equal(60, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot1000).Height);
+
+                await FineSlotCopiedAndWaiting(990);
+                SeedAccount("alice", 9m, stamp: 995);
+                var row = ReserveRows().FindOne(x => x.Hash == "settles-at-985");
+                Assert.True(await StateData.UpdateTreiFromReserve(new List<ReserveTransactions> { row }, BlockAt(995)));
+
+                // Block 1000's anchor cycle goes to finishing the fine slot.
+                _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(1000));
+                await StateSnapshotService.UpdateAnchorCycleAsync(1000, "canon-1000", SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
+                Assert.Equal(1000, StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).Max(x => x.Height));
+                Assert.Equal(60, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot1000).Height);
+
+                // The next cycle takes the anchor.
+                await BlockPathCycle(1010);
+                var anchorSlot = StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot1000);
+                Assert.Equal(SnapshotSlotStatus.Valid, anchorSlot.Status);
+                Assert.Equal(1010, anchorSlot.Height);
+                Assert.Equal("canon-1010", anchorSlot.BlockHash);
+                Assert.Equal(9m, SlotBalance(anchorSlot.SlotId, "alice"));
+                Assert.Equal("Confirmed", SlotReserveStatus(anchorSlot.SlotId, "settles-at-985"));
+
+                // Then the fine rotation goes on as before.
+                var fineBefore = StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).Max(x => x.Height);
+                await BlockPathCycle(1020);
+                Assert.Equal(1020, StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).Max(x => x.Height));
+                Assert.Equal(1000, fineBefore);
+
+                // Restored, the anchor brings back the state exactly as it stood.
+                var accounts = LiveRows(DbContext.RSRV_ASTATE_TREI);
+                var reserve = LiveReserveRows();
+                Assert.Equal(reserve, RestoredReserveRows(anchorSlot.SlotId));
+                Assert.Equal(accounts, LiveRows(DbContext.RSRV_ASTATE_TREI));
+            });
+        }
+
+        [Fact]
+        public async Task AnAnchorNotYetTaken_WhoseCycleFinishedAnotherSlot_IsCopiedFromTheNextCycle()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("alice", 100m, stamp: 35);
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+                await FineSlotCopiedAndWaiting(90);
+
+                _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(100));
+                await StateSnapshotService.UpdateAnchorCycleAsync(100, "canon-100", SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
+                Assert.DoesNotContain(StateSnapshotService.GetSlots(), x => x.SlotId == SnapshotManifest.AnchorSlot100 && x.Status != SnapshotSlotStatus.Empty);
+
+                await BlockPathCycle(110); // the anchor's copy starts
+                Assert.Equal(SnapshotSlotStatus.Updating, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot100).Status);
+                Assert.True(await StateSnapshotService.RebuildCopy!);
+                SeedAccount("alice", 2m, stamp: 115);
+                await BlockPathCycle(120); // and is finished
+                var anchorSlot = StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot100);
+                Assert.Equal(SnapshotSlotStatus.Valid, anchorSlot.Status);
+                Assert.Equal(120, anchorSlot.Height);
+                Assert.Equal(2m, SlotBalance(anchorSlot.SlotId, "alice"));
+            });
+        }
+
         private decimal SlotBalance(int slotId, string key)
         {
             var col = _snap.GetCollection($"s{slotId}_astate");
