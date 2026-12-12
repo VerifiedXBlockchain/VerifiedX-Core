@@ -268,7 +268,7 @@ namespace VerifiedXCore.Tests
                     SessionId = id, LeaderAddress = $"{tag}-leader{(requesters ? n : n / FrostSessionStorage.MAX_SIGNING_SESSIONS_PER_LEADER)}", LedByRequester = requesters,
                     SmartContractUID = $"{tag}-vault{n / FrostSessionStorage.MAX_REQUESTER_LED_SIGNING_SESSIONS_PER_VAULT}",
                     VaultUID = $"{tag}-vault{n / FrostSessionStorage.MAX_REQUESTER_LED_SIGNING_SESSIONS_PER_VAULT}",
-                    MessageHash = $"{tag}-hash{n}", StartTimestamp = Now, LeaderStartTimestamp = Now, NonceSecret = "n",
+                    MessageHash = $"{tag}-hash{n}", StartTimestamp = Now, LeaderStartTimestamp = Now, NonceSecret = new byte[] { (byte)'n', 0 },
                 };
                 if (finished) Assert.True(session.TryConsumeNonceSecret(out _));
                 FrostSessionStorage.SigningSessions[id] = session;
@@ -422,7 +422,7 @@ namespace VerifiedXCore.Tests
                     FrostSessionStorage.SigningSessions[id] = new SigningSession
                     {
                         SessionId = id, LeaderAddress = validator.Address, SmartContractUID = vault.Uid, VaultUID = vault.Uid, WithdrawalRequestHash = request.Hash,
-                        InputIndex = input, MessageHash = $"{validator.Address}:{input}", StartTimestamp = Now, LeaderStartTimestamp = Now, NonceSecret = "n",
+                        InputIndex = input, MessageHash = $"{validator.Address}:{input}", StartTimestamp = Now, LeaderStartTimestamp = Now, NonceSecret = new byte[] { (byte)'n', 0 },
                     };
                 }
             Assert.Equal(busy * each, Places().Count);
@@ -556,7 +556,7 @@ namespace VerifiedXCore.Tests
                     FrostSessionStorage.SigningSessions[id] = new SigningSession
                     {
                         SessionId = id, LeaderAddress = "leader" + n, SmartContractUID = "vault" + n / 8, VaultUID = "vault" + n / 8, LedByRequester = requesters,
-                        MessageHash = "hash" + n, StartTimestamp = Now, LeaderStartTimestamp = Now, NonceSecret = "n",
+                        MessageHash = "hash" + n, StartTimestamp = Now, LeaderStartTimestamp = Now, NonceSecret = new byte[] { (byte)'n', 0 },
                     };
                 }
             }
@@ -782,7 +782,7 @@ namespace VerifiedXCore.Tests
                 for (var n = 0; n < finishedKept; n++)
                 {
                     var done = Open("done" + n, "vault", false, n);
-                    done.NonceSecret = "n";
+                    done.NonceSecret = new byte[] { (byte)'n', 0 };
                     Assert.True(done.TryConsumeNonceSecret(out _));
                     kept.Add(done);
                 }

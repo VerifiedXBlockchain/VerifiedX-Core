@@ -187,7 +187,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         
         // FROST native library state for this validator's participation
         public string? MyKeyPackage { get; set; }              // This validator's key package (loaded from persistent store)
-        public string? NonceSecret { get; set; }               // Secret nonce from SignRound1Nonces (kept private)
+        public byte[]? NonceSecret { get; set; }               // Secret nonce from SignRound1Nonces (kept private): bytes, so it can be zeroed
 
         private readonly object _nonceGate = new();
 
@@ -198,12 +198,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// Hands out the secret nonce EXACTLY ONCE and wipes it. Signing twice with the same nonce
         /// against different commitment sets leaks this validator's long-term key share, so any
         /// second request (replayed leader headers, coordinator retry, malicious peer) must fail.
+        /// The session keeps no reference: the bytes handed out are the only copy, zeroed by the signing call.
         /// </summary>
-        public bool TryConsumeNonceSecret(out string? nonceSecret)
+        public bool TryConsumeNonceSecret(out byte[]? nonceSecret)
         {
             lock (_nonceGate)
             {
-                if (NonceConsumed || string.IsNullOrEmpty(NonceSecret))
+                if (NonceConsumed || NonceSecret == null || NonceSecret.Length == 0)
                 {
                     nonceSecret = null;
                     return false;
@@ -212,6 +213,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 NonceSecret = null;
                 NonceConsumed = true;
                 return true;
+            }
+        }
+
+        /// <summary>
+        /// Zeroes a nonce this session still holds, for a session given up before its Round 2: the nonce was never
+        /// signed with and no share can be given from this session afterwards.
+        /// </summary>
+        public void WipeNonceSecret()
+        {
+            lock (_nonceGate)
+            {
+                if (NonceSecret != null)
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(NonceSecret);
+                NonceSecret = null;
             }
         }
 
@@ -948,7 +963,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                          && kv.Value.WithdrawalRequestHash == requestHash && kv.Value.InputIndex == inputIndex && kv.Value.LeaderStartTimestamp <= timestamp
                          && (!finishedOnly || kv.Value.NonceConsumed)
                          && !string.Equals(kv.Key, sessionId, StringComparison.Ordinal)).ToList())
-                SigningSessions.TryRemove(id, out _);
+                DropSigningSession(id);
         }
 
         /// <summary>
@@ -966,9 +981,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             static long Of(string? text) => text?.Length ?? 0;
             static long All(IEnumerable<string>? texts) => texts?.Sum(t => 16L + (t?.Length ?? 0)) ?? 0;
             return 2L * (Of(s.SessionId) + Of(s.MessageHash) + Of(s.SmartContractUID) + Of(s.LeaderAddress) + Of(s.VaultUID) + Of(s.WithdrawalRequestHash)
-                + Of(s.StartContentSignature) + Of(s.StartMessage) + Of(s.LeaderStartSignature) + Of(s.LeaderRemoteIp) + Of(s.BtcTxId) + Of(s.MyKeyPackage) + Of(s.NonceSecret)
+                + Of(s.StartContentSignature) + Of(s.StartMessage) + Of(s.LeaderStartSignature) + Of(s.LeaderRemoteIp) + Of(s.BtcTxId) + Of(s.MyKeyPackage)
                 + All(s.SignerAddresses) + All(s.TxInputOutpoints) + All(s.StoredParticipantOrder)
-                + s.Round1Nonces.Sum(n => 16L + n.Key.Length + (n.Value?.Length ?? 0)));
+                + s.Round1Nonces.Sum(n => 16L + n.Key.Length + (n.Value?.Length ?? 0))) + (s.NonceSecret?.Length ?? 0);
+        }
+
+        /// <summary>
+        /// Takes a signing session out of the store. A nonce it still holds is zeroed with it rather than left in memory
+        /// until the collector reuses it; a Round 2 already running for the session finds no nonce and gives no share.
+        /// </summary>
+        public static bool DropSigningSession(string id)
+        {
+            if (!SigningSessions.TryRemove(id, out var dropped)) return false;
+            dropped.WipeNonceSecret();
+            return true;
         }
 
         /// <summary>Notes a signing session id this validator opened (kept twice the longest a start's signature is in date).</summary>
@@ -1006,7 +1032,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (over > 0)
             {
                 var oldest = finished.Where(kv => !Kept(kv)).OrderBy(kv => kv.Value.StartTimestamp).Take(over).ToList();
-                foreach (var kv in oldest) SigningSessions.TryRemove(kv.Key, out _);
+                foreach (var kv in oldest) DropSigningSession(kv.Key);
                 finished = finished.Except(oldest).ToList();
             }
 
@@ -1023,7 +1049,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 var most = droppable.Keys.OrderByDescending(l => leaderBytes[l]).ThenBy(l => l, StringComparer.Ordinal).First();
                 var drop = droppable[most].Dequeue();
-                SigningSessions.TryRemove(drop.Key, out _);
+                DropSigningSession(drop.Key);
                 total -= held[drop.Key];
                 leaderBytes[most] -= held[drop.Key];
                 if (droppable[most].Count == 0) droppable.Remove(most);
@@ -1037,6 +1063,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <see cref="SigningStartRefusal"/> is a fast refusal: between it and here the route loads the key and makes the
         /// nonce, and other starts were kept meanwhile, so the place is judged again as the session is put in. Null when it
         /// was kept; otherwise why not, with <paramref name="idTaken"/> set when another session already has its id.
+        /// A session not kept is never signed in: its nonce is zeroed here.
         /// </summary>
         public static string? TryKeepSigningSession(SigningSession session, out bool idTaken)
         {
@@ -1044,8 +1071,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             lock (SigningPlaceGate)
             {
                 if (SigningStartRefusal(SigningSessions.Values.ToList(), session.LeaderAddress, session.MessageHash, session.LedByRequester, session.VaultUID) is { } noRoom)
+                {
+                    session.WipeNonceSecret();
                     return noRoom;
+                }
                 if (SigningSessions.TryAdd(session.SessionId, session)) return null;
+                session.WipeNonceSecret();
                 idTaken = true;
                 return "Signing session already exists";
             }
@@ -1249,7 +1280,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 .Select(kvp => kvp.Key).ToList();
             foreach (var key in oldSigning)
             {
-                SigningSessions.TryRemove(key, out _);
+                DropSigningSession(key);
             }
         }
     }

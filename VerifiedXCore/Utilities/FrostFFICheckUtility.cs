@@ -400,7 +400,7 @@ namespace VerifiedXCore.Utilities
             var testMessageHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // SHA256 of empty string
             var signingParticipants = new int[] { 0, 1 }; // indices
             var nonceCommitments = new string[signingParticipants.Length];
-            var nonceSecrets = new string[signingParticipants.Length];
+            var nonceSecrets = new byte[signingParticipants.Length][];
 
             try
             {
@@ -409,7 +409,7 @@ namespace VerifiedXCore.Utilities
                     int pIdx = signingParticipants[i];
                     var (nonceCommitment, nonceSecret, errorCode) = FrostNative.SignRound1Nonces(keyPackages[pIdx]);
 
-                    if (errorCode != FrostNative.SUCCESS || string.IsNullOrEmpty(nonceCommitment) || string.IsNullOrEmpty(nonceSecret))
+                    if (errorCode != FrostNative.SUCCESS || string.IsNullOrEmpty(nonceCommitment) || nonceSecret.Length == 0)
                     {
                         result.Errors.Add($"Sign Round 1 failed for participant {pIdx + 1}: error code {errorCode}");
                         return;
