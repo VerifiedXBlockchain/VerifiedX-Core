@@ -1,0 +1,373 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
+using Nethereum.Util;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Models;
+using Xunit;
+using static VerifiedXCore.Bitcoin.Services.BurnExitConsensusService;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// How the burn watch reads a Base block. A block the providers cannot serve while they serve the next is not passed
+    /// over: the cursor reads on past it, and the block is read again on its own until the providers serve it, so a burn
+    /// in it is taken then. And what one provider serves outside the blocks it was asked for is not taken from it: its
+    /// answer does not stop the watch, and its block numbers are not kept with a burn. Driven through the watch's own
+    /// poll against providers on loopback.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class BridgeExitBlockReadTests : BaseProviderTestBase
+    {
+        private const string BtcDestination = "tb1qblockreaddestination0000000000000000000";
+        private static readonly string BtcExitTopic = "0x" + Sha3Keccack.Current.CalculateHash("BTCExitBurned(address,uint256,string,uint256)");
+
+        private readonly bool _priorIsChainSynced = Globals.IsChainSynced;
+        private readonly bool _priorIsResyncing = Globals.IsResyncing;
+        private readonly bool _priorStopAllTimers = Globals.StopAllTimers;
+        private readonly ConcurrentBag<Peers> _priorBlockCasters = Globals.BlockCasters;
+        private readonly Func<string, bool, (bool Ok, BaseBridgeService.BurnEventInfo? Info, string Reason)>? _priorBurnEvents = BaseBridgeService.BurnEventsForTests;
+        private readonly long _priorRetrySeconds = BaseBridgeExitWatchService.UnreadRetrySeconds;
+        private readonly long _priorOneBlockAnswerBytes = BaseRpc.MaxOneBlockAnswerBytes;
+        private readonly List<string> _burns = new();
+
+        public BridgeExitBlockReadTests()
+        {
+            Globals.IsBlockCaster = true;
+            Globals.IsChainSynced = true;
+            Globals.IsResyncing = false;
+            Globals.StopAllTimers = false;
+            Globals.BlockCasters = new ConcurrentBag<Peers>(); // no peer is sent anything
+            // A round started for a burn stops at its look-up and waits, without a network.
+            BaseBridgeService.BurnEventsForTests = (_, _) => (false, null, $"{BaseBridgeService.NotYetOnBase}: test");
+            BaseBridgeExitWatchService.ResetRetakesForTests();
+            BaseBridgeExitWatchService.UnreadRetrySeconds = 0; // a block kept to be read again is read every other poll
+        }
+
+        public override void Dispose()
+        {
+            foreach (var burn in _burns) Records.TryRemove(burn, out _);
+            BaseRpc.MaxOneBlockAnswerBytes = _priorOneBlockAnswerBytes;
+            BaseBridgeExitWatchService.UnreadRetrySeconds = _priorRetrySeconds;
+            BaseBridgeExitWatchService.ResetRetakesForTests();
+            BaseBridgeService.BurnEventsForTests = _priorBurnEvents;
+            Globals.BlockCasters = _priorBlockCasters;
+            Globals.StopAllTimers = _priorStopAllTimers;
+            Globals.IsResyncing = _priorIsResyncing;
+            Globals.IsChainSynced = _priorIsChainSynced;
+            base.Dispose();
+        }
+
+        private static ConcurrentDictionary<string, ProcessedBurnRecord> Records =>
+            (ConcurrentDictionary<string, ProcessedBurnRecord>)typeof(BurnExitConsensusService)
+                .GetField("_processedBurns", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+
+        private static BridgeExitSyncState Cursor => BridgeExitSyncState.GetOrCreate();
+
+        private string Burn()
+        {
+            var id = NewBurn();
+            _burns.Add(id);
+            return id;
+        }
+
+        private static bool Taken(string burn) => ProcessedBurnForTests(burn) != null;
+
+        /// <summary>Polls at least once, and until the cursor reaches <paramref name="block"/>; returns the burns taken.</summary>
+        private static async Task<int> PollUntil(long block, int maxPolls)
+        {
+            var taken = 0;
+            for (var i = 0; i < maxPolls && (i == 0 || Cursor.LastScannedBlock < block); i++)
+                taken += (await BaseBridgeExitWatchService.PollOnce()).Processed;
+            Assert.Equal(block, Cursor.LastScannedBlock);
+            return taken;
+        }
+
+        private static async Task Poll(int times)
+        {
+            for (var i = 0; i < times; i++) await BaseBridgeExitWatchService.PollOnce();
+        }
+
+        /// <summary>Whether an eth_getLogs filter asks for a range that holds <paramref name="block"/>.</summary>
+        private static bool Covers(JArray args, long block)
+        {
+            var filter = (JObject)args[0]!;
+            return Convert.ToInt64(filter["fromBlock"]!.ToString(), 16) <= block && block <= Convert.ToInt64(filter["toBlock"]!.ToString(), 16);
+        }
+
+        /// <summary>Whether an eth_getLogs filter asks for Bitcoin-exit burns.</summary>
+        private static bool AsksForBtcExits(JObject filter) =>
+            (filter["topics"] as JArray)?.FirstOrDefault() is { } first
+            && (first is JArray any ? any.Any(t => string.Equals(t.ToString(), BtcExitTopic, StringComparison.OrdinalIgnoreCase))
+                : string.Equals(first.ToString(), BtcExitTopic, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>The providers refuse the burn logs of any range holding <paramref name="block"/> while <paramref name="refusing"/> says so, and answer every other query.</summary>
+        private static void RefuseLogsOf(IEnumerable<FakeBaseRpc> providers, long block, Func<bool> refusing)
+        {
+            foreach (var p in providers)
+                p.On = (method, args) =>
+                {
+                    if (method == "eth_getLogs" && refusing() && Covers(args, block) && ((JObject)args[0]!)["topics"] != null)
+                        throw new InvalidOperationException("the provider cannot answer this query");
+                    return null;
+                };
+        }
+
+        // ── A block the providers cannot serve ────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Every provider refuses the logs of the block holding a burn while they serve the blocks after it. The cursor reads
+        /// on past the block, and a later burn is taken; the block is kept to be read again, also after a rescan of it fails
+        /// again. Once the providers serve it, the scheduled loop reads it: the burn in it is taken and kept for a restart,
+        /// the block is cleared, and the cursor reads on to a newer burn.
+        /// </summary>
+        [Fact]
+        public async Task ABlockEveryProviderRefuses_IsNotPassedOver_AndItsBurnIsTakenOnceTheProvidersServeIt()
+        {
+            const long b = 3_000_000;
+            var all = Providers(2);
+            all.At(b + 20);
+            var state = Cursor;
+            state.LastScannedBlock = b - 1;
+            BridgeExitSyncState.Save(state);
+            var stuck = Burn();
+            var later = Burn();
+            all.AddBurn(stuck, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b + 5);
+            all.AddBurn(later, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: b + 12);
+            var refusing = true;
+            RefuseLogsOf(all, b + 5, () => refusing);
+
+            // The caster that has just started reads the restart's stretch first, then narrows down to the block.
+            await PollUntil(b + 20, maxPolls: 120);
+            Assert.True(Taken(later));
+            Assert.False(Taken(stuck));
+            Assert.Equal(new[] { b + 5 }, Cursor.UnreadBlocks.ToArray());
+
+            // Rescanned and polled long after: still refused, still kept to be read again, once.
+            Assert.True(BaseBridgeExitWatchService.RescanFromBlock(b + 5).Success);
+            await Poll(60);
+            Assert.Equal(b + 20, Cursor.LastScannedBlock);
+            Assert.False(Taken(stuck));
+            Assert.Equal(new[] { b + 5 }, Cursor.UnreadBlocks.ToArray());
+
+            // The providers serve it, and Base moves on: two rounds of the scheduled loop read the block and the new blocks.
+            refusing = false;
+            var newer = Burn();
+            all.AddBurn(newer, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: b + 25);
+            all.At(b + 30);
+            await BaseBridgeExitWatchService.ReadUntilCaughtUpAsync();
+            await BaseBridgeExitWatchService.ReadUntilCaughtUpAsync();
+            Assert.True(Taken(stuck));
+            Assert.True(Taken(newer));
+            Assert.Empty(Cursor.UnreadBlocks);
+            var kept = Cursor.OpenBurns.Single(o => o.BurnId == stuck);
+            Assert.Equal((b + 5, BtcDestination), (kept.BaseBlock, kept.Destination));
+            Assert.True(kept.CanBeRetaken);
+            Assert.Equal(b + 30, Cursor.LastScannedBlock);
+        }
+
+        /// <summary>
+        /// The providers fail every log read for a while (an outage: the cursor waits at its block), then the block at the
+        /// cursor once more for each of them, and then serve everything. The burn in that block is taken; the outage's
+        /// failures moved the cursor past the block at most, they did not lose it.
+        /// </summary>
+        [Fact]
+        public async Task AnOutage_ThenOneMoreFailureOfTheCursorBlock_DoesNotLoseTheBurnInIt()
+        {
+            const long b = 4_000_000;
+            var all = Providers(2);
+            all.At(b - 1);
+            var state = Cursor;
+            state.LastScannedBlock = b - 1;
+            BridgeExitSyncState.Save(state);
+            var burn = Burn();
+            all.AddBurn(burn, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b);
+
+            // The caster reads the restart's stretch up to the block first; then Base moves on.
+            await PollUntil(b - 1, maxPolls: 20);
+            all.At(b + 20);
+            var outage = true;
+            var oneMore = 0;
+            foreach (var p in all)
+                p.On = (method, args) =>
+                {
+                    if (method != "eth_getLogs") return null;
+                    if (outage) throw new InvalidOperationException("the provider is unavailable");
+                    if (Covers(args, b) && ((JObject)args[0]!)["topics"] != null && System.Threading.Interlocked.Increment(ref oneMore) <= 2)
+                        throw new InvalidOperationException("the provider is unavailable");
+                    return null;
+                };
+            await Poll(100);
+            Assert.Equal(b - 1, Cursor.LastScannedBlock); // nothing is moved past during the outage
+            outage = false;
+
+            await PollUntil(b + 20, maxPolls: 10);
+            Assert.True(Taken(burn));
+            Assert.Equal(b, Cursor.OpenBurns.Single(o => o.BurnId == burn).BaseBlock);
+            Assert.Empty(Cursor.UnreadBlocks);
+        }
+
+        /// <summary>
+        /// 135 Bitcoin-exit burns with 129,028-character destinations and one real burn, all in one Base block, and a real
+        /// burn a few blocks later. With the longer answer a one-block read takes, the cursor narrows to the block and
+        /// reads it. While a provider's answer for one block is held to <see cref="BaseRpc.MaxAnswerBytes"/>, the block
+        /// cannot be read at any span: the cursor reads on past it, the later burn is taken, and the block is read again
+        /// once the longer answer is taken. Either way the real burn is read and kept for a restart, and the over-long
+        /// ones are not kept.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AllTheBurnsOfABlockTooLongForOneAnswer_AreRead_AndTheRealOneIsKept(bool oneBlockAnswerHeldToTheUsualLength)
+        {
+            const long b = 5_000_000;
+            const int count = 135;
+            var all = Providers(2);
+            all.At(b + 10);
+            var state = Cursor;
+            state.LastScannedBlock = b - 1;
+            BridgeExitSyncState.Save(state);
+            var longDestination = "tb1q" + new string('q', 129_024);
+            Assert.True((long)count * 2 * longDestination.Length > BaseRpc.MaxAnswerBytes);
+            Assert.True((long)count * 2 * (longDestination.Length + 2_000) < _priorOneBlockAnswerBytes);
+            var real = Burn();
+            var later = Burn();
+            for (var i = 0; i < count; i++)
+                all.AddBurn(Burn(), Contract, vfxExit: false, 30_000, longDestination, blockNumber: b);
+            all.AddBurn(real, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: b);
+            all.AddBurn(later, Contract, vfxExit: false, 30_000, BtcDestination, blockNumber: b + 5);
+
+            if (oneBlockAnswerHeldToTheUsualLength)
+            {
+                BaseRpc.MaxOneBlockAnswerBytes = BaseRpc.MaxAnswerBytes;
+                await PollUntil(b + 10, maxPolls: 100);
+                Assert.True(Taken(later));
+                Assert.False(Taken(real));
+                Assert.Equal(new[] { b }, Cursor.UnreadBlocks.ToArray());
+                BaseRpc.MaxOneBlockAnswerBytes = _priorOneBlockAnswerBytes;
+                await Poll(2);
+            }
+            else
+            {
+                await PollUntil(b + 10, maxPolls: 100);
+                Assert.True(Taken(later));
+            }
+            Assert.True(Taken(real));
+            Assert.Empty(Cursor.UnreadBlocks);
+            var kept = Assert.Single(Cursor.OpenBurns, o => o.BurnId != later);
+            Assert.Equal((real, b, BtcDestination), (kept.BurnId, kept.BaseBlock, kept.Destination));
+            Assert.True(kept.CanBeRetaken);
+            Assert.Equal(b + 10, Cursor.LastScannedBlock);
+        }
+
+        /// <summary>
+        /// A block the providers refuse is followed by one whose burn logs come to more than one usual answer holds. The
+        /// check that the providers are reading at all does not fail on the full block: the cursor moves past the refused
+        /// block and reads the full one.
+        /// </summary>
+        [Fact]
+        public async Task ABlockThatCannotBeRead_IsMovedPast_AlsoWhenTheNextBlockIsFull()
+        {
+            const long b = 8_000_000;
+            Globals.IsBlockCaster = false; // reads without handing burns on: no restart stretch
+            var all = Providers(2);
+            all.At(b + 10);
+            var state = Cursor;
+            state.LastScannedBlock = b - 1;
+            BridgeExitSyncState.Save(state);
+            var longDestination = "tb1q" + new string('q', 129_024);
+            for (var i = 0; i < 20; i++)
+                all.AddBurn(Burn(), Contract, vfxExit: false, 30_000, longDestination, blockNumber: b + 1);
+            Assert.True(20L * 2 * longDestination.Length > BaseRpc.MaxAnswerBytes);
+            RefuseLogsOf(all, b, () => true);
+
+            await PollUntil(b + 10, maxPolls: 3 * BaseBridgeExitWatchService.SingleBlockFailuresBeforeSkip);
+            Assert.Equal(new[] { b }, Cursor.UnreadBlocks.ToArray());
+        }
+
+        /// <summary>
+        /// With <see cref="BridgeExitSyncState.MaxUnreadBlocks"/> blocks already kept to be read again, a block that cannot
+        /// be read is not moved past: the cursor waits at it, however often it is polled, and reads on once it is served.
+        /// </summary>
+        [Fact]
+        public async Task WithTheListOfBlocksToReadAgainFull_TheCursorWaitsAtABlockThatCannotBeRead()
+        {
+            const long b = 7_000_000;
+            Globals.IsBlockCaster = false; // reads without handing burns on: no restart stretch, no reads again
+            var all = Providers(2);
+            all.At(b + 20);
+            var state = Cursor;
+            state.LastScannedBlock = b - 1;
+            state.UnreadBlocks.AddRange(Enumerable.Range(0, BridgeExitSyncState.MaxUnreadBlocks).Select(i => b - 5_000 + (long)i));
+            BridgeExitSyncState.Save(state);
+            var refusing = true;
+            RefuseLogsOf(all, b + 5, () => refusing);
+
+            await Poll(3 * BaseBridgeExitWatchService.SingleBlockFailuresBeforeSkip);
+            Assert.Equal(b + 4, Cursor.LastScannedBlock);
+            Assert.Equal(BridgeExitSyncState.MaxUnreadBlocks, Cursor.UnreadBlocks.Count);
+            Assert.DoesNotContain(b + 5, Cursor.UnreadBlocks);
+
+            refusing = false;
+            await PollUntil(b + 20, maxPolls: 10);
+        }
+
+        // ── What one provider serves ──────────────────────────────────────────────────────────────────────────
+
+        public enum OutsideTheRange { BeyondSixtyFourBits, NearTheTop, RealBurnAtBlockOne }
+
+        /// <summary>
+        /// The provider asked first adds to every answer a burn log whose block is outside the range asked for: one beyond
+        /// what 64 bits hold, one just below that, or the real burn named in block 1. The other two providers serve Base as
+        /// it is. The watch reads on, the real burn is taken and kept with its own block, and nothing else the first
+        /// provider served is taken or kept; a burn kept with a block far beyond Base's head is dropped.
+        /// </summary>
+        [Theory]
+        [InlineData(OutsideTheRange.BeyondSixtyFourBits)]
+        [InlineData(OutsideTheRange.NearTheTop)]
+        [InlineData(OutsideTheRange.RealBurnAtBlockOne)]
+        public async Task ABurnLogOneProviderNamesAnotherBlockFor_IsNotTaken_AndDoesNotStopTheWatch(OutsideTheRange kind)
+        {
+            const long x = 6_000_000;
+            var all = Providers(3);
+            all.At(x + 10);
+            var state = Cursor;
+            state.LastScannedBlock = x - 1;
+            var keptBefore = Burn();
+            state.OpenBurns.Add(new OpenBridgeBurn
+            {
+                BurnId = keptBefore, BaseBlock = long.MaxValue - 1, ExitType = BurnExitType.BtcExit, Amount = 0.0003M,
+                Burner = "0x00000000000000000000000000000000000000b1", Destination = BtcDestination,
+            });
+            BridgeExitSyncState.Save(state);
+            var real = Burn();
+            var extra = Burn();
+            (kind == OutsideTheRange.RealBurnAtBlockOne ? all.Skip(1) : all).AddBurn(real, Contract, vfxExit: false, 400_000, BtcDestination, blockNumber: x + 5);
+            all[0].ExtraLogs = filter =>
+            {
+                if (!AsksForBtcExits(filter)) return Array.Empty<JObject>();
+                var log = FakeBaseRpc.BurnLog(kind == OutsideTheRange.RealBurnAtBlockOne ? real : extra, Contract, vfxExit: false, 30_000, BtcDestination, Globals.BaseEvmChainId);
+                log["blockNumber"] = kind switch
+                {
+                    OutsideTheRange.BeyondSixtyFourBits => "0x10000000000000000",
+                    OutsideTheRange.NearTheTop => FakeBaseRpc.Hex(long.MaxValue - 1),
+                    _ => "0x1",
+                };
+                return new[] { log };
+            };
+
+            await PollUntil(x + 10, maxPolls: 30);
+
+            Assert.True(Taken(real));
+            Assert.False(Taken(extra));
+            var kept = Assert.Single(Cursor.OpenBurns);
+            Assert.Equal((real, x + 5), (kept.BurnId, kept.BaseBlock));
+            Assert.Empty(Cursor.UnreadBlocks);
+        }
+    }
+}

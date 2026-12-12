@@ -66,6 +66,17 @@ namespace VerifiedXCore.Bitcoin.Models
         public long? LeftOutFromBlock { get; set; }
         public long? LeftOutToBlock { get; set; }
 
+        /// <summary>
+        /// Base blocks the cursor moved past without their logs being read: the providers failed on the block alone many
+        /// times while they read the next. Each is read again on its own until enough providers read it, and is cleared
+        /// then, or when the cursor is moved back below it and so reads it again. At most <see cref="MaxUnreadBlocks"/>; while the list is full, the
+        /// cursor waits at a block that cannot be read instead of moving past it (BaseBridgeExitWatchService).
+        /// </summary>
+        public List<long> UnreadBlocks { get; set; } = new();
+
+        /// <summary>The most blocks kept to be read again.</summary>
+        public const int MaxUnreadBlocks = 1_000;
+
         private const string CollectionName = "rsrv_bridge_exit_sync";
 
         public static BridgeExitSyncState GetOrCreate()
