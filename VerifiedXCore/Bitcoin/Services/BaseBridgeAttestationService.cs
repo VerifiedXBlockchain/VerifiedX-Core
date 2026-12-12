@@ -308,7 +308,12 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private static async Task<string?> BurnOnBaseRefusal(VBTCBridgeRefundState refund)
         {
-            var (ok, burn, why) = await BaseBridgeService.TryGetBurnEventAsync(refund.BaseBurnTxHash, vfxExit: false);
+            // The burn of the kind the reason names, else of the other kind: the chain records a refund under the reason the
+            // committee gave, and its votes bind the burn, the amount and the burner, not the kind of exit.
+            var vfxExit = BridgeBurnRefundRules.RefundsAVfxExit(refund.Reason);
+            var read = await BaseBridgeService.ReadBurnAsync(refund.BaseBurnTxHash, vfxExit);
+            if (!read.Ok && !read.NotYet) read = await BaseBridgeService.ReadBurnAsync(refund.BaseBurnTxHash, !vfxExit);
+            var (ok, burn, why) = (read.Ok, read.Info, read.Reason);
             if (!ok || burn == null) return $"{BurnNotOnBaseReason}: {why}";
             var wholeBurn = string.Equals(refund.RefundId, refund.BaseBurnTxHash, StringComparison.Ordinal);
             if (!string.Equals(burn.Burner, refund.BaseBurner, StringComparison.OrdinalIgnoreCase)

@@ -148,6 +148,7 @@ namespace VerifiedXCore
             Globals.KeyShareHoldHeight = Globals.IsTestNet ? Globals.KeyShareHoldTestnetHeight : Globals.KeyShareHoldHeight;
             Globals.TrustModelRepairHeight = Globals.IsTestNet ? Globals.TrustModelRepairTestnetHeight : Globals.TrustModelRepairHeight;
             Globals.ContractReadLimitsHeight = Globals.IsTestNet ? Globals.ContractReadLimitsTestnetHeight : Globals.ContractReadLimitsHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeUnpayableBurnRefundTestnetHeight : Globals.BridgeUnpayableBurnRefundHeight;
             Globals.VaultFiguresHeight = Globals.IsTestNet ? Globals.VaultFiguresTestnetHeight : Globals.VaultFiguresHeight;
             Globals.SharedCoinReplacementHeight = Globals.IsTestNet ? Globals.SharedCoinReplacementTestnetHeight : Globals.SharedCoinReplacementHeight;
             // END v2 testnet
@@ -587,6 +588,7 @@ namespace VerifiedXCore
             Globals.KeyShareHoldHeight = CustomTestNetKeyShareHoldHeight;
             Globals.TrustModelRepairHeight = CustomTestNetTrustModelRepairHeight;
             Globals.ContractReadLimitsHeight = CustomTestNetContractReadLimitsHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
             Globals.SharedCoinReplacementHeight = CustomTestNetReportV2RulesHeight;
             // END v2 marigold

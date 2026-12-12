@@ -643,6 +643,18 @@ namespace VerifiedXCore
         public const long BridgeBurnRefundTestnetHeight = 261_100L;
 
         /// <summary>
+        /// From this height a refund (BridgeBurnRefundHeight) is also accepted for two more burns VFX cannot pay: a Bitcoin
+        /// exit burn whose destination is not a Bitcoin address on this network (the refund carries the destination, and
+        /// the casters' votes bind it), and an exit to VFX below the smallest position a holder keeps on a watched vault
+        /// (BtcVaultLedger.MinPositionBtc), which no pool unlock may pay to a destination without a position. Below it
+        /// those refunds are refused as before. A loosening rule: an un-upgraded node refuses a block that carries one.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it; the devnet's value is in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeUnpayableBurnRefundHeight = long.MaxValue;
+        public const long BridgeUnpayableBurnRefundTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height the least payout a holder names on Base (burnForBTCExitWithMinPayout's BTCExitMinPayout) is part
         /// of the exit: the exit transaction carries it (MinPayoutSats), the exit votes are bound to it, it is checked against
         /// the burn at admission and recorded with the exit; each part of the exit is first pinned only on a transaction that
