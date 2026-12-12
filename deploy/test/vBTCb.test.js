@@ -43,6 +43,11 @@ const TYPES = {
         { name: "delay", type: "uint256" },
         { name: "adminNonce", type: "uint256" },
     ],
+    AcceptSeat: [
+        { name: "validator", type: "address" },
+        { name: "vfxBlockHeight", type: "uint256" },
+        { name: "adminNonce", type: "uint256" },
+    ],
     CancelPending: [{ name: "adminNonce", type: "uint256" }],
     CancelPendingKinds: [
         { name: "kinds", type: "uint256" },
@@ -114,8 +119,13 @@ async function proposeChange(token, signers, added, removed = [], height = 100n)
     const addW = [...added].sort(byAddress);
     const value = { add: addW.map((a) => a.address), remove: ascending(removed), vfxBlockHeight: height, adminNonce: await token.adminNonce() };
     const sigs = await signSorted(token, signers, "ProposeValidatorChange", value);
-    const own = await Promise.all(addW.map((a) => signOne(token, a, "ProposeValidatorChange", value)));
+    const own = await Promise.all(addW.map((a) => seatOf(token, a, height, value.adminNonce)));
     return token.proposeValidatorChange(value.add, value.remove, height, sigs, own);
+}
+
+/** A new validator's own signature: its seat alone at the VFX height and admin nonce (AcceptSeat). */
+async function seatOf(token, wallet, vfxBlockHeight, adminNonce) {
+    return signOne(token, wallet, "AcceptSeat", { validator: wallet.address, vfxBlockHeight, adminNonce });
 }
 
 async function changeNow(token, signers, added, removed = []) {
@@ -209,6 +219,32 @@ describe("vBTCb V6", function () {
         });
     });
 
+    describe("exits take at least the smallest exit", function () {
+        const BTC = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+        const VFX = "x8NemQSjMUKXaLqbpVU6YNq4P2d6Jbcrra"; // a VFX testnet address
+
+        it("a burn to VFX, like one to Bitcoin, is at least MIN_BTC_EXIT_SATS", async function () {
+            const { token, vals, user } = await loadFixture(deployFixture);
+            await mint(token, vals.slice(0, 2), user.address, 100_000n, "lock-exit");
+            expect(await token.MIN_BTC_EXIT_SATS()).to.equal(25_186n);
+            await expect(token.connect(user).burnForVfxExit(25_185n, VFX)).to.be.revertedWithCustomError(token, "BelowSmallestExit");
+            await expect(token.connect(user).burnForVfxExit(1n, VFX)).to.be.revertedWithCustomError(token, "BelowSmallestExit");
+            await expect(token.connect(user).burnForVfxExit(0n, VFX)).to.be.revertedWithCustomError(token, "BelowSmallestExit");
+            await expect(token.connect(user).burnForBTCExit(25_185n, BTC)).to.be.revertedWithCustomError(token, "BelowSmallestExit");
+            await expect(token.connect(user).burnForVfxExit(25_186n, VFX)).to.emit(token, "VfxExitBurned").withArgs(user.address, 25_186n, VFX, 31337n);
+            await expect(token.connect(user).burnForBTCExit(25_186n, BTC)).to.emit(token, "BTCExitBurned");
+            expect(await token.balanceOf(user.address)).to.equal(100_000n - 2n * 25_186n);
+        });
+
+        it("a balance below the smallest exit is still sent on Base", async function () {
+            const { token, vals, user } = await loadFixture(deployFixture);
+            const [, , other] = await ethers.getSigners();
+            await mint(token, vals.slice(0, 2), user.address, 10_000n, "lock-small");
+            await token.connect(user).transfer(other.address, 10_000n);
+            expect(await token.balanceOf(other.address)).to.equal(10_000n);
+        });
+    });
+
     describe("changes to the list wait the delay", function () {
         it("a change is proposed by 2/3, waits upgradeDelay(), and anyone executes it", async function () {
             const { token, vals } = await loadFixture(deployFixture);
@@ -228,17 +264,43 @@ describe("vBTCb V6", function () {
             const [a, b] = wallets(2).sort(byAddress);
             const value = { add: [a.address, b.address], remove: [], vfxBlockHeight: 100n, adminNonce: await token.adminNonce() };
             const approve = await signSorted(token, vals, "ProposeValidatorChange", value);
-            const ownA = await signOne(token, a, "ProposeValidatorChange", value);
-            const ownB = await signOne(token, b, "ProposeValidatorChange", value);
+            const ownA = await seatOf(token, a, 100n, value.adminNonce);
+            const ownB = await seatOf(token, b, 100n, value.adminNonce);
             await expect(token.proposeValidatorChange(value.add, [], 100n, approve, [ownA, ownA])).to.be.revertedWithCustomError(token, "NewValidatorDidNotSign");
             await expect(token.proposeValidatorChange(value.add, [], 100n, approve, [ownA])).to.be.revertedWithCustomError(token, "OneSignaturePerNewValidator");
             const reversed = { ...value, add: [b.address, a.address] };
             await expect(token.proposeValidatorChange(reversed.add, [], 100n, await signSorted(token, vals, "ProposeValidatorChange", reversed),
-                [await signOne(token, b, "ProposeValidatorChange", reversed), await signOne(token, a, "ProposeValidatorChange", reversed)]))
+                [ownB, ownA]))
                 .to.be.revertedWithCustomError(token, "NotInAscendingOrder");
             await expect(token.proposeValidatorChange(value.add, [], 100n, approve.slice(0, 1), [ownA, ownB])).to.be.revertedWithCustomError(token, "InsufficientSignatures");
             await token.proposeValidatorChange(value.add, [], 100n, approve, [ownA, ownB]);
             await expect(proposeChange(token, vals, wallets(1))).to.be.revertedWithCustomError(token, "ChangeAlreadyPending");
+        });
+
+        it("a new validator's seat signature names no other validator: it holds for any list, at its height and nonce only", async function () {
+            const { token, vals } = await loadFixture(deployFixture);
+            const [a, b] = wallets(2).sort(byAddress);
+            const nonce = await token.adminNonce();
+            expect(await token.SEAT_SIGNATURES()).to.equal(1n);
+            const ownA = await seatOf(token, a, 100n, nonce);
+            // A signature over the change itself (the first V6 build's message) is not a seat signature.
+            const full = { add: [a.address, b.address], remove: [], vfxBlockHeight: 100n, adminNonce: nonce };
+            const overTheList = await signOne(token, a, "ProposeValidatorChange", full);
+            const alone = { add: [a.address], remove: [], vfxBlockHeight: 100n, adminNonce: nonce };
+            const approveAlone = await signSorted(token, vals, "ProposeValidatorChange", alone);
+            await expect(token.proposeValidatorChange(alone.add, [], 100n, approveAlone, [overTheList])).to.be.revertedWithCustomError(token, "NewValidatorDidNotSign");
+            // Another height, another nonce or another seat: refused.
+            await expect(token.proposeValidatorChange(alone.add, [], 100n, approveAlone, [await seatOf(token, a, 101n, nonce)])).to.be.revertedWithCustomError(token, "NewValidatorDidNotSign");
+            await expect(token.proposeValidatorChange(alone.add, [], 100n, approveAlone, [await seatOf(token, a, 100n, nonce + 1n)])).to.be.revertedWithCustomError(token, "NewValidatorDidNotSign");
+            await expect(token.proposeValidatorChange(alone.add, [], 100n, approveAlone, [await seatOf(token, b, 100n, nonce)])).to.be.revertedWithCustomError(token, "NewValidatorDidNotSign");
+            // The same seat signature serves the list with a alone and the list with both.
+            const snapshot = await ethers.provider.send("evm_snapshot", []);
+            await expect(token.proposeValidatorChange(alone.add, [], 100n, approveAlone, [ownA])).to.emit(token, "ValidatorChangeProposed");
+            await ethers.provider.send("evm_revert", [snapshot]);
+            await expect(token.proposeValidatorChange(full.add, [], 100n, await signSorted(token, vals, "ProposeValidatorChange", full),
+                [ownA, await seatOf(token, b, 100n, nonce)])).to.emit(token, "ValidatorChangeProposed");
+            // Once proposed the nonce moves on: the seat signature cannot be used again.
+            expect(await token.adminNonce()).to.equal(nonce + 1n);
         });
 
         it("the blocking minority cancels a pending change; the other kinds stay pending", async function () {

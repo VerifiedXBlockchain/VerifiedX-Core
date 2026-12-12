@@ -22,7 +22,7 @@
 | Network | Proxy (what nodes and users use) | Notes |
 |---|---|---|
 | Base mainnet (8453) | `0x09096c6eBf35F0aDAEeC02D06a0dE77E790F132D` | V3 implementation `0xd2bB4BdA89A23c63eaaD464F15658845a2114Ffa`. Upgrade in place; never redeploy. |
-| Base Sepolia (84532), devnet | `0x4798D1A558052c06e6432115ACF0Ef10C34a8DbC` | V6, the devnet (Marigold) contract since 2026-12-10, a new proxy. Implementation `0x110E59244764DB0f5713280e2addA190b21B36D0`. Replaced `0x9a922F72d5F3c51690C76eACaeBB25258e71b538` (V5, implementation `0xA51a3C62a48B77fA7b8011d8aec6fb5b24F65934`), which replaced `0x19e41519CE1Dbe9cED703E406B8a6C728D2B7a30` (V4, no supply). |
+| Base Sepolia (84532), devnet | `0x4AEA219993cF1B0f8a7FC1CEb61242D33689f784` | V6, the devnet (Marigold) contract since 2026-12-12, a new proxy. Implementation `0x110E59244764DB0f5713280e2addA190b21B36D0` (the 2026-12-10 build, which has no floor on `burnForVfxExit`; an upgrade built from devnet at `c0e07ae8` or later adds it). Replaced `0x4798D1A558052c06e6432115ACF0Ef10C34a8DbC` (V6, the same implementation), which replaced `0x9a922F72d5F3c51690C76eACaeBB25258e71b538` (V5, implementation `0xA51a3C62a48B77fA7b8011d8aec6fb5b24F65934`), which replaced `0x19e41519CE1Dbe9cED703E406B8a6C728D2B7a30` (V4, no supply). |
 | Base Sepolia (84532) | `0x3669EE313f9Aa14b9eBb787DfdB0E97Ca67A0510` | V4, the testnet contract. Implementation `0xa06e3B68B495e474B41595435675f94CF8e7C711`. Started with the three testnet seeds as both its validators and its casters. |
 | Base Sepolia (84532) | `0x1154DDB476A38c01A389E1324121E15Df6703D19` | V3, carries supply from the pre-reset testnet chain. Replaced by the V4 proxy above; no longer used. |
 | Base Sepolia (84532) | `0x969972475c375BE4c9Fe8fc47A9F7145ec63A97C` | Older, unused. |
@@ -37,7 +37,7 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
 |---|---|---|---|
 | Mint against a VFX lock | `Mint(to, amount, lockId, nonce, vfxHeight, vfxBlockHash)` | 2/3 of the validators | No |
 | Refund a burn VFX cannot pay | `Refund(to, amount, burnId)` | 2/3 | No |
-| Change the list (add and remove in one) | `ProposeValidatorChange(add[], remove[], vfxBlockHeight, adminNonce)`, then `executeValidatorChange()` by anyone | 2/3, and each new validator signs the same message itself | Yes |
+| Change the list (add and remove in one) | `ProposeValidatorChange(add[], remove[], vfxBlockHeight, adminNonce)`, then `executeValidatorChange()` by anyone | 2/3, and each new validator signs `AcceptSeat(validator, vfxBlockHeight, adminNonce)` for its own seat (`SEAT_SIGNATURES()` = 1; the first V6 build took a signature over the whole change) | Yes |
 | Clear validators that went dark | `ProposeRemoval(validators[], vfxBlockHeight, adminNonce)`, then `executeRemoval()` | a majority | Yes |
 | Upgrade the code | `ProposeUpgrade(implementation, adminNonce)`, then `executeUpgrade()` | 2/3 | Yes |
 | Change the delay (48 hours to 30 days) | `ProposeUpgradeDelay(delay, adminNonce)`, then `executeUpgradeDelay()` | 2/3 | Yes |

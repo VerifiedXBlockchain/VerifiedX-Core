@@ -40,6 +40,11 @@
       "address": "0x4798D1A558052c06e6432115ACF0Ef10C34a8DbC",
       "txHash": "0x19c637c229621ac50384d8b86cb13d864e164feeb9a2d7bf4c946aa661a0ffcd",
       "kind": "uups"
+    },
+    {
+      "address": "0x4AEA219993cF1B0f8a7FC1CEb61242D33689f784",
+      "txHash": "0xd87f97dde22a587acfb3ac1f73c11953050105bf838d47effbda0d62224b61ee",
+      "kind": "uups"
     }
   ],
   "impls": {
