@@ -54,6 +54,24 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, peer.Asked);
         }
 
+        private sealed class ResetOnce : HttpMessageHandler
+        {
+            public int Asked;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+                Interlocked.Increment(ref Asked) == 1 ? throw new HttpRequestException("connection reset") : Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }
+
+        /// <summary>A connection reset is asked again, as "busy" is: one lost request named an honest participant as failing.</summary>
+        [Fact]
+        public async Task A_reset_is_asked_again_within_the_same_deadline()
+        {
+            var peer = new ResetOnce();
+            using var client = new HttpClient(peer) { Timeout = TimeSpan.FromSeconds(30) };
+            using var response = await FrostMPCService.SendRetryingBusy(client, Request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(2, peer.Asked);
+        }
+
         [Fact]
         public async Task A_participant_busy_on_every_try_gives_its_last_answer()
         {

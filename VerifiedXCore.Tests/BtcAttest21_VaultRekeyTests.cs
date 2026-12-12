@@ -38,7 +38,7 @@ namespace VerifiedXCore.Tests
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-        private readonly Btc _btc = new(Checkpoint - 11);
+        private Btc _btc = new(Checkpoint - 11);
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
 
         public BtcAttest21_VaultRekeyTests() : base(realMainnetRules: false)
@@ -1694,6 +1694,25 @@ namespace VerifiedXCore.Tests
                 sold.PurchaseKeys = Enumerable.Range(0, BtcVaultLedger.MaxPurchaseKeys).Select(i => "k" + i).ToList();
                 SmartContractStateTrei.GetSCST().Update(sold);
                 Assert.Contains("can change hands by Transfer()", BtcVaultLedger.SaleRefusal(Sell("abcdefghij")));
+                // Nor without bound by the buyers of cancelled keyless sales: from the height a vault keeping the most of them
+                // takes no new sale start (each cancel recorded its buyer for good, with no other bound).
+                sold.PurchaseKeys = null;
+                sold.CancelledSaleBuyers = Enumerable.Range(0, BtcVaultLedger.MaxCancelledSaleBuyers).Select(i => $"xBuyer{i:D29}").ToList();
+                SmartContractStateTrei.GetSCST().Update(sold);
+                var priorCap = Globals.SaleBuyerCapHeight;
+                try
+                {
+                    Globals.SaleBuyerCapHeight = Tip + 1;
+                    Assert.Null(BtcVaultLedger.SaleRefusal(Sell("abcdefghij"), Tip));                                     // below the height
+                    Assert.Contains("sales cancelled, the most it keeps", BtcVaultLedger.SaleRefusal(Sell("abcdefghij"), Tip + 1));
+                    var (admitted, why) = await Verify(Sell("abcdefghij"), Tip + 1);                                        // as validation judges it
+                    Assert.False(admitted);
+                    Assert.Contains("sales cancelled, the most it keeps", why);
+                    sold.CancelledSaleBuyers!.RemoveAt(0);
+                    SmartContractStateTrei.GetSCST().Update(sold);
+                    Assert.Null(BtcVaultLedger.SaleRefusal(Sell("abcdefghij"), Tip + 1));                                // one place left
+                }
+                finally { Globals.SaleBuyerCapHeight = priorCap; }
                 Assert.Null(BtcVaultLedger.HolderLimitRefusal(PoolUnlock(holder.Address)));
                 // A pool unlock naming a numerically named lock as a JSON number: read as apply reads it (round 13).
                 var numberedLock = "9" + Random.Shared.Next(100_000, 999_999);

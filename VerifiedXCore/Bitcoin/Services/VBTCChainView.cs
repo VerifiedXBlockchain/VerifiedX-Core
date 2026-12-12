@@ -54,6 +54,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(state.ContractData)));
             if (!_cache.TryGetValue(state.SmartContractUID, out var entry) || entry.Digest != digest)
             {
+                if (VBTCService.DecompileFailureHeld("view|" + state.SmartContractUID + "|" + digest))
+                    return null; // a settled failure, until its hold lapses
                 TokenizationV2Feature? feature = null;
                 string name = "", description = "";
                 try
@@ -66,10 +68,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 catch (Exception ex) when (!VBTCService.DecompileFaultIsNodeLocal(ex))
                 {
-                    if (!VBTCService.DecompileFailureSettled("view|" + state.SmartContractUID + "|" + digest))
-                        return null; // not cached: asked again next time (round 28)
-                    feature = null;
+                    VBTCService.DecompileFailureSettled("view|" + state.SmartContractUID + "|" + digest);
+                    return null; // not cached: asked again next time, or once a settled failure's hold lapses
                 }
+                VBTCService.DecompileSucceeded("view|" + state.SmartContractUID + "|" + digest);
                 entry = (digest, feature, name, description);
                 _cache[state.SmartContractUID] = entry;
             }

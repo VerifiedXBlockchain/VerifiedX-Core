@@ -11,6 +11,7 @@ using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Services;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -440,7 +441,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { 162, 159 }, seen.Select(s => s.Count));
             Assert.Equal(ceremonyId, seen[0].Uid);                                  // an untroubled ceremony keeps its id
             Assert.NotEqual(ceremonyId, run.ContractUID);                           // a rerun is attested under its own UID
-            Assert.Matches(new Regex("^[0-9a-f]{32}:[0-9]+$"), run.ContractUID!);    // NEW-10 contract UID format
+            Assert.Matches(LedgerIntegrityRules.CreationUidFormat, run.ContractUID!); // NEW-10 contract UID format
+            Assert.True(FrostDkgAttestation.UidBoundTo(run.ContractUID, "ROwner"));  // made for the vault's owner
             Assert.Equal(saboteurs.OrderBy(a => a), run.Excluded.Keys.OrderBy(a => a));
             Assert.DoesNotContain(run.Result!.ParticipantAddresses, saboteurs.Contains);
         }
@@ -475,25 +477,30 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A validator that answers a start with "no room" (HTTP 429) did nothing wrong: its room can be filled by anybody
-        /// for a while. It sits out this ceremony and is not remembered as failing, so the next ceremony asks it again
-        /// (third pass, 14 October 2026: the coordinator remembered it for six hours).
+        /// A validator that refuses a start for a reason it did not cause, or whose answer is lost, did nothing a third party
+        /// can see: "no room" (429), its memory budget taken by others (503), another leader's ceremony for the UID (409),
+        /// another participant not eligible on its tip (403), a reset. It sits out this ceremony and is not remembered, so
+        /// the next ceremony asks it again (it was left out of this coordinator's ceremonies for six hours). A fault its own
+        /// output shows is remembered.
         /// </summary>
         [Fact]
-        public async Task AValidatorWithNoRoom_SitsOutThisCeremony_ButIsNotRememberedAsFailing()
+        public async Task ARefusalOrALostAnswer_SitsOutThisCeremony_OnlyAProvenFaultIsRemembered()
         {
             var validators = Validators(20);
-            var busy = validators[0].ValidatorAddress;
-            var broken = validators[1].ValidatorAddress;
+            var refusals = new[] { "refused the DKG start (HTTP 429)", "refused the DKG start (HTTP 503)", "refused the DKG start (HTTP 409)",
+                "refused the DKG start (HTTP 403)", "did not answer the DKG start", "did not answer Round 2" };
+            var refusing = validators.Take(refusals.Length).Select(v => v.ValidatorAddress).ToList();
+            var cheat = validators[refusals.Length].ValidatorAddress;
             FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
             {
                 var attempt = new FrostMPCService.DkgAttempt();
-                if (participants.Any(p => p.ValidatorAddress == busy))
+                if (participants.Any(p => p.ValidatorAddress == cheat))
                 {
-                    attempt.Failed[busy] = "refused the DKG start (HTTP 429)";
-                    attempt.Busy.Add(busy);
-                    attempt.Failed[broken] = "refused the DKG start (HTTP 500)";
-                    attempt.Error = "2 of 20 validators did not join the key ceremony.";
+                    for (var i = 0; i < refusals.Length; i++) attempt.Failed[refusing[i]] = refusals[i];
+                    attempt.Busy.Add(refusing[0]);
+                    attempt.Failed[cheat] = "invalid Round 1 commitment (its form or its proof of knowledge)";
+                    attempt.Proven.Add(cheat);
+                    attempt.Error = "failed";
                 }
                 else attempt.Result = ResultFor(uid, participants);
                 return Task.FromResult(attempt);
@@ -501,9 +508,100 @@ namespace VerifiedXCore.Tests
 
             var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", validators, 51);
             Assert.NotNull(run.Result);
-            Assert.DoesNotContain(busy, run.Result!.ParticipantAddresses);
-            Assert.False(FrostMPCService.RecentDkgFailures.ContainsKey(busy));
-            Assert.True(FrostMPCService.RecentDkgFailures.ContainsKey(broken));
+            Assert.All(refusing, a => Assert.DoesNotContain(a, run.Result!.ParticipantAddresses)); // sat this one out
+            Assert.All(refusing, a => Assert.False(FrostMPCService.RecentDkgFailures.ContainsKey(a)));
+            Assert.True(FrostMPCService.RecentDkgFailures.ContainsKey(cheat));
+        }
+
+        /// <summary>
+        /// Six validators that each refuse a start only once those before them in their own order are dropped spent every
+        /// attempt there was (six), while 156 of 162 accepted every start, and no public vault could be created or re-keyed.
+        /// The participation floor ends a ceremony now, not a count of attempts: the seventh attempt makes the key.
+        /// </summary>
+        [Fact]
+        public async Task SixValidatorsRefusingInTurn_DoNotStopTheCeremony()
+        {
+            var validators = Validators(162);
+            var inTurn = validators.Take(6).Select(v => v.ValidatorAddress).ToList();
+            var attempts = 0;
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                attempts++;
+                var attempt = new FrostMPCService.DkgAttempt();
+                var listed = participants.Select(p => p.ValidatorAddress).ToHashSet();
+                var refuser = inTurn.FirstOrDefault(listed.Contains);  // the first of them still listed refuses, alone
+                if (refuser != null)
+                {
+                    attempt.Failed[refuser] = "refused the DKG start (HTTP 429)";
+                    attempt.Busy.Add(refuser);
+                    attempt.Error = "1 of the validators did not join the key ceremony.";
+                }
+                else attempt.Result = ResultFor(uid, participants);
+                return Task.FromResult(attempt);
+            };
+
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", validators, 51,
+                participantShortfall: n => n >= 146 ? null : $"Only {n} validator(s) are reachable");   // 90% of 162
+            Assert.NotNull(run.Result);
+            Assert.Equal(7, attempts);
+            Assert.Equal(156, run.Result!.ParticipantAddresses.Count);
+        }
+
+        /// <summary>
+        /// A report the dealer gave no key for is not settled: the dealer sits out the attempt, unremembered, and the reporter
+        /// stays (a dealer sending bad shares to many honest recipients and withholding every key would otherwise take them
+        /// all out with it). A settled report proves the side the share shows.
+        /// </summary>
+        [Fact]
+        public void AnUnsettledShareReport_DropsOnlyTheDealer_AndProvesNothing_ASettledOneProvesTheSideTheShareShows()
+        {
+            var failed = new Dictionary<string, string>(StringComparer.Ordinal);
+            var proven = new HashSet<string>(StringComparer.Ordinal);
+            FrostMPCService.ApplyDisputeVerdicts(new[]
+            {
+                ("RAccuser1", "RDealer1", false, false), // the reveal never came: not settled
+                ("RAccuser1b", "RDealer1", false, false), // the same dealer withholding from another honest recipient
+                ("RAccuser2", "RDealer2", true, true),   // the share opened and matched: the report was false
+                ("RAccuser3", "RDealer3", false, true),  // the share did not open: the dealer's fault
+            }, failed, proven);
+            Assert.Contains("RDealer1", failed.Keys);
+            Assert.DoesNotContain("RAccuser1", failed.Keys);
+            Assert.DoesNotContain("RAccuser1b", failed.Keys);
+            Assert.DoesNotContain("RDealer1", proven);
+            Assert.Equal(new[] { "RAccuser2", "RDealer3" }, proven.OrderBy(a => a, StringComparer.Ordinal));
+            Assert.DoesNotContain("RDealer2", failed.Keys);
+            Assert.DoesNotContain("RAccuser3", failed.Keys);
+        }
+
+        /// <summary>
+        /// A web wallet's ceremony delegated to a coordinator key on this node signs up to MaxDelegatedDkgAttempts beforehand
+        /// (its failed attempts are given up by that key): seven validators refusing in turn do not stop it. One signed by its
+        /// owner alone keeps MaxPreSignedDkgAttempts, as its attempts hold their places.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AWebWalletsDelegatedCeremony_OutlastsValidatorsRefusingInTurn(bool delegated)
+        {
+            var validators = Validators(162);
+            var inTurn = validators.Take(7).Select(v => v.ValidatorAddress).ToList();
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt();
+                var listed = participants.Select(p => p.ValidatorAddress).ToHashSet();
+                var refuser = inTurn.FirstOrDefault(listed.Contains);
+                if (refuser != null) { attempt.Failed[refuser] = "refused the DKG start (HTTP 429)"; attempt.Busy.Add(refuser); attempt.Error = "refused"; }
+                else attempt.Result = ResultFor(uid, participants);
+                return Task.FromResult(attempt);
+            };
+            var coordinator = delegated ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString()) : null;
+            var auths = Enumerable.Range(0, FrostMPCService.PreSignedAttemptsFor(delegated))
+                .Select(i => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s" + i, StartTimestamp = 1, Coordinator = coordinator }).ToList();
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", validators, 51, preSignedAuths: auths,
+                participantShortfall: n => n >= 146 ? null : $"Only {n} validator(s) are reachable");
+            if (delegated) Assert.NotNull(run.Result);
+            else Assert.Null(run.Result);
+            Assert.Equal(delegated ? 8 : FrostMPCService.MaxPreSignedDkgAttempts, run.Attempts);
         }
 
         [Fact]
@@ -557,7 +655,7 @@ namespace VerifiedXCore.Tests
                 attempt.Failed[participants[0].ValidatorAddress] = "did not finish the key ceremony";
                 return Task.FromResult(attempt);
             };
-            var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", Validators(50), 51);
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", Validators(FrostMPCService.MaxDkgAttempts + 20), 51);
             Assert.Null(run.Result);
             Assert.Equal(FrostMPCService.MaxDkgAttempts, attempts);
             Assert.Equal(FrostMPCService.MaxDkgAttempts, run.Excluded.Count);
@@ -592,7 +690,10 @@ namespace VerifiedXCore.Tests
             participantCounts.Add(participants.Count);
             var attempt = new FrostMPCService.DkgAttempt();
             foreach (var p in participants.Where(p => bad.Contains(p.ValidatorAddress)))
-                attempt.Failed[p.ValidatorAddress] = "did not finish the key ceremony";
+            {
+                attempt.Failed[p.ValidatorAddress] = "did not return a valid attestation";
+                attempt.Proven.Add(p.ValidatorAddress); // one it signed that does not hold
+            }
             if (attempt.Failed.Count == 0) attempt.Result = ResultFor(uid, participants);
             else attempt.Error = "failed";
             return Task.FromResult(attempt);
