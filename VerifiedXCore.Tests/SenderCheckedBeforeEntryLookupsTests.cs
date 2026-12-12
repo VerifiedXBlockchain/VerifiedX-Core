@@ -1,0 +1,330 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using NBitcoin;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+using FeeCalcService = VerifiedXCore.Services.FeeCalcService;
+using SignatureService = VerifiedXCore.Services.SignatureService;
+using VfxTx = VerifiedXCore.Models.Transaction;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// VerifyTX looks up chain state once for each contract, vault or bridge lock a transaction's data names. Before any
+    /// of those lookups a transaction is held to the checks that cost nothing to read: its sender's signature over its
+    /// hash, the input limit of a multi-vault withdrawal request or transfer, and, for a private or attestation
+    /// transaction (which carry no sender's signature), its own size cap. Each test sends a transaction that a lookup
+    /// would refuse with its own reason and reads which refusal comes first, in a block and at admission; a transaction
+    /// that passes the early checks is still judged by the rule that does the lookup.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class SenderCheckedBeforeEntryLookupsTests : BtcAttestTestBase
+    {
+        private const long Checkpoint = 4032;
+        private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        private const string NotSigned = "Signature Failed to verify.";
+        private const string InexactUid = "does not match the stored contract";
+        private const string VaultFull = "the most a vault holds";
+        private readonly Btc _btc = new(Checkpoint - 11);
+        private readonly Network? _priorNetwork = Globals.BTCNetwork;
+        private readonly long _priorMultiTransfer = Globals.V2TransferMultiHeight;
+
+        public SenderCheckedBeforeEntryLookupsTests() : base(realMainnetRules: false)
+        {
+            _btc.MineEmpty(12);
+            Globals.BitcoinCheckpointHeightMainnet = Checkpoint;
+            Globals.BitcoinCheckpointHeadersMainnet = string.Concat(_btc.HeaderHexes(Checkpoint - 11, Checkpoint));
+            Globals.BTCNetwork = Network.Main;
+            Globals.V2TransferMultiHeight = 1;
+        }
+
+        public override void Dispose()
+        {
+            BtcVaultLedger.MaxHoldersOverride = null;
+            Globals.V2TransferMultiHeight = _priorMultiTransfer;
+            Globals.BTCNetwork = _priorNetwork;
+            base.Dispose();
+        }
+
+        private static long Tip => Globals.LastBlock.Height;
+
+        private async Task Deposit(NBitcoin.Script vault, long sats)
+        {
+            var bitcoinHeight = _btc.Mine(Pay(vault, sats));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var meta = BtcAttestStore.GetMeta()!;
+            var headers = _btc.HeaderHexes(meta.TipHeight + 1, bitcoinHeight + BtcAttestRules.Depth);
+            var report = Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(bitcoinHeight), bitcoinHeight, headers, BtcAttestRules.EpochOf(Tip + 1)));
+            var tx = Signed(report);
+            var (ok, why) = await Verify(tx, Tip + 1);
+            Assert.True(ok, why);
+            await Apply(Tip + 1, tx);
+        }
+
+        private static VfxTx SignedBy(V signer, string to, TransactionType type, object data)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = signer.Address, ToAddress = to, Amount = 0.0M, Fee = 0, Nonce = 0,
+                TransactionType = type, Data = data as string ?? JsonConvert.SerializeObject(data),
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, signer.Key, signer.Pub);
+            return tx;
+        }
+
+        /// <summary>The same transaction with a signature its sender did not make: one anybody can send in the sender's name.</summary>
+        private static VfxTx NotSignedBySender(VfxTx tx)
+        {
+            var other = NewKey();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, other.Key, other.Pub);
+            return tx;
+        }
+
+        private async Task<VfxTx> Mine(VfxTx tx)
+        {
+            var (ok, why) = await Verify(tx, Tip + 1);
+            Assert.True(ok, why);
+            await Apply(Tip + 1, tx);
+            return tx;
+        }
+
+        /// <summary>Refused for <paramref name="because"/> in a block and at admission.</summary>
+        private static async Task Refused(VfxTx tx, string because)
+        {
+            var (inBlock, blockReason) = await Verify(tx, Tip + 1);
+            Assert.False(inBlock, $"accepted in a block; expected: {because}");
+            Assert.Contains(because, blockReason);
+            var (admitted, admissionReason) = await TransactionValidatorService.VerifyTX(tx);
+            Assert.False(admitted, $"admitted; expected: {because}");
+            Assert.Contains(because, admissionReason);
+        }
+
+        /// <summary>A watched vault with a deposit, a second holder and a bridge lock of that holder's, its ledger full.</summary>
+        private async Task<(string Uid, V Holder, string LockId)> FullVaultWithALock()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 500_000);
+            var holder = NewKey();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder.Address, Balance = 100M, Nonce = 0 });
+            await Mine(SignedBy(Minter, holder.Address, TransactionType.VBTC_V2_TRANSFER,
+                new { Function = "TransferVBTCV2()", ContractUID = vault.Uid, FromAddress = Minter.Address, ToAddress = holder.Address, Amount = 0.001M }));
+            var lockId = "lock-" + Guid.NewGuid().ToString("N");
+            VBTCBridgeLockState.GetCollection().Insert(new VBTCBridgeLockState
+            {
+                LockId = lockId, SmartContractUID = vault.Uid, OwnerAddress = holder.Address, Amount = 0.0005M, AmountSats = 50_000,
+                LockTxHash = "h", LockTimestamp = 1, EvmDestination = "0x0",
+            });
+            BtcVaultLedger.MaxHoldersOverride = BtcVaultLedger.LedgerAddresses(SmartContractStateTrei.GetSmartContractState(vault.Uid)!);
+            return (vault.Uid, holder, lockId);
+        }
+
+        // ── Bridge unlocks ──────────────────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task ABridgeUnlockItsSenderDidNotSign_IsRefusedForItsSignature_BeforeItsLocksAreLookedUp()
+        {
+            var (vault, _, lockId) = await FullVaultWithALock();
+            object PoolUnlock(string destination) => new
+            {
+                Function = "VBTCBridgePoolUnlock()", TotalAmount = 0.0001M, TotalAmountSats = 10_000, VfxDestinationAddress = destination,
+                ExitBurnTxHash = new string('a', 64), Allocations = new[] { new { LockId = lockId, UnlockAmount = 0.0001M, SmartContractUID = vault } },
+            };
+
+            // The lock's vault is full: looked up, each of these is refused for the address it would add to the ledger.
+            await Refused(NotSignedBySender(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, PoolUnlock("xNew"))), NotSigned);
+            await Refused(NotSignedBySender(SignedBy(NewKey(), Minter.Address, TransactionType.VBTC_V2_BRIDGE_UNLOCK,
+                new { Function = "VBTCBridgeUnlock()", LockId = lockId, ContractUID = vault, Amount = 0.0001M })), NotSigned);
+            // An exit names its locks the same way.
+            await Refused(NotSignedBySender(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, PoolUnlock("xNew"))), NotSigned);
+
+            // Signed by its sender, the unlock is judged against the lock's vault as before.
+            await Refused(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, PoolUnlock("xNew")), VaultFull);
+        }
+
+        // ── Multi-vault withdrawal requests ─────────────────────────────────────────────────────────────────
+
+        private object MultiRequest(string btcAddress, IEnumerable<string> vaults) => new
+        {
+            Function = VBTCService.MultiWithdrawalFunction, RequestorAddress = Minter.Address, BTCAddress = btcAddress, TotalAmount = 0.0015M, FeeRate = 10,
+            UniqueId = Guid.NewGuid().ToString("N"),
+            Inputs = vaults.Select(v => new { SCUID = v, Amount = 0.0001M }).ToArray(),
+        };
+
+        [Fact]
+        public async Task AWithdrawalRequestOverItsInputLimit_IsRefusedForTheLimit_BeforeItsVaultsAreLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            await Deposit(vault.Script, 150_000);
+            const string nowhere = "not a Bitcoin address";
+
+            // On a watched vault, looked up, a request to this destination is refused for the destination.
+            var atTheLimit = Enumerable.Repeat(vault.Uid, VBTCService.MaxMultiWithdrawalInputs);
+            await Refused(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, MultiRequest(nowhere, atTheLimit)), "is not an address on this network");
+
+            // One input more: refused for the limit, whoever sent it and whatever else is wrong with it.
+            var overTheLimit = Enumerable.Repeat(vault.Uid, VBTCService.MaxMultiWithdrawalInputs + 1);
+            var limit = $"exceeds the maximum of {VBTCService.MaxMultiWithdrawalInputs} inputs";
+            await Refused(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, MultiRequest(nowhere, overTheLimit)), limit);
+            await Refused(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, MultiRequest(BtcDest, overTheLimit)), limit);
+            Assert.Contains(limit, TransactionValidatorService.EntryLimitRefusal(
+                SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, MultiRequest(nowhere, overTheLimit)), Tip + 1));
+
+            // Not signed by its sender, a request within the limit never reaches the vaults either.
+            await Refused(NotSignedBySender(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, MultiRequest(nowhere, atTheLimit))), NotSigned);
+        }
+
+        [Fact]
+        public async Task AWithdrawalRequestOnTwoVaults_SignedByItsSender_IsStillAccepted()
+        {
+            await Start();
+            var first = await CreateVault(H1 + 1);
+            var second = await CreateVault(H1 + 2);
+            await Deposit(first.Script, 150_000);
+            await Deposit(second.Script, 80_000);
+
+            var data = new
+            {
+                Function = VBTCService.MultiWithdrawalFunction, RequestorAddress = Minter.Address, BTCAddress = BtcDest, TotalAmount = 0.0015M, FeeRate = 10,
+                UniqueId = Guid.NewGuid().ToString("N"),
+                Inputs = new[] { new { SCUID = first.Uid, Amount = 0.001M }, new { SCUID = second.Uid, Amount = 0.0005M } },
+            };
+            Assert.Null(TransactionValidatorService.EntryLimitRefusal(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, data), Tip + 1));
+            var request = await Mine(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, data));
+            Assert.NotNull(BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, first.Uid)));
+            Assert.NotNull(BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, second.Uid)));
+        }
+
+        // ── Multi-vault transfers ───────────────────────────────────────────────────────────────────────────
+
+        private static object MultiTransfer(V from, string to, IEnumerable<string> vaults, decimal each) => new
+        {
+            Function = VBTCService.MultiTransferFunction, FromAddress = from.Address, ToAddress = to,
+            TotalAmount = each * vaults.Count(), Inputs = vaults.Select(v => new { SCUID = v, Amount = each }).ToArray(),
+        };
+
+        [Fact]
+        public async Task ATransferOverItsInputLimit_IsRefusedForTheLimit_BeforeItsVaultsAreLookedUp()
+        {
+            var (vault, holder, _) = await FullVaultWithALock();
+            var stranger = NewKey().Address;
+
+            // The vault is full: looked up, a transfer to a new address is refused for the address it would add.
+            var atTheLimit = Enumerable.Repeat(vault, VBTCService.MaxMultiTransferInputs);
+            await Refused(SignedBy(holder, stranger, TransactionType.VBTC_V2_TRANSFER, MultiTransfer(holder, stranger, atTheLimit, 0.00001M)), VaultFull);
+
+            // One input more: refused for the limit.
+            var overTheLimit = Enumerable.Repeat(vault, VBTCService.MaxMultiTransferInputs + 1);
+            await Refused(SignedBy(holder, stranger, TransactionType.VBTC_V2_TRANSFER, MultiTransfer(holder, stranger, overTheLimit, 0.00001M)),
+                $"exceeds the maximum of {VBTCService.MaxMultiTransferInputs} inputs");
+
+            // Not signed by its sender, a transfer within the limit never reaches the vault either.
+            await Refused(NotSignedBySender(SignedBy(holder, stranger, TransactionType.VBTC_V2_TRANSFER, MultiTransfer(holder, stranger, atTheLimit, 0.00001M))), NotSigned);
+
+            // With room on the ledger, the holder's multi-vault transfer is accepted as before.
+            BtcVaultLedger.MaxHoldersOverride = null;
+            await Mine(SignedBy(holder, stranger, TransactionType.VBTC_V2_TRANSFER, MultiTransfer(holder, stranger, new[] { vault }, 0.0005M)));
+        }
+
+        [Fact]
+        public async Task TheTransferInputLimit_IsReadEarlyOnlyFromTheHeightTheMultiTransferIsReadAt()
+        {
+            await Start();
+            var overTheLimit = Enumerable.Repeat("0123456789abcdef0123456789abcdef:1790600000", VBTCService.MaxMultiTransferInputs + 1);
+            var tx = SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_TRANSFER, MultiTransfer(Minter, Minter.Address, overTheLimit, 0.00001M));
+
+            Assert.Contains("exceeds the maximum", TransactionValidatorService.EntryLimitRefusal(tx, Tip + 1));
+            // Below the height the data is read as a single transfer, which has no input limit to refuse it by.
+            Globals.V2TransferMultiHeight = Tip + 2;
+            Assert.Null(TransactionValidatorService.EntryLimitRefusal(tx, Tip + 1));
+        }
+
+        // ── Contracts named by any transaction ──────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task ATransactionItsSenderDidNotSign_IsRefusedForItsSignature_BeforeTheContractsItNamesAreLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            // The vault under another spelling: looked up, the stored record is found and the spelling refused.
+            var misspelt = vault.Uid.ToUpperInvariant();
+            Assert.NotEqual(vault.Uid, misspelt);
+            object Transfer() => new { Function = "TransferVBTCV2()", ContractUID = misspelt, FromAddress = Minter.Address, ToAddress = Signers[0].Address, Amount = 0.0001M };
+
+            await Refused(NotSignedBySender(SignedBy(Minter, Signers[0].Address, TransactionType.VBTC_V2_TRANSFER, Transfer())), NotSigned);
+
+            // Data changed after it was signed: the signature is the sender's, but over another hash.
+            var changed = SignedBy(Minter, Signers[0].Address, TransactionType.VBTC_V2_TRANSFER, Transfer());
+            changed.Data = changed.Data!.Replace("0.0001", "0.0002");
+            await Refused(changed, "hash is not equal to the original hash");
+
+            // Signed by its sender, the transaction is judged by the rule that looks the contract up.
+            await Refused(SignedBy(Minter, Signers[0].Address, TransactionType.VBTC_V2_TRANSFER, Transfer()), InexactUid);
+        }
+
+        // ── Transactions without a sender's signature: their own caps ───────────────────────────────────────
+
+        [Fact]
+        public async Task APrivateTransactionOverItsDataCap_IsRefusedForTheCap_BeforeTheContractsItNamesAreLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var misspelt = vault.Uid.ToUpperInvariant();
+            VfxTx Private(int padding)
+            {
+                var tx = new VfxTx
+                {
+                    Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Minter.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                    TransactionType = TransactionType.VFX_PRIVATE_TRANSFER,
+                    Data = JsonConvert.SerializeObject(new { SCUID = misspelt, Pad = new string('a', padding) }),
+                };
+                tx.Build();
+                return tx;
+            }
+
+            var withinTheCap = Private(100);
+            Assert.True(withinTheCap.Data!.Length <= Globals.MaxPrivateTxDataSize);
+            await Refused(withinTheCap, InexactUid);
+
+            var overTheCap = Private(Globals.MaxPrivateTxDataSize);
+            await Refused(overTheCap, "exceeds MaxPrivateTxDataSize");
+        }
+
+        [Fact]
+        public async Task AnAttestationTransactionOverItsSizeCap_IsRefusedForTheCap_BeforeTheContractsItNamesAreLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var misspelt = vault.Uid.ToUpperInvariant();
+            VfxTx Attestation(int padding)
+            {
+                var tx = new VfxTx
+                {
+                    Timestamp = TimeUtil.GetTime(), FromAddress = BtcAttestRules.SystemAddress, ToAddress = BtcAttestRules.SystemAddress, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                    TransactionType = TransactionType.VBTC_V2_BTC_REPORT,
+                    Data = JsonConvert.SerializeObject(new { SCUID = misspelt, Pad = new string('a', padding) }),
+                    Signature = BtcAttestRules.SignatureSentinel,
+                };
+                tx.Build();
+                return tx;
+            }
+
+            await Refused(Attestation(100), InexactUid);
+            await Refused(Attestation(BtcAttestRules.MaxReportTxBytes), $"Max size allowed is {BtcAttestRules.MaxReportTxBytes / 1024} kb");
+        }
+    }
+}

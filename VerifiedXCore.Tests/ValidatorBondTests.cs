@@ -204,7 +204,7 @@ namespace VerifiedXCore.Tests
             Assert.False(ok);
             Assert.Contains("is a registered validator", why);
             Assert.Contains("bonded and cannot be sent", why);
-            var admitted = await TransactionValidatorService.VerifyTX(Send(v, _friend, 5_000M));
+            var admitted = await TransactionValidatorService.VerifyTX(Send(v, _friend, 5_000.0M)); // spelled as a block carries it: admission judges the hash first
             Assert.False(admitted.Item1);
             Assert.Contains("bonded and cannot be sent", admitted.Item2);
             // Exactly what is above the stake: 10 VFX, and the fee comes out of that too.
