@@ -163,6 +163,8 @@ namespace VerifiedXCore
             Globals.VaultFeesBookedHeight = Globals.IsTestNet ? Globals.VaultFeesBookedTestnetHeight : Globals.VaultFeesBookedHeight;
             Globals.VaultChangingHandsHeight = Globals.IsTestNet ? Globals.VaultChangingHandsTestnetHeight : Globals.VaultChangingHandsHeight;
             Globals.SweepRateRingHeight = Globals.IsTestNet ? Globals.SweepRateRingTestnetHeight : Globals.SweepRateRingHeight;
+            Globals.MembershipChainStartRequiredHeight = Globals.IsTestNet ? Globals.MembershipChainStartRequiredTestnetHeight : Globals.MembershipChainStartRequiredHeight;
+            Globals.RekeyFloorStepHeight = Globals.IsTestNet ? Globals.RekeyFloorStepTestnetHeight : Globals.RekeyFloorStepHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -325,14 +327,26 @@ namespace VerifiedXCore
         public const string MembershipAnchorRecordHashTestnet = "a0dbf7253d9dc45efd51924b1d4047bf5543e746a90e402b27aab0fc80ea9ae7";
 
         /// <summary>
-        /// The membership chain on Marigold. Added after Marigold passed <see cref="CustomTestNetLateRulesHeight"/>'s
-        /// planning tip, so a later block again. PLACEHOLDER: to be set to Marigold's tip plus about 3,000 before this
-        /// reaches devnet, with <see cref="CustomTestNetMembershipAnchorRecordHash"/> pinned the same day; until the anchor
-        /// is set the chain's rules do not start here at any height.
+        /// The membership chain on Marigold. Until <see cref="CustomTestNetMembershipAnchorRecordHash"/> is pinned the chain's
+        /// rules do not start here at any height; once it is, the chain starts at the first block that carries it, which every
+        /// producer holding the anchor makes (MembershipChain.AttachPending). Not to be raised: the drawn committees and the
+        /// rules that follow them take the later of their own height and this one (ApplyNetworkHeights), and they are active
+        /// on Marigold already.
         /// </summary>
         public const long CustomTestNetMembershipChainHeight = 60_000;
 
-        /// <summary>The record Marigold's membership chain starts from. Empty: not started (pinned with the height).</summary>
+        /// <summary>
+        /// The record Marigold's membership chain starts from. Empty: not started. Pinned on release day, and before
+        /// Globals.MembershipChainStartRequiredHeight (MembershipChain.NotStartedRefusal) is reached:
+        /// <list type="bullet">
+        /// <item>the newest ScheduledRotation (or election) every node reports (valapi GetMembershipRecord on the seeds and a
+        /// sample of validators, the same sequence and hash): Marigold starts a term every 600 blocks, so every record is
+        /// inside one, and the chain reads no record below its anchor;</item>
+        /// <item>recent: the block that starts the chain carries the anchor and every record after it, at most
+        /// MembershipChain.MaxActivationRunRecords, and a record past that count could not be carried later.</item>
+        /// </list>
+        /// Read 2026-12-12 at tip 117,417: head record 209 (Promotion, from 117,120) on all three seeds, after rotation 208.
+        /// </summary>
         public const string CustomTestNetMembershipAnchorRecordHash = "";
 
         /// <summary>
@@ -615,6 +629,8 @@ namespace VerifiedXCore
             Globals.VaultFeesBookedHeight = CustomTestNetReportV2RulesHeight;
             Globals.VaultChangingHandsHeight = CustomTestNetReportV2RulesHeight;
             Globals.SweepRateRingHeight = CustomTestNetReportV2RulesHeight;
+            Globals.MembershipChainStartRequiredHeight = CustomTestNetReportV2RulesHeight;
+            Globals.RekeyFloorStepHeight = CustomTestNetReportV2RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

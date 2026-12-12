@@ -1601,6 +1601,22 @@ namespace VerifiedXCore
         /// </summary>
         public static long SweepRateRingHeight = long.MaxValue;
         public const long SweepRateRingTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a block more than MembershipChain.StartWindowBlocks past MembershipChainHeight is refused unless the
+        /// membership chain has started below it or starts with it (its run begins with the anchor record): a chain that never
+        /// carries the anchor no longer goes on with its blocks exempt from the caster certificate.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long MembershipChainStartRequiredHeight = long.MaxValue;
+        public const long MembershipChainStartRequiredTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a public vault's re-key needs 80% of the eligible validators, not the creation's 90%, once its key
+        /// has been due for FrostDkgAttestation.RekeyStepAfterBlocks (three days): a tenth that stay out of every ceremony
+        /// no longer stop every re-key. Never lower than 80%; the new key still signs with 55% of its holders.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyFloorStepHeight = long.MaxValue;
+        public const long RekeyFloorStepTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
