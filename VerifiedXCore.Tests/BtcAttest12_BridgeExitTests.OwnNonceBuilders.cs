@@ -117,18 +117,27 @@ namespace VerifiedXCore.Tests
                     var parts = new List<PoolUnlockAllocation> { new() { LockId = lockId, SmartContractUID = vault.Uid, UnlockAmount = 0.001M } };
 
                     var unlocking = Task.Run(() => BridgePoolUnlockService.CreateBridgePoolUnlockTx(Caster.Address, Minter.Address, 0.001M, burn, parts, PoolExitVotes(burn, 100_000, now)));
-                    Assert.True(atBase.Wait(TimeSpan.FromSeconds(60)), "the unlock never asked Base about its burn" + (unlocking.IsCompleted ? ": " + unlocking.Result.TxHashOrError : ""));
-                    Assert.Empty(PooledFrom(Caster.Address));
+                    try
+                    {
+                        Assert.True(atBase.Wait(TimeSpan.FromSeconds(60)), "the unlock never asked Base about its burn" + (unlocking.IsCompleted ? ": " + unlocking.Result.TxHashOrError : ""));
+                        Assert.Empty(PooledFrom(Caster.Address));
 
-                    Assert.True(await VBTCValidatorHeartbeatService.SendHeartbeatTransaction());
-                    var heartbeat = Assert.Single(PooledFrom(Caster.Address));
-                    Assert.Equal(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, heartbeat.TransactionType);
+                        Assert.True(await VBTCValidatorHeartbeatService.SendHeartbeatTransaction());
+                        var heartbeat = Assert.Single(PooledFrom(Caster.Address));
+                        Assert.Equal(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, heartbeat.TransactionType);
 
-                    goOn.Set();
-                    var unlock = await unlocking;
-                    Assert.False(unlock.Success, unlock.TxHashOrError);
-                    Assert.True(TransactionData.IsMempoolRefusal(unlock.TxHashOrError), unlock.TxHashOrError);
-                    Assert.Equal(heartbeat.Hash, Assert.Single(PooledFrom(Caster.Address)).Hash);
+                        goOn.Set();
+                        var unlock = await unlocking;
+                        Assert.False(unlock.Success, unlock.TxHashOrError);
+                        Assert.True(TransactionData.IsMempoolRefusal(unlock.TxHashOrError), unlock.TxHashOrError);
+                        Assert.Equal(heartbeat.Hash, Assert.Single(PooledFrom(Caster.Address)).Hash);
+                    }
+                    finally
+                    {
+                        // The builder is done before this node's settings and the pool are put back, whatever failed above.
+                        goOn.Set();
+                        try { await unlocking; } catch { }
+                    }
                     return true;
                 });
             }
