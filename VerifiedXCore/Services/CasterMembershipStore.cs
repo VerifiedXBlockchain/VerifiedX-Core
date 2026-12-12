@@ -779,6 +779,8 @@ namespace VerifiedXCore.Services
         public static bool ValidateBootstrapReset(CasterMembershipRecord candidate, long tipAgeSeconds, out string reason, long? judgedAt = null)
         {
             reason = "";
+            // An empty entry signs nothing: the record is refused as a record, as a successor that holds one is.
+            if (candidate?.Signatures != null && candidate.Signatures.Contains(null!)) { reason = "a signature entry is empty"; return false; }
             if (tipAgeSeconds < BootstrapResetMinStallSeconds)
             { reason = $"bootstrap reset refused — our tip is only {tipAgeSeconds}s old (need ≥{BootstrapResetMinStallSeconds}s); chain is not stalled here"; return false; }
 
