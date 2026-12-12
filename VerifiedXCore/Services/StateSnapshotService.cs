@@ -128,6 +128,8 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "btccredit", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultFigures.BlockCredits, DiffTracked = true },
             // A watched vault's completed withdrawals, in all (Globals.VaultFiguresHeight). Rows are never deleted.
             new SnapColl { Tag = "btccompleted", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultFigures.Completed, DiffTracked = true },
+            // The last paid withdrawals' fee rates, one row (Globals.SweepRateRingHeight). Never deleted.
+            new SnapColl { Tag = "btcsweeprate", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultFigures.SweepRates, DiffTracked = true },
             // Validator bonds: small, rows never deleted.
             new SnapColl { Tag = "valbond", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = ValidatorBond.Collection, DiffTracked = true },
             // The seats and the sets taken at their change points: small, rows never deleted.

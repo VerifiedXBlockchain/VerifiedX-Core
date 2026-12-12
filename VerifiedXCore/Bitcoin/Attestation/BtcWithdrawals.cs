@@ -693,6 +693,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             request.CompletionTimestamp = report?.Timestamp;
             VBTCWithdrawalRequest.Save(request, true);
             if (!wasCompleted) VaultFigures.AddCompleted(row.SmartContractUID, request.Amount, db);
+            VaultFigures.OnWithdrawalPaid(row, db); // from Globals.SweepRateRingHeight: its rate joins the sweep rate's samples
             VBTCWithdrawalRequest.SaveCompletionRecord(request.TransactionHash, request.SmartContractUID, report?.Hash, report?.Timestamp); // the report is its completion
             NoteOnLocalRecord(request, completed: true);
             SCLogUtility.Log($"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID} completed by Bitcoin transaction {txid} (reported in {report?.Hash}).", "BtcWithdrawals.Settle()");

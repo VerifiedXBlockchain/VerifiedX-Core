@@ -54,8 +54,63 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>At every block start: from the height on, the totals are built from the rows if they are not yet, once.</summary>
         public static void OnBlockStart(long vfxHeight, LiteDatabase? db = null)
         {
+            if (vfxHeight >= Globals.SweepRateRingHeight && SweepRateRing(db) == null) BuildSweepRates(db);
             if (vfxHeight < Globals.VaultFiguresHeight || Built(db)) return;
             Build(db);
+        }
+
+        // ── The sweep rate's samples (Globals.SweepRateRingHeight) ───────────────────────────────────────────────
+
+        /// <summary>The last paid withdrawals' fee rates, one row: what a new sweep's rate is read from (BtcWithdrawals.SweepRateAt).</summary>
+        public const string SweepRates = "btc_sweep_rates";
+
+        /// <summary>Paid withdrawals the ring keeps, the newest.</summary>
+        public const int SweepRateRingSize = 64;
+
+        public sealed class SweepRateSample
+        {
+            public long Rate { get; set; }
+            /// <summary>The withdrawal's amount, in sats: a sample counts by what was paid, so splitting one over many addresses gains nothing.</summary>
+            public long Weight { get; set; }
+        }
+
+        public sealed class SweepRateRow
+        {
+            [BsonId(false)] public int Id { get; set; } = 1;
+            public List<SweepRateSample> Samples { get; set; } = new();
+            public long LastModifiedHeight { get; set; }
+        }
+
+        private static ILiteCollection<SweepRateRow> SweepRateRows(LiteDatabase? db) =>
+            (db ?? BtcAttestStore.Db).GetCollection<SweepRateRow>(SweepRates);
+
+        /// <summary>The ring, once built (from Globals.SweepRateRingHeight's block start on); null before.</summary>
+        public static SweepRateRow? SweepRateRing(LiteDatabase? db = null) =>
+            (db ?? BtcAttestStore.Db) == null ? null : SweepRateRows(db).FindById(1);
+
+        /// <summary>The rate a paid withdrawal's transaction paid: its settling transaction's, else the rate it asked for.</summary>
+        internal static long PaidRate(VaultWithdrawalRow w) =>
+            w.Pins.FirstOrDefault(p => p.Txid == w.SettledTxid)?.FeeRate is > 0 and var r ? r : w.FeeRate;
+
+        /// <summary>Built once from the paid withdrawals' rows (the newest <see cref="SweepRateRingSize"/>), at the height's block start.</summary>
+        private static void BuildSweepRates(LiteDatabase? db)
+        {
+            var paid = (db ?? BtcAttestStore.Db).GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Find(x => x.State == VaultWithdrawalState.Settled)
+                .Where(w => w.State == VaultWithdrawalState.Settled && !w.IsSweep && !w.IsBridgeExit)
+                .OrderBy(w => w.ClosedAtVfxHeight).ThenBy(w => w.Ref, StringComparer.Ordinal)
+                .TakeLast(SweepRateRingSize)
+                .Select(w => new SweepRateSample { Rate = PaidRate(w), Weight = Math.Max(1, w.AmountSats) }).ToList();
+            SweepRateRows(db).Upsert(new SweepRateRow { Samples = paid, LastModifiedHeight = StateWriteContext.StampHeight });
+        }
+
+        /// <summary>An ordinary withdrawal was paid (BtcWithdrawals.Settle): its rate joins the ring, the oldest leaving it.</summary>
+        internal static void OnWithdrawalPaid(VaultWithdrawalRow w, LiteDatabase? db = null)
+        {
+            if (w.IsSweep || w.IsBridgeExit || SweepRateRing(db) is not { } ring) return;
+            ring.Samples.Add(new SweepRateSample { Rate = PaidRate(w), Weight = Math.Max(1, w.AmountSats) });
+            if (ring.Samples.Count > SweepRateRingSize) ring.Samples.RemoveRange(0, ring.Samples.Count - SweepRateRingSize);
+            ring.LastModifiedHeight = StateWriteContext.StampHeight;
+            SweepRateRows(db).Upsert(ring);
         }
 
         private static void Build(LiteDatabase? db)
@@ -145,6 +200,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Whether a row of these totals was written by a block above <paramref name="vfxHeight"/> (BtcAttestStore.ChangedAbove).</summary>
         public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) =>
-            Credits(db).Exists(x => x.LastModifiedHeight > vfxHeight) || CompletedRows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
+            Credits(db).Exists(x => x.LastModifiedHeight > vfxHeight) || CompletedRows(db).Exists(x => x.LastModifiedHeight > vfxHeight)
+            || SweepRateRows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
     }
 }
