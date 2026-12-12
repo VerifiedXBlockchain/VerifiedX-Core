@@ -13,7 +13,8 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A received block's size is measured by counting the bytes of its serialization as they are written, without
     /// keeping them, and counting stops once the block is larger than any block may be. A block within the limit
-    /// measures exactly what its serialized text measures.
+    /// measures exactly what its serialized text measures. What a received block costs the queue's budgets is the memory
+    /// the decoded block holds, counted from its fields without writing it out.
     /// </summary>
     [Collection("DbContextSequential")]
     public class BlockSizeMeasureTests : IDisposable
@@ -43,7 +44,6 @@ namespace VerifiedXCore.Tests
             }));
 
             Assert.Equal(Serialized(block), BlockStaging.LocalSize(block));
-            Assert.Equal(Serialized(block), BlockStaging.QueueCost(block));
         }
 
         [Fact]
@@ -62,7 +62,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1024, BlockStaging.QueueCost(null));
             // A block that cannot be serialized (no transaction list) has no size and is over every limit.
             Assert.Equal(long.MaxValue, BlockStaging.LocalSize(new Block()));
-            Assert.Equal(int.MaxValue, BlockStaging.QueueCost(new Block()));
+            Assert.Equal(1024, BlockStaging.QueueCost(new Block()));
         }
 
         [Fact]
@@ -82,7 +82,7 @@ namespace VerifiedXCore.Tests
             // The whole text is some 90 MB, and several times that in memory; nothing near it is allocated.
             Assert.True(allocated < 40_000_000, $"allocated {allocated} bytes");
 
-            Assert.Equal(int.MaxValue, BlockStaging.QueueCost(block));
+            Assert.True(BlockStaging.QueueCost(block) > Globals.MaxBufferCostPerIP);
             Assert.False(BlockStaging.PassesGossipPreChecks(block, out var reason));
             Assert.Contains("exceeds", reason);
             Assert.False(InputValidationHelper.ValidateBlockSize(block).IsValid);
@@ -100,9 +100,97 @@ namespace VerifiedXCore.Tests
             Globals.MaxBlockSizeBytes = 1_000_000;
             var capped = BlockStaging.LocalSize(block);
             Assert.InRange(capped, 1_000_001, whole - 1);
-            // Counting stopped under the queue's per-peer budget; the block still costs more than the budget holds.
-            Assert.True(capped < Globals.MaxBufferCostPerIP);
-            Assert.Equal(int.MaxValue, BlockStaging.QueueCost(block));
+        }
+
+        [Fact]
+        public void QueueCost_IsTheMemoryTheDecodedBlockHolds()
+        {
+            // One transaction of a million characters: two million bytes once decoded, whatever it was on the wire.
+            var data = new string('d', 1_000_000);
+            var big = BlockOf(new[] { new Transaction { Data = data } });
+            Assert.InRange(BlockStaging.QueueCost(big), sizeof(char) * data.Length, sizeof(char) * data.Length + 4096);
+
+            // Every object counts for what it takes with no text in it at all.
+            var empty = BlockOf(Enumerable.Empty<Transaction>());
+            var many = BlockOf(Enumerable.Range(0, 6_000).Select(_ => new Transaction()));
+            Assert.Equal(BlockStaging.QueueCost(empty) + 6_000 * BlockStaging.HeldObjectBytes, BlockStaging.QueueCost(many));
+            many.Transactions[7] = null!;
+            many.MembershipRun = Enumerable.Range(0, 1_000).Select(_ => new CasterMembershipRecord()).ToList();
+            many.ConsensusCertificate = new ConsensusCertificate { Attestations = Enumerable.Range(0, 1_000).Select(_ => new CasterAttestation()).ToList() };
+            Assert.True(BlockStaging.QueueCost(many) >= BlockStaging.QueueCost(empty) + 8_000 * BlockStaging.HeldObjectBytes);
+        }
+
+        [Fact]
+        public void QueueCost_CountsEveryTextOfABlock()
+        {
+            const int chars = 10_000;
+            var texts = 0;
+            object Filled(Type type)
+            {
+                var made = Activator.CreateInstance(type)!;
+                foreach (var p in type.GetProperties().Where(p => p.CanWrite && p.GetIndexParameters().Length == 0))
+                {
+                    var of = p.PropertyType;
+                    if (of == typeof(string)) { p.SetValue(made, new string('t', chars)); texts++; }
+                    else if (of.IsGenericType && typeof(System.Collections.IEnumerable).IsAssignableFrom(of))
+                    {
+                        var entry = of.GetGenericArguments()[0];
+                        var list = (System.Collections.IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(entry))!;
+                        if (entry == typeof(string)) { list.Add(new string('t', chars)); texts++; }
+                        else list.Add(Filled(entry));
+                        p.SetValue(made, list);
+                    }
+                    else if (of.IsClass && of.Namespace == typeof(Block).Namespace) p.SetValue(made, Filled(of));
+                }
+                return made;
+            }
+
+            var block = (Block)Filled(typeof(Block));
+
+            // The block's own, its transactions', its certificate's with its witnesses', and its records' with their lists'.
+            Assert.True(texts >= 40, $"{texts} texts");
+            Assert.True(BlockStaging.QueueCost(block) >= (long)texts * sizeof(char) * chars, $"{texts} texts cost {BlockStaging.QueueCost(block)}");
+        }
+
+        [Fact]
+        public void QueueCost_OfABlockOfManyEmptyTransactions_WritesNothingOut()
+        {
+            // As many empty transactions as one message to a hub may hold objects: counted, never serialized.
+            var block = BlockOf(Enumerable.Range(0, PeerReplyLimits.Requests.MaxContainers).Select(_ => new Transaction()));
+            BlockStaging.QueueCost(block);
+
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var cost = BlockStaging.QueueCost(block);
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            Assert.True(allocated < 4096, $"allocated {allocated} bytes");
+            // What it holds is more than one peer's budget: it is refused by the queue, and no size is measured for it.
+            Assert.True(cost > Globals.MaxBufferCostPerIP);
+        }
+
+        [Fact]
+        public void QueueCost_OfTheLargestBlockAProducerBuilds_FitsOnePeersBudget()
+        {
+            // A megabyte of pool, as a producer takes it (MempoolSizeUtility), in the most and in the fewest transactions.
+            static Transaction Tx(int dataChars) => new()
+            {
+                Hash = new string('a', 64), FromAddress = new string('x', 34), ToAddress = new string('y', 34),
+                Signature = new string('s', 190), Data = new string('d', dataChars), Amount = 1.5M, Fee = 0.00001M,
+            };
+            Block Megabyte(int dataChars)
+            {
+                var one = JsonConvert.SerializeObject(Tx(dataChars)).Length;
+                return BlockOf(Enumerable.Range(0, 1024 * 1024 / one).Select(_ => Tx(dataChars)));
+            }
+
+            foreach (var block in new[] { Megabyte(0), Megabyte(2_000), Megabyte(LedgerIntegrityRules.DefaultMaxTxSizeBytes - 1024), Megabyte(Globals.MaxVbtcVaultTxSizeBytes - 1024) })
+            {
+                block.ConsensusCertificate = new ConsensusCertificate
+                {
+                    Attestations = Enumerable.Range(0, 5).Select(i => new CasterAttestation { CasterAddress = new string('c', 34), Signature = new string('s', 190), Text = new string('t', 512) }).ToList(),
+                };
+                Assert.InRange(BlockStaging.QueueCost(block), 1024, Globals.MaxBufferCostPerIP / 2);
+            }
         }
     }
 }

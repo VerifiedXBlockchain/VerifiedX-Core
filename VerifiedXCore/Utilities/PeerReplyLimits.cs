@@ -33,22 +33,69 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public static int MaxBlockTransactions => MaxBlockBytes / 200;
 
-        /// <summary>Refuses a message from the hub that is longer than <see cref="MaxMessageBytes"/>; the connection then ends.</summary>
+        /// <summary>
+        /// The most objects and lists a block of any height holds. Each takes at least 30 bytes of the block as the size
+        /// checks measure it (the least is a certificate entry with an empty witness list: 61 bytes for the two), so no
+        /// block that passes them holds more.
+        /// </summary>
+        public static int MaxBlockContainers => MaxBlockBytes / 30;
+
+        /// <summary>
+        /// What a message from a hub this node connected to may hold: the objects and lists of one block of any height,
+        /// and the few of the message around it. An entry that is no more than <c>{}</c> is three bytes of a message and
+        /// an object once built, so a message is held to the count before any of it is built. Text is bounded by the
+        /// message's length alone.
+        /// </summary>
+        public static JsonShape Replies => new(MaxDepth: 64, MaxItems: int.MaxValue, MaxContainers: MaxBlockContainers + 16, MaxStringBytes: int.MaxValue);
+
+        /// <summary>
+        /// What a message a peer sends to one of this node's hubs may hold. The largest is a block just produced, which
+        /// holds as many objects and lists as one posted to the validator API may (<see cref="BoundedJson.ValidatorApi"/>):
+        /// a producer fills its block from 1 MB of pool, a few thousand transactions of two objects each.
+        /// </summary>
+        public static readonly JsonShape Requests = new(MaxDepth: 64, MaxItems: int.MaxValue, MaxContainers: BoundedJson.ValidatorApi.MaxContainers, MaxStringBytes: int.MaxValue);
+
+        /// <summary>
+        /// Refuses a message from the hub that is longer than <see cref="MaxMessageBytes"/> or holds more than
+        /// <see cref="Replies"/>; the connection then ends.
+        /// </summary>
         public static IHubConnectionBuilder WithBoundedReplies(this IHubConnectionBuilder builder)
         {
             // The connection uses the protocol registered last; this one reads as the JSON protocol does, within the bound.
             builder.Services.AddSingleton<IHubProtocol>(services =>
-                new BoundedJsonHubProtocol(new JsonHubProtocol(services.GetRequiredService<IOptions<JsonHubProtocolOptions>>())));
+                new BoundedJsonHubProtocol(new JsonHubProtocol(services.GetRequiredService<IOptions<JsonHubProtocolOptions>>()), () => Replies, () => MaxMessageBytes));
             return builder;
         }
 
-        /// <summary>The JSON hub protocol, refusing a message whose text is longer than the bound before it is parsed.</summary>
+        /// <summary>
+        /// Refuses a message a peer sends to this node's hubs that holds more than <see cref="Requests"/>, before the hub
+        /// builds its arguments; the connection then ends. Its length is bounded by the hub (MaximumReceiveMessageSize).
+        /// </summary>
+        public static ISignalRServerBuilder WithBoundedRequests(this ISignalRServerBuilder builder)
+        {
+            // The hubs use the protocol registered last under its name; this one reads as the JSON protocol does, within the bound.
+            builder.Services.AddSingleton<IHubProtocol>(services =>
+                new BoundedJsonHubProtocol(new JsonHubProtocol(services.GetRequiredService<IOptions<JsonHubProtocolOptions>>()), () => Requests, null));
+            return builder;
+        }
+
+        /// <summary>
+        /// The JSON hub protocol, refusing a message whose text is longer than the bound before it is parsed, and one
+        /// that holds more than its shape before any of it is built.
+        /// </summary>
         internal sealed class BoundedJsonHubProtocol : IHubProtocol
         {
             private const byte RecordSeparator = 0x1e; // ends each message of the JSON hub protocol
             private readonly IHubProtocol _json;
+            private readonly Func<JsonShape> _shape;
+            private readonly Func<long>? _maxBytes;
 
-            public BoundedJsonHubProtocol(IHubProtocol json) => _json = json;
+            public BoundedJsonHubProtocol(IHubProtocol json, Func<JsonShape> shape, Func<long>? maxBytes)
+            {
+                _json = json;
+                _shape = shape;
+                _maxBytes = maxBytes;
+            }
 
             public string Name => _json.Name;
             public int Version => _json.Version;
@@ -59,14 +106,13 @@ namespace VerifiedXCore.Utilities
 
             public bool TryParseMessage(ref ReadOnlySequence<byte> input, IInvocationBinder binder, out HubMessage message)
             {
-                var limit = MaxMessageBytes;
-                if (input.Length > limit)
-                {
-                    // More than one message may be waiting; only the first one's own length counts.
-                    var end = input.PositionOf(RecordSeparator);
-                    if (end == null || input.Slice(0, end.Value).Length > limit)
-                        throw new InvalidDataException($"A hub message is longer than {limit} bytes.");
-                }
+                // More than one message may be waiting; only the first one's own length and text count.
+                var end = input.PositionOf(RecordSeparator);
+                if (_maxBytes?.Invoke() is { } limit && input.Length > limit && (end == null || input.Slice(0, end.Value).Length > limit))
+                    throw new InvalidDataException($"A hub message is longer than {limit} bytes.");
+                // A whole message: read once as tokens, building nothing, before the protocol builds what it names.
+                if (end != null && BoundedJson.Refusal(input.Slice(0, end.Value), _shape()) is { } refusal)
+                    throw new InvalidDataException($"A hub message is refused: {refusal}.");
                 return _json.TryParseMessage(ref input, binder, out message!);
             }
         }
