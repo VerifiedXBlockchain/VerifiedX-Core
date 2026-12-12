@@ -333,6 +333,12 @@ namespace VerifiedXCore.Tests
             Assert.False(CasterMembershipStore.ValidateBootstrapReset(Reset(seeds), Stale, out var reason));
             Assert.Contains("signatures", reason);                                    // the entries pass; unsigned here
 
+            // An empty entry among the signatures is refused as a record, not met as an error where the signers are read.
+            var withEmptyEntry = Reset(seeds);
+            withEmptyEntry.Signatures.Add(null!);
+            Assert.False(CasterMembershipStore.ValidateBootstrapReset(withEmptyEntry, Stale, out reason));
+            Assert.Equal("a signature entry is empty", reason);
+
             var movedIp = seeds.Select(c => new CasterInfo { Address = c.Address, PeerIP = c.PeerIP, PublicKey = c.PublicKey }).ToList();
             movedIp[0].PeerIP = "203.0.113.9";
             Assert.False(CasterMembershipStore.ValidateBootstrapReset(Reset(movedIp), Stale, out reason));

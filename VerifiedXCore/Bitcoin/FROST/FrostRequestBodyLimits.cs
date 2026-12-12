@@ -48,6 +48,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// The longest commitment set a key ceremony of <paramref name="participants"/> sends: every participant's
         /// commitment, each with one coefficient for each signer the key needs, and a key needs at most all of them.
         /// </summary>
+        /// <summary>
+        /// The longest share batch a key ceremony of <paramref name="participants"/> sends a participant: one entry from
+        /// each other dealer, each a sealed share the coordinator relays only up to
+        /// <see cref="Services.FrostMPCService.MaxSealedShareLength"/> (an honest one is about 300 characters), taken twice
+        /// over for the text it is quoted in, with an entry's address and framing; never more than
+        /// <see cref="ShareBatchBodyBytes"/>.
+        /// </summary>
+        public static int ShareBatchBytes(int participants)
+        {
+            var n = Math.Clamp(participants, 0, FrostDkgAttestation.MaxParticipants);
+            return (int)Math.Min(ShareBatchBodyBytes, 1024L + (long)n * (2L * Services.FrostMPCService.MaxSealedShareLength + CommitmentEntryBytes));
+        }
+
         public static int CommitmentSetBytes(int participants)
         {
             var n = Math.Clamp(participants, 0, FrostDkgAttestation.MaxParticipants);
@@ -177,8 +190,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (path.StartsWithSegments("/frost/dkg/round2", out var session))
                 return Models.FrostSessionStorage.DKGSessions.TryGetValue((session.Value ?? "").Trim('/'), out var held)
                     ? Math.Max(SmallBodyBytes, CommitmentSetBytes(held.ParticipantAddresses?.Count ?? 0)) : SmallBodyBytes;
-            if (path.StartsWithSegments("/frost/dkg/shares"))
-                return ShareBatchBodyBytes;
+            // A share batch is as long as its ceremony's dealers make it: one sealed entry from each. Every body took the
+            // most any ceremony could need, and anyone could send one for any session id, read in full and counted while
+            // it trickled in, so a few such bodies held the room every non-validator caller shares (a wallet node leading
+            // a vault creation among them). A session this node does not hold takes none (its route answers without one).
+            if (path.StartsWithSegments("/frost/dkg/shares", out var batchSession))
+                return Models.FrostSessionStorage.DKGSessions.TryGetValue((batchSession.Value ?? "").Trim('/'), out var forBatch)
+                    ? Math.Max(SmallBodyBytes, ShareBatchBytes(forBatch.ParticipantAddresses?.Count ?? 0)) : SmallBodyBytes;
             if (path.StartsWithSegments("/frost/sign/start") || path.StartsWithSegments("/frost/sign/round2"))
                 return SigningBodyBytes;
             if (path.StartsWithSegments("/frost/backup/store"))

@@ -60,10 +60,10 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void CapExceedsCoordinatorRetryCount()
         {
-            // The coordinator makes up to MaxDkgAttempts attempts, each under a fresh session id for the same leader, and a
+            // A web wallet's ceremony makes up to MaxPreSignedDkgAttempts attempts, each under a fresh session id for the same leader, and a
             // web wallet's failed attempts are not given up on the participants: the cap must leave room for the last one (#274).
-            Assert.True(FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER > VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts);
-            var sessions = Enumerable.Range(0, VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts - 1).Select(_ => new DKGSession
+            Assert.True(FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER > VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxPreSignedDkgAttempts);
+            var sessions = Enumerable.Range(0, VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxPreSignedDkgAttempts - 1).Select(_ => new DKGSession
             {
                 SessionId = Guid.NewGuid().ToString(), SmartContractUID = "sc-cap", LeaderAddress = "xWebWallet", ParticipantAddresses = new List<string>(),
                 StartTimestamp = TimeUtil.GetTime(), LastProgressTimestamp = TimeUtil.GetTime(),
