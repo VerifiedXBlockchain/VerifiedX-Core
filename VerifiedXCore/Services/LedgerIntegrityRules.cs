@@ -473,6 +473,32 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// From Globals.VaultChangingHandsHeight a watched vault is not transferred (Transfer()), put on sale (Sale_Start(),
+        /// M_Sale_Start()) or sold (Sale_Complete(), M_Sale_Complete(): a deposit may be credited while the sale is open) while it
+        /// holds more than <see cref="VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats"/>
+        /// of deposits not yet buried as deep as their value asks: its seller would be paid in full for Bitcoin a
+        /// reorganisation within the wait can still take back, and the buyer would carry that. Up to that amount the risk
+        /// is an ordinary deposit's at the usual depth (and anyone can make a vault's small coin young by a large deposit
+        /// elsewhere in the same Bitcoin block, so counting those would let anyone hold a sale up). Null when it passes.
+        /// </summary>
+        public static string? VaultChangesHandsWithMatureCoins(Transaction tx, long height)
+        {
+            if (height < Globals.VaultChangingHandsHeight || tx?.Data == null) return null;
+            var (ok, _, uid, function, _) = TransactionUtility.GetSCTXFunctionAndUID(tx);
+            if (!ok || string.IsNullOrEmpty(uid)) return null;
+            var sale = tx.TransactionType == TransactionType.NFT_SALE
+                && (function == "Sale_Start()" || function == "M_Sale_Start()" || function == "Sale_Complete()" || function == "M_Sale_Complete()");
+            var move = ContractFunctionTypes.Contains(tx.TransactionType) && function == "Transfer()";
+            if (!sale && !move) return null;
+            uid = SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID ?? uid;
+            if (!VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid)) return null;
+            var young = VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.YoungSats(uid);
+            return young > VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.UsualTierSats
+                ? $"Vault {uid} holds {young} sats of deposits not yet buried as deep as their value asks; it changes hands once they are."
+                : null;
+        }
+
+        /// <summary>
         /// From Globals.PathAuditRulesHeight vBTC is transferred to an address somebody can sign for: a VFX address (a
         /// reserve account's included), not a shielded address, a name, or one of the chain's placeholder addresses.
         /// The ledger credits the transaction's ToAddress as it stands, and a balance under a key nobody holds is lost:

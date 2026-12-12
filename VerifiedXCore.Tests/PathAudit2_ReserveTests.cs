@@ -609,5 +609,48 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.BitcoinAttestationHeight, Globals.WithdrawalEscrowHeight) = (priorFreeze, priorEscrow); }
         }
+        /// <summary>
+        /// From VaultChangingHandsHeight the rule an owner's vBTC send is held to when it is mined (the vault is not marked for
+        /// a new owner) holds when the send settles too. The reserve owns a watched vault holding 1.5 BTC, sends its 1.5 vBTC to
+        /// settle in 30 hours, and then transfers the vault itself to settle in 50: the send falls due while the vault is
+        /// marked for its next owner, and is called back, so the next owner gets the vault with what it held when the
+        /// transfer was mined. Below the height the send settled and the next owner got the vault with nothing.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnOwnersDelayedVbtcSend_IsCalledBack_WhenItFallsDueWhileItsVaultChangesHands_FromTheHeight(bool fromTheHeight)
+        {
+            var prior = Globals.VaultChangingHandsHeight;
+            Globals.VaultChangingHandsHeight = fromTheHeight ? Rule : long.MaxValue;
+            try
+            {
+                var script = "5120" + new string('c', 64);
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveScript(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow
+                {
+                    ScriptHex = script, SmartContractUID = _vault, DepositAddress = "bc1pheld", CreatedAtVfxHeight = Rule, WatchFromBitcoinHeight = 1,
+                });
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveCoin(new VerifiedXCore.Bitcoin.Attestation.VaultCoinRow
+                {
+                    Outpoint = new string('d', 64) + ":0", SmartContractUID = _vault, ValueSats = 150_000_000, ScriptHex = script,
+                    Status = VerifiedXCore.Bitcoin.Attestation.VaultCoinStatus.Unspent,
+                }, null);
+                Assert.Equal(1.5M, VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.DepositBtc(_vault));
+
+                var send = SendVbtc(_recipient.Address, 1.5M, 30);
+                await Mine(0, send);
+                await Mine(0, TransferVault(_firstBuyer.Address, 50));
+                Assert.True(Vault.NextOwner == _firstBuyer.Address || Vault.IsLocked);
+                await Mine(31);
+                Assert.Equal(fromTheHeight ? ReserveTransactionStatus.CalledBack : ReserveTransactionStatus.Confirmed, StatusOf(send));
+                Assert.Equal(fromTheHeight ? 0M : 1.5M, Held(_recipient.Address));
+
+                await Mine(51);
+                Assert.Equal(_firstBuyer.Address, Vault.OwnerAddress);
+                Assert.Equal(fromTheHeight ? 1.5M : 0M, VerifiedXCore.Bitcoin.Services.VBTCService.AttestedOwnerSpendable(Vault, _firstBuyer.Address, _height));
+            }
+            finally { Globals.VaultChangingHandsHeight = prior; }
+        }
+
 }
 }
