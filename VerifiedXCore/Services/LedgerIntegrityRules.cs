@@ -613,6 +613,113 @@ namespace VerifiedXCore.Services
                 : "A vBTC V2 vault's contract code cannot be changed after creation.";
         }
 
+        // ── A rewrite's sender is checked before any rule reads a contract body ─────────────────────────────────
+
+        /// <summary>The transaction types whose contract call VerifyTX's function dispatch checks.</summary>
+        private static readonly HashSet<TransactionType> VerifiedContractCallTypes = new()
+        {
+            TransactionType.NFT_TX, TransactionType.NFT_MINT, TransactionType.NFT_BURN,
+            TransactionType.FTKN_MINT, TransactionType.FTKN_TX, TransactionType.FTKN_BURN,
+            TransactionType.TKNZ_MINT, TransactionType.TKNZ_TX, TransactionType.TKNZ_BURN,
+            TransactionType.SC_MINT, TransactionType.SC_TX, TransactionType.SC_BURN,
+            TransactionType.TKNZ_WD_ARB, TransactionType.TKNZ_WD_OWNER,
+        };
+
+        /// <summary>The vBTC transactions whose Data carries amounts and fee rates their senders write.</summary>
+        private static readonly HashSet<TransactionType> VbtcAmountTypes = new()
+        {
+            TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_COIN_PIN,
+            TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
+            TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC,
+        };
+
+        /// <summary>The reason a vBTC amount or fee rate written other than as a JSON number is refused.</summary>
+        internal const string AmountNotANumberReason = "A vBTC transaction's amounts and fee rates are JSON numbers, and its sats and fee rates whole ones.";
+
+        /// <summary>
+        /// From Globals.CanonicalReadsHeight a vBTC transaction's Amount and TotalAmount (and each of its Inputs' Amount and
+        /// its Allocations' UnlockAmount) are JSON numbers, and its AmountSats, TotalAmountSats and FeeRate whole JSON numbers. Their readers convert text too, with thousands
+        /// separators, a sign and spaces ("5,5" read as 55), and round a fraction where a whole number is meant, so one value
+        /// had many spellings and a decimal comma asked for ten times the amount. Null when the rule passes; Data that does
+        /// not read as strict JSON is left to the transaction's own rules.
+        /// </summary>
+        public static string? AmountsAreNumbers(Transaction tx, long height)
+        {
+            if (tx?.Data == null || height < Globals.CanonicalReadsHeight || !VbtcAmountTypes.Contains(tx.TransactionType)) return null;
+            if (!ConsensusData.TryRead(tx.Data, out var root, out _)) return null;
+            static bool Number(JToken? t) => t == null || t.Type is JTokenType.Integer or JTokenType.Float or JTokenType.Null;
+            static bool Whole(JToken? t) => t == null || t.Type is JTokenType.Integer or JTokenType.Null;
+            static bool Read(JToken? t) => t is not JObject o
+                || (Number(o["Amount"]) && Number(o["TotalAmount"]) && Whole(o["AmountSats"]) && Whole(o["TotalAmountSats"]) && Whole(o["FeeRate"])
+                    && (o["Inputs"] is not JArray inputs || inputs.All(i => i is not JObject input || Number(input["Amount"])))
+                    && (o["Allocations"] is not JArray allocations || allocations.All(a => a is not JObject allocation || Number(allocation["UnlockAmount"]))));
+            var ok = root is JArray items ? items.All(Read) : Read(root);
+            return ok ? null : AmountNotANumberReason;
+        }
+
+        /// <summary>
+        /// The refusal VerifyTX's function dispatch gives a rewriting call (<see cref="ContractRewritingFunctions"/>) from
+        /// an address that may not make it: Update() and Transfer() from anyone but the stored contract's owner, and the
+        /// Evolve functions from anyone but its minter or to anyone but its owner; and any of them on a locked contract, or
+        /// Update() and Transfer() on one with a next owner assigned. The rules that read a contract body run
+        /// before that dispatch, so this runs ahead of them and a call the dispatch refuses never has a body read for it.
+        /// The call is read exactly as the dispatch reads it and the same stored record is checked, so the dispatch refuses
+        /// every call this refuses: only which refusal comes first changes. Reads the contract's header, never its body.
+        /// Null when the rule passes.
+        /// </summary>
+        public static string? RewriteSenderRefusal(Transaction tx, long dataReaderHeight)
+        {
+            if (tx?.Data == null || !VerifiedContractCallTypes.Contains(tx.TransactionType)) return null;
+            string? function = "", uid = "";
+            var read = false;
+            if (ConsensusData.IsStrict(dataReaderHeight))
+            {
+                (function, uid) = CallOf(ConsensusData.TryRead(tx.Data, out var root, out _) ? root : null);
+                read = true;
+            }
+            try
+            {
+                if (!read)
+                {
+                    var first = ConsensusData.ParseArrayNoDates(tx.Data, dataReaderHeight)![0];
+                    function = (string?)first["Function"];
+                    uid = (string?)first["ContractUID"];
+                    read = true;
+                }
+            }
+            catch { }
+            try
+            {
+                if (!read)
+                {
+                    var obj = ConsensusData.ParseObjectNoDates(tx.Data, dataReaderHeight);
+                    uid = obj["ContractUID"]?.ToObject<string?>();
+                    function = obj["Function"]?.ToObject<string?>();
+                }
+            }
+            catch { }
+            if (function == null || !ContractRewritingFunctions.Contains(function)) return null;
+            var stored = SmartContractStateTrei.GetSmartContractHeader(uid!);
+            if (stored == null) return null; // the dispatch refuses a missing contract itself
+            // In the dispatch's order for each function; the locked and next-owner checks are the dispatch's too.
+            return function switch
+            {
+                "Update()" when tx.FromAddress != stored.OwnerAddress => "You are attempting to update a SC you don't own.",
+                "Update()" when stored.IsLocked => "You are attempting to update a SC that is locked.",
+                "Update()" when stored.NextOwner != null => "You are attempting to update a SC that has a new owner assigned to it.",
+                "Transfer()" when tx.FromAddress != stored.OwnerAddress => "You are attempting to transfer a Smart contract you don't own.",
+                "Transfer()" when stored.IsLocked => "You are attempting to transfer a Smart contract that is locked.",
+                "Transfer()" when stored.NextOwner != null => "You are attempting to transfer a Smart contract that has a new owner assigned to it.",
+                "Evolve()" when stored.IsLocked => "You are attempting to evolve a Smart contract that is locked.",
+                "Evolve()" when tx.FromAddress != stored.MinterAddress || tx.ToAddress != stored.OwnerAddress => "You are attempting to evolve a Smart contract you don't own.",
+                "Devolve()" when stored.IsLocked => "You are attempting to devolve a Smart contract that is locked.",
+                "Devolve()" when tx.FromAddress != stored.MinterAddress || tx.ToAddress != stored.OwnerAddress => "You are attempting to devolve a Smart contract you don't own.",
+                "ChangeEvolveStateSpecific()" when stored.IsLocked => "You are attempting to evolve/devolve a Smart contract that is locked.",
+                "ChangeEvolveStateSpecific()" when tx.FromAddress != stored.MinterAddress || tx.ToAddress != stored.OwnerAddress => "You are attempting to devolve/evolve a Smart contract you don't own.",
+                _ => null,
+            };
+        }
+
         // ── A vBTC V2 vault is never burned, and its UID is never created twice ─────────────────────────────────
 
         /// <summary>How long after its UID was made a vault may still be created (the UID ends in the time it was made).</summary>
@@ -688,7 +795,7 @@ namespace VerifiedXCore.Services
             if (VBTCWithdrawalRequest.GetVBTCWithdrawalRequestDb() is { } requests
                 && VBTCWithdrawalRequest.RowsOfContract(requests, uid).Any(x => x.TransactionHash != null && x.TransactionHash != ""))
                 return again;
-            if (VBTCBridgeLockState.GetCollection().Exists(x => x.SmartContractUID == uid))
+            if (VBTCBridgeLockState.AnyOfVault(uid))
                 return again;
 
             var colon = uid.LastIndexOf(':');

@@ -643,6 +643,18 @@ namespace VerifiedXCore
         public const long BridgeBurnRefundTestnetHeight = 261_100L;
 
         /// <summary>
+        /// From this height a refund (BridgeBurnRefundHeight) is also accepted for two more burns VFX cannot pay: a Bitcoin
+        /// exit burn whose destination is not a Bitcoin address on this network (the refund carries the destination, and
+        /// the casters' votes bind it), and an exit to VFX below the smallest position a holder keeps on a watched vault
+        /// (BtcVaultLedger.MinPositionBtc), which no pool unlock may pay to a destination without a position. Below it
+        /// those refunds are refused as before. A loosening rule: an un-upgraded node refuses a block that carries one.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it; the devnet's value is in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long BridgeUnpayableBurnRefundHeight = long.MaxValue;
+        public const long BridgeUnpayableBurnRefundTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height the least payout a holder names on Base (burnForBTCExitWithMinPayout's BTCExitMinPayout) is part
         /// of the exit: the exit transaction carries it (MinPayoutSats), the exit votes are bound to it, it is checked against
         /// the burn at admission and recorded with the exit; each part of the exit is first pinned only on a transaction that
@@ -709,6 +721,17 @@ namespace VerifiedXCore
         /// </summary>
         public static long StrictBookingAttestationsHeight = long.MaxValue;
         public const long StrictBookingAttestationsTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height the last reads that took more than one spelling of a value take one: a transaction's signature has
+        /// the low form of s, a signer's key whose first two or more bytes are zero is read as its 64 bytes, the block's bridge
+        /// guard reads a transaction's Data with every string kept as written (no dates in the node's time zone), a vBTC
+        /// amount or fee rate in Data is a JSON number (a whole one for sats and fee rates), and a payment booking's request
+        /// and a re-key's ceremony proof are each the one text of what they read as. Unset (long.MaxValue) on mainnet and
+        /// testnet until the release that activates it.
+        /// </summary>
+        public static long CanonicalReadsHeight = long.MaxValue;
+        public const long CanonicalReadsTestnetHeight = long.MaxValue;
 
         /// <summary>
         /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
@@ -1459,6 +1482,18 @@ namespace VerifiedXCore
         public static long TrustModelRepairHeight = 0;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long TrustModelRepairTestnetHeight = 0;
+
+        // ── ChainSecurity v2 report rules (December 2026) ──
+        /// <summary>
+        /// From this height a vault's figures are kept as running totals in state, built once at this block's start:
+        /// what each Bitcoin block credited to vaults (BtcDepositMaturity.BlockCreditSats), a watched vault's completed
+        /// withdrawals (the owner's add-back), and each holder's open claims on a vault's ledger (the holder limit's count).
+        /// Below it they are read from rows as before. The answers are the same; only how much is read changes.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultFiguresHeight = long.MaxValue;
+        public const long VaultFiguresTestnetHeight = long.MaxValue;
+        // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;

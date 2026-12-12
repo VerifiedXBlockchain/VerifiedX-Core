@@ -269,7 +269,9 @@ namespace VerifiedXCore.Services
                 // joins them). Reserve control transactions (Register, CallBack, Recover) carry none.
                 if ((tx.FromAddress ?? "").StartsWith("xRBX") && tx.TransactionType != TransactionType.RESERVE && tx.UnlockTime == null)
                     return $"reserve transaction {tx.Hash} has no unlock time.";
-                var signatureError = TransactionValidatorService.SignatureError(tx);
+                string? signatureError;
+                using (SignatureSpelling.Judging(block.Height)) // judged at the height of the block that carries it
+                    signatureError = TransactionValidatorService.SignatureError(tx);
                 if (signatureError != null)
                     return $"transaction {tx.Hash}: {signatureError}";
             }

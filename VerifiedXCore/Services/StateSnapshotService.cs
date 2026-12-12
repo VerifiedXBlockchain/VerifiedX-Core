@@ -90,6 +90,9 @@ namespace VerifiedXCore.Services
             // entry is never deleted (a deleted contract's entries are set to zero), so no tombstones are needed. Left out
             // of a slot, a restored node would read every holder at zero.
             new SnapColl { Tag = "vledger", SourceDb = () => DbContext.DB_SmartContractStateTrei, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.CollectionName, DiffTracked = true },
+            // The holder count's open claims and each vault's claimants at zero (Globals.VaultFiguresHeight). Rows are never
+            // deleted (a count goes to zero), so no tombstones are needed.
+            new SnapColl { Tag = "vclaims", SourceDb = () => DbContext.DB_SmartContractStateTrei, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "wstate", SourceDb = () => DbContext.DB_WorldStateTrei, SourceColl = DbContext.RSRV_WSTATE_TREI },
             new SnapColl { Tag = "decshop", SourceDb = () => DbContext.DB_DecShopStateTrei, SourceColl = DbContext.RSRV_DECSHOPSTATE_TREI },
             new SnapColl { Tag = "dnr", SourceDb = () => DbContext.DB_DNR, SourceColl = DbContext.RSRV_DNR },
@@ -120,6 +123,11 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "btcsigners", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SignerSets, DiffTracked = true },
             new SnapColl { Tag = "btcwd", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Withdrawals, DiffTracked = true },
             new SnapColl { Tag = "btcpay", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Payments, DiffTracked = true },
+            // What each Bitcoin block credited to vaults, and the marker that these totals are built (Globals.VaultFiguresHeight).
+            // Rows are never deleted (a total goes to zero), so no tombstones are needed.
+            new SnapColl { Tag = "btccredit", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultFigures.BlockCredits, DiffTracked = true },
+            // A watched vault's completed withdrawals, in all (Globals.VaultFiguresHeight). Rows are never deleted.
+            new SnapColl { Tag = "btccompleted", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.VaultFigures.Completed, DiffTracked = true },
             // Validator bonds: small, rows never deleted.
             new SnapColl { Tag = "valbond", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = ValidatorBond.Collection, DiffTracked = true },
             // The seats and the sets taken at their change points: small, rows never deleted.
