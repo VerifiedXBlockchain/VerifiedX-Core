@@ -83,7 +83,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // earliest copy of a report. A copy timed at the far edge of what is still accepted would be the earliest,
             // push the honest copies out, and itself be too old to mine a second later. So a copy enters a mempool only
             // while it is fresh; one already held is judged as before (it was fresh when it came).
-            if (admission && tx.Timestamp < TimeUtil.GetTime() - MaxAgeAtAdmissionSeconds && !HeldInMempool(tx))
+            if (admission && TooOldForPeers(tx, TimeUtil.GetTime()) && !HeldInMempool(tx))
                 return (false, $"A Bitcoin attestation transaction is admitted within {MaxAgeAtAdmissionSeconds} seconds of its timestamp.");
 
             switch (tx.TransactionType)
@@ -425,6 +425,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>How old a report's transaction may be when a mempool first takes it, in seconds.</summary>
         public const int MaxAgeAtAdmissionSeconds = 120;
+
+        /// <summary>
+        /// Whether a mempool that does not hold this transaction yet refuses it for its age at <paramref name="nowUnix"/>: an
+        /// attestation transaction older than <see cref="MaxAgeAtAdmissionSeconds"/>. Admission and the mempool's re-sends
+        /// read the same rule, so a node does not send its peers what they refuse.
+        /// </summary>
+        public static bool TooOldForPeers(Transaction tx, long nowUnix) =>
+            BtcAttestTx.IsAttestationType(tx.TransactionType) && tx.Timestamp < nowUnix - MaxAgeAtAdmissionSeconds;
 
         private static bool HeldInMempool(Transaction tx)
         {
