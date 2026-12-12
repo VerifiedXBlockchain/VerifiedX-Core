@@ -728,20 +728,6 @@ namespace VerifiedXCore
         public const long ReplacementRealSizeTestnetHeight = 307_500L;
 
         /// <summary>
-        /// From this height a release or fee raise of a withdrawal whose coins another withdrawal also holds (a takeover)
-        /// must replace that one's transactions on Bitcoin too: a higher fee rate than each by real signed sizes, and a fee
-        /// in all of at least theirs plus its own relay cost (BtcWithdrawals.OtherHoldersRefusal). Below it only the
-        /// withdrawal's own transactions were compared. And a Bitcoin transaction that settled another withdrawal, or paid
-        /// an address of its own vault, is not recorded on a closed withdrawal as an unowed payment. The first is a
-        /// tightening rule: a node without it accepts every block a node with it does. The second changes only that record
-        /// (VaultWithdrawalRow.UnowedPaymentTxids), which no balance or validation reads: a node without it keeps the
-        /// record where a node with it does not. Unset (long.MaxValue) on mainnet and testnet until the release that
-        /// activates it; the devnet's value is in GlobalsNetworkHeights.
-        /// </summary>
-        public static long SharedCoinReplacementHeight = long.MaxValue;
-        public const long SharedCoinReplacementTestnetHeight = long.MaxValue;
-
-        /// <summary>
         /// From this height, where the membership chain judges a block's height (MembershipChain), a block taken by download behind
         /// the tip needs its committee certificate, as the next block on a synced node does (BlockValidatorService.DownloadNeedsCertificate).
         /// The committee there is read from the blocks below the block, the same on every node, so a node catching up no longer takes
@@ -1473,6 +1459,31 @@ namespace VerifiedXCore
         public static long TrustModelRepairHeight = 0;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
         public const long TrustModelRepairTestnetHeight = 0;
+
+        // ── ChainSecurity v2 report rules (December 2026) ──
+        /// <summary>
+        /// From this height a vault's figures are kept as running totals in state, built once at this block's start:
+        /// what each Bitcoin block credited to vaults (BtcDepositMaturity.BlockCreditSats), a watched vault's completed
+        /// withdrawals (the owner's add-back), and each holder's open claims on a vault's ledger (the holder limit's count).
+        /// Below it they are read from rows as before. The answers are the same; only how much is read changes.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultFiguresHeight = long.MaxValue;
+        public const long VaultFiguresTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a release or fee raise of a withdrawal whose coins another withdrawal also holds (a takeover)
+        /// must replace that one's transactions on Bitcoin too: a higher fee rate than each by real signed sizes, and a fee
+        /// in all of at least theirs plus its own relay cost (BtcWithdrawals.OtherHoldersRefusal). Below it only the
+        /// withdrawal's own transactions were compared. And a Bitcoin transaction that settled another withdrawal, or paid
+        /// an address of its own vault, is not recorded on a closed withdrawal as an unowed payment. The first is a
+        /// tightening rule: a node without it accepts every block a node with it does. The second changes only that record
+        /// (VaultWithdrawalRow.UnowedPaymentTxids), which no balance or validation reads: a node without it keeps the
+        /// record where a node with it does not. Unset (long.MaxValue) on mainnet and testnet until the release that
+        /// activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SharedCoinReplacementHeight = long.MaxValue;
+        public const long SharedCoinReplacementTestnetHeight = long.MaxValue;
+        // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
         public static long FinalityEpochBlocks = FinalityEpochStandardBlocks;
