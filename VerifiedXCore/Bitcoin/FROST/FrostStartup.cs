@@ -2254,7 +2254,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         // One network's requests for a session's result, a few at a time: each takes the session's gate in turn.
                         // The endpoint that started the session (its coordinator) has places of its own: others in its
                         // network holding theirs with requests they do not read left the coordinator none.
-                        var resultSource = ResultAskSource(session, context.Connection.RemoteIpAddress);
+                        var resultSource = ResultAskSource(session, context.Connection.RemoteIpAddress, context.Request.Headers, sessionId);
                         if (!session.EnterResultAsk(resultSource))
                         {
                             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -4415,8 +4415,20 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Whose places among a session's result requests a request takes: the endpoint that started the session has its
         /// own, and every other request counts with its network (<see cref="VerifiedXCore.Utilities.RemoteIp.Group"/>).
         /// </summary>
-        internal static string? ResultAskSource(DKGSession session, System.Net.IPAddress? remote)
+        /// <remarks>
+        /// A request signed by the session's leader (or its delegated coordinator) has places of its own, keyed by that
+        /// signer, wherever it comes from: a leader's request leaving from another address than its start (a proxy, or a
+        /// start a participant relayed and that arrived first) was counted with its network, and a host there holding
+        /// unread requests had it refused and the validator left out.
+        /// </remarks>
+        internal static string? ResultAskSource(DKGSession session, System.Net.IPAddress? remote, IHeaderDictionary? headers = null, string? sessionId = null)
         {
+            if (headers != null && sessionId != null && FrostDkgLeaderAuth.StartSignedActive((Globals.LastBlock?.Height ?? 0) + 1))
+            {
+                var leaders = new[] { session.LeaderAddress, session.ContentSigner }.Where(a => !string.IsNullOrEmpty(a)).ToList();
+                if (leaders.Count > 0 && FrostReadAuth.Refusal(headers, FrostReadAuth.DkgResult, sessionId, leaders, TimeUtil.GetTime()) == null)
+                    return "leader:" + headers[FrostReadAuth.CallerHeader].ToString();
+            }
             var endpoint = FrostSigningAuthorization.NormalizeRemoteIp(remote);
             if (!string.IsNullOrEmpty(session.StartRemoteIp) && FrostSigningAuthorization.SameLeaderEndpoint(session.StartRemoteIp, endpoint))
                 return "start:" + endpoint;
