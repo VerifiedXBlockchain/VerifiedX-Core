@@ -5275,7 +5275,7 @@ contract vBTCb is ERC20Upgradeable, UUPSUpgradeable {
     /// @notice How long after it becomes executable a pending proposal can still be executed.
     uint256 public constant PROPOSAL_GRACE_PERIOD = 14 days;
     uint256 public constant MESSAGE_VERSION = 6;
-    /// @notice The smallest burn to Bitcoin: the smallest part a VFX vault pays in an exit.
+    /// @notice The smallest burn, to Bitcoin or to VFX: the smallest part a VFX vault pays in an exit, and the smallest lock VFX bridges.
     uint256 public constant MIN_BTC_EXIT_SATS = 25_186;
     /// @notice Bits for cancelPendingKinds.
     uint256 public constant PENDING_UPGRADE = 1;
@@ -5460,7 +5460,7 @@ contract vBTCb is ERC20Upgradeable, UUPSUpgradeable {
 
     /// @notice Burns vBTC.b to exit to a VFX address of this network (see _isVfxAddress).
     function burnForVfxExit(uint256 amount, string calldata vfxDestinationAddress) external onlyProxy {
-        require(amount > 0, ZeroAmount());
+        require(amount >= MIN_BTC_EXIT_SATS, BelowSmallestExit());
         require(bytes(vfxDestinationAddress).length > 0, VFXDestinationRequired());
         require(_isVfxAddress(vfxDestinationAddress), NotAVFXAddress());
         _burn(msg.sender, amount);
