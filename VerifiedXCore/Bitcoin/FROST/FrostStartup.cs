@@ -995,7 +995,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
                             var superseded = FrostSessionStorage.SupersedeOwnDkgSessions(request.SmartContractUID, request.LeaderAddress, request.SessionId, leaderSignedStart);
                             if (superseded > 0)
-                                LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart");
+                                LogUtility.Log($"[FROST] DKG start for {request.SmartContractUID}: leader {request.LeaderAddress} restarted; superseded {superseded} stale session(s).", "FrostStartup.DKGStart.Started");
 
                             // What this start keeps (its secret package and own commitment) is counted with every other
                             // ceremony's state before the session is kept: starts are ceremonies' state too, and a start
@@ -1074,7 +1074,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
 
                             LogUtility.Log($"[FROST] DKG ceremony started with real FROST crypto. Session: {request.SessionId}, " +
-                                $"ParticipantId: {myParticipantId}/{maxSigners}, MinSigners: {minSigners}", "FrostStartup.DKGStart");
+                                $"ParticipantId: {myParticipantId}/{maxSigners}, MinSigners: {minSigners}", "FrostStartup.DKGStart.Started");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -2930,7 +2930,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 }
                             }
 
-                            LogUtility.Log($"[FROST] Signing ceremony started with real nonce generation. Session: {request.SessionId}", "FrostStartup.SignStart");
+                            LogUtility.Log($"[FROST] Signing ceremony started with real nonce generation. Session: {request.SessionId}", "FrostStartup.SignStart.Started");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -3280,7 +3280,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Store this validator's signature share
                             session.Round2Shares.TryAdd(myAddr, signatureShare);
 
-                            LogUtility.Log($"[FROST] Signing Round 2 signature share generated via native library for session {sessionId}", "FrostStartup.SignRound2");
+                            LogUtility.Log($"[FROST] Signing Round 2 signature share generated via native library for session {sessionId}", "FrostStartup.SignRound2.Signed");
 
                             context.Response.StatusCode = StatusCodes.Status200OK;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -4523,7 +4523,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var room = string.IsNullOrEmpty(kept.RekeyOf) ? "creation's" : "re-key's";
             var why = string.IsNullOrEmpty(kept.RekeyOf) ? "which holds less on chain for each place" : "whose leader does not hold its vault's turn";
             if (gaveUp != null)
-                LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} takes the place of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, {why}.", "FrostStartup.DKGStart");
+                LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} takes the place of {gaveUp.SessionId} of {gaveUp.LeaderAddress}, {why}.", "FrostStartup.DKGStart.Started");
             else if (!settled)
                 LogUtility.Log($"[FROST] Every {room} place was taken: start {kept.SessionId} of {leaderAddress} found none left to take and is refused.", "FrostStartup.DKGStart");
             return settled;

@@ -225,6 +225,33 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain('\u001b', line);
         }
 
+        /// <summary>
+        /// A writer hands its line over whole, and a line keeps a few thousand characters: making one line of a very large
+        /// text of control characters builds no more than that line, and not the text's escapes in full first.
+        /// </summary>
+        [Fact]
+        public void A_very_large_text_of_control_characters_is_made_one_bounded_line_without_building_it_in_full()
+        {
+            var path = Path.Combine(_dir, "large.txt");
+            var large = Environment.NewLine + "[large] " + new string('\u001b', 8 * 1024 * 1024);
+            var afterCleanStart = Environment.NewLine + new string('a', 4 * 1024 * 1024) + new string('\n', 4 * 1024 * 1024);
+            LogFile.Append(path + ".warm", Environment.NewLine + "[warm] \u001b", "Large.Warm"); // first use of the code paths
+
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            LogFile.Append(path, large, "Large.Place");
+            LogFile.Append(path, afterCleanStart, "Large.Place");
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            Assert.True(allocated < 256 * 1024, $"allocated {allocated} bytes");
+            var written = File.ReadAllLines(path);
+            Assert.Equal(3, written.Length);
+            Assert.StartsWith("[large] \\u001B\\u001B", written[1]);
+            Assert.StartsWith("aaaa", written[2]);
+            Assert.All(written, l => Assert.InRange(l.Length, 0, LogUtility.MaxMessageChars + 64));
+            Assert.All(written.Skip(1), l => Assert.EndsWith(" more characters]", l));
+            Assert.DoesNotContain(written, l => l.Any(char.IsControl));
+        }
+
         /// <summary>The note of lines held back is a line of its own before the line it comes with, and stays one when written.</summary>
         [Fact]
         public async Task A_note_of_lines_held_back_and_the_line_after_it_are_written_as_two_lines()

@@ -132,8 +132,12 @@ namespace VerifiedXCore.Utilities
             var at = start;
             while (at < text.Length && !BreaksALine(text[at])) at++;
             if (at == text.Length) return text;
-            var line = new System.Text.StringBuilder(text.Length + 16).Append(text, 0, at);
-            for (; at < text.Length; at++)
+            // An escape is longer than what it stands for, and a line keeps only a line's length: the line is built no
+            // further than that, whatever the length of the text, and says how much of it was left.
+            const int limit = LogUtility.MaxMessageChars + 512;
+            if (at > limit) at = limit;
+            var line = new System.Text.StringBuilder(Math.Min(text.Length, limit) + 16).Append(text, 0, at);
+            for (; at < text.Length && line.Length < limit; at++)
             {
                 var c = text[at];
                 if (!BreaksALine(c)) line.Append(c);
@@ -141,8 +145,10 @@ namespace VerifiedXCore.Utilities
                 else if (c == '\r') line.Append("\\r");
                 else line.Append("\\u").Append(((int)c).ToString("X4"));
             }
-            // An escape is longer than what it stands for: the line is held to a line's length again.
-            return line.Length > LogUtility.MaxMessageChars + 512 ? LogUtility.Shorten(line.ToString()) : line.ToString();
+            if (at == text.Length) return line.ToString();
+            var left = text.Length - at + line.Length - LogUtility.MaxMessageChars;
+            line.Length = LogUtility.MaxMessageChars;
+            return line.Append("... [").Append(left).Append(" more characters]").ToString();
         }
 
         /// <summary>
