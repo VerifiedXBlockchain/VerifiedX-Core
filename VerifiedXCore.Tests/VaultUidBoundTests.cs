@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -49,7 +50,10 @@ namespace VerifiedXCore.Tests
         public void AUidMadeForItsOwner_IsBoundToThatOwnerOnly()
         {
             var uid = FrostDkgAttestation.NewContractUid(Owner);
-            Assert.Matches("^[0-9a-f]{32}:[0-9]+$", uid);                       // the same form as before
+            Assert.Matches("^[0-9a-f]{48}:[0-9]+$", uid);                       // 48 hex digits, then the time
+            Assert.Matches(LedgerIntegrityRules.CreationUidFormat, uid);        // the contract UID format
+            Assert.True(FrostDkgAttestation.IsBoundUidForm(uid));
+            Assert.False(FrostDkgAttestation.IsBoundUidForm(FrostDkgAttestation.NewContractUid()));   // a GUID has 32 digits
             Assert.True(FrostDkgAttestation.UidBoundTo(uid, Owner));
             Assert.False(FrostDkgAttestation.UidBoundTo(uid, FrontRunner));
             Assert.False(FrostDkgAttestation.UidBoundTo(FrostDkgAttestation.NewContractUid(), Owner));   // a random one
@@ -57,6 +61,14 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostDkgAttestation.UidBoundTo(uid[..colon] + ":" + (long.Parse(uid[(colon + 1)..]) + 1), Owner)); // another time
             Assert.False(FrostDkgAttestation.UidBoundTo(uid.ToUpperInvariant(), Owner));
             Assert.NotEqual(uid, FrostDkgAttestation.NewContractUid(Owner));   // two in one second differ
+        }
+
+        [Fact]
+        public void ManyUidsMadeForOneOwnerInOneSecond_AreAllDistinct_AndAllBoundToIt()
+        {
+            var uids = Enumerable.Range(0, 2000).Select(_ => FrostDkgAttestation.NewContractUid(Owner)).ToList();
+            Assert.Equal(uids.Count, uids.Distinct(StringComparer.Ordinal).Count());
+            Assert.All(uids, u => Assert.True(FrostDkgAttestation.UidBoundTo(u, Owner)));
         }
 
         [Theory]
