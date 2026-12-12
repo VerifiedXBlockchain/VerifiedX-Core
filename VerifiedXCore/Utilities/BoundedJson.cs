@@ -217,6 +217,60 @@ namespace VerifiedXCore.Utilities
             return Newtonsoft.Json.Linq.JToken.Parse(text);
         }
 
+        /// <summary>
+        /// The text of a field another party sent where a text belongs. A value gives its own text, whole, as
+        /// <see cref="Newtonsoft.Json.Linq.JToken.ToString()"/> does. An object or a list sent in its place is written
+        /// as that method writes it (indented), but only its first <paramref name="maxChars"/> + 1 characters: indented,
+        /// a deeply nested list is hundreds of times as long as the text it was read from, and what reads the field
+        /// refuses it by its length or by its first characters. A caller that holds the field to a length passes that
+        /// length, and sees a longer text as longer.
+        /// </summary>
+        public static string? TextOf(Newtonsoft.Json.Linq.JToken? token, int maxChars)
+        {
+            if (token == null) return null;
+            if (token is not Newtonsoft.Json.Linq.JContainer) return token.ToString();
+            var text = new FirstChars(Math.Max(0, maxChars) + 1);
+            var writer = new Newtonsoft.Json.JsonTextWriter(text) { Formatting = Newtonsoft.Json.Formatting.Indented };
+            try { token.WriteTo(writer); }
+            catch (FirstChars.Full) { }
+            return text.ToString();
+        }
+
+        /// <summary>Keeps the first characters written to it, and ends the writing once it has them.</summary>
+        private sealed class FirstChars : TextWriter
+        {
+            public sealed class Full : Exception { }
+            private readonly StringBuilder _kept = new();
+            private readonly int _room;
+
+            public FirstChars(int room) : base(System.Globalization.CultureInfo.InvariantCulture) { _room = room; }
+
+            public override Encoding Encoding => Encoding.Unicode;
+
+            public override void Write(char value)
+            {
+                if (_kept.Length >= _room) throw new Full();
+                _kept.Append(value);
+            }
+
+            public override void Write(char[] buffer, int index, int count)
+            {
+                var taken = Math.Min(count, _room - _kept.Length);
+                _kept.Append(buffer, index, taken);
+                if (taken < count) throw new Full();
+            }
+
+            public override void Write(string? value)
+            {
+                if (string.IsNullOrEmpty(value)) return;
+                var taken = Math.Min(value.Length, _room - _kept.Length);
+                _kept.Append(value, 0, taken);
+                if (taken < value.Length) throw new Full();
+            }
+
+            public override string ToString() => _kept.ToString();
+        }
+
         /// <summary>A list or object being read: how many entries it has and may have, and what each may be.</summary>
         private struct Frame
         {
@@ -368,7 +422,10 @@ namespace VerifiedXCore.Utilities
         {
             var canHaveBody = context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody
                 ?? (context.Request.ContentLength > 0 || context.Request.Headers.ContainsKey("Transfer-Encoding"));
-            if (!Globals.BoundRequestBodies || !canHaveBody || context.Request.ContentLength == 0)
+            // A length is announced by a Content-Length that stands alone: sent in pieces, a body is as long as its pieces,
+            // whatever length is written beside them (a zero too).
+            var announced = context.Request.Headers.ContainsKey("Transfer-Encoding") ? null : context.Request.ContentLength;
+            if (!Globals.BoundRequestBodies || !canHaveBody || announced == 0)
             {
                 await next();
                 return;
@@ -376,8 +433,6 @@ namespace VerifiedXCore.Utilities
 
             // A body longer than the server or the route takes, or cut off, ends this read with the error the route's own
             // read would have met; the host answers it as before (CutOffBodyQuieting, FrostRequestBodyLimits).
-            // A length is announced by a Content-Length that stands alone: sent in pieces, a body is as long as its pieces.
-            var announced = context.Request.Headers.ContainsKey("Transfer-Encoding") ? null : context.Request.ContentLength;
             // Read without the request's abort token: a body cut off then ends in the server's own error, which the hosts
             // count and answer quietly, as they did when routes read the body themselves.
             var serverLimit = context.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize;

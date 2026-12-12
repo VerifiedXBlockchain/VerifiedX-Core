@@ -1795,7 +1795,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                         try
                         {
                             var addressed = Newtonsoft.Json.Linq.JObject.Parse(body);
-                            var addressedTo = addressed["Recipient"]?.ToString();
+                            var addressedTo = VerifiedXCore.Utilities.BoundedJson.TextOf(addressed["Recipient"], FrostRequestBodyLimits.NameBytes);
                             var myBatchId = !string.IsNullOrEmpty(Globals.ValidatorAddress) && BuildAddressToIdentifierMap(session.ParticipantAddresses).TryGetValue(Globals.ValidatorAddress, out var mine) ? mine : null;
                             if ((!string.IsNullOrEmpty(addressedTo) && addressedTo != Globals.ValidatorAddress)
                                 || (myBatchId != null && addressed["AllGeneratedShares"] is Newtonsoft.Json.Linq.JObject batchShares && !BatchCarriesShareFor(batchShares, myBatchId, session.ParticipantAddresses)))
@@ -2419,6 +2419,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                             {
                                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid leader signature" }));
+                                return;
+                            }
+
+                            // A vault or a key is named by its UID as the chain records it. The look-ups below take other
+                            // spellings of it for it, and what is recorded for a payment is filed under the UID as sent.
+                            if (!FrostSigningAuthorization.IsUidAsRecorded(request.SmartContractUID))
+                            {
+                                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "The vault's UID is not spelled as the chain records it." }));
                                 return;
                             }
 
@@ -3468,13 +3477,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            var ownerAddress = request["OwnerAddress"]?.ToString();
-                            var smartContractUID = request["SmartContractUID"]?.ToString();
-                            var encryptedBlob = request["EncryptedBlob"]?.ToString();
-                            var plaintextHash = request["PlaintextHash"]?.ToString();
+                            var ownerAddress = VerifiedXCore.Utilities.BoundedJson.TextOf(request["OwnerAddress"], FrostPeerKeyBackup.MaxIdChars);
+                            var smartContractUID = VerifiedXCore.Utilities.BoundedJson.TextOf(request["SmartContractUID"], FrostPeerKeyBackup.MaxIdChars);
+                            var encryptedBlob = VerifiedXCore.Utilities.BoundedJson.TextOf(request["EncryptedBlob"], FrostPeerKeyBackup.MaxBlobChars);
+                            var plaintextHash = VerifiedXCore.Utilities.BoundedJson.TextOf(request["PlaintextHash"], FrostPeerKeyBackup.PlaintextHashChars);
                             var version = request["Version"]?.ToObject<int>() ?? 1;
                             var timestamp = request["Timestamp"]?.ToObject<long>() ?? 0;
-                            var signature = request["Signature"]?.ToString();
+                            var signature = VerifiedXCore.Utilities.BoundedJson.TextOf(request["Signature"], FrostRequestBodyLimits.SignatureBytes);
+                            // A field sent as a list is read no further than the field may be long, and then refused as too long.
+                            var groupPublicKey = VerifiedXCore.Utilities.BoundedJson.TextOf(request["GroupPublicKey"], FrostPeerKeyBackup.MaxGroupKeyChars);
 
                             // Validate required fields
                             if (string.IsNullOrEmpty(ownerAddress) || string.IsNullOrEmpty(smartContractUID) ||
@@ -3487,7 +3498,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
                             // Each field is held to what the owner's node writes, before anything is looked up: what is
                             // stored, logged and later sent back is then no longer than a backup of the largest key, whoever sent it.
-                            if (FrostPeerKeyBackup.FieldRefusal(ownerAddress, smartContractUID, encryptedBlob, plaintextHash, request["GroupPublicKey"]?.ToString()) is { } fieldRefusal)
+                            if (FrostPeerKeyBackup.FieldRefusal(ownerAddress, smartContractUID, encryptedBlob, plaintextHash, groupPublicKey) is { } fieldRefusal)
                             {
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = fieldRefusal }));
@@ -3517,7 +3528,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // Signature must cover the blob (see FrostKeyBackupService.BuildStoreSignMessage).
                             // Checked before the contract is read below: reading a contract's snapshot runs its body.
                             var signMessage = VerifiedXCore.Bitcoin.Services.FrostKeyBackupService.BuildStoreSignMessage(
-                                ownerAddress, smartContractUID, timestamp, version, request["GroupPublicKey"]?.ToString(), plaintextHash, encryptedBlob);
+                                ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob);
                             var sigValid = SignatureService.VerifySignature(ownerAddress, signMessage, signature);
                             if (!sigValid)
                             {
@@ -3562,7 +3573,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 EncryptedBlob = encryptedBlob,
                                 PlaintextHash = plaintextHash ?? "",
                                 Version = version,
-                                GroupPublicKey = request["GroupPublicKey"]?.ToString() ?? "",
+                                GroupPublicKey = groupPublicKey ?? "",
                                 StoredTimestamp = now,
                                 // An id that names no contract on chain (nor a later key of a watched vault): counted per owner (#274, C-162).
                                 Unbound = string.IsNullOrEmpty(FrostDkgGuard.ResolveOnChainGroupPublicKey(smartContractUID)),
@@ -3626,10 +3637,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 return;
                             }
 
-                            var requesterAddress = request["RequesterAddress"]?.ToString();
-                            var peerAddress = request["PeerAddress"]?.ToString();
+                            var requesterAddress = VerifiedXCore.Utilities.BoundedJson.TextOf(request["RequesterAddress"], FrostRequestBodyLimits.NameBytes);
+                            var peerAddress = VerifiedXCore.Utilities.BoundedJson.TextOf(request["PeerAddress"], FrostRequestBodyLimits.NameBytes);
                             var timestamp = request["Timestamp"]?.ToObject<long>() ?? 0;
-                            var signature = request["Signature"]?.ToString();
+                            var signature = VerifiedXCore.Utilities.BoundedJson.TextOf(request["Signature"], FrostRequestBodyLimits.SignatureBytes);
 
                             if (string.IsNullOrEmpty(requesterAddress) || string.IsNullOrEmpty(signature))
                             {
@@ -3879,9 +3890,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 foreach (var (evidence, detail) in dead)
                 {
                     VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.DeleteRecord(evidence.Id);
-                    foreach (var spelling in new[] { withdrawalRequestHash, evidence.WithdrawalRequestHash }.Distinct(StringComparer.Ordinal))
-                        VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.ForgetDeadTransaction(scUID, spelling, evidence.BtcTxId,
-                            keepSigningRecord: requestedIsHeld, $"signed tx {evidence.BtcTxId} can never confirm ({detail})");
+                    // What is held in memory for it is under the UID it was signed with, as its record is.
+                    foreach (var uid in new[] { scUID, evidence.ScUID }.Where(u => !string.IsNullOrEmpty(u)).Distinct(StringComparer.Ordinal))
+                        foreach (var spelling in new[] { withdrawalRequestHash, evidence.WithdrawalRequestHash }.Distinct(StringComparer.Ordinal))
+                            VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.ForgetDeadTransaction(uid, spelling, evidence.BtcTxId,
+                                keepSigningRecord: requestedIsHeld, $"signed tx {evidence.BtcTxId} can never confirm ({detail})");
                     LogUtility.Log($"[FROST Dedup] Previously signed tx {evidence.BtcTxId} for {withdrawalRequestHash} was conflicted away on-chain; allowing a new transaction.", "FrostStartup.SignStart");
                 }
                 return (true, "");
@@ -3891,6 +3904,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return (false, $"Error checking previously signed transaction: {ApiErrorText.For(ex)}");
             }
         }
+
+        /// <summary>
+        /// The address the coins of a recorded transaction were held at: that of the key it was signed under, which for a
+        /// record found under another key of the vault is not the key now asked with.
+        /// </summary>
+        internal static string? DepositAddressOfRecord(string scUID, VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence evidence) =>
+            FrostSigningAuthorization.ResolveDepositAddressForContract(string.IsNullOrEmpty(evidence.ScUID) ? scUID : evidence.ScUID);
 
         /// <summary>One recorded signed transaction for the payment: refused while it can pay; Ok (with why) once proven dead.</summary>
         private static async Task<(bool Ok, string Reason, string DeadDetail)> CheckPriorSignedRecordAsync(string scUID, VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence evidence)
@@ -3906,7 +3926,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // Unknown to every Electrum server: it may have been conflicted away. Prove it below: one
                 // of its inputs must be spent by a CONFIRMED transaction.
 
-                var depositAddress = FrostSigningAuthorization.ResolveDepositAddressForContract(scUID);
+                var depositAddress = DepositAddressOfRecord(scUID, evidence);
                 if (string.IsNullOrEmpty(depositAddress))
                     return (false, "Contract deposit address could not be resolved to check the previously signed transaction", "");
 
@@ -4243,9 +4263,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             var json = Newtonsoft.Json.Linq.JObject.Parse(body);
 
             // Verify the leader signature
-            var leaderAddr = json["LeaderAddress"]?.ToString();
+            var leaderAddr = VerifiedXCore.Utilities.BoundedJson.TextOf(json["LeaderAddress"], FrostRequestBodyLimits.NameBytes);
             var timestamp = (long)(json["Timestamp"] ?? 0);
-            var leaderSig = json["LeaderSignature"]?.ToString();
+            var leaderSig = VerifiedXCore.Utilities.BoundedJson.TextOf(json["LeaderSignature"], FrostRequestBodyLimits.SignatureBytes);
 
             if (string.IsNullOrEmpty(leaderAddr) || leaderAddr != session.LeaderAddress)
             {
@@ -4287,7 +4307,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             // a participant replaying its own batch here had this validator report every dealer (to the
             // replayer) and refuse the leader's real batch, and it was dropped (fifth review, round 15).
             // Neither reports anybody.
-            var batchRecipient = json["Recipient"]?.ToString();
+            var batchRecipient = VerifiedXCore.Utilities.BoundedJson.TextOf(json["Recipient"], FrostRequestBodyLimits.NameBytes);
             if (!string.IsNullOrEmpty(batchRecipient) && batchRecipient != myAddress)
             {
                 return (StatusCodes.Status409Conflict, JsonConvert.SerializeObject(new { Success = false, Message = "This share batch is addressed to another validator." }));
@@ -4315,7 +4335,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // Only participants deal shares: any other name is neither read nor reported (each report is signed).
                 if (!session.ParticipantAddresses.Contains(senderAddr)) continue;
 
-                var senderSharesStr = kvp.Value?.ToString();
+                var senderSharesStr = VerifiedXCore.Utilities.BoundedJson.TextOf(kvp.Value, FrostDkgBlame.MaxDealerEntryLength);
                 if (string.IsNullOrEmpty(senderSharesStr))
                 {
                     if (session.ParticipantAddresses.Contains(senderAddr)) accusations[senderAddr] = FrostDkgBlame.AccusationUnopenable;
@@ -4643,11 +4663,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 // Only participants deal shares, and an entry is read only within the size a dealer's can be.
                 if (!participants.Contains(entry.Name)) continue;
-                if ((entry.Value?.ToString()?.Length ?? 0) > FrostDkgBlame.MaxDealerEntryLength) continue;
+                // An entry sent as a list is written out no further than an entry may be long.
+                var entryText = VerifiedXCore.Utilities.BoundedJson.TextOf(entry.Value, FrostDkgBlame.MaxDealerEntryLength);
+                if ((entryText?.Length ?? 0) > FrostDkgBlame.MaxDealerEntryLength) continue;
                 try
                 {
                     // Held to the shape the entry is opened with under the lock, so this read builds no more than that one does.
-                    if (VerifiedXCore.Utilities.BoundedJson.Parse(entry.Value?.ToString() ?? "", FrostRequestBodyLimits.PackageMapShape) is Newtonsoft.Json.Linq.JObject shares
+                    if (VerifiedXCore.Utilities.BoundedJson.Parse(entryText ?? "", FrostRequestBodyLimits.PackageMapShape) is Newtonsoft.Json.Linq.JObject shares
                         && shares[identifier] != null) return true;
                 }
                 catch { }

@@ -59,7 +59,29 @@ namespace VerifiedXCore.Services
         public static bool IsSet => Current.Value != null;
 
         /// <summary>The chain height an evolving contract is handed: the block before the one being judged, else this node's tip.</summary>
-        public static long TipHeight() => Current.Value?.Tip ?? Globals.LastBlock.Height;
+        public static long TipHeight()
+        {
+            var height = HeightNow();
+            _heightsHanded++;
+            _lastHeightHanded = height;
+            return height;
+        }
+
+        /// <summary>The height <see cref="TipHeight"/> would hand contract code now, without handing it.</summary>
+        public static long HeightNow() => Current.Value?.Tip ?? Globals.LastBlock.Height;
+
+        // Contract code is read synchronously on the reader's thread, so the heights handed to it are counted per thread.
+        [ThreadStatic] private static long _heightsHanded;
+        [ThreadStatic] private static long _lastHeightHanded;
+
+        /// <summary>A mark to pass to <see cref="HeightHandedSince"/>.</summary>
+        public static long HeightMark => _heightsHanded;
+
+        /// <summary>
+        /// The height contract code read on this thread since <paramref name="mark"/> was handed, or null when it was
+        /// handed none: then what the code answered does not depend on the height it was read at.
+        /// </summary>
+        public static long? HeightHandedSince(long mark) => _heightsHanded != mark ? _lastHeightHanded : null;
 
         /// <summary>
         /// The code as it is run: unchanged outside a block; in a block, with a dateProc in front that answers from
