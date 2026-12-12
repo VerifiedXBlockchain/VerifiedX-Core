@@ -2831,6 +2831,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var (nonceCommitment, nonceSecret, nonceError) = FrostNative.SignRound1Nonces(keyStore.KeyPackage);
                             if (nonceError != FrostNative.SUCCESS || string.IsNullOrEmpty(nonceCommitment))
                             {
+                                System.Security.Cryptography.CryptographicOperations.ZeroMemory(nonceSecret);
                                 ErrorLogUtility.LogError($"FROST Sign Round 1 nonce generation failed. Error: {nonceError}", "FrostStartup.SignStart");
                                 context.Response.StatusCode = StatusCodes.Status500InternalServerError;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new
@@ -2860,6 +2861,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // chain watches each holds a share of its key.
                             if (FrostSigningAuthorization.SignerListRefusal(request.SignerAddresses, request.SmartContractUID, storedOrder) is { } signersRefused)
                             {
+                                System.Security.Cryptography.CryptographicOperations.ZeroMemory(nonceSecret); // no session will hold it
                                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = signersRefused }));
                                 return;
@@ -2926,7 +2928,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                                         FrostSigningAuthorization.SigningScope(request.SmartContractUID, request.BtcTxId), request.LeaderAddress, request.BtcTxId);
                                 if (beginBlocked)
                                 {
-                                    FrostSessionStorage.SigningSessions.TryRemove(request.SessionId, out _);
+                                    FrostSessionStorage.DropSigningSession(request.SessionId);
                                     LogUtility.Log($"[FROST Dedup] BLOCKED signing start (at record) for withdrawal {request.WithdrawalRequestHash} input {request.InputIndex}: {beginReason}",
                                         "FrostStartup.SignStart");
                                     context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -3244,7 +3246,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
                             // Consume the secret nonce atomically: it is wiped here and can never be used again,
                             // even if share generation below fails (fail closed; the coordinator starts a new session).
-                            if (!session.TryConsumeNonceSecret(out var nonceSecretOnce) || string.IsNullOrEmpty(nonceSecretOnce))
+                            if (!session.TryConsumeNonceSecret(out var nonceSecretOnce) || nonceSecretOnce == null)
                             {
                                 context.Response.StatusCode = StatusCodes.Status409Conflict;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Nonce already consumed for this session; refusing to sign again" }));
@@ -3441,7 +3443,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             var myAddr = session.HolderAddress ?? Globals.ValidatorAddress ?? ""; // the holder the session was started as
                             var shareGenerated = session.Round2Shares.ContainsKey(myAddr);
 
-                            FrostSessionStorage.SigningSessions.TryRemove(request.SessionId, out _);
+                            FrostSessionStorage.DropSigningSession(request.SessionId);
 
                             if (!shareGenerated && !string.IsNullOrEmpty(session.WithdrawalRequestHash))
                             {

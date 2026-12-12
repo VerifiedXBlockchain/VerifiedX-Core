@@ -267,6 +267,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (account == null)
                     return (false, $"Validator account not found in this wallet: {address}");
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction):
+                // the vote is cast at a later pass.
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(address);
+                if (waits != null)
+                    return (false, waits);
+
                 var voteTx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -274,7 +280,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = address,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(address),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
                     Data = BuildVoteData(cancellation, approve, signedBtcTxId, reason)
                 };
@@ -290,10 +296,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!valid)
                     return (false, $"Vote refused: {verifyReason}");
 
-                await TransactionData.AddTxToWallet(voteTx, true);
-                await AccountData.UpdateLocalBalance(address, voteTx.Fee + voteTx.Amount);
-                await TransactionData.AddToPool(voteTx);
-                await P2PClient.SendTXMempool(voteTx);
+                if (await TransactionData.SubmitOwnTransaction(voteTx, address, voteTx.Fee + voteTx.Amount) is { } notSent)
+                    return (false, notSent);
 
                 LogUtility.Log($"[VBTC V2] Cancellation vote broadcast: {(approve ? "APPROVE" : "REJECT")} {cancellation.CancellationUID} (withdrawal {cancellation.WithdrawalRequestHash} on {cancellation.SmartContractUID}) - {reason}. Tx: {voteTx.Hash}",
                     "VBTCCancellationVoteService.CastVote()");

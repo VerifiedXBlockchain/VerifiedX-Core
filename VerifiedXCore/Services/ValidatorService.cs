@@ -411,7 +411,12 @@ namespace VerifiedXCore.Services
                             registerTx.TransactionRating = rating;
                         }
 
-                        await TransactionData.AddToPool(registerTx);
+                        if (!await TransactionData.AddToPool(registerTx, oneWaitingPerSender: true))
+                        {
+                            LogUtility.Log($"vBTC V2 registration not put in this node's pool (another transaction of {validator.Address} may be waiting); the heartbeat loop announces the validator later.",
+                                "ValidatorService.SendVBTCV2RegistrationTx()");
+                            return;
+                        }
                         await P2PClient.SendTXMempool(registerTx);
 
                         LogUtility.Log($"vBTC V2 validator registration transaction created and broadcast for {validator.Address}: {registerTx.Hash}",
@@ -559,7 +564,12 @@ namespace VerifiedXCore.Services
                             reactivationTx.TransactionRating = rating;
                         }
 
-                        await TransactionData.AddToPool(reactivationTx);
+                        if (!await TransactionData.AddToPool(reactivationTx, oneWaitingPerSender: true))
+                        {
+                            LogUtility.Log($"vBTC V2 reactivation not put in this node's pool (another transaction of {validator.Address} may be waiting); the heartbeat loop announces the validator later.",
+                                "ValidatorService.SendVBTCV2ReactivationTx()");
+                            return;
+                        }
                         await P2PClient.SendTXMempool(reactivationTx);
 
                         LogUtility.Log($"vBTC V2 validator reactivation TX sent for {validator.Address}: {reactivationTx.Hash}",
@@ -1123,6 +1133,10 @@ namespace VerifiedXCore.Services
                 if (TransactionData.GetPool().Find(x => x.FromAddress == address).Any(x =>
                         x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT))
                     return (false, $"A registration or heartbeat of {address} is still waiting to be mined; mined after the exit it would undo it. Send the exit once it is mined.");
+                // Once nonces are enforced an address has one transaction waiting at a time: an exit built beside another
+                // (a caster's bridge transaction, say) took its nonce, and block building kept only one of the two.
+                if (AccountStateTrei.NonceForOwnTransaction(address).Waits != null)
+                    return (false, $"Another transaction of {address} is still waiting to be mined; the exit takes the next nonce, so send it once that one is mined.");
                 var from = StateData.GetSpecificAccountStateTrei(address);
                 if (from == null) return (false, $"{address} has no account in chain state.");
                 var privateKey = AccountData.GetPrivateKey(account);
@@ -1153,9 +1167,10 @@ namespace VerifiedXCore.Services
                 if (exitTx.TransactionRating == null)
                     exitTx.TransactionRating = await TransactionRatingService.GetTransactionRating(exitTx);
 
-                // The mempool holds one exit per validator: a second one is not added, and is not sent to peers either.
-                if (!await TransactionData.AddToPool(exitTx))
-                    return (false, $"The exit of {address} was not added to this node's mempool: one is probably waiting to be mined already.");
+                // The mempool holds one exit per validator, and once nonces are enforced one transaction of an address at a
+                // time: a second is not added, and is not sent to peers either.
+                if (!await TransactionData.AddToPool(exitTx, oneWaitingPerSender: true))
+                    return (false, $"The exit of {address} was not added to this node's mempool: an exit or another of its transactions is probably waiting to be mined; send it again once that one is mined.");
                 // From here this node does not announce the validator again (see Globals.ValidatorExitSent). Set once
                 // the exit is in the pool: set before, a failure there left the node silent and not exited.
                 if (address == Globals.ValidatorAddress) Globals.ValidatorExitSent = true;

@@ -228,6 +228,14 @@ namespace VerifiedXCore.Services
                     }
                 }
 
+                // Once nonces are enforced the validator has one transaction waiting at a time (a caster's bridge transaction,
+                // say): the heartbeat goes at a later check, once that one is mined, not beside it at the same nonce.
+                if (AccountStateTrei.NonceForOwnTransaction(Globals.ValidatorAddress).Waits is { } waits)
+                {
+                    LogUtility.Log($"Skipping heartbeat TX for now - {waits}", "VBTCValidatorHeartbeatService.SendHeartbeatTransaction()");
+                    return true;
+                }
+
                 var validator = AccountData.GetSingleAccount(Globals.ValidatorAddress);
                 if (validator == null) return false;
 
@@ -289,7 +297,11 @@ namespace VerifiedXCore.Services
                         heartbeatTx.TransactionRating = rating;
                     }
 
-                    await TransactionData.AddToPool(heartbeatTx);
+                    if (!await TransactionData.AddToPool(heartbeatTx, oneWaitingPerSender: true))
+                    {
+                        LogUtility.Log($"Heartbeat TX not put in this node's pool; it is sent at a later check.", "VBTCValidatorHeartbeatService.SendHeartbeatTransaction()");
+                        return false;
+                    }
                     await P2PClient.SendTXMempool(heartbeatTx);
 
                     LogUtility.Log($"vBTC V2 heartbeat TX broadcast: {heartbeatTx.Hash} (IP: {ipAddress})",

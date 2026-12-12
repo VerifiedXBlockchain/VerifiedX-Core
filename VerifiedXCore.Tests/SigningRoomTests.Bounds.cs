@@ -108,7 +108,7 @@ namespace VerifiedXCore.Tests
             {
                 var session = new SigningSession
                 {
-                    SessionId = $"late-{n}", LeaderAddress = $"xLate{n % 4}", SmartContractUID = "late-vault", MessageHash = "h", NonceSecret = "n",
+                    SessionId = $"late-{n}", LeaderAddress = $"xLate{n % 4}", SmartContractUID = "late-vault", MessageHash = "h", NonceSecret = new byte[] { (byte)'n', 0 },
                     StartTimestamp = Now - 50, LeaderStartTimestamp = Now - 50, SignerAddresses = Enumerable.Repeat(name, BoundedJson.KeyHolderItems).ToList(),
                 };
                 Assert.True(session.TryConsumeNonceSecret(out _));
@@ -191,7 +191,7 @@ namespace VerifiedXCore.Tests
             {
                 var session = new SigningSession
                 {
-                    SessionId = $"{leader}-{n}", LeaderAddress = leader, SmartContractUID = "budget-vault", MessageHash = "h", NonceSecret = "n",
+                    SessionId = $"{leader}-{n}", LeaderAddress = leader, SmartContractUID = "budget-vault", MessageHash = "h", NonceSecret = new byte[] { (byte)'n', 0 },
                     StartTimestamp = Now - 100 + n, LeaderStartTimestamp = Now - 100 + n,
                     SignerAddresses = Enumerable.Repeat(name, signers).ToList(), // one text, counted once for every entry that names it
                 };
