@@ -366,12 +366,16 @@ namespace VerifiedXCore.Tests
         /// held, so the request is not mined again, and once Bitcoin shows the payment nothing is booked either: the requester
         /// cannot cover it. When the requester holds what it asked for again but can no longer pay the request's fee, the
         /// carry gathers the holders' word, sends a booking, and keeps the request until it stands; the booking is mined from
-        /// the mempool, where it is rated.
+        /// the mempool, where it is rated. The same below and from CanonicalReadsHeight: the payments it offers to book are
+        /// judged on the request's text as the booking carries it.
         /// </summary>
-        [Fact]
-        public async Task TheCarry_BooksThePaymentOfARequestItCannotPutBack_WithTheHoldersWord()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheCarry_BooksThePaymentOfARequestItCannotPutBack_WithTheHoldersWord(bool canonicalReads)
         {
             var prior = Globals.OrphanedPaymentBookingHeight;
+            var priorReads = Globals.CanonicalReadsHeight;
             var priorAtHeight = VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.AtNetworkHeight;
             var priorBroadcast = VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Broadcast;
             var priorSignedFor = VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.SignedFor;
@@ -383,6 +387,7 @@ namespace VerifiedXCore.Tests
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Broadcast = tx => { sent.Add(tx); return Task.CompletedTask; };
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.SignedFor = _ => true;          // this validator gave a share for it
                 Globals.OrphanedPaymentBookingHeight = 1;
+                Globals.CanonicalReadsHeight = canonicalReads ? 1 : long.MaxValue;
 
                 var vault = await StoredChainWithAVaultTheValidatorsHold();
                 var slot = await Snapshot();
@@ -461,6 +466,7 @@ namespace VerifiedXCore.Tests
                 Globals.NetworkValidators.TryRemove(Signers[3].Address, out _);
                 Globals.ValidatorAddress = priorValidator;
                 Globals.OrphanedPaymentBookingHeight = prior;
+                Globals.CanonicalReadsHeight = priorReads;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.AtNetworkHeight = priorAtHeight;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.Broadcast = priorBroadcast;
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.SignedFor = priorSignedFor;
