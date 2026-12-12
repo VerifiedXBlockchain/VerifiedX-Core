@@ -38,6 +38,16 @@ namespace VerifiedXCore.Bitcoin.Models
         public Dictionary<string, string>? ValidatorSignatures { get; set; }
         public int RequiredSignatures { get; set; }
         public long MintNonce { get; set; }
+        /// <summary>The Base contract this node mints the lock on (set when the lock is made, or its mint first run here; empty on older records).</summary>
+        public string? MintContract { get; set; }
+        /// <summary>The Base account nonce this node's latest send of the lock's mint was given (null: never sent from here).</summary>
+        public long? MintTxNonce { get; set; }
+        /// <summary>How many times this node's recheck has taken the lock's mint up again without the holder asking.</summary>
+        public int AutoRetries { get; set; }
+        /// <summary>When the recheck next looks at the lock's mint (unix seconds); null when no look is planned.</summary>
+        public long? NextAutoRetryAtUtc { get; set; }
+        /// <summary>True once the recheck has used its last retry: the lock waits for the holder's retry, and an alarm was logged.</summary>
+        public bool AutoRetryGaveUp { get; set; }
         public string? BtcExitDestination { get; set; }
         public string? BtcExitTxHash { get; set; }
         public decimal? BtcExitAmountSent { get; set; }
@@ -166,6 +176,24 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             catch
             {
+                return false;
+            }
+        }
+
+        /// <summary>Applies <paramref name="change"/> to the stored lock and writes it back. False when the lock is not stored or the write failed.</summary>
+        public static bool Change(string lockId, Action<BridgeLockRecord> change)
+        {
+            try
+            {
+                var col = GetCollection();
+                var record = col.FindOne(x => x.LockId == lockId);
+                if (record == null) return false;
+                change(record);
+                return col.Update(record);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not update bridge lock {lockId}: {ex.Message}", "BridgeLockRecord.Change");
                 return false;
             }
         }
