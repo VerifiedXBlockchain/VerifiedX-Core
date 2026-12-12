@@ -2133,8 +2133,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No session of this leader" }));
                             return;
                         }
+                        // Signed by the leader, or by the coordinator a web wallet's owner delegated the ceremony to (the session's
+                        // content signer): that coordinator gives up its failed attempts as a leader does.
+                        var abortMessage = FrostDKGAbortRequest.Message(request.SessionId, request.LeaderAddress, request.Timestamp);
                         if (Math.Abs(TimeUtil.GetTime() - request.Timestamp) > FrostSessionStorage.DKG_START_MAX_AGE_SECONDS
-                            || !SignatureService.VerifySignature(request.LeaderAddress, FrostDKGAbortRequest.Message(request.SessionId, request.LeaderAddress, request.Timestamp), request.LeaderSignature))
+                            || !(SignatureService.VerifySignature(request.LeaderAddress, abortMessage, request.LeaderSignature)
+                                 || (!string.IsNullOrEmpty(session.ContentSigner) && session.ContentSigner != request.LeaderAddress
+                                     && SignatureService.VerifySignature(session.ContentSigner, abortMessage, request.LeaderSignature))))
                         {
                             context.Response.StatusCode = StatusCodes.Status403Forbidden;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid or old leader signature" }));

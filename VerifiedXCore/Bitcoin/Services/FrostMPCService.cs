@@ -263,12 +263,22 @@ namespace VerifiedXCore.Bitcoin.Services
         public const int MaxDkgAttempts = 64;
 
         /// <summary>
-        /// Attempts of a web wallet's ceremony: each is a session its owner signed beforehand, and the coordinator cannot give
-        /// up its failed ones on the participants (only a leader's own key signs that), so each holds its place there for two
-        /// minutes, and a leader's places are bounded by this (FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER). A ceremony
-        /// led by a key on this node gives up each failed attempt and runs up to <see cref="MaxDkgAttempts"/>.
+        /// Attempts of a web wallet's ceremony signed by its owner alone (below the signed-start height): this node holds no
+        /// key that may give its failed attempts up on the participants, so each holds its place there for two minutes, and a
+        /// leader has <see cref="Bitcoin.FROST.Models.FrostSessionStorage.MAX_DKG_SESSIONS_PER_LEADER"/> places.
         /// </summary>
         public const int MaxPreSignedDkgAttempts = 6;
+
+        /// <summary>
+        /// Attempts of a web wallet's ceremony whose owner delegated it to a coordinator key on this node (from the signed-start
+        /// height): that key gives each failed attempt up on the participants, as a leader's own key does, so the attempts are
+        /// bounded by what the owner signs beforehand (three signatures each), not by the room. Six validators taking turns
+        /// spent all six attempts there was.
+        /// </summary>
+        public const int MaxDelegatedDkgAttempts = 32;
+
+        /// <summary>The attempts a web wallet's owner signs beforehand: more when this node holds a coordinator key to give the failed ones up.</summary>
+        public static int PreSignedAttemptsFor(bool delegated) => delegated ? MaxDelegatedDkgAttempts : MaxPreSignedDkgAttempts;
 
         /// <summary>
         /// Participants that failed a key ceremony coordinated by this node, until when, and why. A later ceremony leaves
@@ -315,7 +325,9 @@ namespace VerifiedXCore.Bitcoin.Services
             var run = new FrostDkgRun();
             if (!FrostLibraryGate.Ready) { run.Error = FrostLibraryGate.Unavailable; return run; }
             var leaderAddress = ownerAddress;
-            var attempts = preSignedAuths is { Count: > 0 } ? Math.Min(MaxPreSignedDkgAttempts, preSignedAuths.Count) : MaxDkgAttempts;
+            var attempts = preSignedAuths is { Count: > 0 }
+                ? Math.Min(PreSignedAttemptsFor(preSignedAuths.All(a => a.Coordinator != null)), preSignedAuths.Count)
+                : MaxDkgAttempts;
             var participants = validators.GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First()).ToList();
             progressCallback?.Invoke(0, 5);
 
@@ -585,11 +597,15 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         private static async Task AbortDkgAttempt(string sessionId, string leaderAddress, IEnumerable<VBTCValidator> validators, PreSignedLeaderAuth? preSignedAuth)
         {
-            if (preSignedAuth != null) return;
+            // A web wallet's attempt is given up by the coordinator key its owner delegated it to; one signed by its owner alone
+            // is left to give its places back on its own.
+            if (preSignedAuth != null && preSignedAuth.Coordinator == null) return;
             try
             {
                 var timestamp = TimeUtil.GetTime();
-                var signature = VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, FrostDKGAbortRequest.Message(sessionId, leaderAddress, timestamp));
+                var message = FrostDKGAbortRequest.Message(sessionId, leaderAddress, timestamp);
+                var signature = preSignedAuth?.Coordinator != null ? preSignedAuth.Coordinator.Sign(message)
+                    : VerifiedXCore.Services.SignatureService.AddressSignature(leaderAddress, message);
                 if (string.IsNullOrEmpty(signature) || signature == "F") return;
                 var request = new FrostDKGAbortRequest { SessionId = sessionId, LeaderAddress = leaderAddress, Timestamp = timestamp, LeaderSignature = signature };
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -999,9 +1015,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The verdicts on a ceremony's share reports. A report settled by the share drops the side the share shows at
         /// fault, and that fault is proven (remembered across ceremonies). One the dealer gave no key for, after being
-        /// asked again, is not settled: neither side is shown at fault, so both sit out this attempt and neither is
-        /// remembered. One lost request used to settle a report against an honest dealer; and a false report now costs its
-        /// maker the same as it costs the dealer.
+        /// asked again, is not settled: the dealer sits out this attempt and is not remembered (one lost request used to
+        /// remember an honest dealer for six hours), and the reporter stays.
         /// </summary>
         internal static void ApplyDisputeVerdicts(IEnumerable<(string Accuser, string Accused, bool Good, bool Settled)> verdicts, Dictionary<string, string> failed, HashSet<string>? proven)
         {
@@ -1009,8 +1024,9 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (!settled)
                 {
+                    // Only the dealer that gave no key sits out the attempt (not remembered): a dealer sending bad shares to
+                    // many honest recipients and withholding every key would otherwise take each of them out with it.
                     failed.TryAdd(accused, $"did not reveal its share for the report by {accuser} (not settled)");
-                    failed.TryAdd(accuser, $"reported {accused}'s share, which was not revealed (not settled)");
                     continue;
                 }
                 var shown = good ? accuser : accused;

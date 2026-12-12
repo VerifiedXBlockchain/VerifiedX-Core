@@ -545,25 +545,61 @@ namespace VerifiedXCore.Tests
             Assert.Equal(156, run.Result!.ParticipantAddresses.Count);
         }
 
-        /// <summary>A report the dealer gave no key for is not settled: both sides sit out the attempt, neither is remembered.</summary>
+        /// <summary>
+        /// A report the dealer gave no key for is not settled: the dealer sits out the attempt, unremembered, and the reporter
+        /// stays (a dealer sending bad shares to many honest recipients and withholding every key would otherwise take them
+        /// all out with it). A settled report proves the side the share shows.
+        /// </summary>
         [Fact]
-        public void AnUnsettledShareReport_DropsBothSides_AndProvesNeither_ASettledOneProvesTheSideTheShareShows()
+        public void AnUnsettledShareReport_DropsOnlyTheDealer_AndProvesNothing_ASettledOneProvesTheSideTheShareShows()
         {
             var failed = new Dictionary<string, string>(StringComparer.Ordinal);
             var proven = new HashSet<string>(StringComparer.Ordinal);
             FrostMPCService.ApplyDisputeVerdicts(new[]
             {
                 ("RAccuser1", "RDealer1", false, false), // the reveal never came: not settled
+                ("RAccuser1b", "RDealer1", false, false), // the same dealer withholding from another honest recipient
                 ("RAccuser2", "RDealer2", true, true),   // the share opened and matched: the report was false
                 ("RAccuser3", "RDealer3", false, true),  // the share did not open: the dealer's fault
             }, failed, proven);
-            Assert.Contains("RAccuser1", failed.Keys);
             Assert.Contains("RDealer1", failed.Keys);
-            Assert.DoesNotContain("RAccuser1", proven);
+            Assert.DoesNotContain("RAccuser1", failed.Keys);
+            Assert.DoesNotContain("RAccuser1b", failed.Keys);
             Assert.DoesNotContain("RDealer1", proven);
             Assert.Equal(new[] { "RAccuser2", "RDealer3" }, proven.OrderBy(a => a, StringComparer.Ordinal));
             Assert.DoesNotContain("RDealer2", failed.Keys);
             Assert.DoesNotContain("RAccuser3", failed.Keys);
+        }
+
+        /// <summary>
+        /// A web wallet's ceremony delegated to a coordinator key on this node signs up to MaxDelegatedDkgAttempts beforehand
+        /// (its failed attempts are given up by that key): seven validators refusing in turn do not stop it. One signed by its
+        /// owner alone keeps MaxPreSignedDkgAttempts, as its attempts hold their places.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AWebWalletsDelegatedCeremony_OutlastsValidatorsRefusingInTurn(bool delegated)
+        {
+            var validators = Validators(162);
+            var inTurn = validators.Take(7).Select(v => v.ValidatorAddress).ToList();
+            FrostMPCService.AttemptRunnerForTests = (uid, session, participants, auth) =>
+            {
+                var attempt = new FrostMPCService.DkgAttempt();
+                var listed = participants.Select(p => p.ValidatorAddress).ToHashSet();
+                var refuser = inTurn.FirstOrDefault(listed.Contains);
+                if (refuser != null) { attempt.Failed[refuser] = "refused the DKG start (HTTP 429)"; attempt.Busy.Add(refuser); attempt.Error = "refused"; }
+                else attempt.Result = ResultFor(uid, participants);
+                return Task.FromResult(attempt);
+            };
+            var coordinator = delegated ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(Guid.NewGuid().ToString()) : null;
+            var auths = Enumerable.Range(0, FrostMPCService.PreSignedAttemptsFor(delegated))
+                .Select(i => new PreSignedLeaderAuth { SessionId = Guid.NewGuid().ToString(), StartSignature = "s" + i, StartTimestamp = 1, Coordinator = coordinator }).ToList();
+            var run = await FrostMPCService.CoordinateDKGCeremony("c", "ROwner", validators, 51, preSignedAuths: auths,
+                participantShortfall: n => n >= 146 ? null : $"Only {n} validator(s) are reachable");
+            if (delegated) Assert.NotNull(run.Result);
+            else Assert.Null(run.Result);
+            Assert.Equal(delegated ? 8 : FrostMPCService.MaxPreSignedDkgAttempts, run.Attempts);
         }
 
         [Fact]
