@@ -62,6 +62,12 @@ namespace VerifiedXCore.Tests
             Assert.Null(Recover(null));
         }
 
+        /// <summary>A new validator's seat signature on V6 (AcceptSeat, domain version "6") is the digest ethers builds.</summary>
+        [Fact]
+        public void TheSeatDigest_MatchesEthers() =>
+            Assert.Equal(Hex("0x1f70cb1f6de191060b1dcd7cedf1ab4ef2697c19fccdfb5223563d0672882029"),
+                VbtcbTypedData.AcceptSeatDigest("0x00000000000000000000000000000000000000a1", 7_603_200, 5, 8453, Proxy));
+
         [Fact]
         public void TheValidatorSetDigests_MatchEthers()
         {
