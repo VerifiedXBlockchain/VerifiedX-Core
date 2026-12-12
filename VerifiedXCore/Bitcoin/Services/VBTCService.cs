@@ -375,8 +375,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The owner's spendable vBTC on a vault whose Bitcoin is attested: the attested coins plus the owner ledger
         /// (docs/PLAN-vBTC-Bitcoin-Attestation.md, 4.2). Read from state only; the same on every node.
         /// </summary>
+        /// <remarks>From Globals.VaultFeesBookedHeight less the fees the vault's sweeps will pay (BtcWithdrawals.SweepFeesAhead):
+        /// they fall on the owner's figure, so the owner cannot spend them first.</remarks>
         public static decimal AttestedOwnerSpendable(SmartContractStateTrei scState, string ownerAddress, long currentHeight) =>
-            Attestation.BtcAttestBalance.DepositBtc(scState.SmartContractUID) + GetOwnerLedgerBalance(scState, ownerAddress, currentHeight);
+            Attestation.BtcAttestBalance.DepositBtc(scState.SmartContractUID) + GetOwnerLedgerBalance(scState, ownerAddress, currentHeight)
+            - (currentHeight >= Globals.VaultFeesBookedHeight ? Attestation.BtcWithdrawals.SweepFeesAhead(scState.SmartContractUID) / Attestation.BtcAttestBalance.SatsPerBtc : 0M);
 
         /// <summary>
         /// The sum of the ledger positions below zero held by addresses other than <paramref name="ownerAddress"/> (a former
