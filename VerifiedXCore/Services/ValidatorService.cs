@@ -1153,7 +1153,9 @@ namespace VerifiedXCore.Services
                 if (exitTx.TransactionRating == null)
                     exitTx.TransactionRating = await TransactionRatingService.GetTransactionRating(exitTx);
 
-                await TransactionData.AddToPool(exitTx);
+                // The mempool holds one exit per validator: a second one is not added, and is not sent to peers either.
+                if (!await TransactionData.AddToPool(exitTx))
+                    return (false, $"The exit of {address} was not added to this node's mempool: one is probably waiting to be mined already.");
                 // From here this node does not announce the validator again (see Globals.ValidatorExitSent). Set once
                 // the exit is in the pool: set before, a failure there left the node silent and not exited.
                 if (address == Globals.ValidatorAddress) Globals.ValidatorExitSent = true;
