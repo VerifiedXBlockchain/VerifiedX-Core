@@ -100,6 +100,10 @@ namespace VerifiedXCore.Services
                         RequestTimeout, NodeHttp.MaxBlockAnswerBytes).ConfigureAwait(false);
                     if (string.IsNullOrEmpty(responseBody) || responseBody == "0")
                         continue; // not ready yet, refused or too large: retry
+                    // Judged as text before any of it is built, as the winner's own answer is: a caster passes on a
+                    // block the winner served, so its answer holds no more than that one may.
+                    if (ProofUtility.ServedBlockRefusal(responseBody) != null)
+                        return null;
 
                     var block = JsonConvert.DeserializeObject<Block>(responseBody);
                     // Served on to other casters from the round before it is staged: only the fields its height reads.
@@ -121,7 +125,7 @@ namespace VerifiedXCore.Services
             try
             {
                 var responseBody = await NodeHttp.GetForShortReplyAsync(baseUri + $"GetBlock/{blockHeight}", cancel, RequestTimeout, NodeHttp.MaxBlockAnswerBytes).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(responseBody) || responseBody == "0")
+                if (string.IsNullOrEmpty(responseBody) || responseBody == "0" || ProofUtility.ServedBlockRefusal(responseBody) != null)
                     return null;
                 var block = JsonConvert.DeserializeObject<Block>(responseBody);
                 BlockStaging.TrimCertificate(block);

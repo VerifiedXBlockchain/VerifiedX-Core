@@ -257,7 +257,22 @@ namespace VerifiedXCore.Services
             return null;
         }
 
+        /// <summary>
+        /// Judges a transaction. A fault of this node met while judging it (a NodeStateFaultException: its store could not be
+        /// read) is no verdict, whatever a catch on the way answered: it is thrown, so a block carrying the transaction is
+        /// not judged now and is asked again (never noted as refused for its contents, never held against its producer),
+        /// and a transaction offered alone is not taken now (never refused, so no peer is penalised for it).
+        /// </summary>
         public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
+        {
+            using var faults = NodeStateFaultException.Watching();
+            var verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator);
+            if (faults.Seen is { } fault)
+                throw new NodeStateFaultException($"Transaction {txRequest?.Hash} could not be judged on this node: {fault.Message}", fault);
+            return verdict;
+        }
+
+        private static async Task<(bool, string)> JudgeTX(Transaction txRequest, bool blockDownloads, bool blockVerify, bool twSkipVerify, Dictionary<string, long> processedNonces, bool skipPrivatePlonkProofVerification, long? blockHeight, long? blockTimestamp, string? blockValidator)
         {
             // The signatures in it are judged at its block's height (SignatureSpelling).
             using var spelling = blockHeight is { } judged ? SignatureSpelling.Judging(judged) : null;
@@ -715,6 +730,11 @@ namespace VerifiedXCore.Services
                 var watchedUidError = LedgerIntegrityRules.CreatedUidWasNeverWatched(txRequest);
                 if (watchedUidError != null)
                     return (txResult, watchedUidError);
+
+                // Nor under a vault UID made for another address.
+                var anothersVaultUidError = LedgerIntegrityRules.CreatedUidIsNotAnothersVault(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));
+                if (anothersVaultUidError != null)
+                    return (txResult, anothersVaultUidError);
 
                 // Nor under the UID of a contract burned from the path-audit rules.
                 var burnedUidError = LedgerIntegrityRules.CreatedUidWasNeverBurned(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));

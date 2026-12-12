@@ -11,6 +11,7 @@ using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Services;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -440,7 +441,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { 162, 159 }, seen.Select(s => s.Count));
             Assert.Equal(ceremonyId, seen[0].Uid);                                  // an untroubled ceremony keeps its id
             Assert.NotEqual(ceremonyId, run.ContractUID);                           // a rerun is attested under its own UID
-            Assert.Matches(new Regex("^[0-9a-f]{32}:[0-9]+$"), run.ContractUID!);    // NEW-10 contract UID format
+            Assert.Matches(LedgerIntegrityRules.CreationUidFormat, run.ContractUID!); // NEW-10 contract UID format
+            Assert.True(FrostDkgAttestation.UidBoundTo(run.ContractUID, "ROwner"));  // made for the vault's owner
             Assert.Equal(saboteurs.OrderBy(a => a), run.Excluded.Keys.OrderBy(a => a));
             Assert.DoesNotContain(run.Result!.ParticipantAddresses, saboteurs.Contains);
         }

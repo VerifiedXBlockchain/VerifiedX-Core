@@ -18,7 +18,8 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A caster catching up to its pool goes to the height a majority of the casters that answered have reached, and stops
     /// when its source has no block for a height. One caster answering the largest height there is, and nothing for any
-    /// block, no longer holds it in the catch-up loop.
+    /// block, no longer holds it in the catch-up loop. A source's answer for a block is judged as text before a block is
+    /// built from it.
     /// </summary>
     [Collection("DbContextSequential")]
     public class CasterHeightSyncBoundsTests : IDisposable
@@ -42,6 +43,8 @@ namespace VerifiedXCore.Tests
         {
             private readonly Dictionary<string, long> _heights;
             public readonly ConcurrentBag<string> BlockAsks = new();
+            /// <summary>What the casters answer a block request with, in place of "0".</summary>
+            public string? Block;
             public Pool(Dictionary<string, long> heights) => _heights = heights;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
             {
@@ -49,7 +52,7 @@ namespace VerifiedXCore.Tests
                 var path = request.RequestUri.AbsolutePath;
                 string body;
                 if (path.EndsWith("/GetBlockHeight")) body = _heights[host].ToString();
-                else { BlockAsks.Add($"{host}{path}"); body = "0"; }
+                else { BlockAsks.Add($"{host}{path}"); body = path.Contains("/GetBlock/") && Block != null ? Block : "0"; }
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "text/plain") });
             }
         }
@@ -85,6 +88,35 @@ namespace VerifiedXCore.Tests
             Assert.Single(pool.BlockAsks);
             Assert.DoesNotContain("10.0.0.1", pool.BlockAsks.Single());
             Assert.EndsWith($"/GetBlock/{Tip + 1}", pool.BlockAsks.Single());
+        }
+
+        [Fact]
+        public async Task ASourceAnsweringWithMoreObjectsThanABlockHolds_EndsTheCatchUp_AndNoBlockIsBuilt()
+        {
+            var pool = Casters(new() { ["10.0.0.1"] = Tip + 1, ["10.0.0.2"] = Tip + 1, ["10.0.0.3"] = Tip + 1 });
+            // Three bytes an entry: about a megabyte of answer, a tenth of what is read of one.
+            pool.Block = "{\"Height\":" + (Tip + 1) + ",\"Hash\":\"h\",\"Transactions\":[],\"MembershipRun\":["
+                + string.Join(",", Enumerable.Repeat("{}", PeerReplyLimits.MaxBlockContainers + 20)) + "]}";
+            Assert.True(pool.Block.Length < NodeHttp.MaxBlockAnswerBytes / 5);
+
+            await BlockcasterNode.SyncHeightWithPeersAsync();
+
+            // A block that is built is checked against the other casters' hash for the height; this one never is.
+            Assert.EndsWith($"/GetBlock/{Tip + 1}", pool.BlockAsks.Single());
+            Assert.Equal(Tip, Globals.LastBlock.Height);
+        }
+
+        [Fact]
+        public async Task ASourceAnsweringWithABlock_HasItBuiltAndChecked()
+        {
+            var pool = Casters(new() { ["10.0.0.1"] = Tip + 1, ["10.0.0.2"] = Tip + 1, ["10.0.0.3"] = Tip + 1 });
+            // As many entries as a block of any height can hold objects, in a list no rule of a new block bounds here.
+            pool.Block = "{\"Height\":" + (Tip + 1) + ",\"Hash\":\"h\",\"Transactions\":[],\"ConsensusCertificate\":{\"Attestations\":["
+                + string.Join(",", Enumerable.Repeat("{}", PeerReplyLimits.MaxBlockContainers - 4)) + "]}}";
+
+            await BlockcasterNode.SyncHeightWithPeersAsync();
+
+            Assert.Contains(pool.BlockAsks, ask => ask.EndsWith($"/GetBlockHash/{Tip + 1}"));
         }
 
         [Fact]
