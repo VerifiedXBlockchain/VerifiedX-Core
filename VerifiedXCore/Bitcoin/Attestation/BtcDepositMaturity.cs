@@ -25,9 +25,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The depth a block's credits need, by what the block credited to vaults in all: the usual depth up to 10 BTC, then
         /// 12 blocks up to 100 BTC, 36 up to 1,000 BTC and 144 above. Ordinary deposits never wait longer than they do today.
         /// </summary>
+        /// <summary>What a block may credit and still need only the usual depth: an ordinary deposit's reorg risk.</summary>
+        public const long UsualTierSats = 10 * SatsPerBtc;
+
         public static int ForCredit(long sats) =>
             Math.Max(BtcAttestRules.Depth,
-                sats <= 10 * SatsPerBtc ? BtcAttestRules.Depth
+                sats <= UsualTierSats ? BtcAttestRules.Depth
                 : sats <= 100 * SatsPerBtc ? 12
                 : sats <= 1_000 * SatsPerBtc ? 36
                 : MostRequired);
