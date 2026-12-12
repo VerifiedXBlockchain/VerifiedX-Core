@@ -3557,7 +3557,8 @@ namespace VerifiedXCore.Bitcoin.Services
             string baseBurner,
             long amountSats,
             string reason,
-            IReadOnlyList<CasterConsensusVote>? casterConsensusVotes)
+            IReadOnlyList<CasterConsensusVote>? casterConsensusVotes,
+            string? destination = null)
         {
             try
             {
@@ -3565,15 +3566,27 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (account == null)
                     return (false, $"Account not found: {ownerAddress}");
 
-                var txData = JsonConvert.SerializeObject(new
-                {
-                    Function = "VBTCBridgeBurnRefund()",
-                    BaseBurnTxHash = baseBurnTxHash,
-                    BaseBurner = (baseBurner ?? "").Trim().ToLowerInvariant(),
-                    AmountSats = amountSats,
-                    Reason = reason,
-                    CasterConsensusVotes = casterConsensusVotes
-                });
+                // A refund for a destination no exit can pay names that destination (Globals.BridgeUnpayableBurnRefundHeight).
+                var txData = destination == null
+                    ? JsonConvert.SerializeObject(new
+                    {
+                        Function = "VBTCBridgeBurnRefund()",
+                        BaseBurnTxHash = baseBurnTxHash,
+                        BaseBurner = (baseBurner ?? "").Trim().ToLowerInvariant(),
+                        AmountSats = amountSats,
+                        Reason = reason,
+                        CasterConsensusVotes = casterConsensusVotes
+                    })
+                    : JsonConvert.SerializeObject(new
+                    {
+                        Function = "VBTCBridgeBurnRefund()",
+                        BaseBurnTxHash = baseBurnTxHash,
+                        BaseBurner = (baseBurner ?? "").Trim().ToLowerInvariant(),
+                        AmountSats = amountSats,
+                        Reason = reason,
+                        Destination = destination,
+                        CasterConsensusVotes = casterConsensusVotes
+                    });
 
                 var tx = new Transaction
                 {
