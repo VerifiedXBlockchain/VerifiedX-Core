@@ -2346,12 +2346,13 @@ namespace VerifiedXCore.Services
                         // Wave 5 deep anchors: coarse-cadence slots so even a deep fork restores in
                         // minutes (never a genesis rebuild). Anchor refresh runs INSTEAD of the fine
                         // cycle on its heights — it snapshots the same state, one copy is enough.
+                        // A slot to be retaken whole is copied in the background, never while this block waits.
                         if (block.Height % SnapshotManifest.AnchorCadence1000 == 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot1000);
+                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
                         else if (block.Height % SnapshotManifest.AnchorCadence100 == 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot100);
+                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
                         else
-                            await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash);
+                            await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash, rebuildInBackground: true);
                     }
 
                     // Wave 4: publish during bootstrap too — bootstrap blocks carry seed attestations.

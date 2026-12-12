@@ -43,8 +43,11 @@ namespace VerifiedXCore.Models
         /// 5: the reserve transaction rows are copied by stamp. Rows written by an older build carry none, so a slot that
         /// was last updated by one could miss their changes on its next cycle: every slot is retaken whole once.
         /// 6: slots hold the validator seats and the sets taken at their change points, so a slot taken without them is retaken.
+        /// 7: a reserve row's later status changes are kept beside the slot's rows and applied on restore, not copied into
+        /// the row. An older build would restore such a slot's rows with the statuses they had when copied in, so it must not
+        /// take a slot of this build (and this build retakes the older slots once).
         /// </remarks>
-        public const int CurrentSchemaVersion = 6;
+        public const int CurrentSchemaVersion = 7;
         public const int SlotCount = 3;
 
         /// <summary>Wave 5 deep anchors: dedicated slots refreshed on coarse cadences (~H-100 and

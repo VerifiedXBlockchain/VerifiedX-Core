@@ -314,7 +314,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         public static string BuildProof(string contractUid, string groupPublicKey, string taprootAddress, string owner, int threshold,
             IEnumerable<string> participants, IEnumerable<Attestation> attestations, string? keyPackageHash = null, Dictionary<string, Round1Proof>? round1Proofs = null) =>
-            Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new Proof
+            Encode(new Proof
             {
                 ProofType = ProofType,
                 ContractUID = contractUid,
@@ -323,10 +323,24 @@ namespace VerifiedXCore.Bitcoin.FROST
                 Owner = owner,
                 Threshold = threshold,
                 Participants = Canonical(participants),
-                Attestations = attestations.ToList(),
+                Attestations = InParticipantOrder(attestations, Canonical(participants)),
                 PublicKeyPackageHash = string.IsNullOrEmpty(keyPackageHash) ? null : keyPackageHash,
                 Round1Proofs = round1Proofs,
-            })));
+            });
+
+        /// <summary>The attestations in the order of their participants (any other after them, as given).</summary>
+        private static List<Attestation> InParticipantOrder(IEnumerable<Attestation> attestations, List<string> participants)
+        {
+            var position = participants.Select((p, i) => (p, i)).ToDictionary(x => x.p, x => x.i, StringComparer.Ordinal);
+            return attestations.OrderBy(a => a?.ValidatorAddress != null && position.TryGetValue(a.ValidatorAddress, out var i) ? i : int.MaxValue).ToList();
+        }
+
+        /// <summary>
+        /// A proof's one text: Base64 of its JSON as <see cref="BuildProof"/> writes it. From Globals.CanonicalReadsHeight a
+        /// re-key's proof is exactly the text of what it parses to (BtcVaultKeys.Refusal): <see cref="ParseProof"/> also
+        /// takes Base64 with line breaks, numbers written as text and members it does not know.
+        /// </summary>
+        public static string Encode(Proof proof) => Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(proof)));
 
         public static Proof? ParseProof(string? base64)
         {

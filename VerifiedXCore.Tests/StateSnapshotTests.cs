@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -65,6 +66,9 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             StateWriteContext.Clear();
+            StateSnapshotService.BackgroundCopyDoneForTests = null;
+            try { StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); } catch { }
+            StateSnapshotService.ForgetRebuildForTests();
             try { _live.Dispose(); } catch { }
             try { _snap.Dispose(); } catch { }
             DbContext.DB_AccountStateTrei = null;
@@ -708,9 +712,14 @@ namespace VerifiedXCore.Tests
             Data = new string('d', 2_000), Signature = "sig", ConfirmTimestamp = 1_000, ReserveTransactionStatus = status,
         };
 
-        /// <summary>A reserve row's status in a slot, or null when the slot does not hold the row.</summary>
-        private string? SlotReserveStatus(int slotId, string hash) =>
-            _snap.GetCollection($"s{slotId}_rsrvtx").FindOne("$.Hash = @0", hash)?["ReserveTransactionStatus"].AsString;
+        /// <summary>A reserve row's status in a slot as a restore brings it back, or null when the slot does not hold the row.</summary>
+        private string? SlotReserveStatus(int slotId, string hash)
+        {
+            var row = _snap.GetCollection($"s{slotId}_rsrvtx").FindOne("$.Hash = @0", hash);
+            if (row == null) return null;
+            var changed = _snap.GetCollection($"s{slotId}_rsrvtxst").FindById(row["_id"]);
+            return (changed?["Status"] ?? row["ReserveTransactionStatus"]).AsString;
+        }
 
         private void WriteAt(long height, Action write)
         {
@@ -727,22 +736,29 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ReserveRows_AreStampedByEveryWriteTheNodeMakes()
+        public async Task ReserveRows_AreStampedWhenWritten_AndEveryStatusChangeIsRecordedApart()
         {
             var row = ReserveRow("stamped");
             WriteAt(41, () => ReserveRows().InsertSafe(row));
             Assert.Equal(41, ReserveRows().FindOne(x => x.Hash == "stamped").LastModifiedHeight);
 
+            // A status change keeps the row's stamp (its body is unchanged) and is recorded at the block applied.
             row.ReserveTransactionStatus = ReserveTransactionStatus.Confirmed;
             StateWriteContext.SetHeight(47);
             try { Assert.True(await ReserveRows().UpdateSafeAsync(row)); }
             finally { StateWriteContext.Clear(); }
-            Assert.Equal(47, ReserveRows().FindOne(x => x.Hash == "stamped").LastModifiedHeight);
+            var stored = ReserveRows().FindOne(x => x.Hash == "stamped");
+            Assert.Equal(41, stored.LastModifiedHeight);
+            Assert.Equal(ReserveTransactionStatus.Confirmed, stored.ReserveTransactionStatus);
 
-            // With no block being applied the stamp is past the tip: copied again, never missed.
+            // With no block being applied the record is past the tip: copied again, never missed.
             row.ReserveTransactionStatus = ReserveTransactionStatus.CalledBack;
             Assert.True(ReserveRows().UpdateSafe(row));
-            Assert.Equal(Globals.LastBlock.Height + 1, ReserveRows().FindOne(x => x.Hash == "stamped").LastModifiedHeight);
+            Assert.Equal(41, ReserveRows().FindOne(x => x.Hash == "stamped").LastModifiedHeight);
+
+            var changes = ReserveStatusChange.GetChanges()!.FindAll().OrderBy(x => x.Id).ToList();
+            Assert.Equal(new[] { (row.Id, ReserveTransactionStatus.Confirmed, 47L), (row.Id, ReserveTransactionStatus.CalledBack, Globals.LastBlock.Height + 1) },
+                changes.Select(x => (x.RowId, x.Status, x.Height)).ToArray());
         }
 
         [Fact]
@@ -836,6 +852,401 @@ namespace VerifiedXCore.Tests
             Assert.Equal(29, before.Count);
             Assert.Equal(before, raw.FindAll().OrderBy(d => d["Hash"].AsString).Select(d => d.ToString()).ToList());
             }
+        }
+
+        // ── Settled reserve rows are copied once a slot; whole copies run off the block path ──────────────────────
+
+        private static Block BlockAt(long height) => new Block { Height = height, Hash = $"canon-{height}", Timestamp = 2_000 + height, Transactions = new List<Transaction>() };
+
+        /// <summary>A cycle as the block path runs it, at a block the store holds.</summary>
+        private async Task BlockPathCycle(long height)
+        {
+            _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(height));
+            await StateSnapshotService.UpdateCycleAsync(height, $"canon-{height}", rebuildInBackground: true);
+        }
+
+        private List<string> LiveReserveRows() =>
+            _live.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS).FindAll().OrderBy(d => d["Hash"].AsString).Select(d => d.ToString()).ToList();
+
+        /// <summary>The live state emptied and refilled from the slot by the node's own restore, as TryRestoreAsync does: the reserve table after it.</summary>
+        private List<string> RestoredReserveRows(int slotId)
+        {
+            foreach (var coll in StateSnapshotService.SourceCollectionNames)
+                _live.GetCollection(coll).DeleteAll();
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slotId));
+            return LiveReserveRows();
+        }
+
+        private async Task WithBlockStore(Func<Task> body)
+        {
+            var priorBlocks = DbContext.DB;
+            DbContext.DB = _live;
+            try { await body(); } finally { DbContext.DB = priorBlocks; }
+        }
+
+        [Fact]
+        public async Task RowsThatSettleTogether_AreNotCopiedAgain_AndTheSlotRestoresThemSettled()
+        {
+            await WithBlockStore(async () =>
+            {
+                for (var i = 0; i < 30; i++)
+                    WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("due-together-" + i)));
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+
+                // Tell a row copied again from one left in place, in every slot.
+                foreach (var slot in StateSnapshotService.GetSlots().Where(x => x.Height > 0))
+                {
+                    var inSlot = _snap.GetCollection($"s{slot.SlotId}_rsrvtx");
+                    foreach (var doc in inSlot.FindAll().ToList())
+                    {
+                        doc["Signature"] = "left in place";
+                        inSlot.Update(doc);
+                    }
+                }
+
+                // Every row falls due after block 65 and settles there, as the block path settles them.
+                var due = ReserveRows().FindAll().ToList();
+                Assert.True(await StateData.UpdateTreiFromReserve(due, BlockAt(65)));
+                Assert.All(ReserveRows().FindAll(), row =>
+                {
+                    Assert.Equal(ReserveTransactionStatus.Confirmed, row.ReserveTransactionStatus);
+                    Assert.Equal(35, row.LastModifiedHeight); // the row itself is not marked changed
+                });
+                Assert.All(ReserveStatusChange.GetChanges()!.FindAll(), x => Assert.Equal(65, x.Height));
+
+                var live = LiveReserveRows();
+                await AnchoredCycle(70);
+                await AnchoredCycle(80);
+                await AnchoredCycle(90);
+
+                Assert.All(StateSnapshotService.GetSlots().Where(x => x.Height > 0), slot =>
+                {
+                    Assert.Equal(SnapshotSlotStatus.Valid, slot.Status);
+                    var inSlot = _snap.GetCollection($"s{slot.SlotId}_rsrvtx");
+                    Assert.Equal(30, inSlot.Count());
+                    Assert.All(inSlot.FindAll(), doc => Assert.Equal("left in place", doc["Signature"].AsString)); // no row copied again
+                    Assert.Equal(30, _snap.GetCollection($"s{slot.SlotId}_rsrvtxst").Count());
+                    Assert.All(Enumerable.Range(0, 30), i => Assert.Equal("Confirmed", SlotReserveStatus(slot.SlotId, "due-together-" + i)));
+                });
+                // Every slot has passed block 65: the records went.
+                Assert.Equal(0, ReserveStatusChange.GetChanges()!.Count());
+
+                // A slot rolled forward over the settlement restores the table exactly as it stood (the marks aside).
+                var rolled = StateSnapshotService.GetSlots().Single(x => x.Height == 90);
+                var restored = RestoredReserveRows(rolled.SlotId);
+                Assert.Equal(live, restored.Select(x => x.Replace("\"left in place\"", "\"sig\"")).ToList());
+            });
+        }
+
+        [Fact]
+        public async Task ASettlementAfterABlock_IsRecordedAtThatBlock_AndKeptOrDroppedWithIt()
+        {
+            await WithBlockStore(async () =>
+            {
+                WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("settles-after-64")));
+                WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("called-back-at-66")));
+                Assert.True(await StateData.UpdateTreiFromReserve(ReserveRows().Find(x => x.Hash == "settles-after-64").ToList(), BlockAt(64)));
+                var calledBack = ReserveRows().FindOne(x => x.Hash == "called-back-at-66");
+                calledBack.ReserveTransactionStatus = ReserveTransactionStatus.CalledBack;
+                WriteAt(66, () => Assert.True(ReserveRows().UpdateSafe(calledBack)));
+                Assert.Equal(new[] { 64L, 66L }, ReserveStatusChange.GetChanges()!.FindAll().Select(x => x.Height).OrderBy(x => x).ToArray());
+
+                // A start with 64 stored keeps the settlement made after it; the change from block 66 never stood.
+                StateSnapshotService.DropDeletionRecordsAbove(64);
+                Assert.Equal(new[] { 64L }, ReserveStatusChange.GetChanges()!.FindAll().Select(x => x.Height).ToArray());
+
+                // A rollback to 63 drops it too.
+                StateSnapshotService.InvalidateAbove(63);
+                Assert.Equal(0, ReserveStatusChange.GetChanges()!.Count());
+            });
+        }
+
+        /// <summary>Holds the background copy once it has copied its slot, until released.</summary>
+        private sealed class HeldCopy : IDisposable
+        {
+            public readonly System.Threading.ManualResetEventSlim Copied = new(false);
+            public readonly System.Threading.ManualResetEventSlim Release = new(false);
+
+            public HeldCopy()
+            {
+                StateSnapshotService.BackgroundCopyDoneForTests = _ => { Copied.Set(); Release.Wait(TimeSpan.FromSeconds(30)); };
+            }
+
+            public void WaitCopied() => Assert.True(Copied.Wait(TimeSpan.FromSeconds(30)));
+
+            public void Dispose()
+            {
+                StateSnapshotService.BackgroundCopyDoneForTests = null;
+                Release.Set();
+                try { StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task ASlotToBeRetakenWhole_IsCopiedOffTheBlockPath_AndFinishedByALaterCycle()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("alice", 100m, stamp: 35);
+                StateWriteContext.SetHeight(35);
+                SmartContractStateTrei.SaveSmartContract(NewContract("sc:burned-at-45"));
+                StateWriteContext.Clear();
+                for (var i = 0; i < 1_200; i++) // more than one page of the background copy
+                    WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("row-" + i)));
+
+                Task<bool> copy;
+                using (var held = new HeldCopy())
+                {
+                    // The block path's cycle returns while the copy is held: it does not wait for it.
+                    await BlockPathCycle(40);
+                    copy = StateSnapshotService.RebuildCopy!;
+                    Assert.NotNull(copy);
+                    Assert.False(StateSnapshotService.HasValidSlot());
+                    Assert.Equal(SnapshotSlotStatus.Updating, StateSnapshotService.GetSlots().Single(x => x.SlotId == 1).Status);
+                    held.WaitCopied();
+                    Assert.False(copy.IsCompleted);
+                    Assert.Equal(1_200, _snap.GetCollection("s1_rsrvtx").Count());
+
+                    // Blocks go on after the copy has read the state: each change must reach the slot when it is finished.
+                    SeedAccount("alice", 7m, stamp: 45);
+                    SeedAccount("bob", 5m, stamp: 45);
+                    StateWriteContext.SetHeight(45);
+                    SmartContractStateTrei.DeleteSmartContract(NewContract("sc:burned-at-45"));
+                    StateWriteContext.Clear();
+                    WriteAt(45, () => ReserveRows().InsertSafe(ReserveRow("sent-at-45")));
+                    Assert.True(await StateData.UpdateTreiFromReserve(ReserveRows().Find(x => x.Hash == "row-7").ToList(), BlockAt(45)));
+                    Assert.Equal(100m, SlotBalance(1, "alice"));
+                    Assert.Equal("Pending", SlotReserveStatus(1, "row-7"));
+                }
+                Assert.True(await copy);
+                Assert.False(StateSnapshotService.HasValidSlot()); // copied, not yet brought to a block
+
+                var live = LiveReserveRows();
+                await BlockPathCycle(50);
+
+                var slot = StateSnapshotService.GetSlots().Single(x => x.SlotId == 1);
+                Assert.Equal(SnapshotSlotStatus.Valid, slot.Status);
+                Assert.Equal(50, slot.Height);
+                Assert.Equal("canon-50", slot.BlockHash);
+                Assert.Null(StateSnapshotService.RebuildCopy);
+                Assert.Equal(7m, SlotBalance(1, "alice"));
+                Assert.Equal(5m, SlotBalance(1, "bob"));
+                Assert.Equal(0, SlotCount(1, "scstate", "sc:burned-at-45"));
+                Assert.Equal("Confirmed", SlotReserveStatus(1, "row-7"));
+                Assert.Equal("Pending", SlotReserveStatus(1, "sent-at-45"));
+                Assert.Equal(live, RestoredReserveRows(1));
+            });
+        }
+
+        [Fact]
+        public async Task ABackgroundCopyOverlappingARollback_IsDropped_AndTheSlotRetakenFromTheNextBlock()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("alice", 100m, stamp: 35);
+                Task<bool> copy;
+                using (var held = new HeldCopy())
+                {
+                    await BlockPathCycle(40);
+                    copy = StateSnapshotService.RebuildCopy!;
+                    held.WaitCopied();
+                    StateSnapshotService.InvalidateAbove(38); // a rollback while it copies
+                }
+                Assert.True(await copy);
+
+                await BlockPathCycle(50);
+                Assert.False(StateSnapshotService.HasValidSlot()); // not finished from the dropped copy
+                var again = StateSnapshotService.RebuildCopy;
+                Assert.NotNull(again); // retaken from block 50
+                Assert.NotSame(copy, again);
+                Assert.True(await again!);
+                await BlockPathCycle(60);
+                var slot = StateSnapshotService.GetSlots().Single(x => x.Status == SnapshotSlotStatus.Valid);
+                Assert.Equal(60, slot.Height);
+                Assert.Equal(100m, SlotBalance(slot.SlotId, "alice"));
+            });
+        }
+
+        [Fact]
+        public async Task WhileASlotIsRetaken_TheOthersRollForward_AndKeepTheRecordsItNeeds()
+        {
+            await WithBlockStore(async () =>
+            {
+                WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("settles-at-75")));
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+                _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(60));
+                await StateSnapshotService.UpdateAnchorCycleAsync(60, "canon-60", SnapshotManifest.AnchorSlot100);
+                var manifest = SnapshotManifest.GetManifest()!;
+                var broken = StateSnapshotService.GetSlots().Single(x => x.Height == 40);
+                var at50 = StateSnapshotService.GetSlots().Single(x => x.Height == 50).SlotId;
+                broken.Status = SnapshotSlotStatus.Invalid;
+                manifest.Upsert(broken);
+
+                Task<bool> copy;
+                using (var held = new HeldCopy())
+                {
+                    await BlockPathCycle(70); // retakes the broken slot from 70 and rolls the oldest usable one (50) forward
+                    copy = StateSnapshotService.RebuildCopy!;
+                    Assert.Equal(70, StateSnapshotService.GetSlots().Single(x => x.SlotId == at50).Height);
+                    held.WaitCopied(); // the copy has read the row as pending
+
+                    var row = ReserveRows().FindOne(x => x.Hash == "settles-at-75");
+                    row.ReserveTransactionStatus = ReserveTransactionStatus.Confirmed;
+                    WriteAt(75, () => Assert.True(ReserveRows().UpdateSafe(row)));
+
+                    await BlockPathCycle(80); // 60 → 80
+                    _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(90));
+                    await StateSnapshotService.UpdateAnchorCycleAsync(90, "canon-90", SnapshotManifest.AnchorSlot100, rebuildInBackground: true); // 60 → 90
+                    await BlockPathCycle(100); // 70 → 100: every usable slot is past 75 now
+                    var usable = StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid).ToList();
+                    Assert.Equal(3, usable.Count);
+                    Assert.All(usable, x => Assert.True(x.Height > 75));
+                    Assert.Equal(1, ReserveStatusChange.GetChanges()!.Count(x => x.Height == 75)); // the slot being retaken still needs it
+                    Assert.False(copy.IsCompleted);
+                }
+                Assert.True(await copy);
+
+                await BlockPathCycle(110);
+                var finished = StateSnapshotService.GetSlots().Single(x => x.SlotId == broken.SlotId);
+                Assert.Equal(SnapshotSlotStatus.Valid, finished.Status);
+                Assert.Equal(110, finished.Height);
+                Assert.Equal("Confirmed", SlotReserveStatus(finished.SlotId, "settles-at-75"));
+            });
+        }
+
+        [Fact]
+        public async Task AnAnchorSlotFoundBusy_IsRetakenByALaterCycle_InTheBackground()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("alice", 100m, stamp: 35);
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+                var manifest = SnapshotManifest.GetManifest()!;
+                var broken = StateSnapshotService.GetSlots().Single(x => x.Height == 40);
+                broken.Status = SnapshotSlotStatus.Invalid;
+                manifest.Upsert(broken);
+
+                Task<bool> copy;
+                using (var held = new HeldCopy())
+                {
+                    await BlockPathCycle(70); // the broken fine slot is being retaken
+                    copy = StateSnapshotService.RebuildCopy!;
+                    _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(80));
+                    await StateSnapshotService.UpdateAnchorCycleAsync(80, "canon-80", SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
+                    Assert.Same(copy, StateSnapshotService.RebuildCopy); // the anchor waits
+                    Assert.Equal(SnapshotSlotStatus.Empty, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot100).Status);
+                }
+                Assert.True(await copy);
+                await BlockPathCycle(90); // finishes the fine slot
+                Assert.Equal(90, StateSnapshotService.GetSlots().Single(x => x.SlotId == broken.SlotId).Height);
+
+                SeedAccount("alice", 3m, stamp: 95);
+                await BlockPathCycle(100); // nothing else to retake: the anchor slot is, from 100
+                var anchorCopy = StateSnapshotService.RebuildCopy;
+                Assert.NotNull(anchorCopy);
+                Assert.True(await anchorCopy!);
+                SeedAccount("alice", 4m, stamp: 105);
+                await BlockPathCycle(110);
+                var anchor = StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot100);
+                Assert.Equal(SnapshotSlotStatus.Valid, anchor.Status);
+                Assert.Equal(110, anchor.Height);
+                Assert.Equal(4m, SlotBalance(anchor.SlotId, "alice"));
+            });
+        }
+
+        /// <summary>A fine slot retaken in the background, its copy done, so the next cycle finishes it.</summary>
+        private async Task FineSlotCopiedAndWaiting(long height)
+        {
+            var manifest = SnapshotManifest.GetManifest()!;
+            var broken = StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).OrderBy(x => x.Height).First();
+            broken.Status = SnapshotSlotStatus.Invalid;
+            manifest.Upsert(broken);
+            await BlockPathCycle(height);
+            Assert.True(await StateSnapshotService.RebuildCopy!);
+        }
+
+        private List<string> LiveRows(string coll) =>
+            _live.GetCollection(coll).FindAll().Select(d => d.ToString()).OrderBy(x => x, StringComparer.Ordinal).ToList();
+
+        [Fact]
+        public async Task AnAnchorCycleSpentFinishingAnotherSlot_IsTakenByTheNextCycle_AndRestoresExactly()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("alice", 100m, stamp: 35);
+                WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("settles-at-985")));
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+                _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(60));
+                await StateSnapshotService.UpdateAnchorCycleAsync(60, "canon-60", SnapshotManifest.AnchorSlot1000);
+                Assert.Equal(60, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot1000).Height);
+
+                await FineSlotCopiedAndWaiting(990);
+                SeedAccount("alice", 9m, stamp: 995);
+                var row = ReserveRows().FindOne(x => x.Hash == "settles-at-985");
+                Assert.True(await StateData.UpdateTreiFromReserve(new List<ReserveTransactions> { row }, BlockAt(995)));
+
+                // Block 1000's anchor cycle goes to finishing the fine slot.
+                _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(1000));
+                await StateSnapshotService.UpdateAnchorCycleAsync(1000, "canon-1000", SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
+                Assert.Equal(1000, StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).Max(x => x.Height));
+                Assert.Equal(60, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot1000).Height);
+
+                // The next cycle takes the anchor.
+                await BlockPathCycle(1010);
+                var anchorSlot = StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot1000);
+                Assert.Equal(SnapshotSlotStatus.Valid, anchorSlot.Status);
+                Assert.Equal(1010, anchorSlot.Height);
+                Assert.Equal("canon-1010", anchorSlot.BlockHash);
+                Assert.Equal(9m, SlotBalance(anchorSlot.SlotId, "alice"));
+                Assert.Equal("Confirmed", SlotReserveStatus(anchorSlot.SlotId, "settles-at-985"));
+
+                // Then the fine rotation goes on as before.
+                var fineBefore = StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).Max(x => x.Height);
+                await BlockPathCycle(1020);
+                Assert.Equal(1020, StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).Max(x => x.Height));
+                Assert.Equal(1000, fineBefore);
+
+                // Restored, the anchor brings back the state exactly as it stood.
+                var accounts = LiveRows(DbContext.RSRV_ASTATE_TREI);
+                var reserve = LiveReserveRows();
+                Assert.Equal(reserve, RestoredReserveRows(anchorSlot.SlotId));
+                Assert.Equal(accounts, LiveRows(DbContext.RSRV_ASTATE_TREI));
+            });
+        }
+
+        [Fact]
+        public async Task AnAnchorNotYetTaken_WhoseCycleFinishedAnotherSlot_IsCopiedFromTheNextCycle()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("alice", 100m, stamp: 35);
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+                await FineSlotCopiedAndWaiting(90);
+
+                _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(100));
+                await StateSnapshotService.UpdateAnchorCycleAsync(100, "canon-100", SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
+                Assert.DoesNotContain(StateSnapshotService.GetSlots(), x => x.SlotId == SnapshotManifest.AnchorSlot100 && x.Status != SnapshotSlotStatus.Empty);
+
+                await BlockPathCycle(110); // the anchor's copy starts
+                Assert.Equal(SnapshotSlotStatus.Updating, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot100).Status);
+                Assert.True(await StateSnapshotService.RebuildCopy!);
+                SeedAccount("alice", 2m, stamp: 115);
+                await BlockPathCycle(120); // and is finished
+                var anchorSlot = StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot100);
+                Assert.Equal(SnapshotSlotStatus.Valid, anchorSlot.Status);
+                Assert.Equal(120, anchorSlot.Height);
+                Assert.Equal(2m, SlotBalance(anchorSlot.SlotId, "alice"));
+            });
         }
 
         private decimal SlotBalance(int slotId, string key)

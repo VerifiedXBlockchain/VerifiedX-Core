@@ -150,6 +150,7 @@ namespace VerifiedXCore.Tests
             "BlockTransactionValidatorService.cs: tx.Amount * -1M", "BlockTransactionValidatorService.cs: tx.Fee * -1M",
             "WalletService.cs: txRequest.Amount", "WalletService.cs: txRequest.Fee",
             "PrivacyApiHelper.cs: onChainTx.Fee",
+            "BtcPaymentBooking.cs: request.Amount", "BtcPaymentBooking.cs: request.Fee", // a booked request's text, as signed
         };
 
         private static readonly Regex Construction = new(@"(?:(?<var>\w+)\s*=\s*)?new\s+(?:Models\.)?Transaction\s*(?:\(\s*\))?\s*\{", RegexOptions.Compiled);
