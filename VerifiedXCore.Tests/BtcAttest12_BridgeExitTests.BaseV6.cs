@@ -564,5 +564,241 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BaseValidatorSyncService.V6Step.Execute, BaseValidatorSyncService.PendingStep(eta, eta + BaseValidatorSyncService.ProposalGraceSeconds));
             Assert.Equal(BaseValidatorSyncService.V6Step.Propose, BaseValidatorSyncService.PendingStep(eta, eta + BaseValidatorSyncService.ProposalGraceSeconds + 1));
         }
+
+        /// <summary>
+        /// The V6 change's network for the left-out tests: <paramref name="seats"/> seats, the first three on the contract with
+        /// an outsider that leaves; the rest are added. Returns the keys, the network, the validator in turn and what was sent.
+        /// </summary>
+        private async Task<(List<V> Keys, Dictionary<string, string> At, BaseSignerSetTests.ValidatorNetwork Network, V First, string Contract, string Outsider)> V6ChangeNetwork(int seats, string name)
+        {
+            await Start();
+            if (BlockchainData.GetBlockByHeight(1) == null)
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 1, Hash = "change-point-1", Transactions = new List<VerifiedXCore.Models.Transaction>() });
+            var keys = Enumerable.Range(0, seats).Select(_ => NewKey()).ToList();
+            var at = new Dictionary<string, string>();
+            for (var i = 0; i < keys.Count; i++)
+            {
+                var v = keys[i];
+                at[$"10.0.7.{i + 1}"] = v.Address;
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
+                BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+                {
+                    Height = 30 + i, Hash = $"reg{30 + i}-{Guid.NewGuid():N}",
+                    Transactions = new List<VerifiedXCore.Models.Transaction> { new()
+                    {
+                        TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = "rg" + i,
+                        Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = $"10.0.7.{i + 1}", FrostPublicKey = v.Pub, IsS3C = false }),
+                    } },
+                });
+            }
+            VBTCValidatorRegistry.InvalidateCache();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 4 * BaseValidatorSyncService.SubmitTurnBlocks; i++) await Apply(Tip + 1);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var outsider = "0x" + new string('d', 40);
+            var seed = VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(1)!;
+            var first = keys.Take(3).OrderBy(k => BaseSignerSetPolicy.RankOf(seed, Base(k)), StringComparer.Ordinal).First();
+            return (keys, at, new BaseSignerSetTests.ValidatorNetwork(at), first, ContractFor(name), outsider);
+        }
+
+        /// <summary>
+        /// On the V6 contract: an added seat that signs its own seat for the validators that check it, and not for
+        /// the validator in turn, does not hold the change back. Those it signed for hand its signature back, and the change
+        /// goes with every added seat; before, the shorter change was refused and only the removal went.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_AnAddedSeatThatSignsOnlyForTheCheckers_GoesInWithTheChange()
+        {
+            var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(5, nameof(FromTheV6Height_AnAddedSeatThatSignsOnlyForTheCheckers_GoesInWithTheChange));
+            using var seats = new SeatsInForce(keys, rolesHeight: 1);
+            using var v6 = new V6From(1);
+            using var asValidator = new AsValidator(first, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(keys[0]), Base(keys[1]), Base(keys[2]), outsider }, VbtcbTypedData.MessageVersionV6, 3, 5));
+            var picky = at.Single(x => x.Value == keys[4].Address).Key;
+            network.Refuses = (ip, asker) => ip == picky && asker == first.Address;
+            var sent = new List<(string Function, object[] Args)>();
+            var (priorFactory, priorSubmit, priorEta) = (Globals.HttpClientFactory, BaseValidatorSyncService.SubmitForTests, BaseValidatorSyncService.PendingChangeEtaForTests);
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, args) => { lock (sent) sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            BaseValidatorSyncService.PendingChangeEtaForTests = () => Task.FromResult<System.Numerics.BigInteger?>(0);
+            try
+            {
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                await BaseValidatorSyncService.SyncOnceAsync();
+                System.Threading.SpinWait.SpinUntil(() => BaseSignerSetTests.ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("proposeValidatorChange", fn);
+                var add = new[] { Base(keys[3]), Base(keys[4]) }.OrderBy(a => a, StringComparer.Ordinal).ToList();
+                Assert.Equal(add, (List<string>)args[0]);
+                Assert.Equal(new[] { outsider }, (List<string>)args[1]);
+                var digest = VbtcbTypedData.ProposeValidatorChangeDigest(add, new[] { outsider }, 1, 5, BaseBridgeService.BaseChainId, contract);
+                Assert.Equal(add, ((List<byte[]>)args[4]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList());
+            }
+            finally
+            {
+                Globals.HttpClientFactory = priorFactory;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.PendingChangeEtaForTests = priorEta;
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+            }
+        }
+
+        /// <summary>
+        /// On the V6 contract, end to end: three added seats that stop answering one round after another no longer
+        /// stop the change's additions after three rounds; the two that keep answering go in with the removal.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_AddedSeatsDroppingOutRoundAfterRound_DoNotStopTheOthers()
+        {
+            var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(8, nameof(FromTheV6Height_AddedSeatsDroppingOutRoundAfterRound_DoNotStopTheOthers));
+            using var seats = new SeatsInForce(keys, rolesHeight: 1);
+            using var v6 = new V6From(1);
+            using var asValidator = new AsValidator(first, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(keys[0]), Base(keys[1]), Base(keys[2]), outsider }, VbtcbTypedData.MessageVersionV6, 3, 5));
+            // keys[3] answers nothing, keys[4] only its first request, keys[5] only its first two; keys[6] and keys[7] stay.
+            var answersFor = new Dictionary<string, int> { [at.Single(x => x.Value == keys[3].Address).Key] = 0,
+                [at.Single(x => x.Value == keys[4].Address).Key] = 1, [at.Single(x => x.Value == keys[5].Address).Key] = 2 };
+            var requests = new Dictionary<string, int>();
+            network.Refuses = (ip, _) =>
+            {
+                if (!answersFor.TryGetValue(ip, out var answers)) return false;
+                lock (requests) { requests[ip] = requests.TryGetValue(ip, out var n) ? n + 1 : 1; return requests[ip] > answers; }
+            };
+            var sent = new List<(string Function, object[] Args)>();
+            var (priorFactory, priorSubmit, priorEta) = (Globals.HttpClientFactory, BaseValidatorSyncService.SubmitForTests, BaseValidatorSyncService.PendingChangeEtaForTests);
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, args) => { lock (sent) sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            BaseValidatorSyncService.PendingChangeEtaForTests = () => Task.FromResult<System.Numerics.BigInteger?>(0);
+            try
+            {
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                await BaseValidatorSyncService.SyncOnceAsync();
+                System.Threading.SpinWait.SpinUntil(() => BaseSignerSetTests.ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("proposeValidatorChange", fn);
+                var add = new[] { Base(keys[6]), Base(keys[7]) }.OrderBy(a => a, StringComparer.Ordinal).ToList();
+                Assert.Equal(add, (List<string>)args[0]);
+                Assert.Equal(new[] { outsider }, (List<string>)args[1]);
+            }
+            finally
+            {
+                Globals.HttpClientFactory = priorFactory;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.PendingChangeEtaForTests = priorEta;
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+            }
+        }
+
+        /// <summary>
+        /// On a contract that takes seat signatures, each new validator signs its seat alone, so a newcomer that signs for
+        /// anyone goes in whatever list the others make. Here one newcomer is offline, one signs only for the validators
+        /// that check it (never for the validator in turn), and one answers normally: the change adds the two that signed,
+        /// with their seat signatures. With list signatures the offline one made the full list unreachable, and the one that
+        /// signed only for the checkers kept every shorter list from being signed.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_WithSeatSignatures_AnOfflineAndASelectiveNewcomer_DoNotHoldBackAnHonestOne()
+        {
+            var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(6, nameof(FromTheV6Height_WithSeatSignatures_AnOfflineAndASelectiveNewcomer_DoNotHoldBackAnHonestOne));
+            using var seats = new SeatsInForce(keys, rolesHeight: 1);
+            using var v6 = new V6From(1);
+            using var asValidator = new AsValidator(first, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            string IpOf(V v) => at.Single(x => x.Value == v.Address).Key;
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(keys[0]), Base(keys[1]), Base(keys[2]), outsider }, VbtcbTypedData.MessageVersionV6, 3, 5, SeatSignatures: true));
+            network.Down.Add(IpOf(keys[3]));                                              // offline
+            network.Refuses = (ip, asker) => ip == IpOf(keys[4]) && asker == first.Address; // signs for the checkers only
+            var sent = await ProposedV6(network);
+            var (fn, args) = Assert.Single(sent);
+            Assert.Equal("proposeValidatorChange", fn);
+            var add = new[] { Base(keys[4]), Base(keys[5]) }.OrderBy(a => a, StringComparer.Ordinal).ToList();
+            Assert.Equal(add, (List<string>)args[0]);
+            Assert.Equal(new[] { outsider }, (List<string>)args[1]);
+            Assert.Equal(add, ((List<byte[]>)args[4]).Select((b, i) => ValidatorEthKeyService.RecoverSigner(
+                VbtcbTypedData.AcceptSeatDigest(add[i], 1, 5, BaseBridgeService.BaseChainId, contract), "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList());
+            var digest = VbtcbTypedData.ProposeValidatorChangeDigest(add, new[] { outsider }, 1, 5, BaseBridgeService.BaseChainId, contract);
+            Assert.True(((List<byte[]>)args[3]).Count >= 3);
+            Assert.All((List<byte[]>)args[3], b => Assert.Contains(ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant(),
+                keys.Take(3).Select(Base)));
+        }
+
+        /// <summary>
+        /// With seat signatures, two newcomers that each sign only for a different one of the validators checking them (and
+        /// never for the validator in turn) go in with the honest one: the seat signature either checker got is handed back,
+        /// and it holds for the list with both.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_WithSeatSignatures_NewcomersAnsweringDifferentCheckers_GoInTogether()
+        {
+            var (keys, at, network, first, contract, outsider) = await V6ChangeNetwork(6, nameof(FromTheV6Height_WithSeatSignatures_NewcomersAnsweringDifferentCheckers_GoInTogether));
+            using var seats = new SeatsInForce(keys, rolesHeight: 1);
+            using var v6 = new V6From(1);
+            using var asValidator = new AsValidator(first, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            string IpOf(V v) => at.Single(x => x.Value == v.Address).Key;
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(keys[0]), Base(keys[1]), Base(keys[2]), outsider }, VbtcbTypedData.MessageVersionV6, 3, 5, SeatSignatures: true));
+            var checkers = keys.Take(3).Where(k => k != first).ToList();
+            network.Refuses = (ip, asker) =>
+                (ip == IpOf(keys[3]) && asker != checkers[0].Address) || (ip == IpOf(keys[4]) && asker != checkers[1].Address);
+            var sent = await ProposedV6(network);
+            var (fn, args) = Assert.Single(sent);
+            Assert.Equal("proposeValidatorChange", fn);
+            Assert.Equal(keys.Skip(3).Select(Base).OrderBy(a => a, StringComparer.Ordinal), (List<string>)args[0]);
+        }
+
+        /// <summary>
+        /// With seat signatures, a replacement whose shorter list would leave the contract below its minimum still gathers the
+        /// seat signature the validators hand back: three on the contract, two of them leaving, and two newcomers, one of
+        /// which signs only for the validators that check it. Both newcomers join with the two removals.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_WithSeatSignatures_AReplacementAtTheMinimum_GathersTheSeatItLacks()
+        {
+            var (keys, at, network, first, contract, _) = await V6ChangeNetwork(5, nameof(FromTheV6Height_WithSeatSignatures_AReplacementAtTheMinimum_GathersTheSeatItLacks));
+            using var seats = new SeatsInForce(new[] { first }.Concat(keys.Skip(3)), rolesHeight: 1);   // the seats: the one in turn and the two newcomers
+            using var v6 = new V6From(1);
+            using var asValidator = new AsValidator(first, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            string IpOf(V v) => at.Single(x => x.Value == v.Address).Key;
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(keys.Take(3).Select(Base).ToList(), VbtcbTypedData.MessageVersionV6, 2, 5, SeatSignatures: true));
+            var selective = keys.Skip(3).OrderBy(Base, StringComparer.Ordinal).First();
+            network.Refuses = (ip, asker) => ip == IpOf(selective) && asker == first.Address;
+            var sent = await ProposedV6(network);
+            var (fn, args) = Assert.Single(sent);
+            Assert.Equal("proposeValidatorChange", fn);
+            Assert.Equal(keys.Skip(3).Select(Base).OrderBy(a => a, StringComparer.Ordinal), (List<string>)args[0]);
+            Assert.Equal(keys.Take(3).Where(k => k != first).Select(Base).OrderBy(a => a, StringComparer.Ordinal), (List<string>)args[1]);
+        }
+
+        /// <summary>One pass of the V6 sender as the validator in turn, with no change pending; what it sent.</summary>
+        private static async Task<List<(string Function, object[] Args)>> ProposedV6(BaseSignerSetTests.ValidatorNetwork network)
+        {
+            var sent = new List<(string Function, object[] Args)>();
+            var (priorFactory, priorSubmit, priorEta) = (Globals.HttpClientFactory, BaseValidatorSyncService.SubmitForTests, BaseValidatorSyncService.PendingChangeEtaForTests);
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, args) => { lock (sent) sent.Add((f, args)); return Task.FromResult<string?>("0xtx"); };
+            BaseValidatorSyncService.PendingChangeEtaForTests = () => Task.FromResult<System.Numerics.BigInteger?>(0);
+            try
+            {
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+                BaseValidatorSyncService.SignerViewCache = null;
+                await BaseValidatorSyncService.SyncOnceAsync();
+                System.Threading.SpinWait.SpinUntil(() => BaseSignerSetTests.ValidatorNetwork.Answering == 0, TimeSpan.FromSeconds(10));
+                return sent;
+            }
+            finally
+            {
+                Globals.HttpClientFactory = priorFactory;
+                BaseValidatorSyncService.SubmitForTests = priorSubmit;
+                BaseValidatorSyncService.PendingChangeEtaForTests = priorEta;
+                BaseValidatorSyncService.ForgetLeftOutAnswers();
+            }
+        }
     }
 }

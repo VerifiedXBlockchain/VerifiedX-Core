@@ -37,7 +37,7 @@ else approves anything. No owner, admin or pause key. Every message is EIP-712 t
 |---|---|---|---|
 | Mint against a VFX lock | `Mint(to, amount, lockId, nonce, vfxHeight, vfxBlockHash)` | 2/3 of the validators | No |
 | Refund a burn VFX cannot pay | `Refund(to, amount, burnId)` | 2/3 | No |
-| Change the list (add and remove in one) | `ProposeValidatorChange(add[], remove[], vfxBlockHeight, adminNonce)`, then `executeValidatorChange()` by anyone | 2/3, and each new validator signs the same message itself | Yes |
+| Change the list (add and remove in one) | `ProposeValidatorChange(add[], remove[], vfxBlockHeight, adminNonce)`, then `executeValidatorChange()` by anyone | 2/3, and each new validator signs `AcceptSeat(validator, vfxBlockHeight, adminNonce)` for its own seat (`SEAT_SIGNATURES()` = 1; the first V6 build took a signature over the whole change) | Yes |
 | Clear validators that went dark | `ProposeRemoval(validators[], vfxBlockHeight, adminNonce)`, then `executeRemoval()` | a majority | Yes |
 | Upgrade the code | `ProposeUpgrade(implementation, adminNonce)`, then `executeUpgrade()` | 2/3 | Yes |
 | Change the delay (48 hours to 30 days) | `ProposeUpgradeDelay(delay, adminNonce)`, then `executeUpgradeDelay()` | 2/3 | Yes |

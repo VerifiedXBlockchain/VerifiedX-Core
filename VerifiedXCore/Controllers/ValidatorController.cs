@@ -96,11 +96,16 @@ namespace VerifiedXCore.Controllers
             var reqIp = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
             try
             {
-                var (signature, reason) = await Bitcoin.Services.BaseValidatorSyncService.SignValidatorUpdateAsync(request);
+                var leftOutSigned = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var (signature, reason) = await Bitcoin.Services.BaseValidatorSyncService.SignValidatorUpdateAsync(request, leftOutSigned);
                 if (signature == null)
                 {
                     LogUtility.Log($"[BaseValidatorSync] SignValidatorUpdate REJECTED from IP={reqIp}, action={request?.Action}, epoch={request?.VfxBlockHeight}: {reason}",
                         "ValidatorController.SignValidatorUpdate");
+                    // A part refused because a candidate it leaves out signed its own seat here: that signature goes back to the
+                    // member that asked, which can then send the full list. Sent with 200 so the asker reads the body.
+                    if (leftOutSigned.Count > 0)
+                        return Ok(JsonConvert.SerializeObject(new { Success = false, Message = reason, LeftOutSignatures = leftOutSigned }));
                     return StatusCode(403, JsonConvert.SerializeObject(new { Success = false, Message = reason }));
                 }
                 return Ok(JsonConvert.SerializeObject(new { Success = true, Signature = signature }));

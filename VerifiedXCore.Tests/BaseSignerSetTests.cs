@@ -409,9 +409,16 @@ namespace VerifiedXCore.Tests
             // it left out, whoever collects and whichever list would land first.
             network.Down.Clear();
             BaseValidatorSyncService.ForgetLeftOutAnswers();
-            var refused = Refusal(await AskSigned(_seed2, "ADD", part, Epoch, 8));
+            // Its signature goes back to the member that asked (with 200, so the member reads it), which can send the full list.
+            var refusedWithIt = await AskSigned(_seed2, "ADD", part, Epoch, 8);
+            Assert.Equal(HttpStatusCode.OK, refusedWithIt.Code);
+            Assert.Null(refusedWithIt.Body["Signature"]?.Value<string>());
+            var refused = refusedWithIt.Body.Value<string>("Message")!;
             Assert.StartsWith(BaseValidatorSyncService.LeftOutSignsReason, refused);
             Assert.Contains(adds[0], refused);
+            var handedBack = Assert.Single(((JObject)refusedWithIt.Body["LeftOutSignatures"]!).Properties());
+            Assert.Equal(adds[0], handedBack.Name, StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(adds[0], ValidatorEthKeyService.RecoverSigner(VbtcbTypedData.AddValidatorsDigest(adds, Epoch, 8, 8453, Proxy), handedBack.Value.Value<string>(), personalMessage: false), StringComparer.OrdinalIgnoreCase);
 
             // One that takes the request and never answers is absent, and costs this node the short wait only: its
             // signature still reaches the member that asked within that member's deadline.
@@ -499,6 +506,11 @@ namespace VerifiedXCore.Tests
             public readonly HashSet<string> Down = new();
             /// <summary>By IP: nodes that take a request and never answer it.</summary>
             public readonly HashSet<string> Silent = new();
+            /// <summary>
+            /// Whether the node at an IP (first argument) does not answer a request from the node with a VFX address (second): a
+            /// node that answers some nodes and not others.
+            /// </summary>
+            public Func<string, string, bool>? Refuses;
             /// <summary>One node answers at a time: each answers as Globals.ValidatorAddress, which the process has one of.</summary>
             private readonly System.Threading.SemaphoreSlim _oneAnswering = new(1, 1);
             /// <summary>
@@ -524,6 +536,7 @@ namespace VerifiedXCore.Tests
                     var ip = request.RequestUri!.Host;
                     if (_net.Down.Contains(ip) || _net._addressAt(ip) is not { } address) throw new System.Net.Http.HttpRequestException("unreachable");
                     if (_net.Silent.Contains(ip)) await Task.Delay(System.Threading.Timeout.Infinite, ct);
+                    if (_net.Refuses?.Invoke(ip, Globals.ValidatorAddress) == true) throw new System.Net.Http.HttpRequestException("refused");
                     var body = await request.Content!.ReadAsStringAsync(ct);
                     var turn = _answering.Value ? _net._oneAskedWhileAnswering : _net._oneAnswering;
                     await turn.WaitAsync(ct);
@@ -2126,6 +2139,146 @@ namespace VerifiedXCore.Tests
                 Balance(_new1, 5_000M);
                 Balance(_new2, 5_000M);
             }
+        }
+
+        // ── Newcomers that pick whom they answer ─────────────────────────────────────────────────────────────
+
+        /// <summary>Two more incumbents, so the epoch has two seats for the two funded newcomers; the network of all nine.</summary>
+        private (V Seed4, V Seed5, Dictionary<string, V> At) FiveIncumbents()
+        {
+            V seed4 = NewKey(), seed5 = NewKey();
+            foreach (var v in new[] { seed4, seed5 })
+            {
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x") });
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = v.Address, Balance = 5_000M, Nonce = 0 });
+            }
+            BlockchainData.GetBlocks().InsertSafe(new Block
+            {
+                Height = Epoch - 99, Hash = $"more-registrations-{Guid.NewGuid():N}",
+                Transactions = new[] { seed4, seed5 }.Select((v, i) => new Transaction
+                {
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = "rr" + i,
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = $"10.0.1.{i + 1}", FrostPublicKey = v.Pub, IsS3C = false }),
+                }).ToList(),
+            });
+            VBTCValidatorRegistry.InvalidateCache();
+            var at = new[] { _me, _seed2, _seed3, _new1, _new2, _unfunded }.Select((v, i) => (v, ip: $"10.0.0.{i + 1}"))
+                .Concat(new[] { seed4, seed5 }.Select((v, i) => (v, ip: $"10.0.1.{i + 1}"))).ToDictionary(x => x.ip, x => x.v);
+            return (seed4, seed5, at);
+        }
+
+        /// <summary>
+        /// A newcomer that signs its own seat for the nodes that check it, and not for the member collecting the
+        /// signatures, does not hold the epoch's additions back. Whoever it signed for (the other newcomer, before signing
+        /// its own seat over the shorter list) hands its signature back, and the member sends the full list with both seats.
+        /// </summary>
+        [Fact]
+        public async Task ANewcomerThatSignsOnlyForTheNodesCheckingIt_DoesNotBlockTheAdditions()
+        {
+            var (seed4, seed5, at) = FiveIncumbents();
+            Contract(8, _me, _seed2, _seed3, seed4, seed5);
+            var adds = BaseSignerSetPolicy.ForEpoch(Epoch, new[] { _me.Base, _seed2.Base, _seed3.Base, seed4.Base, seed5.Base })!.Adds.ToArray();
+            Assert.Equal(2, adds.Length);
+            var network = Net(at);
+            var picky = at.Single(kv => kv.Value.Base == adds[0]).Key;
+            network.Refuses = (ip, asker) => ip == picky && asker == _me.Address;   // answers everyone but the member collecting
+            var sent = new List<(string Function, object[] Args)>();
+            var priorFactory = Globals.HttpClientFactory;
+            Globals.HttpClientFactory = network;
+            BaseValidatorSyncService.SubmitForTests = (f, a) => { lock (sent) sent.Add((f, a)); return Task.FromResult<string?>("0xtx"); };
+            Globals.LastBlock = new Block { Height = Epoch + BaseSignerSetPolicy.SettleBlocks + 8 * BaseValidatorSyncService.SubmitTurnBlocks, Timestamp = TimeUtil.GetTime() };
+            try
+            {
+                await Settled(BaseValidatorSyncService.SyncOnceAsync());
+                var (fn, args) = Assert.Single(sent);
+                Assert.Equal("addValidatorBatch", fn);
+                Assert.Equal(adds, (List<string>)args[0]);
+                var digest = VbtcbTypedData.AddValidatorsDigest(adds, Epoch, 8, 8453, Proxy);
+                Assert.Equal(adds, ((List<byte[]>)args[3]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList());
+                var members = ((List<byte[]>)args[2]).Select(b => ValidatorEthKeyService.RecoverSigner(digest, "0x" + Convert.ToHexString(b), personalMessage: false)!.ToLowerInvariant()).ToList();
+                Assert.True(members.Distinct().Count() >= 4, $"{members.Count} member signatures");
+            }
+            finally
+            {
+                BaseValidatorSyncService.SubmitForTests = null;
+                Globals.HttpClientFactory = priorFactory;
+            }
+        }
+
+        /// <summary>
+        /// Newcomers that stop answering one round after another no longer stop the epoch's additions after
+        /// three rounds. Each costs one round, and the rounds go on while the list still loses someone, so the newcomers
+        /// that keep answering go in. Run on the routine all three senders (validators, casters, the V6 change) share.
+        /// </summary>
+        [Fact]
+        public async Task NewcomersDroppingOutRoundAfterRound_CostARoundEach_AndTheRestGoIn()
+        {
+            var full = Enumerable.Range(1, 6).Select(i => "0x" + i.ToString("x").PadLeft(40, '0')).ToArray();
+            var leaveAfter = new Dictionary<string, int> { [full[0]] = 0, [full[1]] = 1, [full[2]] = 2, [full[3]] = 3 };   // answers this many rounds, then stops
+            var asked = new Dictionary<string, int>();
+            var rounds = 0;
+            byte[] DigestOf(string[] list) { rounds++; return System.Text.Encoding.UTF8.GetBytes(string.Join(",", list)); }
+            Func<string, CancellationToken, Task<string?>> AskFor(string[] list, byte[] digest) => (m, _) =>
+            {
+                lock (asked) asked[m] = asked.TryGetValue(m, out var n) ? n + 1 : 1;
+                return Task.FromResult(leaveAfter.TryGetValue(m, out var stays) && asked[m] > stays ? null : $"{m}|{string.Join(",", list)}");
+            };
+            var (list, own, overFull) = await BaseValidatorSyncService.SeatSignaturesAsync(full, DigestOf, AskFor, _ => true);
+            Assert.Equal(new[] { full[4], full[5] }, list);
+            Assert.Equal(5, rounds);                                                  // one round per newcomer that left, and the last
+            Assert.Equal(list, own.Keys.OrderBy(k => k, StringComparer.Ordinal));
+            Assert.All(own, kv => Assert.Equal($"{kv.Key}|{string.Join(",", list)}", kv.Value));   // each over the list that is sent
+            Assert.Equal(full.Skip(1), overFull.Keys.OrderBy(k => k, StringComparer.Ordinal));     // the first round's, over the full list
+
+            // Nobody answers: nothing to add, after one round.
+            rounds = 0;
+            var none = await BaseValidatorSyncService.SeatSignaturesAsync(full, DigestOf, (_, _) => (_, _) => Task.FromResult<string?>(null), _ => true);
+            Assert.Empty(none.List);
+            Assert.Equal(1, rounds);
+        }
+
+        /// <summary>
+        /// A newcomer whose read of the contract is out of date (an admin change just went through) no longer
+        /// refuses its own seat until its read expires, to the member collecting and to the nodes checking it alike, so a
+        /// member asking just then cannot have it left out. A request naming a higher admin nonce than the read held has the
+        /// contract read again, at most once a second; a lower one never does.
+        /// </summary>
+        [Fact]
+        public async Task ANewcomerWhoseContractReadIsOutOfDate_ReadsItAgain_ForAHigherNonce()
+        {
+            var reads = 0;
+            var nonce = 7;
+            BaseValidatorSyncService.SignerViewCache = null;
+            BaseBridgeService.ReadSignerViewForTests = () =>
+            {
+                Interlocked.Increment(ref reads);
+                return Task.FromResult<BaseBridgeService.SignerView?>(new BaseBridgeService.SignerView(new[] { _me.Base, _seed2.Base, _seed3.Base }, 4, 2, nonce,
+                    new[] { _me.Base, _seed2.Base, _seed3.Base }, 2));
+            };
+            var first = BaseSignerSetPolicy.ForEpoch(Epoch, new[] { _me.Base, _seed2.Base, _seed3.Base })!.Adds.Single();
+            var newcomer = first == _new1.Base ? _new1 : _new2;
+            Globals.ValidatorAddress = newcomer.Address;
+            SignedBy(newcomer, await Ask("ADD", new[] { first }, Epoch, 7), VbtcbTypedData.AddValidatorsDigest(new[] { first }, Epoch, 7, 8453, Proxy));
+            Assert.Equal(1, reads);
+
+            nonce = 8;                                                                // an admin change went through on Base
+            Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 8)));   // the read is under a second old
+            Assert.Equal(1, reads);
+            var held = BaseValidatorSyncService.SignerViewCache!.Value;
+            BaseValidatorSyncService.SignerViewCache = (held.At - BaseValidatorSyncService.SignerViewRefreshAfter, held.Contract, held.View);
+            SignedBy(newcomer, await Ask("ADD", new[] { first }, Epoch, 8), VbtcbTypedData.AddValidatorsDigest(new[] { first }, Epoch, 8, 8453, Proxy));
+            Assert.Equal(2, reads);
+
+            // A lower nonce never reads again, and a higher one at most once a second, however often it is asked.
+            Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 7)));
+            for (var i = 0; i < 5; i++) Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 9)));
+            Assert.Equal(2, reads);
+            held = BaseValidatorSyncService.SignerViewCache!.Value;
+            BaseValidatorSyncService.SignerViewCache = (held.At - BaseValidatorSyncService.SignerViewRefreshAfter, held.Contract, held.View);
+            Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 7)));
+            Assert.Equal(2, reads);
+            for (var i = 0; i < 5; i++) Assert.Contains("Admin nonce", Refusal(await Ask("ADD", new[] { first }, Epoch, 9)));
+            Assert.Equal(3, reads);
         }
     }
 }
