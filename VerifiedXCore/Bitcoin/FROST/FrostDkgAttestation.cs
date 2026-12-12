@@ -482,6 +482,36 @@ namespace VerifiedXCore.Bitcoin.FROST
         public static List<VBTCValidator> EligibleAtTip() =>
             VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetActiveValidatorsAt(Globals.LastBlock?.Height ?? -1), (Globals.LastBlock?.Height ?? -1) + 1);
 
+        /// <summary>The validators a signing node's holders' room is for, by the class of key they hold (node-local).</summary>
+        /// <param name="PublicHolders">Who may lead there for a public key (and a re-key's key) it holds.</param>
+        /// <param name="S3CHolders">Who may lead there for an S3C vault's key it holds.</param>
+        /// <param name="Count">How many leaders the room is sized for, beside the casters.</param>
+        public sealed record SigningLeaders(HashSet<string> PublicHolders, HashSet<string> S3CHolders, int Count);
+
+        /// <summary>
+        /// The leaders of this node's holders' room (FrostSessions), read at the tip: the room is sized by them and a key's
+        /// holder leads there only if it is one of them for its key's class, so the room is full only when every one of them
+        /// holds its places. Below SeatRolesHeight, or before a seat set is in force, the active validators as the registry
+        /// reads them, as before. From it the holders a key's class has: the seats in force for public keys (a seat that
+        /// asked to leave included, as it holds its keys until they move) and the active S3C validators for S3C keys. The
+        /// registry's active set alone is neither: it pushed a key-holding seat it had aged out into its vault's requester
+        /// places, and sized the room by validators that hold no key.
+        /// </summary>
+        public static SigningLeaders SigningLeadersAtTip()
+        {
+            var tip = Globals.LastBlock?.Height ?? -1;
+            var active = Services.VBTCValidatorRegistry.GetActiveValidatorsAt(tip);
+            var seats = tip + 1 >= Globals.SeatRolesHeight ? VerifiedXCore.Services.ValidatorSeats.SetInForceAt(tip + 1)?.Members : null;
+            if (seats == null)
+            {
+                var all = new HashSet<string>(active.Where(v => v != null && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+                return new SigningLeaders(all, all, Services.VBTCValidatorRegistry.GetActiveValidatorCount());
+            }
+            var s3c = new HashSet<string>(active.Where(v => v != null && v.IsActive && v.IsS3C && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+            var seatSet = new HashSet<string>(seats, StringComparer.Ordinal);
+            return new SigningLeaders(seatSet, s3c, seatSet.Count + s3c.Count);
+        }
+
         /// <summary>
         /// Why a ceremony with these participants is not joined for their class, or null. The contract check
         /// (<see cref="Validate"/>) counts a participant only if it is of the vault's class, public or S3C, and a re-key's

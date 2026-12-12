@@ -370,8 +370,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(each, pinned.Inputs.Count);
             HoldShare(vault.Uid);
             Serve();
-            Assert.False(FrostSigningAuthorization.IsActiveValidator(former[0].Address));
-            Assert.True(FrostSigningAuthorization.IsActiveValidator(Signers[0].Address));
+            Assert.False(FrostSigningAuthorization.LeadsInTheHoldersRoom(former[0].Address, vault.Uid));
+            Assert.True(FrostSigningAuthorization.LeadsInTheHoldersRoom(Signers[0].Address, vault.Uid));
 
             var at = Now;
             foreach (var holder in former)

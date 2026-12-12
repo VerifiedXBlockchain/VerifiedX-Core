@@ -693,9 +693,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public const long HonestSessionTextBytes = 8192;
 
         /// <summary>
-        /// The leaders the holders' and casters' room is for: the active validators, and the casters (a caster leads there
-        /// whether or not the registry names it), each with <see cref="MAX_SIGNING_SESSIONS_PER_LEADER"/> places. A caster
-        /// the registry also names is counted twice, which only makes the room larger.
+        /// The leaders the holders' and casters' room is for: the key holders' set (FrostDkgAttestation.SigningLeadersAtTip:
+        /// the seats and S3C validators from SeatRolesHeight, the active validators below it), and the casters (a caster
+        /// leads there whether or not that set names it), each with <see cref="MAX_SIGNING_SESSIONS_PER_LEADER"/> places. A
+        /// caster the set also names is counted twice, which only makes the room larger.
         /// </summary>
         /// <summary>The holders' and casters' room as a start is judged against now.</summary>
         internal static int HoldersRoomNow() => SigningRoomForValidators(ActiveValidatorCount());
@@ -703,7 +704,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         private static int ActiveValidatorCount()
         {
             var validators = 0;
-            try { validators = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorCount(); }
+            try { validators = FrostDkgAttestation.SigningLeadersAtTip().Count; }   // the leaders a holder is checked against
             catch { }
             int casters;
             lock (Globals.KnownCastersLock) casters = Globals.KnownCasters.Count;
