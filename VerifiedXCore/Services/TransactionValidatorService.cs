@@ -731,6 +731,11 @@ namespace VerifiedXCore.Services
                 if (watchedUidError != null)
                     return (txResult, watchedUidError);
 
+                // Nor under a vault UID made for another address.
+                var anothersVaultUidError = LedgerIntegrityRules.CreatedUidIsNotAnothersVault(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));
+                if (anothersVaultUidError != null)
+                    return (txResult, anothersVaultUidError);
+
                 // Nor under the UID of a contract burned from the path-audit rules.
                 var burnedUidError = LedgerIntegrityRules.CreatedUidWasNeverBurned(txRequest, blockHeight ?? (Globals.LastBlock.Height + 1));
                 if (burnedUidError != null)

@@ -290,6 +290,57 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>A new vBTC V2 contract UID. The DKG runs under this id so the attestations name the contract.</summary>
         public static string NewContractUid() => Guid.NewGuid().ToString("N") + ":" + VerifiedXCore.Utilities.TimeUtil.GetTime().ToString();
 
+        // A vault UID made for its owner has 48 hex digits before its time: 32 of hash and 16 of salt. A GUID has 32, and no
+        // wallet generator makes 48, so such a UID is told apart from every other contract's (IsBoundUidForm).
+        private const int BoundUidHashDigits = 32;
+        private const int BoundUidSaltDigits = 16;
+        private const int BoundUidDigits = BoundUidHashDigits + BoundUidSaltDigits;
+
+        /// <summary>
+        /// A new vBTC V2 vault UID bound to <paramref name="owner"/>: the first 32 hex digits of SHA-256 over the owner, the
+        /// time and a random salt, then the salt (16 hex digits), then ":" and the time. Only the owner can create a contract
+        /// under it (<see cref="UidBoundTo"/>, from Globals.VaultUidBoundHeight), and the salt keeps two UIDs made in one
+        /// second, on one node or on two, apart. It has the contract UID format (lowercase hex, ":", digits).
+        /// </summary>
+        public static string NewContractUid(string owner)
+        {
+            var time = VerifiedXCore.Utilities.TimeUtil.GetTime();
+            var salt = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(BoundUidSaltDigits / 2)).ToLowerInvariant();
+            return BoundUidHash(owner, time, salt) + salt + ":" + time.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static string BoundUidHash(string owner, long time, string salt) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                $"VFX-VAULT-UID|{owner}|{time.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{salt}"))).ToLowerInvariant()[..BoundUidHashDigits];
+
+        /// <summary>
+        /// Whether <paramref name="uid"/> has the form of a vault UID made for an owner: 48 lowercase hex digits, ":" and the
+        /// time. Whoever it was made for, only that address may create a contract under it.
+        /// </summary>
+        public static bool IsBoundUidForm(string? uid)
+        {
+            if (uid == null || uid.Length <= BoundUidDigits + 1 || uid.Length > BoundUidDigits + 21 || uid[BoundUidDigits] != ':') return false;
+            for (var i = 0; i < BoundUidDigits; i++)
+                if (uid[i] is not ((>= '0' and <= '9') or (>= 'a' and <= 'f'))) return false;
+            for (var i = BoundUidDigits + 1; i < uid.Length; i++)
+                if (uid[i] is < '0' or > '9') return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="uid"/> was made for <paramref name="owner"/> by <see cref="NewContractUid(string)"/>: its hash
+        /// part is the hash of the owner, its time and its salt. A front-runner that saw the owner's ceremony cannot create a
+        /// contract under its UID (it would need a hash of its own address to equal the owner's), so the owner's creation is
+        /// not refused and no node hands out the front-runner's deposit address under that UID.
+        /// </summary>
+        public static bool UidBoundTo(string? uid, string? owner)
+        {
+            if (string.IsNullOrEmpty(owner) || !IsBoundUidForm(uid)) return false;
+            if (!long.TryParse(uid!.AsSpan(BoundUidDigits + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var time)) return false;
+            var salt = uid.Substring(BoundUidHashDigits, BoundUidSaltDigits);
+            return string.Equals(BoundUidHash(owner, time, salt), uid[..BoundUidHashDigits], StringComparison.Ordinal);
+        }
+
         /// <summary>The Bitcoin network consensus uses: fixed by the chain, not by configuration.</summary>
         public static Network ConsensusNetwork => Globals.IsTestNet ? Network.VfxSignet : Network.Main;
 
