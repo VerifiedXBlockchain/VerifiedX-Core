@@ -116,6 +116,18 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Ecvrf.ProofLength * 2, block.VrfProof!.Length);
         }
 
+        [Fact]
+        public async Task The_producer_proves_without_multiplying_its_key_or_nonce_in_variable_time()
+        {
+            Ecvrf.VariableTimeMultipliesForTests = 0;
+            var block = NextBlock(NewProducer());
+            Assert.NotNull(block.VrfProof);
+            Assert.Equal(0, Ecvrf.VariableTimeMultipliesForTests);
+            Assert.Null(BlockVrf.Refusal(block, BlockVrf.PreviousOf(block)));
+            Assert.Equal(4, Ecvrf.VariableTimeMultipliesForTests); // checking a proof multiplies by public scalars only
+            Assert.DoesNotContain(VrfStep, await StepsOf(block));
+        }
+
         public static TheoryData<string> Bends => new() { "no proof", "no mix", "another key's proof", "a mix that does not follow", "a proof whose checks are the identity" };
 
         [Theory]

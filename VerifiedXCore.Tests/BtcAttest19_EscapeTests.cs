@@ -964,5 +964,120 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.ReplacementRealSizeHeight = prior; }
         }
+
+        // ── Releases and raises of a withdrawal whose coins another holds ───────────────────────────────────
+
+        /// <summary>
+        /// A withdrawal S of one whole coin at 10 sat/vB (1,540 sats, 99 vB once signed) is taken over by T at 15 sat/vB
+        /// (2,310 sats, 142 vB with its change). Bitcoin nodes that hold T's transaction replace it only by one that pays at
+        /// least 2,310 sats plus its own relay cost, and more per byte. From the height a release or raise of S is compared
+        /// with T's transaction too: at 12 to 15 sat/vB it is refused and uses no slot, at 16 it is fixed. Once S is raised
+        /// above T, a raise or release of T is compared with S's raise the same way. Below the height only S's own
+        /// transactions were compared, and a release Bitcoin refuses was fixed.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AReleaseOrRaise_MustAlsoReplaceTheTransactionOfAnotherWithdrawalHoldingItsCoins(bool fromTheHeight)
+        {
+            var prior = (Globals.ReplacementRealSizeHeight, Globals.SharedCoinReplacementHeight);
+            Globals.ReplacementRealSizeHeight = 0;
+            Globals.SharedCoinReplacementHeight = fromTheHeight ? 0 : long.MaxValue;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 100_000);
+                await Deposit(vault.Script, 200_000);
+                await Mine(Transfer(vault.Uid, 0.001M));
+                var slow = await Mine(Request(vault.Uid, 0.001M, from: _holder));
+                var slowPin = Assert.Single(Row(slow, vault.Uid).Pins);
+                await Mine(Request(vault.Uid, 0.0005M, feeRate: 50));                     // holds the other coin
+                await AdvanceTo(slowPin.PinnedAtVfxHeight + Stuck);
+                var taker = await Mine(Request(vault.Uid, 0.0005M, feeRate: 15));
+                var taking = Assert.Single(Row(taker, vault.Uid).Pins);
+                Assert.Equal(slowPin.Inputs, taking.Inputs);
+                Assert.Equal(2_310, taking.FeeSats);
+                Assert.Equal(142, BtcCanonicalWithdrawal.SignedVSize(taking.TxHex, 1));
+
+                if (!fromTheHeight)
+                {
+                    await Mine(Release(vault.Uid, slow.Hash, 12, from: _holder));
+                    Assert.True(Row(slow, vault.Uid).Pins[^1].IsRelease);
+                    return;
+                }
+                foreach (var rate in new long[] { 12, 13, 14, 15 })
+                    await RefusedInBlock(Release(vault.Uid, slow.Hash, rate, from: _holder), "Name at least 16 sat/vB");
+                await RefusedInBlock(Bump(vault.Uid, slow.Hash, 15, from: _holder), "Name at least 16 sat/vB");
+                // The wallet's route says so before anything is signed.
+                var raw = Newtonsoft.Json.Linq.JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetRawReleaseWithdrawalTxData(new VerifiedXCore.Bitcoin.Controllers.VBTCWithdrawalFeeBumpPayload
+                {
+                    SmartContractUID = vault.Uid, RequestorAddress = _holder.Address, WithdrawalRequestHash = slow.Hash, FeeRate = 15,
+                }));
+                Assert.False((bool)raw["Success"]!);
+                Assert.Contains("Name at least 16 sat/vB", (string)raw["Message"]!);
+                Assert.Single(Row(slow, vault.Uid).Pins);                                 // no slot used
+
+                // Raised to 16 it replaces T on Bitcoin: more in all, and more per byte.
+                await Mine(Bump(vault.Uid, slow.Hash, 16, from: _holder));
+                var raised = Row(slow, vault.Uid).Pins[^1];
+                Assert.Equal(2_464, raised.FeeSats);
+                Assert.True(raised.FeeSats >= taking.FeeSats + 154);
+                Assert.True(raised.FeeSats * 142 > taking.FeeSats * BtcCanonicalWithdrawal.SignedVSize(raised.TxHex, 1));
+
+                // The other way round: T must now replace S's raise.
+                await RefusedInBlock(Bump(vault.Uid, taker.Hash, 22), "Name at least 23 sat/vB");
+                await RefusedInBlock(Release(vault.Uid, taker.Hash, 16), "Name at least 18 sat/vB");
+                Assert.Single(Row(taker, vault.Uid).Pins);
+                await Mine(Bump(vault.Uid, taker.Hash, 23));
+                Assert.Equal(2, Row(taker, vault.Uid).Pins.Count);
+            }
+            finally { (Globals.ReplacementRealSizeHeight, Globals.SharedCoinReplacementHeight) = prior; }
+        }
+
+        /// <summary>
+        /// Two withdrawals on the same two coins, to the same address for the same amount, one raised to the other's rate:
+        /// one Bitcoin transaction. It pays the first and the other is refunded. Its second input finds it on the refunded
+        /// one too; from the height that is not recorded as an unowed payment, since it paid what one of them was owed.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TwoWithdrawalsThatAreTheSameTwoCoinTransaction_ArePaidOnce_AndNothingIsRecordedAsUnowed(bool fromTheHeight)
+        {
+            var prior = Globals.SharedCoinReplacementHeight;
+            Globals.SharedCoinReplacementHeight = long.MaxValue;   // the raise that makes them one transaction is fixed below the height
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 60_000);
+                await Deposit(vault.Script, 60_000);
+                await Deposit(vault.Script, 200_000);
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 50));                       // holds the large coin, never taken here
+                await Mine(Transfer(vault.Uid, 0.001M));
+                await Mine(Transfer(vault.Uid, 0.001M, to: _other));
+                var slow = await Mine(Request(vault.Uid, 0.001M, from: _holder, feeRate: 1));
+                var slowPin = Assert.Single(Row(slow, vault.Uid).Pins);
+                Assert.Equal(2, slowPin.Inputs.Count);
+                await AdvanceTo(slowPin.PinnedAtVfxHeight + Stuck);
+                var twin = await Mine(Request(vault.Uid, 0.001M, from: _other, feeRate: 5));
+                Assert.Equal(slowPin.Inputs, Assert.Single(Row(twin, vault.Uid).Pins).Inputs);
+                await Mine(Bump(vault.Uid, slow.Hash, 5, from: _holder));
+                var bumped = Row(slow, vault.Uid).Pins[^1];
+                Assert.Equal(Row(twin, vault.Uid).Pins[0].Txid, bumped.Txid);
+
+                if (fromTheHeight) Globals.SharedCoinReplacementHeight = Tip + 1;
+                await Confirm(bumped);
+                Assert.Equal(VaultWithdrawalState.Settled, Row(slow, vault.Uid).State);
+                var voided = Row(twin, vault.Uid);
+                Assert.Equal(VaultWithdrawalState.Void, voided.State);
+                Assert.Equal(0.001M, await Spendable(vault.Uid, _other));                  // refunded in full
+                if (fromTheHeight) Assert.Null(voided.UnowedPaymentTxids);
+                else Assert.Equal(new[] { bumped.Txid }, voided.UnowedPaymentTxids);
+                await AssertBacked(vault.Uid, _holder, _other);
+            }
+            finally { Globals.SharedCoinReplacementHeight = prior; }
+        }
     }
 }

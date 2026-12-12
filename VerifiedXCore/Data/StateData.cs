@@ -206,9 +206,19 @@ namespace VerifiedXCore.Data
                     return true;
                 if (IsLiteDbIntegrityFailure(e))
                     return true;
+                // A document past LiteDB's size (thrown with no error code): the write did not happen, and the steps of the
+                // transaction before it did. Taken as a step that wrote, a bridge lock was recorded while its debit was lost
+                // (vBTC.b minted against an unchanged balance) and an unlock consumed its burn while its credit was lost.
+                // Every node fails the same way; the block is not applied anywhere.
+                if (IsDocumentTooLarge(e))
+                    return true;
             }
             return false;
         }
+
+        /// <summary>LiteDB's refusal of a document over its size, matched on its message: the bundled 5.0 build throws it with code 0.</summary>
+        internal static bool IsDocumentTooLarge(Exception? e) =>
+            e is LiteDB.LiteException && e.Message.StartsWith("Document size exceed", StringComparison.Ordinal);
 
         /// <summary>The message prefix of LiteDB's internal consistency check (ENSURE) in the bundled 5.0.15.</summary>
         internal const string LiteDbEnsurePrefix = "LiteDB ENSURE: ";
