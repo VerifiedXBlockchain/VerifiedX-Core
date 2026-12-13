@@ -2116,6 +2116,9 @@ namespace VerifiedXCore.Services
                                 var saleEntriesError = LedgerIntegrityRules.SaleEntriesNonNegative(txRequest, blockHeight);
                                 if (saleEntriesError != null)
                                     return (txResult, saleEntriesError);
+                                var salePaymentsOnlyError = LedgerIntegrityRules.SaleEntriesArePayments(transactions, saleRulesHeight);
+                                if (salePaymentsOnlyError != null)
+                                    return (txResult, salePaymentsOnlyError);
                                 var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
                                 if (scStateTreiRec == null && saleRulesHeight >= Globals.SaleCompleteContractRulesHeight)
                                     return (txResult, "SC does not exist.");

@@ -167,6 +167,7 @@ namespace VerifiedXCore
             Globals.RekeyFloorStepHeight = Globals.IsTestNet ? Globals.RekeyFloorStepTestnetHeight : Globals.RekeyFloorStepHeight;
             Globals.CheckBlockHealthHeight = Globals.IsTestNet ? Globals.CheckBlockHealthTestnetHeight : Globals.CheckBlockHealthHeight;
             Globals.RekeyPackageHashRecordedHeight = Globals.IsTestNet ? Globals.RekeyPackageHashRecordedTestnetHeight : Globals.RekeyPackageHashRecordedHeight;
+            Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -452,6 +453,7 @@ namespace VerifiedXCore
         /// 11 December 2026 and moves about 5,000 a day; checked against the tip on merge day.
         /// </summary>
         public const long CustomTestNetReportV2RulesHeight = 135_000;
+        public const long CustomTestNetSecondCheckRulesHeight = 145_000;
         /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
@@ -635,6 +637,7 @@ namespace VerifiedXCore
             Globals.RekeyFloorStepHeight = CustomTestNetReportV2RulesHeight;
             Globals.CheckBlockHealthHeight = CustomTestNetReportV2RulesHeight;
             Globals.RekeyPackageHashRecordedHeight = CustomTestNetReportV2RulesHeight;
+            Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

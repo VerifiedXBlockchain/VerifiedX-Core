@@ -1426,6 +1426,65 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// The size and nesting limits <see cref="ContractBodyAllowed"/> holds a new body to, for a body this node is about
+        /// to run for itself outside transaction validation (a wallet saving a contract it was sent): unpacked no further
+        /// than the most characters a body may have, its tokens counted, and its syntax and call depth read from the tree
+        /// without recursion, so the runner never meets a body its stack cannot hold. <paramref name="text"/> is the body's
+        /// text when it is within them. No height: what a node reads for itself. Null when the body is within them.
+        /// </summary>
+        public static string? ContractBodyReadRefusal(string? body, bool alreadyDecoded, out string? text)
+        {
+            text = null;
+            if (string.IsNullOrEmpty(body)) return "Contract code is empty.";
+            string decoded;
+            if (alreadyDecoded)
+                decoded = body;
+            else
+            {
+                byte[]? unpacked;
+                // Packed text is no longer than the text it unpacks to.
+                try { unpacked = SmartContractUtility.DecompressAtMost(BoundedDecode.Base64(body, 2 * MaxContractBodyChars), 2 * MaxContractBodyChars); }
+                catch { return "Contract code cannot be read."; }
+                if (unpacked == null)
+                    return $"Contract code is too large: more than {MaxContractBodyChars} characters.";
+                decoded = System.Text.Encoding.Unicode.GetString(unpacked);
+            }
+            if (decoded.Length > MaxContractBodyChars)
+                return $"Contract code is too large: {decoded.Length} characters, at most {MaxContractBodyChars}.";
+            try
+            {
+                var tokens = global::Trillium.Syntax.SyntaxTree.ParseTokens(decoded).Length;
+                if (tokens > MaxContractBodyTokens)
+                    return $"Contract code is too large: {tokens} tokens, at most {MaxContractBodyTokens}.";
+                var tree = ParseContractBody(decoded);
+                if (tree.Diagnostics.Any(d => d.Message == global::Trillium.Syntax.SyntaxTree.NestingTooDeepMessage))
+                    return "Contract code is nested too deeply.";
+                if (CompileRefusal(tree.Root) is { } compileRefusal)
+                    return compileRefusal;
+                if (tree.Diagnostics.Length == 0)
+                {
+                    var (callDepth, calls) = ContractCallCost(tree.Root);
+                    if (callDepth > MaxContractCallDepth)
+                        return "Contract code nests calls too deeply.";
+                    if (calls > MaxContractCalls)
+                        return "Contract code makes too many calls.";
+                    var (callsWithBuiltins, callWork) = ContractCallWork(tree.Root);
+                    if (callsWithBuiltins > MaxContractCalls)
+                        return "Contract code makes too many calls.";
+                    if (callWork > MaxContractCallWork)
+                        return "Contract code calls more code than a contract may.";
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Contract body could not be read: {ex.Message}", "LedgerIntegrityRules.ContractBodyReadRefusal()");
+                return "Contract code cannot be read.";
+            }
+            text = decoded;
+            return null;
+        }
+
+        /// <summary>
         /// The most a run of the code can cost the evaluator, read from the syntax tree, so every node gets the same answer
         /// without running anything. Depth: the syntax depth of each function along the deepest call chain, added up (the
         /// evaluator's stack grows with it). Calls: the most function calls one run makes, every branch taken (its time
@@ -1903,6 +1962,42 @@ namespace VerifiedXCore.Services
             foreach (var e in entries)
                 if (e == null || e.Amount < 0M || e.Fee < 0M)
                     return "Every entry of a sale completion must have a non-negative amount and fee.";
+            return null;
+        }
+
+        /// <summary>
+        /// The completion functions a sale payment's Data names: the function of the completion that carries it, as every
+        /// wallet writes it.
+        /// </summary>
+        private static readonly string[] SaleCompletionFunctions = { "Sale_Complete()", "M_Sale_Complete()" };
+
+        /// <summary>
+        /// Whether a sale completion's entry is a sale payment: an NFT_SALE transaction whose Data is an object naming a
+        /// sale completion. Such an entry moves coin and nothing else, on the chain and in the wallets it pays. Never throws.
+        /// </summary>
+        public static bool IsSalePayment(Transaction? entry)
+        {
+            if (entry?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(entry.Data)) return false;
+            try
+            {
+                var function = ConsensusData.ParseObjectNoDates(entry.Data)["Function"];
+                return function?.Type == JTokenType.String && SaleCompletionFunctions.Contains((string?)function);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// From Globals.SaleEntriesPaymentsOnlyHeight (the block's height; at admission the tip + 1) every entry a sale
+        /// completion carries is a sale payment (<see cref="IsSalePayment"/>). The validator checks the entries' amounts,
+        /// addresses and signatures, and each wallet an entry pays reads it as a transaction of its own type: an entry of
+        /// any other type or function would be read by that wallet as something it never was. Null when the rule passes.
+        /// </summary>
+        public static string? SaleEntriesArePayments(IEnumerable<Transaction?>? entries, long height)
+        {
+            if (entries == null || height < Globals.SaleEntriesPaymentsOnlyHeight) return null;
+            foreach (var e in entries)
+                if (!IsSalePayment(e))
+                    return "Every entry of a sale completion must be a sale payment.";
             return null;
         }
 
