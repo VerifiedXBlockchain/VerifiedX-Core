@@ -83,8 +83,18 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         private readonly Func<CancellationToken, Task<List<IPEndPoint>>> _discover;
         private readonly List<IBtcSource> _fallbacks;
         private readonly Func<List<IBtcSource>> _validators;
-        /// <summary>The validating Bitcoin nodes asked which blocks Bitcoin accepts (see <see cref="ConfirmAsync"/>); null when none is asked (a test's own sources).</summary>
-        private readonly List<IBtcValidatingSource>? _validating;
+        /// <summary>The public explorers, asked which blocks Bitcoin accepts while this validator has no working node of its own (see <see cref="ConfirmAsync"/>).</summary>
+        private readonly List<IBtcValidatingSource>? _explorers;
+        /// <summary>The operator's own validating node (BtcNodeRpc), asked alone once it is found usable.</summary>
+        private readonly IBtcOwnNode? _ownNode;
+        /// <summary>Whether validating nodes are asked at all: not when a test supplies its own peers and nothing else.</summary>
+        private readonly bool _validates;
+        private DateTime _ownNodeCheckedAt = DateTime.MinValue;
+        /// <summary>How often a working own node is checked again, and a node that could not be used is tried again.</summary>
+        internal TimeSpan OwnNodeRecheck = TimeSpan.FromMinutes(10), OwnNodeRetry = TimeSpan.FromMinutes(1);
+        /// <summary>The operator's own Bitcoin node as last checked (<see cref="BtcOwnNode"/>).</summary>
+        public BtcOwnNodeState OwnNodeState { get; private set; }
+        public string? OwnNodeProblem { get; private set; }
         /// <summary>The highest block of the best chain a validating node holds on its main chain, with its hash: it and every block below it are valid Bitcoin.</summary>
         private sealed record Mark(long Height, string Hash);
         /// <summary>
@@ -136,7 +146,7 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         {
             get
             {
-                if (_validating == null) return long.MaxValue;
+                if (!_validates) return long.MaxValue;
                 foreach (var mark in _confirmed)
                     if (_chain.At(mark.Height)?.Hash == mark.Hash) return Math.Max(mark.Height, _chain.CheckpointHeight);
                 return _chain.CheckpointHeight;
@@ -150,12 +160,18 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         /// <param name="discover">Where peer addresses come from; the DNS seeds by default.</param>
         /// <param name="fallbacks">Sources asked when no peer delivers; the public explorers by default.</param>
         /// <param name="validators">The other validators asked for their headers this round; a few of the active ones, at random, by default.</param>
-        /// <param name="validating">The validating Bitcoin nodes asked which blocks Bitcoin accepts; the operator's own node or the public explorers by default, none when a test supplies its own peers.</param>
+        /// <param name="validating">The explorers asked which blocks Bitcoin accepts while there is no working own node; the public ones by default, none when a test supplies its own peers.</param>
+        /// <param name="ownNode">The operator's own validating node; the one BtcNodeRpc names by default, none when a test supplies its own peers.</param>
         public BtcLightClient(Network network, BtcHeaderChain chain, string blockDir,
             Func<Network, IPEndPoint, IBtcSource?>? connect = null, Func<CancellationToken, Task<List<IPEndPoint>>>? discover = null,
-            List<IBtcSource>? fallbacks = null, Func<List<IBtcSource>>? validators = null, List<IBtcValidatingSource>? validating = null)
+            List<IBtcSource>? fallbacks = null, Func<List<IBtcSource>>? validators = null, List<IBtcValidatingSource>? validating = null,
+            IBtcOwnNode? ownNode = null)
         {
-            _validating = validating ?? (connect == null ? BtcValidatingSources.For(network) : null);
+            _explorers = validating ?? (connect == null ? BtcEsploraSource.For(network).Cast<IBtcValidatingSource>().ToList() : null);
+            _ownNode = ownNode ?? (connect == null ? BtcOwnNode.Configured() : null);
+            _validates = _explorers != null || _ownNode != null;
+            OwnNodeState = _ownNode == null ? BtcOwnNodeState.None : BtcOwnNodeState.Unusable;
+            OwnNodeProblem = _ownNode == null ? null : "not checked yet";
             _validators = validators ?? (connect == null && AsksValidators(network) ? SomeActiveValidators : () => new List<IBtcSource>());
             _network = network;
             _chain = chain;
@@ -322,16 +338,27 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         /// </summary>
         internal async Task ConfirmAsync(CancellationToken ct)
         {
-            if (_validating == null || _validating.Count == 0) return;
+            if (!_validates) return;
+            await CheckOwnNodeAsync(ct);
             var tip = _chain.TipHeight;
             if (ConfirmedThrough >= tip || DateTime.UtcNow - _validatingAskedAt < ValidatingRound) return;
             _validatingAskedAt = DateTime.UtcNow;
 
             long held = -1, cap = long.MaxValue;
             (long Height, string Hash, string By)? refuse = null;
+            // A working own node is asked alone. Without one the explorers are, until a working own node is required.
+            var vfxHeight = (Globals.LastBlock?.Height ?? 0) + 1;
+            var sources = OwnNodeState == BtcOwnNodeState.Working ? new List<IBtcValidatingSource> { _ownNode! }
+                : BtcOwnNode.Required(vfxHeight) ? new List<IBtcValidatingSource>()
+                : _explorers ?? new List<IBtcValidatingSource>();
+            if (sources.Count == 0)
+            {
+                LastProblem = BtcOwnNode.Warning(OwnNodeState, OwnNodeProblem, vfxHeight) ?? "no validating Bitcoin node to ask";
+                return;
+            }
             var answered = false;
             var answeredAll = true;
-            foreach (var source in _validating)
+            foreach (var source in sources)
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(60));
@@ -377,6 +404,30 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
             var marks = new List<Mark>(MarksKept);
             for (var h = through; h > _chain.CheckpointHeight && marks.Count < MarksKept && _chain.At(h) is { } at; h--) marks.Add(new Mark(h, at.Hash));
             lock (_viewLock) _confirmed = marks.ToArray();
+        }
+
+        /// <summary>
+        /// Checks the operator's own node (<see cref="IBtcOwnNode.ProblemAsync"/>): again every <see cref="OwnNodeRecheck"/> while it
+        /// works, every <see cref="OwnNodeRetry"/> while it cannot be used. A change is logged.
+        /// </summary>
+        private async Task CheckOwnNodeAsync(CancellationToken ct)
+        {
+            if (_ownNode == null) return;
+            if (DateTime.UtcNow - _ownNodeCheckedAt < (OwnNodeState == BtcOwnNodeState.Working ? OwnNodeRecheck : OwnNodeRetry)) return;
+            _ownNodeCheckedAt = DateTime.UtcNow;
+            var checkpoint = _chain.At(_chain.CheckpointHeight)!;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            string? problem;
+            try { problem = await _ownNode.ProblemAsync(_chain.CheckpointHeight, checkpoint.Hash, timeout.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { problem = $"{_ownNode.Name} did not answer in time"; }
+            var state = problem == null ? BtcOwnNodeState.Working : BtcOwnNodeState.Unusable;
+            if (state != OwnNodeState || problem != OwnNodeProblem)
+            {
+                if (state == BtcOwnNodeState.Working) LogUtility.Log($"Own Bitcoin node {_ownNode.Name} is working; it alone is asked which Bitcoin blocks are valid.", "BtcLightClient.CheckOwnNodeAsync()");
+                else ErrorLogUtility.LogError($"Own Bitcoin node cannot be used: {problem}", "BtcLightClient.CheckOwnNodeAsync()");
+            }
+            (OwnNodeState, OwnNodeProblem) = (state, problem);
         }
 
         /// <summary>
@@ -771,6 +822,8 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
 
             var dir = Path.Combine(GetPathUtility.GetDatabasePath(), "BtcBlocks");
             Current = new BtcLightClient(network, chain, dir);
+            if (Current.OwnNodeState == BtcOwnNodeState.None)
+                Console.WriteLine($"[Bitcoin] {BtcOwnNode.Warning(BtcOwnNodeState.None, null, (Globals.LastBlock?.Height ?? 0) + 1)}");
             return Current;
         }
     }

@@ -22,15 +22,49 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         Task<BtcMainChainAnswer?> MainChainAtAsync(long height, CancellationToken ct);
     }
 
-    /// <summary>The validating nodes a signer asks: its operator's own Bitcoin node when one is configured (and then that alone), else the public explorers.</summary>
+    /// <summary>The operator's own validating Bitcoin node: asked as any validating node is, once it is found usable.</summary>
+    public interface IBtcOwnNode : IBtcValidatingSource
+    {
+        /// <summary>
+        /// Why it cannot be used yet, or null when it can: it does not answer, its block at the checkpoint height is not this
+        /// network's (<paramref name="checkpointHash"/>), or it is still on its first sync.
+        /// </summary>
+        Task<string?> ProblemAsync(long checkpointHeight, string checkpointHash, CancellationToken ct);
+    }
+
+    /// <summary>Whether this validator has its own validating Bitcoin node: none configured, configured but not usable, or working.</summary>
+    public enum BtcOwnNodeState { None, Unusable, Working }
+
+    /// <summary>
+    /// A signer without its own validating Bitcoin node takes the public explorers' word on which blocks Bitcoin accepts, and
+    /// one lying explorer then stops its reports. Signers are to run their own (a pruned Bitcoin Core node is enough). Until
+    /// <see cref="Globals.BtcOwnNodeRequiredHeight"/> one without a working node is warned and asks the explorers; from it, it
+    /// asks nobody and signs no report until it has one. Signer behaviour, not a rule of the chain: the height only makes
+    /// every validator switch at once.
+    /// </summary>
+    public static class BtcOwnNode
+    {
+        public static bool Required(long vfxHeight) => vfxHeight >= Globals.BtcOwnNodeRequiredHeight;
+
+        /// <summary>The operator's node from BtcNodeRpc=, or null when none is set (or it is not an http(s) URL).</summary>
+        public static IBtcOwnNode? Configured() =>
+            !string.IsNullOrWhiteSpace(Globals.BtcNodeRpc) && BtcCoreRpcSource.TryCreate(Globals.BtcNodeRpc, out var own) ? own : null;
+
+        /// <summary>What the operator is told about its own node at the block at <paramref name="vfxHeight"/>; null when it is working.</summary>
+        public static string? Warning(BtcOwnNodeState state, string? problem, long vfxHeight)
+        {
+            if (state == BtcOwnNodeState.Working) return null;
+            var why = state == BtcOwnNodeState.None
+                ? "this validator has no own Bitcoin node configured (BtcNodeRpc=)"
+                : $"this validator's own Bitcoin node (BtcNodeRpc=) cannot be used: {problem}";
+            if (Required(vfxHeight)) return $"{why}. It signs no Bitcoin report until it has a working one (see BtcNodeRpc in ConfigSetup.md).";
+            var from = Globals.BtcOwnNodeRequiredHeight == long.MaxValue ? "a coming release" : $"block {Globals.BtcOwnNodeRequiredHeight}";
+            return $"{why}. It takes the public explorers' word on which Bitcoin blocks are valid; from {from} a report signer needs its own Bitcoin node (a pruned Bitcoin Core node is enough; see BtcNodeRpc in ConfigSetup.md).";
+        }
+    }
+
     public static class BtcValidatingSources
     {
-        public static List<IBtcValidatingSource> For(Network network)
-        {
-            if (!string.IsNullOrWhiteSpace(Globals.BtcNodeRpc) && BtcCoreRpcSource.TryCreate(Globals.BtcNodeRpc, out var own) && own != null)
-                return new List<IBtcValidatingSource> { own };
-            return BtcEsploraSource.For(network).Cast<IBtcValidatingSource>().ToList();
-        }
 
         /// <summary>The most bytes of an answer read. A height or a hash is a few dozen; nothing past this is read.</summary>
         internal const int MaxAnswerBytes = 4096;
@@ -53,7 +87,7 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
     /// The operator's own Bitcoin Core node over its JSON-RPC interface (BtcNodeRpc=http://user:password@host:port in the
     /// config): getblockcount and getblockhash. A pruned node validates every block as a full one does.
     /// </summary>
-    public sealed class BtcCoreRpcSource : IBtcValidatingSource
+    public sealed class BtcCoreRpcSource : IBtcOwnNode
     {
         // Its own address, usually this machine: the client that follows no redirect, not the outside-service one.
         private static readonly HttpClient Http = CreateClient();
@@ -91,6 +125,27 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
             var text = await BtcValidatingSources.ReadSmallAsync(response, ct);
             if (text == null) return null;
             return VerifiedXCore.Utilities.BoundedJson.Parse(text, VerifiedXCore.Bitcoin.FROST.FrostRequestBodyLimits.SmallShape);
+        }
+
+        /// <summary>getblockchaininfo (not on its first sync) and getblockhash at the checkpoint height (this network's block).</summary>
+        public async Task<string?> ProblemAsync(long checkpointHeight, string checkpointHash, CancellationToken ct)
+        {
+            try
+            {
+                var info = await CallAsync("getblockchaininfo", Array.Empty<object>(), ct);
+                if (info?["result"] is not Newtonsoft.Json.Linq.JObject result)
+                    return $"{Name} does not answer getblockchaininfo (its address, the credentials, or rpcallowip/rpcbind)";
+                if (result["initialblockdownload"] is Newtonsoft.Json.Linq.JValue { Type: Newtonsoft.Json.Linq.JTokenType.Boolean } syncing && (bool)syncing)
+                    return $"{Name} is still on its first sync (initial block download)";
+                var at = await CallAsync("getblockhash", new object[] { checkpointHeight }, ct);
+                var hash = at?["result"] is Newtonsoft.Json.Linq.JValue { Type: Newtonsoft.Json.Linq.JTokenType.String } value ? (string?)value : null;
+                if (!string.Equals(hash, checkpointHash, StringComparison.Ordinal))
+                    return $"{Name} has {(hash == null ? "no block" : $"block {hash}")} at height {checkpointHeight}, not this network's {checkpointHash}: a node of another network";
+                return null;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return $"{Name} did not answer in time"; }
+            catch (OperationCanceledException) { throw; }
+            catch { return $"{Name} does not answer (its address, the credentials, or rpcallowip/rpcbind)"; }
         }
 
         public async Task<BtcMainChainAnswer?> MainChainAtAsync(long height, CancellationToken ct)

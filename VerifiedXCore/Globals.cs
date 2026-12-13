@@ -1680,6 +1680,14 @@ namespace VerifiedXCore
         public static long AttestationOutageSuspendHeight = long.MaxValue;
         public const long AttestationOutageSuspendTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
+        /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
+        /// Signer behaviour, not a rule of the chain: no block or transaction means anything else from it. A height so that every
+        /// validator switches at once, set per release. long.MaxValue on every network: not yet required.
+        /// </summary>
+        public static long BtcOwnNodeRequiredHeight = long.MaxValue;
+        public const long BtcOwnNodeRequiredTestnetHeight = long.MaxValue;
+        /// <summary>
         /// How long a stalled report must have stood on an unmoved attested state before a change point counts an attestation
         /// outage (two signer epochs): time for every honest seat's heartbeat to carry its endorsement.
         /// </summary>

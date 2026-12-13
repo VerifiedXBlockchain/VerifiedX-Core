@@ -65,6 +65,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                         Success = true,
                         Message = "FROST Validator Online",
                         ValidatorAddress = Globals.ValidatorAddress,
+                        // Whether this validator has its own validating Bitcoin node (None, Unusable, Working; NotStarted before it
+                        // follows Bitcoin): what is counted before a release requires one of every report signer. No address.
+                        BtcOwnNode = VerifiedXCore.Bitcoin.Attestation.Net.BtcLightClient.Current?.OwnNodeState.ToString() ?? "NotStarted",
                         Timestamp = TimeUtil.GetTime()
                     }, Formatting.Indented);
                     await context.Response.WriteAsync(response);

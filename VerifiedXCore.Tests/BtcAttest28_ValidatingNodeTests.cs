@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
     /// the test controls.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest28_ValidatingNodeTests : BtcAttestTestBase
+    public partial class BtcAttest28_ValidatingNodeTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032;
         private readonly Btc _btc = new(Checkpoint - 11);

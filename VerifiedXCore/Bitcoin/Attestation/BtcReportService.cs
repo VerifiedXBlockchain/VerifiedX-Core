@@ -355,6 +355,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? Waiting { get; set; }
         /// <summary>Set when this validator is a report signer of the epoch but its own Bitcoin view is behind the chain's.</summary>
         public string? SignerWarning { get; set; }
+        /// <summary>This validator's own Bitcoin node (BtcNodeRpc): None, Unusable or Working (Net.BtcOwnNode).</summary>
+        public string? OwnBitcoinNode { get; set; }
+        /// <summary>Set while it has no working own Bitcoin node: what that means now, and from when one is required.</summary>
+        public string? OwnBitcoinNodeWarning { get; set; }
         /// <summary>Set while the backfill sweep's position cannot be saved: a restart then may not offer a backfill still owed.</summary>
         public string? SweepPositionProblem { get; set; }
         public List<object> Offered { get; set; } = new();
@@ -393,6 +397,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static BtcReportStatus Status { get; private set; } = new();
         private static DateTime _signerWarningLogged = DateTime.MinValue;
+        private static DateTime _ownNodeWarningLogged = DateTime.MinValue;
 
         /// <summary>
         /// What this validator's next heartbeat endorses (<see cref="BtcSignerAttendance"/>): its signature over the report it
@@ -494,6 +499,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             };
             Status = status;
             var tip = status.VfxTip;
+
+            // A signer is to run its own validating Bitcoin node; one without a working node is told so, here and in the error
+            // log now and then (Net.BtcOwnNode). It is not stopped until a working own node is required.
+            if (view is Net.BtcLightClient client)
+            {
+                status.OwnBitcoinNode = client.OwnNodeState.ToString();
+                status.OwnBitcoinNodeWarning = Net.BtcOwnNode.Warning(client.OwnNodeState, client.OwnNodeProblem, tip + 1);
+                if (status.OwnBitcoinNodeWarning != null && DateTime.UtcNow - _ownNodeWarningLogged > TimeSpan.FromMinutes(30))
+                {
+                    _ownNodeWarningLogged = DateTime.UtcNow;
+                    ErrorLogUtility.LogError(status.OwnBitcoinNodeWarning, "BtcReportService.StepAsync()");
+                }
+            }
 
             // From the observation height the node follows Bitcoin; there is nothing to sign until the recording
             // height, when the chain's own view of Bitcoin starts.
