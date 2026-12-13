@@ -1405,7 +1405,7 @@ namespace VerifiedXCore.Services
         /// (<see cref="ContractClock.Prepare"/>, from that block's time): the cost of the code it runs less the cost of the
         /// body. 0 when that block would run the body as it is.
         /// </summary>
-        private static long ClockCompileWork(string text, global::Trillium.Syntax.SyntaxNode root, long height)
+        internal static long ClockCompileWork(string text, global::Trillium.Syntax.SyntaxNode root, long height)
         {
             string asRun;
             using (ContractClock.ForBlock(TimeUtil.GetTime(), height))
