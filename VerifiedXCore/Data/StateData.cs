@@ -1415,7 +1415,7 @@ namespace VerifiedXCore.Data
                         }
 
                         if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
-                            && PathAuditRulesAtTime(rtx.ConfirmTimestamp) && !DeferredVbtcTransferStillCovered(vbtcScUID, rtx.FromAddress, vbtcAmount.Value))
+                            && PathAuditRulesAtTime(rtx.ConfirmTimestamp) && !DeferredVbtcTransferStillCovered(vbtcScUID, rtx.FromAddress, vbtcAmount.Value, asOf != null ? asOf.Height + 1 : StateWriteContext.StampHeight))
                         {
                             // Judged again now that it falls due: nothing was taken from the sender when it was sent.
                             ErrorLogUtility.LogError($"UpdateTreiFromReserve: vBTC transfer {rtx.Hash} of {vbtcAmount.Value} on {vbtcScUID} from {rtx.FromAddress} is no longer covered by its sender's balance; not applied.", "StateData.UpdateTreiFromReserve()");
@@ -1971,7 +1971,7 @@ namespace VerifiedXCore.Data
                                     var vbtcScUID = vbtcData["ContractUID"]?.ToObject<string?>();
                                     var vbtcAmount = vbtcData["Amount"]?.ToObject<decimal?>();
                                     if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
-                                        && (height < Globals.PathAuditRulesHeight || DeferredVbtcTransferStillCovered(vbtcScUID, rTX.FromAddress, vbtcAmount.Value)))
+                                        && (height < Globals.PathAuditRulesHeight || DeferredVbtcTransferStillCovered(vbtcScUID, rTX.FromAddress, vbtcAmount.Value, height)))
                                     {
                                         ApplyVBTCV2LedgerPair(vbtcScUID, rTX.FromAddress, recoveryAddress, vbtcAmount.Value, rTX.Hash);
                                     }
@@ -3892,14 +3892,16 @@ namespace VerifiedXCore.Data
         /// claimed twice. (The owner of a vault of the earlier kind is judged as the owner only: its deposit is not
         /// in state, as for its transfers in a block.)
         /// </summary>
-        internal static bool DeferredVbtcTransferStillCovered(string scUID, string fromAddress, decimal amount)
+        /// <param name="ruleHeight">The height the owner's rules are judged at: the block after the one whose time made the
+        /// transfer fall due, or the block a recovery is applied in. Passed in, so a live node, a replay, a rebuild and a
+        /// snapshot restore all judge one settlement alike, whatever this node's tip is when it runs.</param>
+        internal static bool DeferredVbtcTransferStillCovered(string scUID, string fromAddress, decimal amount, long ruleHeight)
         {
             var contract = SmartContractStateTrei.GetSmartContractState(scUID);
             if (contract == null) return false;
             if (contract.OwnerAddress == fromAddress)
                 return !VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID)
-                    || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue,
-                        feesFromHeight: StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : (Globals.LastBlock?.Height ?? 0) + 1) >= amount;
+                    || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue, feesFromHeight: ruleHeight) >= amount;
             var held = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(contract, fromAddress);
             return held >= amount;
         }
