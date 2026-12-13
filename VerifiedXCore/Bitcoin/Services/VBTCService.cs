@@ -188,7 +188,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// From Globals.PathAuditRulesHeight the code must also be plain (LedgerIntegrityRules.VaultCodeIsPlain): the
         /// feature alone, and nothing that reads the clock, so the answer cannot differ between nodes or change later.
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, long LastAtMs)> _decompileFailures = new(StringComparer.Ordinal);
+        // ReadAt: the chain height the code was handed when it failed, or null when it was handed none.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, long LastAtMs, long? ReadAt)> _decompileFailures = new(StringComparer.Ordinal);
 
         /// <summary>How long a decompile failure taken as its answer is kept before the code is decompiled again.</summary>
         internal const long DecompileFailureHoldMs = 60_000;
@@ -202,17 +203,23 @@ namespace VerifiedXCore.Bitcoin.Services
         /// contract's: a failure kept for the life of the process let a fault of a few milliseconds (memory pressure, a race in
         /// the decompiler) make one node treat a real vault as none until it restarted, and refuse the blocks the network took.
         /// Code that always throws is decompiled at most three times in each hold.
+        /// A failure of code that was handed a chain height (<paramref name="readAt"/>) counts, and is held, for that height
+        /// alone: code that fails at one height may run at another, and a failure counted at another height starts the count again.
         /// </summary>
-        internal static bool DecompileFailureSettled(string key)
+        internal static bool DecompileFailureSettled(string key, long? readAt = null)
         {
             var now = DecompileClockMs();
-            return _decompileFailures.AddOrUpdate(key, _ => (1, now),
-                (_, held) => now - held.LastAtMs > DecompileFailureHoldMs ? (1, now) : (held.Count + 1, now)).Count >= 3;
+            return _decompileFailures.AddOrUpdate(key, _ => (1, now, readAt),
+                (_, held) => now - held.LastAtMs > DecompileFailureHoldMs || held.ReadAt != readAt ? (1, now, readAt) : (held.Count + 1, now, readAt)).Count >= 3;
         }
 
-        /// <summary>Whether a failure settled by <see cref="DecompileFailureSettled"/> is still held: answered without decompiling again.</summary>
-        internal static bool DecompileFailureHeld(string key) =>
-            _decompileFailures.TryGetValue(key, out var held) && held.Count >= 3 && DecompileClockMs() - held.LastAtMs <= DecompileFailureHoldMs;
+        /// <summary>
+        /// Whether a failure settled by <see cref="DecompileFailureSettled"/> is still held: answered without decompiling again.
+        /// A failure settled at a height is held only while the code would be handed that height again (<paramref name="heightNow"/>).
+        /// </summary>
+        internal static bool DecompileFailureHeld(string key, long? heightNow = null) =>
+            _decompileFailures.TryGetValue(key, out var held) && held.Count >= 3 && DecompileClockMs() - held.LastAtMs <= DecompileFailureHoldMs
+            && (held.ReadAt == null || held.ReadAt == heightNow);
 
         /// <summary>The code decompiled: failures before it were passing ones and count no more.</summary>
         internal static void DecompileSucceeded(string key) => _decompileFailures.TryRemove(key, out _);
@@ -311,15 +318,20 @@ namespace VerifiedXCore.Bitcoin.Services
                 && (cached.Budgeted || !budgeted))
                 return cached.IsV1;
 
-            if (!budgeted && DecompileFailureHeld("v1|" + scState.SmartContractUID + "|" + digest))
+            var heightBefore = VerifiedXCore.Services.ContractClock.HeightNow();
+            // A settled failure is held for the height the code failed at (or every height, when it was handed none): the
+            // answer at another height is the code's own there.
+            if (!budgeted && DecompileFailureHeld("v1|" + scState.SmartContractUID + "|" + digest, heightBefore))
                 return false; // a settled failure, until its hold lapses
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
-            var heightBefore = VerifiedXCore.Services.ContractClock.HeightNow();
             bool isV1;
             try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData)); }
             catch (Exception ex) when (!DecompileFaultIsNodeLocal(ex) && ex is not VerifiedXCore.Trillium.ContractReadLimitException) // a fault of this node's disk is passed on, as for V2
             {
-                DecompileFailureSettled("v1|" + scState.SmartContractUID + "|" + digest);
+                // Counted only when it was read at one height, as an answer is kept (below).
+                var failedAt = VerifiedXCore.Services.ContractClock.HeightHandedSince(mark);
+                if (failedAt == null || (failedAt == heightBefore && VerifiedXCore.Services.ContractClock.HeightNow() == heightBefore))
+                    DecompileFailureSettled("v1|" + scState.SmartContractUID + "|" + digest, failedAt);
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             DecompileSucceeded("v1|" + scState.SmartContractUID + "|" + digest);
