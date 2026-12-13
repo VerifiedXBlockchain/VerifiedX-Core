@@ -58,6 +58,44 @@ namespace VerifiedXCore.Tests
             finally { (Globals.CoinBacksHeight, Globals.VaultMadeWithinInputsHeight) = prior; }
         }
 
+        /// <summary>
+        /// An output past what its vault coins carried is a deposit, and still waits for those coins: a young coin spent with
+        /// Bitcoin from outside into an output whose own block credits little does not make the young coin's value spendable
+        /// sooner than the coin was.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AYoungCoinSpentWithOutsideBitcoin_WaitsAsLongAsTheYoungCoin(bool fromTheHeight)
+        {
+            var prior = (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight, Globals.VaultMadeWithinInputsHeight);
+            try
+            {
+                (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = (1, 1);
+                Globals.VaultMadeWithinInputsHeight = fromTheHeight ? 1 : long.MaxValue;
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var other = await CreateVault(H1 + 2);
+                const long OneBtc = 100_000_000;
+                // 9 BTC to the vault in a block that credits 54 BTC to vaults: it waits 12 blocks.
+                var big = Pay(null, (vault.Script, 9 * OneBtc), (other.Script, 45 * OneBtc));
+                await Report(_btc.Mine(big));
+                var young = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(big.GetHash().ToString(), 0))!;
+                var youngFrom = BtcDepositMaturity.SpendableFrom(young);
+
+                // Spent with half a bitcoin from outside into one output to the vault: its own block credits 9.5 BTC.
+                var outside = new NBitcoin.OutPoint(new NBitcoin.uint256(NBitcoin.RandomUtils.GetBytes(32)), 0);
+                var mixed = Pay(new[] { new NBitcoin.OutPoint(big.GetHash(), 0), outside }, (vault.Script, 9 * OneBtc + OneBtc / 2));
+                await Report(_btc.Mine(mixed));
+                var made = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(mixed.GetHash().ToString(), 0))!;
+
+                Assert.Equal(!fromTheHeight, made.VaultMade);
+                Assert.True(BtcDepositMaturity.SpendableFrom(made) >= youngFrom,
+                    $"the output is spendable from {BtcDepositMaturity.SpendableFrom(made)}, the young coin it spent from {youngFrom}");
+            }
+            finally { (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight, Globals.VaultMadeWithinInputsHeight) = prior; }
+        }
+
         [Fact]
         public async Task ARetiredKeysCoinSpentBackForLess_IsMadeByTheVault_AndBacks_FromTheHeight()
         {
