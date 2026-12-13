@@ -274,7 +274,8 @@ namespace VerifiedXCore.Services
             using var faults = NodeStateFaultException.Watching();
             // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the
             // transaction is judged runs within a budget of its own, and a read a limit stops refuses it.
-            using var reads = (blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) >= Globals.StoredReadBudgetHeight ? VerifiedXCore.Trillium.ContractReadScope.Begin() : null;
+            var readHeight = blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
+            using var reads = readHeight >= Globals.StoredReadBudgetHeight ? VerifiedXCore.Trillium.ContractReadScope.Begin(readHeight) : null;
             (bool, string) verdict;
             try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
             catch (VerifiedXCore.Trillium.ContractReadLimitException) when (reads?.Stopped != null) { verdict = (false, ""); }

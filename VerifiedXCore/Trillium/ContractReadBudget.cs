@@ -128,7 +128,12 @@ namespace VerifiedXCore.Trillium
 
         private readonly ContractReadScope? _outer;
 
-        private ContractReadScope(ContractReadScope? outer) { _outer = outer; }
+        private readonly long _height;
+
+        private ContractReadScope(ContractReadScope? outer, long height) { _outer = outer; _height = height; }
+
+        /// <summary>The height of the block the transaction being judged is for (admission: tip + 1); null outside a scope.</summary>
+        internal static long? Height => Current.Value?._height;
 
         /// <summary>Why the first read a limit stopped was stopped; null while none was.</summary>
         public string? Stopped { get; private set; }
@@ -136,10 +141,10 @@ namespace VerifiedXCore.Trillium
         /// <summary>Whether a transaction is being judged under the read budget on this flow.</summary>
         public static bool IsOpen => Current.Value != null;
 
-        /// <summary>Gives every contract read on this flow a budget of its own until disposed.</summary>
-        public static ContractReadScope Begin()
+        /// <summary>Gives every contract read on this flow a budget of its own until disposed, judged for the block at <paramref name="height"/>.</summary>
+        public static ContractReadScope Begin(long height)
         {
-            var scope = new ContractReadScope(Current.Value);
+            var scope = new ContractReadScope(Current.Value, height);
             Current.Value = scope;
             return scope;
         }

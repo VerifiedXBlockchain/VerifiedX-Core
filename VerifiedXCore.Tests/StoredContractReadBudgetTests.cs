@@ -311,6 +311,58 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain("costs more to read", whyBelow);
         }
 
+        /// <summary>
+        /// An evolving royalty contract that names <paramref name="dates"/> past dates (in a function it never calls) and
+        /// lists its royalty <paramref name="royalties"/> more times: in a block every run compiles the clock function
+        /// written in front of it, with a branch for each date, again.
+        /// </summary>
+        private string Dated(string uid, int royalties, int dates, string description)
+        {
+            var source = NEW29_ContractCodeTests.Source(EvolvingWithRoyalty(uid, description)).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = \"", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            var end = source.IndexOf('\n', at);
+            var listed = source.Substring(at + "let Features = \"".Length, end - at - "let Features = \"".Length - 1);
+            source = source.Substring(0, at) + "let Features = \"" + string.Concat(Enumerable.Repeat("1:", royalties)) + listed + "\"\n" + source.Substring(end + 1);
+            var clock = "function Clock() : bool {\n var r = false\n"
+                + string.Concat(Enumerable.Range(0, dates).Select(i => " r = dateProc(\"" + Ticks(_now - 86_400 - i * 60) + "\")\n")) + " return r\n}\n";
+            return NEW29_ContractCodeTests.Body(source + "\n" + clock);
+        }
+
+        /// <summary>
+        /// Admission reads a stored body that reads the clock as the next block will compile it, with the clock function
+        /// in front of it: a contract near the compile limit gets the same verdict at admission and in a block. (Read
+        /// without the clock function, as admission used to count it, both contracts compile within the limit.)
+        /// </summary>
+        [Theory]
+        [InlineData(35, true)]
+        [InlineData(40, false)]
+        public async Task AStoredBodyThatReadsTheClock_GetsTheSameVerdictAtAdmissionAndInABlock(int dates, bool fits)
+        {
+            var uid = NewUid();
+            var stored = Dated(uid, 160, dates, "first");
+            Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(stored));
+            using (var raw = ContractReadBudget.Begin())
+            {
+                SmartContractMain.GenerateSmartContractInMemory(stored);
+                Assert.True(raw.Spent.CompileWork < ContractReadBudget.MaxCompileWork, $"compiled {raw.Spent.CompileWork}");
+            }
+            Stored(stored, uid, _owner.Address);
+            // The evolution carries a light body (the same royalty, still evolving): only the stored read is near the limit.
+            var evolve = Evolve(uid, EvolvingWithRoyalty(uid, "second"));
+
+            TipAtGate();
+            var (ok, why) = await Admit(evolve);
+            var (okBlock, whyBlock) = await InBlock(evolve, Gate);
+            Assert.Equal(fits, ok);
+            Assert.Equal(fits, okBlock);
+            if (!fits)
+            {
+                Assert.Equal(why, whyBlock);
+                Assert.EndsWith($"compiles more than {ContractReadBudget.MaxCompileWork} units.", why);
+            }
+        }
+
         // ── Honest contracts ────────────────────────────────────────────────────────────────────────────────────
 
         [Fact]
@@ -361,7 +413,7 @@ namespace VerifiedXCore.Tests
             var grown = Grown(NewUid(), 8, fromDate: null);
             Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
             var plain = VbtcTestContracts.PlainNftContractData;
-            using (var scope = ContractReadScope.Begin())
+            using (var scope = ContractReadScope.Begin(Gate))
             {
                 Assert.NotNull(SmartContractMain.GenerateSmartContractInMemory(plain)); // a light read fits its budget
                 Assert.Null(scope.Stopped);
@@ -370,7 +422,7 @@ namespace VerifiedXCore.Tests
                 // The transaction is refused now: no later read of its judgment runs, light or not.
                 Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(plain));
             }
-            using (ContractReadScope.Begin())
+            using (ContractReadScope.Begin(Gate))
             {
                 // A budget already counting the read (the carried-body rules') is the one it counts against.
                 using var outer = ContractReadBudget.Begin();

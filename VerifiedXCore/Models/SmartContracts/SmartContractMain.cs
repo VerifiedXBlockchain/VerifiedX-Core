@@ -570,9 +570,16 @@ namespace VerifiedXCore.Models.SmartContracts
             if (textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
                 throw new InvalidOperationException("A contract body cannot be a console command.");
             // Within a read's own budget the work its calls lay out is counted for every run, as the carried-body rules
-            // count it (the clock calls a block answers with code included).
+            // count it (the clock calls a block answers with code included). Outside a block's clock (admission) the
+            // body is counted as the next block will compile it, with the clock function written in front of it, so
+            // what admission takes a block can include.
             if (budget != null)
-                budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte).Root).Work;
+            {
+                var tree = VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte);
+                budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(tree.Root).Work;
+                if (!VerifiedXCore.Services.ContractClock.IsSet && VerifiedXCore.Trillium.ContractReadScope.Height is long height)
+                    budget.BodyCompileWork = VerifiedXCore.Services.LedgerIntegrityRules.ClockCompileWork(textFromByte, tree.Root, height);
+            }
 
             var repl = new TrilliumRepl();
             repl.Run("#reset");
