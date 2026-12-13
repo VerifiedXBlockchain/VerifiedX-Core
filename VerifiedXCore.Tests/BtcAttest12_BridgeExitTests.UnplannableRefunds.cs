@@ -211,5 +211,62 @@ namespace VerifiedXCore.Tests
             Assert.Null(BurnExitConsensusService.RefundReasonFor(VfxExitRecord(NewBurn(), whole, fresh.Address), Tip + 1));
             await RefusedInBlock(RefundNaming(NewBurn(), whole, VBTCBridgeRefundState.NoUnlockPlanReason, fresh.Address), "A pool unlock can pay");
         }
+        /// <summary>
+        /// One watched vault with 32 locks of 10,000 sats and locks of 7,500 and 7,499, all of the same time, and a
+        /// 14,999-sat exit to VFX under the lock minimum: only the two small locks drawn whole pay it, and the search over
+        /// small locks takes the first 32, so the order of locks of the same time decides whether a plan is found. The
+        /// caster's plan and the refund rule read that order the same way (lock height, then id; never the store's order):
+        /// locked first, the two small locks are planned and the burn is not refunded; locked last, no plan is found and the
+        /// burn is refunded. Their ids sort after the others', so a plan in the store's order would differ. With every lock
+        /// at one height too, the ids decide, and the verdict is the same whichever were locked first.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task LocksOfTheSameTime_AreReadInOneOrder_ByTheCastersPlanAndTheRefundRule(bool smallLockedFirst, bool oneHeight)
+        {
+            using var gates = new UnplannableGates();
+            await StartWithVaultMinimums();
+            var vault = await CreateVault(Tip + 1);
+            await Deposit(vault.Script, 1_000_000);
+            var small = new[] { ("z0", 7_500L), ("z1", 7_499L) };
+            var large = Enumerable.Range(0, 32).Select(i => ($"m{i:D2}", 10_000L)).ToArray();
+            foreach (var (id, sats) in smallLockedFirst ? small.Concat(large) : large.Concat(small))
+                await Lock(vault.Uid, sats / 100_000_000M, id: id);
+            var first = VBTCBridgeLockState.GetByLockId("m00")!;
+            foreach (var (id, _) in small.Concat(large))
+            {
+                var rec = VBTCBridgeLockState.GetByLockId(id)!;
+                rec.LockTimestamp = first.LockTimestamp;
+                if (oneHeight) rec.LockBlockHeight = first.LockBlockHeight;
+                VBTCBridgeLockState.GetCollection().Update(rec);
+            }
+            Globals.VaultRemainderMinimumHeight = Tip + 1;
+            Globals.UnplannableBurnRefundHeight = Tip + 1;
+            var fresh = NewKey();
+            const long sats14999 = 14_999;
+            var burn = NewBurn();
+            var record = VfxExitRecord(burn, sats14999, fresh.Address);
+            var plan = BridgePoolUnlockService.ComputeUnlockAllocationPlan(sats14999 / 100_000_000M, Tip + 1, fresh.Address);
+            var reason = BurnExitConsensusService.RefundReasonFor(record, Tip + 1);
+            var planned = smallLockedFirst && !oneHeight;
+            Assert.Equal(planned, plan != null);
+            if (planned)
+            {
+                Assert.Equal(new[] { "z0", "z1" }, plan!.Select(a => a.LockId).OrderBy(x => x, StringComparer.Ordinal));
+                var (ok, why) = await Verify(VotedPoolUnlock(fresh, plan.Select(a => (a.LockId, a.SmartContractUID, a.UnlockAmount)).ToArray()), Tip + 1);
+                Assert.True(ok, why);
+                Assert.Null(reason);
+                await RefusedInBlock(RefundNaming(burn, sats14999, VBTCBridgeRefundState.NoUnlockPlanReason, fresh.Address), "A pool unlock can pay");
+            }
+            else
+            {
+                Assert.Equal(VBTCBridgeRefundState.NoUnlockPlanReason, reason);
+                var (ok, why) = await Verify(RefundNaming(burn, sats14999, VBTCBridgeRefundState.NoUnlockPlanReason, fresh.Address), Tip + 1);
+                Assert.True(ok, why);
+            }
+        }
     }
 }

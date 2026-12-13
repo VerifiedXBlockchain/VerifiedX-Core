@@ -190,8 +190,15 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Pairs of vaults one search tries at most before it plans on more vaults (each pair is three plans in memory).</summary>
         private const int MaxPairsTried = 16;
 
-        /// <summary>The locks a plan may draw on, oldest first, read once for every plan one search tries.</summary>
-        private static List<VBTCBridgeLockState> Pool() => VBTCBridgeLockState.GetAvailableLocksFIFO() ?? new List<VBTCBridgeLockState>();
+        /// <summary>
+        /// The locks a plan may draw on, oldest first, read once for every plan one search tries. Locks of the same time are
+        /// in one order on every node (lock height, then id), not in the order this node's store holds them: the search is
+        /// bounded (MaxSmallLocksSearched), so the order can decide whether a plan is found, and the caster's plan and the
+        /// refund rule (UnlockBlockedByMinimums) read the locks in this one order.
+        /// </summary>
+        private static List<VBTCBridgeLockState> Pool() =>
+            (VBTCBridgeLockState.GetAvailableLocksFIFO() ?? new List<VBTCBridgeLockState>())
+                .OrderBy(l => l.LockTimestamp).ThenBy(l => l.LockBlockHeight).ThenBy(l => l.LockId, StringComparer.Ordinal).ToList();
 
         /// <summary>
         /// What each vault's locks hold for a plan (locks a plan can name, in whole satoshis), vaults in the order of their
@@ -269,7 +276,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var watched = new Dictionary<string, bool>(StringComparer.Ordinal);
             bool Watched(string vault) => watched.TryGetValue(vault, out var w) ? w : watched[vault] = Attestation.BtcAttestBalance.IsAttestedVault(vault);
-            var available = pool ?? VBTCBridgeLockState.GetAvailableLocksFIFO();
+            var available = pool ?? Pool();
             if (available != null && largestFirst)
                 available = available.OrderByDescending(l => l.RemainingAmount).ToList();
             if (available == null || available.Count == 0)
@@ -431,12 +438,12 @@ namespace VerifiedXCore.Bitcoin.Services
         /// locks, read the same on every node (never this node's mempool), the unlock plan finds none, while a plan that
         /// keeps no vault share or lock remainder minimum is found. False when the locks cannot pay it even so (the pool is
         /// short in total, or too fragmented for one transaction): that burn waits for liquidity, as before. The planner's
-        /// search is the rule: a plan it does not find counts as none. Locks are taken oldest first with ties in one order
-        /// on every node (lock height, then id), not in the order this node's store holds them.
+        /// search is the rule: a plan it does not find counts as none. The locks are read in the one order a caster plans
+        /// on (<see cref="Pool"/>).
         /// </summary>
         public static bool UnlockBlockedByMinimums(decimal amountBtc, long height, string destination)
         {
-            var pool = Pool().OrderBy(l => l.LockTimestamp).ThenBy(l => l.LockBlockHeight).ThenBy(l => l.LockId, StringComparer.Ordinal).ToList();
+            var pool = Pool();
             return UnlockPlanOn(pool, amountBtc, height, destination) == null
                 && UnlockPlanOn(pool, amountBtc, height, destination, minimums: false) != null;
         }
