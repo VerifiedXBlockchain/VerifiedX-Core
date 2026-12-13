@@ -2421,7 +2421,9 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A lock made before the path-audit rules could carry an id consensus no longer takes in a transaction (not
-        /// printable ASCII, spaces around): every plan reaching it was refused, freezing unlocks and exits (round 26).
+        /// printable ASCII, spaces around): every plan reaching it was refused, freezing unlocks and exits (round 26). The
+        /// store trims an id's surrounding spaces, so a control character stands for the second kind here: " padded " was
+        /// stored as "padded", a lock a plan may take, and it passed only while the store's order put the other lock first.
         /// </summary>
         [Fact]
         public async Task ALockWhoseIdCannotBeNamed_IsLeftOutOfThePlan()
@@ -2431,7 +2433,7 @@ namespace VerifiedXCore.Tests
             await Deposit(vault.Script, 1_000_000);
             var odd = await Lock(vault.Uid, 0.002M);
             var next = await Lock(vault.Uid, 0.005M);
-            foreach (var id in new[] { "été", " padded " })
+            foreach (var id in new[] { "été", "tab\there" })
             {
                 var record = VBTCBridgeLockState.GetByLockId(odd)!;
                 VBTCBridgeLockState.GetCollection().Delete(record.LockId);

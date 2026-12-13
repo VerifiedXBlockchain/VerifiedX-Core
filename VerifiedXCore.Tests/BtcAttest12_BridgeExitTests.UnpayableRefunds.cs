@@ -35,16 +35,19 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A refund for <paramref name="reason"/> naming <paramref name="destination"/> (none when null), with the committee's
-        /// votes signed over <paramref name="votedDestination"/> (by default the destination the refund names).
+        /// votes signed over <paramref name="votedDestination"/> (by default the destination the refund names), for
+        /// <paramref name="votedReason"/> (by default the refund's reason).
         /// </summary>
-        private VfxTx RefundNaming(string burn, long sats, string reason, string? destination, string? votedDestination = null, bool plainVotes = false)
+        private VfxTx RefundNaming(string burn, long sats, string reason, string? destination, string? votedDestination = null, bool plainVotes = false, string? votedReason = null)
         {
             var ts = TimeUtil.GetTime();
             var signed = plainVotes ? null : votedDestination ?? BridgeBurnRefundRules.VotedDestination(reason, destination);
             var votes = Signers.Select(v => new CasterConsensusVote
             {
                 CasterAddress = v.Address, BaseBurnTxHash = burn, BurnType = BridgeCasterConsensus.RefundBurnType, Timestamp = ts,
-                Signature = VerifiedXCore.Services.SignatureService.CreateSignature(BridgeCasterConsensus.BuildRefundVoteMessage(burn, sats, Burner, signed, ts), v.Key, v.Pub),
+                Signature = VerifiedXCore.Services.SignatureService.CreateSignature(!plainVotes && votedDestination == null
+                    ? BridgeBurnRefundRules.VoteMessage(burn, sats, Burner, votedReason ?? reason, destination, ts)
+                    : BridgeCasterConsensus.BuildRefundVoteMessage(burn, sats, Burner, signed, ts), v.Key, v.Pub),
             }).ToList();
             object data = destination == null
                 ? new { Function = BridgeBurnRefundRules.Function, BaseBurnTxHash = burn, BaseBurner = Burner, AmountSats = sats, Reason = reason, CasterConsensusVotes = votes }

@@ -607,14 +607,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Why a burn's round agrees on a refund instead of an exit, judged for the block at <paramref name="nextHeight"/>,
         /// or null: from Globals.BridgeBurnRefundHeight a Bitcoin exit below the smallest part a vault pays; from
         /// Globals.BridgeUnpayableBurnRefundHeight also a Bitcoin exit to a destination that is not an address on this
-        /// network, and an exit to VFX below the smallest position that no pool unlock can pay to its destination
-        /// (BridgeBurnRefundRules.ReasonRefusal accepts the same reasons).
+        /// network, and an exit to VFX below the smallest position that no pool unlock can pay to its destination; from
+        /// Globals.UnplannableBurnRefundHeight also a larger exit to VFX that no pool unlock can pay because of the vaults'
+        /// minimums (BridgeBurnRefundRules.ReasonRefusal accepts the same reasons).
         /// </summary>
         internal static string? RefundReasonFor(ProcessedBurnRecord r, long nextHeight)
         {
             if (nextHeight < Globals.BridgeBurnRefundHeight) return null;
             if (r.ExitType == BurnExitType.VfxPoolUnlock)
-                return nextHeight >= Globals.BridgeUnpayableBurnRefundHeight && VfxExitCannotBePaid(r, nextHeight) ? VBTCBridgeRefundState.BelowSmallestPositionReason : null;
+                return nextHeight >= Globals.BridgeUnpayableBurnRefundHeight && VfxExitCannotBePaid(r, nextHeight)
+                    ? (BelowSmallestPosition(r) ? VBTCBridgeRefundState.BelowSmallestPositionReason : VBTCBridgeRefundState.NoUnlockPlanReason)
+                    : null;
             if (r.ExitType != BurnExitType.BtcExit) return null;
             if ((long)(r.Amount * 100_000_000M) < BtcWithdrawalsMinExitPartSats) return VBTCBridgeRefundState.BelowSmallestExitReason;
             // No exit to a destination that is not a Bitcoin address on this network is accepted (BtcWithdrawals.ExitRefusal).
@@ -627,14 +630,20 @@ namespace VerifiedXCore.Bitcoin.Services
             return null;
         }
 
+        /// <summary>Whether the burn is below the smallest position a holder keeps on a watched vault (BtcVaultLedger.MinPositionBtc).</summary>
+        private static bool BelowSmallestPosition(ProcessedBurnRecord r) => (long)(r.Amount * 100_000_000M) < BridgeBurnRefundRules.SmallestPositionSats;
+
         /// <summary>
         /// An exit to VFX below the smallest position (BtcVaultLedger.MinPositionBtc) that the pool cannot pay to its
         /// destination: no plan on the committed locks gives it a share each vault's minimum allows (the destination holds
-        /// too little there, and is not the vault's owner). Read as ExecuteVfxPoolUnlock plans the unlock.
+        /// too little there, and is not the vault's owner). Read as ExecuteVfxPoolUnlock plans the unlock. From
+        /// Globals.UnplannableBurnRefundHeight also a larger exit that no plan can pay because of the minimums alone, judged
+        /// as validators judge its refund (BridgePoolUnlockService.UnlockBlockedByMinimums).
         /// </summary>
         private static bool VfxExitCannotBePaid(ProcessedBurnRecord r, long nextHeight)
         {
-            if ((long)(r.Amount * 100_000_000M) >= BridgeBurnRefundRules.SmallestPositionSats || nextHeight < Globals.VaultMinimumPositionHeight) return false;
+            var small = BelowSmallestPosition(r);
+            if (!small && nextHeight < Globals.UnplannableBurnRefundHeight || nextHeight < Globals.VaultMinimumPositionHeight) return false;
             var (amount, destination) = (r.Amount, r.VfxDestinationAddress ?? "");
             if (r.VfxExitPayableCheck is { } known && known.Height == nextHeight && known.Amount == amount && known.Destination == destination)
                 return known.CannotPay;
@@ -642,8 +651,9 @@ namespace VerifiedXCore.Bitcoin.Services
             try
             {
                 var credited = nextHeight >= Globals.PoolUnlockCreditsAddressHeight ? BridgeTxRules.ResolveVfxDestination(destination) : destination;
-                cannotPay = !string.IsNullOrEmpty(credited)
-                    && BridgePoolUnlockService.ComputeUnlockAllocationPlan(amount, nextHeight, credited, r.BaseBurnTxHash) is not { Count: > 0 };
+                cannotPay = !string.IsNullOrEmpty(credited) && (small
+                    ? BridgePoolUnlockService.ComputeUnlockAllocationPlan(amount, nextHeight, credited, r.BaseBurnTxHash) is not { Count: > 0 }
+                    : BridgePoolUnlockService.UnlockBlockedByMinimums((long)(amount * 100_000_000M) / 100_000_000M, nextHeight, credited));
             }
             catch (Exception ex)
             {
@@ -682,6 +692,10 @@ namespace VerifiedXCore.Bitcoin.Services
             r.NextAttemptAt = 0;
         }
 
+        /// <summary>The destination of the burn a refund for <paramref name="reason"/> is judged on: its VFX destination for an exit to VFX, else its Bitcoin one.</summary>
+        private static string? RefundDestination(ProcessedBurnRecord r, string reason) =>
+            BridgeBurnRefundRules.RefundsAVfxExit(reason) ? r.VfxDestinationAddress : r.BtcDestination;
+
         /// <summary>The vote type of the burn's round: a refund's, or its exit type's.</summary>
         internal static string RoundBurnType(ProcessedBurnRecord r, long nextHeight) =>
             RefundReasonFor(r, nextHeight) != null ? BridgeCasterConsensus.RefundBurnType : BurnTypeString(r.ExitType);
@@ -694,8 +708,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var amountSats = (long)(r.Amount * 100_000_000M);
             if (RefundReasonFor(r, nextHeight) is { } refundReason)
-                return BridgeCasterConsensus.BuildRefundVoteMessage(r.BaseBurnTxHash, amountSats, r.BurnerAddress,
-                    BridgeBurnRefundRules.VotedDestination(refundReason, r.BtcDestination), timestamp);
+                return BridgeBurnRefundRules.VoteMessage(r.BaseBurnTxHash, amountSats, r.BurnerAddress, refundReason, RefundDestination(r, refundReason), timestamp);
             if (r.ExitType == BurnExitType.BtcExit)
                 return BridgeCasterConsensus.BuildExitVoteMessage(r.BaseBurnTxHash, amountSats, r.BtcDestination, r.MinPayoutSats, nextHeight, timestamp, r.BurnerAddress);
             return BridgeCasterConsensus.BuildBoundVoteMessage(r.BaseBurnTxHash, BurnTypeString(r.ExitType), amountSats, r.VfxDestinationAddress, timestamp);
@@ -1395,7 +1408,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return;
             }
             var result = await VBTCService.CreateBridgeBurnRefundTx(Globals.ValidatorAddress, record.BaseBurnTxHash, record.BurnerAddress,
-                (long)(record.Amount * 100_000_000M), reason, record.ConsensusVotes, BridgeBurnRefundRules.VotedDestination(reason, record.BtcDestination));
+                (long)(record.Amount * 100_000_000M), reason, record.ConsensusVotes, BridgeBurnRefundRules.VotedDestination(reason, RefundDestination(record, reason)));
             if (!result.Success)
             {
                 if (NotSentIsRetried(record, result.TxHashOrError, "Refund"))
