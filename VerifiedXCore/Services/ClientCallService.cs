@@ -277,72 +277,86 @@ namespace VerifiedXCore.Services
                             Globals.NFTFilesReadyEPN = false;
                         }
 
-                        var curDate = DateTime.UtcNow;
-                        var aqCompleteList = aqDB.Find(x =>  x.IsComplete == true && x.IsDownloaded == false &&
-                            x.AssetTransferType == AssetQueue.TransferType.Download && x.NextAttempt <= curDate).ToList();
-
-                        if(aqCompleteList.Count() > 0)
-                        {
-                            foreach(var aq in aqCompleteList)
-                            {
-                                try
-                                {
-                                    await NFTAssetFileUtility.CheckForAssets(aq);
-                                    aq.Attempts = aq.Attempts < 4 ? aq.Attempts + 1 : aq.Attempts;
-                                    var nextAttemptValue = AssetQueue.GetNextAttemptInterval(aq.Attempts);
-                                    aq.NextAttempt = DateTime.UtcNow.AddSeconds(nextAttemptValue);
-                                    //attempt to get file again. call out to beacon
-                                    if (aq.MediaListJson != null)
-                                    {
-                                        var assetList = JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson);
-                                        if (assetList != null)
-                                        {
-                                            if (assetList.Count() > 0)
-                                            {
-                                                foreach (string asset in assetList)
-                                                {
-                                                    var path = NFTAssetFileUtility.NFTAssetPath(asset, aq.SmartContractUID);
-                                                    var fileExist = System.IO.File.Exists(path);
-                                                    if (!fileExist)
-                                                    {
-                                                        try
-                                                        {
-                                                            var fileCheckResult = await P2PClient.BeaconFileReadyCheck(aq.SmartContractUID, asset, aq.Locator);
-                                                            if (fileCheckResult)
-                                                            {
-                                                                var beaconString = aq.Locator.ToStringFromBase64();
-                                                                var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(beaconString);
-
-                                                                if (beacon != null)
-                                                                {
-                                                                    BeaconResponse rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID);
-                                                                    if (rsp.Status != 1)
-                                                                    {
-                                                                        //failed to download
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                        catch { }
-                                                    }
-                                                }
-                                                   
-                                            }
-                                        }
-                                            
-                                    }
-                                        
-                                    
-                                    //Look to see if media exist
-                                    await NFTAssetFileUtility.CheckForAssets(aq);
-                                }
-                                catch { }
-                            }
-                        }
+                        await DownloadAcceptedAssetsAsync(aqDB, DateTime.UtcNow);
                     }
                 }
 
                 AssetLock = false;
+            }
+        }
+
+        /// <summary>Asks whether the beacon has an asset ready. Not a method call only so that tests can stand in for the beacon.</summary>
+        internal static Func<string, string, string, Task<bool>> BeaconFileReady = P2PClient.BeaconFileReadyCheck;
+
+        /// <summary>
+        /// Downloads the assets of every accepted download that is due. Each pass over a download counts as one attempt and is
+        /// saved with the time of the next one, so the wait between attempts grows and holds across restarts. A download
+        /// still missing files after <see cref="AssetQueue.MaxDownloadAttempts"/> attempts, or one whose asset this node
+        /// refuses (its kind, its length, or no room to keep it), is parked: it is not attempted again on its own until the
+        /// owner asks for the download again.
+        /// </summary>
+        internal static async Task DownloadAcceptedAssetsAsync(LiteDB.ILiteCollection<AssetQueue> aqDB, DateTime now)
+        {
+            var aqCompleteList = aqDB.Find(x => x.IsComplete == true && x.IsDownloaded == false &&
+                x.AssetTransferType == AssetQueue.TransferType.Download && x.NextAttempt <= now &&
+                x.Attempts < AssetQueue.MaxDownloadAttempts).ToList();
+
+            foreach (var aq in aqCompleteList)
+            {
+                try
+                {
+                    await NFTAssetFileUtility.CheckForAssets(aq);
+                    if (aq.IsDownloaded)
+                        continue;
+
+                    aq.Attempts += 1;
+                    aq.LastAttempt = DateTime.UtcNow;
+                    aq.NextAttempt = DateTime.UtcNow.AddSeconds(AssetQueue.GetNextAttemptInterval(aq.Attempts));
+                    // Counted before the beacon is asked, so a pass the node does not live through still counts.
+                    aqDB.UpdateSafe(aq);
+                    var refused = false;
+                    //attempt to get file again. call out to beacon
+                    var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
+                    foreach (string asset in assetList ?? new List<string>())
+                    {
+                        var path = NFTAssetFileUtility.NFTAssetPath(asset, aq.SmartContractUID);
+                        if (System.IO.File.Exists(path))
+                            continue;
+                        try
+                        {
+                            if (!await BeaconFileReady(aq.SmartContractUID, asset, aq.Locator))
+                                continue;
+                            var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(aq.Locator.ToStringFromBase64());
+                            if (beacon == null)
+                                continue;
+                            BeaconResponse rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID);
+                            if (rsp.Refused)
+                            {
+                                refused = true;
+                                SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked: {asset} was refused ({rsp.Description}).", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SCLogUtility.Log($"Asset {asset} of {aq.SmartContractUID} was not downloaded. Error: {ex.Message}", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                        }
+                    }
+
+                    //Look to see if media exist
+                    await NFTAssetFileUtility.CheckForAssets(aq);
+                    if (aq.IsDownloaded)
+                        continue;
+
+                    if (refused)
+                        aq.Attempts = AssetQueue.MaxDownloadAttempts;
+                    else if (aq.Attempts >= AssetQueue.MaxDownloadAttempts)
+                        SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked after {aq.Attempts} attempts.", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                    aqDB.UpdateSafe(aq);
+                }
+                catch (Exception ex)
+                {
+                    SCLogUtility.Log($"Error performing asset download of {aq.SmartContractUID}. Error: {ex.Message}", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                }
             }
         }
         #endregion

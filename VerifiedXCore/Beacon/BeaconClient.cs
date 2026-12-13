@@ -419,14 +419,14 @@ namespace VerifiedXCore.Beacon
                     if (!extChkResult)
                     {
                         //Extension found in reject list
-                        return new BeaconResponse { Status = -1, Description = "Bad Extension Type" };
+                        return new BeaconResponse { Status = -1, Description = "Bad Extension Type", Refused = true };
                     }
 
                     BeaconResponse NoRoom()
                     {
                         const string noRoom = "The node's NFT asset storage is full (NFTAssetStorageMaxMB, or the disk's free space)";
                         SCLogUtility.Log($"{noRoom}: {fileName} of {scUID} was not downloaded.", "BeaconClient.Receive_New()");
-                        return new BeaconResponse { Status = -1, Description = noRoom };
+                        return new BeaconResponse { Status = -1, Description = noRoom, Refused = true };
                     }
                     // Every byte written is taken first from the count all downloads share (AssetStorage); nothing is
                     // asked of the beacon when the node keeps no more assets.
@@ -451,7 +451,7 @@ namespace VerifiedXCore.Beacon
                     // A file announced as longer than a node keeps is refused before any of it is read.
                     const string tooLong = "The asset is longer than this node downloads";
                     if (response.Content.Headers.ContentLength > MaxAssetBytes)
-                        return new BeaconResponse { Status = -1, Description = tooLong };
+                        return new BeaconResponse { Status = -1, Description = tooLong, Refused = true };
                     if (response.Content.Headers.ContentLength is long announced && !storage.TryTake(announced))
                         return NoRoom();
 
@@ -466,7 +466,7 @@ namespace VerifiedXCore.Beacon
                         read += n;
                     }
                     if (ImageKindRefusal(head.AsSpan(0, read)) is { } refusal)
-                        return new BeaconResponse { Status = -1, Description = refusal };
+                        return new BeaconResponse { Status = -1, Description = refusal, Refused = true };
                     if (!storage.Cover(read))
                         return NoRoom();
 
@@ -490,7 +490,7 @@ namespace VerifiedXCore.Beacon
                             {
                                 written += n;
                                 if (written > MaxAssetBytes)
-                                    return new BeaconResponse { Status = -1, Description = tooLong };
+                                    return new BeaconResponse { Status = -1, Description = tooLong, Refused = true };
                                 if (!storage.Cover(written))
                                     return NoRoom();
                                 await fileStream.WriteAsync(buffer.AsMemory(0, n), deadline.Token);
