@@ -36,7 +36,7 @@ namespace VerifiedXCore.Nodes
                         return;
                     }
 
-                    var nextBlock = JsonConvert.DeserializeObject<Block>(data);
+                    var nextBlock = JsonConvert.DeserializeObject<Block>(data, JsonSecurityHelper.PeerObjectSettings);
 
                     if(nextBlock != null)
                     {

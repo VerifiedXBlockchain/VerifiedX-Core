@@ -186,7 +186,7 @@ namespace VerifiedXCore.Services
                 var body = await NodeHttp.GetForShortReplyAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetSignedBlock/{height}",
                     default, TimeSpan.FromSeconds(3), NodeHttp.MaxBlockAnswerBytes);
                 if (string.IsNullOrEmpty(body) || BoundedJson.Refusal(body, BoundedJson.ValidatorApi, typeof(Answer)) != null) return null;
-                var answer = JsonConvert.DeserializeObject<Answer>(body);
+                var answer = JsonConvert.DeserializeObject<Answer>(body, JsonSecurityHelper.PeerObjectSettings);
                 return answer != null && answer.Height == height ? answer : null;
             }
             catch { return null; }

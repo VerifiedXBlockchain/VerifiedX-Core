@@ -105,7 +105,7 @@ namespace VerifiedXCore.Services
                     if (ProofUtility.ServedBlockRefusal(responseBody) != null)
                         return null;
 
-                    var block = JsonConvert.DeserializeObject<Block>(responseBody);
+                    var block = JsonConvert.DeserializeObject<Block>(responseBody, JsonSecurityHelper.PeerObjectSettings);
                     // Served on to other casters from the round before it is staged: only the fields its height reads.
                     BlockStaging.TrimCertificate(block);
                     if (block != null)
@@ -127,7 +127,7 @@ namespace VerifiedXCore.Services
                 var responseBody = await NodeHttp.GetForShortReplyAsync(baseUri + $"GetBlock/{blockHeight}", cancel, RequestTimeout, NodeHttp.MaxBlockAnswerBytes).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(responseBody) || responseBody == "0" || ProofUtility.ServedBlockRefusal(responseBody) != null)
                     return null;
-                var block = JsonConvert.DeserializeObject<Block>(responseBody);
+                var block = JsonConvert.DeserializeObject<Block>(responseBody, JsonSecurityHelper.PeerObjectSettings);
                 BlockStaging.TrimCertificate(block);
                 return block;
             }

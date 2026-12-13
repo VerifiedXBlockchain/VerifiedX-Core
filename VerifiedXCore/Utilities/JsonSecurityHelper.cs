@@ -35,6 +35,18 @@ namespace VerifiedXCore.Utilities
         };
 
         /// <summary>
+        /// For reading a model another node sent, such as a block: names like "$id" and "$ref" are read as members like any
+        /// other, so an entry that refers to another is not built into the same object (written out again, a list of such
+        /// entries is one full copy each), and no type is named by the text. Everything else reads as the default settings
+        /// do, so an honest block, which holds no such names, reads as it did.
+        /// </summary>
+        public static JsonSerializerSettings PeerObjectSettings => new JsonSerializerSettings
+        {
+            MetadataPropertyHandling = MetadataPropertyHandling.Ignore,
+            TypeNameHandling = TypeNameHandling.None,
+        };
+
+        /// <summary>
         /// Validates JSON string before deserialization
         /// </summary>
         public static ValidationResult ValidateJsonInput(string jsonInput, string source = "Unknown")

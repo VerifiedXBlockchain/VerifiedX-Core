@@ -1258,7 +1258,7 @@ namespace VerifiedXCore.Utilities
                                 return (false, null);
                             }
 
-                            var block = JsonConvert.DeserializeObject<Block>(blockJson);
+                            var block = JsonConvert.DeserializeObject<Block>(blockJson, JsonSecurityHelper.PeerObjectSettings);
                             BlockStaging.TrimCertificate(block);   // kept in the round and served on: only the fields its height reads
 
                             if (block == null)

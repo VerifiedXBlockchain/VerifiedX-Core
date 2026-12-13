@@ -223,6 +223,37 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Draft().Hash, blockNow!.Hash);
         }
 
+        [Fact]
+        public async Task ACandidatesBlockWhoseEntriesReferToAnother_IsNotTakenAsCopiesOfIt()
+        {
+            // A draft whose root and hash are made over one transaction listed many times, served with every entry after the
+            // first only a "$ref" to it: read as copies, it would be the block its hash names.
+            const int references = 500;
+            var reward = Draft().Transactions[0];
+            var draft = Draft();
+            draft.Transactions = Enumerable.Repeat(reward, references + 1).ToList();
+            draft.MerkleRoot = draft.MerkleRootOf();
+            draft.Hash = draft.GetBlockHash();
+            var rewardJson = JsonConvert.SerializeObject(reward);
+            var listed = "[" + string.Join(",", Enumerable.Repeat(rewardJson, references + 1)) + "]";
+            var referencing = "[{\"$id\":\"1\"," + rewardJson.Substring(1) + "," + string.Join(",", Enumerable.Repeat("{\"$ref\":\"1\"}", references)) + "]";
+            var served = JsonConvert.SerializeObject(draft).Replace(listed, referencing);
+            Assert.Contains("$ref", served);
+            HonestCandidate();
+            var honest = _peer.Answer;
+            _peer.Answer = path => path.Contains("/VerifyBlock/") ? served : honest(path);
+
+            var (taken, block) = await ProofUtility.VerifyValAvailability(CandidateIp, Candidate, Tip + 1);
+
+            Assert.False(taken);
+            Assert.Null(block);
+
+            HonestCandidate();
+            var (takenNow, blockNow) = await ProofUtility.VerifyValAvailability(CandidateIp, Candidate, Tip + 1);
+            Assert.True(takenNow);
+            Assert.Equal(Draft().Hash, blockNow!.Hash);
+        }
+
         // ── The casters' exchanges ────────────────────────────────────────────────────────────
 
         private static (PrivateKey Key, string Pub, string Address) NewKey()

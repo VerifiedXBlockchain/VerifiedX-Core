@@ -635,7 +635,7 @@ namespace VerifiedXCore.Nodes
             // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
             if (string.IsNullOrEmpty(data) || PeerReplyLimits.BlockTextRefusal(data) != null) return;
 
-            var nextBlock = JsonConvert.DeserializeObject<Block>(data);
+            var nextBlock = JsonConvert.DeserializeObject<Block>(data, JsonSecurityHelper.PeerObjectSettings);
 
             if (nextBlock == null) return;
 

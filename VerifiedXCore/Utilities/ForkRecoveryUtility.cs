@@ -910,7 +910,7 @@ namespace VerifiedXCore.Utilities
                     var body = await resp.Content.ReadAsStringAsync();
                     if (!string.IsNullOrEmpty(body) && body != "0")
                     {
-                        var b = Newtonsoft.Json.JsonConvert.DeserializeObject<Models.Block>(body);
+                        var b = Newtonsoft.Json.JsonConvert.DeserializeObject<Models.Block>(body, JsonSecurityHelper.PeerObjectSettings);
                         if (b != null && b.Height == height) return b;
                     }
                 }
