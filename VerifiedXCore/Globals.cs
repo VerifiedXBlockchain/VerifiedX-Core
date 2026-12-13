@@ -1617,6 +1617,17 @@ namespace VerifiedXCore
         /// </summary>
         public static long RekeyFloorStepHeight = long.MaxValue;
         public const long RekeyFloorStepTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height, in a block whose start counts each vault key's holders (BtcVaultKeys.IsHealthCheckBlock), whether
+        /// a vault's key can sign (BtcVaultKeys.CannotSignRefusal) is judged on the count that block's own check stores, not on
+        /// the count of the check before: a pool unlock, a bridge exit, a bridge lock or a withdrawal request on a key that falls
+        /// below the holders it needs in that block is refused there, by block validation and the casters' plans alike. A
+        /// tightening rule: a node without it accepts, in such a block, a transaction nodes with it refuse, so every block
+        /// producer on a network is upgraded before it is set there.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long CheckBlockHealthHeight = long.MaxValue;
+        public const long CheckBlockHealthTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

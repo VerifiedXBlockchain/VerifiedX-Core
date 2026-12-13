@@ -153,6 +153,114 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Which holders of vault keys count at one block, as <see cref="CheckHealth"/> counts them. It reads committed blocks and
+        /// state only and writes nothing, so block validation counts a key at a check block as that block's apply stores it
+        /// (<see cref="HealthyHoldersAt"/>).
+        /// </summary>
+        private sealed class HealthCount
+        {
+            private readonly long _height;
+            private readonly LiteDatabase? _db;
+            private readonly HashSet<string> _active;
+            // Each validator is looked at once per count, however many keys it holds a share of: the same validators
+            // hold most keys, and a lookup per key and holder grew with vaults times validators (fourth review, round 2).
+            // Nothing changes the bonds while the count runs.
+            private readonly Dictionary<string, bool> _healthyByAddress = new(StringComparer.Ordinal);
+
+            /// <summary>
+            /// From Globals.MigrateFirstHeight a seat that asked to leave counts as gone in every current key it holds, and each
+            /// such key is due: it is replaced and swept without the seat before the seat's exit point is served.
+            /// </summary>
+            public HashSet<string> Leaving { get; }
+
+            public HealthCount(long vfxHeight, LiteDatabase? db)
+            {
+                _height = vfxHeight;
+                _db = db;
+                Leaving = VerifiedXCore.Services.ValidatorSeats.Leaving(vfxHeight, db);
+                _active = new HashSet<string>(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1)
+                    .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
+            }
+
+            private bool Counts(string address)
+            {
+                if (!_healthyByAddress.TryGetValue(address, out var counts))
+                    _healthyByAddress[address] = counts = IsHealthy(address, _active, _height, _db);
+                return counts;
+            }
+
+            /// <summary>The holders of a current key that count: a holder asked to leave does not.</summary>
+            public int Current(List<string> holders) => holders.Count(h => Counts(h) && !Leaving.Contains(h));
+
+            /// <summary>The holders of a retired key that count.</summary>
+            public int Retired(List<string> holders) => holders.Count(Counts);
+        }
+
+        /// <summary>
+        /// The blocks whose start runs <see cref="CheckHealth"/> (BtcAttestApply.OnBlockStart, from the recording height): every
+        /// <see cref="HealthCheckBlocks"/> blocks, the first block of every epoch, and Globals.RekeyDueTimeBackfillHeight itself.
+        /// </summary>
+        public static bool IsHealthCheckBlock(long vfxHeight) =>
+            vfxHeight % HealthCheckBlocks == 0 || BtcAttestRules.IsEpochStart(vfxHeight) || vfxHeight == Globals.RekeyDueTimeBackfillHeight;
+
+        /// <summary>
+        /// How many holders of <paramref name="key"/> count at <paramref name="vfxHeight"/>, as <see cref="CheckHealth"/> stores it
+        /// when it runs at the start of that block; null when it leaves the key's count as it is (no holders, no threshold, or a
+        /// retired key below Globals.RetiredKeyHealthHeight). Writes nothing.
+        /// </summary>
+        public static int? HealthyHoldersAt(VaultDepositScriptRow key, long vfxHeight, LiteDatabase? db = null) =>
+            HealthyHoldersWith(key, () => new HealthCount(vfxHeight, db), vfxHeight);
+
+        /// <summary><see cref="HealthyHoldersAt"/> on a count of the block at <paramref name="vfxHeight"/>, built only if a key needs it.</summary>
+        private static int? HealthyHoldersWith(VaultDepositScriptRow key, Func<HealthCount> count, long vfxHeight)
+        {
+            var holders = Holders(key);
+            if (holders.Count == 0 || MinSigners(key) <= 0) return null;
+            if (key.RetiredAtVfxHeight == 0) return count().Current(holders);
+            return vfxHeight >= Globals.RetiredKeyHealthHeight ? count().Retired(holders) : null;
+        }
+
+        /// <summary>
+        /// <see cref="CannotSignRefusal(string?, long, LiteDatabase?)"/> for every vault one operation looks at in the block at a
+        /// height (one transaction's validation, one plan): the holders are counted once for the operation, as
+        /// <see cref="CheckHealth"/> counts them once for a block, and each vault is judged once. It lives only as long as the
+        /// operation: nothing is kept between operations, so a later block, a rollback or a replay always counts afresh.
+        /// </summary>
+        public sealed class CannotSignAt
+        {
+            private readonly long _atHeight;
+            private readonly LiteDatabase? _db;
+            private readonly bool _countsAtThisBlock;
+            private HealthCount? _count;
+            private readonly Dictionary<string, string?> _byVault = new(StringComparer.Ordinal);
+
+            public CannotSignAt(long atHeight, LiteDatabase? db = null)
+            {
+                _atHeight = atHeight;
+                _db = db;
+                _countsAtThisBlock = atHeight >= Globals.CheckBlockHealthHeight && BtcAttestRules.Recording(atHeight) && IsHealthCheckBlock(atHeight);
+            }
+
+            /// <summary>Why nothing new may be debited for the vault's Bitcoin in the block; null when its key can sign.</summary>
+            public string? Refusal(string? scUID)
+            {
+                if (string.IsNullOrEmpty(scUID)) return null;
+                if (_byVault.TryGetValue(scUID, out var known)) return known;
+                return _byVault[scUID] = Judge(scUID);
+            }
+
+            private string? Judge(string scUID)
+            {
+                var key = BtcAttestStore.ScriptRowForVault(scUID, _db);
+                if (key == null) return null;
+                var healthy = key.HealthyHolders;
+                if (_countsAtThisBlock && HealthyHoldersWith(key, () => _count ??= new HealthCount(_atHeight, _db), _atHeight) is { } counted)
+                    healthy = counted;
+                return CannotSignWith(scUID, key, healthy);
+            }
+        }
+
+        /// <summary>
         /// Every <see cref="HealthCheckBlocks"/> blocks: how many holders of each vault's current key still count, and whether the key is
         /// due for replacement. The registry and the bonds read committed blocks and state only, so every node writes the
         /// same. A row is written only when what it says changes.
@@ -161,33 +269,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var rooms = SeatRooms.For(vfxHeight, db);
             var stagger = rooms?.StaggerPick(db);
-            // From Globals.MigrateFirstHeight a seat that asked to leave counts as gone in every current key it holds, and each
-            // such key is due: it is replaced and swept without the seat before the seat's exit point is served.
-            var leaving = VerifiedXCore.Services.ValidatorSeats.Leaving(vfxHeight, db);
-            var active = new HashSet<string>(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1)
-                .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
-            // Each validator is looked at once per count, however many keys it holds a share of: the same validators
-            // hold most keys, and a lookup per key and holder grew with vaults times validators (fourth review, round 2).
-            // Nothing changes the bonds while the count runs.
-            var healthyByAddress = new Dictionary<string, bool>(StringComparer.Ordinal);
+            var count = new HealthCount(vfxHeight, db);
+            var leaving = count.Leaving;
             // Who a re-key ceremony at this block could include, as a re-key here is judged (Refusal): saved on each key that
             // falls due in it, from Globals.ReplacedKeyCoinsHeight. Worked out once, only if a key falls due.
             List<string>? eligibleNow = null;
             List<string> EligibleNow() => eligibleNow ??= FrostDkgAttestation.Canonical(FrostDkgAttestation.EligibleSet(false, vfxHeight,
                 () => VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db)));
-            bool Counts(string address)
-            {
-                if (!healthyByAddress.TryGetValue(address, out var counts))
-                    healthyByAddress[address] = counts = IsHealthy(address, active, vfxHeight, db);
-                return counts;
-            }
             foreach (var key in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
                          .Find(x => x.RetiredAtVfxHeight == 0).OrderBy(x => x.ScriptHex, StringComparer.Ordinal).ToList())
             {
                 var holders = Holders(key);
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
-                var healthy = holders.Count(h => Counts(h) && !leaving.Contains(h));
+                var healthy = count.Current(holders);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
                     || (leaving.Count > 0 && holders.Any(leaving.Contains))
                     // From the seats' roles height keys off the pair move to it one at a time (below), not all at once: a key
@@ -228,7 +323,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var holders = Holders(key);
                 var threshold = MinSigners(key);
                 if (holders.Count == 0 || threshold <= 0) continue;
-                var healthy = holders.Count(Counts);
+                var healthy = count.Retired(holders);
                 var stranded = healthy < threshold;
                 var since = stranded ? (key.StrandedSinceVfxHeight > 0 ? key.StrandedSinceVfxHeight : vfxHeight) : 0;
                 if (key.HealthyHolders == healthy && key.StrandedSinceVfxHeight == since) continue;
@@ -613,10 +708,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static string? CannotSignRefusal(string? scUID, LiteDatabase? db = null)
         {
             var key = BtcAttestStore.ScriptRowForVault(scUID, db);
-            if (key == null || key.HealthyHolders < 0) return null;
+            return key == null ? null : CannotSignWith(scUID, key, key.HealthyHolders);
+        }
+
+        /// <summary>
+        /// <see cref="CannotSignRefusal(string?, LiteDatabase?)"/> for a transaction of the block at <paramref name="atHeight"/>
+        /// (block validation: the block's height; admission and the casters' plans: the next block's). From
+        /// Globals.CheckBlockHealthHeight, in a block whose start counts the holders (<see cref="IsHealthCheckBlock"/>), the key is
+        /// judged on the count that block stores (<see cref="HealthyHoldersAt"/>): the state it is counted from is the parent's,
+        /// as the block's apply counts it before its other block-start steps and its transactions. In any other block, and
+        /// below the height, on the count stored.
+        /// </summary>
+        public static string? CannotSignRefusal(string? scUID, long atHeight, LiteDatabase? db = null) =>
+            new CannotSignAt(atHeight, db).Refusal(scUID);
+
+        private static string? CannotSignWith(string? scUID, VaultDepositScriptRow key, int healthy)
+        {
+            if (healthy < 0) return null;
             var threshold = MinSigners(key);
-            return key.HealthyHolders >= threshold ? null
-                : $"Vault {scUID}'s Bitcoin key has {key.HealthyHolders} holders left of the {threshold} it needs to sign; nothing can be paid from it until it is moved to a new key.";
+            return healthy >= threshold ? null
+                : $"Vault {scUID}'s Bitcoin key has {healthy} holders left of the {threshold} it needs to sign; nothing can be paid from it until it is moved to a new key.";
         }
 
         /// <summary>
