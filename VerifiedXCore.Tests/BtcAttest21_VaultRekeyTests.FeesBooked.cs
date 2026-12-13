@@ -69,10 +69,54 @@ namespace VerifiedXCore.Tests
 
                 // A delayed vBTC send judged as the reserve settles it: the rule's height is the block's, not "every height".
                 var spendable = await Spendable(vault, Minter);
-                Assert.True(VerifiedXCore.Data.StateData.DeferredVbtcTransferStillCovered(vault, Minter.Address, spendable));   // not less below the height
-                Assert.False(VerifiedXCore.Data.StateData.DeferredVbtcTransferStillCovered(vault, Minter.Address, spendable + Btc(1)));
+                Assert.True(VerifiedXCore.Data.StateData.DeferredVbtcTransferStillCovered(vault, Minter.Address, spendable, Tip + 1));   // not less below the height
+                Assert.False(VerifiedXCore.Data.StateData.DeferredVbtcTransferStillCovered(vault, Minter.Address, spendable + Btc(1), Tip + 1));
             }
             finally { Globals.VaultFeesBookedHeight = prior; }
+        }
+
+        /// <summary>
+        /// An owner's debit judged in the mempool is judged at the block it would enter (the tip + 1), as the block itself
+        /// judges it. With the owner's figure read at the tip, a debit of the whole figure was admitted the block before the
+        /// fee rule started and then refused in the block that carries it, the first block of the rule.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnOwnersDebit_GetsTheSameVerdictInTheMempoolAsInTheBlock_AtTheFeesHeight(bool nextBlockIsTheHeight)
+        {
+            var prior = (Globals.VaultFeesBookedHeight, Globals.V2TransferMultiHeight);
+            Globals.V2TransferMultiHeight = 1;
+            try
+            {
+                var (vault, _, _, _) = await DueWithCeremonies(1);
+                Globals.VaultFeesBookedHeight = nextBlockIsTheHeight ? Tip + 1 : Tip + 2;
+                var holder = NewKey();
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder.Address, Balance = 100M, Nonce = 0 });
+                var debits = new[]
+                {
+                    SignedBy(Minter, holder.Address, TransactionType.VBTC_V2_TRANSFER,
+                        new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = Minter.Address, ToAddress = holder.Address, Amount = 0.002M }),
+                    SignedBy(Minter, holder.Address, TransactionType.VBTC_V2_TRANSFER,
+                        new { Function = VerifiedXCore.Bitcoin.Services.VBTCService.MultiTransferFunction, FromAddress = Minter.Address, ToAddress = holder.Address, TotalAmount = 0.002M,
+                            Inputs = new[] { new { SCUID = vault, Amount = 0.002M } } }),
+                    Request(vault, 0.002M),
+                    SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                        new { Function = VerifiedXCore.Bitcoin.Services.VBTCService.MultiWithdrawalFunction, BTCAddress = BtcDest, TotalAmount = 0.002M, FeeRate = 10, UniqueId = System.Guid.NewGuid().ToString("N"),
+                            Inputs = new[] { new { SCUID = vault, Amount = 0.002M } } }),
+                    SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_BRIDGE_LOCK,
+                        new { Function = "VBTCBridgeLock()", ContractUID = vault, LockId = System.Guid.NewGuid().ToString("N"), Amount = 0.002M, AmountSats = 200_000L, EvmDestination = "0x" + new string('a', 40) }),
+                };
+                foreach (var debit in debits)
+                {
+                    var (inMempool, whyMempool) = await VerifiedXCore.Services.TransactionValidatorService.VerifyTX(debit);
+                    var (inBlock, whyBlock) = await Verify(debit, Tip + 1);
+                    Assert.True(inBlock == !nextBlockIsTheHeight, $"{debit.TransactionType} in the block: {whyBlock}");
+                    Assert.True(inMempool == inBlock, $"{debit.TransactionType}: mempool {inMempool} ({whyMempool}), block {inBlock} ({whyBlock})");
+                    if (!inMempool) Assert.Contains("Insufficient vBTC balance", whyMempool);
+                }
+            }
+            finally { (Globals.VaultFeesBookedHeight, Globals.V2TransferMultiHeight) = prior; }
         }
 
         /// <summary>
