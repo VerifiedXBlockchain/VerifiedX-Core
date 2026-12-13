@@ -652,5 +652,65 @@ namespace VerifiedXCore.Tests
             finally { Globals.VaultChangingHandsHeight = prior; }
         }
 
+        /// <summary>
+        /// The reserve owns a watched vault whose key is due, so the fee of sweeping its coin is kept back from the owner's
+        /// figure from VaultFeesBookedHeight, and sends the vault's whole Bitcoin to settle in 30 hours. The send is judged
+        /// when it falls due at the block after the one whose time made it due, on a live node and on a replay alike: a replay
+        /// runs while this node's tip is somewhere else (the real tip on a rebuild, not yet loaded on a restore), and judging
+        /// there credited on one node what another called back. Settling below the height it is applied; at the height it is
+        /// called back, as the fee is kept back from the whole amount.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        public async Task AnOwnersDelayedVbtcSend_IsJudgedAtTheBlockItSettlesAfter_LiveAndOnReplay(bool settlesBelowTheFeesHeight, bool replay)
+        {
+            var prior = Globals.VaultFeesBookedHeight;
+            try
+            {
+                var script = "5120" + new string('e', 64);
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveScript(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow
+                {
+                    ScriptHex = script, SmartContractUID = _vault, DepositAddress = "bc1pdue", CreatedAtVfxHeight = Rule, WatchFromBitcoinHeight = 1,
+                    RekeyDueSinceVfxHeight = Rule,
+                });
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveCoin(new VerifiedXCore.Bitcoin.Attestation.VaultCoinRow
+                {
+                    Outpoint = new string('f', 64) + ":0", SmartContractUID = _vault, ValueSats = 150_000_000, ScriptHex = script,
+                    Status = VerifiedXCore.Bitcoin.Attestation.VaultCoinStatus.Unspent,
+                }, null);
+                Assert.True(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.SweepFeesAhead(_vault) > 0);
+
+                // Sent in block 301; it falls due by the time of block 302, so it is judged as of block 303.
+                Globals.VaultFeesBookedHeight = settlesBelowTheFeesHeight ? Rule + 4 : Rule + 3;
+                var send = SendVbtc(_recipient.Address, 1.5M, 30);
+                await Mine(0, send);
+                Assert.Equal(ReserveTransactionStatus.Pending, StatusOf(send));
+
+                if (!replay)
+                    await Mine(31);
+                else
+                {
+                    // As a replay settles a block: its state, then the rows that fell due by its time, with this node's tip on
+                    // the other side of the height (a rebuild's real tip above it; a restore's tip not yet loaded, below it).
+                    var block = new Block { Height = ++_height, Hash = $"b{_height}", StateRoot = "root" + _height, Timestamp = _now + 31 * Hour, Transactions = new List<Transaction>() };
+                    BlockchainData.GetBlocks().InsertSafe(block);
+                    Globals.LastBlock = new Block { Height = settlesBelowTheFeesHeight ? Rule + 10_000 : 0 };
+                    Assert.True(await StateData.UpdateTreis(block));
+                    var due = ReserveTransactions.GetReserveTransactionsDb()!.Query().Where(x => x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList()
+                        .Where(x => x.ConfirmTimestamp < block.Timestamp).ToList();
+                    Assert.NotEmpty(due);
+                    Assert.True(await StateData.UpdateTreiFromReserve(due, block));
+                }
+
+                Assert.Equal(Rule + 2, _height);
+                Assert.Equal(settlesBelowTheFeesHeight ? ReserveTransactionStatus.Confirmed : ReserveTransactionStatus.CalledBack, StatusOf(send));
+                Assert.Equal(settlesBelowTheFeesHeight ? 1.5M : 0M, Held(_recipient.Address));
+            }
+            finally { Globals.VaultFeesBookedHeight = prior; }
+        }
+
 }
 }
