@@ -764,7 +764,7 @@ namespace VerifiedXCore.P2P
             var text = blockSpan.ToDecompress(MaxRemoteDecompressedBytes);
             if (PeerReplyLimits.BlockTextRefusal(text) is { } refusal)
                 throw new InvalidDataException($"{BlockListRefused}{refusal}.");
-            return JsonConvert.DeserializeObject<List<Block>>(text);
+            return JsonConvert.DeserializeObject<List<Block>>(text, JsonSecurityHelper.PeerObjectSettings);
         }
 
         private const string BlockListRefused = "A block list is refused: ";

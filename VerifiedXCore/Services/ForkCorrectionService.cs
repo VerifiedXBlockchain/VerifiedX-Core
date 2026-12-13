@@ -56,7 +56,7 @@ namespace VerifiedXCore.Services
                     return;
                 }
 
-                var correctBlock = JsonConvert.DeserializeObject<Block>(blockJson);
+                var correctBlock = JsonConvert.DeserializeObject<Block>(blockJson, Utilities.JsonSecurityHelper.PeerObjectSettings);
                 if (correctBlock == null)
                 {
                     LogUtility.Log($"[ForkCorrection] Failed to deserialize block from {casterIP}.", "ForkCorrectionService");
