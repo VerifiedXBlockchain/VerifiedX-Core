@@ -16,6 +16,7 @@ namespace VerifiedXCore.Tests
         public async Task FromTheSaleFieldBound_AVaultSaleStartWithABlankKeyOrAnInvalidBuyer_IsRefused_AndAWalletsSaleIsNot()
         {
             var prior = Globals.NftSaleFieldBoundHeight;
+            var priorDates = Globals.DataDatesAsTextHeight;
             try
             {
                 await Start();
@@ -43,8 +44,17 @@ namespace VerifiedXCore.Tests
                 // A wallet's sale: a valid buyer and a short key.
                 (ok, why) = await Verify(Sell("AbCdEfGhIj1797120000", buyer.Address), Tip + 1);
                 Assert.True(ok, why);
+
+                // A key that looks like a date: refused below the height as before (read as a date, not text), and text to
+                // the bound from it, as the sale's validation and apply read it.
+                Globals.DataDatesAsTextHeight = 0;
+                Globals.NftSaleFieldBoundHeight = Tip + 2;
+                Assert.Contains("its key as text", VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.SaleRefusal(Sell("2026-12-13T12:00:00Z", buyer.Address), Tip + 1));
+                Globals.NftSaleFieldBoundHeight = Tip + 1;
+                (ok, why) = await Verify(Sell("2026-12-13T12:00:00Z", buyer.Address), Tip + 1);
+                Assert.True(ok, why);
             }
-            finally { Globals.NftSaleFieldBoundHeight = prior; }
+            finally { Globals.NftSaleFieldBoundHeight = prior; Globals.DataDatesAsTextHeight = priorDates; }
         }
     }
 }

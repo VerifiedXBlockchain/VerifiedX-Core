@@ -178,6 +178,28 @@ namespace VerifiedXCore.Tests
             await Refused(Complete(tooLong), Bound + 1, $"a key of at most {BtcVaultLedger.MaxSaleKeyLength} characters");
         }
 
+        /// <summary>A key that looks like a date is text to the sale's validation and apply (from DataDatesAsTextHeight): the
+        /// bound reads it the same way, so a listing started under it before the height completes after it.</summary>
+        [Fact]
+        public async Task FromTheHeight_ADateShapedKey_IsText_AndAListingStartedUnderItBeforeTheHeightCompletes()
+        {
+            var priorDates = Globals.DataDatesAsTextHeight;
+            try
+            {
+                Globals.DataDatesAsTextHeight = ListingKeyGate;
+                const string dateKey = "2026-12-13T12:00:00Z";
+                Globals.LastBlock = new Block { Height = Bound - 2 };
+
+                await Mine(Start(dateKey), Bound - 1);
+                Assert.Equal(dateKey, State().SaleKey);
+                await Mine(Complete(dateKey), Bound);
+                Assert.Equal(_buyer.Address, State().OwnerAddress);
+                Assert.Contains(dateKey, State().PurchaseKeys!);
+                Assert.Null(BtcVaultLedger.SaleRefusal(Start("2026-12-14T12:00:00Z"), Bound));
+            }
+            finally { Globals.DataDatesAsTextHeight = priorDates; }
+        }
+
         [Fact]
         public async Task FromTheHeight_AWalletsSale_StartsCancelsAndCompletes_AndTheCancelKeepsOnlyTheShortKey()
         {
