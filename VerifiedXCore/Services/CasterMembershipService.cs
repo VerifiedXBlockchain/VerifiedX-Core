@@ -553,7 +553,7 @@ namespace VerifiedXCore.Services
 
             var account = AccountData.GetLocalValidator();
             if (account?.GetPrivKey == null) return null;
-            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight))
+            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight, candidate.PrevRecordHash))
             {
                 CasterLogUtility.Log($"MEMBERSHIP: REFUSED bootstrap-reset double-sign at seq {candidate.RecordSeq}. Proposer={request.ProposerAddress}", "MEMBERSHIP");
                 return null;

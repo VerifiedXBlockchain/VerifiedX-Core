@@ -251,7 +251,7 @@ namespace VerifiedXCore.Services
             };
             candidate.RecordHash = CasterMembershipStore.ComputeRecordHash(candidate);
 
-            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight))
+            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight, candidate.PrevRecordHash))
             {
                 CasterLogUtility.Log($"BOOTSTRAP-RESET: refusing to propose — already signed a different set at seq {candidate.RecordSeq}.", "BOOTSTRAP-RESET");
                 return;
