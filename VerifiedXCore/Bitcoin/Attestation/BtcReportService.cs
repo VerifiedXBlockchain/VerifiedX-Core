@@ -516,7 +516,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (signers != null && !string.IsNullOrEmpty(Globals.ValidatorAddress) && signers.Addresses.Contains(Globals.ValidatorAddress, StringComparer.Ordinal)
                 && view.TipHeight < meta.TipHeight)
             {
-                status.SignerWarning = $"this validator is a Bitcoin report signer of epoch {signers.Epoch}, but its Bitcoin view (block {view.TipHeight}) is behind the chain's ({meta.TipHeight}): it signs no report until its Bitcoin connection catches up";
+                status.SignerWarning = $"this validator is a Bitcoin report signer of epoch {signers.Epoch}, but its Bitcoin view (block {view.TipHeight}, as far as a validating Bitcoin node confirms it) is behind the chain's ({meta.TipHeight}): it signs no report until its Bitcoin connection, or a validating Bitcoin node, catches up";
                 if (DateTime.UtcNow - _signerWarningLogged > TimeSpan.FromMinutes(30))
                 {
                     _signerWarningLogged = DateTime.UtcNow;

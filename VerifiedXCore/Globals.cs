@@ -2125,6 +2125,11 @@ namespace VerifiedXCore
         public static bool IsS3CValidator = false;                     // validator side (S3CValidator=true)
         /// <summary>The operator this validator declares in its heartbeats and registration (ValidatorOperator=), shown in the security figures.</summary>
         public static string ValidatorOperator = "";
+        /// <summary>
+        /// The operator's own Bitcoin Core node (BtcNodeRpc=http://user:password@host:port), asked over JSON-RPC which blocks are
+        /// on Bitcoin's valid main chain before this validator signs a report of them. Empty: the public explorers are asked.
+        /// </summary>
+        public static string BtcNodeRpc = "";
         public static bool S3CConfigInvalid = false;                   // S3C= present but failed validation → refuse mints (§2.1)
         public static int APIPort = 7292;
         public static int ValAPIPort = 7294;

@@ -83,6 +83,23 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         private readonly Func<CancellationToken, Task<List<IPEndPoint>>> _discover;
         private readonly List<IBtcSource> _fallbacks;
         private readonly Func<List<IBtcSource>> _validators;
+        /// <summary>The validating Bitcoin nodes asked which blocks Bitcoin accepts (see <see cref="ConfirmAsync"/>); null when none is asked (a test's own sources).</summary>
+        private readonly List<IBtcValidatingSource>? _validating;
+        /// <summary>The highest block of the best chain a validating node holds on its main chain, with its hash: it and every block below it are valid Bitcoin.</summary>
+        private sealed record Mark(long Height, string Hash);
+        /// <summary>
+        /// The confirmed block and the <see cref="MarksKept"/> - 1 before it, newest first (a confirmed block's ancestors are
+        /// confirmed with it). The highest still on the best chain counts: a block orphaned at the tip leaves the one before it
+        /// confirmed, rather than everything back to the checkpoint. Replaced whole, under the view lock, so a plan holding the
+        /// view still sees one value throughout.
+        /// </summary>
+        private volatile Mark[] _confirmed = Array.Empty<Mark>();
+        private const int MarksKept = 16;
+        private DateTime _validatingAskedAt = DateTime.MinValue;
+        /// <summary>How long a block a validating node refuses is kept out of the best chain before it is asked about again.</summary>
+        public static readonly TimeSpan RefuseFor = TimeSpan.FromHours(1);
+        /// <summary>Seconds between asks of the validating nodes while the best chain is ahead of what they confirmed.</summary>
+        internal TimeSpan ValidatingRound = TimeSpan.FromSeconds(10);
         private DateTime _validatorsAskedAt = DateTime.MinValue;
         private DateTime _fallbacksAskedAt = DateTime.MinValue;
         private readonly List<IBtcSource> _peers = new();
@@ -103,8 +120,28 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         public T ReadStable<T>(Func<T> read) { lock (_viewLock) return read(); }
 
         public BtcHeaderChain Chain => _chain;
-        public long TipHeight => _chain.TipHeight;
-        public BtcHeader? HeaderAt(long height) => _chain.At(height);
+        /// <summary>
+        /// What report building reads (IBtcChainView) is the best chain as far as a validating Bitcoin node confirms it: its tip,
+        /// its headers and its blocks go no higher (<see cref="ConfirmedThrough"/>). A report carries its headers and the blocks
+        /// it reads, and is signed; none of them is one Bitcoin refuses. <see cref="Chain"/> is the whole best chain.
+        /// </summary>
+        public long TipHeight => Math.Min(_chain.TipHeight, ConfirmedThrough);
+        public BtcHeader? HeaderAt(long height) => height <= ConfirmedThrough ? _chain.At(height) : null;
+
+        /// <summary>
+        /// The height through which the best chain is confirmed by a validating Bitcoin node: the checkpoint at least (its
+        /// headers are compiled in), the whole chain when no validating node is asked (a test's own sources).
+        /// </summary>
+        public long ConfirmedThrough
+        {
+            get
+            {
+                if (_validating == null) return long.MaxValue;
+                foreach (var mark in _confirmed)
+                    if (_chain.At(mark.Height)?.Hash == mark.Hash) return Math.Max(mark.Height, _chain.CheckpointHeight);
+                return _chain.CheckpointHeight;
+            }
+        }
         public int PeerCount { get { lock (_peerLock) return _peers.Count(p => p.IsAlive); } }
         public string? LastProblem { get; private set; }
         public DateTime LastHeaderAtUtc { get; private set; }
@@ -113,10 +150,12 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         /// <param name="discover">Where peer addresses come from; the DNS seeds by default.</param>
         /// <param name="fallbacks">Sources asked when no peer delivers; the public explorers by default.</param>
         /// <param name="validators">The other validators asked for their headers this round; a few of the active ones, at random, by default.</param>
+        /// <param name="validating">The validating Bitcoin nodes asked which blocks Bitcoin accepts; the operator's own node or the public explorers by default, none when a test supplies its own peers.</param>
         public BtcLightClient(Network network, BtcHeaderChain chain, string blockDir,
             Func<Network, IPEndPoint, IBtcSource?>? connect = null, Func<CancellationToken, Task<List<IPEndPoint>>>? discover = null,
-            List<IBtcSource>? fallbacks = null, Func<List<IBtcSource>>? validators = null)
+            List<IBtcSource>? fallbacks = null, Func<List<IBtcSource>>? validators = null, List<IBtcValidatingSource>? validating = null)
         {
+            _validating = validating ?? (connect == null ? BtcValidatingSources.For(network) : null);
             _validators = validators ?? (connect == null && AsksValidators(network) ? SomeActiveValidators : () => new List<IBtcSource>());
             _network = network;
             _chain = chain;
@@ -193,6 +232,11 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         {
             var header = _chain.At(height);
             if (header == null) return null;
+            if (height > ConfirmedThrough)
+            {
+                _wanted[height] = 0; // fetched meanwhile; read once a validating node confirms it
+                return null;
+            }
 
             lock (_recentLock)
             {
@@ -242,6 +286,7 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         {
             await EnsurePeersAsync(ct);
             await SyncHeadersAsync(ct);
+            await ConfirmAsync(ct);
             await FetchWantedAsync(ct);
             Prune();
         }
@@ -260,6 +305,115 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         }
 
         private readonly System.Collections.Concurrent.ConcurrentDictionary<IBtcSource, int> _blockMisses = new();
+
+        // ── Validation: which blocks Bitcoin accepts ────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Asks the validating nodes (<see cref="IBtcValidatingSource"/>) how far each holds the best chain on its main chain:
+        /// the highest height at which its block is this node's (a block's hash fixes every block before it). Report building
+        /// reads as far as one of them holds it, and no higher than where any of them holds another block with blocks past it:
+        /// two that disagree confirm nothing past where they part (one that holds another block only at its own tip is behind,
+        /// or stuck on a block Bitcoin left, and is taken as not holding anything higher). One that disagrees and then stops
+        /// answering before the parting is found confirms nothing past where the search had got. When every one answered, one
+        /// holds another block at a height it has gone <see cref="BtcAttestRules.Depth"/> blocks past, and none holds this node's
+        /// block there, that block is not valid Bitcoin as far as this node can learn: it is kept out of the best chain for
+        /// <see cref="RefuseFor"/>, and the best chain becomes the one with the most work without it, as a Bitcoin node's does.
+        /// When none answers nothing more is confirmed, and reports wait.
+        /// </summary>
+        internal async Task ConfirmAsync(CancellationToken ct)
+        {
+            if (_validating == null || _validating.Count == 0) return;
+            var tip = _chain.TipHeight;
+            if (ConfirmedThrough >= tip || DateTime.UtcNow - _validatingAskedAt < ValidatingRound) return;
+            _validatingAskedAt = DateTime.UtcNow;
+
+            long held = -1, cap = long.MaxValue;
+            (long Height, string Hash, string By)? refuse = null;
+            var answered = false;
+            var answeredAll = true;
+            foreach (var source in _validating)
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(60));
+                Held? found;
+                try { found = await HeldByAsync(source, tip, timeout.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { found = null; }
+                if (found is not { } f)
+                {
+                    answeredAll = false;
+                    continue;
+                }
+                if (f.Unsure) answeredAll = false;
+                answered = true;
+                held = Math.Max(held, f.Height);
+                if (f.PartsAt is long parts)
+                {
+                    // A node that holds another block at its own tip and nothing past it is behind or stuck on a block Bitcoin
+                    // left: it holds this chain as far as the two share, and says nothing above. One with blocks past the
+                    // parting holds another chain there, and nothing past the parting is confirmed while it does.
+                    if (f.SourceTip > parts) cap = Math.Min(cap, parts - 1);
+                    if (f.Searched && f.SourceTip >= parts + BtcAttestRules.Depth && (refuse == null || parts < refuse.Value.Height) && _chain.At(parts) is { } ours)
+                        refuse = (parts, ours.Hash, source.Name);
+                }
+                else if (f.Unsure) cap = Math.Min(cap, f.Height);
+            }
+            // Refused only when every validating node answered and none holds the block: one that did not answer this round
+            // may hold it, and the cap above already keeps the block out of every report meanwhile.
+            if (refuse is { } r && held < r.Height && answeredAll)
+            {
+                lock (_viewLock) _chain.Refuse(r.Hash, DateTime.UtcNow + RefuseFor);
+                LastProblem = $"Bitcoin block {r.Height} {r.Hash} is not on the main chain of the validating node {r.By}; it is not followed";
+                ErrorLogUtility.LogError(LastProblem, "BtcLightClient.ConfirmAsync()");
+                return;
+            }
+            if (!answered)
+            {
+                LastProblem = $"no validating Bitcoin node answered; reports wait at Bitcoin block {ConfirmedThrough}";
+                return;
+            }
+            var through = Math.Min(held, cap);
+            if (through > _chain.CheckpointHeight && _chain.At(through) is { } header)
+            {
+                var marks = new List<Mark>(MarksKept);
+                for (var h = through; h > _chain.CheckpointHeight && marks.Count < MarksKept && _chain.At(h) is { } at; h--) marks.Add(new Mark(h, at.Hash));
+                lock (_viewLock) _confirmed = marks.ToArray();
+            }
+        }
+
+        /// <summary>
+        /// How far one validating node holds the best chain: <see cref="Height"/> the highest height where both have the same block;
+        /// <see cref="PartsAt"/> the next, when it has another block there; its tip. <see cref="Searched"/> when the parting was
+        /// found to the block. <see cref="Unsure"/> when it disagreed and then stopped answering before the parting was found: it
+        /// holds the chain only as far as the search had got, and nothing past that is confirmed on its account.
+        /// </summary>
+        private readonly record struct Held(long Height, long? PartsAt, long SourceTip, bool Searched = false, bool Unsure = false);
+
+        /// <summary>
+        /// How far <paramref name="source"/>'s main chain holds this node's best chain: the highest height at or below
+        /// <paramref name="upTo"/> where both have the same block; the next height, when it has another block there; and its
+        /// tip. Null when it did not answer. The checkpoint's headers are compiled in, so the two part above it if at all.
+        /// </summary>
+        private async Task<Held?> HeldByAsync(IBtcValidatingSource source, long upTo, CancellationToken ct)
+        {
+            var first = await source.MainChainAtAsync(upTo, ct);
+            if (first == null) return null;
+            var top = Math.Min(upTo, first.TipHeight);
+            if (top <= _chain.CheckpointHeight) return new Held(top, null, first.TipHeight);
+            var atTop = top == upTo ? first : await source.MainChainAtAsync(top, ct);
+            if (atTop?.HashAt == null) return null;
+            if (atTop.HashAt == _chain.At(top)?.Hash) return new Held(top, null, first.TipHeight);
+            long low = _chain.CheckpointHeight, high = top;
+            while (high - low > 1)
+            {
+                var mid = low + (high - low) / 2;
+                BtcMainChainAnswer? answer;
+                try { answer = await source.MainChainAtAsync(mid, ct); }
+                catch (OperationCanceledException) { answer = null; } // its time ran out mid-search
+                if (answer?.HashAt == null) return new Held(low, null, first.TipHeight, Unsure: true);
+                if (answer.HashAt == _chain.At(mid)?.Hash) low = mid; else high = mid;
+            }
+            return new Held(low, high, first.TipHeight, Searched: true);
+        }
 
         private void Drop(IBtcSource peer, string why, TimeSpan avoidFor)
         {
@@ -427,6 +581,13 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                         LastHeaderAtUtc = DateTime.UtcNow;
                         if (outcome == BtcHeaderAdd.Reorganised)
                             LogUtility.Log($"Bitcoin view: {reason} (now at {_chain.TipHeight} {_chain.Tip.Hash}).", "BtcLightClient.SyncHeadersAsync()");
+                    }
+                    else if (outcome == BtcHeaderAdd.Refused)
+                    {
+                        // A branch through a block a validating node refused: a Bitcoin node lets go of a peer that serves
+                        // one. A validator may only follow it for want of a validating node of its own: it is not avoided.
+                        if (IsPeer(source)) Drop(source, reason ?? outcome.ToString(), TimeSpan.FromHours(1));
+                        break;
                     }
                     else if (outcome == BtcHeaderAdd.Invalid || outcome == BtcHeaderAdd.Unconnected)
                     {
