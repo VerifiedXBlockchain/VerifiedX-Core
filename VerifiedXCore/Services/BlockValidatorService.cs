@@ -2175,10 +2175,12 @@ namespace VerifiedXCore.Services
                                     }
 
                                     //these are for NFT sales 1. seller 2. royalty
+                                    // Only a sale payment is handed on as one: an entry of another type or function is
+                                    // not this wallet's to act on, at any height.
                                     if(nftSellerAddress != null)
                                     {
                                         var nftSellerAccount = AccountData.GetAccounts().FindOne(x => x.Address == nftSellerAddress);
-                                        if (nftSellerTX != null && nftSellerAccount != null)
+                                        if (nftSellerTX != null && nftSellerAccount != null && LedgerIntegrityRules.IsSalePayment(nftSellerTX))
                                         {
                                             await BlockTransactionValidatorService.ProcessIncomingTransactions(nftSellerTX, nftSellerAccount, block.Height);
                                         }
@@ -2186,7 +2188,7 @@ namespace VerifiedXCore.Services
                                     if (nftRoyaltyAddress != null)
                                     {
                                         var nftRoyaltyAccount = AccountData.GetAccounts().FindOne(x => x.Address == nftRoyaltyAddress);
-                                        if (nftRoyaltyTX != null && nftRoyaltyAccount != null)
+                                        if (nftRoyaltyTX != null && nftRoyaltyAccount != null && LedgerIntegrityRules.IsSalePayment(nftRoyaltyTX))
                                         {
                                             await BlockTransactionValidatorService.ProcessIncomingTransactions(nftRoyaltyTX, nftRoyaltyAccount, block.Height);
                                         }
