@@ -278,14 +278,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Registers validators in a block at <paramref name="height"/>, as the registry reads them.</summary>
-        private static void RegisterAt(long height, IEnumerable<V> validators) =>
+        private static void RegisterAt(long height, IEnumerable<V> validators, bool isS3C = false) =>
             BlockchainData.GetBlocks().InsertSafe(new VfxBlock
             {
                 Height = height, Hash = $"h{height}-{Guid.NewGuid():N}",
                 Transactions = validators.Select((v, i) => new VfxTx
                 {
                     TransactionType = TransactionType.VBTC_V2_VALIDATOR_REGISTER, FromAddress = v.Address, ToAddress = v.Address, Hash = $"r{height}-{i}",
-                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = "10.0.0.1", FrostPublicKey = v.Pub, IsS3C = false }),
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = v.Address, IPAddress = "10.0.0.1", FrostPublicKey = v.Pub, IsS3C = isS3C }),
                 }).ToList(),
             });
 
@@ -370,8 +370,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(each, pinned.Inputs.Count);
             HoldShare(vault.Uid);
             Serve();
-            Assert.False(FrostSigningAuthorization.IsActiveValidator(former[0].Address));
-            Assert.True(FrostSigningAuthorization.IsActiveValidator(Signers[0].Address));
+            Assert.False(FrostSigningAuthorization.LeadsInTheHoldersRoom(former[0].Address, vault.Uid));
+            Assert.True(FrostSigningAuthorization.LeadsInTheHoldersRoom(Signers[0].Address, vault.Uid));
 
             var at = Now;
             foreach (var holder in former)

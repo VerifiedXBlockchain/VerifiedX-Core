@@ -2496,6 +2496,15 @@ namespace VerifiedXCore
         /// 2.1 MB and the largest transaction about 0.5 MB.
         /// </summary>
         public const int MaxPeerRequestBytesPerIP = 2 * MaxBufferCostPerIP;
+        /// <summary>What the requests to the peer hubs hold at this moment, from every IP together, in the same bytes of memory.</summary>
+        public static long PeerRequestBytes = 0;
+        /// <summary>
+        /// What the requests to the peer hubs may hold at once from every IP together: twenty IPs at their full
+        /// <see cref="MaxPeerRequestBytesPerIP"/>, 200 MB of memory. The peer hubs count it on their own
+        /// (<see cref="PeerRequestBytes"/>), apart from the beacon hub's total, which is counted in another unit: neither
+        /// hub's traffic takes the other's room.
+        /// </summary>
+        public const long MaxPeerRequestBytesAllIPs = 20L * MaxPeerRequestBytesPerIP;
 
         #endregion
 

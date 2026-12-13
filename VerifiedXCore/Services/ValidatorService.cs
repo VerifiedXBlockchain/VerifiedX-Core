@@ -1855,8 +1855,14 @@ namespace VerifiedXCore.Services
             {
                 try
                 {
-                    while (!Globals.ValidatorNodes.Any())
-                        await Task.Delay(20);
+                    // As Program.BlockHeightCheck: with no validator peer the stall watchdog still runs.
+                    if (!Globals.ValidatorNodes.Any())
+                    {
+                        await ChainProgressWatchdog.NoPeersTickAsync(ChainProgressWatchdog.NoValidatorPeers, "ValidatorService.BlockHeightCheck", "validator");
+                        await Task.Delay(1000);
+                        continue;
+                    }
+                    ChainProgressWatchdog.PeersSeen(ChainProgressWatchdog.NoValidatorPeers);
 
                     await P2PValidatorClient.UpdateNodeHeights();
 

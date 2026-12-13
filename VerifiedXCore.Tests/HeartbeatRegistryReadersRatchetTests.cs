@@ -25,7 +25,8 @@ namespace VerifiedXCore.Tests
             "Bitcoin/Attestation/Net/BtcLightClient.cs",
             "Bitcoin/Controllers/VBTCController.cs",            // displays and wallet-side participant picks
             "Bitcoin/FROST/FrostConnectionLimits.cs",           // connection budgets (node-local)
-            "Bitcoin/FROST/FrostDkgAttestation.cs",             // ceremony check below SeatRolesHeight (seats from it)
+            "Bitcoin/FROST/FrostDkgAttestation.cs",             // ceremony check below SeatRolesHeight (seats from it); the signing
+                                                                // room's leaders below it and S3C holders from it (node-local)
             "Bitcoin/FROST/FrostHolderEndpoints.cs",
             "Bitcoin/FROST/FrostKeyShareBinding.cs",
             "Bitcoin/FROST/FrostServer.cs",

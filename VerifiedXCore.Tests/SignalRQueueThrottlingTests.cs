@@ -39,7 +39,7 @@ namespace VerifiedXCore.Tests
             var context = CreateMockHubCallerContext("192.168.1.2");
             
             // Set global buffer cost to near max
-            Globals.GlobalBufferCost = Globals.MaxGlobalBufferCost - 500;
+            Globals.PeerRequestBytes = Globals.MaxPeerRequestBytesAllIPs - 500;
 
             // Act & Assert - requesting 1024 bytes should exceed limit
             await Assert.ThrowsAsync<HubException>(async () =>
@@ -57,7 +57,7 @@ namespace VerifiedXCore.Tests
             
             // Ensure we're well under limits
             Globals.GlobalConnectionCount = 10;
-            Globals.GlobalBufferCost = 1000000;
+            Globals.PeerRequestBytes = 1000000;
 
             // Act
             var result = await P2PServer.SignalRQueue(context.Object, 1024, async () => "success");
@@ -74,7 +74,7 @@ namespace VerifiedXCore.Tests
             var context = CreateMockHubCallerContext("192.168.1.4");
             
             int initialConnections = Globals.GlobalConnectionCount;
-            long initialBuffer = Globals.GlobalBufferCost;
+            long initialBuffer = Globals.PeerRequestBytes;
             int sizeCost = 2048;
 
             // Act
@@ -82,7 +82,7 @@ namespace VerifiedXCore.Tests
             {
                 // Verify resources are tracked during execution
                 Assert.True(Globals.GlobalConnectionCount > initialConnections);
-                Assert.True(Globals.GlobalBufferCost >= initialBuffer + sizeCost);
+                Assert.True(Globals.PeerRequestBytes >= initialBuffer + sizeCost);
                 await Task.Delay(10);
                 return "tracked";
             });
@@ -94,7 +94,7 @@ namespace VerifiedXCore.Tests
             // Resources should be released after completion
             await Task.Delay(100); // Give time for finally block to execute
             Assert.Equal(initialConnections, Globals.GlobalConnectionCount);
-            Assert.Equal(initialBuffer, Globals.GlobalBufferCost);
+            Assert.Equal(initialBuffer, Globals.PeerRequestBytes);
         }
 
         [Fact(Skip = "Only need to verify locally on machine.")]
@@ -152,7 +152,7 @@ namespace VerifiedXCore.Tests
             
             // Global limits should have prevented resource exhaustion
             Assert.True(Globals.GlobalConnectionCount <= Globals.MaxGlobalConnections);
-            Assert.True(Globals.GlobalBufferCost <= Globals.MaxGlobalBufferCost);
+            Assert.True(Globals.PeerRequestBytes <= Globals.MaxPeerRequestBytesAllIPs);
         }
 
         [Fact]
@@ -214,7 +214,7 @@ namespace VerifiedXCore.Tests
             var context = CreateMockHubCallerContext("192.168.1.7");
             
             int initialConnections = Globals.GlobalConnectionCount;
-            long initialBuffer = Globals.GlobalBufferCost;
+            long initialBuffer = Globals.PeerRequestBytes;
             int sizeCost = 2048;
 
             // Act
@@ -237,7 +237,7 @@ namespace VerifiedXCore.Tests
             // Assert - Resources should be released even on exception
             await Task.Delay(100); // Give time for finally block
             Assert.Equal(initialConnections, Globals.GlobalConnectionCount);
-            Assert.Equal(initialBuffer, Globals.GlobalBufferCost);
+            Assert.Equal(initialBuffer, Globals.PeerRequestBytes);
         }
 
         private Mock<HubCallerContext> CreateMockHubCallerContext(string ipAddress)
@@ -258,6 +258,7 @@ namespace VerifiedXCore.Tests
         private void ResetGlobalCounters()
         {
             Globals.GlobalConnectionCount = 0;
+            Globals.PeerRequestBytes = 0;
             Globals.GlobalBufferCost = 0;
             Globals.MessageLocks.Clear();
             Globals.AdjNodes.Clear();
