@@ -1628,6 +1628,15 @@ namespace VerifiedXCore
         /// </summary>
         public static long CheckBlockHealthHeight = long.MaxValue;
         public const long CheckBlockHealthTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the key a re-key makes is recorded with the hash of the public key package its holders attested
+        /// (the re-key's proof names it, and every holder signed over it): VaultDepositScriptRow.PublicKeyPackageHash. A node
+        /// leading a signing run for the key that asks another holder for the package then uses only the one that hashes to
+        /// it. A key recorded below the height keeps no hash and its row is written as before.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RekeyPackageHashRecordedHeight = long.MaxValue;
+        public const long RekeyPackageHashRecordedTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

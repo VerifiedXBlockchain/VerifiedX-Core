@@ -477,20 +477,33 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// The hash of the public key package the holders of the vault's key attested when they made it, when the chain has
-        /// it: the vault still signs with the key it was created with, and that key's proof names the package. Null
-        /// otherwise (an older proof, or a vault that has moved to a later key, whose package this proof does not name).
+        /// The hash of the public key package the holders of a key attested when they made it, when the chain has it. For
+        /// the key a vault was created with (named by the vault's UID) the vault's proof names it, whether or not the vault
+        /// has since moved to a later key. For a later key it is the hash recorded with the key (from
+        /// Globals.RekeyPackageHashRecordedHeight). Null otherwise: an older proof, or a later key recorded without it.
         /// </summary>
         internal static string? AttestedPackageHash(string scUID)
         {
             try
             {
-                var hash = FrostDkgAttestation.ParseProof(VBTCChainView.GetVault(scUID)?.Feature?.DKGProof)?.PublicKeyPackageHash;
-                if (string.IsNullOrEmpty(hash)) return null;
-                var current = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowsForVault(scUID).LastOrDefault(r => r.RetiredAtVfxHeight == 0);
-                return current != null && current.Generation != 0 ? null : hash;
+                var key = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID);
+                if (key != null && key.Generation != 0) return string.IsNullOrEmpty(key.PublicKeyPackageHash) ? null : key.PublicKeyPackageHash;
+                if (key != null && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyUidOf(key) != key.SmartContractUID) return null;
+                var hash = FrostDkgAttestation.ParseProof(VBTCChainView.GetVault(key?.SmartContractUID ?? scUID)?.Feature?.DKGProof)?.PublicKeyPackageHash;
+                return string.IsNullOrEmpty(hash) ? null : hash;
             }
             catch { return null; }
+        }
+
+        /// <summary>The group key a public key package carries (its verifying key, as a ceremony's result gives the group key); null when it cannot be read.</summary>
+        internal static string? GroupKeyOf(string? pubkeyPackage)
+        {
+            try
+            {
+                return string.IsNullOrEmpty(pubkeyPackage) ? null
+                    : VerifiedXCore.Utilities.BoundedJson.Parse(pubkeyPackage, FrostRequestBodyLimits.PackageShape)["verifying_key"] is JValue { Type: JTokenType.String } key ? key.Value<string>() : null;
+            }
+            catch (JsonException) { return null; }
         }
 
         /// <summary>The participants no share can be sealed to: no registered key, or one that does not derive the address.</summary>
@@ -1364,11 +1377,12 @@ namespace VerifiedXCore.Bitcoin.Services
 
             try
             {
-                // Use provided coordinator address, fall back to validator address, then first validator
+                // Use provided coordinator address, fall back to validator address, then the address this node holds
+                // the key's share under (a holder that has stopped validating has no validator address), then first validator
                 // Note: Globals.ValidatorAddress is "" (not null) for non-validators, so ?? won't fall through
                 var leaderAddress = !string.IsNullOrEmpty(coordinatorAddress) ? coordinatorAddress
                     : !string.IsNullOrEmpty(Globals.ValidatorAddress) ? Globals.ValidatorAddress
-                    : validators.First().ValidatorAddress;
+                    : FrostHolderIdentity.For(scUID, FrostDkgGuard.ResolveOnChainGroupPublicKey(scUID)) ?? validators.First().ValidatorAddress;
 
                 var requiredCount = RequiredCount(scUID, validators.Count, threshold);
 
@@ -2104,7 +2118,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 LogUtility.Log($"[FROST MPC] Key lookup for aggregation. scUID: {scUID}, ceremonyId: {ceremonyId ?? "null"}", "FrostMPCService.AggregateSignature");
 
                 string? pubkeyPackage = null;
-                var myAddr = Globals.ValidatorAddress;
+                // As the holder of the key: a holder that has stopped validating has no validator address, and still
+                // holds its record of the key, filed under the address it validated as (FrostHolderIdentity).
+                static string HolderOf(string? filedUnder, string? groupKey) => FrostHolderIdentity.For(filedUnder, groupKey) ?? Globals.ValidatorAddress;
+                var myAddr = HolderOf(scUID, null);
                 FrostValidatorKeyStore? resolvedKeyStore = null;
 
                 // Tier 1: Try SCUID (SignStart may have already updated the record to use the real SCUID)
@@ -2119,8 +2136,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
 
                 // Tier 2: Try ceremonyId (original DKG session GUID)
-                if (string.IsNullOrEmpty(pubkeyPackage) && !string.IsNullOrEmpty(ceremonyId) && !string.IsNullOrEmpty(myAddr))
+                if (string.IsNullOrEmpty(pubkeyPackage) && !string.IsNullOrEmpty(ceremonyId) && HolderOf(ceremonyId, null) is { Length: > 0 } filedByCeremony)
                 {
+                    myAddr = filedByCeremony;
                     resolvedKeyStore = FrostValidatorKeyStore.GetKeyPackage(ceremonyId, myAddr);
                     if (resolvedKeyStore != null && !string.IsNullOrEmpty(resolvedKeyStore.PubkeyPackage))
                     {
@@ -2163,8 +2181,9 @@ namespace VerifiedXCore.Bitcoin.Services
                         }
                     }
 
-                    if (!string.IsNullOrEmpty(resolvedGroupPubKey) && !string.IsNullOrEmpty(myAddr))
+                    if (!string.IsNullOrEmpty(resolvedGroupPubKey) && HolderOf(null, resolvedGroupPubKey) is { Length: > 0 } filedByGroupKey)
                     {
+                        myAddr = filedByGroupKey;
                         resolvedKeyStore = FrostValidatorKeyStore.GetKeyPackageByGroupPublicKey(resolvedGroupPubKey, myAddr);
                         if (resolvedKeyStore != null && !string.IsNullOrEmpty(resolvedKeyStore.PubkeyPackage))
                         {
@@ -2196,12 +2215,16 @@ namespace VerifiedXCore.Bitcoin.Services
                     // holder that took the request and did not answer cost the client's whole limit, twice (one lookup by
                     // the vault, one by the ceremony), before the next was asked.
                     // A package is the key's only when it is the one its holders attested (the hash in the key's proof on
-                    // chain). Where the chain has that hash, the first package that matches it ends the wait, and one that
-                    // does not match is not an answer. Where it has none (an older key), every holder is waited for, the
-                    // first in the list is taken as before, and it is used for this run only: kept, a wrong one would be
-                    // used again on every later run without the holders ever being asked.
+                    // chain, or recorded with a later key). Where the chain has that hash, the first package that matches it
+                    // ends the wait, and one that does not match is not an answer. Where it has none, every holder is waited
+                    // for, the first in the list is taken as before, and it is used for this run only: kept, a wrong one
+                    // would be used again on every later run without the holders ever being asked. For a later key recorded
+                    // without the hash, a package is an answer only when it carries the key's recorded group key.
                     var attested = AttestedPackageHash(scUID);
-                    bool IsTheKeys(string? given) => !string.IsNullOrEmpty(given) && (attested == null || FrostDkgAttestation.KeyPackageHash(given) == attested);
+                    var laterKey = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) is { Generation: > 0 } recorded ? recorded : null;
+                    bool IsTheKeys(string? given) => !string.IsNullOrEmpty(given)
+                        && (attested != null ? FrostDkgAttestation.KeyPackageHash(given) == attested
+                            : laterKey == null || FrostDkgGuard.KeyPackageMatchesContract(GroupKeyOf(given), laterKey.GroupKeyHex));
                     var asked = validators.ToList();
                     var packages = await VerifiedXCore.Utilities.PeerAsk.AskAsync(asked, async (validator, ct) =>
                     {
@@ -2216,7 +2239,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 var pp = JObject.Parse(await response.Content.ReadAsStringAsync(ct))["PubkeyPackage"]?.Value<string>();
                                 if (IsTheKeys(pp)) return pp;
                                 if (!string.IsNullOrEmpty(pp))
-                                    LogUtility.Log($"[FROST MPC] {validator.ValidatorAddress} gave a pubkey package that is not the one this key's holders attested; not used", "FrostMPCService.AggregateSignature");
+                                    LogUtility.Log($"[FROST MPC] {validator.ValidatorAddress} gave a pubkey package that is not {(attested != null ? "the one this key's holders attested" : "of this key's group key")}; not used", "FrostMPCService.AggregateSignature");
                             }
                         }
                         catch (Exception fetchEx) when (!ct.IsCancellationRequested)
@@ -2229,10 +2252,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (from != null)
                     {
                         pubkeyPackage = packages[from];
-                        LogUtility.Log($"[FROST MPC] Found pubkey package from validator {from.ValidatorAddress}{(attested != null ? " (the one the key's holders attested)" : " (this key's proof names no package; used for this run only)")}", "FrostMPCService.AggregateSignature");
+                        LogUtility.Log($"[FROST MPC] Found pubkey package from validator {from.ValidatorAddress}{(attested != null ? " (the one the key's holders attested)" : laterKey != null ? " (it carries the key's group key; used for this run only)" : " (this key's proof names no package; used for this run only)")}", "FrostMPCService.AggregateSignature");
 
-                        // Cache it locally so we don't need to fetch again
-                        if (attested != null) try
+                        // Cache it locally so we don't need to fetch again. Only the package of the key a vault was created
+                        // with is kept in the vault's record: a later key's is asked for again on every run.
+                        if (attested != null && laterKey == null) try
                         {
                             var localContract = VBTCContractV2.GetContract(scUID);
                             if (localContract != null)

@@ -90,6 +90,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// vault's current key: it is recorded retired, and what is paid to it is swept to the current key. Null otherwise.
         /// </summary>
         public string? SiblingOfScriptHex { get; set; }
+        /// <summary>
+        /// For a key a re-key made, from <see cref="Globals.RekeyPackageHashRecordedHeight"/>: the hash of the public key
+        /// package its holders attested, as the re-key's proof names it. Null for the key of a vault's creation (its vault's
+        /// proof names it) and for a key recorded before the height; a null is not written to the row.
+        /// </summary>
+        public string? PublicKeyPackageHash { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 

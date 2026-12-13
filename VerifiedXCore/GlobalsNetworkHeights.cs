@@ -166,6 +166,7 @@ namespace VerifiedXCore
             Globals.MembershipChainStartRequiredHeight = Globals.IsTestNet ? Globals.MembershipChainStartRequiredTestnetHeight : Globals.MembershipChainStartRequiredHeight;
             Globals.RekeyFloorStepHeight = Globals.IsTestNet ? Globals.RekeyFloorStepTestnetHeight : Globals.RekeyFloorStepHeight;
             Globals.CheckBlockHealthHeight = Globals.IsTestNet ? Globals.CheckBlockHealthTestnetHeight : Globals.CheckBlockHealthHeight;
+            Globals.RekeyPackageHashRecordedHeight = Globals.IsTestNet ? Globals.RekeyPackageHashRecordedTestnetHeight : Globals.RekeyPackageHashRecordedHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -633,6 +634,7 @@ namespace VerifiedXCore
             Globals.MembershipChainStartRequiredHeight = CustomTestNetReportV2RulesHeight;
             Globals.RekeyFloorStepHeight = CustomTestNetReportV2RulesHeight;
             Globals.CheckBlockHealthHeight = CustomTestNetReportV2RulesHeight;
+            Globals.RekeyPackageHashRecordedHeight = CustomTestNetReportV2RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
