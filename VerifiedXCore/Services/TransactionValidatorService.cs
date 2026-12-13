@@ -171,10 +171,10 @@ namespace VerifiedXCore.Services
                 var deposit = new OwnerDepositCheck(OwnerDepositStatus.NotQueried, 0M);
                 if (isRequesterOwner)
                 {
-                    ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scState, requesterAddress, gateHeight);
+                    ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scState, requesterAddress, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight);
 
                     deposit = await VbtcOwnerDeposit.CheckAsync(() => Bitcoin.Services.VBTCService.ResolveDepositAddress(scState, null),
-                        input.Amount - ledgerBalance, blockDownloads, blockVerify, scState.SmartContractUID, blockHeight ?? Globals.LastBlock?.Height ?? 0); // fund-loss audit item 8
+                        input.Amount - ledgerBalance, blockDownloads, blockVerify, scState.SmartContractUID, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight); // fund-loss audit item 8
                     if (deposit.Status == OwnerDepositStatus.Unverifiable)
                         return (false, $"{VbtcOwnerDeposit.UnverifiableReason} (contract {input.SCUID})");
 
@@ -1818,11 +1818,11 @@ namespace VerifiedXCore.Services
                                                     // Owner ledger: full sum + completed-withdrawal add-back. Transfer debits and
                                                     // bridge locks stay debited; only withdrawal burns (already reflected in the
                                                     // ElectrumX deposit balance) are cancelled out.
-                                                    ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scStateTreiRec, fromAddress, blockHeight ?? Globals.LastBlock?.Height ?? 0);
+                                                    ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scStateTreiRec, fromAddress, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight);
 
                                                     // Owner: deposit address balance (Electrum, never for mined blocks) plus ledger.
                                                     var deposit = await VbtcOwnerDeposit.CheckAsync(() => Bitcoin.Services.VBTCService.ResolveDepositAddress(scStateTreiRec, null),
-                                                        amount.Value - ledgerBalance, blockDownloads, blockVerify, scStateTreiRec.SmartContractUID, blockHeight ?? Globals.LastBlock?.Height ?? 0); // fund-loss audit item 8
+                                                        amount.Value - ledgerBalance, blockDownloads, blockVerify, scStateTreiRec.SmartContractUID, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight); // fund-loss audit item 8
                                                     if (deposit.Status == OwnerDepositStatus.Unverifiable)
                                                         return (txResult, VbtcOwnerDeposit.UnverifiableReason);
                                                     decimal depositBalance = deposit.DepositBalance;
@@ -3348,10 +3348,10 @@ namespace VerifiedXCore.Services
                                 {
                                     // Owner ledger: full sum + completed-withdrawal add-back, plus the
                                     // live deposit balance — same formula as the single shape.
-                                    ledgerBalanceMulti = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scStateMulti, txRequest.FromAddress, blockHeight ?? Globals.LastBlock?.Height ?? 0);
+                                    ledgerBalanceMulti = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scStateMulti, txRequest.FromAddress, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight);
 
                                     var depositMulti = await VbtcOwnerDeposit.CheckAsync(() => Bitcoin.Services.VBTCService.ResolveDepositAddress(scStateMulti, null),
-                                        input.Amount - ledgerBalanceMulti, blockDownloads, blockVerify, scStateMulti.SmartContractUID, blockHeight ?? Globals.LastBlock?.Height ?? 0); // fund-loss audit item 8
+                                        input.Amount - ledgerBalanceMulti, blockDownloads, blockVerify, scStateMulti.SmartContractUID, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight); // fund-loss audit item 8
                                     if (depositMulti.Status == OwnerDepositStatus.Unverifiable)
                                         return (txResult, $"{VbtcOwnerDeposit.UnverifiableReason} (contract {input.SCUID})");
                                     decimal depositBalanceMulti = depositMulti.DepositBalance;
@@ -3479,11 +3479,11 @@ namespace VerifiedXCore.Services
                                     // Owner ledger: full sum + completed-withdrawal add-back. Transfer debits and
                                     // bridge locks stay debited; only withdrawal burns (already reflected in the
                                     // ElectrumX deposit balance) are cancelled out.
-                                    ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scStateTreiRec, fromAddress, blockHeight ?? Globals.LastBlock?.Height ?? 0);
+                                    ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scStateTreiRec, fromAddress, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight);
 
                                     // Owner: deposit address balance (Electrum, never for mined blocks) plus ledger.
                                     var deposit = await VbtcOwnerDeposit.CheckAsync(() => Bitcoin.Services.VBTCService.ResolveDepositAddress(scStateTreiRec, null),
-                                        amount.Value - ledgerBalance + pendingReserveOut, blockDownloads, blockVerify, scStateTreiRec.SmartContractUID, blockHeight ?? Globals.LastBlock?.Height ?? 0); // fund-loss audit item 8
+                                        amount.Value - ledgerBalance + pendingReserveOut, blockDownloads, blockVerify, scStateTreiRec.SmartContractUID, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight); // fund-loss audit item 8
                                     if (deposit.Status == OwnerDepositStatus.Unverifiable)
                                         return (txResult, VbtcOwnerDeposit.UnverifiableReason);
                                     decimal depositBalance = deposit.DepositBalance;
@@ -3907,12 +3907,12 @@ namespace VerifiedXCore.Services
                                     // Owner ledger: full sum + completed-withdrawal add-back. Transfer debits and
                                     // bridge locks stay debited; only withdrawal burns (already reflected in the
                                     // ElectrumX deposit balance) are cancelled out.
-                                    ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scState, requesterAddress, blockHeight ?? Globals.LastBlock?.Height ?? 0);
+                                    ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scState, requesterAddress, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight);
 
                                     // Deposit address balance: Electrum is never asked during block validation (the
                                     // owner-shortfall check below is bypassed under blockVerify regardless).
                                     deposit = await VbtcOwnerDeposit.CheckAsync(() => Bitcoin.Services.VBTCService.ResolveDepositAddress(scState, null),
-                                        amount.Value - ledgerBalance, blockDownloads, blockVerify, scState.SmartContractUID, blockHeight ?? Globals.LastBlock?.Height ?? 0); // fund-loss audit item 8
+                                        amount.Value - ledgerBalance, blockDownloads, blockVerify, scState.SmartContractUID, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight); // fund-loss audit item 8
                                     if (deposit.Status == OwnerDepositStatus.Unverifiable)
                                         return (txResult, VbtcOwnerDeposit.UnverifiableReason);
                                     totalBalance = deposit.DepositBalance + ledgerBalance;
@@ -4296,7 +4296,7 @@ namespace VerifiedXCore.Services
                     if (Bitcoin.Services.BridgeLockCeiling.Refusal(amountSats.Value, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight) is { } overCeiling)
                         return (txResult, overCeiling);
 
-                    var spendCheck = await ValidateVbtcTransparentSpendForBridgeLock(lockScState, txRequest.FromAddress, amount.Value, blockVerify, blockDownloads, blockHeight ?? Globals.LastBlock?.Height ?? 0);
+                    var spendCheck = await ValidateVbtcTransparentSpendForBridgeLock(lockScState, txRequest.FromAddress, amount.Value, blockVerify, blockDownloads, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight);
                     if (!spendCheck.Ok)
                         return (txResult, spendCheck.Message);
                 }
@@ -5402,7 +5402,7 @@ namespace VerifiedXCore.Services
                 ledgerBalance = Bitcoin.Services.VBTCService.GetOwnerLedgerBalance(scStateTreiRec, fromAddress, currentHeight);
 
                 var deposit = await VbtcOwnerDeposit.CheckAsync(() => Bitcoin.Services.VBTCService.ResolveDepositAddress(scStateTreiRec, null),
-                    amount - ledgerBalance, blockDownloads, blockVerify, scStateTreiRec.SmartContractUID, Globals.LastBlock?.Height ?? 0); // fund-loss audit item 8
+                    amount - ledgerBalance, blockDownloads, blockVerify, scStateTreiRec.SmartContractUID, currentHeight); // fund-loss audit item 8
                 if (deposit.Status == OwnerDepositStatus.Unverifiable)
                     return (false, VbtcOwnerDeposit.UnverifiableReason);
                 decimal depositBalance = deposit.DepositBalance;
