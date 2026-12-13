@@ -51,6 +51,7 @@ namespace VerifiedXCore.Tests
         private readonly Dictionary<string, string> _uidOfBody = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, int> _runsOf = new(StringComparer.Ordinal);
         private Func<string, bool>? _failRead;
+        private int _readDelayMs;
         private long _timestamp;
 
         public FrostBackupUnboundReadOnceTests()
@@ -71,6 +72,7 @@ namespace VerifiedXCore.Tests
             {
                 if (!_uidOfBody.TryGetValue(body, out var uid)) return;
                 _runsOf.AddOrUpdate(uid, 1, (_, n) => n + 1);
+                if (_readDelayMs > 0) System.Threading.Thread.Sleep(_readDelayMs);
                 if (_failRead?.Invoke(uid) == true) throw new IOException("the contract store could not be read");
             };
             FrostPeerKeyBackup.ForgetStoreRequests();
@@ -140,7 +142,7 @@ namespace VerifiedXCore.Tests
         /// <summary>A store request its owner signed, for an id that names no contract (a ceremony whose vault is not minted yet).</summary>
         private async Task<HttpStatusCode> StoreAsync(string uid)
         {
-            var timestamp = ++_timestamp;
+            var timestamp = System.Threading.Interlocked.Increment(ref _timestamp);
             var blob = FrostKeyBackupService.RandomNonceBlobPrefix + Convert.ToBase64String(new byte[200]);
             var hash = new string('a', 64);
             var message = FrostKeyBackupService.BuildStoreSignMessage(_owner, uid, timestamp, 1, GroupKey, hash, blob);
@@ -181,6 +183,42 @@ namespace VerifiedXCore.Tests
             // The backups are all kept: none of the ids names a vault, and each leader's newest has room.
             var held = FrostPeerKeyBackup.GetBackupsForOwner(_owner);
             Assert.All(uids, uid => Assert.True(Assert.Single(held, b => b.SmartContractUID == uid).Unbound));
+        }
+
+        [Fact]
+        public async Task Overlapping_stores_at_one_tip_share_each_ids_read()
+        {
+            var uids = SeedUnboundBackupsUnderContracts("not-a-vault");
+            // Each contract takes a while to read, so the stores below look the same ids up at the same time.
+            _readDelayMs = 40;
+
+            await Task.WhenAll(Enumerable.Range(1, 4).Select(i => StoreAsync("ceremony-awaiting-its-vault:" + i)));
+
+            Assert.All(uids, uid => Assert.Equal(1, RunsOf(uid)));
+        }
+
+        [Fact]
+        public async Task A_read_that_failed_while_others_waited_on_it_is_not_held()
+        {
+            var uids = SeedUnboundBackupsUnderContracts("not-a-vault");
+            var unreadable = uids[0];
+            var failures = 1;
+            _failRead = uid => uid == unreadable && System.Threading.Interlocked.Decrement(ref failures) >= 0;
+            _readDelayMs = 40;
+
+            await Task.WhenAll(Enumerable.Range(1, 3).Select(i => StoreAsync("ceremony-awaiting-its-vault:" + i)));
+
+            // The failed read was given to nobody as an answer: those that waited on it read it again, and the first
+            // clean read is held.
+            var afterOverlap = RunsOf(unreadable);
+            Assert.True(afterOverlap >= 2, $"read {afterOverlap} time(s)");
+            _readDelayMs = 0;
+            await StoreAsync("ceremony-awaiting-its-vault:4");
+            Assert.True(RunsOf(unreadable) <= afterOverlap + 1);
+            await StoreAsync("ceremony-awaiting-its-vault:5");
+            var settled = RunsOf(unreadable);
+            await StoreAsync("ceremony-awaiting-its-vault:6");
+            Assert.Equal(settled, RunsOf(unreadable));
         }
 
         [Fact]

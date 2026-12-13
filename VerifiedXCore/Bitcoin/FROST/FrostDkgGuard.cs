@@ -160,8 +160,16 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal const int MaxTipReads = 4096;
 
         private static readonly object TipReadsLock = new();
-        private static readonly Dictionary<string, string> TipReads = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, TipRead> TipReads = new(StringComparer.Ordinal);
         private static (long Height, string Hash, long StateAppliedThrough, object? StateDb) TipReadsAt = (-2, string.Empty, -2, null);
+
+        /// <summary>One id's read at a tip: made by the caller that found no read of it, and waited on by any other.</summary>
+        private sealed class TipRead
+        {
+            public readonly ManualResetEventSlim Done = new(false);
+            public string GroupKey = string.Empty;
+            public bool Kept;
+        }
 
         private static (long Height, string Hash, long StateAppliedThrough, object? StateDb) TipNow()
         {
@@ -172,25 +180,49 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// <see cref="ResolveOnChainGroupPublicKey(string)"/>, read once an id for as long as the chain stays at the same
         /// tip with the same state applied: reading a contract runs its body, and the answer cannot change until a block
-        /// is applied. A read that failed, that overlapped a block being applied, or that was made while the state is not
-        /// applied through the tip (a block stored and not yet applied, or applied in part) is not held.
+        /// is applied. Callers that ask for an id while it is being read wait for that read. A read that failed, that
+        /// overlapped a block being applied, or that was made while the state is not applied through the tip (a block
+        /// stored and not yet applied, or applied in part) is not held: the callers that waited on it read again.
         /// </summary>
         public static string ResolveOnChainGroupPublicKeyAtTip(string smartContractUID)
         {
             var at = TipNow();
+            if (Globals.TreisUpdating || at.StateAppliedThrough != at.Height) return ResolveOnChainGroupPublicKey(smartContractUID);
+
+            TipRead? read;
+            var mine = false;
             lock (TipReadsLock)
             {
                 if (!TipReadsAt.Equals(at)) { TipReads.Clear(); TipReadsAt = at; }
-                else if (TipReads.TryGetValue(smartContractUID, out var held)) return held;
+                if (!TipReads.TryGetValue(smartContractUID, out read) && TipReads.Count < MaxTipReads)
+                {
+                    read = new TipRead();
+                    TipReads[smartContractUID] = read;
+                    mine = true;
+                }
             }
-            var applyingBefore = Globals.TreisUpdating;
-            var groupKey = ResolveOnChainGroupPublicKey(smartContractUID, out var readFailed);
-            if (readFailed || applyingBefore || Globals.TreisUpdating || at.StateAppliedThrough != at.Height || !TipNow().Equals(at)) return groupKey;
-            lock (TipReadsLock)
+            if (read == null) return ResolveOnChainGroupPublicKey(smartContractUID);
+
+            if (mine)
             {
-                if (TipReadsAt.Equals(at) && TipReads.Count < MaxTipReads) TipReads[smartContractUID] = groupKey;
+                try
+                {
+                    var applyingBefore = Globals.TreisUpdating;
+                    read.GroupKey = ResolveOnChainGroupPublicKey(smartContractUID, out var readFailed);
+                    read.Kept = !readFailed && !applyingBefore && !Globals.TreisUpdating && TipNow().Equals(at);
+                }
+                finally
+                {
+                    if (!read.Kept)
+                        lock (TipReadsLock)
+                            if (TipReads.TryGetValue(smartContractUID, out var held) && ReferenceEquals(held, read)) TipReads.Remove(smartContractUID);
+                    read.Done.Set();
+                }
+                return read.GroupKey;
             }
-            return groupKey;
+
+            read.Done.Wait();
+            return read.Kept ? read.GroupKey : ResolveOnChainGroupPublicKey(smartContractUID);
         }
 
         private static string ResolveOnChainGroupPublicKey(string smartContractUID, out bool readFailed)
