@@ -115,9 +115,10 @@ namespace VerifiedXCore.Services
             if (block.Transactions != null)
                 foreach (var tx in block.Transactions)
                     cost += HeldObjectBytes + (tx == null ? 0 : Held(tx.Hash) + Held(tx.ToAddress) + Held(tx.FromAddress) + Held(tx.Data) + Held(tx.Signature));
+            // Every entry holds its place in the list, an empty one too: each costs at least what an object does.
             if (block.MembershipRun != null)
                 foreach (var record in block.MembershipRun)
-                    cost += Held(record);
+                    cost += record == null ? HeldObjectBytes : Held(record);
             if (block.ConsensusCertificate is { } certificate)
             {
                 cost += HeldObjectBytes + Held(certificate.BlockHash) + Held(certificate.WinnerAddress) + Held(certificate.PrevHash);
