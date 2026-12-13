@@ -118,6 +118,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return (false, $"Bitcoin rewind refused: {outcome.Error}");
                     return (true, "Transaction has been verified.");
                 }
+                case TransactionType.VBTC_V2_BTC_STALLED_REPORT:
+                {
+                    if (!BtcReport.TryParse(tx.Data, out var stalled, out var parseReason) || stalled == null)
+                        return (false, parseReason ?? "The stalled Bitcoin report does not parse.");
+                    // One copy of a stalled report waits in the mempool, as one of a report does.
+                    if (admission && CopyInMempool(tx, stalled.Hash(), height))
+                        return (false, "This stalled Bitcoin report is already in the mempool.");
+                    var refusal = BtcReportOutage.Refusal(stalled, height, tx.Timestamp);
+                    if (refusal != null)
+                        return (false, $"Stalled Bitcoin report refused: {refusal}");
+                    return (true, "Transaction has been verified.");
+                }
                 case TransactionType.VBTC_V2_VAULT_REKEY:
                 {
                     if (!BtcRekey.TryParse(tx.Data, out var rekey, out var parseReason) || rekey == null)
@@ -189,9 +201,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (ReportHashOf(tx) is not { } reportHash)
                 return null;
             if (CopyInMempool(tx, reportHash, (Globals.LastBlock?.Height ?? 0) + 1))
-                return tx.TransactionType == TransactionType.VBTC_V2_BTC_REPORT
-                    ? "This Bitcoin report is already in the mempool."
-                    : "This Bitcoin rewind is already in the mempool.";
+                return tx.TransactionType switch
+                {
+                    TransactionType.VBTC_V2_BTC_REPORT => "This Bitcoin report is already in the mempool.",
+                    TransactionType.VBTC_V2_BTC_STALLED_REPORT => "This stalled Bitcoin report is already in the mempool.",
+                    _ => "This Bitcoin rewind is already in the mempool.",
+                };
             return null;
         }
 
@@ -209,7 +224,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The hash of the report or rewind <paramref name="tx"/> carries; null for any other transaction.</summary>
         private static string? ReportHashOf(Transaction tx)
         {
-            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG)
+            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG
+                && tx.TransactionType != TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                 return null;
             if (!BtcReport.TryParse(tx.Data, out var report, out _) || report == null)
                 return null; // refused by its verification, which every path ran first
@@ -478,7 +494,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
                     var held = HeldReport(other);
-                    if (held != null && held.ReportHash == reportHash && CarriesEnoughSigners(held, height))
+                    // A stalled report carries fewer signatures than its quorum by its nature: any held copy of it counts.
+                    if (held != null && held.ReportHash == reportHash
+                        && (type == TransactionType.VBTC_V2_BTC_STALLED_REPORT || CarriesEnoughSigners(held, height)))
                         return true;
                 }
             }
@@ -574,8 +592,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var part in parts) state.RequestParts.Add(part);
                 return (true, "");
             }
-            // A rewind takes the report's place in a block: each is judged against the state before the block.
-            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG) return (true, "");
+            // A rewind takes the report's place in a block, and so does a stalled report: each is judged against the state before the block.
+            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG
+                && tx.TransactionType != TransactionType.VBTC_V2_BTC_STALLED_REPORT) return (true, "");
             if (state.ReportHash != null) return (false, OneReportReason);
             state.ReportHash = tx.Hash;
             return (true, "");

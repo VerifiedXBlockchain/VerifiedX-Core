@@ -1659,6 +1659,32 @@ namespace VerifiedXCore
         public static long StoredReadBudgetHeight = long.MaxValue;
         public const long StoredReadBudgetTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height, where the membership chain judges it, a record this node holds and no block has carried governs
+        /// nothing: a block carrying an election or reset is not refused because this node holds a promotion, demotion,
+        /// departure or hold from that sequence up that took effect earlier but was never carried
+        /// (CasterMembershipStore.AdoptCarried); a seed's mark on such a record is released, while the chain is stalled, for a
+        /// reset that extends the chain's record (TryMarkSigned); and a rung or reset of a stall replaces an earlier rung that
+        /// never started although holds were signed over it, the holds going with it (TryAppend). Below it a held record
+        /// refused the election's block wherever it took effect first, and a hold over an unstarted rung kept every later rung out.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long MembershipUncarriedReplaceHeight = long.MaxValue;
+        public const long MembershipUncarriedReplaceTestnetHeight = long.MaxValue;
+        /// From this height a valid Bitcoin report short of its quorum may be mined as a stalled report (BtcReportOutage), and at
+        /// a seats change point in an attestation outage (a stalled report on the attested state as it still stands, at least
+        /// <see cref="AttestationOutageBlocks"/> old) a seat with no signature on any stalled report of the outage is suspended,
+        /// and comes back only once a report signature of its own is on chain again. Below it a seat was suspended for missing
+        /// heartbeats only, and more than a third of P that heartbeat but never signed stopped Bitcoin attestation for good.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long AttestationOutageSuspendHeight = long.MaxValue;
+        public const long AttestationOutageSuspendTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// How long a stalled report must have stood on an unmoved attested state before a change point counts an attestation
+        /// outage (two signer epochs): time for every honest seat's heartbeat to carry its endorsement.
+        /// </summary>
+        public static long AttestationOutageBlocks = 1_200L;
+        /// <summary>
         /// From this height every entry a sale completion (Sale_Complete() or M_Sale_Complete()) carries is a sale payment:
         /// an NFT_SALE transaction whose Data names a sale completion, as every wallet writes them
         /// (LedgerIntegrityRules.SaleEntriesArePayments). Below it the entries' type and Data are not judged.
@@ -1676,6 +1702,15 @@ namespace VerifiedXCore
         /// </summary>
         public static long RewriteRuleTypesHeight = long.MaxValue;
         public const long RewriteRuleTypesTestnetHeight = long.MaxValue;
+        /// From this height the outputs one Bitcoin transaction pays to a vault count as made by the vault only up to the value
+        /// of that vault's coins it spent, outputs in their order (BtcAttestApply.VaultMadeOutputs). An output past that is
+        /// Bitcoin from outside, judged as a deposit: its block's depth, and backing only under the vault's current key. Below
+        /// it every output of a transaction that spent one of the vault's coins was made by the vault, and backed in full when
+        /// those coins did: holders of a retired key could add their own Bitcoin to a vault output and have it all credited.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultMadeWithinInputsHeight = long.MaxValue;
+        public const long VaultMadeWithinInputsTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

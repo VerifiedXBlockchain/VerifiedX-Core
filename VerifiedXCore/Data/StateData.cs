@@ -1144,6 +1144,8 @@ namespace VerifiedXCore.Data
                         VerifiedXCore.Bitcoin.Services.BurnAttestations.Apply(tx, block.Height);
                     if (tx.TransactionType == TransactionType.FINALITY_VOTES)
                         VerifiedXCore.Services.Finality.Apply(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
+                        VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Apply(tx, block.Height);
 
                     txTreiUpdateSuccessCount += 1;
                 }

@@ -241,7 +241,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [JsonIgnore] public bool CarriesCoinbaseProof =>
             CoinbaseTxHex != null || CoinbaseBranch != null || CoinbaseState != null || CoinbaseTailHex != null || CoinbaseBytes != null;
 
-        private static readonly JsonSerializerSettings Canonical = new()
+        internal static readonly JsonSerializerSettings Canonical = new()
         {
             NullValueHandling = NullValueHandling.Ignore,
             Formatting = Formatting.None,
