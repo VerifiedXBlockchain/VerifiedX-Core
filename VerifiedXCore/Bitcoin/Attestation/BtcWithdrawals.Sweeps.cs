@@ -174,7 +174,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The sweep fees kept back from what the owner can spend are not paid yet: until they are, they are no shortfall.
             return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, height)
                    + BtcAttestBalance.OwedBackBtc(scUID, db) + (withYoungCoins ? BtcAttestBalance.YoungBtc(scUID, db) : 0M)
-                   + (height >= Globals.VaultFeesBookedHeight ? SweepFeesAhead(scUID, db) / BtcAttestBalance.SatsPerBtc : 0M);
+                   + (height >= Globals.VaultFeesBookedHeight ? SweepFeesAhead(scUID, db, height) / BtcAttestBalance.SatsPerBtc : 0M);
         }
 
         /// <summary>
@@ -197,7 +197,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// spend (VBTCService.AttestedOwnerSpendable): a sweep's fee falls on the owner's figure when it is paid, and an owner
         /// who had spent it all left the vault short and every later payment cut. 0 for a vault with one key not due.
         /// </summary>
-        public static long SweepFeesAhead(string? scUID, LiteDatabase? db = null)
+        /// <remarks>From <see cref="Globals.SweepAndStepAgreeHeight"/> (<paramref name="vfxHeight"/>) only coins a sweep could move
+        /// are counted (BtcCanonicalWithdrawal.MovableSweeps): a coin no sweep can take, such as one of 576 to 2,085 sats left alone
+        /// under a key, kept a fee back from the owner forever that no sweep would pay.</remarks>
+        public static long SweepFeesAhead(string? scUID, LiteDatabase? db = null, long vfxHeight = 0)
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
             var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);
@@ -207,7 +210,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (keys.Count < 2 && !currentDue) return 0;
             long fees = 0;
             var fixedFor = new HashSet<string>(StringComparer.Ordinal);
-            var toMove = new Dictionary<string, int>(StringComparer.Ordinal);
+            var toMove = new Dictionary<string, List<long>>(StringComparer.Ordinal);
+            void Add(string script, long sats)
+            {
+                if (!toMove.TryGetValue(script, out var values)) toMove[script] = values = new List<long>();
+                values.Add(sats);
+            }
             bool Moves(VaultDepositScriptRow? key) =>
                 key != null && key.StrandedSinceVfxHeight <= 0 && (key.RetiredAtVfxHeight > 0 || (currentDue && key.ScriptHex == current.ScriptHex));
             foreach (var pinned in BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db))
@@ -223,18 +231,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // A payment fixed on coins of a key that is moving returns its change to that key, and a sweep moves it on.
                 var key = live.Inputs.Count == 0 ? null : BtcAttestStore.ScriptRowOfCoin(BtcAttestStore.Coin(live.Inputs[0], db), db);
                 if (Moves(key) && BtcCanonicalWithdrawal.WorthItsInput(live.ChangeSats, SweepFeeRate))
-                    toMove[key!.ScriptHex] = (toMove.TryGetValue(key.ScriptHex, out var n) ? n : 0) + 1;
+                    Add(key!.ScriptHex, live.ChangeSats);
             }
             foreach (var coin in BtcAttestStore.FreeCoinsOf(scUID, db))
             {
                 if (fixedFor.Contains(coin.Outpoint) || !BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, SweepFeeRate)) continue;
                 var key = BtcAttestStore.ScriptRowOfCoin(coin, db);
                 if (Moves(key))
-                    toMove[key!.ScriptHex] = (toMove.TryGetValue(key.ScriptHex, out var n) ? n : 0) + 1;
+                    Add(key!.ScriptHex, coin.ValueSats);
             }
-            foreach (var count in toMove.Values)
-                for (var left = count; left > 0; left -= BtcCanonicalWithdrawal.MaxInputs)
+            var movableOnly = vfxHeight >= Globals.SweepAndStepAgreeHeight;
+            foreach (var values in toMove.Values)
+            {
+                if (movableOnly)
+                {
+                    foreach (var (inputs, _) in BtcCanonicalWithdrawal.MovableSweeps(values, SweepFeeRate))
+                        fees += BtcCanonicalWithdrawal.VSize(inputs) * SweepFeeRate;
+                    continue;
+                }
+                for (var left = values.Count; left > 0; left -= BtcCanonicalWithdrawal.MaxInputs)
                     fees += BtcCanonicalWithdrawal.VSize(Math.Min(left, BtcCanonicalWithdrawal.MaxInputs)) * SweepFeeRate;
+            }
             return fees;
         }
 

@@ -171,6 +171,7 @@ namespace VerifiedXCore
             Globals.NftSaleFieldBoundHeight = Globals.IsTestNet ? Globals.NftSaleFieldBoundTestnetHeight : Globals.NftSaleFieldBoundHeight;
             Globals.MembershipUncarriedReplaceHeight = Globals.IsTestNet ? Globals.MembershipUncarriedReplaceTestnetHeight : Globals.MembershipUncarriedReplaceHeight;
             Globals.AttestationOutageSuspendHeight = Globals.IsTestNet ? Globals.AttestationOutageSuspendTestnetHeight : Globals.AttestationOutageSuspendHeight;
+            Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
             Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
             Globals.RewriteRuleTypesHeight = Globals.IsTestNet ? Globals.RewriteRuleTypesTestnetHeight : Globals.RewriteRuleTypesHeight;
@@ -650,6 +651,7 @@ namespace VerifiedXCore
             Globals.NftSaleFieldBoundHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.MembershipUncarriedReplaceHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.AttestationOutageSuspendHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.RewriteRuleTypesHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.VaultMadeWithinInputsHeight = CustomTestNetSecondCheckRulesHeight;
