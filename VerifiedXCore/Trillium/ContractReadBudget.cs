@@ -14,8 +14,8 @@ namespace VerifiedXCore.Trillium
     /// runs together, which may not exceed one run's. All counted, never timed, so every node stops the same transaction
     /// at the same point. Over a limit the read stops with <see cref="ContractReadLimitException"/>.
     ///
-    /// Only the rules' own reads are counted (the scope <see cref="Begin"/> opens): every other reader of a body reads
-    /// one these rules have passed.
+    /// Only the rules' own reads are counted together (the scope <see cref="Begin"/> opens). While a transaction is judged
+    /// from Globals.StoredReadBudgetHeight every other read gets a budget of its own (<see cref="ContractReadScope"/>).
     /// </summary>
     public sealed class ContractReadBudget : IDisposable
     {
@@ -112,6 +112,61 @@ namespace VerifiedXCore.Trillium
         private static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
 
         public void Dispose() => Current.Value = _prior;
+    }
+
+    /// <summary>
+    /// While a transaction is judged from Globals.StoredReadBudgetHeight (TransactionValidatorService.VerifyTX): every
+    /// contract read no budget already counts (a stored body read for its royalty, its Evolving feature, a sale, whether it
+    /// is a vault, ...) runs within a <see cref="ContractReadBudget"/> of its own (<see cref="BudgetForRead"/>), and a read
+    /// that a limit stops, of the budget or of a run, is noted here and thrown on as <see cref="ContractReadLimitException"/>.
+    /// The judgment then refuses the transaction, even where a reader on the way caught the throw and answered for it.
+    /// Counted, never timed, so every node refuses the same transaction.
+    /// </summary>
+    public sealed class ContractReadScope : IDisposable
+    {
+        private static readonly AsyncLocal<ContractReadScope?> Current = new();
+
+        private readonly ContractReadScope? _outer;
+
+        private ContractReadScope(ContractReadScope? outer) { _outer = outer; }
+
+        /// <summary>Why the first read a limit stopped was stopped; null while none was.</summary>
+        public string? Stopped { get; private set; }
+
+        /// <summary>Whether a transaction is being judged under the read budget on this flow.</summary>
+        public static bool IsOpen => Current.Value != null;
+
+        /// <summary>Gives every contract read on this flow a budget of its own until disposed.</summary>
+        public static ContractReadScope Begin()
+        {
+            var scope = new ContractReadScope(Current.Value);
+            Current.Value = scope;
+            return scope;
+        }
+
+        /// <summary>
+        /// A budget for the read about to start, when a scope is open and no budget counts the read already (the
+        /// contract-body rules count theirs together); null otherwise, and the read runs as it always did. Once a read
+        /// was stopped the transaction is refused, so no later read of its judgment runs.
+        /// </summary>
+        internal static ContractReadBudget? BudgetForRead()
+        {
+            var scope = Current.Value;
+            if (scope == null || ContractReadBudget.Active != null) return null;
+            if (scope.Stopped is { } why) throw new ContractReadLimitException(why);
+            return ContractReadBudget.Begin();
+        }
+
+        /// <summary>A read within a budget from <see cref="BudgetForRead"/> was stopped by a limit: noted, and the exception to throw.</summary>
+        internal static ContractReadLimitException Note(string why)
+        {
+            Current.Value?.Record(why);
+            return new ContractReadLimitException(why);
+        }
+
+        private void Record(string why) => Stopped ??= why;
+
+        public void Dispose() => Current.Value = _outer;
     }
 
     /// <summary>Reading a transaction's contract bodies would cost more than <see cref="ContractReadBudget"/> allows.</summary>
