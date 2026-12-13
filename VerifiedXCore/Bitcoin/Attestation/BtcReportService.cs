@@ -622,9 +622,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The recorded stalled reports on the attested state as it stands (BtcReportOutage) that this node's own view confirms in
-        /// full: the same block, part and scope as a report of its own plan, every event of it one of that report's, and its
-        /// headers this node's own; or the same quiet range. Such a report is true, so signing it is safe, and signing it lets
-        /// it reach its quorum whichever true report the others signed.
+        /// full: the same block, part and scope as a report of its own plan, its headers this node's own, and its events the
+        /// first ones of that report in order, all of them when it is the block's last part (a final part that left one out
+        /// would move the events-through height past it, and a part that skipped one would have the next part start after
+        /// it); or the same quiet range. Such a report is true, so signing it is safe, and signing it lets it reach its quorum
+        /// whichever true report the others signed. A report signed under an epoch past the one before the current one can be
+        /// neither mined nor endorsed any more, and is left out: its signature would only take the place of a usable one.
         /// </summary>
         internal static List<BtcReport> CoSignable(IBtcChainView view, BtcPlan plan, AttestationMetaRow meta, long tip)
         {
@@ -634,16 +637,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var planned = plan.Reports.Select(p => p.Report).ToList();
                 var plannedHashes = planned.Select(r => r.Hash()).ToHashSet(StringComparer.Ordinal);
+                var current = BtcAttestRules.EpochOf(tip + 1);
                 foreach (var row in BtcReportOutage.OnTheCurrentState())
                 {
-                    if (plannedHashes.Contains(row.Id)) continue;
+                    if (plannedHashes.Contains(row.Id) || row.Epoch < current - 1) continue;
                     var tx = BlockchainData.GetBlockByHeight(row.AtVfxHeight)?.Transactions?.FirstOrDefault(t => t.Hash == row.TxHash);
                     if (tx == null || !BtcReport.TryParse(tx.Data, out var recorded, out _) || recorded == null) continue;
                     var own = planned.FirstOrDefault(p => p.Scope == recorded.Scope && p.BlockHeight == recorded.BlockHeight && p.Part == recorded.Part
                                                           && p.ReplaceAbove == 0 && p.Rewind == null && string.Equals(p.BlockHash, recorded.BlockHash, StringComparison.Ordinal));
                     if (own == null) continue;
-                    var ownEvents = own.Events.Select(e => JsonConvert.SerializeObject(e, BtcReport.Canonical)).ToHashSet(StringComparer.Ordinal);
-                    if (recorded.Events.Any(e => !ownEvents.Contains(JsonConvert.SerializeObject(e, BtcReport.Canonical)))) continue;
+                    // Its events are the first of this node's own, in the same order, and all of them if it is the block's last part.
+                    if (recorded.Final != own.Final && recorded.Final) continue;
+                    if (recorded.Final ? recorded.Events.Count != own.Events.Count : recorded.Events.Count > own.Events.Count) continue;
+                    var prefix = true;
+                    for (var i = 0; i < recorded.Events.Count && prefix; i++)
+                        prefix = JsonConvert.SerializeObject(recorded.Events[i], BtcReport.Canonical) == JsonConvert.SerializeObject(own.Events[i], BtcReport.Canonical);
+                    if (!prefix) continue;
                     var headersOurs = true;
                     for (var i = 0; i < recorded.Headers.Count && headersOurs; i++)
                         headersOurs = string.Equals(view.HeaderAt(meta.TipHeight + 1 + i)?.Hex, recorded.Headers[i], StringComparison.OrdinalIgnoreCase);

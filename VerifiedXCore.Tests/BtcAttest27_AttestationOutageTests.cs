@@ -233,6 +233,69 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(signed, r => r.Hash() == skipping.Hash());
         }
 
+        /// <summary>
+        /// A recorded final report that leaves out one of the block's vault events is not co-signed: mined, it would move the
+        /// events-through height past the event. Nor is one signed under an epoch that can no longer be mined or endorsed.
+        /// </summary>
+        [Fact]
+        public async Task ARecordedReportThatOmitsAnEvent_OrWhoseEpochHasPassed_IsNotCoSigned()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Pay(vault.Script, 50_000), Pay(vault.Script, 60_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var own = ReportOf(at);
+            Assert.Equal(2, own.Events.Count);
+            Assert.True(BtcReport.TryParse(own.ToCanonicalJson(), out var omitting, out _));
+            omitting!.Events.RemoveAt(1);                                                  // still the block's last part
+            Assert.True(omitting.Final);
+            await MineAndStore(Stalled(omitting, Withholders));
+            var plan = new BtcPlan().With(BtcPlannedReport.Forward, own);
+            Assert.Empty(BtcReportService.CoSignable(new View(_btc), plan, BtcAttestStore.GetMeta()!, Tip));
+
+            // A true one, recorded under epoch 0 (the omitting one covers the same block; drop it to record this one).
+            BtcAttestStore.Db.GetCollection<BtcReportOutage.StalledReportRow>(BtcReportOutage.StalledReports).DeleteAll();
+            var shorter = ReportOf(at);
+            await MineAndStore(Stalled(shorter, Withholders));
+            _btc.MineEmpty(1);                                                             // this node's own plan has a header more
+            plan = new BtcPlan().With(BtcPlannedReport.Forward, ReportOf(at));
+            Assert.Equal(shorter.Hash(), Assert.Single(BtcReportService.CoSignable(new View(_btc), plan, BtcAttestStore.GetMeta()!, Tip)).Hash());
+            await AdvanceTo(H1 + 2 * BtcAttestRules.EpochBlocks);                          // two epochs on: it can no longer be mined
+            var later = new BtcPlan().With(BtcPlannedReport.Forward, ReportOf(at));
+            Assert.Empty(BtcReportService.CoSignable(new View(_btc), later, BtcAttestStore.GetMeta()!, Tip));
+        }
+
+        /// <summary>
+        /// A report reaching its quorum drops every stalled report recorded before it, so no later state (one a rewind returns
+        /// to included) counts their age or signers again.
+        /// </summary>
+        [Fact]
+        public async Task AMinedReport_DropsTheStalledReportsRecordedBeforeIt()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = Deposited(vault.Script);
+            var stalled = ReportOf(at);
+            await Mine(Stalled(stalled, Honest));
+            Assert.True(BtcReportOutage.IsRecorded(stalled.Hash()));
+            await Mine(Signed(ReportOf(at), _seats.Take(5)));                              // the quorum signs after all
+            Assert.False(BtcReportOutage.IsRecorded(stalled.Hash()));
+            Assert.Null(BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks));
+        }
+
+        /// <summary>One copy of a stalled report waits in the mempool: another copy of it, timed otherwise, is refused.</summary>
+        [Fact]
+        public async Task ASecondCopyOfAStalledReport_IsRefusedWhileOneIsHeld()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var first = Stalled(ReportOf(Deposited(vault.Script)), Honest);
+            VerifiedXCore.Data.TransactionData.GetPool().InsertSafe(first);
+            var copy = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_STALLED_REPORT, first.Data, first.Timestamp - 1);
+            Assert.NotEqual(first.Hash, copy.Hash);
+            Assert.Equal("This stalled Bitcoin report is already in the mempool.", BtcAttestTxValidator.FirstCopyRefusal(copy));
+        }
+
         [Fact]
         public async Task FewerThanTheLeastSignerSetTookPart_NobodyIsSuspended()
         {

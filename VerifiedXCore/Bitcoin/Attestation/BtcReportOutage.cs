@@ -146,6 +146,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             LogUtility.Log($"Stalled Bitcoin report {row.Id} recorded at block {vfxHeight}: {row.Signers.Count} signature(s) of epoch {row.Epoch}{(row.Incomplete ? ", incomplete" : "")}.", "BtcReportOutage.Apply()");
         }
 
+        /// <summary>
+        /// From the height, a report or rewind reached its quorum and was applied: every stalled report recorded before it is
+        /// dropped. Attestation was not stopped, and a rewind can bring the attested state back to the one an earlier stalled
+        /// report was recorded on (the same <see cref="BaseKey"/>): its age and signers must not count again for a state the
+        /// chain left and came back to. The seats suspended for an outage stay suspended until they sign.
+        /// </summary>
+        public static void OnReportMined(long vfxHeight, LiteDatabase? db = null)
+        {
+            if (!Active(vfxHeight)) return;
+            Rows(db).DeleteAll();
+        }
+
         /// <summary>Whether <paramref name="r"/> says a Bitcoin block held no vault event that <paramref name="by"/> shows one in.</summary>
         private static bool Omits(StalledReportRow r, StalledReportRow by) =>
             by.EventBlock > 0 && r.DoneFrom <= by.EventBlock && by.EventBlock <= r.DoneTo;

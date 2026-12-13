@@ -494,7 +494,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
                     var held = HeldReport(other);
-                    if (held != null && held.ReportHash == reportHash && CarriesEnoughSigners(held, height))
+                    // A stalled report carries fewer signatures than its quorum by its nature: any held copy of it counts.
+                    if (held != null && held.ReportHash == reportHash
+                        && (type == TransactionType.VBTC_V2_BTC_STALLED_REPORT || CarriesEnoughSigners(held, height)))
                         return true;
                 }
             }
