@@ -195,12 +195,19 @@ namespace VerifiedXCore.Models.SmartContracts
                             path = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + Path.DirectorySeparatorChar + MainFolder + Path.DirectorySeparatorChar + databaseLocation + Path.DirectorySeparatorChar;
                         }
                     }
+                    // The UID comes from the contract source (a caller's request or a block), and it names this file.
+                    var scName = (scMain.SmartContractUID ?? "").Split(':');
+                    if (!VerifiedXCore.Utilities.NFTAssetFileUtility.IsSafeScUidFolder(scName[0]))
+                    {
+                        SCLogUtility.Log($"Refused to save the source of a contract whose UID is not a file name: {scMain.SmartContractUID}", "SmartContractMain.SaveSCLocaly()");
+                        return;
+                    }
+
                     if (!Directory.Exists(path))
                     {
                         Directory.CreateDirectory(path);
                     }
 
-                    var scName = scMain.SmartContractUID.Split(':');
                     await File.AppendAllTextAsync(path + scName[0].ToString() + ".trlm", text);
                 }
                 catch (Exception ex)

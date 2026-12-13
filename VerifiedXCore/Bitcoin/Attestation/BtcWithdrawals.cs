@@ -65,8 +65,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             if (BtcAttestStore.Withdrawal(RefOf(tx.Hash, Stored(vault)!)) != null)
                                 return $"Withdrawal request {tx.Hash} on vault {vault} was mined before.";
                         // Nobody is debited for a transaction the vault's key holders can no longer sign (plan 8.8).
+                        var cannotSignAt = new BtcVaultKeys.CannotSignAt(atHeight ?? (Globals.LastBlock?.Height ?? 0) + 1);
                         foreach (var vault in watched)
-                            if (BtcVaultKeys.CannotSignRefusal(Stored(vault)) is { } cannotSign)
+                            if (cannotSignAt.Refusal(Stored(vault)) is { } cannotSign)
                                 return cannotSign;
                         var data = JObject.Parse(tx.Data);
                         var address = data["BTCAddress"]?.ToObject<string?>();

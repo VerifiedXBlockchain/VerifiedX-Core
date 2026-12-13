@@ -207,11 +207,74 @@ namespace VerifiedXCore.Utilities
             }
         }
 
+        private static readonly AsyncLocal<bool> _forRawCaller = new AsyncLocal<bool>();
+
+        /// <summary>
+        /// True while a raw (externally signed) mint request is being written. Such a caller is not this node's
+        /// owner, so it names neither the new contract's UID nor a file outside the upload folder.
+        /// </summary>
+        public static bool ForRawCaller => _forRawCaller.Value;
+
+        /// <summary>Holds <see cref="ForRawCaller"/> for the request until the returned scope is disposed.</summary>
+        public static IDisposable RawCallerScope()
+        {
+            var prior = _forRawCaller.Value;
+            _forRawCaller.Value = true;
+            return new RawCallerRestore(prior);
+        }
+
+        private sealed class RawCallerRestore : IDisposable
+        {
+            private readonly bool _prior;
+            public RawCallerRestore(bool prior) { _prior = prior; }
+            public void Dispose() => _forRawCaller.Value = _prior;
+        }
+
+        /// <summary>
+        /// Whether a raw caller may have this file copied in as an asset: a file of its own in the system temp
+        /// folder, where uploads are put, reached through no link. Anything else the node can read (its wallet,
+        /// its config, a key) is never copied for a raw caller.
+        /// </summary>
+        public static bool IsRawCallerSource(string? fileLocation)
+        {
+            if (string.IsNullOrWhiteSpace(fileLocation)) return false;
+            try
+            {
+                var root = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
+                var full = Path.GetFullPath(fileLocation);
+                if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return false;
+
+                var file = new FileInfo(full);
+                if (!file.Exists || file.LinkTarget != null) return false;
+                for (var dir = file.Directory; dir != null && dir.FullName.TrimEnd(Path.DirectorySeparatorChar).Length > root.Length; dir = dir.Parent)
+                    if (dir.LinkTarget != null) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static bool MoveAsset(string fileLocation, string fileName, string scUID)
         {
+            if (ForRawCaller && !IsRawCallerSource(fileLocation))
+            {
+                SCLogUtility.Log($"Refused an NFT asset source for a raw caller. File: '{fileName}'", "NFTAssetFileUtility.MoveAsset()");
+                return false;
+            }
+
             var assetLocation = Globals.IsTestNet != true ? "Assets" : "AssetsTestNet";
 
-            scUID = scUID.Replace(":", ""); //remove the ':' because some folder structures won't allow it.
+            scUID = (scUID ?? "").Replace(":", ""); //remove the ':' because some folder structures won't allow it.
+
+            // The contract UID names the folder and the asset name names the file, and both can come from the
+            // caller. Neither may lead out of the contract's asset folder.
+            if (!IsSafeScUidFolder(scUID) || !IsSafeAssetFileName(fileName))
+            {
+                SCLogUtility.Log($"Refused an NFT asset path. File: '{fileName}', Contract: '{scUID}'", "NFTAssetFileUtility.MoveAsset()");
+                return false;
+            }
 
             string path = "";
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
@@ -238,6 +301,14 @@ namespace VerifiedXCore.Utilities
 
             var thumbPath = path + Path.DirectorySeparatorChar + "thumbs" + Path.DirectorySeparatorChar;
 
+            var newPath = path + fileName;
+            var folder = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+            if (!string.Equals(Path.GetDirectoryName(Path.GetFullPath(newPath))?.TrimEnd(Path.DirectorySeparatorChar), folder, StringComparison.OrdinalIgnoreCase))
+            {
+                SCLogUtility.Log($"Refused an NFT asset path outside its folder. File: '{fileName}', Contract: '{scUID}'", "NFTAssetFileUtility.MoveAsset()");
+                return false;
+            }
+
             if (!Directory.Exists(path))
             {
                 Directory.CreateDirectory(path);
@@ -248,7 +319,6 @@ namespace VerifiedXCore.Utilities
                 Directory.CreateDirectory(thumbPath);
             }
 
-            var newPath = path + fileName;
             var newThumbPath = thumbPath + fileName;
 
             var fileExt = fileLocation.ToFileExtension();

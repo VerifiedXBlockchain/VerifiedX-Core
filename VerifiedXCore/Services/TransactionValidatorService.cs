@@ -4220,7 +4220,7 @@ namespace VerifiedXCore.Services
 
                     // A watched vault whose key cannot sign any more pays nobody: its vBTC does not go into the pool
                     // that bridge exits are paid from (plan 8.8).
-                    if (Bitcoin.Attestation.BtcVaultKeys.CannotSignRefusal(lockScState?.SmartContractUID ?? scUID) is { } cannotSign)
+                    if (Bitcoin.Attestation.BtcVaultKeys.CannotSignRefusal(lockScState?.SmartContractUID ?? scUID, blockHeight ?? Bitcoin.Services.VBTCService.NextBlockHeight) is { } cannotSign)
                         return (txResult, cannotSign);
                     // From BridgeVaultKeyFloorHeight (in admission, the block it would enter) a vault backs vBTC.b only while its
                     // key signs with the re-key count and is not due for replacement.
@@ -5290,6 +5290,8 @@ namespace VerifiedXCore.Services
 
             if (allocations == null || allocations.Count == 0) return (false, "no allocations");
             var seen = new HashSet<string>(StringComparer.Ordinal);
+            // The vaults' key holders are counted once for the whole plan, and each vault is judged once.
+            var cannotSignAt = new Bitcoin.Attestation.BtcVaultKeys.CannotSignAt(height);
             decimal sum = 0M;
             foreach (var a in allocations)
             {
@@ -5306,7 +5308,7 @@ namespace VerifiedXCore.Services
                 if (rec.IsBlacklisted) return (false, $"lock {a.LockId} is blacklisted");
                 // From BridgeAllocationsSignableHeight a lock of a vault whose key cannot sign is not drawn on: an exit part
                 // there is never paid, and vBTC unlocked there can be neither withdrawn nor bridged again.
-                if (height >= Globals.BridgeAllocationsSignableHeight && Bitcoin.Attestation.BtcVaultKeys.CannotSignRefusal(rec.SmartContractUID) is { } cannotSign)
+                if (height >= Globals.BridgeAllocationsSignableHeight && cannotSignAt.Refusal(rec.SmartContractUID) is { } cannotSign)
                     return (false, $"lock {a.LockId}: {cannotSign}");
                 if (!string.IsNullOrEmpty(a.SmartContractUID) && !string.Equals(a.SmartContractUID, rec.SmartContractUID, StringComparison.Ordinal))
                     return (false, $"lock {a.LockId} contract mismatch");
