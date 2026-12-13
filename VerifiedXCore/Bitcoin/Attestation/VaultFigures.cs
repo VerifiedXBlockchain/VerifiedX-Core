@@ -197,6 +197,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = rows.FindById(scUID) ?? new CompletedRow { SmartContractUID = scUID };
             row.Btc += btc;
             row.LastModifiedHeight = StateWriteContext.StampHeight;
+            BtcAttestStore.NoteWritten();
             rows.Upsert(row);
         }
 

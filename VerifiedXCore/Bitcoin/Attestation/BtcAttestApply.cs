@@ -248,10 +248,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // From Globals.DepthAtCreditHeight each new coin's depth is fixed from its block's credits as this whole report
             // leaves them (read before any coin of it is written), so outputs of one block written one by one all wait alike.
             Func<long, int>? depthOf = null;
+            var vaultMade = VaultMadeOutputs(outcome.Effects, vfxHeight);
             if (vfxHeight >= Globals.DepthAtCreditHeight)
             {
                 var pending = new Dictionary<long, long>();
-                foreach (var e in outcome.Effects.Where(e => !e.IsSpend && !e.IsFreeze && !MadeByTheVault(outcome.Effects, e)))
+                foreach (var e in outcome.Effects.Where(e => !e.IsSpend && !e.IsFreeze && !vaultMade(e)))
                     pending[e.BitcoinHeight] = (pending.TryGetValue(e.BitcoinHeight, out var p) ? p : 0) + e.Sats;
                 var credits = new Dictionary<long, long>();
                 long CreditOf(long h) => credits.TryGetValue(h, out var c) ? c
@@ -311,7 +312,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         PinnedToRef = existing?.PinnedToRef, AlsoPinnedTo = existing?.AlsoPinnedTo?.ToList(),
                         CreatedInHeight = effect.BitcoinHeight, IsCoinbase = effect.IsCoinbase, ScriptHex = effect.ScriptHex,
                         CreditedAtVfxHeight = vfxHeight >= Globals.DepositMaturityHeight ? vfxHeight : 0,
-                        VaultMade = MadeByTheVault(outcome.Effects, effect),
+                        VaultMade = vaultMade(effect),
                     };
                     if (depthOf != null)
                         created.RequiredDepthAtCredit = created.IsCoinbase ? Math.Max(BtcAttestRules.Depth, BtcAttestRules.CoinbaseMaturity)
@@ -402,6 +403,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether the transaction that made <paramref name="output"/> also spent a coin of the same vault (only its signers could make it).</summary>
         private static bool MadeByTheVault(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output) =>
             effects.Any(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID);
+
+        /// <summary>
+        /// Which new coins of a report the vault made itself. Below <see cref="Globals.VaultMadeWithinInputsHeight"/>: every output
+        /// of a transaction that spent one of the same vault's coins (<see cref="MadeByTheVault"/>). From it, such outputs only up
+        /// to the value of the vault's coins the transaction spent, taken in the order of the outputs: a coin the vault made
+        /// carries value it already held, and Bitcoin from outside added to the transaction did not come from the vault. An
+        /// output past that value is judged as a deposit (its block's depth, and backing only when it pays the vault's current
+        /// key, <see cref="BtcVaultKeys.Backs"/>), so holders of a retired key cannot mix their own Bitcoin into a vault output
+        /// and have it credited as backing at a vault coin's depth. A withdrawal's change and a sweep's output are worth less than
+        /// what they spent and are unchanged.
+        /// </summary>
+        internal static Func<BtcCoinEffect, bool> VaultMadeOutputs(IReadOnlyList<BtcCoinEffect> effects, long vfxHeight)
+        {
+            if (vfxHeight < Globals.VaultMadeWithinInputsHeight) return output => MadeByTheVault(effects, output);
+            var made = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var tx in effects.Where(e => !e.IsFreeze).GroupBy(e => (e.Txid, e.SmartContractUID)))
+            {
+                var spent = tx.Where(e => e.IsSpend).Sum(e => e.Sats);
+                if (spent <= 0) continue;
+                long used = 0;
+                foreach (var output in tx.Where(e => !e.IsSpend))
+                {
+                    if (output.Sats > spent - used) continue; // past what the vault's coins carried in: from outside
+                    used += output.Sats;
+                    made.Add(output.Outpoint);
+                }
+            }
+            return output => made.Contains(output.Outpoint);
+        }
 
         /// <summary>Whether every coin of <paramref name="output"/>'s vault that its transaction spent backed (none was credited as backing nothing).</summary>
         private static bool MadeFromBacking(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output, LiteDatabase? db) =>

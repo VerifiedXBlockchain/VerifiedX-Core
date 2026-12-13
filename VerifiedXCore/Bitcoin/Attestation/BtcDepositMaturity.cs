@@ -108,7 +108,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var from = coin.CreatedInHeight + RequiredDepth(coin, reading.Db, reading.Credits);
             // No coin waits past its own block plus MostRequired, so an input whose block is that far below what this coin
             // waits for already cannot add to it: the walk back through earlier change stops there.
-            if (coin.VaultMade)
+            // From VaultMadeWithinInputsHeight an output past the value its transaction's vault coins carried is a deposit, not
+            // vault-made (BtcAttestApply.VaultMadeOutputs), and it waits for those coins all the same: Bitcoin from outside
+            // added to a young coin does not shorten its wait. A deposit no vault coin went into has no such inputs.
+            if (coin.VaultMade || coin.CreditedAtVfxHeight >= Globals.VaultMadeWithinInputsHeight)
                 foreach (var input in InputsOf(coin, reading))
                     if (input.CreatedInHeight + MostRequired > from)
                         from = Math.Max(from, SpendableFrom(input, reading));

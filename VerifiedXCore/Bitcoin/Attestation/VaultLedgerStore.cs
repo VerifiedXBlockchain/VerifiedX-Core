@@ -339,6 +339,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 entry.LastModifiedHeight = StateWriteContext.StampHeight;
                 holders += (entry.Balance != 0M ? 1 : 0) - (before != 0M ? 1 : 0);
                 negative += Math.Min(entry.Balance, 0M) - Math.Min(before, 0M);
+                BtcAttestStore.NoteWritten();
                 if (!entries.Upsert(entry) && entries.FindById(id)?.Balance != entry.Balance)
                     throw new InvalidOperationException($"The ledger entry of {address} on {contract.SmartContractUID} was not written.");
                 VaultClaims.OnEntryWritten(contract.SmartContractUID, address, existing != null && before == 0M, entry.Balance == 0M);
@@ -454,6 +455,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (entry.Balance == 0M) continue;
                 entry.Balance = 0M;
                 entry.LastModifiedHeight = StateWriteContext.StampHeight;
+                BtcAttestStore.NoteWritten();
                 entries.Update(entry);
                 VaultClaims.OnEntryWritten(contractUid, entry.Address, false, true);
             }
