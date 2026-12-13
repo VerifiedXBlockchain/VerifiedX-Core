@@ -217,24 +217,23 @@ namespace VerifiedXCore.Models.SmartContracts
                 }
             }
 
+            /// <summary>Tests only: runs with a body's text as <see cref="CreateSmartContract"/> is about to run it.</summary>
+            internal static Action<string>? CreateForTests;
+
             public static void CreateSmartContract(string scText, bool alreadyDecoded = false) => VerifiedXCore.Utilities.SafeTask.Forget(CreateSmartContractAsync(scText, alreadyDecoded), "SmartContractData.CreateSmartContract");
 
             private static async Task CreateSmartContractAsync(string scText, bool alreadyDecoded = false)
             {
                 try
                 {
-                    string textFromByte = "";
-                    if (alreadyDecoded == false)
+                    // The body may come from a block's transaction this node was sent: it is unpacked and read within the
+                    // size and nesting limits of a new body before anything runs it.
+                    if (VerifiedXCore.Services.LedgerIntegrityRules.ContractBodyReadRefusal(scText, alreadyDecoded, out var textFromByte) is { } refusal)
                     {
-                        var byteArrayFromBase64 = scText.FromBase64ToByteArray();
-                        var decompressedByteArray = SmartContractUtility.Decompress(byteArrayFromBase64);
-                        textFromByte = Encoding.Unicode.GetString(decompressedByteArray);
+                        SCLogUtility.Log($"Refused to save a contract: {refusal}", "SmartContractMain.CreateSmartContractAsync()");
+                        return;
                     }
-
-                    if (alreadyDecoded)
-                    {
-                        textFromByte = scText;
-                    }
+                    CreateForTests?.Invoke(textFromByte!);
 
                     if (textFromByte != null && textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
                         throw new InvalidOperationException("A contract body cannot be a console command.");
