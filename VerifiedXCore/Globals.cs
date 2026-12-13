@@ -1712,6 +1712,17 @@ namespace VerifiedXCore
         public static long VaultMadeWithinInputsHeight = long.MaxValue;
         public const long VaultMadeWithinInputsTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height an exit to VFX of at least the smallest position is refunded when no pool unlock can pay it
+        /// because of the vaults' minimums: the locks hold enough for a plan that ignores them, but the planner, run on the
+        /// committed locks for the burn's destination, finds no plan that keeps each vault's share and each lock's
+        /// remainder at its minimum (BridgePoolUnlockService.UnlockBlockedByMinimums). The refund names the destination,
+        /// and validators make the same check. Below it only an exit below the smallest position was refunded so, and a
+        /// larger one no plan could pay was left burned. A node without it refuses a block carrying such a refund.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long UnplannableBurnRefundHeight = long.MaxValue;
+        public const long UnplannableBurnRefundTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a private transaction authorized by its proof (an unshield or a private transfer) names at most
         /// PrivateTransactionValidatorService.MaxContractsNamed contracts in its Data, counted before any of them is looked up
         /// (TransactionValidatorService.JudgeTX). Its proof is checked last, after the lookups, so nothing else bounds them but

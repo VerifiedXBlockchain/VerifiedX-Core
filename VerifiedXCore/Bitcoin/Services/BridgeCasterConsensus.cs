@@ -58,6 +58,14 @@ namespace VerifiedXCore.Bitcoin.Services
             : $"VFX_BRIDGE_BURN_REFUND|{baseBurnTxHash}|{amountSats}|{(burner ?? string.Empty).Trim().ToLowerInvariant()}|dest={destination}|{timestamp}";
 
         /// <summary>
+        /// The refund vote for an exit to VFX that no pool unlock can pay because of the vaults' minimums
+        /// (VBTCBridgeRefundState.NoUnlockPlanReason, Globals.UnplannableBurnRefundHeight): it signs the VFX destination under
+        /// its own key, so a vote for it counts for no refund of another reason that names a destination.
+        /// </summary>
+        public static string BuildUnplannableRefundVoteMessage(string baseBurnTxHash, long amountSats, string burner, string destination, long timestamp) =>
+            $"VFX_BRIDGE_BURN_REFUND|{baseBurnTxHash}|{amountSats}|{(burner ?? string.Empty).Trim().ToLowerInvariant()}|vfxdest={destination}|{timestamp}";
+
+        /// <summary>
         /// The caster set whose votes count for <paramref name="height"/>. This feeds CONSENSUS
         /// validation, so it must be identical on every node: the signed, hash-chained membership
         /// record governing that height, or — for heights the record era does not cover — the

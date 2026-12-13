@@ -3983,6 +3983,17 @@ namespace VerifiedXCore.Nodes
         }
 
         /// <summary>
+        /// The most bytes read of a caster's answer to a winner vote or a proof set exchange; a longer answer is not read
+        /// further. The answer carries one signed entry a committee member, at most <see cref="BoundedJson.CommitteeItems"/>
+        /// as its shape is held to, and each entry a list of at most one address a validator
+        /// (<see cref="BoundedJson.ValidatorItems"/>: a vote's exclusions, a commitment's proof addresses) beside a few fixed
+        /// fields. An address is 34 characters, 37 bytes with its quotes and comma: 48 are allowed for each, 2 KiB for an
+        /// entry's other fields and signature, and 1 KiB for the answer's own fields.
+        /// </summary>
+        internal static int MaxCommitteeExchangeReplyBytes =>
+            (int)Math.Min(int.MaxValue - 1L, BoundedJson.CommitteeItems * ((long)BoundedJson.ValidatorItems * 48 + 2048) + 1024);
+
+        /// <summary>
         /// CASTER-CONSENSUS-FIX: Mandatory winner agreement phase.
         /// After each caster independently picks a winner from its proof snapshot,
         /// exchange winner votes with all peer casters. Only proceed if a supermajority
@@ -3992,7 +4003,7 @@ namespace VerifiedXCore.Nodes
         /// consecutive failures at the same height, uses deterministic tiebreaker (lowest VRF from all votes).
         /// Returns the agreed winner address, or null if no agreement was reached.
         /// </summary>
-        private static async Task<string?> ReachWinnerAgreementAsync(long height, string myChosenWinner)
+        internal static async Task<string?> ReachWinnerAgreementAsync(long height, string myChosenWinner)
         {
             // Wave 3: quorum N + eligible voters come from the membership committee when active.
             var (casters, committeeCount) = GetQuorumCasters(height);
@@ -4059,8 +4070,6 @@ namespace VerifiedXCore.Nodes
                     {
                         try
                         {
-                            using var client = Globals.HttpClientFactory.CreateClient();
-                            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                             var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/ExchangeWinnerVote";
                             var voteReq = new WinnerVoteRequest
                             {
@@ -4071,14 +4080,10 @@ namespace VerifiedXCore.Nodes
                                 Sequence = myVote.Sequence,
                                 Signature = myVote.Signature,
                             };
-                            using var content = new StringContent(
-                                JsonConvert.SerializeObject(voteReq),
-                                Encoding.UTF8,
-                                "application/json");
-                            var resp = await client.PostAsync(uri, content, cts.Token);
-                            if (resp.IsSuccessStatusCode)
+                            // Within 2 seconds, body included, and no more of it read than the committee's votes can be.
+                            var body = await NodeHttp.PostForBoundedReplyAsync(uri, JsonConvert.SerializeObject(voteReq), MaxCommitteeExchangeReplyBytes, timeout: TimeSpan.FromSeconds(2));
+                            if (body != null)
                             {
-                                var body = await resp.Content.ReadAsStringAsync();
                                 if (!string.IsNullOrEmpty(body) && body != "0")
                                 {
                                     // Held to its shape before it is read: one vote a committee member, not thousands.
@@ -4264,16 +4269,9 @@ namespace VerifiedXCore.Nodes
                     {
                         try
                         {
-                            using var client = Globals.HttpClientFactory.CreateClient();
-                            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                             var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/ExchangeProofSet";
-                            using var content = new StringContent(
-                                JsonConvert.SerializeObject(myCommitment),
-                                Encoding.UTF8,
-                                "application/json");
-                            var resp = await client.PostAsync(uri, content, cts.Token).ConfigureAwait(false);
-                            if (!resp.IsSuccessStatusCode) return;
-                            var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            // Within 2 seconds, body included, and no more of it read than the committee's commitments can be.
+                            var body = await NodeHttp.PostForBoundedReplyAsync(uri, JsonConvert.SerializeObject(myCommitment), MaxCommitteeExchangeReplyBytes, timeout: TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                             if (string.IsNullOrEmpty(body) || body == "0") return;
                             // Held to its shape before it is read: one commitment a committee member, not thousands.
                             if (Utilities.BoundedJson.Refusal(body, Utilities.BoundedJson.ValidatorApi, typeof(Models.ProofSetExchangeResponse)) != null) return;
@@ -5277,17 +5275,15 @@ namespace VerifiedXCore.Nodes
 
                     try
                     {
-                        using var client = Globals.HttpClientFactory.CreateClient();
-                        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(CASTER_VOTE_WINDOW));
                         var cleanIP = validator.PeerIP.Replace("::ffff:", "");
                         var uri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/SendWinningProof/{proof.BlockHeight}";
                         CasterLogUtility.Log($"ProofFetch → {cleanIP} height={proof.BlockHeight}", "PROOFDIAG");
-                        var response = await client.GetAsync(uri, cts.Token);
-                        var responseJson = await response.Content.ReadAsStringAsync();
-                        CasterLogUtility.Log($"ProofFetch ← {cleanIP} status={response.StatusCode} body={responseJson?.Substring(0, Math.Min(responseJson?.Length ?? 0, 120))}", "PROOFDIAG");
-                        if (response.IsSuccessStatusCode)
+                        // One proof is a short answer: one within the window, body included, or none; a longer one is not read further.
+                        var responseJson = await NodeHttp.GetForShortReplyAsync(uri, timeout: TimeSpan.FromMilliseconds(CASTER_VOTE_WINDOW));
+                        CasterLogUtility.Log($"ProofFetch ← {cleanIP} body={(responseJson == null ? "(no short successful answer)" : responseJson.Substring(0, Math.Min(responseJson.Length, 120)))}", "PROOFDIAG");
+                        if (responseJson != null)
                         {
-                            if (responseJson != null && responseJson != "0" && responseJson != "\"0\"")
+                            if (responseJson != "0" && responseJson != "\"0\"")
                             {
                                 var remoteCasterProof = JsonConvert.DeserializeObject<Proof>(responseJson);
                                 // VX-05: same ingress validation as the push route.

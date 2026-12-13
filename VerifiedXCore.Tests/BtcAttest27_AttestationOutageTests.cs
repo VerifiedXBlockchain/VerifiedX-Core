@@ -190,6 +190,38 @@ namespace VerifiedXCore.Tests
             foreach (var w in Withholders) Assert.Equal(SeatState.Suspended, StateOf(w));
         }
 
+        /// <summary>
+        /// Two records on the same state can lie on different Bitcoin branches above the attested tip. One with an event in a block
+        /// of its own branch says nothing about the block at that height of the other, so the honest record stays complete and its
+        /// signers take part; one on the same branch still makes it incomplete (the test above).
+        /// </summary>
+        [Fact]
+        public async Task ARecordOnAnotherBranch_LeavesAnHonestRecordComplete_AndItsSignersInP()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var fork = _btc.ForkAfter(_btc.Tip);
+            _btc.MineEmpty(1);                                                             // the honest branch: no vault event here
+            var later = Deposited(vault.Script);                                           // its first one, a block on
+            var elsewhere = fork.Mine(Pay(vault.Script, 70_000));                          // another branch: an event at that height
+            fork.MineEmpty(BtcAttestRules.Depth);
+            Assert.Equal(later - 1, elsewhere);
+            var honest = ReportOf(later);
+            var other = Assert.Single(BtcBlockScanner.BuildForward(fork.Block(elsewhere), elsewhere, fork.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, fork.Tip), Epoch));
+
+            await Mine(Stalled(other, Withholders));
+            await Mine(Stalled(honest, Honest));
+
+            var recorded = BtcAttestStore.Db.GetCollection<BtcReportOutage.StalledReportRow>(BtcReportOutage.StalledReports);
+            Assert.False(recorded.FindById(honest.Hash())!.Incomplete);
+            Assert.False(recorded.FindById(other.Hash())!.Incomplete);
+            var outage = BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks)!;
+            Assert.Equal(_seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), outage.TookPart.OrderBy(a => a, StringComparer.Ordinal));
+
+            await AdvanceTo(First);
+            foreach (var h in Honest) Assert.Equal(SeatState.Seat, StateOf(h));
+        }
+
         private sealed class View : VerifiedXCore.Bitcoin.Attestation.Net.IBtcChainView
         {
             private readonly Btc _chain;
