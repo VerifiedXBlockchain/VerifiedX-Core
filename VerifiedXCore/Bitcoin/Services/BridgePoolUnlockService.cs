@@ -425,7 +425,23 @@ namespace VerifiedXCore.Bitcoin.Services
         public static List<PoolUnlockAllocation>? ComputeUnlockAllocationPlan(decimal amountBtc, long height, string? destination = null, string? forBurn = null) =>
             Reserving(forBurn, height, pool => UnlockPlanOn(pool, amountBtc, height, destination));
 
-        private static List<PoolUnlockAllocation>? UnlockPlanOn(List<VBTCBridgeLockState> pool, decimal amountBtc, long height, string? destination)
+        /// <summary>
+        /// Whether no pool unlock can pay <paramref name="amountBtc"/> to <paramref name="destination"/> at
+        /// <paramref name="height"/> because of the minimums alone (Globals.UnplannableBurnRefundHeight): on the committed
+        /// locks, read the same on every node (never this node's mempool), the unlock plan finds none, while a plan that
+        /// keeps no vault share or lock remainder minimum is found. False when the locks cannot pay it even so (the pool is
+        /// short in total, or too fragmented for one transaction): that burn waits for liquidity, as before. The planner's
+        /// search is the rule: a plan it does not find counts as none. Locks are taken oldest first with ties in one order
+        /// on every node (lock height, then id), not in the order this node's store holds them.
+        /// </summary>
+        public static bool UnlockBlockedByMinimums(decimal amountBtc, long height, string destination)
+        {
+            var pool = Pool().OrderBy(l => l.LockTimestamp).ThenBy(l => l.LockBlockHeight).ThenBy(l => l.LockId, StringComparer.Ordinal).ToList();
+            return UnlockPlanOn(pool, amountBtc, height, destination) == null
+                && UnlockPlanOn(pool, amountBtc, height, destination, minimums: false) != null;
+        }
+
+        private static List<PoolUnlockAllocation>? UnlockPlanOn(List<VBTCBridgeLockState> pool, decimal amountBtc, long height, string? destination, bool minimums = true)
         {
             var vaults = pool.Select(l => l.SmartContractUID).Distinct(StringComparer.Ordinal).ToList();
             var cannotSignAt = new Attestation.BtcVaultKeys.CannotSignAt(height);
@@ -434,8 +450,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     || destination != null && Attestation.BtcVaultLedger.CreditRefusal(SmartContractStateTrei.GetSmartContractState(c), destination) != null
                     || cannotSignAt.Refusal(c) != null)
                 .ToHashSet(StringComparer.Ordinal);
-            var keep = KeepsLockMinimum(height);
-            if (destination == null || height < Globals.VaultMinimumPositionHeight)
+            var keep = minimums && KeepsLockMinimum(height);
+            if (destination == null || !minimums || height < Globals.VaultMinimumPositionHeight)
                 return FewVaultCandidates(amountBtc, leftOut, pool, _ => 0M, keep).FirstOrDefault(p => p != null)
                     ?? PlanCandidates(amountBtc, leftOut.Count == 0 ? null : leftOut, pool, keep).FirstOrDefault(p => p != null);
             // As for an exit's parts: each kind of plan is tried, and a split moved between its vaults, before a vault whose

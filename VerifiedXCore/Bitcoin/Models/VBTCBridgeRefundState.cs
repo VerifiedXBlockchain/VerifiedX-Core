@@ -51,6 +51,14 @@ namespace VerifiedXCore.Bitcoin.Models
         public const string BelowSmallestPositionReason = "BELOW_SMALLEST_POSITION";
 
         /// <summary>
+        /// The refund of an exit to VFX of at least the smallest position that no pool unlock can pay to its destination
+        /// because of the vaults' minimums (Globals.UnplannableBurnRefundHeight; BridgePoolUnlockService.UnlockBlockedByMinimums):
+        /// the locks hold enough, but no split keeps each vault's share and each lock's remainder at its minimum. The
+        /// refund carries the destination, which its votes sign and validators plan for.
+        /// </summary>
+        public const string NoUnlockPlanReason = "NO_UNLOCK_PLAN";
+
+        /// <summary>
         /// A part of an exit that its vault could not pay after its transaction was voided while another part was paid
         /// (Globals.ExitPartRefundHeight): written by the chain, not by a transaction, under "{burn}#{vault}".
         /// </summary>

@@ -19,7 +19,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// A refund as its transaction carries it. <paramref name="Destination"/>: the burn's Bitcoin destination, carried
-        /// by a refund for <see cref="VBTCBridgeRefundState.UnpayableBtcDestinationReason"/> (empty when none is carried).
+        /// by a refund for <see cref="VBTCBridgeRefundState.UnpayableBtcDestinationReason"/>, or its VFX destination, carried
+        /// by a refund for <see cref="VBTCBridgeRefundState.NoUnlockPlanReason"/> (empty when none is carried).
         /// </summary>
         public sealed record Refund(string BurnId, string Burner, long AmountSats, string Reason, List<CasterConsensusVote> Votes, string Destination = "");
 
@@ -27,11 +28,25 @@ namespace VerifiedXCore.Bitcoin.Services
         public static long SmallestPositionSats => (long)(Attestation.BtcVaultLedger.MinPositionBtc * 100_000_000M);
 
         /// <summary>Whether a refund for <paramref name="reason"/> refunds an exit to VFX (read on Base as one), not an exit to Bitcoin.</summary>
-        public static bool RefundsAVfxExit(string? reason) => reason == VBTCBridgeRefundState.BelowSmallestPositionReason;
+        public static bool RefundsAVfxExit(string? reason) =>
+            reason == VBTCBridgeRefundState.BelowSmallestPositionReason || reason == VBTCBridgeRefundState.NoUnlockPlanReason;
 
-        /// <summary>The destination a refund's votes sign: the Bitcoin destination for an unpayable one, else none.</summary>
+        /// <summary>
+        /// The destination a refund's votes sign: the Bitcoin destination for an unpayable one, the VFX destination for an
+        /// exit no unlock plan can pay, else none.
+        /// </summary>
         public static string? VotedDestination(string? reason, string? destination) =>
-            reason == VBTCBridgeRefundState.UnpayableBtcDestinationReason ? destination ?? "" : null;
+            reason == VBTCBridgeRefundState.UnpayableBtcDestinationReason || reason == VBTCBridgeRefundState.NoUnlockPlanReason ? destination ?? "" : null;
+
+        /// <summary>
+        /// What a caster signs to vote for a refund for <paramref name="reason"/>: the plain refund vote, the vote naming the
+        /// Bitcoin destination, or for <see cref="VBTCBridgeRefundState.NoUnlockPlanReason"/> the vote naming the VFX
+        /// destination under that reason.
+        /// </summary>
+        public static string VoteMessage(string burnId, long amountSats, string burner, string? reason, string? destination, long timestamp) =>
+            reason == VBTCBridgeRefundState.NoUnlockPlanReason
+                ? BridgeCasterConsensus.BuildUnplannableRefundVoteMessage(burnId, amountSats, burner, destination ?? "", timestamp)
+                : BridgeCasterConsensus.BuildRefundVoteMessage(burnId, amountSats, burner, VotedDestination(reason, destination), timestamp);
 
         /// <summary>Whether a Base address is written as the refund carries one: "0x" and 40 hex digits in lower case.</summary>
         public static bool IsBurnerAddress(string? address) =>
@@ -99,7 +114,34 @@ namespace VerifiedXCore.Bitcoin.Services
                     : refund.AmountSats < SmallestPositionSats
                     ? null
                     : $"A burn of {refund.AmountSats} sats is at least the smallest position ({SmallestPositionSats}); a pool unlock can pay it, and it is not refunded.";
+            // From Globals.UnplannableBurnRefundHeight: an exit to VFX of at least the smallest position that the planner,
+            // run on the committed locks for the destination the refund names, cannot pay because of the minimums alone.
+            if (refund.Reason == VBTCBridgeRefundState.NoUnlockPlanReason && height >= Globals.UnplannableBurnRefundHeight
+                && height >= Globals.BridgeUnpayableBurnRefundHeight)
+                return NoUnlockPlanRefusal(refund, height);
             return $"A bridge burn is not refunded for the reason \"{refund.Reason}\".";
+        }
+
+        /// <summary>
+        /// Why a refund for <see cref="VBTCBridgeRefundState.NoUnlockPlanReason"/> does not hold, or null: the burn is at least
+        /// the smallest position (a smaller one is refunded for <see cref="VBTCBridgeRefundState.BelowSmallestPositionReason"/>),
+        /// its destination names a VFX address (resolved as the unlock credits it), and no unlock plan on the committed locks
+        /// pays it there while one that ignores the minimums would. Never accepted while the planner finds a plan.
+        /// </summary>
+        private static string? NoUnlockPlanRefusal(Refund refund, long height)
+        {
+            if (height < Globals.VaultMinimumPositionHeight)
+                return "An exit to VFX is refunded for its vaults' minimums only from Globals.VaultMinimumPositionHeight, which sets them.";
+            if (refund.AmountSats < SmallestPositionSats)
+                return $"A burn of {refund.AmountSats} sats is below the smallest position ({SmallestPositionSats}); it is refunded for that reason, not this one.";
+            var credited = height >= Globals.PoolUnlockCreditsAddressHeight ? BridgeTxRules.ResolveVfxDestination(refund.Destination) : refund.Destination;
+            if (string.IsNullOrEmpty(credited)) return "A refund of an exit to VFX no unlock plan can pay names the VFX destination of its burn.";
+            bool blocked;
+            try { blocked = BridgePoolUnlockService.UnlockBlockedByMinimums(refund.AmountSats / 100_000_000M, height, credited); }
+            catch (Exception ex) { return $"Whether a pool unlock can pay the burn could not be judged: {ex.Message}"; }
+            return blocked
+                ? null
+                : $"A pool unlock can pay {refund.AmountSats} sats to {refund.Destination}, or the locks cannot pay it at all; it is not refunded for the vaults' minimums.";
         }
 
         /// <summary>The exit recorded for the burn when it carried the holder's least payout and was failed by rule (expired), else null.</summary>
@@ -144,7 +186,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (attemptRefusal != null) return attemptRefusal;
             var (votesOk, votesReason) = BridgeCasterConsensus.VerifyBoundVotes(refund.Votes, refund.BurnId, BridgeCasterConsensus.RefundBurnType,
                 refund.AmountSats, refund.Burner, height, eachCasterOnce: true, attempt: attempt,
-                voteMessage: v => BridgeCasterConsensus.BuildRefundVoteMessage(v.BaseBurnTxHash, refund.AmountSats, refund.Burner, VotedDestination(refund.Reason, refund.Destination), v.Timestamp));
+                voteMessage: v => VoteMessage(v.BaseBurnTxHash, refund.AmountSats, refund.Burner, refund.Reason, refund.Destination, v.Timestamp));
             if (!votesOk) return $"Caster consensus votes rejected for the bridge burn refund: {votesReason}";
 
             // From the seats' roles height two thirds of P attest the burn and its burner first (TM-X2).
