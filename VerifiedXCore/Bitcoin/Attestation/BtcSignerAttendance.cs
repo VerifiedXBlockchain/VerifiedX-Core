@@ -66,7 +66,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (endorsement.ReportHash.Length != 64 || !endorsement.ReportHash.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
                 return "an endorsement names a report hash";
             var set = BtcAttestStore.SignerSet(endorsement.Epoch, db);
-            if (set == null || !(set.Addresses.Contains(address, StringComparer.Ordinal) || (set.Benched?.Contains(address, StringComparer.Ordinal) ?? false)))
+            // A seat suspended for an attestation outage endorses too: a report signature on chain is how it comes back (BtcReportOutage.HeldBack).
+            if (set == null || !(set.Addresses.Contains(address, StringComparer.Ordinal) || (set.Benched?.Contains(address, StringComparer.Ordinal) ?? false)
+                                 || (BtcReportOutage.Active(vfxHeight) && BtcReportOutage.IsSuspended(address, db))))
                 return "the endorser is not a signer of that epoch, nor benched in it";
             var halves = endorsement.Signature.Split('.', 2);
             if (halves.Length != 2 || !SignatureSpelling.IsCanonical(halves[0], halves[1])) return "the signature is not in its one spelling";

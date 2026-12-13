@@ -19,7 +19,7 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public static int? PriorityLaneRank(Transaction tx) => tx.TransactionType switch
         {
-            TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG => 0,
+            TransactionType.VBTC_V2_BTC_REPORT or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT => 0,
             TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED => 1,
             TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER => 2,
             TransactionType.RESERVE when IsRecover(tx) => 3,

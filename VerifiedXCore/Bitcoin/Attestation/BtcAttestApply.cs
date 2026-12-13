@@ -18,7 +18,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool IsAttestationType(TransactionType type) =>
             type == TransactionType.VBTC_V2_BTC_REPORT || type == TransactionType.VBTC_V2_BTC_REORG || type == TransactionType.VBTC_V2_VAULT_REKEY
             || type == TransactionType.VBTC_V2_PAYMENT_BOOKED || type == TransactionType.VBTC_V2_BURN_ATTESTATION
-            || type == TransactionType.FINALITY_VOTES;
+            || type == TransactionType.FINALITY_VOTES || type == TransactionType.VBTC_V2_BTC_STALLED_REPORT;
     }
 
     /// <summary>
@@ -345,6 +345,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             BtcAttestStore.SaveMeta(meta, db);
+            BtcReportOutage.OnReportMined(vfxHeight, db); // a report reached its quorum: the stalled ones say nothing any more
             // The coins have moved: settle what Bitcoin now shows, void what can no longer confirm, pin what was waiting.
             BtcSignerAttendance.OnMined(report, outcome.ReportHash!, vfxHeight, db);
             BtcWithdrawals.OnCoinsChanged(outcome.Effects, tx!, vfxHeight, db);
@@ -395,6 +396,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             meta.PendingNextPart = 0;
             meta.PendingLastPosition = 0;
             BtcAttestStore.SaveMeta(meta, db);
+            BtcReportOutage.OnReportMined(vfxHeight, db); // a state the rewind returns to is not the one stalled reports were recorded on
             ErrorLogUtility.LogError($"Bitcoin rewind {tx!.Hash} applied at block {vfxHeight}: Bitcoin reorganised below reported events. Back to block {to} (events were applied through {before.EventsThroughHeight}, attested tip was {before.TipHeight}); the attested tip is now {outcome.NewTipHeight}. The new branch is reported from {to + 1}.",
                 "BtcAttestApply.ApplyRewind()");
             return outcome;

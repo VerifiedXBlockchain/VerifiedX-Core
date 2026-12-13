@@ -1670,6 +1670,20 @@ namespace VerifiedXCore
         /// </summary>
         public static long MembershipUncarriedReplaceHeight = long.MaxValue;
         public const long MembershipUncarriedReplaceTestnetHeight = long.MaxValue;
+        /// From this height a valid Bitcoin report short of its quorum may be mined as a stalled report (BtcReportOutage), and at
+        /// a seats change point in an attestation outage (a stalled report on the attested state as it still stands, at least
+        /// <see cref="AttestationOutageBlocks"/> old) a seat with no signature on any stalled report of the outage is suspended,
+        /// and comes back only once a report signature of its own is on chain again. Below it a seat was suspended for missing
+        /// heartbeats only, and more than a third of P that heartbeat but never signed stopped Bitcoin attestation for good.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long AttestationOutageSuspendHeight = long.MaxValue;
+        public const long AttestationOutageSuspendTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// How long a stalled report must have stood on an unmoved attested state before a change point counts an attestation
+        /// outage (two signer epochs): time for every honest seat's heartbeat to carry its endorsement.
+        /// </summary>
+        public static long AttestationOutageBlocks = 1_200L;
         /// <summary>
         /// From this height every entry a sale completion (Sale_Complete() or M_Sale_Complete()) carries is a sale payment:
         /// an NFT_SALE transaction whose Data names a sale completion, as every wallet writes them
