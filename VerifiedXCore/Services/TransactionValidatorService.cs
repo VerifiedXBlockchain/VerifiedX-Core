@@ -272,9 +272,17 @@ namespace VerifiedXCore.Services
         public static async Task<(bool, string)> VerifyTX(Transaction txRequest, bool blockDownloads = false, bool blockVerify = false, bool twSkipVerify = false, Dictionary<string, long> processedNonces = null, bool skipPrivatePlonkProofVerification = false, long? blockHeight = null, long? blockTimestamp = null, string? blockValidator = null)
         {
             using var faults = NodeStateFaultException.Watching();
-            var verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator);
+            // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the
+            // transaction is judged runs within a budget of its own, and a read a limit stops refuses it.
+            var readHeight = blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1;
+            using var reads = readHeight >= Globals.StoredReadBudgetHeight ? VerifiedXCore.Trillium.ContractReadScope.Begin(readHeight) : null;
+            (bool, string) verdict;
+            try { verdict = await JudgeTX(txRequest, blockDownloads, blockVerify, twSkipVerify, processedNonces, skipPrivatePlonkProofVerification, blockHeight, blockTimestamp, blockValidator); }
+            catch (VerifiedXCore.Trillium.ContractReadLimitException) when (reads?.Stopped != null) { verdict = (false, ""); }
             if (faults.Seen is { } fault)
                 throw new NodeStateFaultException($"Transaction {txRequest?.Hash} could not be judged on this node: {fault.Message}", fault);
+            if (reads?.Stopped is { } stopped)
+                return (false, $"Contract code costs more to read than a contract may: {stopped}");
             return verdict;
         }
 

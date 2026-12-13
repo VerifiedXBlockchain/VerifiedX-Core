@@ -1638,6 +1638,16 @@ namespace VerifiedXCore
         public static long RekeyPackageHashRecordedHeight = long.MaxValue;
         public const long RekeyPackageHashRecordedTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height every contract body read while a transaction is judged (admission, a block being built, a block
+        /// being verified) that no other budget already counts runs within a ContractReadBudget of its own: a stored body
+        /// read for its royalty, its Evolving feature or a sale, and every other read on that path. A read the budget or a
+        /// run limit stops refuses the transaction (ContractReadScope). Below it those reads run with each run's own limits
+        /// only. A tightening rule: a node without it accepts every block a node with it does.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long StoredReadBudgetHeight = long.MaxValue;
+        public const long StoredReadBudgetTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height every entry a sale completion (Sale_Complete() or M_Sale_Complete()) carries is a sale payment:
         /// an NFT_SALE transaction whose Data names a sale completion, as every wallet writes them
         /// (LedgerIntegrityRules.SaleEntriesArePayments). Below it the entries' type and Data are not judged.
