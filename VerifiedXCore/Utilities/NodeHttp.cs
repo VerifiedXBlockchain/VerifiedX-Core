@@ -92,6 +92,24 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
+        /// Posts JSON to another node and returns its answer when that is a successful one of no more than
+        /// <paramref name="maxBytes"/>, as <see cref="PostForShortReplyAsync"/> does, with the same checks and one deadline
+        /// for the whole exchange. For a limit far above the answer's usual size: the buffer grows with what arrives
+        /// instead of being taken at the limit's size for every request.
+        /// </summary>
+        public static async Task<string?> PostForBoundedReplyAsync(string url, string json, int maxBytes, CancellationToken cancel = default, TimeSpan? timeout = null)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            deadline.CancelAfter(timeout ?? PeerReplyTimeout);
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+            using var client = PeerClient();
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (!response.IsSuccessStatusCode) return null;
+            return await Services.CasterDiscoveryService.ReadBodyBoundedAsync(response.Content, maxBytes, deadline.Token);
+        }
+
+        /// <summary>
         /// Asks another node with a GET and returns its answer when that is a short, successful one, as
         /// <see cref="PostForShortReplyAsync"/> does for a POST: the same limit, and one deadline for the whole exchange.
         /// </summary>

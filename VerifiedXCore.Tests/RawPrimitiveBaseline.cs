@@ -160,7 +160,7 @@ namespace VerifiedXCore.Tests
             ["Models/TopicTrei.cs|json-parse"] = 1,
             ["Models/Vote.cs|mempool-add"] = 1,
             ["Nodes/BlockcasterNode.cs|json-parse"] = 13,
-            ["Nodes/BlockcasterNode.cs|peer-client"] = 13,
+            ["Nodes/BlockcasterNode.cs|peer-client"] = 10,
             ["Nodes/NodeDataProcessor.cs|json-parse"] = 2,
             ["Nodes/ValidatorNode.cs|json-parse"] = 5,
             ["Nodes/ValidatorNode.cs|peer-client"] = 3,
@@ -281,7 +281,7 @@ namespace VerifiedXCore.Tests
             ["Utilities/NFTAssetFileUtility.cs|contract-state"] = 1,
             ["Utilities/NFTAssetFileUtility.cs|json-parse"] = 2,
             ["Utilities/ProofUtility.cs|json-parse"] = 1,
-            ["Utilities/ProofUtility.cs|peer-client"] = 6,
+            ["Utilities/ProofUtility.cs|peer-client"] = 4,
             ["Utilities/TransactionUtility.cs|json-parse"] = 3,
         };
     }
