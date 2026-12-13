@@ -77,7 +77,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// </summary>
     public static class BtcReportVerifier
     {
-        public static BtcReportOutcome Verify(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null)
+        /// <param name="stalled">A stalled report (BtcReportOutage): every rule but the count of its signatures, which must be
+        /// at least one and fewer than the quorum (<see cref="CheckStalledSignatures"/>).</param>
+        public static BtcReportOutcome Verify(BtcReport report, long vfxHeight, long reportTime, LiteDatabase? db = null, bool stalled = false)
         {
             db ??= BtcAttestStore.Db;
             if (report == null) return BtcReportOutcome.Fail("no report");
@@ -133,7 +135,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // ── Signatures (checked before the heavier work; they bind every field through the hash) ─────────
             var hash = report.Hash();
-            var signatureError = CheckSignatures(report, hash, vfxHeight, db);
+            var signatureError = stalled ? CheckStalledSignatures(report, hash, vfxHeight, db) : CheckSignatures(report, hash, vfxHeight, db);
             if (signatureError != null) return BtcReportOutcome.Fail(signatureError);
 
             // ── Headers ─────────────────────────────────────────────────────────────────────────────────────
@@ -567,6 +569,40 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return slashed.Count == 0
                     ? $"{seen.Count} signature(s); {required} of {set.Addresses.Count} are required"
                     : $"{counted} signature(s) count, and {slashed.Count} more from slashed signers count for nothing; {required} of {set.Addresses.Count} are required";
+            foreach (var s in signatures)
+                if (!SignatureHolds(s.ValidatorAddress, message, s.Signature)) return $"the signature of {s.ValidatorAddress} is not valid";
+            return null;
+        }
+
+        /// <summary>
+        /// The signatures of a stalled report (BtcReportOutage): distinct members of the stored signer set of the report's epoch
+        /// (the current epoch or the one before it), every one valid over the report hash, at least one, and fewer than the
+        /// two thirds a report needs (a report with them is mined as a report). A slashed member's signature counts for nothing.
+        /// </summary>
+        public static string? CheckStalledSignatures(BtcReport report, string reportHash, long vfxHeight, LiteDatabase? db = null)
+        {
+            var current = BtcAttestRules.EpochOf(vfxHeight);
+            if (report.SignerEpoch != current && report.SignerEpoch != current - 1)
+                return $"the report is signed under epoch {report.SignerEpoch}; the current epoch is {current}";
+            var set = BtcAttestStore.SignerSet(report.SignerEpoch, db);
+            if (set == null || set.Addresses.Count < BtcAttestRules.MinSigners)
+                return $"epoch {report.SignerEpoch} has no signer set of at least {BtcAttestRules.MinSigners} validators";
+            var signatures = report.Signatures ?? new List<BtcReportSignature>();
+            var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var s in signatures)
+            {
+                if (s == null || string.IsNullOrEmpty(s.ValidatorAddress) || string.IsNullOrEmpty(s.Signature)) return "a signature is empty";
+                if (!members.Contains(s.ValidatorAddress)) return $"{s.ValidatorAddress} is not a signer in epoch {report.SignerEpoch}";
+                if (!seen.Add(s.ValidatorAddress)) return $"{s.ValidatorAddress} signed twice";
+                var halves = s.Signature.Split('.', 2);
+                if (halves.Length != 2 || !VerifiedXCore.Services.SignatureSpelling.IsCanonical(halves[0], halves[1])) return "a signature is not in its one spelling";
+            }
+            seen.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(seen, vfxHeight, db));
+            if (seen.Count == 0) return "a stalled report carries at least one signature that counts";
+            if (seen.Count >= BtcAttestRules.RequiredSignatures(set.Addresses.Count))
+                return "it carries the quorum: it is mined as a report";
+            var message = BtcReport.SigningMessage(reportHash);
             foreach (var s in signatures)
                 if (!SignatureHolds(s.ValidatorAddress, message, s.Signature)) return $"the signature of {s.ValidatorAddress} is not valid";
             return null;

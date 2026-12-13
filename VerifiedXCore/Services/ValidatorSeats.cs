@@ -359,6 +359,13 @@ namespace VerifiedXCore.Services
             var outage = Finality.OutageSince(height, db);
             if (outage is long stalledSince && height >= Globals.TrustModelRepairHeight && !Finality.SomeVoteCountedSince(stalledSince, db))
                 outage = null;
+            // From AttestationOutageSuspendHeight: an attestation outage (a stalled Bitcoin report on the attested state as it
+            // still stands, old enough) and the seats with a signature on one of its stalled reports. Nobody is suspended for it
+            // when fewer than the least signer set took part: a fault every node shares must not empty P.
+            var attestationOutage = VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.At(height, db);
+            if (attestationOutage != null
+                && rows.Count(r => r.State == SeatState.Seat && attestationOutage.TookPart.Contains(r.Address)) < VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.MinSigners)
+                attestationOutage = null;
             var n = rows.Count(r => r.State == SeatState.Seat);
             // Those in the reference count (a seat, a suspended seat, or one queued on its return) ejected here.
             var ejected = 0;
@@ -396,8 +403,22 @@ namespace VerifiedXCore.Services
                             row.SuspendedForFinality = true;
                             Save(row, db);
                         }
-                        else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0 && row.LastSignOfLifeHeight >= row.SuspendedAtHeight)
+                        else if (row.State == SeatState.Seat && attestationOutage != null && !attestationOutage.TookPart.Contains(row.Address))
                         {
+                            // Bitcoin attestation is out and this seat signed none of the stalled reports that show a report was
+                            // ready: out of P until a report signature of its own is on chain again, so the seats that sign
+                            // can make two thirds of it. Nothing is burned.
+                            row.State = SeatState.Suspended;
+                            row.SuspendedAtHeight = height;
+                            row.SuspendedForFinality = false;
+                            Save(row, db);
+                            VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.NoteSuspended(row.Address, height, db);
+                        }
+                        else if (row.State == SeatState.Suspended && row.LeaveRequestedAtHeight == 0 && row.LastSignOfLifeHeight >= row.SuspendedAtHeight
+                                 && !VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.HeldBack(row.Address, row.SuspendedAtHeight, height, db))
+                        {
+                            // One suspended for an attestation outage needs a report signature on chain too, not a heartbeat alone.
+                            VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Forget(row.Address, db);
                             // A sign of life since the suspension: back as a join, in its place in the queue. One mined in the
                             // suspending block itself counts: the suspension is judged at that block's start, before its
                             // transactions.

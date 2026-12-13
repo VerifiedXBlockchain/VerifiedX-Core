@@ -151,6 +151,10 @@ namespace VerifiedXCore.Services
             // Finality's votes and checkpoints: rows never deleted. In the state commitment like any other chain state.
             new SnapColl { Tag = "fnvotes", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = Finality.VotesCollection, DiffTracked = true },
             new SnapColl { Tag = "fnckpt", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = Finality.CheckpointsCollection, DiffTracked = true },
+            // Stalled Bitcoin reports and the seats suspended for an attestation outage (BtcReportOutage): a few rows, deleted as
+            // the attested state moves on, so copied whole. Derived from blocks; outside the state commitment.
+            new SnapColl { Tag = "btcstalled", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.StalledReports },
+            new SnapColl { Tag = "btcattsusp", SourceDb = () => DbContext.DB_BtcAttest, SourceColl = VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Suspended },
             // Shielded pool chain state (~229 KB today). CommitmentRecord mutates (IsSpent), so
             // full-copy is required for correctness anyway; promote to diff-tracking if the pool
             // ever grows into the tens of MB.

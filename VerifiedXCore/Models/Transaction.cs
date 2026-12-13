@@ -176,6 +176,7 @@ namespace VerifiedXCore.Models
         VBTC_V2_BURN_ATTESTATION = 50, // Sender-less: two thirds of the seats attest a Base burn before it pays out (Bitcoin.Services.BurnAttestations, Globals.SeatRolesHeight)
         FINALITY_VOTES = 51, // Sender-less: seats' finality votes, counted in chain state (Services.Finality, Globals.FinalityVoteHeight)
         VALIDATOR_EVIDENCE = 49, // Any account records two conflicting signatures by one validator key (Services.SlashingEvidence, Globals.EvidenceRecordHeight)
+        VBTC_V2_BTC_STALLED_REPORT = 52, // Sender-less: a valid Bitcoin report short of its quorum, recorded as evidence of an attestation outage (BtcReportOutage, Globals.AttestationOutageSuspendHeight)
     }
 
     public enum ReserveTransactionType
