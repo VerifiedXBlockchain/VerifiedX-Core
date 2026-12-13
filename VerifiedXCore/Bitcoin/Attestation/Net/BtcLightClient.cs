@@ -371,13 +371,12 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                 LastProblem = $"no validating Bitcoin node answered; reports wait at Bitcoin block {ConfirmedThrough}";
                 return;
             }
+            // What this round confirms replaces what earlier rounds did, lower as well as higher: a block a node now disputes is
+            // not read on the strength of an earlier answer.
             var through = Math.Min(held, cap);
-            if (through > _chain.CheckpointHeight && _chain.At(through) is { } header)
-            {
-                var marks = new List<Mark>(MarksKept);
-                for (var h = through; h > _chain.CheckpointHeight && marks.Count < MarksKept && _chain.At(h) is { } at; h--) marks.Add(new Mark(h, at.Hash));
-                lock (_viewLock) _confirmed = marks.ToArray();
-            }
+            var marks = new List<Mark>(MarksKept);
+            for (var h = through; h > _chain.CheckpointHeight && marks.Count < MarksKept && _chain.At(h) is { } at; h--) marks.Add(new Mark(h, at.Hash));
+            lock (_viewLock) _confirmed = marks.ToArray();
         }
 
         /// <summary>
@@ -412,7 +411,15 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                 if (answer?.HashAt == null) return new Held(low, null, first.TipHeight, Unsure: true);
                 if (answer.HashAt == _chain.At(mid)?.Hash) low = mid; else high = mid;
             }
-            return new Held(low, high, first.TipHeight, Searched: true);
+            // The answers came over several requests, and the node's chain may have moved between them. The block it parts at
+            // is asked again, with its tip as it now stands: a node that now holds this node's block there holds nothing that
+            // says otherwise, and one that still holds another is judged by its current tip.
+            BtcMainChainAnswer? again;
+            try { again = await source.MainChainAtAsync(high, ct); }
+            catch (OperationCanceledException) { again = null; }
+            if (again?.HashAt == null) return new Held(low, null, first.TipHeight, Unsure: true);
+            if (again.HashAt == _chain.At(high)?.Hash) return new Held(high, null, again.TipHeight, Unsure: true);
+            return new Held(low, high, again.TipHeight, Searched: true);
         }
 
         private void Drop(IBtcSource peer, string why, TimeSpan avoidFor)

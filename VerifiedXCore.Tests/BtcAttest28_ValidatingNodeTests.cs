@@ -87,9 +87,11 @@ namespace VerifiedXCore.Tests
             public int? AnswersLeft;
             public string Name { get; }
             public FullNode(string name, Func<IEnumerable<Btc>> seen) { Name = name; _seen = seen; }
+            public int Asks;
 
             public Task<BtcMainChainAnswer?> MainChainAtAsync(long height, CancellationToken ct)
             {
+                Asks++;
                 if (Down || AnswersLeft-- <= 0) return Task.FromResult<BtcMainChainAnswer?>(null);
                 var main = _seen().Where(c => !Validates || Valid(c)).OrderByDescending(c => c.Tip).First();
                 return Task.FromResult<BtcMainChainAnswer?>(new BtcMainChainAnswer(main.Tip, height <= main.Tip ? main.Header(height).Hash : null));
@@ -234,6 +236,57 @@ namespace VerifiedXCore.Tests
 
             Assert.True(client.TipHeight < real, $"confirmed through {client.TipHeight}");
             Assert.DoesNotContain(offered, r => r.BlockHeight == real);
+        }
+
+        /// <summary>
+        /// A round that confirms less than an earlier one lowers what is read: a node that answers for the first time with
+        /// another chain, and stops answering before the parting is found, keeps the disputed blocks unread though an earlier
+        /// round confirmed them.
+        /// </summary>
+        [Fact]
+        public async Task ALaterRoundThatConfirmsLess_LowersWhatIsRead()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var coin = Funded(200_000);
+            var other = _btc.ForkAfter(_btc.Tip);
+            other.MineEmpty(BtcAttestRules.Depth + 6);
+            var real = _btc.Mine(Pay(new[] { coin }, (vault.Script, 150_000)));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var agrees = new FullNode("agreeing node", () => new[] { _btc });
+            var later = new FullNode("node answering later", () => new[] { other }) { Down = true };
+            using var client = NewClient(new[] { new Peer("10.9.0.1:8333", () => _btc) }, agrees, later);
+            await Ticks(client, 1);
+            Assert.Equal(_btc.Tip, client.TipHeight);
+
+            later.Down = false;
+            later.AnswersLeft = 1;
+            _btc.MineEmpty(1);
+            await Ticks(client, 1);
+
+            Assert.True(client.TipHeight < real, $"confirmed through {client.TipHeight}");
+            Assert.Null(client.BlockAt(real));
+        }
+
+        /// <summary>
+        /// A node whose chain moves while it is asked (another block at the tip in its first answer, this node's block in the
+        /// ones after) is asked again where it parts, and refuses nothing it now holds.
+        /// </summary>
+        [Fact]
+        public async Task ANodeWhoseChainMovesWhileAsked_RefusesNothingItNowHolds()
+        {
+            await Start();
+            var other = _btc.ForkAfter(_btc.Tip);
+            other.MineEmpty(BtcAttestRules.Depth + 6);
+            _btc.MineEmpty(BtcAttestRules.Depth + 1);
+            FullNode? node = null;
+            node = new FullNode("moving node", () => new[] { node!.Asks <= 1 ? other : _btc });
+            using var client = NewClient(new[] { new Peer("10.9.0.1:8333", () => _btc) }, node);
+
+            await Ticks(client, 2);
+
+            Assert.Equal(_btc.Header(_btc.Tip).Hash, client.Chain.Tip.Hash);
+            Assert.Equal(_btc.Tip, client.TipHeight);
         }
 
         /// <summary>A block is refused only when every validating node answered: one that did not answer may hold it.</summary>
