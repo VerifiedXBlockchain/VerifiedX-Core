@@ -204,6 +204,13 @@ namespace VerifiedXCore.Privacy
 
         internal const string TooManyNotesReason = "A private transaction spends at most two notes and makes at most two.";
 
+        /// <summary>Contracts an unshield or private transfer may name in its Data (from Globals.PrivateTxContractsNamedHeight):
+        /// an honest one names one at most, the pool it spends from.</summary>
+        internal const int MaxContractsNamed = 4;
+
+        internal static string TooManyContractsNamedReason =>
+            $"A private transaction authorized by its proof names at most {MaxContractsNamed} contracts.";
+
         internal const string PreEpochProofAdmissionReason = "Before the proof-rules height a private transaction carries no proof.";
 
         internal static string CurrentRulesPendingReason =>

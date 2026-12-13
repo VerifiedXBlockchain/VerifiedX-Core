@@ -112,16 +112,22 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
+        /// <summary>A shield signed by its sender (VerifyTX checks a shield's signature before the rules that read state).</summary>
         private Transaction Shield(int outputs = 1)
         {
-            var payload = new PrivateTxPayload { Version = 1, Kind = "shield", Asset = "VFX", TransparentAmount = 1M, TransparentInput = "RSHIELDER" };
+            var key = new PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            var shielder = AccountData.GetHumanAddress(pub);
+            var payload = new PrivateTxPayload { Version = 1, Kind = "shield", Asset = "VFX", TransparentAmount = 1M, TransparentInput = shielder };
             for (var i = 0; i < outputs; i++) payload.Outs.Add(Output(i, 100_000_000));
             var tx = new Transaction
             {
-                FromAddress = "RSHIELDER", ToAddress = PrivacyConstants.ShieldedPoolAddress, Amount = 1M, Fee = 0.00000100M, Nonce = 0,
+                FromAddress = shielder, ToAddress = PrivacyConstants.ShieldedPoolAddress,
+                Amount = LedgerIntegrityRules.AsWrittenInABlock(1M), Fee = LedgerIntegrityRules.AsWrittenInABlock(0.00000100M), Nonce = 0,
                 Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.VFX_SHIELD, Data = PrivateTxPayloadCodec.SerializeToJson(payload),
             };
             tx.BuildPrivate();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
             return tx;
         }
 

@@ -1722,6 +1722,15 @@ namespace VerifiedXCore
         /// </summary>
         public static long UnplannableBurnRefundHeight = long.MaxValue;
         public const long UnplannableBurnRefundTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a private transaction authorized by its proof (an unshield or a private transfer) names at most
+        /// PrivateTransactionValidatorService.MaxContractsNamed contracts in its Data, counted before any of them is looked up
+        /// (TransactionValidatorService.JudgeTX). Its proof is checked last, after the lookups, so nothing else bounds them but
+        /// its Data cap. An honest one names one at most: the pool it spends from. Below it the count is not judged.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long PrivateTxContractsNamedHeight = long.MaxValue;
+        public const long PrivateTxContractsNamedTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
