@@ -549,8 +549,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// vaults as it needs, each down to its own minimum and no further: one vault had to spare it all, and three
         /// vaults of 30,000 sats could not pay an exit of 80,000 although 27,000, 27,000 and 26,000 could. The short vault
         /// draws on its planned locks first, then on its other locks in queue order: held to the locks already planned, a
-        /// vault whose next lock would have lifted it was given up. In whole satoshis. Null when no such move is found,
-        /// or the plan would not fit one transaction.
+        /// vault whose next lock would have lifted it was given up. Under the lock minimum (<paramref name="keepLockMinimum"/>)
+        /// every lock the move touches is left nothing or at least the minimum: a donor lock that would keep less gives more,
+        /// leaving it the minimum, and the short vault takes that too; a short vault's lock is topped up only so far. Moving
+        /// exactly the shortfall left a donor lock under the minimum and the plan was given up. In whole satoshis. Null when
+        /// no such move is found, or the plan would not fit one transaction.
         /// </summary>
         private static List<PoolUnlockAllocation>? Rebalanced(List<PoolUnlockAllocation> plan, Func<string, decimal> minOf, List<VBTCBridgeLockState> pool, bool keepLockMinimum = false)
         {
@@ -562,6 +565,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var remaining = available
                 .GroupBy(l => l.LockId, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => Math.Round(g.First().RemainingAmount, 8, MidpointRounding.ToZero), StringComparer.Ordinal);
+            var byId = available.GroupBy(l => l.LockId, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             var moved = plan.Select(a => new PoolUnlockAllocation { LockId = a.LockId, UnlockAmount = a.UnlockAmount, SmartContractUID = a.SmartContractUID }).ToList();
             decimal Share(string vault) => moved.Where(a => a.SmartContractUID == vault).Sum(a => a.UnlockAmount);
             foreach (var small in moved.Select(a => a.SmartContractUID).Distinct(StringComparer.Ordinal).Where(v => Share(v) < minOf(v)).ToList())
@@ -579,23 +583,42 @@ namespace VerifiedXCore.Bitcoin.Services
                 var take = need;
                 foreach (var (donor, spare) in donors)
                 {
-                    var fromDonor = Math.Min(take, spare);
-                    var left = fromDonor;
-                    foreach (var a in moved.Where(a => a.SmartContractUID == donor).Reverse())
-                    {
-                        var part = Math.Min(left, a.UnlockAmount);
-                        a.UnlockAmount -= part;
-                        left -= part;
-                        if (left == 0M) break;
-                    }
+                    var fromDonor = 0M;
+                    // Under the lock minimum a donor lock keeps it, as the walk cuts a draw. The locks that can give without
+                    // going under it give first; then a move that would leave a lock less takes more, down to leaving it
+                    // exactly the minimum (or the lock untouched when it holds no more than that), within what the donor
+                    // vault can spare; otherwise that lock gives nothing.
+                    for (var pass = 0; pass < (keepLockMinimum ? 2 : 1); pass++)
+                        foreach (var a in moved.Where(a => a.SmartContractUID == donor).Reverse())
+                        {
+                            var want = Math.Min(take, spare) - fromDonor;
+                            if (want <= 0M) break;
+                            var part = Math.Min(want, a.UnlockAmount);
+                            if (keepLockMinimum && part > 0M && part < a.UnlockAmount && byId.TryGetValue(a.LockId, out var donorLock)
+                                && Attestation.BtcVaultLedger.LockRemainderRefusal(donorLock, a.UnlockAmount - part) != null)
+                            {
+                                var larger = a.UnlockAmount - Math.Max(0M, remaining[a.LockId] - Attestation.BtcVaultLedger.MinPositionBtc);
+                                part = pass == 1 && larger <= spare - fromDonor ? larger : 0M;
+                            }
+                            a.UnlockAmount -= part;
+                            fromDonor += part;
+                        }
                     take -= fromDonor;
-                    if (take == 0M) break;
+                    if (take <= 0M) break;
                 }
+                if (take > 0M) return null;
                 moved.RemoveAll(a => a.UnlockAmount <= 0M);
-                var give = need;
+                // What was taken, the shortfall and any more a donor lock gave to keep the minimum, goes to the short vault.
+                var give = need - take;
+                // A short vault's lock is topped up to leave it nothing or at least the minimum too; the rest comes from its next lock.
+                decimal Placed(string lockId, decimal drawn, decimal part) =>
+                    keepLockMinimum && part > 0M && byId.TryGetValue(lockId, out var held)
+                    && Attestation.BtcVaultLedger.LockRemainderRefusal(held, drawn + part) != null
+                        ? Math.Max(0M, remaining[lockId] - Attestation.BtcVaultLedger.MinPositionBtc - drawn)
+                        : part;
                 foreach (var a in moved.Where(a => a.SmartContractUID == small))
                 {
-                    var part = Math.Min(give, (remaining.TryGetValue(a.LockId, out var r) ? r : a.UnlockAmount) - a.UnlockAmount);
+                    var part = Placed(a.LockId, a.UnlockAmount, Math.Min(give, (remaining.TryGetValue(a.LockId, out var r) ? r : a.UnlockAmount) - a.UnlockAmount));
                     a.UnlockAmount += part;
                     give -= part;
                     if (give == 0M) break;
@@ -603,7 +626,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var l in unplanned)
                 {
                     if (give == 0M) break;
-                    var part = Math.Min(give, remaining[l.LockId]);
+                    var part = Placed(l.LockId, 0M, Math.Min(give, remaining[l.LockId]));
+                    if (part <= 0M) continue;
                     moved.Add(new PoolUnlockAllocation { LockId = l.LockId, UnlockAmount = part, SmartContractUID = small });
                     give -= part;
                 }
