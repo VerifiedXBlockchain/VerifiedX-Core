@@ -393,7 +393,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // From Globals.VaultFeesBookedHeight, less the fees the vault's sweeps will pay (BtcWithdrawals.SweepFeesAhead): they
                 // fall on the owner's figure, so the owner cannot spend them first. Here, where every owner debit's check reads.
                 if ((feesFromHeight ?? currentHeight) >= Globals.VaultFeesBookedHeight)
-                    ledgerBalance -= Attestation.BtcWithdrawals.SweepFeesAhead(scState.SmartContractUID) / Attestation.BtcAttestBalance.SatsPerBtc;
+                    ledgerBalance -= Attestation.BtcWithdrawals.SweepFeesAhead(scState.SmartContractUID, null, feesFromHeight ?? currentHeight) / Attestation.BtcAttestBalance.SatsPerBtc;
             }
 
             return ledgerBalance;

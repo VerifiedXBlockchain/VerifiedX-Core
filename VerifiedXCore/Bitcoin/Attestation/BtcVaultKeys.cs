@@ -454,6 +454,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// are still held: unspent ones by their index, pinned ones by status.
         /// </summary>
         private static Dictionary<string, long> HeldByKey(string scUID, IReadOnlyCollection<VaultDepositScriptRow> keys, LiteDatabase? db,
+            Func<VaultCoinRow, bool>? counts = null) =>
+            HeldCoinsByKey(scUID, keys, db, counts).ToDictionary(k => k.Key, k => k.Value.Sum(), StringComparer.Ordinal);
+
+        /// <summary>The values of the vault's held coins (unspent or pinned) under each of the given keys, as <see cref="HeldByKey"/> reads them.</summary>
+        private static Dictionary<string, List<long>> HeldCoinsByKey(string scUID, IReadOnlyCollection<VaultDepositScriptRow> keys, LiteDatabase? db,
             Func<VaultCoinRow, bool>? counts = null)
         {
             var wanted = keys.Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal);
@@ -461,12 +466,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var held = coins.Find(c => c.FreeOf == scUID).Concat(coins.Find(c => c.SmartContractUID == scUID && c.Status == VaultCoinStatus.Pinned))
                 .Where(c => c.SmartContractUID == scUID && (c.Status == VaultCoinStatus.Unspent || c.Status == VaultCoinStatus.Pinned))
                 .GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First());
-            var byKey = new Dictionary<string, long>(StringComparer.Ordinal);
+            var byKey = new Dictionary<string, List<long>>(StringComparer.Ordinal);
             foreach (var coin in held)
             {
                 var script = BtcAttestStore.ScriptRowOfCoin(coin, db)?.ScriptHex;
                 if (script == null || !wanted.Contains(script) || (counts != null && !counts(coin))) continue;
-                byKey[script] = (byKey.TryGetValue(script, out var sum) ? sum : 0) + coin.ValueSats;
+                if (!byKey.TryGetValue(script, out var values)) byKey[script] = values = new List<long>();
+                values.Add(coin.ValueSats);
             }
             return byKey;
         }
@@ -786,8 +792,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Func<VaultCoinRow, bool>? counts = height >= Globals.CoinBacksHeight
                 ? c => !c.BacksNothing && BtcCanonicalWithdrawal.WorthItsInput(c.ValueSats, BtcWithdrawals.SweepFeeRate)
                 : null;
-            if (string.IsNullOrEmpty(scUID) || StrandedSats(scUID, counts, db) <= 0) return null;
-            var stranded = BtcAttestStore.ScriptRowsForVault(scUID, db).First(r => r.StrandedSinceVfxHeight > 0);
+            if (string.IsNullOrEmpty(scUID)) return null;
+            VaultDepositScriptRow? stranded;
+            if (height >= Globals.SweepAndStepAgreeHeight)
+            {
+                // From the height only coins a sweep could move (BtcCanonicalWithdrawal.MovableSweeps at the sweep rate) count:
+                // a coin no sweep can ever take, such as one of 576 to 2,085 sats left alone under the key, is no Bitcoin the
+                // vault could have signed out, and it would stop the vault's locks for good.
+                var keys = BtcAttestStore.ScriptRowsForVault(scUID, db).Where(r => r.StrandedSinceVfxHeight > 0).ToList();
+                if (keys.Count == 0) return null;
+                var held = HeldCoinsByKey(scUID, keys, db, counts);
+                stranded = keys.FirstOrDefault(k => held.TryGetValue(k.ScriptHex, out var values)
+                    && BtcCanonicalWithdrawal.MovableSweeps(values, BtcWithdrawals.SweepFeeRate).Any());
+                if (stranded == null) return null;
+            }
+            else
+            {
+                if (StrandedSats(scUID, counts, db) <= 0) return null;
+                stranded = BtcAttestStore.ScriptRowsForVault(scUID, db).First(r => r.StrandedSinceVfxHeight > 0);
+            }
             return $"Vault {scUID} holds Bitcoin under its retired key (generation {stranded.Generation}) that too few of the key's holders are left to sign out, since block {stranded.StrandedSinceVfxHeight}; it takes no bridge lock while it does.";
         }
 

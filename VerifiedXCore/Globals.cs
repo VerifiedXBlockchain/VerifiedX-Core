@@ -1688,6 +1688,17 @@ namespace VerifiedXCore
         public static long BtcOwnNodeRequiredHeight = long.MaxValue;
         public const long BtcOwnNodeRequiredTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height two vault rules agree with the rules that judge what they produce. A stranded retired key's coins
+        /// stop the vault's bridge locks, and are counted for the sweep fees kept back from its owner, only when a sweep could
+        /// move them (BtcCanonicalWithdrawal.MovableSweeps): below it a coin of 576 to 2,085 sats left alone under a key, which
+        /// no sweep can take, stopped the vault's locks for good. And a re-key after the 80% step must give the vault a key with
+        /// more room than its current one (FrostDkgAttestation.SteppedKeyImproves): below it a stepped key could be due again
+        /// at once, and the vault re-keyed and swept every three days.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SweepAndStepAgreeHeight = long.MaxValue;
+        public const long SweepAndStepAgreeTestnetHeight = long.MaxValue;
+        /// <summary>
         /// How long a stalled report must have stood on an unmoved attested state before a change point counts an attestation
         /// outage (two signer epochs): time for every honest seat's heartbeat to carry its endorsement.
         /// </summary>

@@ -259,6 +259,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether a coin of <paramref name="sats"/> is worth more than the fee its input adds (57.5 vB) at <paramref name="feeRate"/>.</summary>
         public static bool WorthItsInput(long sats, long feeRate) => sats * 2 > 115L * feeRate;
 
+        /// <summary>
+        /// The sweeps that could move coins of these values under one key at <paramref name="feeRate"/>, as
+        /// <see cref="BuildSweep"/> chooses them: the coins worth their input, largest first, up to <see cref="MaxInputs"/> a
+        /// transaction, each transaction only if what it moves pays its fee and leaves an output. A coin under 2,086 sats
+        /// alone at 10 sat/vB is in none. Once one transaction cannot pay, none of the smaller coins after it can.
+        /// </summary>
+        public static IEnumerable<(int Inputs, long Sats)> MovableSweeps(IEnumerable<long> values, long feeRate)
+        {
+            var worth = values.Where(v => WorthItsInput(v, feeRate)).OrderByDescending(v => v).ToList();
+            for (var i = 0; i < worth.Count; i += MaxInputs)
+            {
+                var chunk = worth.Skip(i).Take(MaxInputs).ToList();
+                var sats = chunk.Sum();
+                if (VSize(chunk.Count) * feeRate > sats - DustSats) yield break;
+                yield return (chunk.Count, sats);
+            }
+        }
+
         public static BtcCanonicalTx? BuildSweep(VaultDepositScriptRow from, VaultDepositScriptRow to, long feeRate, long vfxHeight,
             out List<string> takenFrom, out string? reason, LiteDatabase? db = null)
         {
