@@ -155,5 +155,43 @@ namespace VerifiedXCore.Utilities
                 writer.WriteEndArray();
             }
         }
+
+        /// <summary>
+        /// The most membership records a block read from a hub message may carry: the bound its model names for the list
+        /// (<see cref="ListSize.Committee"/>). No block that passes validation carries more: MembershipChain.RunRefusal
+        /// refuses a run longer than MembershipChain.MaxActivationRunRecords on the block that starts the chain and
+        /// MembershipChain.MaxRunRecords on any other, and both are within this.
+        /// </summary>
+        public static int MaxMembershipRunRecords => BoundedJson.ItemsFor(ListSize.Committee);
+
+        /// <summary>
+        /// Reads a block's membership run from a hub message, up to <see cref="MaxMembershipRunRecords"/> entries, and
+        /// writes it as the list is written without it.
+        /// </summary>
+        public sealed class BlockMembershipRun : System.Text.Json.Serialization.JsonConverter<List<CasterMembershipRecord>>
+        {
+            public override List<CasterMembershipRecord>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            {
+                if (reader.TokenType != JsonTokenType.StartArray)
+                    throw new JsonException("A block's membership run is a list.");
+                var max = MaxMembershipRunRecords;
+                var run = new List<CasterMembershipRecord>();
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                {
+                    if (run.Count >= max)
+                        throw new JsonException($"A block carries at most {max} membership records.");
+                    run.Add(JsonSerializer.Deserialize<CasterMembershipRecord>(ref reader, options)!);
+                }
+                return run;
+            }
+
+            public override void Write(Utf8JsonWriter writer, List<CasterMembershipRecord> value, JsonSerializerOptions options)
+            {
+                writer.WriteStartArray();
+                foreach (var record in value)
+                    JsonSerializer.Serialize(writer, record, options);
+                writer.WriteEndArray();
+            }
+        }
     }
 }

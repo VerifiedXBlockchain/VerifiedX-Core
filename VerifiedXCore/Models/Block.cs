@@ -49,6 +49,7 @@ namespace VerifiedXCore.Models
 		/// null, so every other block serializes as it always did.
 		/// </summary>
 		[Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+		[System.Text.Json.Serialization.JsonConverter(typeof(VerifiedXCore.Utilities.PeerReplyLimits.BlockMembershipRun))]
 		[VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.Committee)]
 		public List<CasterMembershipRecord>? MembershipRun { get; set; }
 

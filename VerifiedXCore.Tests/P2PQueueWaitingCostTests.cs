@@ -305,6 +305,81 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, peer.BufferCost);
         }
 
+        /// <summary>A block whose membership run is <paramref name="records"/>, as a peer may send it.</summary>
+        private static Block BlockWithRun(List<CasterMembershipRecord>? records) => new()
+        {
+            Height = 10, Hash = new string('h', 64), PrevHash = new string('p', 64), Validator = new string('x', 34),
+            ChainRefId = "ref", Transactions = new List<Transaction>(), MembershipRun = records,
+        };
+
+        private static List<CasterMembershipRecord> EmptyEntries(int count) => Enumerable.Repeat<CasterMembershipRecord>(null!, count).ToList();
+
+        /// <summary>A membership record as a committee signs it: three casters, two signatures.</summary>
+        private static CasterMembershipRecord SignedRecord(long seq) => new()
+        {
+            RecordSeq = seq, EffectiveFromHeight = 100 + seq, PrevRecordHash = new string('p', 64), RecordHash = new string('r', 64),
+            ChangeType = "Promotion", ChangedAddress = new string('c', 34), EpochHash = new string('e', 64),
+            Casters = Enumerable.Range(0, 3).Select(_ => new CasterInfo { Address = new string('a', 34), PeerIP = "10.0.0.1", PublicKey = new string('k', 130) }).ToList(),
+            Signatures = Enumerable.Range(0, 2).Select(_ => new RecordSignature { SignerAddress = new string('s', 34), Signature = new string('g', 190) }).ToList(),
+        };
+
+        [Fact]
+        public void MembershipRun_EveryEntryIsCharged_AnEmptyOneToo()
+        {
+            var none = BlockStaging.QueueCost(BlockWithRun(null));
+
+            Assert.Equal(none, BlockStaging.QueueCost(BlockWithRun(new List<CasterMembershipRecord>())));
+            Assert.Equal(none + BlockStaging.HeldObjectBytes, BlockStaging.QueueCost(BlockWithRun(EmptyEntries(1))));
+            Assert.Equal(none + 100_000L * BlockStaging.HeldObjectBytes, BlockStaging.QueueCost(BlockWithRun(EmptyEntries(100_000))));
+        }
+
+        [Fact]
+        public void MembershipRun_OfSignedRecords_IsChargedAsBefore()
+        {
+            static long Text(int chars) => 32 + 2L * chars;
+            // One record: the object, its five texts, three casters and two signatures, each an object with its texts.
+            var oneRecord = BlockStaging.HeldObjectBytes + Text(64) + Text(64) + Text("Promotion".Length) + Text(34) + Text(64)
+                + 3 * (BlockStaging.HeldObjectBytes + Text(34) + Text("10.0.0.1".Length) + Text(130))
+                + 2 * (BlockStaging.HeldObjectBytes + Text(34) + Text(190));
+            var none = BlockStaging.QueueCost(BlockWithRun(null));
+            var run = Enumerable.Range(1, MembershipChain.MaxActivationRunRecords).Select(i => SignedRecord(i)).ToList();
+
+            Assert.Equal(none + oneRecord, BlockStaging.QueueCost(BlockWithRun(run.Take(1).ToList())));
+            Assert.Equal(none + run.Count * oneRecord, BlockStaging.QueueCost(BlockWithRun(run)));
+        }
+
+        [Fact]
+        public async Task BlocksWithRunsOfEmptyEntries_AreAdmittedUpToThePeerBudget_AndTheNextIsRefused()
+        {
+            const string ip = "10.53.0.1";
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Each block's run of empty entries is charged a little over a third of the peer's budget.
+            var block = BlockWithRun(EmptyEntries(Globals.MaxPeerRequestBytesPerIP / 3 / BlockStaging.HeldObjectBytes + 1));
+            var cost = BlockStaging.QueueCost(block);
+            Assert.InRange(cost, Globals.MaxPeerRequestBytesPerIP / 3 + 1, Globals.MaxPeerRequestBytesPerIP / 2);
+
+            var admitted = new List<Task<bool>>();
+            for (var i = 0; i < 2; i++)
+            {
+                admitted.Add(Send(ip, cost, SignalRMessageType.Block, gate.Task));
+                Interlocked.Exchange(ref Globals.MessageLocks[ip].DelayLevel, 0); // the pace is not what is measured here
+            }
+            var peer = Globals.MessageLocks[ip];
+            Assert.DoesNotContain(admitted, t => t.IsFaulted);
+            Assert.Equal(2 * cost, peer.BufferCost);
+
+            await Assert.ThrowsAsync<HubException>(() => Send(ip, cost, SignalRMessageType.Block, gate.Task));
+            Assert.Equal(2 * cost, peer.BufferCost);
+            Assert.Equal(2L * cost, Globals.PeerRequestBytes);
+
+            Interlocked.Exchange(ref peer.DelayLevel, 0);
+            gate.SetResult(true);
+            foreach (var request in admitted)
+                Assert.True(await request);
+            Assert.Equal(0, peer.BufferCost);
+            Assert.Equal(0L, Globals.PeerRequestBytes);
+        }
+
         /// <summary>Twenty IPs, each with one request of its whole budget under way on the peer hubs.</summary>
         private static List<Task<bool>> TwentyPeersAtTheirFullBudget(Task<bool> work) => Enumerable.Range(1, 20)
             .Select(p => Send($"10.50.0.{p}", Globals.MaxPeerRequestBytesPerIP, SignalRMessageType.Block, work)).ToList();

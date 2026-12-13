@@ -42,6 +42,7 @@ namespace VerifiedXCore.Tests
             _host.Start();
             _url = _host.ServerFeatures.Get<IServerAddressesFeature>()!.Addresses.First() + "/blockchain";
             PeerHub.BlocksTaken = 0;
+            PeerHub.LastRun = null;
             PeerHub.Answers.Clear();
         }
 
@@ -68,7 +69,10 @@ namespace VerifiedXCore.Tests
                 ? System.Text.Json.JsonDocument.Parse(text).RootElement
                 : BlockOf(height + 1, (int)height);
 
-            public bool TakeBlock(Block block) { BlocksTaken++; return block.Transactions.Count > 0; }
+            public bool TakeBlock(Block block) { BlocksTaken++; LastRun = block.MembershipRun; return block.Transactions.Count > 0; }
+
+            /// <summary>The membership run of the block <see cref="TakeBlock"/> last took.</summary>
+            public static List<CasterMembershipRecord>? LastRun;
         }
 
         private static Block BlockOf(long height, int transactions) => new()
@@ -234,6 +238,90 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(1, PeerHub.BlocksTaken);
             Assert.Equal(HubConnectionState.Connected, connection.State);
+        }
+
+        /// <summary>A membership record as a committee signs it.</summary>
+        private static CasterMembershipRecord SignedRecord(long seq) => new()
+        {
+            RecordSeq = seq, EffectiveFromHeight = 100 + seq, PrevRecordHash = new string('p', 64), RecordHash = new string('r', 64),
+            ChangeType = "Promotion", ChangedAddress = new string('c', 34), EpochHash = new string('e', 64),
+            Casters = Enumerable.Range(0, 3).Select(i => new CasterInfo { Address = "xCaster" + i, PeerIP = "10.0.0." + i, PublicKey = new string('k', 130) }).ToList(),
+            Signatures = Enumerable.Range(0, 2).Select(i => new RecordSignature { SignerAddress = "xCaster" + i, Signature = new string('g', 190) }).ToList(),
+        };
+
+        private static List<CasterMembershipRecord> SignedRun(int records) => Enumerable.Range(1, records).Select(i => SignedRecord(i)).ToList();
+
+        [Fact]
+        public void TheMembershipRunBound_LeavesRoomForEveryRunABlockMayCarry()
+        {
+            // Validation refuses a longer run on any block (MembershipChain.RunRefusal), so no block that passes it is cut off.
+            Assert.True(Services.MembershipChain.MaxActivationRunRecords <= PeerReplyLimits.MaxMembershipRunRecords);
+            Assert.True(Services.MembershipChain.MaxRunRecords <= PeerReplyLimits.MaxMembershipRunRecords);
+            // The same bound the block model names for the list, which the validator API holds it to.
+            Assert.Equal(BoundedJson.CommitteeItems, PeerReplyLimits.MaxMembershipRunRecords);
+        }
+
+        [Fact]
+        public async Task HubOfThisNode_TakesABlockCarryingAsLongARunAsABlockCarries()
+        {
+            await using var connection = await Connect();
+            var block = BlockOf(5, 1);
+            block.MembershipRun = SignedRun(Services.MembershipChain.MaxActivationRunRecords);
+
+            Assert.True(await connection.InvokeAsync<bool>("TakeBlock", block));
+
+            Assert.Equal(1, PeerHub.BlocksTaken);
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(block.MembershipRun), System.Text.Json.JsonSerializer.Serialize(PeerHub.LastRun));
+            Assert.Equal(HubConnectionState.Connected, connection.State);
+        }
+
+        [Fact]
+        public async Task HubOfThisNode_RefusesABlockCarryingALongerRunThanABlockCarries_BeforeItsMethodRuns()
+        {
+            await using var connection = await Connect();
+            var block = BlockOf(5, 1);
+            block.MembershipRun = SignedRun(PeerReplyLimits.MaxMembershipRunRecords + 1);
+
+            await Assert.ThrowsAnyAsync<Exception>(() => connection.InvokeAsync<bool>("TakeBlock", block));
+            // Empty entries, a few bytes each and far fewer than a message may hold, are refused the same way.
+            var empties = "{\"height\":5,\"hash\":\"h\",\"transactions\":[{}],\"membershipRun\":["
+                + string.Join(",", Enumerable.Repeat("null", 100_000)) + "]}";
+            Assert.True(empties.Length < 1_179_648, "the message fits the smallest hub's own limit");
+            await Assert.ThrowsAnyAsync<Exception>(() => connection.InvokeAsync<bool>("TakeBlock", Written(empties)));
+
+            Assert.Equal(0, PeerHub.BlocksTaken);
+            // The block it may carry is still taken on the same connection.
+            block.MembershipRun = SignedRun(PeerReplyLimits.MaxMembershipRunRecords);
+            Assert.True(await connection.InvokeAsync<bool>("TakeBlock", block));
+            Assert.Equal(1, PeerHub.BlocksTaken);
+        }
+
+        [Fact]
+        public async Task BlockRequest_AnsweredWithALongerRunThanABlockCarries_GivesNoBlock()
+        {
+            await using var connection = await Connect();
+            PeerHub.Answers[70] = BlockText(71, PeerReplyLimits.MaxMembershipRunRecords + 1, "membershipRun");
+            PeerHub.Answers[80] = BlockText(81, PeerReplyLimits.MaxMembershipRunRecords, "membershipRun");
+
+            var block = await P2PClient.GetBlock(81, new NodeInfo { Connection = connection, NodeIP = "127.0.0.1" });
+            Assert.Equal(PeerReplyLimits.MaxMembershipRunRecords, block?.MembershipRun?.Count);
+
+            Assert.Null(await P2PClient.GetBlock(71, new NodeInfo { Connection = connection, NodeIP = "127.0.0.1" }));
+        }
+
+        [Fact]
+        public void MembershipRunOnTheWire_ReadsAndWritesAsBefore()
+        {
+            var block = BlockOf(7, 1);
+            block.MembershipRun = SignedRun(2);
+
+            var wire = System.Text.Json.JsonSerializer.Serialize(block);
+            var back = System.Text.Json.JsonSerializer.Deserialize<Block>(wire)!;
+
+            Assert.Contains("\"MembershipRun\":" + System.Text.Json.JsonSerializer.Serialize(block.MembershipRun), wire);
+            Assert.Equal(wire, System.Text.Json.JsonSerializer.Serialize(back));
+            Assert.Null(System.Text.Json.JsonSerializer.Deserialize<Block>("{\"Height\":1,\"MembershipRun\":null}")!.MembershipRun);
+            Assert.Equal(2, System.Text.Json.JsonSerializer.Deserialize<Block>("{\"Height\":1,\"MembershipRun\":[null,{}]}")!.MembershipRun!.Count);
         }
 
         [Fact]
