@@ -107,3 +107,8 @@ The point of this paper is to outline the config file setup and features it has.
 	+ a.	Type List<string>
 	+ b.	Ex: AllowedExtensionsTypes=pdf,doc,xls
 	+ c.	This will remove extension types to the already defined list and will allow any NFT assets with these known extension types to be downloaded
+
+22.	BtcNodeRpc (default is empty)
+	+ a.	Type string (an http or https URL)
+	+ b.	Ex: BtcNodeRpc=http://rpcuser:rpcpassword@127.0.0.1:8332
+	+ c.	Validators only. The JSON-RPC address of your own Bitcoin Core node (a pruned node is enough). Before signing a Bitcoin report, the validator checks that each block it reports is on this node's main chain, so a block Bitcoin refuses is never reported. When empty, the public block explorers are asked instead. When no node or explorer answers, the validator signs no reports until one does.

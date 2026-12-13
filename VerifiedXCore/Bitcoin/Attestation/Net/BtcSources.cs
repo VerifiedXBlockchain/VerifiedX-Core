@@ -316,9 +316,10 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
 
     /// <summary>
     /// A block explorer speaking the Esplora API (mempool.space, blockstream.info), used only when no peer delivers.
-    /// What it returns is checked like anything a peer returns.
+    /// What it returns is checked like anything a peer returns. An explorer runs a validating Bitcoin node, so it is also
+    /// asked which block is on its main chain at a height (<see cref="IBtcValidatingSource"/>).
     /// </summary>
-    public sealed class BtcEsploraSource : IBtcSource
+    public sealed class BtcEsploraSource : IBtcSource, IBtcValidatingSource
     {
         private static readonly HttpClient Http = new(VerifiedXCore.Utilities.NodeHttp.NewOutsideServiceHandler()) { Timeout = TimeSpan.FromSeconds(45) };
         private readonly string _baseUrl;
@@ -369,6 +370,22 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                     return headers;
                 }
                 return null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>Its tip (GET /blocks/tip/height) and its main chain's block at <paramref name="height"/> (GET /block-height/{height}).</summary>
+        public async Task<BtcMainChainAnswer?> MainChainAtAsync(long height, CancellationToken ct)
+        {
+            try
+            {
+                using var tipAnswer = await Http.GetAsync($"{_baseUrl}/blocks/tip/height", HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!tipAnswer.IsSuccessStatusCode || !long.TryParse((await BtcValidatingSources.ReadSmallAsync(tipAnswer, ct))?.Trim(), out var tip)) return null;
+                if (height > tip) return new BtcMainChainAnswer(tip, null);
+                using var atHeight = await Http.GetAsync($"{_baseUrl}/block-height/{height}", HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!atHeight.IsSuccessStatusCode) return null;
+                var hash = (await BtcValidatingSources.ReadSmallAsync(atHeight, ct))?.Trim().ToLowerInvariant();
+                return BtcValidatingSources.IsHash(hash) ? new BtcMainChainAnswer(tip, hash) : null;
             }
             catch { return null; }
         }
