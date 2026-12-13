@@ -616,22 +616,47 @@ namespace VerifiedXCore.Bitcoin.Services
                     && Attestation.BtcVaultLedger.LockRemainderRefusal(held, drawn + part) != null
                         ? Math.Max(0M, remaining[lockId] - Attestation.BtcVaultLedger.MinPositionBtc - drawn)
                         : part;
-                foreach (var a in moved.Where(a => a.SmartContractUID == small))
+                var takers = moved.Where(a => a.SmartContractUID == small).Select(a => a.LockId).Concat(unplanned.Select(l => l.LockId)).ToList();
+                decimal Drawn(string lockId) => moved.Where(a => a.LockId == lockId).Sum(a => a.UnlockAmount);
+                var adds = new List<(string LockId, decimal Part)>();
+                var left = give;
+                foreach (var lockId in takers)
                 {
-                    var part = Placed(a.LockId, a.UnlockAmount, Math.Min(give, (remaining.TryGetValue(a.LockId, out var r) ? r : a.UnlockAmount) - a.UnlockAmount));
-                    a.UnlockAmount += part;
-                    give -= part;
-                    if (give == 0M) break;
-                }
-                foreach (var l in unplanned)
-                {
-                    if (give == 0M) break;
-                    var part = Placed(l.LockId, 0M, Math.Min(give, remaining[l.LockId]));
+                    if (left == 0M) break;
+                    var drawn = Drawn(lockId);
+                    var part = Placed(lockId, drawn, Math.Min(left, (remaining.TryGetValue(lockId, out var r) ? r : drawn) - drawn));
                     if (part <= 0M) continue;
-                    moved.Add(new PoolUnlockAllocation { LockId = l.LockId, UnlockAmount = part, SmartContractUID = small });
-                    give -= part;
+                    adds.Add((lockId, part));
+                    left -= part;
                 }
-                if (give != 0M) return null;
+                // Lock by lock in order can miss a split that takes one of the short vault's locks whole (it holds 20,000
+                // and 10,000 with 5,000 drawn, and takes 10,000 more: the second whole, not 5,000 of each): what each of its
+                // locks holds after the plan's draws is then searched exactly, as a walk that comes up short is.
+                if (left != 0M && keepLockMinimum)
+                {
+                    var after = takers.Where(byId.ContainsKey).Select(lockId =>
+                    {
+                        var l = byId[lockId];
+                        var drawn = Drawn(lockId);
+                        return new VBTCBridgeLockState
+                        {
+                            LockId = l.LockId, SmartContractUID = l.SmartContractUID, OwnerAddress = l.OwnerAddress, Amount = l.Amount, AmountSats = l.AmountSats,
+                            UnlockedAmount = l.UnlockedAmount + drawn, UnlockedAmountSats = l.UnlockedAmountSats + (long)Math.Round(drawn * 100_000_000M, 0, MidpointRounding.ToZero),
+                            LockTimestamp = l.LockTimestamp, LockBlockHeight = l.LockBlockHeight, IsUnlocked = l.IsUnlocked, IsBlacklisted = l.IsBlacklisted,
+                        };
+                    }).ToList();
+                    if (KeepingLockMinimum(give, after, null, passOverDust: false, vault => Attestation.BtcAttestBalance.IsAttestedVault(vault)) is { } spread)
+                    {
+                        adds = spread.Select(s => (s.LockId, s.UnlockAmount)).ToList();
+                        left = 0M;
+                    }
+                }
+                if (left != 0M) return null;
+                foreach (var (lockId, part) in adds)
+                {
+                    if (moved.FirstOrDefault(a => a.LockId == lockId && a.SmartContractUID == small) is { } topped) topped.UnlockAmount += part;
+                    else moved.Add(new PoolUnlockAllocation { LockId = lockId, UnlockAmount = part, SmartContractUID = small });
+                }
             }
             // A move that leaves a lock on a watched vault less than its smallest position is not a plan consensus takes.
             if (keepLockMinimum && LeavesLockRemainder(moved, pool)) return null;

@@ -292,6 +292,63 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Vault A with a lock of 60,000 sats, vault B with locks of 20,000 and 10,000, and an unlock of 65,000 to a fresh
+        /// address. In queue order A, B 20,000, B 10,000 the plan took A whole and 5,000 of B's first lock; A's lock gives
+        /// 10,000 back to keep the minimum, and B, lock by lock, could top its first lock up only 5,000 more (to keep the
+        /// minimum) and draw nothing of its second without leaving it 5,000, so no plan was made. B's second lock is taken
+        /// whole instead. Planned in every queue order of the three locks, and each plan is one a block takes.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AShortVaultTakesWhatItIsGivenOnAnyOfItsLocks_InEveryQueueOrder()
+        {
+            var priorBinding = Globals.BridgeBurnBindingHeight;
+            var positions = Globals.VaultMinimumPositionHeight;
+            var gate = Globals.VaultRemainderMinimumHeight;
+            try
+            {
+                Globals.VaultMinimumPositionHeight = H1;
+                await Start();
+                SeatTheCommittee();
+                Globals.BridgeBurnBindingHeight = 1;
+                var a = await CreateVault(H1 + 1);
+                var b = await CreateVault(H1 + 2);
+                await Deposit(a.Script, 1_000_000);
+                await Deposit(b.Script, 1_000_000);
+                var a1 = await Lock(a.Uid, 0.0006M);
+                var b1 = await Lock(b.Uid, 0.0002M);
+                var b2 = await Lock(b.Uid, 0.0001M);
+                var fresh = NewKey();
+                Globals.VaultRemainderMinimumHeight = Tip + 1;
+                var names = new Dictionary<string, string> { [a1] = "A 60,000", [b1] = "B 20,000", [b2] = "B 10,000" };
+
+                var orders = new[]
+                {
+                    new[] { a1, b1, b2 }, new[] { b2, b1, a1 },   // the reported order and its reverse
+                    new[] { a1, b2, b1 }, new[] { b1, b2, a1 }, new[] { b1, a1, b2 }, new[] { b2, a1, b1 },
+                };
+                foreach (var order in orders)
+                {
+                    InQueueOrder(order);
+                    var described = string.Join(", ", order.Select(id => names[id]));
+                    var plan = BridgePoolUnlockService.ComputeUnlockAllocationPlan(0.00065M, Tip + 1, fresh.Address);
+                    Assert.True(plan != null, $"{described}: no unlock plan");
+                    Assert.Equal(65_000, Sats(plan!, a.Uid) + Sats(plan!, b.Uid));
+                    Assert.True(Sats(plan!, a.Uid) >= 10_000 && Sats(plan!, b.Uid) >= 10_000, described);
+                    Assert.Equal(plan!.Count, plan.Select(x => x.LockId).Distinct().Count());
+                    Assert.False(LeavesALockBelowTheMinimum(plan), described);
+                    var (ok, why) = await Verify(VotedPoolUnlock(fresh, plan.Select(x => (x.LockId, x.SmartContractUID, x.UnlockAmount)).ToArray()), Tip + 1);
+                    Assert.True(ok, $"{described}: {why}");
+                }
+            }
+            finally
+            {
+                Globals.VaultRemainderMinimumHeight = gate;
+                Globals.VaultMinimumPositionHeight = positions;
+                Globals.BridgeBurnBindingHeight = priorBinding;
+            }
+        }
+
+        /// <summary>
         /// Whether some draw on these locks pays <paramref name="amount"/> sats with every watched lock drawn whole or left at
         /// least the minimum: every lock untouched, whole or drawn in part (at least a satoshi; a watched lock at most what
         /// it holds above the minimum), tried exhaustively.
