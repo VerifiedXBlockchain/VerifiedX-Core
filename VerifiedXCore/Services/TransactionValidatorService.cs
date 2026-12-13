@@ -360,19 +360,42 @@ namespace VerifiedXCore.Services
                 LedgerIntegrityRules.SpellAsABlockCarriesIt(txRequest);
 
             // The rules below look up chain state once for each contract, vault or lock the data names. Before any of
-            // them: a private or attestation transaction is within its own cap, and every other transaction is signed by
-            // its sender and names no more entries than its kind allows. Each is a check the transaction must pass
-            // further down (or first of all in its own validator) to be accepted, so only the order of refusals changes.
+            // them: a private or attestation transaction is within its own cap, a shield is signed by its sender, an
+            // attestation transaction is accepted by its own validator, and every other transaction is signed by its sender
+            // and names no more entries than its kind allows. Each is a check the transaction must pass further down (or in
+            // its own validator) to be accepted, so only the order of refusals changes. The one new rule is the count of
+            // contracts an unshield or private transfer names, from Globals.PrivateTxContractsNamedHeight.
+            (bool, string)? attestationVerdict = null;
             if (PrivateTransactionTypes.IsPrivateTransaction(txRequest.TransactionType))
             {
                 if (txRequest.Data != null && txRequest.Data.Length > Globals.MaxPrivateTxDataSize)
                     return (false, $"Private transaction Data exceeds MaxPrivateTxDataSize ({Globals.MaxPrivateTxDataSize}).");
+                if (PrivateTransactionTypes.IsTransparentShield(txRequest.TransactionType))
+                {
+                    // A shield is signed by its sender over its private hash: the last two checks of its own validator,
+                    // which every shield it accepts passes, judged at the same height and read the same way.
+                    if (!PrivateTransactionValidatorService.VerifyPrivateHash(txRequest, dataReaderHeight))
+                        return (false, "This transactions hash is not equal to the private hash.");
+                    if (SignatureError(txRequest) is { } shieldSignatureError)
+                        return (false, shieldSignatureError);
+                }
+                // An unshield or private transfer is authorized only by its proof, checked last: from the height, the
+                // contracts its Data names are counted before any is looked up (a new rule, not a reordering).
+                else if (dataReaderHeight >= Globals.PrivateTxContractsNamedHeight
+                    && LedgerIntegrityRules.ReferencedContractUids(txRequest).Count > PrivateTransactionValidatorService.MaxContractsNamed)
+                    return (false, PrivateTransactionValidatorService.TooManyContractsNamedReason);
             }
             else if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(txRequest.TransactionType))
             {
                 // Measured as BtcAttestTxValidator.Verify measures it.
                 if (!VerifyTXSize(blockHeight == null ? AsCarriedInABlock(txRequest) : txRequest, VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.MaxReportTxBytes))
                     return (false, $"This transaction is too large. Max size allowed is {VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.MaxReportTxBytes / 1024} kb.");
+                // Its own validator, with the same arguments as below where its verdict is returned: it reads chain state and
+                // the mempool and writes nothing, and every attestation transaction accepted is accepted by it, so judging it
+                // here, before the contracts the data names are looked up, changes only which refusal comes first.
+                attestationVerdict = await VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Verify(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), blockDownloads, admission: blockHeight == null, blockTimestamp: blockTimestamp);
+                if (!attestationVerdict.Value.Item1)
+                    return attestationVerdict.Value;
             }
             else
             {
@@ -461,8 +484,9 @@ namespace VerifiedXCore.Services
 
             // Bitcoin attestation: sender-less transactions with their own rules, judged from chain state alone. Block
             // validation passes the block's height; admission the height the transaction would be mined at.
+            // Judged by its validator before the rules above (attestationVerdict).
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(txRequest.TransactionType))
-                return await VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Verify(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), blockDownloads, admission: blockHeight == null, blockTimestamp: blockTimestamp);
+                return attestationVerdict!.Value;
 
             // From the enforcement height: vaults created before the recording height are frozen, and the transactions
             // only the earlier way of working needs are refused for every vault.

@@ -69,16 +69,26 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A vBTC shield while vBTC privacy is disabled is refused for that right AFTER the freeze rule: proves a
         /// transaction got past (or was stopped by) the freeze without touching any database. A private transaction
-        /// carries no sender's signature for VerifyTX to judge before the freeze.
+        /// is signed by its sender over its hash at <paramref name="judgedAt"/> (the block's height; admission: tip + 1), which
+        /// VerifyTX judges before the freeze: from the frozen address this test holds the key of, or from another sender.
         /// </summary>
-        private static Transaction DbFreeProbe(string from) => new Transaction
+        private Transaction DbFreeProbe(bool fromFrozen, long judgedAt)
         {
-            TransactionType = TransactionType.VBTC_V2_SHIELD,
-            FromAddress = from,
-            ToAddress = "Shielded_Pool",
-            Hash = Guid.NewGuid().ToString("N"),
-            Data = new string('A', 16),
-        };
+            var key = fromFrozen ? _frozenKey : new PrivateKey("secp256k1");
+            var pub = fromFrozen ? _frozenPub : "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            var tx = new Transaction
+            {
+                TransactionType = TransactionType.VBTC_V2_SHIELD,
+                FromAddress = fromFrozen ? _frozenWithKey : AccountData.GetHumanAddress(pub),
+                ToAddress = "Shielded_Pool",
+                Amount = 0.0M,
+                Fee = 0.0M,
+                Data = new string('A', 16),
+            };
+            tx.BuildPrivate(judgedAt);
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
+            return tx;
+        }
 
         [Fact]
         public void TheMainnetAddressIsListed()
@@ -103,7 +113,7 @@ namespace VerifiedXCore.Tests
         public async Task FrozenSender_IsNotRefusedByTheFreeze_BelowGate()
         {
             Globals.LastBlock = new Block { Height = Gate - 2 }; // next block = Gate - 1
-            var (ok, msg) = await TransactionValidatorService.VerifyTX(DbFreeProbe(Frozen));
+            var (ok, msg) = await TransactionValidatorService.VerifyTX(DbFreeProbe(fromFrozen: true, Gate - 1));
             Assert.False(ok);
             Assert.DoesNotContain("frozen", msg);
             Assert.Equal(PastTheFreeze, msg); // got past the freeze
@@ -113,12 +123,12 @@ namespace VerifiedXCore.Tests
         public async Task BlockPath_JudgesAtTheBlocksHeight()
         {
             Globals.LastBlock = new Block { Height = Gate + 5000 };
-            var (_, historical) = await TransactionValidatorService.VerifyTX(DbFreeProbe(Frozen), blockDownloads: true, blockVerify: true, blockHeight: Gate - 1);
+            var (_, historical) = await TransactionValidatorService.VerifyTX(DbFreeProbe(fromFrozen: true, Gate - 1), blockDownloads: true, blockVerify: true, blockHeight: Gate - 1);
             Assert.DoesNotContain("frozen", historical);
             Assert.Equal(PastTheFreeze, historical); // got past the freeze
 
             Globals.LastBlock = new Block { Height = 10 };
-            var (ok, atGate) = await TransactionValidatorService.VerifyTX(DbFreeProbe(Frozen), blockVerify: true, blockHeight: Gate);
+            var (ok, atGate) = await TransactionValidatorService.VerifyTX(DbFreeProbe(fromFrozen: true, Gate), blockVerify: true, blockHeight: Gate);
             Assert.False(ok);
             Assert.Contains("frozen", atGate);
         }
@@ -127,7 +137,7 @@ namespace VerifiedXCore.Tests
         public async Task OtherSenders_AreUnaffected()
         {
             Globals.LastBlock = new Block { Height = Gate + 1 };
-            var (_, msg) = await TransactionValidatorService.VerifyTX(DbFreeProbe("RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH"));
+            var (_, msg) = await TransactionValidatorService.VerifyTX(DbFreeProbe(fromFrozen: false, Gate + 2));
             Assert.DoesNotContain("frozen", msg);
             Assert.Equal(PastTheFreeze, msg); // got past the freeze
         }

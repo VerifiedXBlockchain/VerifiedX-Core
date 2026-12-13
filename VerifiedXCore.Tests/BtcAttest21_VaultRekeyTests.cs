@@ -288,7 +288,8 @@ namespace VerifiedXCore.Tests
             await Refused(RekeyTx(vault.Uid, BuildWithUid(asVault, vault.Uid, stillHere)), "the new key's UID is the vault's own");
             // And the vault is named exactly; an S3C vault's key is not the chain's to move.
             var s3c = await CreateS3CVault(Tip + 1);
-            await Refused(RekeyTx(vault.Uid.ToUpperInvariant(), ceremony.Proof), "does not match the stored contract");
+            // (by the re-key's own rule, judged before the exact-UID rule looks the contract up)
+            await Refused(RekeyTx(vault.Uid.ToUpperInvariant(), ceremony.Proof), "a re-key names the vault's UID exactly");
             await Refused(RekeyTx(s3c, ceremony.Proof), "is not due for replacement");
 
             var rekey = RekeyTx(vault.Uid, ceremony.Proof);

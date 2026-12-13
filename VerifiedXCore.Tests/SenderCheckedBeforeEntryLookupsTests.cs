@@ -323,8 +323,183 @@ namespace VerifiedXCore.Tests
                 return tx;
             }
 
-            await Refused(Attestation(100), InexactUid);
+            // Within the cap it is judged by its own validator, which does not take a report it cannot read, before the
+            // contract it names is looked up.
+            await RefusedWithoutHeaderReads(Attestation(100), "does not parse");
             await Refused(Attestation(BtcAttestRules.MaxReportTxBytes), $"Max size allowed is {BtcAttestRules.MaxReportTxBytes / 1024} kb");
+        }
+
+        // ── Transactions without a sender's signature: their own authority, before the contracts they name ─────────
+
+        /// <summary>The contract headers <paramref name="work"/> reads.</summary>
+        private static async Task<(T Result, int Reads)> CountingHeaderReads<T>(Func<Task<T>> work)
+        {
+            var reads = 0;
+            var prior = SmartContractStateTrei.HeaderReadForTests;
+            SmartContractStateTrei.HeaderReadForTests = _ => System.Threading.Interlocked.Increment(ref reads);
+            try { return (await work(), reads); }
+            finally { SmartContractStateTrei.HeaderReadForTests = prior; }
+        }
+
+        /// <summary>Refused for <paramref name="because"/> in a block and at admission, without one contract header read.</summary>
+        private static async Task RefusedWithoutHeaderReads(VfxTx tx, string because)
+        {
+            var ((inBlock, blockReason), blockReads) = await CountingHeaderReads(() => Verify(tx, Tip + 1));
+            Assert.False(inBlock, $"accepted in a block; expected: {because}");
+            Assert.Contains(because, blockReason);
+            Assert.Equal(0, blockReads);
+            var ((admitted, admissionReason), admissionReads) = await CountingHeaderReads(() => TransactionValidatorService.VerifyTX(tx));
+            Assert.False(admitted, $"admitted; expected: {because}");
+            Assert.Contains(because, admissionReason);
+            Assert.Equal(0, admissionReads);
+        }
+
+        /// <summary>Refused for <paramref name="because"/> in a block and at admission, after the contracts it names were read.</summary>
+        private static async Task RefusedAfterHeaderReads(VfxTx tx, string because)
+        {
+            var ((inBlock, blockReason), blockReads) = await CountingHeaderReads(() => Verify(tx, Tip + 1));
+            Assert.False(inBlock, $"accepted in a block; expected: {because}");
+            Assert.Contains(because, blockReason);
+            Assert.True(blockReads > 0);
+            var ((admitted, admissionReason), admissionReads) = await CountingHeaderReads(() => TransactionValidatorService.VerifyTX(tx));
+            Assert.False(admitted, $"admitted; expected: {because}");
+            Assert.Contains(because, admissionReason);
+            Assert.True(admissionReads > 0);
+        }
+
+        /// <summary>JSON naming <paramref name="first"/> and then <paramref name="others"/> distinct made-up contracts.</summary>
+        private static object Naming(string first, int others) => new
+        {
+            asset = "VFX",
+            Entries = new[] { new { SCUID = first } }.Concat(Enumerable.Range(0, others).Select(i => new { SCUID = $"{i:x}:1" })).ToArray(),
+        };
+
+        private static VfxTx Attestation(TransactionType type, object data)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = BtcAttestRules.SystemAddress, ToAddress = BtcAttestRules.SystemAddress, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                TransactionType = type, Data = JsonConvert.SerializeObject(data), Signature = BtcAttestRules.SignatureSentinel,
+            };
+            tx.Build();
+            return tx;
+        }
+
+        [Fact]
+        public async Task AnAttestationTransaction_IsJudgedByItsOwnValidator_BeforeAnyContractItNamesIsLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var misspelt = vault.Uid.ToUpperInvariant();
+
+            // Thousands of contracts in a report or a burn attestation nobody signed: refused by the transaction's own
+            // validator, and not one of them read.
+            var report = Attestation(TransactionType.VBTC_V2_BTC_REPORT, Naming(misspelt, 5_000));
+            Assert.True(LedgerIntegrityRules.ReferencedContractUids(report).Count > 5_000);
+            await RefusedWithoutHeaderReads(report, "Bitcoin report does not parse");
+            await RefusedWithoutHeaderReads(Attestation(TransactionType.VBTC_V2_BURN_ATTESTATION, Naming(misspelt, 5_000)), "Burn attestation");
+            foreach (var type in new[] { TransactionType.VBTC_V2_BTC_REORG, TransactionType.VBTC_V2_BTC_STALLED_REPORT, TransactionType.VBTC_V2_VAULT_REKEY,
+                         TransactionType.VBTC_V2_PAYMENT_BOOKED, TransactionType.FINALITY_VOTES })
+            {
+                var tx = Attestation(type, Naming(misspelt, 1_000));
+                var (ok, _) = await Verify(tx, Tip + 1);
+                Assert.False(ok);
+                Assert.Equal(0, (await CountingHeaderReads(() => Verify(tx, Tip + 1))).Reads);
+                Assert.Equal(0, (await CountingHeaderReads(() => TransactionValidatorService.VerifyTX(tx))).Reads);
+            }
+
+            // A report the validators signed is still accepted, in a block and at admission.
+            var bitcoinHeight = _btc.Mine(Pay(vault.Script, 100_000));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var meta = BtcAttestStore.GetMeta()!;
+            var headers = _btc.HeaderHexes(meta.TipHeight + 1, bitcoinHeight + BtcAttestRules.Depth);
+            var signed = Signed(Assert.Single(BtcBlockScanner.BuildForward(_btc.Block(bitcoinHeight), bitcoinHeight, headers, BtcAttestRules.EpochOf(Tip + 1))));
+            var (inBlock, blockReason) = await Verify(signed, Tip + 1);
+            Assert.True(inBlock, blockReason);
+            var (admitted, admissionReason) = await TransactionValidatorService.VerifyTX(signed);
+            Assert.True(admitted, admissionReason);
+        }
+
+        private static VfxTx Shield(V from, object data, V? signer = null)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = from.Address, ToAddress = VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                TransactionType = TransactionType.VFX_SHIELD, Data = JsonConvert.SerializeObject(data),
+            };
+            tx.BuildPrivate(Tip + 1);
+            var by = signer ?? from;
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Key, by.Pub);
+            return tx;
+        }
+
+        [Fact]
+        public async Task AShieldItsSenderDidNotSign_IsRefusedForItsSignature_BeforeAnyContractItNamesIsLookedUp()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var misspelt = vault.Uid.ToUpperInvariant();
+            var many = Naming(misspelt, 400);
+
+            var unsigned = Shield(Minter, many, signer: NewKey());
+            Assert.True(unsigned.Data!.Length <= Globals.MaxPrivateTxDataSize);
+            await RefusedWithoutHeaderReads(unsigned, NotSigned);
+
+            // Data changed after it was signed: the sender's signature, over another hash.
+            var changed = Shield(Minter, many);
+            changed.Data = changed.Data!.Replace("\"1:1\"", "\"1:2\"");
+            await RefusedWithoutHeaderReads(changed, "not equal to the private hash");
+
+            // Signed by its sender, the shield is judged by the rule that looks the contracts up.
+            await RefusedAfterHeaderReads(Shield(Minter, Naming(misspelt, 0)), InexactUid);
+        }
+
+        private static VfxTx PrivateTransfer(object data)
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress,
+                ToAddress = VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
+                TransactionType = TransactionType.VFX_PRIVATE_TRANSFER, Data = JsonConvert.SerializeObject(data),
+                Signature = VerifiedXCore.Privacy.PrivacyConstants.PlonkSignatureSentinel,
+            };
+            tx.BuildPrivate(Tip + 1);
+            return tx;
+        }
+
+        [Fact]
+        public async Task AProofAuthorizedPrivateTransaction_NamingMoreContractsThanItsCap_IsRefusedForTheCount_BeforeAnyIsLookedUp()
+        {
+            var prior = Globals.PrivateTxContractsNamedHeight;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                var misspelt = vault.Uid.ToUpperInvariant();
+                var max = VerifiedXCore.Privacy.PrivateTransactionValidatorService.MaxContractsNamed;
+                var tooMany = VerifiedXCore.Privacy.PrivateTransactionValidatorService.TooManyContractsNamedReason;
+                // The count is of every contract the exactness rule would look up: those the Data names and the pool it spends from.
+                // (whether the pool counts follows the supply rules' height).
+                var pool = LedgerIntegrityRules.ReferencedContractUids(PrivateTransfer(Naming(misspelt, 0))).Count - 1;
+                var atTheCap = PrivateTransfer(Naming(misspelt, max - 1 - pool));
+                Assert.Equal(max, LedgerIntegrityRules.ReferencedContractUids(atTheCap).Count);
+                var overTheCap = PrivateTransfer(Naming(misspelt, max - pool));
+                Assert.Equal(max + 1, LedgerIntegrityRules.ReferencedContractUids(overTheCap).Count);
+                var hundreds = PrivateTransfer(Naming(misspelt, 400));
+                Assert.True(hundreds.Data!.Length <= Globals.MaxPrivateTxDataSize);
+
+                // From the height: over the cap, refused for the count without one contract read; at the cap, judged as before.
+                Globals.PrivateTxContractsNamedHeight = Tip + 1;
+                await RefusedWithoutHeaderReads(overTheCap, tooMany);
+                await RefusedWithoutHeaderReads(hundreds, tooMany);
+                await RefusedAfterHeaderReads(atTheCap, InexactUid);
+
+                // Below it the count is not judged: each is refused, as before, after the contracts it names were read.
+                Globals.PrivateTxContractsNamedHeight = Tip + 2;
+                await RefusedAfterHeaderReads(overTheCap, InexactUid);
+                await RefusedAfterHeaderReads(hundreds, InexactUid);
+            }
+            finally { Globals.PrivateTxContractsNamedHeight = prior; }
         }
     }
 }
