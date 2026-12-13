@@ -124,7 +124,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal readonly record struct VaultShortfall(decimal? Owner, long BackingSats);
 
         /// <summary>The vault's <see cref="VaultShortfall"/> as it stands, for payments fixed or settled at <paramref name="vfxHeight"/>.</summary>
+        /// <remarks>Read once per vault in a retry pass (<see cref="RetryReadsOnce"/>).</remarks>
         internal static VaultShortfall ShortfallOf(string scUID, long vfxHeight, LiteDatabase? db = null)
+        {
+            if (KeptShortfall(scUID, vfxHeight, db) is { } kept) return kept;
+            var figure = ReadShortfall(scUID, vfxHeight, db);
+            KeepShortfall(scUID, vfxHeight, db, figure);
+            return figure;
+        }
+
+        private static VaultShortfall ReadShortfall(string scUID, long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight && BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return default;
             if (OwnerFigure(scUID) is not { } owner || owner >= 0M) return default;
