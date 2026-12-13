@@ -319,6 +319,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// state document for good, and a key could be about 29 KB: an owner selling the vault to itself about 575 times
         /// took the document past LiteDB's limit and froze every holder (fourth review, round 9). After the last sale it
         /// can still change hands by Transfer().
+        /// From Globals.NftSaleFieldBoundHeight the key's bound holds for every NFT's sale, and a sale start also names its
+        /// buyer as a valid address and carries a key that is not blank: a blank key is stored as no key, so the sale's
+        /// cancel kept its buyer string on the contract's document for good instead of retiring a short key.
         /// </summary>
         public static string? SaleRefusal(Transaction tx, long height = long.MaxValue)
         {
@@ -329,13 +332,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var function = data["Function"]?.Type == JTokenType.String ? (string)data["Function"]! : null;
                 if (function != "Sale_Start()" && function != "M_Sale_Start()" && function != "Sale_Complete()" && function != "M_Sale_Complete()" && function != "Sale_Cancel()") return null;
                 var uid = data["ContractUID"]?.Type == JTokenType.String ? (string)data["ContractUID"]! : null;
-                if (string.IsNullOrEmpty(uid) || !BtcAttestBalance.IsAttestedVault(uid)) return null;
+                var everySale = height >= Globals.NftSaleFieldBoundHeight;
+                var vault = !string.IsNullOrEmpty(uid) && BtcAttestBalance.IsAttestedVault(uid);
+                if (!vault && !everySale) return null;
+                var what = vault ? "vault" : "contract";
                 // Read as validation and apply read it (a number becomes its digits), so the bound is exact (round 10).
                 if (data["KeySign"] is JToken keyToken && keyToken.Type != JTokenType.Null && keyToken.Type != JTokenType.String)
-                    return $"A sale of vault {uid} carries its key as text.";
+                    return $"A sale of {what} {uid} carries its key as text.";
                 var key = data["KeySign"]?.Type == JTokenType.String ? (string)data["KeySign"]! : null;
                 if (key != null && key.Length > MaxSaleKeyLength)
-                    return $"A sale of vault {uid} carries a key of at most {MaxSaleKeyLength} characters.";
+                    return $"A sale of {what} {uid} carries a key of at most {MaxSaleKeyLength} characters.";
+                if (everySale && (function == "Sale_Start()" || function == "M_Sale_Start()"))
+                {
+                    if (string.IsNullOrWhiteSpace(key))
+                        return $"A sale of {what} {uid} starts with a purchase key that is not blank.";
+                    var buyer = data["NextOwner"]?.Type == JTokenType.String ? (string)data["NextOwner"]! : null;
+                    if (buyer == null || !VerifiedXCore.Utilities.AddressValidateUtility.ValidateRBXAddress(buyer))
+                        return $"A sale of {what} {uid} names its buyer as a valid address.";
+                }
+                if (!vault) return null;
                 if (function == "Sale_Start()" || function == "M_Sale_Start()")
                 {
                     var state = SmartContractStateTrei.GetSmartContractState(uid);
