@@ -1666,6 +1666,15 @@ namespace VerifiedXCore
         /// </summary>
         public static long SaleEntriesPaymentsOnlyHeight = long.MaxValue;
         public const long SaleEntriesPaymentsOnlyTestnetHeight = long.MaxValue;
+        /// From this height the outputs one Bitcoin transaction pays to a vault count as made by the vault only up to the value
+        /// of that vault's coins it spent, outputs in their order (BtcAttestApply.VaultMadeOutputs). An output past that is
+        /// Bitcoin from outside, judged as a deposit: its block's depth, and backing only under the vault's current key. Below
+        /// it every output of a transaction that spent one of the vault's coins was made by the vault, and backed in full when
+        /// those coins did: holders of a retired key could add their own Bitcoin to a vault output and have it all credited.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long VaultMadeWithinInputsHeight = long.MaxValue;
+        public const long VaultMadeWithinInputsTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
