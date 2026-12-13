@@ -20,7 +20,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// least <see cref="Globals.AttestationOutageBlocks"/> ago.</item>
     /// <item><b>Taking part.</b> A seat's signature over a recorded stalled report of the outage, carried in the record or
     /// endorsed in a heartbeat at or after the outage began. A record is incomplete, and earns nothing, when another record on
-    /// the same state carries a vault event (with its proof) in a Bitcoin block it says held none.</item>
+    /// the same state carries a vault event (with its proof) in a Bitcoin block it says held none: the same block, on its own
+    /// branch. Two records can extend the state on different branches above the attested tip; a block of another branch is
+    /// not one it said anything about.</item>
     /// <item><b>Suspension.</b> At a seats change point in an outage, a seat that took part in nothing is suspended (ValidatorSeats),
     /// out of P with nothing burned, unless fewer than <see cref="BtcAttestRules.MinSigners"/> seats took part (a fault every
     /// node shares must not empty P). It comes back only once a report signature of its own is on chain again.</item>
@@ -59,7 +61,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>The Bitcoin blocks it says held no vault event (DoneFrom..DoneTo); none when DoneTo is below DoneFrom.</summary>
             public long DoneFrom { get; set; }
             public long DoneTo { get; set; }
-            /// <summary>Another record on the same state shows a vault event in a block this one says held none.</summary>
+            /// <summary>The hash of the block it names (<see cref="BtcReport.BlockHash"/>).</summary>
+            public string? BlockHash { get; set; }
+            /// <summary>
+            /// Its branch above the attested tip: the hashes of the headers it carries from <see cref="BranchFrom"/> (the attested
+            /// tip's next height) through its done range. Below <see cref="BranchFrom"/> every record on the state shares the attested headers.
+            /// </summary>
+            public long BranchFrom { get; set; }
+            public List<string> BranchHashes { get; set; } = new();
+            /// <summary>Another record on the same state shows a vault event in a block of this one's branch that this one says held none.</summary>
             public bool Incomplete { get; set; }
             /// <summary>The transaction that recorded it.</summary>
             public string TxHash { get; set; } = "";
@@ -131,6 +141,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 (row.EventBlock, row.DoneFrom, row.DoneTo) = (report.Events.Count > 0 ? report.BlockHeight : 0, meta.EventsThroughHeight + 1, report.BlockHeight - 1);
             else
                 (row.EventBlock, row.DoneFrom, row.DoneTo) = (0, meta.EventsThroughHeight + 1, meta.EventsThroughHeight + BtcAttestRules.QuietBlocks);
+            row.BlockHash = report.BlockHash;
+            row.BranchFrom = meta.TipHeight + 1;
+            // The verifier accepted these headers as extending the attested tip, in order.
+            for (var h = row.BranchFrom; h <= row.DoneTo && h - row.BranchFrom < report.Headers.Count; h++)
+                row.BranchHashes.Add(BtcHeader.TryParse(report.Headers[(int)(h - row.BranchFrom)], out var header) && header != null ? header.Hash : "");
 
             var col = Rows(db);
             // Records on a state the chain has left say nothing any more (a return a suspended seat earned by one is kept).
@@ -180,9 +195,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
-        /// <summary>Whether <paramref name="r"/> says a Bitcoin block held no vault event that <paramref name="by"/> shows one in.</summary>
+        /// <summary>
+        /// Whether <paramref name="r"/> says a Bitcoin block held no vault event that <paramref name="by"/> shows one in: the same
+        /// block, not one at the same height on another branch. A record on a branch the other signers did not follow, with an
+        /// event in one of its own blocks (one block of work on mainnet), would otherwise make every honest record that says its
+        /// own block at that height was empty incomplete, and suspend the seats that signed it.
+        /// </summary>
         private static bool Omits(StalledReportRow r, StalledReportRow by) =>
-            by.EventBlock > 0 && r.DoneFrom <= by.EventBlock && by.EventBlock <= r.DoneTo;
+            by.EventBlock > 0 && r.DoneFrom <= by.EventBlock && by.EventBlock <= r.DoneTo && OnBranchOf(r, by.EventBlock, by.BlockHash);
+
+        /// <summary>
+        /// Whether the block at <paramref name="height"/> with <paramref name="hash"/> is the one on <paramref name="r"/>'s branch. Below
+        /// the attested tip's next height both are the attested header (the verifier holds each report to it). Above it, the header
+        /// <paramref name="r"/> carries there; when it carries none there it said nothing of another block there either.
+        /// </summary>
+        private static bool OnBranchOf(StalledReportRow r, long height, string? hash)
+        {
+            if (height < r.BranchFrom) return true;
+            var at = height - r.BranchFrom;
+            return at < r.BranchHashes.Count && string.Equals(r.BranchHashes[(int)at], hash, StringComparison.Ordinal);
+        }
 
         /// <summary>Whether a report hash is one of a recorded stalled report.</summary>
         public static bool IsRecorded(string reportHash, LiteDatabase? db = null) => Rows(db).FindById(reportHash) != null;
