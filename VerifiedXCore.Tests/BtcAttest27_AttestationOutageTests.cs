@@ -312,6 +312,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal(SeatState.Seat, StateOf(back));
         }
 
+        /// <summary>
+        /// A suspended seat that endorses an incomplete stalled report (one another record proves left a block out) earns no
+        /// return: such a record earns nothing, for coming back as for taking part.
+        /// </summary>
+        [Fact]
+        public async Task EndorsingAnIncompleteStalledReport_EarnsNoReturn()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var first = Deposited(vault.Script);
+            var later = Deposited(vault.Script);
+            var skipping = ReportOf(later);
+            await Mine(Stalled(skipping, Withholders));
+            await Mine(Stalled(ReportOf(first), Honest));                                  // proves the skipping one incomplete
+            await AdvanceTo(First);
+            var back = Withholders.First();
+            Assert.Equal(SeatState.Suspended, StateOf(back));
+
+            await Apply(Tip + 1, Heartbeat(back, Epoch, skipping.Hash()));               // its own incomplete report
+            var rows = DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection);
+            var row = rows.FindById(back.Address)!;
+            row.LastSignOfLifeHeight = Tip;
+            rows.Update(row);
+            await AdvanceTo(Second);
+            Assert.Equal(SeatState.Suspended, StateOf(back));
+        }
+
         /// <summary>One copy of a stalled report waits in the mempool: another copy of it, timed otherwise, is refused.</summary>
         [Fact]
         public async Task ASecondCopyOfAStalledReport_IsRefusedWhileOneIsHeld()

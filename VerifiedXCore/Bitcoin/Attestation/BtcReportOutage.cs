@@ -262,7 +262,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var (endorser, entry) in EndorsementsFrom(suspendedAt, height, db))
             {
                 if (endorser != address) continue;
-                if (IsRecorded(entry.ReportHash, db) || Mined(entry.ReportHash, suspendedAt, height, db)) return false;
+                // A complete recorded stalled report or a mined one: an incomplete record earns nothing, here as in At().
+                if (Rows(db).FindById(entry.ReportHash) is { Incomplete: false } || Mined(entry.ReportHash, suspendedAt, height, db)) return false;
             }
             return true;
         }
