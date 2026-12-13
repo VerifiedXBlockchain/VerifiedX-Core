@@ -24,6 +24,7 @@ namespace VerifiedXCore.Tests
             nameof(Globals.V3Height),                             // Program.cs sets 0 on testnet after the config is read
             nameof(Globals.TXHeightRule4),                        // the nonce rule, dark on every network
             nameof(Globals.ShieldedSupplyCorrectionsThroughHeight), // mainnet history
+            nameof(Globals.BtcOwnNodeRequiredHeight),             // signer behaviour (own Bitcoin node), not a rule of the chain; set per release
             nameof(Globals.BitcoinCheckpointHeightMainnet),       // Bitcoin heights
             nameof(Globals.BitcoinCheckpointHeightTestnet),
             nameof(Globals.CertEnforceHeight),                    // armed by the genesis membership record

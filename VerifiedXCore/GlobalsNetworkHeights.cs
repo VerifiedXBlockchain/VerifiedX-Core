@@ -171,6 +171,7 @@ namespace VerifiedXCore
             Globals.NftSaleFieldBoundHeight = Globals.IsTestNet ? Globals.NftSaleFieldBoundTestnetHeight : Globals.NftSaleFieldBoundHeight;
             Globals.MembershipUncarriedReplaceHeight = Globals.IsTestNet ? Globals.MembershipUncarriedReplaceTestnetHeight : Globals.MembershipUncarriedReplaceHeight;
             Globals.AttestationOutageSuspendHeight = Globals.IsTestNet ? Globals.AttestationOutageSuspendTestnetHeight : Globals.AttestationOutageSuspendHeight;
+            Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
             Globals.RewriteRuleTypesHeight = Globals.IsTestNet ? Globals.RewriteRuleTypesTestnetHeight : Globals.RewriteRuleTypesHeight;
             Globals.VaultMadeWithinInputsHeight = Globals.IsTestNet ? Globals.VaultMadeWithinInputsTestnetHeight : Globals.VaultMadeWithinInputsHeight;
