@@ -8,7 +8,8 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// From NftSaleFieldBoundHeight a watched vault's sale start names its buyer as a valid address and carries a purchase
     /// key that is not blank, as every NFT's does: a blank key is kept as no key, so the cancel kept the buyer string on
-    /// the vault's document for good. Below the height such a start is judged as before.
+    /// the vault's document for good. Below the height such a start is judged as before, and a key that looks like a date
+    /// is refused on both sides of it, as the vault's rule always refused it.
     /// </summary>
     public partial class BtcAttest21_VaultRekeyTests
     {
@@ -45,14 +46,13 @@ namespace VerifiedXCore.Tests
                 (ok, why) = await Verify(Sell("AbCdEfGhIj1797120000", buyer.Address), Tip + 1);
                 Assert.True(ok, why);
 
-                // A key that looks like a date: refused below the height as before (read as a date, not text), and text to
-                // the bound from it, as the sale's validation and apply read it.
+                // A key that looks like a date: refused on both sides of the height, as the vault's rule always refused it
+                // (the bound only tightens).
                 Globals.DataDatesAsTextHeight = 0;
                 Globals.NftSaleFieldBoundHeight = Tip + 2;
-                Assert.Contains("its key as text", VerifiedXCore.Bitcoin.Attestation.BtcVaultLedger.SaleRefusal(Sell("2026-12-13T12:00:00Z", buyer.Address), Tip + 1));
+                await Refused(Sell("2026-12-13T12:00:00Z", buyer.Address), "its key as text");
                 Globals.NftSaleFieldBoundHeight = Tip + 1;
-                (ok, why) = await Verify(Sell("2026-12-13T12:00:00Z", buyer.Address), Tip + 1);
-                Assert.True(ok, why);
+                await Refused(Sell("2026-12-13T12:00:00Z", buyer.Address), "its key as text");
             }
             finally { Globals.NftSaleFieldBoundHeight = prior; Globals.DataDatesAsTextHeight = priorDates; }
         }

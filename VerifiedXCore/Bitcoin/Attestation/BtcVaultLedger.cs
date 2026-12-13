@@ -328,15 +328,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try
             {
                 if (tx?.Data == null || tx.TransactionType != TransactionType.NFT_SALE) return null;
-                var everySale = height >= Globals.NftSaleFieldBoundHeight;
-                // From the height the Data is read as the sale's validation and apply read it, so a key that looks like a
-                // date stays the text they keep.
-                var data = everySale ? VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height) : JObject.Parse(tx.Data);
+                var data = JObject.Parse(tx.Data);
                 var function = data["Function"]?.Type == JTokenType.String ? (string)data["Function"]! : null;
                 if (function != "Sale_Start()" && function != "M_Sale_Start()" && function != "Sale_Complete()" && function != "M_Sale_Complete()" && function != "Sale_Cancel()") return null;
                 var uid = data["ContractUID"]?.Type == JTokenType.String ? (string)data["ContractUID"]! : null;
+                var everySale = height >= Globals.NftSaleFieldBoundHeight;
                 var vault = !string.IsNullOrEmpty(uid) && BtcAttestBalance.IsAttestedVault(uid);
                 if (!vault && !everySale) return null;
+                // Any other contract's sale is read as its validation and apply read it, so a key that looks like a date
+                // stays the text they keep; a vault's is read as its own rule always read it.
+                if (!vault) data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
                 var what = vault ? "vault" : "contract";
                 // Read as validation and apply read it (a number becomes its digits), so the bound is exact (round 10).
                 if (data["KeySign"] is JToken keyToken && keyToken.Type != JTokenType.Null && keyToken.Type != JTokenType.String)
