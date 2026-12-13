@@ -633,7 +633,10 @@ namespace VerifiedXCore.Controllers
                 if(scMain == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "SC Main was null" });
 
-                var result = await SmartContractWriterService.WriteSmartContract(scMain);
+                // A raw caller is not this node's owner: it names no UID and copies in only what it uploaded.
+                (string, SmartContractMain, bool) result;
+                using (NFTAssetFileUtility.RawCallerScope())
+                    result = await SmartContractWriterService.WriteSmartContract(scMain);
 
                 var txData = "";
 
@@ -684,7 +687,10 @@ namespace VerifiedXCore.Controllers
                 if (scMain == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "SC Main was null" });
 
-                var result = await SmartContractWriterService.WriteSmartContract(scMain);
+                // A raw caller is not this node's owner: it names no UID and copies in only what it uploaded.
+                (string, SmartContractMain, bool) result;
+                using (NFTAssetFileUtility.RawCallerScope())
+                    result = await SmartContractWriterService.WriteSmartContract(scMain);
 
                 var txData = "";
 

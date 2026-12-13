@@ -21,6 +21,8 @@ namespace VerifiedXCore.Services
             if (!string.IsNullOrEmpty(namedUID) && namedUID != "00000000-0000-0000-0000-000000000000"
                 && !NFTAssetFileUtility.IsSafeScUidFolder(namedUID.Replace(":", "")))
                 throw new ArgumentException("A smart contract UID may hold only letters, digits, '-', '_' and ':'.");
+            if (NFTAssetFileUtility.ForRawCaller && !string.IsNullOrEmpty(namedUID) && namedUID != "00000000-0000-0000-0000-000000000000")
+                throw new ArgumentException("The node names a new smart contract's UID; leave it empty.");
 
             var scUID = string.IsNullOrEmpty(scMain.SmartContractUID) ? Guid.NewGuid().ToString().Replace("-", "") + ":" + TimeUtil.GetTime().ToString() :
                 scMain.SmartContractUID == "00000000-0000-0000-0000-000000000000" ? Guid.NewGuid().ToString().Replace("-", "") + ":" + TimeUtil.GetTime().ToString() :
@@ -59,6 +61,8 @@ namespace VerifiedXCore.Services
                 {
                     if (!NFTAssetFileUtility.IsSafeAssetFileName(scAsset.Name))
                         throw new ArgumentException("An asset name must be a plain file name.");
+                    if (NFTAssetFileUtility.ForRawCaller && !NFTAssetFileUtility.IsRawCallerSource(scAsset.Location))
+                        throw new ArgumentException("An asset must be uploaded to the node's temp folder first.");
 
                     var result = NFTAssetFileUtility.MoveAsset(scAsset.Location, scAsset.Name, scMain.SmartContractUID);
                     if (result == false)
