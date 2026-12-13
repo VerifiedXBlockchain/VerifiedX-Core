@@ -1658,6 +1658,14 @@ namespace VerifiedXCore
         /// </summary>
         public static long StoredReadBudgetHeight = long.MaxValue;
         public const long StoredReadBudgetTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height every entry a sale completion (Sale_Complete() or M_Sale_Complete()) carries is a sale payment:
+        /// an NFT_SALE transaction whose Data names a sale completion, as every wallet writes them
+        /// (LedgerIntegrityRules.SaleEntriesArePayments). Below it the entries' type and Data are not judged.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long SaleEntriesPaymentsOnlyHeight = long.MaxValue;
+        public const long SaleEntriesPaymentsOnlyTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>
