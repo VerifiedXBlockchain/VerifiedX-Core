@@ -919,7 +919,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static string? RoyaltyUnchangedByRewrite(Transaction tx, long height)
         {
-            if (tx?.Data == null || height < Globals.RoyaltyRewriteRulesHeight) return null;
+            if (tx?.Data == null || height < Globals.RoyaltyRewriteRulesHeight || !JudgedRewriteType(tx, height)) return null;
             var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
             if (payload.Function == null || !ContractRewritingFunctions.Contains(payload.Function)
                 || string.IsNullOrEmpty(payload.ContractUID))
@@ -927,7 +927,7 @@ namespace VerifiedXCore.Services
             var stored = SmartContractStateTrei.GetSmartContractState(payload.ContractUID);
             if (stored == null || string.Equals(payload.Data ?? "", stored.ContractData ?? "", StringComparison.Ordinal))
                 return null;
-            var before = RoyaltyOf(stored.ContractData);
+            var before = StoredFeatures(stored.ContractData).Royalty;
             // An empty body is written over the stored one as it is, so it carries no Royalty: passing it let the next
             // rewrite be compared against a body that had already lost it.
             var after = string.IsNullOrEmpty(payload.Data) ? null : RoyaltyOf(payload.Data);
@@ -950,16 +950,81 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static string? EvolutionNeedsAnEvolvingContract(Transaction tx, long height)
         {
-            if (tx?.Data == null || height < Globals.EvolveRulesHeight || !ContractFunctionTypes.Contains(tx.TransactionType)) return null;
+            if (tx?.Data == null || height < Globals.EvolveRulesHeight || !ContractFunctionTypes.Contains(tx.TransactionType) || !JudgedRewriteType(tx, height)) return null;
             var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
             if (payload.Function == null || !EvolutionFunctions.Contains(payload.Function) || string.IsNullOrEmpty(payload.ContractUID)) return null;
             var stored = SmartContractStateTrei.GetSmartContractState(payload.ContractUID);
             if (stored == null) return null; // the function's own rule refuses a contract that does not exist
-            if (!HasEvolvingFeature(stored.ContractData))
+            if (!StoredFeatures(stored.ContractData).Evolving)
                 return "Only a contract with the Evolving feature can be evolved or devolved.";
             if (!HasEvolvingFeature(payload.Data))
                 return "An evolution carries the contract's whole body, Evolving feature included.";
             return null;
+        }
+
+        /// <summary>
+        /// Whether the royalty and evolving rules judge this transaction's type: from Globals.RewriteRuleTypesHeight only the
+        /// types whose call VerifyTX's function dispatch checks (<see cref="VerifiedContractCallTypes"/>, the sender rule's
+        /// set), every type below it. Another type's rewrite is never applied (a plain payment's Data), or is refused by its
+        /// own rules (a vault creation runs Mint() only), so its stored body is not read for it.
+        /// </summary>
+        private static bool JudgedRewriteType(Transaction tx, long height) =>
+            height < Globals.RewriteRuleTypesHeight || VerifiedContractCallTypes.Contains(tx.TransactionType);
+
+        // ── A stored body's Royalty and Evolving features are read once ──────────────────────────────────────────
+
+        /// <summary>The most stored bodies whose features are kept; past it the record is started again. (Tests lower it.)</summary>
+        internal static int MaxStoredFeatureReads = 4_096;
+
+        /// <summary>
+        /// What <see cref="StoredFeatures"/> read, by the SHA-256 of the body. ReadAt: the chain height the code was handed
+        /// while it was read (an evolving contract), or null when it was handed none. Budgeted: read within a budget
+        /// (VerifiedXCore.Trillium.ContractReadScope open). RunLimited: each run within ContractRunLimits.Contract (all but
+        /// a block below Globals.ContractRunLimitsHeight).
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long? ReadAt, bool Budgeted, bool RunLimited, (decimal Amount, string PayTo)? Royalty, bool Evolving)> _storedFeatureReads = new(StringComparer.Ordinal);
+
+        /// <summary>Tests only: forgets every stored body's features.</summary>
+        internal static void ForgetStoredFeatureReads() => _storedFeatureReads.Clear();
+
+        /// <summary>
+        /// The Royalty feature and whether the Evolving feature is present, for a contract body kept in state, read by
+        /// running it once and kept by the body's digest, so a stored body is not run again each time a rewrite naming
+        /// its contract is judged. Kept only when the answer is the same on every node at every time: the code is timeless
+        /// (<see cref="FeaturesAreTimeless"/>: no clock, random number, console or per-process table), the read finished (a
+        /// read a limit stopped, a fault of this node and code that cannot be read are answered as before, none and no, and
+        /// never kept), and it was handed no height or is asked again at the height it was handed. An answer is taken only
+        /// by a read held to no more than it was: while a transaction is judged under the read budget, one read within a
+        /// budget; where each run has its limits, one read with them. A read with fewer limits could finish where the
+        /// stricter one stops. Changes no verdict: it answers as a fresh read would.
+        /// </summary>
+        private static ((decimal Amount, string PayTo)? Royalty, bool Evolving) StoredFeatures(string? body)
+        {
+            if (string.IsNullOrEmpty(body)) return (null, false);
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+            var budgeted = VerifiedXCore.Trillium.ContractReadScope.IsOpen;
+            var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
+            if (_storedFeatureReads.TryGetValue(digest, out var kept)
+                && (kept.ReadAt == null || kept.ReadAt == ContractClock.HeightNow())
+                && (kept.Budgeted || !budgeted)
+                && (kept.RunLimited || !runLimited))
+                return (kept.Royalty, kept.Evolving);
+
+            var timeless = FeaturesAreTimeless(body);
+            var mark = ContractClock.HeightMark;
+            var heightBefore = ContractClock.HeightNow();
+            SmartContractMain? decompiled;
+            try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body); }
+            catch { return (null, false); }
+            var answer = (RoyaltyIn(decompiled), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
+
+            var readAt = ContractClock.HeightHandedSince(mark);
+            if (timeless && (readAt == null || (readAt == heightBefore && ContractClock.HeightNow() == heightBefore)))
+            {
+                if (_storedFeatureReads.Count >= MaxStoredFeatureReads) _storedFeatureReads.Clear();
+                _storedFeatureReads[digest] = (readAt, budgeted, runLimited, answer.Item1, answer.Item2);
+            }
+            return answer;
         }
 
         /// <summary>Whether a contract body decompiles with the Evolving feature. Never throws.</summary>
@@ -981,7 +1046,16 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(body)) return null;
             try
             {
-                var scMain = SmartContractMain.GenerateSmartContractInMemory(body);
+                return RoyaltyIn(SmartContractMain.GenerateSmartContractInMemory(body));
+            }
+            catch { return null; }
+        }
+
+        /// <summary>The Royalty feature (amount, pay-to) of a decompiled contract, or null when it has none. Never throws.</summary>
+        private static (decimal Amount, string PayTo)? RoyaltyIn(SmartContractMain? scMain)
+        {
+            try
+            {
                 var feat = scMain?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.Royalty);
                 if (feat == null) return null;
                 var rf = feat.FeatureFeatures as RoyaltyFeature;
@@ -1161,7 +1235,22 @@ namespace VerifiedXCore.Services
         public static bool ContractCodeIsTimeless(string? body) => NotTimelessBecause(body) == null;
 
         /// <summary>Why a body's code is not timeless; null when it is.</summary>
-        public static string? NotTimelessBecause(string? body)
+        public static string? NotTimelessBecause(string? body) => NotTimelessBecause(body, conversionsArePure: false);
+
+        /// <summary>
+        /// The language's type conversions, written as one-argument calls (string(x), int(x), bool(x), any(x)): each reads
+        /// nothing but its argument. Evolving contracts the node writes use string(). Not counted as pure for
+        /// <see cref="ContractCodeIsTimeless"/>, whose answer the vault and legacy-vBTC checks depend on.
+        /// </summary>
+        private static readonly string[] TypeConversions = { "any", "bool", "int", "string" };
+
+        /// <summary>
+        /// Whether reading a body gives the same features whenever and wherever it runs, for <see cref="StoredFeatures"/>:
+        /// as <see cref="ContractCodeIsTimeless"/>, with the type conversions taken as pure too. Changes no verdict.
+        /// </summary>
+        private static bool FeaturesAreTimeless(string body) => NotTimelessBecause(body, conversionsArePure: true) == null;
+
+        private static string? NotTimelessBecause(string? body, bool conversionsArePure)
         {
             if (string.IsNullOrEmpty(body)) return "it is empty";
             try
@@ -1183,7 +1272,8 @@ namespace VerifiedXCore.Services
                     foreach (var child in node.GetChildren())
                         pending.Push(child);
                 }
-                var outside = calls.FirstOrDefault(name => !declared.Contains(name) && !PureBuiltins.Contains(name));
+                var outside = calls.FirstOrDefault(name => !declared.Contains(name) && !PureBuiltins.Contains(name)
+                    && !(conversionsArePure && TypeConversions.Contains(name)));
                 return outside == null ? null : $"it calls {outside}()";
             }
             catch { return "it cannot be read"; }
