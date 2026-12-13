@@ -544,7 +544,22 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>Tests only: runs as a contract is decompiled (a fault of the decompiler or of this node).</summary>
         internal static Action<string>? DecompileForTests;
 
+        /// <summary>
+        /// Reads a contract body by running it. While a transaction is judged from Globals.StoredReadBudgetHeight the read
+        /// runs within a budget of its own (<see cref="VerifiedXCore.Trillium.ContractReadScope"/>), and a limit that stops
+        /// it, of the budget or of a run, is thrown as ContractReadLimitException and refuses the transaction.
+        /// </summary>
         public static SmartContractMain GenerateSmartContractInMemory(string scText)
+        {
+            using var budget = VerifiedXCore.Trillium.ContractReadScope.BudgetForRead();
+            if (budget == null)
+                return ReadInMemory(scText, null);
+            try { return ReadInMemory(scText, budget); }
+            catch (VerifiedXCore.Trillium.ContractReadLimitException ex) { throw VerifiedXCore.Trillium.ContractReadScope.Note(ex.Message); }
+            catch (global::Trillium.CodeAnalysis.EvaluationLimitException ex) { throw VerifiedXCore.Trillium.ContractReadScope.Note(ex.Message); }
+        }
+
+        private static SmartContractMain ReadInMemory(string scText, VerifiedXCore.Trillium.ContractReadBudget? budget)
         {
             DecompileForTests?.Invoke(scText);
             var byteArrayFromBase64 = scText.FromBase64ToByteArray();
@@ -554,6 +569,17 @@ namespace VerifiedXCore.Models.SmartContracts
             // runs a file from this node's own disk (#load). A contract body is code, never a command.
             if (textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
                 throw new InvalidOperationException("A contract body cannot be a console command.");
+            // Within a read's own budget the work its calls lay out is counted for every run, as the carried-body rules
+            // count it (the clock calls a block answers with code included). Outside a block's clock (admission) the
+            // body is counted as the next block will compile it, with the clock function written in front of it, so
+            // what admission takes a block can include.
+            if (budget != null)
+            {
+                var tree = VerifiedXCore.Services.LedgerIntegrityRules.ParseContractBody(textFromByte);
+                budget.CallWorkPerRun = VerifiedXCore.Services.LedgerIntegrityRules.ContractCallWork(tree.Root).Work;
+                if (!VerifiedXCore.Services.ContractClock.IsSet && VerifiedXCore.Trillium.ContractReadScope.Height is long height)
+                    budget.BodyCompileWork = VerifiedXCore.Services.LedgerIntegrityRules.ClockCompileWork(textFromByte, tree.Root, height);
+            }
 
             var repl = new TrilliumRepl();
             repl.Run("#reset");
