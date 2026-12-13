@@ -1648,6 +1648,18 @@ namespace VerifiedXCore
         public static long StoredReadBudgetHeight = long.MaxValue;
         public const long StoredReadBudgetTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height, where the membership chain judges it, a record this node holds and no block has carried governs
+        /// nothing: a block carrying an election or reset is not refused because this node holds a promotion, demotion,
+        /// departure or hold from that sequence up that took effect earlier but was never carried
+        /// (CasterMembershipStore.AdoptCarried); a seed's mark on such a record is released, while the chain is stalled, for a
+        /// reset that extends the chain's record (TryMarkSigned); and a rung or reset of a stall replaces an earlier rung that
+        /// never started although holds were signed over it, the holds going with it (TryAppend). Below it a held record
+        /// refused the election's block wherever it took effect first, and a hold over an unstarted rung kept every later rung out.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long MembershipUncarriedReplaceHeight = long.MaxValue;
+        public const long MembershipUncarriedReplaceTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height every entry a sale completion (Sale_Complete() or M_Sale_Complete()) carries is a sale payment:
         /// an NFT_SALE transaction whose Data names a sale completion, as every wallet writes them
         /// (LedgerIntegrityRules.SaleEntriesArePayments). Below it the entries' type and Data are not judged.
