@@ -71,6 +71,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             [BsonId] public string Id { get; set; } = "";
             public long SuspendedAtHeight { get; set; }
+            /// <summary>A report signature of its own reached the chain since it was suspended: it returns at its next sign of life
+            /// whatever becomes of the stalled report it signed (<see cref="KeepEarnedReturns"/>).</summary>
+            public bool Earned { get; set; }
             public long LastModifiedHeight { get; set; }
         }
 
@@ -130,8 +133,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 (row.EventBlock, row.DoneFrom, row.DoneTo) = (0, meta.EventsThroughHeight + 1, meta.EventsThroughHeight + BtcAttestRules.QuietBlocks);
 
             var col = Rows(db);
-            // Records on a state the chain has left say nothing any more.
-            foreach (var stale in col.Find(r => r.BaseKey != row.BaseKey).ToList()) col.Delete(stale.Id);
+            // Records on a state the chain has left say nothing any more (a return a suspended seat earned by one is kept).
+            var stale = col.Find(r => r.BaseKey != row.BaseKey).ToList();
+            if (stale.Count > 0) KeepEarnedReturns(vfxHeight, db);
+            foreach (var s in stale) col.Delete(s.Id);
             foreach (var other in col.Find(r => r.BaseKey == row.BaseKey).ToList())
             {
                 if (Omits(row, other)) row.Incomplete = true;
@@ -155,7 +160,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void OnReportMined(long vfxHeight, LiteDatabase? db = null)
         {
             if (!Active(vfxHeight)) return;
+            KeepEarnedReturns(vfxHeight, db);
             Rows(db).DeleteAll();
+        }
+
+        /// <summary>
+        /// Before stalled reports are dropped: each suspended seat whose report signature on chain names one of them keeps the
+        /// return it earned (<see cref="SuspendedRow.Earned"/>), which would otherwise go with the record it signed.
+        /// </summary>
+        private static void KeepEarnedReturns(long vfxHeight, LiteDatabase? db)
+        {
+            var col = SuspendedRows(db);
+            foreach (var row in col.Find(r => !r.Earned).ToList())
+            {
+                if (HeldBack(row.Id, row.SuspendedAtHeight, vfxHeight, db)) continue;
+                row.Earned = true;
+                row.LastModifiedHeight = StateWriteContext.StampHeight;
+                col.Update(row);
+            }
         }
 
         /// <summary>Whether <paramref name="r"/> says a Bitcoin block held no vault event that <paramref name="by"/> shows one in.</summary>
@@ -235,7 +257,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool HeldBack(string address, long suspendedAt, long height, LiteDatabase? db = null)
         {
             var row = SuspendedRows(db).FindById(address);
-            if (row == null || row.SuspendedAtHeight != suspendedAt) return false;
+            if (row == null || row.SuspendedAtHeight != suspendedAt || row.Earned) return false;
             if (Rows(db).Find(r => r.AtVfxHeight >= suspendedAt && !r.Incomplete).Any(r => r.Signers.Contains(address, StringComparer.Ordinal))) return false;
             foreach (var (endorser, entry) in EndorsementsFrom(suspendedAt, height, db))
             {

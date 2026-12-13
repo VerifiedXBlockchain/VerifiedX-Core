@@ -283,6 +283,35 @@ namespace VerifiedXCore.Tests
             Assert.Null(BtcReportOutage.At(Tip + Globals.AttestationOutageBlocks));
         }
 
+        /// <summary>
+        /// A suspended seat that endorsed a recorded stalled report keeps the return it earned when another report reaches its
+        /// quorum before the next change point and the stalled records are dropped.
+        /// </summary>
+        [Fact]
+        public async Task AReturnEarned_IsKept_WhenAReportIsMinedBeforeTheNextChangePoint()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = Deposited(vault.Script);
+            var stalled = ReportOf(at);
+            await Mine(Stalled(stalled, Honest));
+            await AdvanceTo(First);
+            var back = Withholders.First();
+            Assert.Equal(SeatState.Suspended, StateOf(back));
+
+            await Apply(Tip + 1, Heartbeat(back, Epoch, stalled.Hash()));                // a report signature on chain: its return is earned
+            await AdvanceTo(H1 + 2 * BtcAttestRules.EpochBlocks);                          // the set of four
+            await Mine(Signed(ReportOf(at), Honest));                                      // a report reaches its quorum: the records go
+            Assert.False(BtcReportOutage.IsRecorded(stalled.Hash()));
+
+            var rows = DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection);
+            var row = rows.FindById(back.Address)!;
+            row.LastSignOfLifeHeight = Tip;
+            rows.Update(row);
+            await AdvanceTo(Second);
+            Assert.Equal(SeatState.Seat, StateOf(back));
+        }
+
         /// <summary>One copy of a stalled report waits in the mempool: another copy of it, timed otherwise, is refused.</summary>
         [Fact]
         public async Task ASecondCopyOfAStalledReport_IsRefusedWhileOneIsHeld()
