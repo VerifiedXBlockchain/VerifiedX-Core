@@ -104,6 +104,13 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         /// view still sees one value throughout.
         /// </summary>
         private volatile Mark[] _confirmed = Array.Empty<Mark>();
+        /// <summary>Whether the confirmations above came from the operator's own node (else from the explorers).</summary>
+        private volatile bool _confirmedByOwnNode;
+        /// <summary>
+        /// Whether what the explorers confirmed still counts: not once the own node works (it alone judges), nor from the height
+        /// a working own node is required. Changed under the view lock, as the confirmations are.
+        /// </summary>
+        private volatile bool _explorerWordCounts = true;
         private const int MarksKept = 16;
         private DateTime _validatingAskedAt = DateTime.MinValue;
         /// <summary>How long a block a validating node refuses is kept out of the best chain before it is asked about again.</summary>
@@ -147,6 +154,7 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
             get
             {
                 if (!_validates) return long.MaxValue;
+                if (!_confirmedByOwnNode && !_explorerWordCounts) return _chain.CheckpointHeight;
                 foreach (var mark in _confirmed)
                     if (_chain.At(mark.Height)?.Hash == mark.Hash) return Math.Max(mark.Height, _chain.CheckpointHeight);
                 return _chain.CheckpointHeight;
@@ -340,6 +348,13 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         {
             if (!_validates) return;
             await CheckOwnNodeAsync(ct);
+            var vfxHeight = (Globals.LastBlock?.Height ?? 0) + 1;
+            var explorerWordCounts = OwnNodeState != BtcOwnNodeState.Working && !BtcOwnNode.Required(vfxHeight);
+            if (explorerWordCounts != _explorerWordCounts)
+            {
+                lock (_viewLock) _explorerWordCounts = explorerWordCounts;
+                _validatingAskedAt = DateTime.MinValue; // what is read now is asked about at once
+            }
             var tip = _chain.TipHeight;
             if (ConfirmedThrough >= tip || DateTime.UtcNow - _validatingAskedAt < ValidatingRound) return;
             _validatingAskedAt = DateTime.UtcNow;
@@ -347,7 +362,6 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
             long held = -1, cap = long.MaxValue;
             (long Height, string Hash, string By)? refuse = null;
             // A working own node is asked alone. Without one the explorers are, until a working own node is required.
-            var vfxHeight = (Globals.LastBlock?.Height ?? 0) + 1;
             var sources = OwnNodeState == BtcOwnNodeState.Working ? new List<IBtcValidatingSource> { _ownNode! }
                 : BtcOwnNode.Required(vfxHeight) ? new List<IBtcValidatingSource>()
                 : _explorers ?? new List<IBtcValidatingSource>();
@@ -403,7 +417,7 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
             var through = Math.Min(held, cap);
             var marks = new List<Mark>(MarksKept);
             for (var h = through; h > _chain.CheckpointHeight && marks.Count < MarksKept && _chain.At(h) is { } at; h--) marks.Add(new Mark(h, at.Hash));
-            lock (_viewLock) _confirmed = marks.ToArray();
+            lock (_viewLock) (_confirmed, _confirmedByOwnNode) = (marks.ToArray(), OwnNodeState == BtcOwnNodeState.Working);
         }
 
         /// <summary>
@@ -425,7 +439,11 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
             if (state != OwnNodeState || problem != OwnNodeProblem)
             {
                 if (state == BtcOwnNodeState.Working) LogUtility.Log($"Own Bitcoin node {_ownNode.Name} is working; it alone is asked which Bitcoin blocks are valid.", "BtcLightClient.CheckOwnNodeAsync()");
-                else ErrorLogUtility.LogError($"Own Bitcoin node cannot be used: {problem}", "BtcLightClient.CheckOwnNodeAsync()");
+                else
+                {
+                    ErrorLogUtility.LogError($"Own Bitcoin node cannot be used: {problem}", "BtcLightClient.CheckOwnNodeAsync()");
+                    Console.WriteLine($"[Bitcoin] Own Bitcoin node (BtcNodeRpc=) cannot be used: {problem}");
+                }
             }
             (OwnNodeState, OwnNodeProblem) = (state, problem);
         }

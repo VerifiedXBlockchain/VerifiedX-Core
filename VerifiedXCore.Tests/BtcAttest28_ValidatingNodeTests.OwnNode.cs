@@ -121,6 +121,60 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Crossing the required height while running: what the explorers confirmed before it is not read after it, so nothing
+        /// is signed from it (a pending part or a backfill included).
+        /// </summary>
+        [Fact]
+        public async Task AtTheRequiredHeight_WhatTheExplorersConfirmedBefore_IsNoLongerRead()
+        {
+            var prior = Globals.BtcOwnNodeRequiredHeight;
+            try
+            {
+                await Start();
+                var real = await DepositBuried();
+                var explorer = new FullNode("explorer", () => new[] { _btc });
+                using var client = NewClient(new[] { new Peer("10.9.0.1:8333", () => _btc) }, null, explorer);
+                Assert.Contains(await Ticks(client), r => r.BlockHeight == real);
+                Assert.Equal(_btc.Tip, client.TipHeight);
+
+                Globals.BtcOwnNodeRequiredHeight = Globals.LastBlock.Height + 1;
+                Assert.Empty(await Ticks(client, 2));
+                Assert.Equal(Checkpoint, client.TipHeight);
+                Assert.Null(client.BlockAt(real));
+            }
+            finally { Globals.BtcOwnNodeRequiredHeight = prior; }
+        }
+
+        /// <summary>
+        /// When the own node starts to work, what the explorers confirmed no longer counts: the own node is asked about the chain
+        /// at once, and a branch it does not hold is not read though the explorers confirmed it.
+        /// </summary>
+        [Fact]
+        public async Task WhenTheOwnNodeStartsToWork_TheExplorersConfirmationsNoLongerCount()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var coin = Funded(200_000);
+            var other = _btc.ForkAfter(_btc.Tip);
+            other.MineEmpty(BtcAttestRules.Depth + 6);
+            var real = _btc.Mine(Pay(new[] { coin }, (vault.Script, 150_000)));
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var explorer = new FullNode("explorer", () => new[] { _btc });
+            var own = new OwnNode(new FullNode("own", () => new[] { other })) { Problem = "own node test is still on its first sync (initial block download)" };
+            using var client = NewClient(new[] { new Peer("10.9.0.1:8333", () => _btc) }, own, explorer);
+            await Ticks(client);
+            Assert.Equal(_btc.Tip, client.TipHeight);                                     // the explorers' word, meanwhile
+
+            own.Problem = null;
+            var offered = await Ticks(client, 1);
+
+            Assert.Equal(BtcOwnNodeState.Working, client.OwnNodeState);
+            Assert.True(client.TipHeight < real, $"confirmed through {client.TipHeight}");
+            Assert.Null(client.BlockAt(real));
+            Assert.DoesNotContain(offered, r => r.BlockHeight == real);
+        }
+
+        /// <summary>
         /// The own node is checked over JSON-RPC: getblockchaininfo says whether it is still on its first sync, and its block at
         /// the checkpoint height whether it is of this network.
         /// </summary>
