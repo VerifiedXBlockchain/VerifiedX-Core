@@ -1692,6 +1692,16 @@ namespace VerifiedXCore
         /// </summary>
         public static long SaleEntriesPaymentsOnlyHeight = long.MaxValue;
         public const long SaleEntriesPaymentsOnlyTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the royalty and evolving rules on a rewrite (LedgerIntegrityRules.RoyaltyUnchangedByRewrite,
+        /// EvolutionNeedsAnEvolvingContract) judge only the transaction types whose contract call VerifyTX's function dispatch
+        /// checks. Another type naming a rewrite is either applied as nothing (a plain payment's Data) or refused by its own
+        /// rules (a vault creation that is not a Mint()). Below it the royalty rule judges every type. A loosening rule for
+        /// those other types: a node without it refuses a block carrying one whose royalty the rule would refuse.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long RewriteRuleTypesHeight = long.MaxValue;
+        public const long RewriteRuleTypesTestnetHeight = long.MaxValue;
         /// From this height the outputs one Bitcoin transaction pays to a vault count as made by the vault only up to the value
         /// of that vault's coins it spent, outputs in their order (BtcAttestApply.VaultMadeOutputs). An output past that is
         /// Bitcoin from outside, judged as a deposit: its block's depth, and backing only under the vault's current key. Below

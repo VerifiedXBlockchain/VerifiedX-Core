@@ -172,6 +172,7 @@ namespace VerifiedXCore
             Globals.MembershipUncarriedReplaceHeight = Globals.IsTestNet ? Globals.MembershipUncarriedReplaceTestnetHeight : Globals.MembershipUncarriedReplaceHeight;
             Globals.AttestationOutageSuspendHeight = Globals.IsTestNet ? Globals.AttestationOutageSuspendTestnetHeight : Globals.AttestationOutageSuspendHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
+            Globals.RewriteRuleTypesHeight = Globals.IsTestNet ? Globals.RewriteRuleTypesTestnetHeight : Globals.RewriteRuleTypesHeight;
             Globals.VaultMadeWithinInputsHeight = Globals.IsTestNet ? Globals.VaultMadeWithinInputsTestnetHeight : Globals.VaultMadeWithinInputsHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
@@ -647,6 +648,7 @@ namespace VerifiedXCore
             Globals.MembershipUncarriedReplaceHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.AttestationOutageSuspendHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.RewriteRuleTypesHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.VaultMadeWithinInputsHeight = CustomTestNetSecondCheckRulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;

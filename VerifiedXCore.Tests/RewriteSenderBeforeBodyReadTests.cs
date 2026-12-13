@@ -194,6 +194,12 @@ namespace VerifiedXCore.Tests
             Assert.False(ok);
             Assert.StartsWith("A contract's Royalty feature cannot be changed after creation", message);
             Assert.True(runs > 0);
+
+            // The stored body's features were read once and kept: the same refusal again runs no contract code.
+            var (okAgain, messageAgain, runsAgain) = await Verify(Call("Update()", uid, "", _owner, _owner.Address));
+            Assert.False(okAgain);
+            Assert.Equal(message, messageAgain);
+            Assert.Equal(0, runsAgain);
         }
 
         [Fact]
