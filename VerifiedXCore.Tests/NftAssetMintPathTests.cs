@@ -260,12 +260,16 @@ namespace VerifiedXCore.Tests
             finally { try { Directory.Delete(Path.GetDirectoryName(nodeFile)!, true); } catch { } }
         }
 
-        /// <summary>Where this node saves a contract's source, as SaveSCLocaly builds it off macOS.</summary>
+        /// <summary>Where this node saves a contract's source, as SaveSCLocaly builds it.</summary>
         private static string SourceFile(string scUID)
         {
-            var main = Globals.IsTestNet != true ? "RBX" : "RBXTest";
             var folder = Globals.IsTestNet != true ? "SmartContracts" : "SmartContractsTestNet";
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), main, folder, scUID.Split(':')[0] + ".trlm");
+            var root = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "rbx")
+                : System.Diagnostics.Debugger.IsAttached
+                    ? Path.Combine(Directory.GetCurrentDirectory(), "DBs")
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Globals.IsTestNet != true ? "RBX" : "RBXTest");
+            return Path.Combine(root, folder, scUID.Split(':')[0] + ".trlm");
         }
 
         /// <summary>A contract's source as a block carries it, naming the given UID.</summary>
