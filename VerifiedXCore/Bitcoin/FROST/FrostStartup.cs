@@ -3632,7 +3632,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                             }
                             if (backup.Unbound)
                             {
-                                FrostPeerKeyBackup.TrimUnbound(ownerAddress, uid => !string.IsNullOrEmpty(FrostDkgGuard.ResolveOnChainGroupPublicKey(uid)));
+                                // Each id is read from chain once at a tip: the owner's other backups are looked up again on every store.
+                                FrostPeerKeyBackup.TrimUnbound(ownerAddress, uid => !string.IsNullOrEmpty(FrostDkgGuard.ResolveOnChainGroupPublicKeyAtTip(uid)));
                                 // The owner already has as many recent backups awaiting a contract as are kept: this one was not.
                                 if (!FrostPeerKeyBackup.HasBackup(ownerAddress, smartContractUID))
                                 {

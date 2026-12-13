@@ -150,8 +150,52 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Group public key for a contract from the local contract record or the state trei
         /// (TokenizationV2 feature). Empty when the contract does not exist yet.
         /// </summary>
-        public static string ResolveOnChainGroupPublicKey(string smartContractUID)
+        public static string ResolveOnChainGroupPublicKey(string smartContractUID) =>
+            ResolveOnChainGroupPublicKey(smartContractUID, out _);
+
+        /// <summary>
+        /// Most ids whose answer <see cref="ResolveOnChainGroupPublicKeyAtTip"/> holds at one tip; an id past them is read
+        /// each time.
+        /// </summary>
+        internal const int MaxTipReads = 4096;
+
+        private static readonly object TipReadsLock = new();
+        private static readonly Dictionary<string, string> TipReads = new(StringComparer.Ordinal);
+        private static (long Height, string Hash, long StateAppliedThrough, object? StateDb) TipReadsAt = (-2, string.Empty, -2, null);
+
+        private static (long Height, string Hash, long StateAppliedThrough, object? StateDb) TipNow()
         {
+            var tip = Globals.LastBlock;
+            return (tip?.Height ?? -1, tip?.Hash ?? string.Empty, VerifiedXCore.Data.StateData.StateAppliedThrough, VerifiedXCore.Data.DbContext.DB_SmartContractStateTrei);
+        }
+
+        /// <summary>
+        /// <see cref="ResolveOnChainGroupPublicKey(string)"/>, read once an id for as long as the chain stays at the same
+        /// tip with the same state applied: reading a contract runs its body, and the answer cannot change until a block
+        /// is applied. A read that failed, that overlapped a block being applied, or that was made while the state is not
+        /// applied through the tip (a block stored and not yet applied, or applied in part) is not held.
+        /// </summary>
+        public static string ResolveOnChainGroupPublicKeyAtTip(string smartContractUID)
+        {
+            var at = TipNow();
+            lock (TipReadsLock)
+            {
+                if (!TipReadsAt.Equals(at)) { TipReads.Clear(); TipReadsAt = at; }
+                else if (TipReads.TryGetValue(smartContractUID, out var held)) return held;
+            }
+            var applyingBefore = Globals.TreisUpdating;
+            var groupKey = ResolveOnChainGroupPublicKey(smartContractUID, out var readFailed);
+            if (readFailed || applyingBefore || Globals.TreisUpdating || at.StateAppliedThrough != at.Height || !TipNow().Equals(at)) return groupKey;
+            lock (TipReadsLock)
+            {
+                if (TipReadsAt.Equals(at) && TipReads.Count < MaxTipReads) TipReads[smartContractUID] = groupKey;
+            }
+            return groupKey;
+        }
+
+        private static string ResolveOnChainGroupPublicKey(string smartContractUID, out bool readFailed)
+        {
+            readFailed = false;
             // A later key of a vault the chain watches (plan 8.8) is filed under a UID of its own, which is no contract.
             try
             {
@@ -159,7 +203,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (key != null && key.Generation > 0 && string.Equals(key.KeyUID, smartContractUID, StringComparison.Ordinal))
                     return key.GroupKeyHex ?? string.Empty;
             }
-            catch { }
+            catch { readFailed = true; }
 
             try
             {
@@ -167,7 +211,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (local != null && !string.IsNullOrWhiteSpace(local.FrostGroupPublicKey))
                     return local.FrostGroupPublicKey;
             }
-            catch { }
+            catch { readFailed = true; }
 
             try
             {
@@ -182,6 +226,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             catch (Exception ex)
             {
+                readFailed = true;
                 ErrorLogUtility.LogError($"ResolveOnChainGroupPublicKey({smartContractUID}) failed: {ex.Message}", "FrostDkgGuard");
                 return string.Empty;
             }
