@@ -428,10 +428,11 @@ namespace VerifiedXCore.Bitcoin.Services
         private static List<PoolUnlockAllocation>? UnlockPlanOn(List<VBTCBridgeLockState> pool, decimal amountBtc, long height, string? destination)
         {
             var vaults = pool.Select(l => l.SmartContractUID).Distinct(StringComparer.Ordinal).ToList();
+            var cannotSignAt = new Attestation.BtcVaultKeys.CannotSignAt(height);
             var leftOut = vaults
                 .Where(c => Attestation.BtcLegacyFreeze.Active(height) && Attestation.BtcLegacyFreeze.IsLegacyVault(c)
                     || destination != null && Attestation.BtcVaultLedger.CreditRefusal(SmartContractStateTrei.GetSmartContractState(c), destination) != null
-                    || Attestation.BtcVaultKeys.CannotSignRefusal(c, height) != null)
+                    || cannotSignAt.Refusal(c) != null)
                 .ToHashSet(StringComparer.Ordinal);
             var keep = KeepsLockMinimum(height);
             if (destination == null || height < Globals.VaultMinimumPositionHeight)
@@ -493,7 +494,8 @@ namespace VerifiedXCore.Bitcoin.Services
                         paidTo.Add(vault);
             // A vault whose key cannot sign is left out: its part could never be paid, and the exit would wait out its
             // window and fail (and from BridgeAllocationsSignableHeight consensus refuses it).
-            var cannotSign = watched.Where(c => Attestation.BtcVaultKeys.CannotSignRefusal(c, height) != null).ToList();
+            var cannotSignAt = new Attestation.BtcVaultKeys.CannotSignAt(height);
+            var cannotSign = watched.Where(c => cannotSignAt.Refusal(c) != null).ToList();
             HashSet<string> Without(HashSet<string> kind) =>
                 new HashSet<string>((excludeContractUIDs ?? new HashSet<string>()).Concat(kind).Concat(paidTo).Concat(cannotSign), StringComparer.Ordinal);
 

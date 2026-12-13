@@ -208,12 +208,56 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// when it runs at the start of that block; null when it leaves the key's count as it is (no holders, no threshold, or a
         /// retired key below Globals.RetiredKeyHealthHeight). Writes nothing.
         /// </summary>
-        public static int? HealthyHoldersAt(VaultDepositScriptRow key, long vfxHeight, LiteDatabase? db = null)
+        public static int? HealthyHoldersAt(VaultDepositScriptRow key, long vfxHeight, LiteDatabase? db = null) =>
+            HealthyHoldersWith(key, () => new HealthCount(vfxHeight, db), vfxHeight);
+
+        /// <summary><see cref="HealthyHoldersAt"/> on a count of the block at <paramref name="vfxHeight"/>, built only if a key needs it.</summary>
+        private static int? HealthyHoldersWith(VaultDepositScriptRow key, Func<HealthCount> count, long vfxHeight)
         {
             var holders = Holders(key);
             if (holders.Count == 0 || MinSigners(key) <= 0) return null;
-            if (key.RetiredAtVfxHeight == 0) return new HealthCount(vfxHeight, db).Current(holders);
-            return vfxHeight >= Globals.RetiredKeyHealthHeight ? new HealthCount(vfxHeight, db).Retired(holders) : null;
+            if (key.RetiredAtVfxHeight == 0) return count().Current(holders);
+            return vfxHeight >= Globals.RetiredKeyHealthHeight ? count().Retired(holders) : null;
+        }
+
+        /// <summary>
+        /// <see cref="CannotSignRefusal(string?, long, LiteDatabase?)"/> for every vault one operation looks at in the block at a
+        /// height (one transaction's validation, one plan): the holders are counted once for the operation, as
+        /// <see cref="CheckHealth"/> counts them once for a block, and each vault is judged once. It lives only as long as the
+        /// operation: nothing is kept between operations, so a later block, a rollback or a replay always counts afresh.
+        /// </summary>
+        public sealed class CannotSignAt
+        {
+            private readonly long _atHeight;
+            private readonly LiteDatabase? _db;
+            private readonly bool _countsAtThisBlock;
+            private HealthCount? _count;
+            private readonly Dictionary<string, string?> _byVault = new(StringComparer.Ordinal);
+
+            public CannotSignAt(long atHeight, LiteDatabase? db = null)
+            {
+                _atHeight = atHeight;
+                _db = db;
+                _countsAtThisBlock = atHeight >= Globals.CheckBlockHealthHeight && BtcAttestRules.Recording(atHeight) && IsHealthCheckBlock(atHeight);
+            }
+
+            /// <summary>Why nothing new may be debited for the vault's Bitcoin in the block; null when its key can sign.</summary>
+            public string? Refusal(string? scUID)
+            {
+                if (string.IsNullOrEmpty(scUID)) return null;
+                if (_byVault.TryGetValue(scUID, out var known)) return known;
+                return _byVault[scUID] = Judge(scUID);
+            }
+
+            private string? Judge(string scUID)
+            {
+                var key = BtcAttestStore.ScriptRowForVault(scUID, _db);
+                if (key == null) return null;
+                var healthy = key.HealthyHolders;
+                if (_countsAtThisBlock && HealthyHoldersWith(key, () => _count ??= new HealthCount(_atHeight, _db), _atHeight) is { } counted)
+                    healthy = counted;
+                return CannotSignWith(scUID, key, healthy);
+            }
         }
 
         /// <summary>
@@ -675,16 +719,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// as the block's apply counts it before its other block-start steps and its transactions. In any other block, and
         /// below the height, on the count stored.
         /// </summary>
-        public static string? CannotSignRefusal(string? scUID, long atHeight, LiteDatabase? db = null)
-        {
-            var key = BtcAttestStore.ScriptRowForVault(scUID, db);
-            if (key == null) return null;
-            var healthy = key.HealthyHolders;
-            if (atHeight >= Globals.CheckBlockHealthHeight && BtcAttestRules.Recording(atHeight) && IsHealthCheckBlock(atHeight)
-                && HealthyHoldersAt(key, atHeight, db) is { } counted)
-                healthy = counted;
-            return CannotSignWith(scUID, key, healthy);
-        }
+        public static string? CannotSignRefusal(string? scUID, long atHeight, LiteDatabase? db = null) =>
+            new CannotSignAt(atHeight, db).Refusal(scUID);
 
         private static string? CannotSignWith(string? scUID, VaultDepositScriptRow key, int healthy)
         {

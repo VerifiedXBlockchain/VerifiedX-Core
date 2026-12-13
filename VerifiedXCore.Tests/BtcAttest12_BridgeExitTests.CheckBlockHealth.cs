@@ -32,7 +32,7 @@ namespace VerifiedXCore.Tests
         /// send their bond's exit at block 260), and the tip is at 299. The bridge-allocation rule is live; the new rule is unset.
         /// </summary>
         private async Task<((string Uid, string Address, NBitcoin.Script Script) Weak, (string Uid, string Address, NBitcoin.Script Script) Sound,
-            string WeakLock, string SoundLock, int Threshold)> AKeyThatFallsBelowItsSignersAtBlock300(bool byBondExit = false)
+            string WeakLock, string SoundLock, int Threshold)> AKeyThatFallsBelowItsSignersAtBlock300(bool byBondExit = false, bool secondLocks = false)
         {
             await Start();
             SeatTheCommittee();
@@ -64,7 +64,14 @@ namespace VerifiedXCore.Tests
             await Deposit(sound.Script, 1_000_000);
             var weakLock = await Lock(weak.Uid, 0.005M);
             var soundLock = await Lock(sound.Uid, 0.005M);
-            InQueueOrder(weakLock, soundLock);
+            if (secondLocks)
+            {
+                _secondWeakLock = await Lock(weak.Uid, 0.002M);
+                _secondSoundLock = await Lock(sound.Uid, 0.002M);
+                InQueueOrder(weakLock, soundLock, _secondWeakLock, _secondSoundLock);
+            }
+            else
+                InQueueOrder(weakLock, soundLock);
             var key = BtcAttestStore.ScriptRowForVault(weak.Uid)!;
             var threshold = BtcVaultKeys.MinSigners(key);
             Assert.InRange(threshold, 1, 4);
@@ -104,6 +111,7 @@ namespace VerifiedXCore.Tests
         }
 
         private readonly long _priorBondHeight = Globals.ValidatorBondHeight;
+        private string _secondWeakLock = "", _secondSoundLock = "";
 
         private void RestoreCheckBlockGates(long binding, long signable, long checkBlock)
         {
@@ -200,6 +208,34 @@ namespace VerifiedXCore.Tests
                 await RefusedInBlock(VotedPoolUnlock(Minter, (weakLock, weak.Uid, 0.002M)), "needs to sign", 300);
                 await Apply(300);
                 Assert.Equal(threshold - 1, BtcAttestStore.ScriptRowForVault(weak.Uid)!.HealthyHolders);
+            }
+            finally { RestoreCheckBlockGates(binding, signable, checkBlock); }
+        }
+
+        /// <summary>
+        /// A plan drawing on several locks of one vault, judged with the holders counted once for the transaction, gets the
+        /// verdict each lock gets alone; one judge for an operation answers each vault as a fresh judge does.
+        /// </summary>
+        [Fact]
+        public async Task AtACheckBlock_SeveralLocksOfOneVault_AreJudgedAsEachLockAlone()
+        {
+            var (binding, signable, checkBlock) = (Globals.BridgeBurnBindingHeight, Globals.BridgeAllocationsSignableHeight, Globals.CheckBlockHealthHeight);
+            try
+            {
+                var (weak, sound, weakLock, soundLock, _) = await AKeyThatFallsBelowItsSignersAtBlock300(secondLocks: true);
+                Globals.CheckBlockHealthHeight = 300;
+                await RefusedInBlock(VotedPoolUnlock(Minter, (weakLock, weak.Uid, 0.002M)), "needs to sign", 300);
+                await RefusedInBlock(VotedPoolUnlock(Minter, (_secondWeakLock, weak.Uid, 0.002M)), "needs to sign", 300);
+                await RefusedInBlock(VotedPoolUnlock(Minter, (weakLock, weak.Uid, 0.002M), (_secondWeakLock, weak.Uid, 0.002M)), "needs to sign", 300);
+                await RefusedInBlock(VotedPoolUnlock(Minter, (soundLock, sound.Uid, 0.002M), (weakLock, weak.Uid, 0.002M)), "needs to sign", 300);
+                var (ok, why) = await Verify(VotedPoolUnlock(Minter, (soundLock, sound.Uid, 0.002M), (_secondSoundLock, sound.Uid, 0.002M)), 300);
+                Assert.True(ok, why);
+
+                var judge = new BtcVaultKeys.CannotSignAt(300);
+                foreach (var vault in new[] { weak.Uid, sound.Uid, weak.Uid, sound.Uid })
+                    Assert.Equal(BtcVaultKeys.CannotSignRefusal(vault, 300), judge.Refusal(vault));
+                Assert.NotNull(judge.Refusal(weak.Uid));
+                Assert.Null(judge.Refusal(sound.Uid));
             }
             finally { RestoreCheckBlockGates(binding, signable, checkBlock); }
         }
