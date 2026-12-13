@@ -450,6 +450,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Whether a re-key that takes the 80% step (FrostDkgAttestation.RekeyStepsDown) to replace <paramref name="replaced"/>
+        /// with a key held by <paramref name="newHolders"/> leaves the vault better off under the seats' rooms rule at
+        /// <paramref name="height"/>: the new key, signing with the count every re-key's key signs with, is not due as it is made (its room is above the
+        /// spare), or its room is larger than the replaced key's by at least the spare. A key from 80% to 90% of the seats can be
+        /// due as it is made (60 seats, 53 holders: room 3, spare 3): replacing a key with one no better made the vault re-key and
+        /// sweep each time the step came round. True where the rooms rule does not apply (below the roles height or the floor).
+        /// </summary>
+        public static bool SteppedKeyImproves(VaultDepositScriptRow replaced, IEnumerable<string> newHolders, long height, LiteDatabase? db = null)
+        {
+            var rooms = SeatRooms.For(height, db);
+            if (rooms == null) return true;
+            var holders = newHolders.Distinct(StringComparer.Ordinal).ToList();
+            var threshold = FrostDkgAttestation.CeremonyThreshold(holders.Count, FrostDkgAttestation.RekeyThresholdPercentAt(height), replaced.SmartContractUID);
+            var room = rooms.Room(holders, threshold);
+            return room > rooms.Spare || room >= rooms.Room(Holders(replaced), MinSigners(replaced)) + rooms.Spare;
+        }
+
+        /// <summary>
+        /// Whether a re-key judged at <paramref name="height"/> of <paramref name="replaced"/>, held by <paramref name="newHolders"/>,
+        /// needs only the 80% step: the key has been due long enough (FrostDkgAttestation.RekeyStepsDown) and, from
+        /// <see cref="Globals.SweepAndStepAgreeHeight"/>, the new key leaves the vault better off (<see cref="SteppedKeyImproves"/>).
+        /// Block validation, the leader before its ceremony and the leader's check of the result all ask this.
+        /// </summary>
+        public static bool RekeySteppedDown(VaultDepositScriptRow replaced, IEnumerable<string> newHolders, long height, LiteDatabase? db = null) =>
+            FrostDkgAttestation.RekeyStepsDown(height, replaced.RekeyDueSinceVfxHeight)
+            && (height < Globals.SweepAndStepAgreeHeight || SteppedKeyImproves(replaced, newHolders, height, db));
+
+        /// <summary>
         /// The vault's held sats (unspent or pinned) under each of the given keys, from one read of the vault's coins that
         /// are still held: unspent ones by their index, pinned ones by status.
         /// </summary>
@@ -912,7 +940,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var judgedAt = saved != null ? siblingOf!.RekeyDueSinceVfxHeight : vfxHeight;
             // From Globals.RekeyFloorStepHeight a key due for three days is replaced with 80% of the eligible validators: how long
             // it has been due is counted to this block, for a key made on another branch too.
-            var steppedDown = FrostDkgAttestation.RekeyStepsDown(vfxHeight, replaced.RekeyDueSinceVfxHeight);
+            // From Globals.SweepAndStepAgreeHeight only when the new key leaves the vault better off (RekeySteppedDown). A sibling is
+            // judged as before: refusing it would leave the Bitcoin paid to its key on the other branch with no way back.
+            var steppedDown = siblingOf != null
+                ? FrostDkgAttestation.RekeyStepsDown(vfxHeight, replaced.RekeyDueSinceVfxHeight)
+                : RekeySteppedDown(replaced, proof.Participants ?? new List<string>(), vfxHeight, db);
             var ceremonyError = FrostDkgAttestation.Validate(feature, keyUid, proof.Owner ?? "",
                 () => eligibleBefore
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)

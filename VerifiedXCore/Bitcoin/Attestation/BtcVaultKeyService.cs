@@ -148,8 +148,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vault == null) return (false, "the vault is not in state");
             var all = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetPublicValidators(), tip + 1);
             var reachable = await FrostMPCService.ProbeValidatorReachability(all);
-            var steppedDown = FrostDkgAttestation.RekeyStepsDown(tip + 1, key.RekeyDueSinceVfxHeight);
-            var share = FrostDkgAttestation.RekeyParticipation(tip + 1, key.RekeyDueSinceVfxHeight);
+            // The 80% step only when a key from the reachable validators would leave the vault better off (BtcVaultKeys.RekeySteppedDown,
+            // as block validation judges it); the result is checked again on who actually took part.
+            var steppedDown = BtcVaultKeys.RekeySteppedDown(key, reachable.Select(v => v.ValidatorAddress), tip + 1);
+            var share = FrostDkgAttestation.RekeyParticipation(tip + 1, steppedDown ? key.RekeyDueSinceVfxHeight : 0);
             var shortfall = FrostDkgAttestation.PreCeremonyShortfall(reachable.Count, false, all.Count, share);
             if (shortfall != null) return (false, shortfall);
 
@@ -161,7 +163,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var result = run.Result;
             if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");
             var resultError = FrostDkgAttestation.CeremonyResultError(run.ContractUID!, result.GroupPublicKey, result.TaprootAddress, result.DKGProof, result.ParticipantAddresses, false, me, rekeyOf: vaultUid,
-                rekeySteppedDown: steppedDown);
+                rekeySteppedDown: steppedDown && BtcVaultKeys.RekeySteppedDown(key, result.ParticipantAddresses ?? new List<string>(), tip + 1));
             if (resultError != null) return (false, resultError);
 
             var rekey = new BtcRekey { ContractUID = vaultUid, DKGProof = result.DKGProof ?? "" };
