@@ -362,7 +362,7 @@ namespace VerifiedXCore
         /// so a later block again: 120,000 leaves about a day (7,200 blocks a day) to upgrade every Marigold node first. Move
         /// it if the devnet is near it before the rollout.
         /// </summary>
-        public const long CustomTestNetVaultRemainderMinimumHeight = 120_000;
+        public const long CustomTestNetVaultRemainderMinimumHeight = 123_000;
 
         /// <summary>
         /// Marigold's height for the trust-model rules (the seats, slashing, drawn committees and finality, the Base V6
@@ -456,7 +456,7 @@ namespace VerifiedXCore
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
         /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
         /// </summary>
-        public const long CustomTestNetContractReadLimitsHeight = 120_000;
+        public const long CustomTestNetContractReadLimitsHeight = 123_000;
         /// <summary>
         /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
         /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
