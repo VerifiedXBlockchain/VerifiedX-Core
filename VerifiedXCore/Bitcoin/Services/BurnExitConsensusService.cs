@@ -2304,6 +2304,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal static async Task RetryUnminedPoolUnlocks(long currentBlock)
         {
+            if (!Globals.IsBlockCaster) return; // a node that is not a caster leaves it as it is (see CheckForStuckExits)
             foreach (var record in _processedBurns.Values.Where(r => !RoundRunning(r.BaseBurnTxHash) && UnlockToRemake(r, currentBlock, stillPooled: InThisMempool) != null).ToList())
             {
                 if (UnlockToRemake(record, currentBlock, VBTCBridgeConsumedBurn.IsBurnUsedAnywhere, InThisMempool) == false) { record.CompletionBroadcastAtBlock = 0; record.RedemptionSeenAtBlock = currentBlock; continue; } // mined
@@ -2396,6 +2397,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static async Task RemakeExitsThatLostALock(long currentBlock)
         {
+            if (!Globals.IsBlockCaster) return; // a node that is not a caster leaves it as it is (see CheckForStuckExits)
             foreach (var record in _processedBurns.Values.Where(r => !RoundRunning(r.BaseBurnTxHash) && SentPlanLostALock(r)).ToList())
             {
                 if (!_activeRounds.TryAdd(record.BaseBurnTxHash, 0)) continue; // a round started on it meanwhile
@@ -2555,6 +2557,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     continue;
                 }
+
+                // A node that is not a block caster leaves the exit as it is. Its round could elect no handler (its own
+                // proposal is not of the committee), and its sweep takes no pending burn (ProcessPendingBurns), so the
+                // reset left the burn pending here for good. The committee's casters hold the burn themselves, and this
+                // node takes it up again once it is a caster again.
+                if (!Globals.IsBlockCaster) continue;
 
                 LogUtility.Log($"[BurnExitConsensus] Stuck exit: {stuck.BaseBurnTxHash} (status={stuck.Status}). Retrying.", "BurnExitConsensusService");
                 // Another caster was elected with the votes and its exit has not reached the chain since: it is passed over

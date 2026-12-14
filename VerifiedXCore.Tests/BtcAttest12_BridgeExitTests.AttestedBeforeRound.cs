@@ -65,5 +65,42 @@ namespace VerifiedXCore.Tests
                 Globals.IsBlockCaster = priorCaster;
             }
         }
+
+        /// <summary>
+        /// An exit whose handler did not bring it on chain is taken to a new round by the casters. A node that has left the
+        /// committee leaves it as it is: its round could elect no handler and its sweep takes no pending burn, so the reset
+        /// left the burn pending there for good.
+        /// </summary>
+        [Fact]
+        public async Task AStuckExit_IsLeftAsItIs_ByANodeThatIsNoLongerACaster()
+        {
+            await Start();
+            var burn = NewBurn();
+            var priorCaster = Globals.IsBlockCaster;
+            var record = BtcExitRecord(burn, 400_000, BtcDest);
+            record.Status = BurnExitStatus.ConsensusReached;
+            record.HandlerCasterAddress = Signers[1].Address;
+            record.DetectedAtBlock = record.StateSinceBlock = -1_000;           // agreed long before the stuck check's threshold
+            TrackedBurns[burn] = record;
+            try
+            {
+                Globals.IsBlockCaster = false;
+                await TheStuckExitCheck();
+                Assert.Equal(BurnExitStatus.ConsensusReached, record.Status);
+                Assert.Equal(Signers[1].Address, record.HandlerCasterAddress);
+                Assert.Empty(record.PassedOverHandlers);
+
+                // A caster passes the handler over and holds a new round.
+                Globals.IsBlockCaster = true;
+                await TheStuckExitCheck();
+                Assert.True(record.PassedOverHandlers.ContainsKey(Signers[1].Address));
+                Assert.NotEqual(BurnExitStatus.ConsensusReached, record.Status);
+            }
+            finally
+            {
+                TrackedBurns.TryRemove(burn, out _);
+                Globals.IsBlockCaster = priorCaster;
+            }
+        }
     }
 }
