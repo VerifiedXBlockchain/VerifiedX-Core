@@ -795,23 +795,48 @@ namespace VerifiedXCore.Services
         /// most <see cref="MaxProbeAttestations"/> entries goes as it is stored. A longer one (a copy a peer padded, kept as
         /// received because enough of it verified) is refused by every validator as oversized, which would cost this caster
         /// its acknowledgements: it goes with only the entries that count here as the block's verifier counts them at its height
-        /// (committee members, once each, signatures that verify), at most that many. Only the probe changes; the stored block and the certificate it serves do not.
+        /// (committee members, once each, signatures that verify), at most that many. A validator also refuses a whole probe
+        /// over one missing or empty text its request takes (an entry's address or signature, a witness's fields, the
+        /// certificate's own): the probe goes without such entries and witnesses, none of which counts, and with the block's
+        /// own hash, producer and parent for a missing one of the certificate's. Only the probe changes; the stored block and
+        /// the certificate it serves do not.
         /// </summary>
         internal static ConsensusCertificate? ProbeCertificate(Block block)
         {
             var certificate = block.ConsensusCertificate;
             if (certificate?.Attestations == null || certificate.Attestations.Count == 0) return null;
-            if (certificate.Attestations.Count <= MaxProbeAttestations) return certificate;
+            var entries = certificate.Attestations;
+            if (entries.Count > MaxProbeAttestations)
+            {
+                var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, MaxProbeAttestations, counted);
+                if (counted.Count == 0) return null;
+                entries = entries.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList(); // an entry that names nobody is none of the counted
+            }
+            if (ReferenceEquals(entries, certificate.Attestations) && Sendable(certificate)) return certificate;
 
-            var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-            ConsensusCertificateVerifier.CountAttestationsAsAt(block, certificate.Attestations, MaxProbeAttestations, counted);
-            if (counted.Count == 0) return null;
+            var sendable = entries.Where(Named).Select(WithCompleteWitnesses).ToList();
+            if (sendable.Count == 0) return null;
             return new ConsensusCertificate
             {
-                BlockHeight = certificate.BlockHeight, BlockHash = certificate.BlockHash, WinnerAddress = certificate.WinnerAddress, PrevHash = certificate.PrevHash,
-                Attestations = certificate.Attestations.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList(), // an entry that names nobody is none of the counted
+                BlockHeight = certificate.BlockHeight, BlockHash = Or(certificate.BlockHash, block.Hash), WinnerAddress = Or(certificate.WinnerAddress, block.Validator),
+                PrevHash = Or(certificate.PrevHash, block.PrevHash), Attestations = sendable,
             };
         }
+
+        private static bool Sendable(ConsensusCertificate c) =>
+            !string.IsNullOrEmpty(c.BlockHash) && !string.IsNullOrEmpty(c.WinnerAddress) && !string.IsNullOrEmpty(c.PrevHash)
+            && c.Attestations.All(a => Named(a) && (a.Proof == null || a.Proof.All(Complete)));
+
+        private static bool Named(CasterAttestation? a) => a != null && !string.IsNullOrEmpty(a.CasterAddress) && !string.IsNullOrEmpty(a.Signature);
+
+        private static bool Complete(AttestationWitness? w) =>
+            w != null && !string.IsNullOrEmpty(w.CasterAddress) && !string.IsNullOrEmpty(w.Text) && !string.IsNullOrEmpty(w.Signature);
+
+        private static CasterAttestation WithCompleteWitnesses(CasterAttestation a) => a.Proof == null || a.Proof.All(Complete) ? a
+            : new CasterAttestation { CasterAddress = a.CasterAddress, Signature = a.Signature, Timestamp = a.Timestamp, Text = a.Text, Proof = a.Proof.Where(Complete).ToList() };
+
+        private static string Or(string? value, string fallback) => string.IsNullOrEmpty(value) ? fallback : value;
 
         private static async Task ProbeIfDueAsync()
         {

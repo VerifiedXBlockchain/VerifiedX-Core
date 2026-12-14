@@ -86,6 +86,37 @@ namespace VerifiedXCore.Tests
             Assert.False(string.IsNullOrEmpty(answer.Reason));
         }
 
+        /// <summary>
+        /// A short certificate with an entry that names no caster: the web layer refuses a probe carrying it as it is, so the
+        /// probe goes without that entry and reaches the validator's answer.
+        /// </summary>
+        [Fact]
+        public async Task AProbeOfAShortCertificateWithAnEntryThatNamesNobody_ReachesTheValidatorsAnswer()
+        {
+            var tip = new Block { Height = 107_681, Hash = "aa", PrevHash = "bb", Validator = "xV", Version = 1 };
+            tip.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = tip.Height, BlockHash = tip.Hash, WinnerAddress = tip.Validator, PrevHash = tip.PrevHash,
+                Attestations = new List<CasterAttestation>
+                {
+                    new() { CasterAddress = "xA", Signature = "sa" },
+                    new() { CasterAddress = null!, Signature = "sn" },
+                    new() { CasterAddress = "xB", Signature = "sb" },
+                },
+            };
+            VreeProbe Probe(ConsensusCertificate? certificate) => new()
+            {
+                Height = tip.Height, Hash = tip.Hash, PrevHash = tip.PrevHash, Validator = tip.Validator, Version = tip.Version, Prober = "xP", Certificate = certificate,
+            };
+
+            var (asStored, _) = await Post("ProbeTip", Probe(tip.ConsensusCertificate));
+            Assert.Equal(HttpStatusCode.BadRequest, asStored);
+
+            var (status, body) = await Post("ProbeTip", Probe(VreeService.ProbeCertificate(tip)));
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.NotNull(JsonConvert.DeserializeObject<VreeProbeAnswer>(body));
+        }
+
         [Fact]
         public async Task Health_ShowsHowLongTheTipHasStoodStill_ThroughAStallOfTheWholeNetwork()
         {

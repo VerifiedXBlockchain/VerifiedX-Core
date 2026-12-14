@@ -1547,6 +1547,16 @@ namespace VerifiedXCore
         public static long NftSaleFieldBoundHeight = long.MaxValue;
         public const long NftSaleFieldBoundTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a sale start of any contract, not only a watched vault, is refused once the contract keeps
+        /// BtcVaultLedger.MaxPurchaseKeys purchase keys (BtcVaultLedger.SaleRefusal). Each completed or cancelled sale adds
+        /// its key to the contract's state document for good, so without a count its sales could grow the document toward
+        /// LiteDB's limit; the contract can still change hands by Transfer(). A tightening rule: a node without it accepts
+        /// every block a node with it does. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long NftPurchaseKeyCapHeight = long.MaxValue;
+        public const long NftPurchaseKeyCapTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vBTC V2 vault's UID is made from its owner's address: the part before its time is the hash of the owner,
         /// the time and a counter (FrostDkgAttestation.UidBoundTo), so nobody but the owner can create a vault under the UID its key
         /// ceremony ran under, and a node with no record of the vault cannot hand out another's deposit address under it.
@@ -1692,7 +1702,7 @@ namespace VerifiedXCore
         /// stop the vault's bridge locks, and are counted for the sweep fees kept back from its owner, only when a sweep could
         /// move them (BtcCanonicalWithdrawal.MovableSweeps): below it a coin of 576 to 2,085 sats left alone under a key, which
         /// no sweep can take, stopped the vault's locks for good. And a re-key after the 80% step must give the vault a key with
-        /// more room than its current one (FrostDkgAttestation.SteppedKeyImproves): below it a stepped key could be due again
+        /// more room than its current one (BtcVaultKeys.SteppedKeyImproves): below it a stepped key could be due again
         /// at once, and the vault re-keyed and swept every three days.
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
@@ -1713,11 +1723,13 @@ namespace VerifiedXCore
         public const long SaleEntriesPaymentsOnlyTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height the royalty and evolving rules on a rewrite (LedgerIntegrityRules.RoyaltyUnchangedByRewrite,
-        /// EvolutionNeedsAnEvolvingContract) judge only the transaction types whose contract call VerifyTX's function dispatch
-        /// checks. Another type naming a rewrite is either applied as nothing (a plain payment's Data) or refused by its own
-        /// rules (a vault creation that is not a Mint()). Below it the royalty rule judges every type. A loosening rule for
-        /// those other types: a node without it refuses a block carrying one whose royalty the rule would refuse.
-        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// EvolutionNeedsAnEvolvingContract) and the vault rules on a rewrite (VaultCodeUnchanged,
+        /// VaultNotCreatedByRewrite) judge only the transaction types whose contract call VerifyTX's function dispatch
+        /// checks. Another type naming a rewrite is either applied as nothing (a plain payment's Data) or refused by its
+        /// own rules (a vault creation that is not a Mint()). Below it the royalty and vault rules judge every type. A
+        /// loosening rule for those other types: a node without it refuses a block carrying one that those rules would
+        /// refuse. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in
+        /// GlobalsNetworkHeights.
         /// </summary>
         public static long RewriteRuleTypesHeight = long.MaxValue;
         public const long RewriteRuleTypesTestnetHeight = long.MaxValue;

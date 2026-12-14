@@ -334,7 +334,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var uid = data["ContractUID"]?.Type == JTokenType.String ? (string)data["ContractUID"]! : null;
                 var everySale = height >= Globals.NftSaleFieldBoundHeight;
                 var vault = !string.IsNullOrEmpty(uid) && BtcAttestBalance.IsAttestedVault(uid);
-                if (!vault && !everySale) return null;
+                if (!vault && !everySale) return ContractPurchaseKeyCapRefusal(function, uid, height);
                 // Any other contract's sale is read as its validation and apply read it, so a key that looks like a date
                 // stays the text they keep; a vault's is read as its own rule always read it.
                 if (!vault) data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
@@ -353,7 +353,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (buyer == null || !VerifiedXCore.Utilities.AddressValidateUtility.ValidateRBXAddress(buyer))
                         return $"A sale of {what} {uid} names its buyer as a valid address.";
                 }
-                if (!vault) return null;
+                if (!vault) return ContractPurchaseKeyCapRefusal(function, uid, height);
                 if (function == "Sale_Start()" || function == "M_Sale_Start()")
                 {
                     var state = SmartContractStateTrei.GetSmartContractState(uid);
@@ -365,6 +365,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return null;
             }
             catch (Newtonsoft.Json.JsonException) { return null; } // unreadable data is refused by the sale's own rules
+        }
+
+        /// <summary>
+        /// From Globals.NftPurchaseKeyCapHeight a sale start of any contract that is not a watched vault is refused once the
+        /// contract keeps <see cref="MaxPurchaseKeys"/> purchase keys, as a vault's is: each completed or cancelled sale adds
+        /// its key to the contract's state document for good. After that the contract can still change hands by Transfer().
+        /// </summary>
+        private static string? ContractPurchaseKeyCapRefusal(string? function, string? uid, long height)
+        {
+            if (height < Globals.NftPurchaseKeyCapHeight || string.IsNullOrEmpty(uid)) return null;
+            if (function != "Sale_Start()" && function != "M_Sale_Start()") return null;
+            return SmartContractStateTrei.GetPurchaseKeyCount(uid) >= MaxPurchaseKeys
+                ? $"Contract {uid} has been sold {MaxPurchaseKeys} times, the most it keeps; it can change hands by Transfer()."
+                : null;
         }
 
         /// <summary>
