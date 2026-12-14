@@ -285,11 +285,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Says where this holder is to <paramref name="peers"/>; returns how many kept it. The address signed is the one
         /// most of them see its requests come from: when that is not the one just signed, it is signed and sent once more.
         /// What a validator kept this node keeps too, by the same checks: when it leads, it is asked for its own share
-        /// like every other holder, at the address held here.
+        /// like every other holder, at the address held here. Only a node that holds a share filed under the address says
+        /// so: another node running a wallet with the same address, but without the share, would draw the signing
+        /// requests away from the node that can answer them.
         /// </summary>
         internal static async Task<int> AnnounceAsync(string me, List<VBTCValidator> peers)
         {
             if (!FrostHolderIdentity.RecordedHolders().Contains(me)) return 0;
+            if (!Models.FrostValidatorKeyStore.Filings().Any(f => string.Equals(f.ValidatorAddress, me, StringComparison.Ordinal))) return 0;
             for (var attempt = 0; ; attempt++)
             {
                 var ip = _myAddress ?? "";
