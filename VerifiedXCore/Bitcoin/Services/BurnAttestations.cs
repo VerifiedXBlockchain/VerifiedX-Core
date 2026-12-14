@@ -228,20 +228,51 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The reads of Base under way, by burn: an ask that comes while one is read waits for that read, and costs no other.
-        /// Every caster that holds a burn asks the seats for it, at about the same time.
+        /// Every caster that holds a burn asks the seats for it, at about the same time. A read that ends with none made (its
+        /// asker's share of reads was spent) is null: an ask waiting for it then tries for itself.
         /// </summary>
-        private static readonly ConcurrentDictionary<string, Task<BaseBridgeService.BurnRead>> _readsUnderWay = new(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, Task<BaseBridgeService.BurnRead?>> _readsUnderWay = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// This seat's Base read of a burn, kept for a few minutes: each read costs two providers. A read not kept, and not
-        /// under way for another ask (<see cref="_readsUnderWay"/>), counts to the whole budget and to
+        /// This seat's Base read of a burn, kept for a few minutes: each read costs two providers. One ask reads a burn at a
+        /// time (<see cref="_readsUnderWay"/>), and asks that come meanwhile share its read. The ask that reads is chosen
+        /// first, and the kept reads are looked at again once it is, so only a read made counts: to the whole budget and to
         /// <paramref name="asker"/>'s own share of it.
         /// </summary>
         private static async Task<BaseBridgeService.BurnRead> ReadAsync(string burnHash, bool vfxExit, string asker)
         {
             var key = $"{Hash(burnHash)}|{vfxExit}";
-            if (_reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < (known.Read.NotYet ? NotYetKept : ReadKept)) return known.Read;
-            if (_readsUnderWay.TryGetValue(key, out var underWay)) return await underWay;
+            while (true)
+            {
+                if (Kept(key) is { } kept) return kept;
+                var reading = new TaskCompletionSource<BaseBridgeService.BurnRead?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var started = _readsUnderWay.GetOrAdd(key, reading.Task);
+                if (started != reading.Task)
+                {
+                    if (await started is { } shared) return shared;
+                    continue;                                     // that ask made no read: this one tries for itself
+                }
+                try
+                {
+                    // Kept by a read that ended between the look above and this ask's turn: no read is made, none is counted.
+                    if (Kept(key) is { } justKept) { reading.SetResult(justKept); return justKept; }
+                    if (Spend(asker) is { } refused) { reading.SetResult(null); return refused; }
+                    var read = await ReadOnceAsync(burnHash, vfxExit, key);
+                    reading.SetResult(read);
+                    return read;
+                }
+                catch (Exception ex) { reading.TrySetException(ex); throw; }
+                finally { _readsUnderWay.TryRemove(new KeyValuePair<string, Task<BaseBridgeService.BurnRead?>>(key, reading.Task)); }
+            }
+        }
+
+        /// <summary>The read of a burn this seat keeps, while it is kept.</summary>
+        private static BaseBridgeService.BurnRead? Kept(string key) =>
+            _reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < (known.Read.NotYet ? NotYetKept : ReadKept) ? known.Read : null;
+
+        /// <summary>One read counted to the whole budget and to <paramref name="asker"/>'s share; why not, when either is spent.</summary>
+        private static BaseBridgeService.BurnRead? Spend(string asker)
+        {
             lock (_readsByAsker)
             {
                 var now = DateTime.UtcNow;
@@ -258,18 +289,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 _recentReads.Enqueue(now);
                 if (mine == null) _readsByAsker[asker] = mine = new Queue<DateTime>();
                 mine.Enqueue(now);
+                return null;
             }
-            var reading = new TaskCompletionSource<BaseBridgeService.BurnRead>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var started = _readsUnderWay.GetOrAdd(key, reading.Task);
-            if (started != reading.Task) return await started;   // another ask began it meanwhile
-            try
-            {
-                var read = await ReadOnceAsync(burnHash, vfxExit, key);
-                reading.SetResult(read);
-                return read;
-            }
-            catch (Exception ex) { reading.SetException(ex); throw; }
-            finally { _readsUnderWay.TryRemove(new KeyValuePair<string, Task<BaseBridgeService.BurnRead>>(key, reading.Task)); }
         }
 
         private static async Task<BaseBridgeService.BurnRead> ReadOnceAsync(string burnHash, bool vfxExit, string key)

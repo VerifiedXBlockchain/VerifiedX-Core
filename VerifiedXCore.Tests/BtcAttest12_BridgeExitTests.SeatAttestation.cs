@@ -208,6 +208,19 @@ namespace VerifiedXCore.Tests
                 var answers = await Task.WhenAll(Signers.Skip(1).Select(asker => Task.Run(() => BurnAttestations.SignAsync(claim, 1, asker.Address))));
                 Assert.Equal(1, reads);
                 Assert.All(answers, a => Assert.True(a.Signature != null, a.Refusal));
+
+                // An asker whose share of reads is spent reads nothing for another: asking together, the other asker's ask
+                // is read, whichever of the two came first.
+                BurnAttestations.ResetReadsForTests();
+                var spent = Signers[1].Address;
+                for (var i = 0; i < BurnAttestations.ReadsPerAskerPerMinute; i++)
+                    await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = NewBurn(), BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest, Burner = SeatBurner }, 1, spent);
+                reads = 0;
+                var together = await Task.WhenAll(Task.Run(() => BurnAttestations.SignAsync(claim, 1, spent)), Task.Run(() => BurnAttestations.SignAsync(claim, 1, Signers[2].Address)));
+                // The spent asker is refused, or shares the other's read when that began first: it costs a read either way.
+                Assert.True(together[0].Signature != null || (together[0].Refusal ?? "").Contains("this asker's requests"), together[0].Refusal);
+                Assert.True(together[1].Signature != null, together[1].Refusal);
+                Assert.Equal(1, reads);
             }
             finally
             {
