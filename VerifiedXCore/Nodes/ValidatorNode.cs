@@ -638,6 +638,7 @@ namespace VerifiedXCore.Nodes
             var nextBlock = JsonConvert.DeserializeObject<Block>(data, JsonSecurityHelper.PeerObjectSettings);
 
             if (nextBlock == null) return;
+            BlockStaging.TrimCertificate(nextBlock);   // only entries that could count, as a staged or fetched block keeps
 
             var lastBlockHeight = Globals.LastBlock.Height;
             if (lastBlockHeight < nextBlock.Height)
