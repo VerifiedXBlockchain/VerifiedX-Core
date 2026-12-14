@@ -428,13 +428,17 @@ namespace VerifiedXCore.Bitcoin.Services
                 bool paid, dropped = false;
                 lock (record.Sync) // a round starts under it: one that has started keeps its record
                 {
-                    paid = record.Status == BurnExitStatus.Pending && record.CompletionVfxTxHash.Length == 0 && record.BtcTxHash.Length == 0
+                    var redeemedOnChain = record.Status == BurnExitStatus.Pending && record.BtcTxHash.Length == 0
                         && (redeemed ?? RedemptionIsComplete)(record.BaseBurnTxHash);
-                    var refunded = paid && record.ExitType == BurnExitType.BtcExit && IsBurnRefundedOnChain(record.BaseBurnTxHash);
+                    // A refund ends the burn even when this caster's record still names the exit it followed before the
+                    // refund round (it went back to pending when its own round fell short): it takes no more rounds.
+                    var refunded = redeemedOnChain && record.ExitType == BurnExitType.BtcExit && IsBurnRefundedOnChain(record.BaseBurnTxHash);
+                    paid = refunded || (redeemedOnChain && record.CompletionVfxTxHash.Length == 0);
                     if (paid && (record.ExitType == BurnExitType.VfxPoolUnlock || refunded))
                     {
                         record.Status = BurnExitStatus.Complete;
                         record.IsRefund = refunded;
+                        if (refunded) record.CompletionVfxTxHash = ""; // the failed exit's hash is not the refund's
                         record.RedemptionSeenAtBlock = Math.Max(1, tip);
                         record.RedemptionMissingSinceBlock = 0;
                         // The chain paying the burn shows it is one: a record a caster's alert made is no longer an alert

@@ -400,6 +400,68 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void AnExitRefundedWhileThisCastersRoundFellShort_LeavesTheSweep_ThoughItsRecordNamesTheFailedExit()
+        {
+            Globals.BridgeBurnRefundHeight = 1;
+            // This caster followed the exit consensus sent (its record names that exit), the exit failed by rule, and this
+            // caster's refund round fell short: it is pending again, still naming the failed exit.
+            var refunded = TrackRefund(56, BurnExitStatus.InConsensus, r => r.CompletionVfxTxHash = "failed-exit-tx");
+            NoteShortRound(refunded, TimeUtil.GetTime() - RetryBackoffDue);
+            VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState
+            {
+                BaseBurnTxHash = refunded.BaseBurnTxHash, ExitTxHash = "failed-exit-tx", BtcTxHash = VBTCBridgeBtcExitState.FailedMarkerPrefix + "rule",
+            });
+            // The other casters reached the refund and it is on chain.
+            RefundOnChain(refunded.BaseBurnTxHash, 995);
+
+            Assert.DoesNotContain(refunded, Sweep()); // no round for it
+            Assert.Same(refunded, ProcessedBurnForTests(refunded.BaseBurnTxHash)); // and the caster still knows the burn
+            Assert.Equal(BurnExitStatus.Complete, refunded.Status);
+            Assert.True(refunded.IsRefund);
+            Assert.Equal("", refunded.CompletionVfxTxHash);
+            Assert.Equal(1_000, refunded.RedemptionSeenAtBlock);
+            Assert.DoesNotContain(refunded, Sweep()); // nor in any later sweep
+
+            // A reorganisation that removes the refund puts the burn to a new round.
+            RefundRolledBack();
+            Assert.Equal(0, ReopenUnlocksTheChainLost(1_001, stateIsSettled: () => true));
+            Assert.Equal(1, ReopenUnlocksTheChainLost(1_001 + RedemptionMissingBlocks, stateIsSettled: () => true));
+            Assert.Equal(BurnExitStatus.Pending, refunded.Status);
+            Assert.Contains(refunded, Sweep());
+        }
+
+        [Fact]
+        public void AnExitNotRefunded_WhoseRoundFellShort_KeepsItsRounds()
+        {
+            Globals.BridgeBurnRefundHeight = 1;
+            // Failed on chain, refund not yet reached: the burn still needs this caster's vote.
+            var failed = TrackRefund(57, BurnExitStatus.InConsensus, r => r.CompletionVfxTxHash = "failed-exit-tx");
+            NoteShortRound(failed, TimeUtil.GetTime() - RetryBackoffDue);
+            VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState
+            {
+                BaseBurnTxHash = failed.BaseBurnTxHash, ExitTxHash = "failed-exit-tx", BtcTxHash = VBTCBridgeBtcExitState.FailedMarkerPrefix + "rule",
+            });
+            // Redeemed but not refunded (Bitcoin has paid a part, the exit is open): this caster's own exit is kept too.
+            var partPaid = Track(58, BurnExitType.BtcExit, BurnExitStatus.InConsensus, r => r.CompletionVfxTxHash = "sent-exit-tx");
+            NoteShortRound(partPaid, TimeUtil.GetTime() - RetryBackoffDue);
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(partPaid.BaseBurnTxHash, "BTC_EXIT_COMPLETE", "report", 995));
+
+            var sweep = Sweep();
+
+            Assert.Contains(failed, sweep);
+            Assert.Contains(partPaid, sweep);
+            Assert.All(new[] { failed, partPaid }, r => Assert.Equal(BurnExitStatus.Pending, r.Status));
+            Assert.All(new[] { failed, partPaid }, r => Assert.False(r.IsRefund));
+        }
+
+        /// <summary>Enough seconds in the past that a burn noted short once is due for its next round.</summary>
+        private const long RetryBackoffDue = 3_600;
+
+        /// <summary>The burns this test tracks that the caster's sweep puts to a round, as ProcessPendingBurns picks them.</summary>
+        private List<ProcessedBurnRecord> Sweep() =>
+            WithoutRedeemed(SweepOrder(DueForARound(Records.Values.Where(r => _burns.Contains(r.BaseBurnTxHash)), TimeUtil.GetTime())));
+
+        [Fact]
         public async Task AHandlerWhoseRefundIsRefused_BecauseTheChainAlreadyHoldsOne_KeepsTheBurnWatched()
         {
             Globals.BridgeBurnRefundHeight = 1;
