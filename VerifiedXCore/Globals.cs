@@ -1773,6 +1773,17 @@ namespace VerifiedXCore
         /// </summary>
         public static long WithdrawalGateBlockHeightHeight = long.MaxValue;
         public const long WithdrawalGateBlockHeightTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this checkpoint height a checkpoint's state commitment (Services.CheckpointCommitment) leaves out a row's field
+        /// when it holds the value its class gives it, which is also the value a row without the field is read back as. Below it
+        /// rows are hashed as stored, so a row written before a field existed (lacking it) and the same row written by a node
+        /// that replayed the chain (holding the field at that value) commit to different values on the same chain. A node
+        /// without this rule computes different commitments from the height, so every finality voter must run it before the
+        /// height is set. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in
+        /// GlobalsNetworkHeights.
+        /// </summary>
+        public static long CommitmentDefaultFieldsHeight = long.MaxValue;
+        public const long CommitmentDefaultFieldsTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

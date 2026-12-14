@@ -29,7 +29,8 @@ namespace VerifiedXCore.Services
     /// <item>A checkpoint is every block whose height is a multiple of <see cref="Globals.FinalityEpochBlocks"/>.</item>
     /// <item>commit(t) = SHA256(commit(t - E) | every row of chain state), over every collection the snapshots copy
     /// (StateSnapshotService: the chain-derived state a replay rebuilds), each row in a canonical form (keys sorted, numbers
-    /// in one spelling, the write height left out), ordered by collection and then key.</item>
+    /// in one spelling, the write height left out and, from <see cref="Globals.CommitmentDefaultFieldsHeight"/>, a field
+    /// at its class's own value left out), ordered by collection and then key.</item>
     /// <item>It is computed as block t + 1 starts, so it covers the state through block t, and stored: a replay computes it
     /// again, a snapshot copies it, the rollback guard sees it.</item>
     /// </list>
@@ -95,8 +96,9 @@ namespace VerifiedXCore.Services
                 // Accounts and contracts are numbered by the order a node inserted them (an auto id), which differs between
                 // nodes that applied the same blocks: they are keyed by their address and UID, and the number is left out.
                 var natural = NaturalKeys.TryGetValue(tag, out var field) ? field : null;
+                var defaults = checkpoint >= Globals.CommitmentDefaultFieldsHeight ? DefaultFields(tag, db) : null;
                 var all = db.GetCollection(coll).FindAll()
-                    .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null)))
+                    .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null, defaults)))
                     .OrderBy(r => r.Key, StringComparer.Ordinal);
                 Add(tag);
                 foreach (var (key, row) in all)
@@ -116,12 +118,61 @@ namespace VerifiedXCore.Services
             ["scstate"] = "SmartContractUID",
         };
 
-        /// <summary>A row in canonical form: its fields by name, the write height left out (and the auto id, when the row has a key of its own).</summary>
-        internal static string CanonicalRow(BsonDocument doc, bool dropId = false)
+        /// <summary>
+        /// The class each committed collection's rows are read as. From <see cref="Globals.CommitmentDefaultFieldsHeight"/> a
+        /// field holding the value the class gives it is left out of the canonical row, so a row written before the field
+        /// existed (without it) and the same row written again by a replay (with it) commit to the same value. A test checks
+        /// every committed collection is here.
+        /// </summary>
+        internal static readonly Dictionary<string, Type> RowTypes = new(StringComparer.Ordinal)
+        {
+            ["astate"] = typeof(AccountStateTrei),
+            ["scstate"] = typeof(SmartContractStateTrei),
+            ["vledger"] = typeof(VaultLedgerEntry),
+            ["btchdr"] = typeof(AttestedHeaderRow),
+            ["btcscript"] = typeof(VaultDepositScriptRow),
+            ["btccoin"] = typeof(VaultCoinRow),
+            ["btctotal"] = typeof(VaultDepositTotalRow),
+            ["btcmeta"] = typeof(AttestationMetaRow),
+            ["btcsigners"] = typeof(AttestationSignerSetRow),
+            ["btcwd"] = typeof(VaultWithdrawalRow),
+            ["btcpay"] = typeof(VaultPaymentRow),
+            ["valbond"] = typeof(ValidatorBondRow),
+            ["valseat"] = typeof(ValidatorSeatRow),
+            ["valseatset"] = typeof(SeatSetRow),
+            ["valevid"] = typeof(ValidatorEvidenceRow),
+            ["burnatt"] = typeof(VerifiedXCore.Bitcoin.Services.BurnAttestationRow),
+            ["fnvotes"] = typeof(FinalityVoteRow),
+            ["fnckpt"] = typeof(FinalityCheckpointRow),
+        };
+
+        /// <summary>
+        /// What the database's mapper writes for a new row of the collection's class: the value each field is read back as
+        /// when the row lacks it. Null for a collection with no class (its rows are hashed as stored).
+        /// </summary>
+        internal static BsonDocument? DefaultFields(string tag, LiteDatabase db) =>
+            RowTypes.TryGetValue(tag, out var type) ? db.Mapper.ToDocument(type, Activator.CreateInstance(type)) : null;
+
+        /// <summary>
+        /// A row in canonical form: its fields by name, the write height left out (and the auto id, when the row has a key of
+        /// its own). With <paramref name="defaults"/> (<see cref="DefaultFields"/>), a field holding the value a row lacking it
+        /// is read back as into its class is left out too: the class's own value, or null for a field the class leaves unset.
+        /// The mapper writes an empty string as null, so for a text field that starts empty a stored null and no field are one
+        /// value (rules treat an empty and a missing text alike). A field whose value differs, a meaningful zero where the
+        /// class starts at -1 for one, is kept. The id is always kept. Fields inside nested documents, and fields the class no
+        /// longer has, are hashed as stored. A query that matches on a field's value in the database rather than in the class
+        /// does not see a missing field as its class's value, so a rule must not select rows that way on a field older rows
+        /// may lack.
+        /// </summary>
+        internal static string CanonicalRow(BsonDocument doc, bool dropId = false, BsonDocument? defaults = null)
         {
             var sb = new StringBuilder("{");
             foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight" && !(dropId && k == "_id")).OrderBy(k => k, StringComparer.Ordinal))
-                sb.Append(Quote(key)).Append(':').Append(Canonical(doc[key])).Append(',');
+            {
+                var value = Canonical(doc[key]);
+                if (defaults != null && key != "_id" && value == (defaults.TryGetValue(key, out var unset) ? Canonical(unset) : "null")) continue;
+                sb.Append(Quote(key)).Append(':').Append(value).Append(',');
+            }
             return sb.Append('}').ToString();
         }
 
