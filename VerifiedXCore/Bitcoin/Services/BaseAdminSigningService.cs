@@ -112,13 +112,23 @@ namespace VerifiedXCore.Bitcoin.Services
                     // The way out for validators and casters that went dark: not for one that still runs as a vBTC
                     // validator, or that still sits in the caster committee. Judged by the rule the members' veto of a
                     // pending removal is judged by, at this node's tip, so what is signed here is not what it cancels.
-                    // A validator the operator names as not signing on Base is not held back by being seen on VFX: that
-                    // is the very case, and only the operator can say it (this route answers the node's own operator only).
+                    // On V6 that rule is the list the seats rule keeps (BaseSignerSetPolicy.KeptForRemovalV6At), before it
+                    // whether the validator was seen on VFX (BaseSignerSetPolicy.LiveForRemovalAt).
+                    // A validator the operator names as not signing on Base is not held back by either: that is the very
+                    // case, and only the operator can say it (this route answers the node's own operator only).
                     var notSigning = (req.NotSigningOnBase ?? Array.Empty<string>()).Select(t => t?.Trim() ?? "").ToArray();
                     if (notSigning.Any(t => !targets.Contains(t, StringComparer.OrdinalIgnoreCase)))
                         return Fail("NotSigningOnBase names only validators the proposal removes");
-                    var stillLive = BaseSignerSetPolicy.LiveForRemovalAt(Globals.LastBlock?.Height ?? -1);
-                    if (stillLive.LiveValidator(targets.Where(t => !notSigning.Contains(t, StringComparer.OrdinalIgnoreCase))) is { } live)
+                    var signingTip = Globals.LastBlock?.Height ?? -1;
+                    var unnamed = targets.Where(t => !notSigning.Contains(t, StringComparer.OrdinalIgnoreCase)).ToArray();
+                    var stillLive = BaseSignerSetPolicy.LiveForRemovalAt(signingTip);
+                    if (view.MessageVersion == VbtcbTypedData.MessageVersionV6)
+                    {
+                        var kept = BaseSignerSetPolicy.KeptForRemovalV6At(signingTip);
+                        if (unnamed.FirstOrDefault(t => kept.Contains(t.ToLowerInvariant())) is { } seat)
+                            return Fail($"{seat} is kept on the V6 list (a seat, or a seat inside its exit hold); name it in NotSigningOnBase if it no longer signs on Base");
+                    }
+                    else if (stillLive.LiveValidator(unnamed) is { } live)
                         return Fail($"{live} is still a registered vBTC validator (seen on VFX in the last {BaseSignerSetPolicy.RemovalLiveBlocks} blocks)");
                     if (stillLive.LiveCaster(casterTargets) is { } sitting) return Fail($"{sitting} is still in the caster committee");
                     if (req.VfxBlockHeight is not long height || height < 0) return Fail("VfxBlockHeight required");

@@ -461,8 +461,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // node's chain (at any depth) is not kept, though it stays in P until the change point: its removal is left to run.
             if (VbtcbTypedData.ExpectedVersion(tip + 1) == VbtcbTypedData.MessageVersionV6)
             {
-                var kept = new HashSet<string>(BaseSignerSetPolicy.TargetV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip), tip + 1) ?? new List<string>(), StringComparer.Ordinal);
-                kept.ExceptWith(BaseSignerSetPolicy.EjectionsAt(tip).Keys);
+                var kept = BaseSignerSetPolicy.KeptForRemovalV6At(tip);
                 var overridden = VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.For(BaseBridgeService.ContractAddress, BaseBridgeService.BaseChainId,
                     pending, adminNonce, BaseRemovalProposal.ProposedUnder(pending));
                 return pending.Validators.FirstOrDefault(v => kept.Contains((v ?? "").Trim().ToLowerInvariant()) && !overridden.Contains((v ?? "").Trim().ToLowerInvariant()));

@@ -427,6 +427,68 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From the V6 height the operator's signature on a removal follows the rule the veto follows: a seat the list keeps
+        /// is not signed for, even one that sent its exit and is no longer seen as a registered validator, since this node
+        /// would veto that removal. Named as not signing on Base it is signed for, and that proposal is not vetoed here. An
+        /// address the seats rule drops is signed for and left to run.
+        /// </summary>
+        [Fact]
+        public async Task FromTheV6Height_TheOperatorSignsNoRemovalThisNodeWouldVeto()
+        {
+            await Start();
+            for (var i = 0; i < BaseSignerSetPolicy.SettleBlocks + 2; i++) await Apply(Tip + 1);
+            using var seats = new SeatsInForce(Signers.Take(3), rolesHeight: 1);
+            using var v6 = new V6From(1);
+            var me = Signers[0];
+            var contract = ContractFor(nameof(FromTheV6Height_TheOperatorSignsNoRemovalThisNodeWouldVeto));
+            using var asValidator = new AsValidator(me, contract);
+            string Base(V v) => BaseSignerSetPolicy.BaseAddressOf(v.Pub).ToLowerInvariant();
+            var outsider = "0x" + new string('d', 40);
+            BaseBridgeService.ReadSignerViewForTests = () => Task.FromResult<BaseBridgeService.SignerView?>(
+                new BaseBridgeService.SignerView(new[] { Base(me), Base(Signers[1]), Base(Signers[3]), outsider }, VbtcbTypedData.MessageVersionV6, 2, 2));
+
+            // A seat sends its exit: no longer a registered validator seen on VFX, still in P until its exit point.
+            BlockchainData.GetBlocks().InsertSafe(new VfxBlock
+            {
+                Height = Tip, Hash = "exit-removal-" + Tip, Transactions = new List<VerifiedXCore.Models.Transaction>
+                {
+                    new() { TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT, FromAddress = Signers[1].Address, ToAddress = Signers[1].Address, Hash = "xr1",
+                            Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { ValidatorAddress = Signers[1].Address }) },
+                },
+            });
+            VBTCValidatorRegistry.InvalidateCache();
+            var dark = Base(Signers[1]);
+            Assert.Null(BaseSignerSetPolicy.LiveForRemovalAt(Tip).LiveValidator(new[] { dark }));
+            Assert.Contains(dark, BaseSignerSetPolicy.KeptForRemovalV6At(Tip));
+
+            Task<BaseAdminSigningService.Result> Sign(string[] validators, string[]? notSigning = null) => BaseAdminSigningService.SignAsync(new BaseAdminSigningService.Request
+            {
+                Action = BaseAdminSigningService.ProposeRemoval, Validators = validators.OrderBy(a => a, StringComparer.Ordinal).ToArray(), VfxBlockHeight = 1_234, NotSigningOnBase = notSigning,
+            });
+            BaseBridgeService.PendingRemoval Pending(string[] validators) =>
+                new(validators.OrderBy(a => a, StringComparer.Ordinal).ToArray(), Array.Empty<string>(), 1_000, 1_234) { Nonce = 3 };
+
+            // The removal of that seat: this node would veto it, so its operator's signature is refused.
+            Assert.NotNull(BaseValidatorSyncService.LiveTargetOf(Pending(new[] { dark, outsider }), Tip, 3));
+            var refused = await Sign(new[] { dark, outsider });
+            Assert.False(refused.Success);
+            Assert.Contains($"{dark} is kept on the V6 list", refused.Error);
+
+            // Addresses the seats rule drops (one is still a registered validator): signed, and not vetoed.
+            var dropped = new[] { Base(Signers[3]), outsider };
+            Assert.Null(BaseValidatorSyncService.LiveTargetOf(Pending(dropped), Tip, 3));
+            var signed = await Sign(dropped);
+            Assert.True(signed.Success, signed.Error);
+            Assert.Equal(VbtcbTypedData.ProposeRemovalDigestV6(dropped.OrderBy(a => a, StringComparer.Ordinal).ToArray(), 1_234, 2, BaseBridgeService.BaseChainId, contract),
+                Convert.FromHexString(signed.Digest!.Replace("0x", "")));
+
+            // The operator names the departed seat as not signing on Base: signed, and that proposal is not vetoed here.
+            var named = await Sign(new[] { dark, outsider }, new[] { dark });
+            Assert.True(named.Success, named.Error);
+            Assert.Null(BaseValidatorSyncService.LiveTargetOf(Pending(new[] { dark, outsider }), Tip, 3));
+        }
+
+        /// <summary>
         /// A chain whose Base contract starts at V6 never sets the V4 height. The veto loop still runs from the V6 height there:
         /// a pending removal of a seat is vetoed with the V4 height left unset.
         /// </summary>

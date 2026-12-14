@@ -415,6 +415,20 @@ namespace VerifiedXCore.Bitcoin.Services
             return new RemovalLiveness(validators, casters);
         }
 
+        /// <summary>
+        /// From the V6 height, the Base addresses (lower-cased) the list keeps as of <paramref name="tip"/>: the seats and the
+        /// seats in their hold (<see cref="TargetV6"/> at the change point at or below the tip), less the seats ejected by
+        /// evidence on this node's chain (<see cref="EjectionsAt"/>). The one V6 rule for a proposed removal: the operator's
+        /// signature on a proposal (BaseAdminSigningService) and the members' veto of a pending one (BaseValidatorSyncService)
+        /// both ask it at their tip, so a node does not cancel a proposal it would sign. Empty before the seats are kept.
+        /// </summary>
+        public static HashSet<string> KeptForRemovalV6At(long tip)
+        {
+            var kept = new HashSet<string>(TargetV6(VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip), tip + 1) ?? new List<string>(), StringComparer.Ordinal);
+            kept.ExceptWith(EjectionsAt(tip).Keys);
+            return kept;
+        }
+
         // ── An ejected seat's removal (V6, from Globals.SlashBurnHeight) ─────────────────────────────────────
 
         /// <summary>
