@@ -1024,6 +1024,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     return;
                 record.Status = BurnExitStatus.InConsensus;
                 record.StateSinceBlock = Globals.LastBlock?.Height ?? 0;
+                // The recorded attestation has woken the burn: a later wait of this round keeps its own retry time
+                // (WaitsForItsAttestation sets the mark again only when it waits for the attestation).
+                record.AwaitedAttestation = "";
             }
 
             // Step 0: SECURITY / LIVENESS — verify the burn on Base ourselves BEFORE proposing or voting.

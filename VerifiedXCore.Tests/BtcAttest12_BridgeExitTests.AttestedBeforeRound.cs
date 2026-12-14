@@ -54,8 +54,15 @@ namespace VerifiedXCore.Tests
                     await Mine(attestation);
                     Assert.NotNull(BurnAttestations.Row(burn, BurnAttestations.BtcExit));
                     Assert.Single(DueForARound(new[] { record }, now));
-                    Assert.False(await WaitsForItsAttestation(record));
+
+                    // Its round starts and cannot read Base: the burn waits that look-up's own retry time, not every sweep.
+                    BaseBridgeService.BurnEventsForTests = (_, _) => (false, null, BaseBridgeService.NotYetOnBase + ": no provider answered");
+                    await (Task)typeof(BurnExitConsensusService).GetMethod("RunConsensusRound", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                        .Invoke(null, new object[] { burn })!;
+                    Assert.Equal(BurnExitStatus.Pending, record.Status);
                     Assert.Equal("", record.AwaitedAttestation);
+                    Assert.True(record.NextAttemptAt > now);
+                    Assert.Empty(DueForARound(new[] { record }, now));
                     return true;
                 });
             }
