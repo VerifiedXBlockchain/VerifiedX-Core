@@ -492,7 +492,7 @@ namespace VerifiedXCore
         /// and testnet until the release that activates it; the devnet's value is in GlobalsNetworkHeights.
         /// </summary>
         public static long VaultRemainderMinimumHeight = long.MaxValue;
-        public const long VaultRemainderMinimumTestnetHeight = long.MaxValue;
+        public const long VaultRemainderMinimumTestnetHeight = 378_500L;
 
         /// <summary>
         /// The testnet height from which the input, contract-run, bridge-lock-minimum and VRF-mix rules apply together:
@@ -544,7 +544,7 @@ namespace VerifiedXCore
         /// GlobalsNetworkHeights.
         /// </summary>
         public static long ContractReadLimitsHeight = long.MaxValue;
-        public const long ContractReadLimitsTestnetHeight = long.MaxValue;
+        public const long ContractReadLimitsTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height a block carrying a vBTC V2 bridge lock below VBTCService.MinBridgeLockSats (the smallest
@@ -652,7 +652,7 @@ namespace VerifiedXCore
         /// GlobalsNetworkHeights.
         /// </summary>
         public static long BridgeUnpayableBurnRefundHeight = long.MaxValue;
-        public const long BridgeUnpayableBurnRefundTestnetHeight = long.MaxValue;
+        public const long BridgeUnpayableBurnRefundTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height the least payout a holder names on Base (burnForBTCExitWithMinPayout's BTCExitMinPayout) is part
@@ -720,7 +720,7 @@ namespace VerifiedXCore
         /// and testnet until the release that activates it.
         /// </summary>
         public static long StrictBookingAttestationsHeight = long.MaxValue;
-        public const long StrictBookingAttestationsTestnetHeight = long.MaxValue;
+        public const long StrictBookingAttestationsTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height a token icon (TokenFeature.TokenImageBase) in any contract body a transaction carries is empty or
@@ -730,7 +730,7 @@ namespace VerifiedXCore
         /// activates it; the devnet's value is in GlobalsNetworkHeights.
         /// </summary>
         public static long TokenIconFormatHeight = long.MaxValue;
-        public const long TokenIconFormatTestnetHeight = long.MaxValue;
+        public const long TokenIconFormatTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height the last reads that took more than one spelling of a value take one: a transaction's signature has
@@ -741,7 +741,7 @@ namespace VerifiedXCore
         /// testnet until the release that activates it.
         /// </summary>
         public static long CanonicalReadsHeight = long.MaxValue;
-        public const long CanonicalReadsTestnetHeight = long.MaxValue;
+        public const long CanonicalReadsTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height a signature is accepted only in its one spelling (Services.SignatureSpelling): no extra leading
@@ -1250,7 +1250,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long SeatPopulationHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long SeatPopulationTestnetHeight = long.MaxValue;
+        public const long SeatPopulationTestnetHeight = 378_500L;
 
         /// <summary>
         /// The first seats are the bonds funded at or before this block (Services.ValidatorSeats). On mainnet the first block
@@ -1259,7 +1259,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long SeatAnchorHeight = 7_841_361L;
         /// <summary>The same block on testnet (GlobalsNetworkHeights): set on the release day, from a block already mined.</summary>
-        public const long SeatAnchorTestnetHeight = 0L;
+        public const long SeatAnchorTestnetHeight = 357_115L;
 
         /// <summary>Blocks a bond's stake must have been funded before it can be a seat: 30 days at the measured 12.7 seconds a block.</summary>
         public static long SeatAgeBlocks = 204_000L;
@@ -1298,7 +1298,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long SeatRolesHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long SeatRolesTestnetHeight = long.MaxValue;
+        public const long SeatRolesTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height a key ceremony's start is accepted only when it is signed over its whole content, and its round
@@ -1315,7 +1315,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long SlashableMessageV2Height = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long SlashableMessageV2TestnetHeight = long.MaxValue;
+        public const long SlashableMessageV2TestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height two conflicting signatures by one validator can be recorded in a block. Recording only: no
@@ -1323,7 +1323,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long EvidenceRecordHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long EvidenceRecordTestnetHeight = long.MaxValue;
+        public const long EvidenceRecordTestnetHeight = 378_500L;
 
         /// <summary>
         /// The addresses a new genesis carries as slashed (slashing design v1 §8): they enter the slashing digest's D_0
@@ -1351,7 +1351,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long ReleaseProofHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long ReleaseProofTestnetHeight = long.MaxValue;
+        public const long ReleaseProofTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height recorded evidence of a conflicting block attestation burns the signer's bond and ejects the
@@ -1360,7 +1360,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long SlashBurnHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long SlashBurnTestnetHeight = long.MaxValue;
+        public const long SlashBurnTestnetHeight = 385_700L;
 
         /// <summary>
         /// From this height evidence ejects at most max(2, floor(N / 10)) addresses in any window of
@@ -1373,7 +1373,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long SlashEjectionCapHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long SlashEjectionCapTestnetHeight = long.MaxValue;
+        public const long SlashEjectionCapTestnetHeight = 385_700L;
 
         /// <summary>
         /// The resumes in force (Services.SlashResumes): each one's block writes only its digest entry; from the next block,
@@ -1393,7 +1393,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long ElectionSlashBurnHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long ElectionSlashBurnTestnetHeight = long.MaxValue;
+        public const long ElectionSlashBurnTestnetHeight = 385_700L;
 
         /// <summary>
         /// From this height every caster committee serves a term that ends at the next seat change point, and the committee
@@ -1403,7 +1403,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long DrawnCommitteeHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long DrawnCommitteeTestnetHeight = long.MaxValue;
+        public const long DrawnCommitteeTestnetHeight = 378_500L;
 
         /// <summary>
         /// Bitcoin blocks between the newest attested Bitcoin block at a change point and the block whose hash seeds the next
@@ -1424,7 +1424,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long FinalityVoteHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long FinalityVoteTestnetHeight = long.MaxValue;
+        public const long FinalityVoteTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height nothing rolls back below the last final checkpoint, fork choice and sync read finality, vBTC acts
@@ -1433,7 +1433,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long FinalityEnforceHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long FinalityEnforceTestnetHeight = long.MaxValue;
+        public const long FinalityEnforceTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height recorded evidence of a double or surround finality vote burns and ejects as a conflicting
@@ -1441,7 +1441,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long FinalitySlashBurnHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long FinalitySlashBurnTestnetHeight = long.MaxValue;
+        public const long FinalitySlashBurnTestnetHeight = 385_700L;
 
         /// <summary>
         /// From this height a key not yet swept that a holder who left still has a share of gets the set response once
@@ -1453,7 +1453,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long UnsweptResponseHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long UnsweptResponseTestnetHeight = long.MaxValue;
+        public const long UnsweptResponseTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height a key off the pair that has been due for a full <see cref="RekeyBudgetBlocks"/> without being
@@ -1462,7 +1462,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long StaggerMoveOnHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long StaggerMoveOnTestnetHeight = long.MaxValue;
+        public const long StaggerMoveOnTestnetHeight = 378_500L;
         /// From this height a seat that asked to leave migrates first (trust model of 3 December 2026, section 7): every
         /// current vault key it holds falls due with it counted as gone, it takes part in no new key, and its paced exit
         /// point is served only once it holds no share of a key not yet swept, or <see cref="ValidatorSeats.MigrateFirstMaxBlocks"/>
@@ -1470,7 +1470,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long MigrateFirstHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long MigrateFirstTestnetHeight = long.MaxValue;
+        public const long MigrateFirstTestnetHeight = 378_500L;
 
         /// <summary>
         /// From this height an exited bond stays locked, and burnable, while any vault's current key lists its address among
@@ -1481,7 +1481,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long KeyShareHoldHeight = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long KeyShareHoldTestnetHeight = long.MaxValue;
+        public const long KeyShareHoldTestnetHeight = 385_700L;
 
         /// <summary>
         /// From this height the trust model's repairs after its first activation (Marigold, 11 December 2026) apply: a drawn
@@ -1502,7 +1502,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long VaultFiguresHeight = long.MaxValue;
-        public const long VaultFiguresTestnetHeight = long.MaxValue;
+        public const long VaultFiguresTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a release or fee raise of a withdrawal whose coins another withdrawal also holds (a takeover)
         /// must replace that one's transactions on Bitcoin too: a higher fee rate than each by real signed sizes, and a fee
@@ -1515,7 +1515,7 @@ namespace VerifiedXCore
         /// activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long SharedCoinReplacementHeight = long.MaxValue;
-        public const long SharedCoinReplacementTestnetHeight = long.MaxValue;
+        public const long SharedCoinReplacementTestnetHeight = 378_500L;
         /// <summary>
         /// From this height what one sender's vBTC transfers in a block draw on one vault together is the exact sum of
         /// their amounts, and a sum above the largest decimal refuses the block (SameSenderSiblings.OnVault). Below it the
@@ -1527,14 +1527,14 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long VaultBlockTotalExactHeight = long.MaxValue;
-        public const long VaultBlockTotalExactTestnetHeight = long.MaxValue;
+        public const long VaultBlockTotalExactTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a watched vault whose state keeps MaxCancelledSaleBuyers buyers of cancelled keyless sales takes no new
         /// sale start (it can still change hands by Transfer()): each such cancel adds its buyer to the vault's document for good.
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long SaleBuyerCapHeight = long.MaxValue;
-        public const long SaleBuyerCapTestnetHeight = long.MaxValue;
+        public const long SaleBuyerCapTestnetHeight = 378_500L;
         /// <summary>
         /// From this height every NFT sale's fields are bounded (BtcVaultLedger.SaleRefusal): a sale start names its buyer
         /// (NextOwner) as a valid address and carries a purchase key of 1 to MaxSaleKeyLength characters, not blank, and a
@@ -1545,7 +1545,7 @@ namespace VerifiedXCore
         /// activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long NftSaleFieldBoundHeight = long.MaxValue;
-        public const long NftSaleFieldBoundTestnetHeight = long.MaxValue;
+        public const long NftSaleFieldBoundTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a sale start of any contract, not only a watched vault, is refused once the contract keeps
         /// BtcVaultLedger.MaxPurchaseKeys purchase keys (BtcVaultLedger.SaleRefusal). Each completed or cancelled sale adds
@@ -1555,7 +1555,7 @@ namespace VerifiedXCore
         /// Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long NftPurchaseKeyCapHeight = long.MaxValue;
-        public const long NftPurchaseKeyCapTestnetHeight = long.MaxValue;
+        public const long NftPurchaseKeyCapTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a vBTC V2 vault's UID is made from its owner's address: the part before its time is the hash of the owner,
         /// the time and a counter (FrostDkgAttestation.UidBoundTo), so nobody but the owner can create a vault under the UID its key
@@ -1563,7 +1563,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long VaultUidBoundHeight = long.MaxValue;
-        public const long VaultUidBoundTestnetHeight = long.MaxValue;
+        public const long VaultUidBoundTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a Bitcoin transaction the chain did not fix for a withdrawal or exit part settles it only if it pays the
         /// destination at least what the row's own fixed transactions pay (the least of them) and, for an exit part, at least its
@@ -1572,7 +1572,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long TakeoverPayoutBoundHeight = long.MaxValue;
-        public const long TakeoverPayoutBoundTestnetHeight = long.MaxValue;
+        public const long TakeoverPayoutBoundTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a vault coin is credited as backing only when its vault can spend it: not a payment to a key already
         /// replaced, and not one worth no more than its input at the sweep rate unless the vault made it (BtcVaultKeys.Backs);
@@ -1580,7 +1580,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long CoinBacksHeight = long.MaxValue;
-        public const long CoinBacksTestnetHeight = long.MaxValue;
+        public const long CoinBacksTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a credited coin's required depth is fixed when it is credited (VaultCoinRow.RequiredDepthAtCredit),
         /// from its block's credits and the large credits of the blocks before it (BtcDepositMaturity.DepthAtCredit), and a coin
@@ -1588,7 +1588,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long DepthAtCreditHeight = long.MaxValue;
-        public const long DepthAtCreditTestnetHeight = long.MaxValue;
+        public const long DepthAtCreditTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a re-key made on another branch for a key this vault has replaced is recorded on the conditions true when
         /// that key fell due: its UID's first part no longer depends on the block it fell due (BtcVaultKeys.NextKeyHex), its participants
@@ -1597,7 +1597,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long ReplacedKeyCoinsHeight = long.MaxValue;
-        public const long ReplacedKeyCoinsTestnetHeight = long.MaxValue;
+        public const long ReplacedKeyCoinsTestnetHeight = 378_500L;
         /// <summary>
         /// From this height the owner's spendable figure keeps back the Bitcoin fees of the vault's sweeps, fixed or still to be fixed
         /// (BtcWithdrawals.SweepFeesAhead), so they fall on the owner and not on its holders; and an exit part paid to its own vault
@@ -1605,7 +1605,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long VaultFeesBookedHeight = long.MaxValue;
-        public const long VaultFeesBookedTestnetHeight = long.MaxValue;
+        public const long VaultFeesBookedTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a reserve account's delayed vBTC send is called back at settlement when its vault, still its sender's,
         /// is marked for a new owner or locked; and a watched vault is not transferred or put on sale while it holds more than
@@ -1613,7 +1613,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long VaultChangingHandsHeight = long.MaxValue;
-        public const long VaultChangingHandsTestnetHeight = long.MaxValue;
+        public const long VaultChangingHandsTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a new sweep's fee rate is read from the last 64 paid withdrawals kept in state (VaultFigures.SweepRates),
         /// as their median weighted by amount, between 10 and 100 sat/vB: no longer by reading every withdrawal of the last 1,000 blocks,
@@ -1621,7 +1621,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long SweepRateRingHeight = long.MaxValue;
-        public const long SweepRateRingTestnetHeight = long.MaxValue;
+        public const long SweepRateRingTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a block more than MembershipChain.StartWindowBlocks past MembershipChainHeight is refused unless the
         /// membership chain has started below it or starts with it (its run begins with the anchor record): a chain that never
@@ -1629,7 +1629,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long MembershipChainStartRequiredHeight = long.MaxValue;
-        public const long MembershipChainStartRequiredTestnetHeight = long.MaxValue;
+        public const long MembershipChainStartRequiredTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a public vault's re-key needs 80% of the eligible validators, not the creation's 90%, once its key
         /// has been due for FrostDkgAttestation.RekeyStepAfterBlocks (three days): a tenth that stay out of every ceremony
@@ -1637,7 +1637,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long RekeyFloorStepHeight = long.MaxValue;
-        public const long RekeyFloorStepTestnetHeight = long.MaxValue;
+        public const long RekeyFloorStepTestnetHeight = 378_500L;
         /// <summary>
         /// From this height, in a block whose start counts each vault key's holders (BtcVaultKeys.IsHealthCheckBlock), whether
         /// a vault's key can sign (BtcVaultKeys.CannotSignRefusal) is judged on the count that block's own check stores, not on
@@ -1648,7 +1648,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long CheckBlockHealthHeight = long.MaxValue;
-        public const long CheckBlockHealthTestnetHeight = long.MaxValue;
+        public const long CheckBlockHealthTestnetHeight = 378_500L;
         /// <summary>
         /// From this height the key a re-key makes is recorded with the hash of the public key package its holders attested
         /// (the re-key's proof names it, and every holder signed over it): VaultDepositScriptRow.PublicKeyPackageHash. A node
@@ -1657,7 +1657,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long RekeyPackageHashRecordedHeight = long.MaxValue;
-        public const long RekeyPackageHashRecordedTestnetHeight = long.MaxValue;
+        public const long RekeyPackageHashRecordedTestnetHeight = 378_500L;
         /// <summary>
         /// From this height every contract body read while a transaction is judged (admission, a block being built, a block
         /// being verified) that no other budget already counts runs within a ContractReadBudget of its own: a stored body
@@ -1667,7 +1667,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long StoredReadBudgetHeight = long.MaxValue;
-        public const long StoredReadBudgetTestnetHeight = long.MaxValue;
+        public const long StoredReadBudgetTestnetHeight = 378_500L;
         /// <summary>
         /// From this height, where the membership chain judges it, a record this node holds and no block has carried governs
         /// nothing: a block carrying an election or reset is not refused because this node holds a promotion, demotion,
@@ -1679,7 +1679,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long MembershipUncarriedReplaceHeight = long.MaxValue;
-        public const long MembershipUncarriedReplaceTestnetHeight = long.MaxValue;
+        public const long MembershipUncarriedReplaceTestnetHeight = 378_500L;
         /// From this height a valid Bitcoin report short of its quorum may be mined as a stalled report (BtcReportOutage), and at
         /// a seats change point in an attestation outage (a stalled report on the attested state as it still stands, at least
         /// <see cref="AttestationOutageBlocks"/> old) a seat with no signature on any stalled report of the outage is suspended,
@@ -1688,7 +1688,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long AttestationOutageSuspendHeight = long.MaxValue;
-        public const long AttestationOutageSuspendTestnetHeight = long.MaxValue;
+        public const long AttestationOutageSuspendTestnetHeight = 378_500L;
         /// <summary>
         /// From this block a Bitcoin report signer without a working own Bitcoin node (BtcNodeRpc) asks nobody which blocks are
         /// valid and signs no report (Bitcoin.Attestation.Net.BtcOwnNode); before it, it is warned and asks the public explorers.
@@ -1707,7 +1707,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long SweepAndStepAgreeHeight = long.MaxValue;
-        public const long SweepAndStepAgreeTestnetHeight = long.MaxValue;
+        public const long SweepAndStepAgreeTestnetHeight = 378_500L;
         /// <summary>
         /// How long a stalled report must have stood on an unmoved attested state before a change point counts an attestation
         /// outage (two signer epochs): time for every honest seat's heartbeat to carry its endorsement.
@@ -1720,7 +1720,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long SaleEntriesPaymentsOnlyHeight = long.MaxValue;
-        public const long SaleEntriesPaymentsOnlyTestnetHeight = long.MaxValue;
+        public const long SaleEntriesPaymentsOnlyTestnetHeight = 378_500L;
         /// <summary>
         /// From this height the royalty and evolving rules on a rewrite (LedgerIntegrityRules.RoyaltyUnchangedByRewrite,
         /// EvolutionNeedsAnEvolvingContract) and the vault rules on a rewrite (VaultCodeUnchanged,
@@ -1732,7 +1732,7 @@ namespace VerifiedXCore
         /// GlobalsNetworkHeights.
         /// </summary>
         public static long RewriteRuleTypesHeight = long.MaxValue;
-        public const long RewriteRuleTypesTestnetHeight = long.MaxValue;
+        public const long RewriteRuleTypesTestnetHeight = 378_500L;
         /// From this height the outputs one Bitcoin transaction pays to a vault count as made by the vault only up to the value
         /// of that vault's coins it spent, outputs in their order (BtcAttestApply.VaultMadeOutputs). An output past that is
         /// Bitcoin from outside, judged as a deposit: its block's depth, and backing only under the vault's current key. Below
@@ -1741,7 +1741,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long VaultMadeWithinInputsHeight = long.MaxValue;
-        public const long VaultMadeWithinInputsTestnetHeight = long.MaxValue;
+        public const long VaultMadeWithinInputsTestnetHeight = 378_500L;
         /// <summary>
         /// From this height an exit to VFX of at least the smallest position is refunded when no pool unlock can pay it
         /// because of the vaults' minimums: the locks hold enough for a plan that ignores them, but the planner, run on the
@@ -1752,7 +1752,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long UnplannableBurnRefundHeight = long.MaxValue;
-        public const long UnplannableBurnRefundTestnetHeight = long.MaxValue;
+        public const long UnplannableBurnRefundTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a private transaction authorized by its proof (an unshield or a private transfer) names at most
         /// PrivateTransactionValidatorService.MaxContractsNamed contracts in its Data, counted before any of them is looked up
@@ -1761,7 +1761,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long PrivateTxContractsNamedHeight = long.MaxValue;
-        public const long PrivateTxContractsNamedTestnetHeight = long.MaxValue;
+        public const long PrivateTxContractsNamedTestnetHeight = 378_500L;
         /// <summary>
         /// From this height a single-contract vBTC withdrawal request is judged by the contract's active-request gate and the
         /// requester's repeat cooldown at the height of the block that carries it (tip + 1 at admission and in the wallet's
@@ -1772,7 +1772,7 @@ namespace VerifiedXCore
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>
         public static long WithdrawalGateBlockHeightHeight = long.MaxValue;
-        public const long WithdrawalGateBlockHeightTestnetHeight = long.MaxValue;
+        public const long WithdrawalGateBlockHeightTestnetHeight = 378_500L;
         /// <summary>
         /// From this checkpoint height a checkpoint's state commitment (Services.CheckpointCommitment) leaves out a row's field
         /// when it holds the value its class gives it, which is also the value a row without the field is read back as. Below it
@@ -1825,7 +1825,7 @@ namespace VerifiedXCore
         /// </summary>
         public static long BaseBridgeV6Height = long.MaxValue;
         /// <summary>The same height on testnet (GlobalsNetworkHeights).</summary>
-        public const long BaseBridgeV6TestnetHeight = long.MaxValue;
+        public const long BaseBridgeV6TestnetHeight = 378_500L;
         /// <summary>
         /// This node has sent its validator's exit and must not announce itself again: the heartbeat loop re-announces a
         /// validator the registry shows as inactive, which would undo the exit and, under the bond, resume the lock.
@@ -2074,6 +2074,8 @@ namespace VerifiedXCore
         /// it from that height (<see cref="MinimumPeerMajorVersion"/>). 0 until that release; set with the height.
         /// </summary>
         public static int SlashableMessageV2MajorVer = 0;
+        /// <summary>The major version of the release that sets the V2 height on the live testnet (GlobalsNetworkHeights).</summary>
+        public const int SlashableMessageV2MajorVerTestnet = 11;
 
         /// <summary>
         /// Where this chain's view of Bitcoin starts on mainnet (plan section 8.1). Height of the LAST of the twelve

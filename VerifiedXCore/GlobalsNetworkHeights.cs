@@ -133,6 +133,7 @@ namespace VerifiedXCore
             Globals.SeatRolesHeight = Globals.IsTestNet ? Globals.SeatRolesTestnetHeight : Globals.SeatRolesHeight;
             Globals.CeremonyStartSignedHeight = Globals.IsTestNet ? Globals.CeremonyStartSignedTestnetHeight : Globals.CeremonyStartSignedHeight;
             Globals.SlashableMessageV2Height = Globals.IsTestNet ? Globals.SlashableMessageV2TestnetHeight : Globals.SlashableMessageV2Height;
+            Globals.SlashableMessageV2MajorVer = Globals.IsTestNet ? Globals.SlashableMessageV2MajorVerTestnet : Globals.SlashableMessageV2MajorVer;
             Globals.EvidenceRecordHeight = Globals.IsTestNet ? Globals.EvidenceRecordTestnetHeight : Globals.EvidenceRecordHeight;
             Globals.ReleaseProofHeight = Globals.IsTestNet ? Globals.ReleaseProofTestnetHeight : Globals.ReleaseProofHeight;
             Globals.SlashBurnHeight = Globals.IsTestNet ? Globals.SlashBurnTestnetHeight : Globals.SlashBurnHeight;

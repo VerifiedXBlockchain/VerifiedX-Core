@@ -21,7 +21,7 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public abstract class BaseProviderTestBase : IDisposable
     {
-        protected const string Contract = "0x9B067738b2Dd3ECC9A315ACf6a1701196888eE19";
+        protected const string Contract = "0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc";
         protected const long OtherChain = 1;
 
         private readonly string _tempRoot;
