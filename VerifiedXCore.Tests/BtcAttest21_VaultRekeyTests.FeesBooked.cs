@@ -120,6 +120,54 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An owner's shield of vBTC into the private pool is judged in the mempool at the block it would enter (the tip + 1),
+        /// as the block judges it and as the owner's other debits are. With the owner's spendable figure read at the tip, a
+        /// shield of the whole figure was admitted the block before the fee rule started and refused in the block carrying it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnOwnersShield_GetsTheSameVerdictInTheMempoolAsInTheBlock_AtTheFeesHeight(bool nextBlockIsTheHeight)
+        {
+            var prior = Globals.VaultFeesBookedHeight;
+            try
+            {
+                var (vault, _, _, _) = await DueWithCeremonies(1);
+                Globals.VaultFeesBookedHeight = nextBlockIsTheHeight ? Tip + 1 : Tip + 2;
+                var shield = VbtcShield(Minter, vault, 0.002M, Tip + 1);
+
+                var (inMempool, whyMempool) = await VerifiedXCore.Services.TransactionValidatorService.VerifyTX(shield);
+                var (inBlock, whyBlock) = await Verify(shield, Tip + 1);
+                Assert.True(inBlock == !nextBlockIsTheHeight, $"in the block: {whyBlock}");
+                Assert.True(inMempool == inBlock, $"mempool {inMempool} ({whyMempool}), block {inBlock} ({whyBlock})");
+                if (!inMempool) Assert.Contains("Insufficient transparent vBTC for shield", whyMempool);
+            }
+            finally { Globals.VaultFeesBookedHeight = prior; }
+        }
+
+        /// <summary>A vBTC shield signed by <paramref name="signer"/> for the block at <paramref name="judgedAt"/> (a private transaction's hash carries its height).</summary>
+        private static Transaction VbtcShield(V signer, string vault, decimal amount, long judgedAt)
+        {
+            var sats = (ulong)(amount * 100_000_000M);
+            var blinding = VerifiedXCore.Privacy.PrivacyField.RandomCanonical();
+            var commitment = new byte[VerifiedXCore.Privacy.PlonkNative.G1CompressedSize];
+            VerifiedXCore.Privacy.PlonkNative.pedersen_commit(sats, blinding, commitment);
+            var payload = new VerifiedXCore.Models.Privacy.PrivateTxPayload
+            {
+                Version = 1, Kind = "shield", Asset = "VBTC:" + vault, VbtcContractUid = vault, VbtcTransparentAmount = amount, TransparentInput = signer.Address,
+                Outs = { new VerifiedXCore.Models.Privacy.PrivateShieldedOutput { Index = 0, CommitmentB64 = System.Convert.ToBase64String(commitment), NoteHashB64 = System.Convert.ToBase64String(VerifiedXCore.Privacy.PoseidonV1.NoteHash(sats, blinding)) } },
+            };
+            var tx = new Transaction
+            {
+                FromAddress = signer.Address, ToAddress = VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress, Amount = VerifiedXCore.Services.LedgerIntegrityRules.AsWrittenInABlock(0M), Fee = VerifiedXCore.Services.LedgerIntegrityRules.AsWrittenInABlock(0.00001M), Nonce = 0,
+                Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), TransactionType = TransactionType.VBTC_V2_SHIELD, Data = VerifiedXCore.Privacy.PrivateTxPayloadCodec.SerializeToJson(payload),
+            };
+            tx.BuildPrivate(judgedAt);
+            tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, signer.Key, signer.Pub);
+            return tx;
+        }
+
+        /// <summary>
         /// A one-part exit whose transaction paid its own vault. From the height, with its burner known, the part counts as
         /// paid less its fee: what it still owes is refunded to the burner and the exit completes, so the burn is not exited
         /// again in full from locks the fee left short. Below the height the exit fails and its lock comes back in full.

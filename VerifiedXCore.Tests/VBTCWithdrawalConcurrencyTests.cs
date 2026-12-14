@@ -259,6 +259,89 @@ namespace VerifiedXCore.Tests
             Assert.True(ok, message);
         }
 
+        /// <summary>
+        /// The repeat cooldown at its last block, for a request of the next block. Below WithdrawalGateBlockHeightHeight a
+        /// single request is judged at the height before its block's, the tip it was judged at live: still in the cooldown,
+        /// refused in the mempool, in the live block and in that block replayed with this node's tip anywhere else. From the
+        /// height it is judged at its block's own height, one block past the cooldown: accepted in all three alike.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Single_RepeatCooldown_GivesOneVerdictLiveAndOnReplay_OnEachSideOfTheGate(bool fromTheGate)
+        {
+            const long requestedAt = 100;
+            var block = requestedAt + VBTCWithdrawalRequest.EXPIRY_BLOCKS + VBTCWithdrawalRequest.REPEAT_REQUEST_COOLDOWN_BLOCKS + 1;
+            var priorGate = Globals.WithdrawalGateBlockHeightHeight;
+            try
+            {
+                ConcurrencyOff();
+                Globals.V2WithdrawalExpiryFixHeight = 1;
+                Globals.WithdrawalGateBlockHeightHeight = fromTheGate ? block : block + 1;
+                SeedContract("conc:cooldown", ("+", Requestor, 0.01M));
+                SeedExpiredRequest("conc:cooldown", Requestor, "expiredownhash", requestedAt);
+                var request = SingleRequest("conc:cooldown", 0.001M, 10);
+
+                Globals.LastBlock = new Block { Height = block - 1 };
+                var (inMempool, whyMempool) = await TransactionValidatorService.VerifyTX(request);
+                var (live, whyLive) = await TransactionValidatorService.VerifyTX(request, false, true, false, null, false, block);
+                Assert.True(live == fromTheGate, whyLive);
+                Assert.True(inMempool == live, $"mempool {inMempool} ({whyMempool}), block {live} ({whyLive})");
+                if (!live) Assert.Contains("repeat-request cooldown", whyLive);
+
+                foreach (var replayTip in new[] { block + 5_000, -1L })
+                {
+                    Globals.LastBlock = new Block { Height = replayTip };
+                    var (replayed, whyReplayed) = await TransactionValidatorService.VerifyTX(request, false, true, false, null, false, block);
+                    Assert.True(replayed == live, $"replayed with the tip at {replayTip}: {replayed} ({whyReplayed}), live {live} ({whyLive})");
+                }
+            }
+            finally { Globals.WithdrawalGateBlockHeightHeight = priorGate; }
+        }
+
+        /// <summary>From WithdrawalGateBlockHeightHeight a multi-contract request is judged in the mempool at the block it would
+        /// enter, as its block judges it: one block past the cooldown, accepted in both.</summary>
+        [Fact]
+        public async Task Multi_RepeatCooldown_FromTheGate_GivesTheMempoolTheBlocksVerdict()
+        {
+            const long requestedAt = 100;
+            var block = requestedAt + VBTCWithdrawalRequest.EXPIRY_BLOCKS + VBTCWithdrawalRequest.REPEAT_REQUEST_COOLDOWN_BLOCKS + 1;
+            var priorGate = Globals.WithdrawalGateBlockHeightHeight;
+            try
+            {
+                ConcurrencyOff();
+                Globals.V2WithdrawalExpiryFixHeight = 1;
+                Globals.WithdrawalGateBlockHeightHeight = block;
+                SeedContract("conc:multicooldown", ("+", Requestor, 0.01M));
+                SeedExpiredRequest("conc:multicooldown", Requestor, "expiredmultihash", requestedAt);
+                var request = MultiRequest(new[] { ("conc:multicooldown", 0.001M) }, 10);
+
+                Globals.LastBlock = new Block { Height = block - 1 };
+                var (inMempool, whyMempool) = await TransactionValidatorService.VerifyTX(request);
+                var (inBlock, whyBlock) = await TransactionValidatorService.VerifyTX(request, false, true, false, null, false, block);
+                Assert.True(inBlock, whyBlock);
+                Assert.True(inMempool, whyMempool);
+            }
+            finally { Globals.WithdrawalGateBlockHeightHeight = priorGate; }
+        }
+
+        private static void SeedExpiredRequest(string scUid, string requester, string hash, long requestedAt)
+        {
+            VBTCWithdrawalRequest.Save(new VBTCWithdrawalRequest
+            {
+                RequestorAddress = requester,
+                SmartContractUID = scUid,
+                Amount = 0.00000100M,
+                BTCDestination = BtcDestination,
+                FeeRate = 30,
+                OriginalUniqueId = hash,
+                TransactionHash = hash,
+                Status = VBTCWithdrawalStatus.Requested,
+                IsCompleted = false,
+                RequestBlockHeight = requestedAt,
+            });
+        }
+
         // ── Consensus: multi request ────────────────────────────────────────────────────────────
 
         [Fact]

@@ -172,6 +172,18 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static long RuleHeight => VerifiedXCore.Services.ContractClock.BlockHeight ?? NextBlockHeight;
 
+        /// <summary>
+        /// The height a contract's active-request gate and a requester's repeat cooldown judge a withdrawal request at, given
+        /// the height of the block that carries it (null: the next block, for admission and the wallet's checks). From
+        /// <see cref="Globals.WithdrawalGateBlockHeightHeight"/> that block's own height; below it the height before, the tip
+        /// those blocks were judged at live, so a replay judges them alike whatever this node's tip is.
+        /// </summary>
+        public static long WithdrawalGateHeight(long? blockHeight)
+        {
+            var height = blockHeight ?? NextBlockHeight;
+            return height >= Globals.WithdrawalGateBlockHeightHeight ? height : height - 1;
+        }
+
         // Keyed by SmartContractUID; the stored digest guards against a (never expected) change of
         // ContractData under the same UID. Decompiling runs a Trillium REPL, so this is cached.
         // Budgeted: the answer was read within a budget (VerifiedXCore.Trillium.ContractReadScope), or without running the code.
@@ -562,7 +574,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (scState.OwnerAddress != fromAddress)
                         return (true, ledgerBalance, null);
-                    return (true, AttestedOwnerSpendable(scState, fromAddress, blockHeight ?? Globals.LastBlock?.Height ?? 0), null);
+                    return (true, AttestedOwnerSpendable(scState, fromAddress, blockHeight ?? NextBlockHeight), null);
                 }
 
                 // Determine owner address and deposit address.
@@ -594,7 +606,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 // Owner: must verify actual BTC deposit balance to prevent inflation.
                 // Full ledger sum (transfer debits and bridge locks stay debited) plus an add-back
                 // of completed withdrawals whose burn rows the ElectrumX balance already reflects.
-                ledgerBalance = GetOwnerLedgerBalance(scState, fromAddress, blockHeight ?? Globals.LastBlock?.Height ?? 0);
+                ledgerBalance = GetOwnerLedgerBalance(scState, fromAddress, blockHeight ?? NextBlockHeight);
 
                 // The deposit address's confirmed BTC. When no Electrum server answers the caller is told so: a
                 // failed lookup used to read as a zero deposit, or as the local cache, and either could be wrong.
@@ -609,7 +621,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     btcDepositBalance = answer.ConfirmedBtc;
                     // Fund-loss audit item 8: a Completed withdrawal whose Bitcoin transaction has not confirmed is
                     // still in that confirmed balance, so its add-back (inside ledgerBalance) is taken out again.
-                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? Globals.LastBlock?.Height ?? 0);
+                    var unconfirmed = await CompletedWithdrawalConfirmation.NotYetCountedAmountAsync(scUid, blockHeight ?? NextBlockHeight);
                     if (unconfirmed == null)
                         return (false, ledgerBalance, VbtcOwnerDeposit.UnverifiableReason);
                     btcDepositBalance -= unconfirmed.Value;
@@ -1846,7 +1858,7 @@ namespace VerifiedXCore.Bitcoin.Services
             string requestorAddress, decimal totalAmount)
         {
             var allocations = new List<VBTCV2MultiWithdrawalInput>();
-            var currentHeight = Globals.LastBlock?.Height ?? 0;
+            var currentHeight = WithdrawalGateHeight(null);
             var concurrencyActive = WithdrawalConcurrencyActive(NextBlockHeight);
 
             // Before VbtcWithdrawalConcurrencyHeight any pending request locks its contract (skip those). From it,
@@ -1976,7 +1988,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (totalAmount != sum)
                 return (false, "TotalAmount must equal the sum of input amounts for multi-contract vBTC withdrawal.");
 
-            var currentHeight = Globals.LastBlock?.Height ?? 0;
+            var currentHeight = WithdrawalGateHeight(null);
 
             foreach (var input in inputs)
             {
