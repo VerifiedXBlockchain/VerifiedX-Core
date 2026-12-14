@@ -1692,7 +1692,7 @@ namespace VerifiedXCore
         /// stop the vault's bridge locks, and are counted for the sweep fees kept back from its owner, only when a sweep could
         /// move them (BtcCanonicalWithdrawal.MovableSweeps): below it a coin of 576 to 2,085 sats left alone under a key, which
         /// no sweep can take, stopped the vault's locks for good. And a re-key after the 80% step must give the vault a key with
-        /// more room than its current one (FrostDkgAttestation.SteppedKeyImproves): below it a stepped key could be due again
+        /// more room than its current one (BtcVaultKeys.SteppedKeyImproves): below it a stepped key could be due again
         /// at once, and the vault re-keyed and swept every three days.
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
         /// </summary>

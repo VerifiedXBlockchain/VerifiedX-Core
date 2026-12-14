@@ -321,5 +321,65 @@ namespace VerifiedXCore.Tests
             BtcVaultKeys.CheckHealth(At);
             Assert.Equal(0, DueSince("gg"));
         }
+
+        /// <summary>
+        /// A key the 80% step makes, 53 of the 60 seats signing with 30, has a room of 3, the spare: it is due as it is made.
+        /// So a stepped re-key holds only when it leaves the vault better off (BtcVaultKeys.SteppedKeyImproves): its key is not
+        /// due as made, or has at least a spare more room than the key it replaces.
+        /// </summary>
+        [Fact]
+        public void AKeyFromTheStep_IsDueAsItIsMade_SoTheStepHoldsOnlyWhenItGainsASpareOfRoom()
+        {
+            var prior = Globals.VaultKeyPairHeight;
+            try
+            {
+                Globals.VaultKeyPairHeight = 1;
+                Key("step:1", "ss", _seats.Take(53).ToList(), FrostDkgAttestation.PairThreshold(53));
+                BtcVaultKeys.CheckHealth(At);
+                Assert.Equal(At, DueSince("ss"));
+
+                VaultDepositScriptRow Replaced(string script, int gone)
+                {
+                    Key("old:" + script, script, _seats.Take(55 - gone).Concat(Enumerable.Range(0, gone).Select(i => $"xGone{i}")).ToList(), 31);
+                    return BtcAttestStore.ScriptRow(script)!;
+                }
+                var stepped = _seats.Take(53).ToList();
+                Assert.False(BtcVaultKeys.SteppedKeyImproves(Replaced("r2", 2), stepped, At));   // room 2 -> 3
+                Assert.False(BtcVaultKeys.SteppedKeyImproves(Replaced("r0", 0), stepped, At));   // room 4 -> 3
+                Assert.True(BtcVaultKeys.SteppedKeyImproves(Replaced("r5", 5), stepped, At));    // room -1 -> 3: a spare gained
+                Assert.True(BtcVaultKeys.SteppedKeyImproves(Replaced("r2b", 2), _seats.Take(55), At)); // room 4: not due as made
+            }
+            finally { Globals.VaultKeyPairHeight = prior; }
+        }
+
+        /// <summary>
+        /// A seat's sign of life as the block found it is kept on its row from SweepAndStepAgreeHeight. Below it the row is
+        /// stored as before, with no new field, so the checkpoint commitment over seat rows reads alike on older binaries.
+        /// </summary>
+        [Fact]
+        public void ASeatsEarlierSignOfLife_IsKeptFromTheHeight_AndBelowItTheRowIsStoredAsBefore()
+        {
+            var prior = Globals.SweepAndStepAgreeHeight;
+            try
+            {
+                var seat = _seats[0];
+                Globals.SweepAndStepAgreeHeight = long.MaxValue;
+                ValidatorSeats.NoteSignOfLife(seat, 960);
+                var raw = DbContext.DB_BtcAttest.GetCollection(ValidatorSeats.Collection).FindById(seat);
+                Assert.False(raw.ContainsKey(nameof(ValidatorSeatRow.PriorSignOfLifeHeight)));
+                Assert.Equal(960, ValidatorSeats.SignOfLifeBefore(ValidatorSeats.Row(seat)!, 961));
+
+                Globals.SweepAndStepAgreeHeight = 970;
+                ValidatorSeats.NoteSignOfLife(seat, 970);
+                var row = ValidatorSeats.Row(seat)!;
+                Assert.Equal(970, row.LastSignOfLifeHeight);
+                Assert.Equal(960, row.PriorSignOfLifeHeight);
+                Assert.Equal(960, ValidatorSeats.SignOfLifeBefore(row, 970));      // the block that raised it reads the earlier one
+                Assert.Equal(970, ValidatorSeats.SignOfLifeBefore(row, 971));
+                ValidatorSeats.NoteSignOfLife(seat, 970);                           // a second sign in the same block keeps it
+                Assert.Equal(960, ValidatorSeats.Row(seat)!.PriorSignOfLifeHeight);
+            }
+            finally { Globals.SweepAndStepAgreeHeight = prior; }
+        }
     }
 }
