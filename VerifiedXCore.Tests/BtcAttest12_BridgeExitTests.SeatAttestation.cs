@@ -51,7 +51,7 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        private static readonly Func<string, BurnAttestations.Claim, long, Task<BurnAttestations.SeatSignature?>> BurnAttestationsAskSeatAsReleased = BurnAttestations.AskSeat;
+        private static readonly Func<string, BurnAttestations.Claim, long, Task<(BurnAttestations.SeatSignature? Signature, string? Refusal)>> BurnAttestationsAskSeatAsReleased = BurnAttestations.AskSeat;
         private static readonly string SeatBurner = "0x" + new string('b', 40);
 
         private static BurnAttestations.SeatSignature SeatSigns(V seat, BurnAttestations.Claim c, long epoch) => new()
@@ -297,10 +297,16 @@ namespace VerifiedXCore.Tests
                 NodeHttp.PeerHandlerForTests = new AsNode(seat.Address, server.CreateHandler());
                 var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
 
-                var signed = await BurnAttestationsAskSeatAsReleased(seat.Address, claim, 1);
-                Assert.NotNull(signed);
+                var (signed, refusal) = await BurnAttestationsAskSeatAsReleased(seat.Address, claim, 1);
+                Assert.True(signed != null, refusal);
                 Assert.Equal(seat.Address, signed!.Signer);
                 Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(seat.Address, BurnAttestations.Message(claim, 1), signed.Signature));
+
+                // A seat that does not sign: the asker has its reason, as the seat gave it.
+                var unseen = new BurnAttestations.Claim { BurnHash = NewBurn(), BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+                var (none, why) = await BurnAttestationsAskSeatAsReleased(seat.Address, unseen, 1);
+                Assert.Null(none);
+                Assert.Equal("the seat refused: this seat's read of Base does not show the burn: no such burn", why);
             }
             finally
             {
@@ -324,7 +330,10 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>The committee asks every seat, keeps the signatures that check, and has an attestation once two thirds sign.</summary>
+        /// <summary>
+        /// The committee asks every seat, keeps the signatures that check, and has an attestation once two thirds sign. Short of
+        /// that, the wait says how many signed and why each other seat gave none.
+        /// </summary>
         [Fact]
         public async Task TheCommittee_CollectsTheSeatsSignatures_IntoAnAttestationTheChainTakes()
         {
@@ -335,13 +344,17 @@ namespace VerifiedXCore.Tests
             BurnAttestations.AskSeat = (seat, c, epoch) =>
             {
                 var v = Signers.FirstOrDefault(s => s.Address == seat);
-                if (v == null || v == Signers[3]) return Task.FromResult<BurnAttestations.SeatSignature?>(null);   // one seat does not answer
-                if (v == Signers[2]) return Task.FromResult<BurnAttestations.SeatSignature?>(SeatSigns(Signers[0], c, epoch)); // one answers with another's
-                return Task.FromResult<BurnAttestations.SeatSignature?>(SeatSigns(v, c, epoch));
+                if (v == null || v == Signers[3]) return Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((null, "no answer within 10 s"));   // one seat does not answer
+                if (v == Signers[2]) return Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((SeatSigns(Signers[0], c, epoch), null)); // one answers with another's
+                return Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((SeatSigns(v, c, epoch), null));
             };
-            Assert.Null(await BurnAttestations.CollectAsync(claim));                       // two good of four: not enough
-            BurnAttestations.AskSeat = (seat, c, epoch) => Task.FromResult<BurnAttestations.SeatSignature?>(SeatSigns(Signers.First(s => s.Address == seat), c, epoch));
-            var data = await BurnAttestations.CollectAsync(claim);
+            var (none, tally) = await BurnAttestations.CollectAsync(claim);                  // two good of four: not enough
+            Assert.Null(none);
+            Assert.Equal("2 of the 3 signatures needed; 1x a signature not over this burn; 1x no answer within 10 s", tally);
+            Assert.Equal("too few seats have attested the burn yet (2 of the 3 signatures needed; 1x a signature not over this burn; 1x no answer within 10 s)",
+                await BurnAttestations.EnsureAttestedAsync(claim));
+            BurnAttestations.AskSeat = (seat, c, epoch) => Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((SeatSigns(Signers.First(s => s.Address == seat), c, epoch), null));
+            var (data, _) = await BurnAttestations.CollectAsync(claim);
             Assert.NotNull(data);
             var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, data!);
             var (ok, why) = await Verify(tx, Tip + 1);
