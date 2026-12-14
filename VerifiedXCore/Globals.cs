@@ -1547,6 +1547,16 @@ namespace VerifiedXCore
         public static long NftSaleFieldBoundHeight = long.MaxValue;
         public const long NftSaleFieldBoundTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a sale start of any contract, not only a watched vault, is refused once the contract keeps
+        /// BtcVaultLedger.MaxPurchaseKeys purchase keys (BtcVaultLedger.SaleRefusal). Each completed or cancelled sale adds
+        /// its key to the contract's state document for good, so without a count its sales could grow the document toward
+        /// LiteDB's limit; the contract can still change hands by Transfer(). A tightening rule: a node without it accepts
+        /// every block a node with it does. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long NftPurchaseKeyCapHeight = long.MaxValue;
+        public const long NftPurchaseKeyCapTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vBTC V2 vault's UID is made from its owner's address: the part before its time is the hash of the owner,
         /// the time and a counter (FrostDkgAttestation.UidBoundTo), so nobody but the owner can create a vault under the UID its key
         /// ceremony ran under, and a node with no record of the vault cannot hand out another's deposit address under it.
