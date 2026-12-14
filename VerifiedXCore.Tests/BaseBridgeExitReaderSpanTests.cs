@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
             DbContext.Initialize();
             Globals.LastBlock = new Block { Height = 100, Timestamp = TimeUtil.GetTime() };
             Globals.IsBlockCaster = false;
-            BaseBridgeService.ContractAddress = "0x9B067738b2Dd3ECC9A315ACf6a1701196888eE19";
+            BaseBridgeService.ContractAddress = "0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc";
             BaseBridgeExitWatchService.ResetSpanForTests();
             BaseBridgeExitWatchService.ResetRewindForTests();
         }
