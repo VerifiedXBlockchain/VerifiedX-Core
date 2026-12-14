@@ -103,6 +103,40 @@ namespace VerifiedXCore.Tests
             Assert.Equal(-1, DbContext.DB_BtcAttest.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindById("5120ab").HealthyHolders);
         }
 
+        /// <summary>A node's commitment for <paramref name="checkpoint"/>, taken as the next block starts, with <paramref name="before"/> stored for the checkpoint before.</summary>
+        private static CheckpointCommitmentRow CommitAfter(long checkpoint, string before)
+        {
+            var rows = DbContext.DB_BtcAttest.GetCollection<CheckpointCommitmentRow>(CheckpointCommitment.Collection);
+            rows.DeleteAll();
+            rows.Insert(new CheckpointCommitmentRow { Height = checkpoint - 10, Commitment = before });
+            CheckpointCommitment.OnBlockStart(new Block { Height = checkpoint + 1 });
+            return CheckpointCommitment.At(checkpoint)!;
+        }
+
+        /// <summary>
+        /// Two nodes whose commitments before the height differ (one upgraded in place, one replayed) but whose rows are the
+        /// same once normalised commit alike from the first checkpoint at the height: it chains from nothing, and the next
+        /// one chains from it. Below the height a checkpoint still chains from the one before.
+        /// </summary>
+        [Fact]
+        public void TheFirstCheckpointFromTheHeight_ChainsFromNothing_SoEarlierDifferencesDoNotCarryOver()
+        {
+            WriteReplayedRows();
+            var replayed = CommitAfter(Gate, "replayed-before-the-height");
+            MakeTheRowsOld();
+            var upgraded = CommitAfter(Gate, "upgraded-before-the-height");
+            Assert.Equal(replayed.Commitment, upgraded.Commitment);
+            Assert.True(string.IsNullOrEmpty(upgraded.Previous)); // the mapper stores an empty text as null
+            Assert.Equal(CheckpointCommitment.Compute(Gate, "").Commitment, upgraded.Commitment);
+
+            CheckpointCommitment.OnBlockStart(new Block { Height = Gate + 11 });
+            Assert.Equal(upgraded.Commitment, CheckpointCommitment.At(Gate + 10)!.Previous);
+
+            var below = CommitAfter(Gate - 10, "x");
+            Assert.Equal("x", below.Previous);
+            Assert.NotEqual(below.Commitment, CommitAfter(Gate - 10, "y").Commitment);
+        }
+
         /// <summary>
         /// Leaving fields out never merges two rows that are read differently: a value other than the one a row without the
         /// field is read as changes the commitment, including false where the class starts true and 0 where it starts at -1.

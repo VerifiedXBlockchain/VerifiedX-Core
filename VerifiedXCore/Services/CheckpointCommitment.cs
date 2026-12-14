@@ -14,7 +14,7 @@ namespace VerifiedXCore.Services
         [BsonId(false)] public long Height { get; set; }
         /// <summary>SHA-256, lowercase hex.</summary>
         public string Commitment { get; set; } = "";
-        /// <summary>The checkpoint before's commitment it chains from; empty for the first one from the gate.</summary>
+        /// <summary>The checkpoint before's commitment it chains from; empty for the first one from the gate and the first one from Globals.CommitmentDefaultFieldsHeight.</summary>
         public string Previous { get; set; } = "";
         /// <summary>Rows hashed into it.</summary>
         public int Rows { get; set; }
@@ -67,7 +67,12 @@ namespace VerifiedXCore.Services
             if (Rows(db).FindById(checkpoint) != null) return;
             // No catch: these rows are consensus state, read by every vote. A failure fails the block's application.
             var previousHeight = checkpoint - Globals.FinalityEpochBlocks;
-            var previous = Active(previousHeight) ? Rows(db).FindById(previousHeight)?.Commitment ?? "" : "";
+            // The first checkpoint from CommitmentDefaultFieldsHeight chains from nothing, as the gate's first one does: the
+            // commitment before it was taken under the old rule, where a node upgraded in place and a node that replayed the
+            // chain can differ on the same state, and chaining it would carry that difference past the height.
+            var chains = Active(previousHeight)
+                && (checkpoint < Globals.CommitmentDefaultFieldsHeight || previousHeight >= Globals.CommitmentDefaultFieldsHeight);
+            var previous = chains ? Rows(db).FindById(previousHeight)?.Commitment ?? "" : "";
             var (commitment, rows) = Compute(checkpoint, previous);
             Rows(db).Upsert(new CheckpointCommitmentRow
             {
