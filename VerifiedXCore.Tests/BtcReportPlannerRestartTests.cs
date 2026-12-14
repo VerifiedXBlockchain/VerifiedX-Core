@@ -160,7 +160,7 @@ namespace VerifiedXCore.Tests
 
             // A position saved against a state further on than this one (the state was rebuilt from an earlier point
             // since): "everything through the events-through height is swept" is not true of this state.
-            File.WriteAllText(BtcReportService.SweepPositionFile(), $"1 {Meta.EventsThroughHeight + 1} {Tip + 1000} {Tip + 1000} {Tip + 1000} -");
+            File.WriteAllText(BtcReportService.SweepPositionFile(), $"3 {Meta.EventsThroughHeight + 1} {Tip + 1000} {Tip + 1000} {Tip + 1000} - -");
 
             Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(NewProcess(), view));
             Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
@@ -172,6 +172,7 @@ namespace VerifiedXCore.Tests
         [InlineData("1 -5 0 0 0 -")]
         [InlineData("2 99999999 0 0 0 -")]
         [InlineData("1 99999999999999999999999 0 0 0 -")]
+        [InlineData("3 0 0 0 0 -")]
         public async Task ASavedPositionThatDoesNotRead_IsNotUsed_AndTheFirstRunRuleApplies(string saved)
         {
             await Start();
@@ -214,7 +215,7 @@ namespace VerifiedXCore.Tests
             Assert.False(File.Exists(file));
 
             NewProcess().Plan(view, Tip);
-            Assert.StartsWith($"2 {Meta.EventsThroughHeight + 1} ", File.ReadAllText(file));
+            Assert.StartsWith($"3 {Meta.EventsThroughHeight + 1} ", File.ReadAllText(file));
             Assert.EndsWith(" -", File.ReadAllText(file)); // nothing set aside
         }
 
@@ -350,7 +351,7 @@ namespace VerifiedXCore.Tests
             await LongAfter(new BtcReportPlanner(), view);
 
             // The saved position was reached against a state further on than this one (rebuilt from an earlier point since).
-            File.WriteAllText(BtcReportService.SweepPositionFile(), $"2 {Meta.EventsThroughHeight + 1} {Tip + 1000} {Tip + 1000} {Tip + 1000} - -");
+            File.WriteAllText(BtcReportService.SweepPositionFile(), $"3 {Meta.EventsThroughHeight + 1} {Tip + 1000} {Tip + 1000} {Tip + 1000} - -");
 
             Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(NewProcess(), view));
             Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
@@ -542,9 +543,46 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(firstRun, view));
             Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
 
+            Assert.StartsWith("3 ", File.ReadAllText(BtcReportService.SweepPositionFile()));
+
             view.Read.Clear();
             Assert.Empty(NewProcess().Plan(view, Tip).Reports);
             Assert.DoesNotContain(view.Read, h => h <= Meta.EventsThroughHeight);
+        }
+
+        private static long NewestStamp(string collection) =>
+            BtcAttestStore.Db.GetCollection(collection).Query().OrderByDescending("LastModifiedHeight").Limit(1).FirstOrDefault()?["LastModifiedHeight"].AsInt64 ?? 0;
+
+        /// <summary>
+        /// A position as an earlier build saved it: swept through the events-through height, against the state as it is
+        /// now (so nothing in it says the state went back), in that build's format.
+        /// </summary>
+        private static string SavedByAnEarlierBuild(string version)
+        {
+            var (scripts, coins) = (NewestStamp(BtcAttestStore.Scripts), NewestStamp(BtcAttestStore.Coins));
+            var anchor = Math.Max(scripts, coins);
+            var line = $"{version} {Meta.EventsThroughHeight + 1} {scripts} {coins} {anchor} {VerifiedXCore.Data.BlockchainData.GetBlockByHeight(anchor)?.Hash ?? "-"}";
+            return version == "1" ? line : line + " -";
+        }
+
+        [Theory]
+        [InlineData("1")]
+        [InlineData("2")]
+        public async Task APositionSavedByAnEarlierBuild_AboveAnOwedBackfill_IsNotUsed_AndTheBackfillIsOffered(string version)
+        {
+            await Start();
+            var view = new View(_btc);
+            var (b, depositsAt) = await AVaultOwedABackfill(new BtcReportPlanner(), view);
+            await LongAfter(new BtcReportPlanner(), view);
+            Assert.True(depositsAt < Meta.EventsThroughHeight - BtcReportPlanner.SweepBack);
+
+            // An earlier build's first run started its sweep a fixed distance below the events-through height and saved
+            // a position above the deposits' block, though that block was never swept.
+            File.WriteAllText(BtcReportService.SweepPositionFile(), SavedByAnEarlierBuild(version));
+
+            Assert.Equal(new[] { BtcPlannedReport.Backfill }, await Drive(NewProcess(), view));
+            Assert.Equal(33_000, BtcAttestStore.Total(b.Uid).HeldSats);
+            Assert.StartsWith("3 ", File.ReadAllText(BtcReportService.SweepPositionFile())); // saved again in this build's format
         }
 
         [Fact]

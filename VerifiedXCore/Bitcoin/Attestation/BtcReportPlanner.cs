@@ -143,13 +143,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The sweep's position, the state it was reached against, and the blocks set aside, as one line.</summary>
         private string PositionLine() =>
-            $"2 {_sweepFrom} {_sweepScripts} {_sweepCoins} {_anchorHeight} {_anchorHash ?? "-"} {(_setAside.Count == 0 ? "-" : string.Join(",", _setAside))}";
+            $"{PositionVersion} {_sweepFrom} {_sweepScripts} {_sweepCoins} {_anchorHeight} {_anchorHash ?? "-"} {(_setAside.Count == 0 ? "-" : string.Join(",", _setAside))}";
+
+        /// <summary>
+        /// The version of the saved position this build writes and reads. Positions saved by earlier builds (versions 1
+        /// and 2) were reached by an earlier first-run rule that started the sweep a fixed distance below the
+        /// events-through height, so blocks below them may never have been swept: they are not used, and the first-run
+        /// rule of this build applies (every window chain state names is swept).
+        /// </summary>
+        internal const string PositionVersion = "3";
 
         /// <summary>
         /// Takes up the sweep where the last process left it. What was saved is then judged like a memo this process
         /// made itself: <see cref="StateWentBack"/> drops it when the state is no longer the one it was reached against,
         /// and key rows and coins written since are looked at as they are after any pass. A file that does not read as
-        /// a position is left alone and the first-run rule applies.
+        /// a position of this version (<see cref="PositionVersion"/>) is left alone and the first-run rule applies.
         /// </summary>
         private void ReadPosition()
         {
@@ -158,12 +166,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var path = _positionFile?.Invoke();
                 if (path == null || !File.Exists(path) || new FileInfo(path).Length > 8192) return;
                 var parts = File.ReadAllText(path).Trim().Split(' ');
-                // Version 1 (an earlier build): no blocks set aside.
-                if (!(parts.Length == 6 && parts[0] == "1") && !(parts.Length == 7 && parts[0] == "2")) return;
+                if (parts.Length != 7 || parts[0] != PositionVersion) return;
                 if (!long.TryParse(parts[1], out var from) || !long.TryParse(parts[2], out var scripts) || !long.TryParse(parts[3], out var coins)
                     || !long.TryParse(parts[4], out var anchorHeight) || from < 0 || scripts < 0 || coins < 0 || anchorHeight < 0) return;
                 var setAside = new List<long>();
-                if (parts.Length == 7 && parts[6] != "-")
+                if (parts[6] != "-")
                     foreach (var text in parts[6].Split(','))
                     {
                         if (!long.TryParse(text, out var height) || height < 0) return;
