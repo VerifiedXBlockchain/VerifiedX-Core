@@ -754,7 +754,7 @@ namespace VerifiedXCore.Services
                 return (txResult, contractBodyError);
 
             // NEW-26 (follow-up): a vBTC V2 vault's code (deposit address, DKG data) never changes after creation.
-            var vaultCodeError = LedgerIntegrityRules.VaultCodeUnchanged(txRequest);
+            var vaultCodeError = LedgerIntegrityRules.VaultCodeUnchanged(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
             if (vaultCodeError != null)
                 return (txResult, vaultCodeError);
 
