@@ -1431,8 +1431,9 @@ namespace VerifiedXCore.Tests
             Assert.True("Success" == acceptedRaw["Result"]!.Value<string>(), acceptedRaw.ToString());
 
             AccountData.GetAccounts().InsertSafe(new Account { Address = Signers[2].Address, PublicKey = Signers[2].Pub, PrivateKey = Signers[2].Key.secret.ToString("x") });
+            // Sent as the operator sends it: through the validator API's host, its binder included.
             async Task<JObject> Local(JObject evidence) =>
-                JObject.Parse((string)((ObjectResult)(await new ValidatorController().SubmitEvidence(new JObject { ["FromAddress"] = Signers[2].Address, ["Evidence"] = evidence })).Result!).Value!);
+                (await ValidatorApiHost.PostAsync("/valapi/Validator/SubmitEvidence", new JObject { ["FromAddress"] = Signers[2].Address, ["Evidence"] = evidence }, asOperator: true)).Body;
             var refusedLocal = await Local(Pair(_members[0], Text(h, 1, 1_000), Text(h, 1, 1_001)));
             Assert.False(refusedLocal["Success"]!.Value<bool>());
             Assert.Contains("same block", refusedLocal["Message"]!.Value<string>());

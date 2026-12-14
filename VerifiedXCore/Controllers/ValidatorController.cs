@@ -1414,6 +1414,14 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// A body read as its sender wrote it: this host binds bodies with System.Text.Json, which builds no Newtonsoft object
+        /// (an action taking a JObject was answered 400 before it ran, whatever was sent). Strings stay strings. Null when the
+        /// body is not an object.
+        /// </summary>
+        private static Newtonsoft.Json.Linq.JObject? BodyAsSent(System.Text.Json.JsonElement request) =>
+            request.ValueKind == System.Text.Json.JsonValueKind.Object ? ConsensusData.ParseObjectNoDates(request.GetRawText()) : null;
+
+        /// <summary>
         /// LOCALHOST ONLY: sends evidence that one validator key signed two conflicting messages (TM-S3), from an account
         /// of this node's wallet, with no fee. The body is { FromAddress, Evidence }: the Kind, the Signer and the
         /// two messages, as <see cref="SlashingEvidence"/> reads them. The same rules hold for a pre-signed transaction
@@ -1422,10 +1430,11 @@ namespace VerifiedXCore.Controllers
         [HttpPost]
         [OperatorRoute]
         [Route("SubmitEvidence")]
-        public async Task<ActionResult<string>> SubmitEvidence([FromBody] Newtonsoft.Json.Linq.JObject? body)
+        public async Task<ActionResult<string>> SubmitEvidence([FromBody] System.Text.Json.JsonElement request)
         {
             try
             {
+                var body = BodyAsSent(request);
                 var from = body?["FromAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["FromAddress"] : null;
                 if (string.IsNullOrEmpty(from) || body?["Evidence"] is not Newtonsoft.Json.Linq.JObject evidence)
                     return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "The body needs FromAddress and Evidence." }));
@@ -1457,10 +1466,11 @@ namespace VerifiedXCore.Controllers
         /// </summary>
         [HttpPost]
         [Route("SignBurnAttestation")]
-        public async Task<ActionResult<string>> SignBurnAttestation([FromBody] Newtonsoft.Json.Linq.JObject? body)
+        public async Task<ActionResult<string>> SignBurnAttestation([FromBody] System.Text.Json.JsonElement request)
         {
             try
             {
+                var body = BodyAsSent(request);
                 var claim = body?["Claim"] is Newtonsoft.Json.Linq.JObject c ? c.ToObject<VerifiedXCore.Bitcoin.Services.BurnAttestations.Claim>() : null;
                 var epoch = body?["Epoch"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (long)body["Epoch"]! : -1;
                 if (claim == null || epoch < 0)
