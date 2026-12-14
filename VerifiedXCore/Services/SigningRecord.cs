@@ -26,6 +26,10 @@ namespace VerifiedXCore.Services
     /// <item>the node saw a text by its own key that the record lacks (<see cref="OwnKeyAlarm"/>): it signs nothing slashable
     /// through that height + <see cref="RestartFloorBlocks"/> in that height's chain epoch (<see cref="Extend"/>), stored beside
     /// any other silence and never in place of it.</item>
+    /// <item>two thirds of the seats committed at a finality checkpoint to a state other than this node's
+    /// (<see cref="RequireFinalityRepair"/>): it signs nothing until its own commitment at that checkpoint is the one they
+    /// committed to, as a rebuild, a snapshot restore or a resync makes it. Kept apart from every silence above, so lifting
+    /// it changes none of them, and no operator statement or clear lifts it.</item>
     /// </list>
     /// Node-local: nothing here changes what a block or a record means to anyone else. Heartbeats are not slashable and
     /// are never held back here. What the record holds is on disk before the signature over it is made (<see cref="Durable"/>).
@@ -34,6 +38,23 @@ namespace VerifiedXCore.Services
     {
         internal const string COLLECTION_NAME = "rsrv_signing_record";
         internal const string LockFileName = "rsrvsigning.lock";
+        internal const string RepairCollectionName = "rsrv_finality_repair";
+
+        /// <summary>
+        /// The finality repair mark (Id = 1): two thirds of the seats committed at checkpoint <see cref="CheckpointHeight"/>
+        /// to state <see cref="Committed"/>, and this node's state there was another. Kept in the config database, outside
+        /// the chain state a rebuild or a restore replaces, and lifted only once this node's commitment at that checkpoint is
+        /// <see cref="Committed"/>.
+        /// </summary>
+        public class FinalityRepairRow
+        {
+            public int Id { get; set; } = 1;
+            public long CheckpointHeight { get; set; }
+            /// <summary>The commitment two thirds of the seats signed at the checkpoint.</summary>
+            public string Committed { get; set; } = "";
+            public string Reason { get; set; } = "";
+            public long SetAtUnix { get; set; }
+        }
 
         /// <summary>Heights at or below <see cref="SilencedThrough"/> are not signed (Id = 1).</summary>
         public class SilenceRow
@@ -134,6 +155,13 @@ namespace VerifiedXCore.Services
         private sealed record HeldAlarm(long Through, long Epoch, string Reason);
 
         /// <summary>
+        /// The finality repair mark held in this process: set before its write and kept until a write that covers it is on
+        /// disk, so a write that fails still leaves this process signing nothing.
+        /// </summary>
+        private static FinalityRepairRow? _repairInProcess;
+        private static FinalityRepairRow? _memoryRepairRow;
+
+        /// <summary>
         /// Production start-up (StartupService.StartupDatabase), once the databases are open: takes the one-writer lock
         /// beside the databases, notes whether the record was there when they opened, and sets the restart floor pending
         /// with the tip they opened at (<paramref name="tipAtOpen"/>).
@@ -204,6 +232,7 @@ namespace VerifiedXCore.Services
         {
             if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted)
                 return $"this node was outvoted on the slashing digest until its state is rebuilt or restored: {outvoted}";
+            if (FinalityRepairRefusal() is { } repair) return repair;
             lock (Mut)
                 return RecordRefusalUnsafe(height, textNamesEpoch: true) ?? FloorRefusalUnsafe(height);
         }
@@ -221,6 +250,7 @@ namespace VerifiedXCore.Services
         {
             if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted)
                 return $"this node was outvoted on the slashing digest until its state is rebuilt or restored: {outvoted}";
+            if (FinalityRepairRefusal() is { } repair) return repair;
             lock (Mut)
             {
                 if (RecordRefusalUnsafe(tipHeight + 1, textNamesEpoch: false) is { } refusal) return refusal;
@@ -288,6 +318,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static long SilencedThroughReported()
         {
+            // The finality repair mark ends at no height: reported long while it holds.
+            if (FinalityRepairRefusal() != null) return long.MaxValue;
             lock (Mut)
             {
                 var tip = Globals.LastBlock?.Height ?? -1;
@@ -337,7 +369,8 @@ namespace VerifiedXCore.Services
                 var message = $"SIGNING-RECORD: RESUME AFTER RESTART at {DateTime.UtcNow:O} UTC, tip {tip}: the operator stated '{ResumeStatement}' and the restart floor {cleared} was lifted. Any stored silence still holds.";
                 CasterLogUtility.Log(message, "CERT");
                 ErrorLogUtility.LogError(message, "SigningRecord.ResumeAfterRestart");
-                var still = RecordRefusalUnsafe(tip + 1, textNamesEpoch: true);
+                var still = (TryReadRepairUnsafe(out var repair) ? (repair != null ? RepairRefusalText(repair) : null) : "the finality repair mark cannot be read")
+                    ?? RecordRefusalUnsafe(tip + 1, textNamesEpoch: true);
                 return (true, still == null ? $"Resumed: the restart floor {cleared} was lifted at tip {tip}." : $"Resumed: the restart floor {cleared} was lifted at tip {tip}; the node still signs nothing: {still}.");
             }
         }
@@ -359,6 +392,151 @@ namespace VerifiedXCore.Services
                 return SaveUnsafe(row, through, reason, row?.PendingNoRecord == true)?.SilencedThrough ?? -1;
             }
         }
+
+        /// <summary>
+        /// Finality (Finality.Count): two thirds of the seats committed at checkpoint <paramref name="checkpointHeight"/> to
+        /// state <paramref name="committed"/>, which is not this node's. From now on this node signs nothing slashable until
+        /// its own commitment there is <paramref name="committed"/> (<see cref="FinalityRepairRefusal"/>). One mark is kept,
+        /// for the highest checkpoint marked: a commitment chains from the one before it, so agreeing at the later checkpoint
+        /// is agreeing at every earlier one. Held in this process before the write and until a write covering it is on disk.
+        /// False when it could not be written (this process still signs nothing).
+        /// </summary>
+        public static bool RequireFinalityRepair(long checkpointHeight, string committed, string reason)
+        {
+            lock (Mut)
+            {
+                var asked = new FinalityRepairRow { CheckpointHeight = checkpointHeight, Committed = committed ?? "", Reason = reason, SetAtUnix = TimeUtil.GetTime() };
+                _repairInProcess = HigherMark(_repairInProcess, asked);
+                if (!TryReadStoredRepairUnsafe(out var stored))
+                {
+                    ErrorLogUtility.LogError($"SIGNING-RECORD: the finality repair mark for checkpoint {checkpointHeight} could not be written (the mark cannot be read); this process signs nothing until it is.", "SigningRecord.RequireFinalityRepair");
+                    return false;
+                }
+                var want = HigherMark(stored, _repairInProcess)!;
+                if (!ReferenceEquals(want, stored) && !WriteRepairUnsafe(want))
+                {
+                    ErrorLogUtility.LogError($"SIGNING-RECORD: the finality repair mark for checkpoint {want.CheckpointHeight} could not be written; this process signs nothing until it is.", "SigningRecord.RequireFinalityRepair");
+                    return false;
+                }
+                _repairInProcess = null;   // on disk now: the record holds it
+                CasterLogUtility.Log($"SIGNING-RECORD: nothing slashable is signed until this node's commitment at checkpoint {want.CheckpointHeight} is {want.Committed} ({want.Reason}).", "CERT");
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Why the finality repair mark keeps this node from signing, or null when there is none. A mark whose checkpoint this
+        /// node's state now commits to as two thirds of the seats did (its stored commitment there is the one marked, which a
+        /// rebuild computes again, and a snapshot restore copies, from the repaired state; see <see cref="CommitsTo"/>) is lifted here, and only that mark:
+        /// every other silence is kept as it is. The state is read outside the lock.
+        /// </summary>
+        private static string? FinalityRepairRefusal()
+        {
+            FinalityRepairRow? mark;
+            lock (Mut)
+                if (!TryReadRepairUnsafe(out mark)) return "the finality repair mark cannot be read";
+            if (mark == null) return null;
+            if (!CommitsTo(mark)) return RepairRefusalText(mark);
+            lock (Mut)
+            {
+                if (!TryReadRepairUnsafe(out var now)) return "the finality repair mark cannot be read";
+                if (now == null) return null;
+                // A higher checkpoint marked meanwhile is judged at the next question.
+                if (now.CheckpointHeight != mark.CheckpointHeight || !string.Equals(now.Committed, mark.Committed, StringComparison.Ordinal))
+                    return RepairRefusalText(now);
+                if (!DeleteRepairUnsafe()) return $"{RepairRefusalText(now)} (repaired, but the mark could not be lifted)";
+                _repairInProcess = null;
+                var message = $"SIGNING-RECORD: this node's commitment at checkpoint {now.CheckpointHeight} is now {now.Committed}, the state two thirds of the seats committed to: the finality repair mark is lifted. Any other silence still holds.";
+                CasterLogUtility.Log(message, "CERT");
+                ErrorLogUtility.LogError(message, "SigningRecord.FinalityRepairRefusal");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Whether this node's stored commitment at the marked checkpoint is the one marked, in a state marked synced (a
+        /// rebuild or a restore that completed) and holding no stop that waits for a repair: a restore copies the commitment
+        /// rows before it has copied the rest, and a rebuild computes them before it has replayed the rest. Unreadable state is not.
+        /// </summary>
+        private static bool CommitsTo(FinalityRepairRow mark)
+        {
+            try
+            {
+                if (!StateTreiStatusService.IsSynced() || StateTreiStatusService.HoldsStateAppliedThroughDown()) return false;
+                var mine = CheckpointCommitment.At(mark.CheckpointHeight)?.Commitment;
+                return mine != null && string.Equals(mine, mark.Committed, StringComparison.Ordinal);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"SIGNING-RECORD: this node's commitment at checkpoint {mark.CheckpointHeight} could not be read ({ex.Message}); the finality repair mark holds.", "SigningRecord.CommitsTo");
+                return false;
+            }
+        }
+
+        private static string RepairRefusalText(FinalityRepairRow mark) =>
+            $"two thirds of the seats committed to state {mark.Committed} at checkpoint {mark.CheckpointHeight} and this node's state there is another: it signs nothing until it is rebuilt, restored or resynced to that state";
+
+        /// <summary>The higher-checkpoint mark of the two (the first when they are level).</summary>
+        private static FinalityRepairRow? HigherMark(FinalityRepairRow? a, FinalityRepairRow? b) =>
+            a == null ? b : b == null || a.CheckpointHeight >= b.CheckpointHeight ? a : b;
+
+        /// <summary>The mark in force: the stored one or the one held in this process, whichever is higher. False when unreadable.</summary>
+        private static bool TryReadRepairUnsafe(out FinalityRepairRow? mark)
+        {
+            var readable = TryReadStoredRepairUnsafe(out var stored);
+            mark = HigherMark(stored, _repairInProcess);
+            return readable;
+        }
+
+        private static bool TryReadStoredRepairUnsafe(out FinalityRepairRow? stored)
+        {
+            stored = null;
+            if (_memory) { stored = _memoryRepairRow; return true; }
+            try
+            {
+                var col = RepairCollection();
+                if (col == null) return false;
+                stored = col.FindById(1);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static bool WriteRepairUnsafe(FinalityRepairRow row)
+        {
+            if (_memory) { _memoryRepairRow = row; return true; }
+            try
+            {
+                var col = RepairCollection();
+                if (col == null) return false;
+                col.Upsert(row);
+                return Durable();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"SIGNING-RECORD: the finality repair mark could not be written ({ex.Message}).", "SigningRecord.WriteRepairUnsafe");
+                return false;
+            }
+        }
+
+        private static bool DeleteRepairUnsafe()
+        {
+            if (_memory) { _memoryRepairRow = null; return true; }
+            try
+            {
+                var col = RepairCollection();
+                if (col == null) return false;
+                col.DeleteAll();
+                return Durable();
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"SIGNING-RECORD: the finality repair mark could not be lifted ({ex.Message}).", "SigningRecord.DeleteRepairUnsafe");
+                return false;
+            }
+        }
+
+        private static LiteDB.ILiteCollection<FinalityRepairRow>? RepairCollection() => DbContext.DB_Config?.GetCollection<FinalityRepairRow>(RepairCollectionName);
 
         /// <summary>
         /// The own-key alarm's silence (<see cref="OwnKeyAlarm"/>): nothing slashable through <paramref name="through"/> at
@@ -427,12 +605,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The height silenced through (the stored silence, the alarm's or the alarm's held in this process, whichever reaches
-        /// higher), 0 when none.
+        /// higher), 0 when none; long.MaxValue while the finality repair mark holds (it ends at no height).
         /// </summary>
         public static long SilencedThrough()
         {
             lock (Mut)
             {
+                if (TryReadRepairUnsafe(out var repair) && repair != null) return long.MaxValue;
                 var stored = TryRead(out var row) && row != null ? Math.Max(row.SilencedThrough, row.AlarmThrough) : 0;
                 return Math.Max(stored, _alarmInProcess?.Through ?? 0);
             }
@@ -527,15 +706,18 @@ namespace VerifiedXCore.Services
                 _noRecordAtStart = false;
                 _memoryRow = null;
                 _alarmInProcess = null;
+                _memoryRepairRow = null;
+                _repairInProcess = null;
                 ResetFloorUnsafe();
                 try { Collection()?.DeleteAll(); } catch { }
+                try { RepairCollection()?.DeleteAll(); } catch { }
             }
         }
 
         /// <summary>Test hook: keep the silence in memory (true) or in the config database, as production does (false).</summary>
         internal static void UseMemoryForTests(bool memory)
         {
-            lock (Mut) { _memory = memory; _memoryRow = null; _alarmInProcess = null; if (memory) { _noRecordAtStart = false; _anotherWriter = false; ResetFloorUnsafe(); } }
+            lock (Mut) { _memory = memory; _memoryRow = null; _alarmInProcess = null; _memoryRepairRow = null; _repairInProcess = null; if (memory) { _noRecordAtStart = false; _anotherWriter = false; ResetFloorUnsafe(); } }
         }
 
         private static void ResetFloorUnsafe()

@@ -182,14 +182,14 @@ namespace VerifiedXCore.Tests
             Assert.Null(Finality.Checkpoint(61)); // one counts here, two are kept for another state: below the bar either way
             Assert.Equal(2, DbContext.DB_BtcAttest.GetCollection<FinalityVoteRow>(Finality.VotesCollection).Count(x => !x.Counted));
             // A third seat for that other state: two thirds committed to a state this node does not have. It stops for good:
-            // its signing record is silenced, so it signs nothing slashable from that state until an operator acts.
+            // its signing record is marked, so it signs nothing slashable from that state until its state is repaired.
             SigningRecord.UseMemoryForTests(true);
             SigningRecord.ResetForTests();
             try
             {
                 Assert.Throws<NodeStateFaultException>(() => Finality.Apply(VotesTx(Vote(_seats[3], 60, 61, commitment: other)), 623));
                 Assert.True(SigningRecord.SilencedThrough() > 1_000_000_000L);
-                Assert.Contains("silenced", SigningRecord.Refusal(700));
+                Assert.Contains("two thirds of the seats committed", SigningRecord.Refusal(700));
             }
             finally { SigningRecord.UseMemoryForTests(false); }
         }
