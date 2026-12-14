@@ -1702,11 +1702,13 @@ namespace VerifiedXCore
         public const long SaleEntriesPaymentsOnlyTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height the royalty and evolving rules on a rewrite (LedgerIntegrityRules.RoyaltyUnchangedByRewrite,
-        /// EvolutionNeedsAnEvolvingContract) judge only the transaction types whose contract call VerifyTX's function dispatch
-        /// checks. Another type naming a rewrite is either applied as nothing (a plain payment's Data) or refused by its own
-        /// rules (a vault creation that is not a Mint()). Below it the royalty rule judges every type. A loosening rule for
-        /// those other types: a node without it refuses a block carrying one whose royalty the rule would refuse.
-        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// EvolutionNeedsAnEvolvingContract) and the vault rules on a rewrite (VaultCodeUnchanged,
+        /// VaultNotCreatedByRewrite) judge only the transaction types whose contract call VerifyTX's function dispatch
+        /// checks. Another type naming a rewrite is either applied as nothing (a plain payment's Data) or refused by its
+        /// own rules (a vault creation that is not a Mint()). Below it the royalty and vault rules judge every type. A
+        /// loosening rule for those other types: a node without it refuses a block carrying one that those rules would
+        /// refuse. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in
+        /// GlobalsNetworkHeights.
         /// </summary>
         public static long RewriteRuleTypesHeight = long.MaxValue;
         public const long RewriteRuleTypesTestnetHeight = long.MaxValue;

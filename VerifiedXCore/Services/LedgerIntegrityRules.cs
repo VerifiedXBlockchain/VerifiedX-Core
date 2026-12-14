@@ -623,11 +623,13 @@ namespace VerifiedXCore.Services
         /// vault reader and the NEW-26 rule rely on (review round 7). On a vault, the carried body must equal the stored code
         /// exactly: honest transfers resend it unchanged (all 8 mainnet and 1 testnet vault transfers did; no vault was ever
         /// updated or evolved), and an empty body (which would wipe the code) is refused. Reads the payload exactly as the
-        /// StateData dispatcher does (case-sensitive "Data"/"ContractUID"). Null when the rule passes.
+        /// StateData dispatcher does (case-sensitive "Data"/"ContractUID"). From Globals.RewriteRuleTypesHeight it judges
+        /// only the types whose call is dispatched (<see cref="JudgedRewriteType"/>); with no height, every type, as below
+        /// it. Null when the rule passes.
         /// </summary>
-        public static string? VaultCodeUnchanged(Transaction tx)
+        public static string? VaultCodeUnchanged(Transaction tx, long? height = null)
         {
-            if (tx?.Data == null) return null;
+            if (tx?.Data == null || (height is long judged && !JudgedRewriteType(tx, judged))) return null;
             var payload = SmartContractDeployBinding.ReadPayload(tx.Data);
             if (payload.Function == null || !ContractRewritingFunctions.Contains(payload.Function) || string.IsNullOrEmpty(payload.ContractUID))
                 return null;
@@ -872,11 +874,13 @@ namespace VerifiedXCore.Services
         /// NOT a vBTC V2 vault must not decompile to a TokenizationV2 feature. The DKG attestation (NEW-26) runs on
         /// creations only and VaultCodeUnchanged only protects contracts already recognised as vaults, so an owner could
         /// Update() a plain NFT into a vault naming any deposit address and FROST group key. A body identical to the
-        /// stored one is never decompiled (honest transfers resend it unchanged). Null when the rule passes.
+        /// stored one is never decompiled (honest transfers resend it unchanged). From Globals.RewriteRuleTypesHeight it
+        /// judges only the types whose call is dispatched (<see cref="JudgedRewriteType"/>), and reads no body for another.
+        /// Null when the rule passes.
         /// </summary>
         public static string? VaultNotCreatedByRewrite(Transaction tx, long height)
         {
-            if (tx?.Data == null || height < Globals.VaultRewriteRulesHeight) return null;
+            if (tx?.Data == null || height < Globals.VaultRewriteRulesHeight || !JudgedRewriteType(tx, height)) return null;
             var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
             if (payload.Function == null || !ContractRewritingFunctions.Contains(payload.Function)
                 || string.IsNullOrEmpty(payload.ContractUID) || string.IsNullOrEmpty(payload.Data))
@@ -963,10 +967,11 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether the royalty and evolving rules judge this transaction's type: from Globals.RewriteRuleTypesHeight only the
-        /// types whose call VerifyTX's function dispatch checks (<see cref="VerifiedContractCallTypes"/>, the sender rule's
-        /// set), every type below it. Another type's rewrite is never applied (a plain payment's Data), or is refused by its
-        /// own rules (a vault creation runs Mint() only), so its stored body is not read for it.
+        /// Whether the rewrite rules (the vault code and vault-by-rewrite rules, the royalty and evolving rules) judge this
+        /// transaction's type: from Globals.RewriteRuleTypesHeight only the types whose call VerifyTX's function dispatch
+        /// checks (<see cref="VerifiedContractCallTypes"/>, the sender rule's set), every type below it. Another type's
+        /// rewrite is never applied (a plain payment's Data), or is refused by its own rules (a vault creation runs Mint()
+        /// only), so no stored or carried body is read for it.
         /// </summary>
         private static bool JudgedRewriteType(Transaction tx, long height) =>
             height < Globals.RewriteRuleTypesHeight || VerifiedContractCallTypes.Contains(tx.TransactionType);
