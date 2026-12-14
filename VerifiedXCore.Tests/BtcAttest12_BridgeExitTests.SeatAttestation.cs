@@ -180,6 +180,43 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Every caster that holds a burn asks each seat about it, at about the same time: the seat reads Base once for all of
+        /// them, and the read counts to no asker but the one whose ask began it.
+        /// </summary>
+        [Fact]
+        public async Task ASeatAskedAboutABurnByManyAtOnce_ReadsBaseOnce()
+        {
+            await Start();
+            using var seats = new SeatsInForce(Signers, rolesHeight: Tip);
+            var me = Signers[0];
+            AccountData.GetAccounts().InsertSafe(new Account { Address = me.Address, PublicKey = me.Pub, PrivateKey = me.Key.secret.ToString("x"), IsValidating = true });
+            var (priorAddress, priorSeam) = (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests);
+            Globals.ValidatorAddress = me.Address;
+            var burn = NewBurn();
+            var reads = 0;
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) =>
+            {
+                System.Threading.Interlocked.Increment(ref reads);
+                System.Threading.Thread.Sleep(300);                              // a read of Base takes a while
+                return hash == burn && !vfxExit ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, "")
+                    : (false, null, "no such burn");
+            };
+            BurnAttestations.ResetReadsForTests();
+            try
+            {
+                var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+                var answers = await Task.WhenAll(Signers.Skip(1).Select(asker => Task.Run(() => BurnAttestations.SignAsync(claim, 1, asker.Address))));
+                Assert.Equal(1, reads);
+                Assert.All(answers, a => Assert.True(a.Signature != null, a.Refusal));
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests) = (priorAddress, priorSeam);
+                BurnAttestations.ResetReadsForTests();
+            }
+        }
+
+        /// <summary>
         /// The route answers only a request its asker signed, at a time near this node's clock, from a seat or a caster of the
         /// committee; a refusal bans nobody. Each asker has its own share of the seat's Base reads, so one asker's requests
         /// cannot use up the reads another's burns need.

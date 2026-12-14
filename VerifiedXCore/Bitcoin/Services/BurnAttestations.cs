@@ -227,13 +227,21 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly Dictionary<string, Queue<DateTime>> _readsByAsker = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// This seat's Base read of a burn, kept for a few minutes: each read costs two providers. A read not kept counts to
-        /// the whole budget and to <paramref name="asker"/>'s own share of it.
+        /// The reads of Base under way, by burn: an ask that comes while one is read waits for that read, and costs no other.
+        /// Every caster that holds a burn asks the seats for it, at about the same time.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, Task<BaseBridgeService.BurnRead>> _readsUnderWay = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// This seat's Base read of a burn, kept for a few minutes: each read costs two providers. A read not kept, and not
+        /// under way for another ask (<see cref="_readsUnderWay"/>), counts to the whole budget and to
+        /// <paramref name="asker"/>'s own share of it.
         /// </summary>
         private static async Task<BaseBridgeService.BurnRead> ReadAsync(string burnHash, bool vfxExit, string asker)
         {
             var key = $"{Hash(burnHash)}|{vfxExit}";
             if (_reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < (known.Read.NotYet ? NotYetKept : ReadKept)) return known.Read;
+            if (_readsUnderWay.TryGetValue(key, out var underWay)) return await underWay;
             lock (_readsByAsker)
             {
                 var now = DateTime.UtcNow;
@@ -251,6 +259,21 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (mine == null) _readsByAsker[asker] = mine = new Queue<DateTime>();
                 mine.Enqueue(now);
             }
+            var reading = new TaskCompletionSource<BaseBridgeService.BurnRead>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = _readsUnderWay.GetOrAdd(key, reading.Task);
+            if (started != reading.Task) return await started;   // another ask began it meanwhile
+            try
+            {
+                var read = await ReadOnceAsync(burnHash, vfxExit, key);
+                reading.SetResult(read);
+                return read;
+            }
+            catch (Exception ex) { reading.SetException(ex); throw; }
+            finally { _readsUnderWay.TryRemove(new KeyValuePair<string, Task<BaseBridgeService.BurnRead>>(key, reading.Task)); }
+        }
+
+        private static async Task<BaseBridgeService.BurnRead> ReadOnceAsync(string burnHash, bool vfxExit, string key)
+        {
             if (!await _reading.WaitAsync(TimeSpan.FromSeconds(10))) return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
             try
             {
@@ -359,7 +382,7 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── The committee collects ─────────────────────────────────────────────────────────────────
 
         /// <summary>Test hook: no Base read kept, none counted.</summary>
-        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
+        internal static void ResetReadsForTests() { _reads.Clear(); _readsUnderWay.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
 
         /// <summary>
         /// Asks one seat for its signature (valapi/Validator/SignBurnAttestation): the signature, or why there is none (the
