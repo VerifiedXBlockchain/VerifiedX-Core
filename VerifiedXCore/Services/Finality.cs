@@ -504,8 +504,8 @@ namespace VerifiedXCore.Services
             if (other != null && other.Count() >= need)
             {
                 // A lasting stop: this node signs nothing slashable (attestations, election records, votes) from state two
-                // thirds of the seats rejected, until an operator restores or rebuilds it and clears the record.
-                SigningRecord.Silence(long.MaxValue / 4, $"finality: two thirds of the seats committed to another state at checkpoint {targetHeight}");
+                // thirds of the seats rejected, until a rebuild, a restore or a resync makes its commitment here theirs.
+                SigningRecord.RequireFinalityRepair(targetHeight, other.Key, $"finality: two thirds of the seats committed to another state at checkpoint {targetHeight}");
                 throw new NodeStateFaultException($"{other.Count()} of {voters.Count} seats committed to state {other.Key} at checkpoint {targetHeight}, and this node's state there is {(mine.Length > 0 ? mine : "not committed")}: it has diverged and must be restored or rebuilt");
             }
 
