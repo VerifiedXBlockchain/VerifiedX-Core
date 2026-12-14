@@ -1779,11 +1779,11 @@ namespace VerifiedXCore
         /// rows are hashed as stored, so a row written before a field existed (lacking it) and the same row written by a node
         /// that replayed the chain (holding the field at that value) commit to different values on the same chain. A node
         /// without this rule computes different commitments from the height, so every finality voter must run it before the
-        /// height is set. Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in
-        /// GlobalsNetworkHeights.
+        /// height is set. Unset (long.MaxValue) on mainnet until the release that activates it. On testnet it starts with
+        /// finality votes, so no checkpoint there is ever committed under the old rule.
         /// </summary>
         public static long CommitmentDefaultFieldsHeight = long.MaxValue;
-        public const long CommitmentDefaultFieldsTestnetHeight = long.MaxValue;
+        public const long CommitmentDefaultFieldsTestnetHeight = FinalityVoteTestnetHeight;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

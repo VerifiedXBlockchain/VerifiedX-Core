@@ -655,17 +655,18 @@ namespace VerifiedXCore.Tests
             Assert.True(Globals.StoredReadBudgetHeight > Globals.ContractReadLimitsHeight);
         }
 
-        /// <summary>The checkpoint commitment's default-fields rule: unset on mainnet and the live testnet, and on Marigold with
-        /// the second-check rules.</summary>
+        /// <summary>The checkpoint commitment's default-fields rule: unset on mainnet, with finality votes on the live testnet,
+        /// and on Marigold with the second-check rules.</summary>
         [Fact]
-        public void TheCommitmentDefaultFieldsRule_IsUnsetOnMainnetAndTestnet_AndStartsWithTheSecondCheckRulesOnMarigold()
+        public void TheCommitmentDefaultFieldsRule_IsUnsetOnMainnet_StartsWithFinalityVotesOnTestnet_AndWithTheSecondCheckRulesOnMarigold()
         {
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();
             Assert.Equal(long.MaxValue, Globals.CommitmentDefaultFieldsHeight);
             StartTestnetNode(new Config.Config { TestNet = true });
-            Assert.Equal(long.MaxValue, Globals.CommitmentDefaultFieldsHeight);
+            Assert.Equal(378_500L, Globals.CommitmentDefaultFieldsHeight);
+            Assert.Equal(Globals.FinalityVoteHeight, Globals.CommitmentDefaultFieldsHeight);
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.Equal(Globals.CustomTestNetSecondCheckRulesHeight, Globals.CommitmentDefaultFieldsHeight);
         }
