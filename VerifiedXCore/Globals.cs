@@ -1750,6 +1750,17 @@ namespace VerifiedXCore
         /// </summary>
         public static long PrivateTxContractsNamedHeight = long.MaxValue;
         public const long PrivateTxContractsNamedTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a single-contract vBTC withdrawal request is judged by the contract's active-request gate and the
+        /// requester's repeat cooldown at the height of the block that carries it (tip + 1 at admission and in the wallet's
+        /// checks), as a multi-contract request already is in a block; a multi-contract request's admission and the wallet's
+        /// checks move from the tip to tip + 1 with it. Below it a single request is judged at the height before
+        /// its block's, which is the tip a node had when it judged that block live, so a replay or a resync gives the verdict
+        /// the block got live whatever this node's tip is then. Both gates run only below VbtcWithdrawalConcurrencyHeight.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it. Testnet value in GlobalsNetworkHeights.
+        /// </summary>
+        public static long WithdrawalGateBlockHeightHeight = long.MaxValue;
+        public const long WithdrawalGateBlockHeightTestnetHeight = long.MaxValue;
         // END ChainSecurity v2 report rules
 
         /// <summary>Blocks between checkpoints: about ten minutes, so a withdrawal waits 13 to 23 minutes for its request to be final.</summary>

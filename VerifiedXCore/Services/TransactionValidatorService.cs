@@ -107,7 +107,7 @@ namespace VerifiedXCore.Services
             if (!totalAmount.HasValue || totalAmount.Value != inputSum)
                 return (false, "TotalAmount must equal the sum of input amounts for multi-contract vBTC withdrawal.");
 
-            var gateHeight = blockHeight ?? Globals.LastBlock?.Height ?? 0;
+            var gateHeight = blockHeight ?? Bitcoin.Services.VBTCService.WithdrawalGateHeight(null);
 
             // Per-CONTRACT mempool guard (same-block defense), MEMPOOL ADMISSION ONLY: mempool
             // contents are per-node, so a node still holding a losing duplicate must never reject a
@@ -3857,18 +3857,22 @@ namespace VerifiedXCore.Services
                                     return (txResult, reuseError);
                             }
 
+                            // Both gates below judge at the block's height from WithdrawalGateBlockHeightHeight (tip + 1 at
+                            // admission); before it at the height before the block's, the tip it was judged at live.
+                            var wdGateHeight = Bitcoin.Services.VBTCService.WithdrawalGateHeight(blockHeight);
+
                             // S3C §0: per-CONTRACT active-withdrawal gate (was per-user) — rejects if
                             // the contract already has a mined active request (anti-grief expiry inside).
                             // includeLocalOnlyRows: false — consensus must not read rows that exist on
                             // this node only (fork vector; activates at V2WithdrawalExpiryFixHeight).
-                            if (!wdConcurrencyActive && VBTCWithdrawalRequest.HasActiveContractRequest(scUID, Globals.LastBlock?.Height ?? 0, includeLocalOnlyRows: false))
+                            if (!wdConcurrencyActive && VBTCWithdrawalRequest.HasActiveContractRequest(scUID, wdGateHeight, includeLocalOnlyRows: false))
                                 return (txResult, $"A withdrawal is already in progress for contract {scUID}; try again once it completes.");
 
                             // Anti-griefing (V2WithdrawalExpiryFixHeight): a requestor whose previous
                             // request on this contract expired incomplete sits out a cooldown before
                             // requesting again — otherwise one address can relock a shared contract
                             // every 360 blocks indefinitely.
-                            if (!wdConcurrencyActive && VBTCWithdrawalRequest.IsRequestorInRepeatCooldown(requesterAddress, scUID, Globals.LastBlock?.Height ?? 0))
+                            if (!wdConcurrencyActive && VBTCWithdrawalRequest.IsRequestorInRepeatCooldown(requesterAddress, scUID, wdGateHeight))
                                 return (txResult, $"Requestor {requesterAddress} has a recently expired incomplete withdrawal on contract {scUID} and is in the repeat-request cooldown ({VBTCWithdrawalRequest.REPEAT_REQUEST_COOLDOWN_BLOCKS} blocks).");
 
                             // S3C §0: per-CONTRACT mempool guard (same-block defense) — reject if ANY
