@@ -97,6 +97,41 @@ namespace VerifiedXCore.Tests
             Assert.Equal(_holder.Address, (string?)payload[0]["ToAddress"]);
         }
 
+        /// <summary>
+        /// From UnsweptResponseHeight the deposit-address route does not give the address of a vault whose current key a
+        /// holder who left still has a share of, 150,000 blocks after its exit; below the height, or before then, it does.
+        /// </summary>
+        [Fact]
+        public async Task FromTheHeight_AVaultWhoseKeyADepartedHolderStillHolds_IsNotOfferedForDeposits()
+        {
+            var prior = (Globals.UnsweptResponseHeight, Globals.LastBlock);
+            try
+            {
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveScript(new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow
+                {
+                    ScriptHex = "cc", SmartContractUID = Vault, KeyUID = Vault, DepositAddress = Deposit, Generation = 0,
+                    Holders = new List<string> { _holder.Address, "xOther1", "xOther2" }, MinSigners = 2, CreatedAtVfxHeight = 100,
+                });
+                VerifiedXCore.Data.DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Services.ValidatorBondRow>(VerifiedXCore.Services.ValidatorBond.Collection)
+                    .Upsert(new VerifiedXCore.Services.ValidatorBondRow { Address = _holder.Address, BondedAtHeight = 50, FundedSinceHeight = 60, ExitHeight = 1_000 });
+
+                Globals.LastBlock = new Block { Height = 1_000 + 150_000, Timestamp = TimeUtil.GetTime() };
+                Globals.UnsweptResponseHeight = long.MaxValue;
+                Assert.True((bool)JObject.Parse(await _api.GetMPCDepositAddress(Vault))["Success"]!);
+
+                Globals.UnsweptResponseHeight = 0;
+                var refused = JObject.Parse(await _api.GetMPCDepositAddress(Vault));
+                Assert.False((bool)refused["Success"]!);
+                Assert.True((bool)refused["KeyHeldPastExit"]!);
+                Assert.Null(refused["DepositAddress"]);
+                Assert.Contains("DO NOT DEPOSIT", (string?)refused["Message"]);
+
+                Globals.LastBlock = new Block { Height = 1_000 + 150_000 - 2, Timestamp = TimeUtil.GetTime() };   // not yet
+                Assert.True((bool)JObject.Parse(await _api.GetMPCDepositAddress(Vault))["Success"]!);
+            }
+            finally { (Globals.UnsweptResponseHeight, Globals.LastBlock) = prior; }
+        }
+
         [Fact]
         public async Task DepositAddress_IsServedFromChain()
         {

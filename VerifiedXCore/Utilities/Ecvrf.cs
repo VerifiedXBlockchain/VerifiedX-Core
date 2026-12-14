@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Security.Cryptography;
 using VerifiedXCore.EllipticCurve;
+using Secp = NBitcoin.Secp256k1;
 
 namespace VerifiedXCore.Utilities
 {
@@ -12,11 +13,13 @@ namespace VerifiedXCore.Utilities
     /// <see cref="P256"/> is the RFC's ECVRF-P256-SHA256-TAI (suite 0x01), against which this code is tested with the RFC's
     /// own vectors; <see cref="Secp256k1"/> is the same construction on the curve of validator keys, under its own suite
     /// octet (0xFE), so no proof made for one suite is ever read as one of the other.
+    /// On secp256k1 the prover multiplies by its secrets (the key and the nonce) in constant time; the proof is the same
+    /// as the plain multiplication gives.
     /// </summary>
     public sealed class Ecvrf
     {
-        public static readonly Ecvrf P256 = new(Curves.prime256v1, 0x01);
-        public static readonly Ecvrf Secp256k1 = new(Curves.secp256k1, 0xFE);
+        public static readonly Ecvrf P256 = new(Curves.prime256v1, 0x01, constantTimeSecrets: false);
+        public static readonly Ecvrf Secp256k1 = new(Curves.secp256k1, 0xFE, constantTimeSecrets: true);
 
         public const int ProofLength = PtLen + CLen + QLen;
         public const int OutputLength = 32;
@@ -24,19 +27,20 @@ namespace VerifiedXCore.Utilities
 
         private readonly CurveFp _c;
         private readonly byte _suite;
+        private readonly bool _constantTimeSecrets;
 
-        private Ecvrf(CurveFp curve, byte suite) { _c = curve; _suite = suite; }
+        private Ecvrf(CurveFp curve, byte suite, bool constantTimeSecrets) { _c = curve; _suite = suite; _constantTimeSecrets = constantTimeSecrets; }
 
         /// <summary>The proof for <paramref name="alpha"/> under secret scalar <paramref name="x"/> (1 to q-1).</summary>
         public byte[] Prove(BigInteger x, byte[] alpha)
         {
             if (x <= 0 || x >= _c.N) throw new ArgumentOutOfRangeException(nameof(x));
-            var y = Mul(_c.G, x);
+            var y = MulSecret(_c.G, x);
             var h = EncodeToCurve(Encode(y), alpha);
             var hString = Encode(h);
-            var gamma = Mul(h, x);
+            var gamma = MulSecret(h, x);
             var k = Nonce(x, hString);
-            var c = Challenge(y, h, gamma, Mul(_c.G, k), Mul(h, k));
+            var c = Challenge(y, h, gamma, MulSecret(_c.G, k), MulSecret(h, k));
             var s = Mod(k + c * x, _c.N);
             return Concat(Encode(gamma), IntToString(c, CLen), IntToString(s, QLen));
         }
@@ -74,7 +78,7 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>The compressed public key of secret scalar <paramref name="x"/>.</summary>
-        public byte[] PublicKeyOf(BigInteger x) => Encode(Mul(_c.G, x));
+        public byte[] PublicKeyOf(BigInteger x) => Encode(MulSecret(_c.G, x));
 
         // ── RFC 9381 steps ──────────────────────────────────────────────────────────────────
 
@@ -123,7 +127,36 @@ namespace VerifiedXCore.Utilities
 
         private static bool IsIdentity(Point p) => p.isAtInfinity();
 
-        private Point Mul(Point p, BigInteger n) => EcdsaMath.multiply(p, Mod(n, _c.N), _c.N, _c.A, _c.P);
+        /// <summary>Test seam: counts this thread's variable-time multiplications, to show which path a step takes.</summary>
+        [ThreadStatic] internal static int VariableTimeMultipliesForTests;
+
+        /// <summary>Variable time: only for public scalars, or on a curve with no constant-time multiplier here.</summary>
+        private Point Mul(Point p, BigInteger n)
+        {
+            VariableTimeMultipliesForTests++;
+            return EcdsaMath.multiply(p, Mod(n, _c.N), _c.N, _c.A, _c.P);
+        }
+
+        /// <summary>
+        /// <paramref name="p"/> times a secret scalar (1 to q-1). On secp256k1 by libsecp256k1's constant-time multipliers
+        /// (NBitcoin.Secp256k1, as the node's signatures): the fixed-base comb for the generator, the constant-time
+        /// window multiplication for any other point. P-256 has none here and multiplies in variable time; it serves the RFC's
+        /// test vectors only, never a node's key.
+        /// </summary>
+        private Point MulSecret(Point p, BigInteger k)
+        {
+            if (!_constantTimeSecrets) return Mul(p, k);
+            var scalar = IntToString(Mod(k, _c.N), QLen);
+            try
+            {
+                using var key = Secp.ECPrivKey.Create(scalar);
+                var product = ReferenceEquals(p, _c.G) ? key.CreatePubKey() : Secp.ECPubKey.Create(Encode(p)).GetSharedPubkey(key);
+                var uncompressed = new byte[2 * (PtLen - 1) + 1];
+                product.WriteToSpan(false, uncompressed, out _);
+                return new Point(StringToInt(uncompressed.AsSpan(1, PtLen - 1)), StringToInt(uncompressed.AsSpan(PtLen, PtLen - 1)));
+            }
+            finally { CryptographicOperations.ZeroMemory(scalar); }
+        }
 
         private Point Sub(Point a, Point b) =>
             IsIdentity(b) ? a : EcdsaMath.add(a, new Point(b.x, Mod(-b.y, _c.P)), _c.A, _c.P);

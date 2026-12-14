@@ -1,0 +1,874 @@
+using LiteDB;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>
+    /// The evidence watcher (TM-S3): from <see cref="Globals.EvidenceRecordHeight"/> every node looks at the signed texts it
+    /// sees (attestations kept by <see cref="ConsensusAttestationStore"/> or polled from peers by a certificate collector,
+    /// the certificates of the blocks it adds, the election records it judges, from Globals.FinalityVoteHeight the finality
+    /// votes it receives and those its blocks carry), keeps on disk the first texts of each signer
+    /// at each height and each pair <see cref="SlashingEvidence.Check"/> would take, and sends the pair as evidence from this
+    /// node's validator account, again every <see cref="ResubmitInterval"/> (plus a little), until the offence is recorded or
+    /// its window has passed. Node-local and never a consensus input: what it keeps and sends is judged by every node as any
+    /// evidence is. Below the evidence height it reads, keeps and sends nothing. It never keeps or sends a pair against this
+    /// node's own key: each text it is shown goes first to <see cref="OwnKeyAlarm"/>, which silences the node instead.
+    /// </summary>
+    public static class EvidenceWatcher
+    {
+        /// <summary>One offence this node holds the two signed messages of, and what became of sending it.</summary>
+        public sealed class WatchedPair
+        {
+            /// <summary>
+            /// The offence (<see cref="SlashingEvidence.OffenceKey"/>), as the check keys it; an election's epoch hash in lower
+            /// case (the table is read under any spelling of it).
+            /// </summary>
+            [BsonId] public string Key { get; set; } = "";
+            public string Signer { get; set; } = "";
+            public string Kind { get; set; } = "";
+            /// <summary>The older message's height: the pair is dropped once it is outside the window.</summary>
+            public long MessageHeight { get; set; }
+            /// <summary>The newer message's height: no block below it takes the evidence, so it is not sent before.</summary>
+            public long DueFromHeight { get; set; }
+            /// <summary>The evidence as it is sent (Kind, Signer, A, B), written compactly.</summary>
+            public string Evidence { get; set; } = "";
+            public DateTime FoundUtc { get; set; }
+            public DateTime? LastSubmittedUtc { get; set; }
+            /// <summary>When it may be sent again: the interval and a random part of a quarter of it after the last send.</summary>
+            public DateTime? NextSubmitUtc { get; set; }
+            public int Submissions { get; set; }
+            public string LastTransactionHash { get; set; } = "";
+            public string LastRefusal { get; set; } = "";
+            /// <summary>
+            /// The chain holds the offence's row. The pair is kept until its window passes, unsent: a rollback that undoes the
+            /// row makes it due again at once.
+            /// </summary>
+            public bool Recorded { get; set; }
+        }
+
+        /// <summary>One attestation text a signer signed at a height, kept so a later text there pairs with it, across restarts too.</summary>
+        public sealed class WatchedText
+        {
+            /// <summary>The height, the signer and the text's own hash.</summary>
+            [BsonId] public string Id { get; set; } = "";
+            public string Signer { get; set; } = "";
+            public long Height { get; set; }
+            public string Text { get; set; } = "";
+            public string Signature { get; set; } = "";
+        }
+
+        /// <summary>
+        /// An elector's first signed election text for an epoch and rung, kept so a later record with another text pairs with
+        /// it, across restarts too.
+        /// </summary>
+        public sealed class WatchedElection
+        {
+            /// <summary>The offence the pair would be (<see cref="SlashingEvidence.OffenceKey"/>): elector, epoch, rung.</summary>
+            [BsonId] public string Key { get; set; } = "";
+            public string Signer { get; set; } = "";
+            /// <summary>The record's effective height: the text is forgotten once it is outside the window.</summary>
+            public long EffectiveFromHeight { get; set; }
+            /// <summary>The record without signatures, as JSON, as the evidence carries it.</summary>
+            public string Record { get; set; } = "";
+            public string Signature { get; set; } = "";
+            /// <summary>The text the signature was verified over.</summary>
+            public string Payload { get; set; } = "";
+        }
+
+        /// <summary>
+        /// One finality vote this node saw (FinalityVote), kept so a later vote of the same voter that makes a double or a
+        /// surround with it pairs with it, across restarts too. A vote keeps its text and signature while it is known from
+        /// gossip alone or its carrying block could still be rolled back; once that block is final (Finality.IsFinal) or more
+        /// than ForkChoiceUtility.MAX_REORG_DEPTH below the tip, and still carries it, it is kept as where it is (the block,
+        /// the transaction, its place in the transaction's list) and its text is read back from the block.
+        /// </summary>
+        public sealed class WatchedFinalityVote
+        {
+            /// <summary>The voter, the target epoch and the text's own hash.</summary>
+            [BsonId] public string Id { get; set; } = "";
+            public string Voter { get; set; } = "";
+            public long SourceEpoch { get; set; }
+            public long TargetEpoch { get; set; }
+            public string TextHash { get; set; } = "";
+            /// <summary>The block that carried it, 0 while it is known from gossip alone.</summary>
+            public long BlockHeight { get; set; }
+            public string TransactionHash { get; set; } = "";
+            /// <summary>The vote's place in its transaction's list of votes.</summary>
+            public int Position { get; set; }
+            /// <summary>The text and its signature; empty once its carrying block is final or deeper than a reorg reaches.</summary>
+            public string Text { get; set; } = "";
+            public string Signature { get; set; } = "";
+            /// <summary>
+            /// While a carried vote keeps its text: its carrying block's height, so the text is let go once that block is
+            /// settled (indexed, so only those rows are read). 0 for a vote known from gossip alone, and once the text is let go.
+            /// </summary>
+            public long SettlesWithBlock { get; set; }
+        }
+
+        /// <summary>Kept in the node's config database, which no snapshot restore or rollback touches.</summary>
+        public const string Collection = "evidence_watcher_pairs";
+        public const string TextCollection = "evidence_watcher_texts";
+        public const string ElectionCollection = "evidence_watcher_elections";
+        public const string FinalityVoteCollection = "evidence_watcher_finality_votes";
+        /// <summary>
+        /// Pairs kept at once. A pair is two texts a bonded signer signed where it was seated, both verified, that the check
+        /// would take, so only real offences fill it, at most <see cref="SlashingEvidence.MaxRowsPerSigner"/> per signer; this
+        /// bounds the disk if many signers offend at once.
+        /// </summary>
+        public const int MaxPairs = 1_024;
+        /// <summary>
+        /// Distinct texts kept per signer per height: <see cref="AttestationV2.MaxGaveUp"/> + 2. A given-up block's time is
+        /// below the text naming it, so of two exempt texts only the later names the other, and in a set of pairwise exempt
+        /// texts the latest names all the rest: an honest signer signs at most MaxGaveUp + 1 texts at a height (the guard's
+        /// cap), and the disk keeps every one of them. A later text that conflicts with any of them then pairs with one kept,
+        /// after a restart too. Of MaxGaveUp + 2 texts at least two are not exempt, and were compared when the later of them
+        /// arrived (both kept): an offence held, or two texts for one block. Past that the signer is no honest one, and
+        /// keeping more would only let it fill the disk.
+        /// </summary>
+        public const int MaxTextsPerSigner = AttestationV2.MaxGaveUp + 2;
+        /// <summary>
+        /// Texts kept per height: <see cref="MaxTextsPerSigner"/> for each caster the attestation store keeps there
+        /// (<see cref="ConsensusAttestationStore.MaxPerHeight"/>). Only verified texts of bonded signers naming this chain
+        /// are kept, nothing outside the window: at most 72 × the window (14,400 heights on mainnet) rows, about 5 per height
+        /// in practice (one per committee member).
+        /// </summary>
+        public const int MaxTextsPerHeight = MaxTextsPerSigner * ConsensusAttestationStore.MaxPerHeight;
+        /// <summary>First election texts kept on disk, one per elector, epoch and rung, inside the window.</summary>
+        public const int MaxElectionTexts = 4_096;
+        /// <summary>The most voters a finality link has: P is at most this many seats (ValidatorSeats.MaxSeats as released).</summary>
+        public const int MaxFinalityVoters = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
+        /// <summary>
+        /// Distinct finality vote texts kept per voter per target epoch: the first two, carried or seen in gossip. Two are a
+        /// double vote already; a third adds no offence the two do not.
+        /// </summary>
+        public const int MaxFinalityTextsPerVoterEpoch = 2;
+        /// <summary>The target epochs whose checkpoints lie inside the window: Globals.SigningRecordBlocks / E, and one for the edge (289 on mainnet).</summary>
+        public static long FinalityWindowEpochs => Globals.FinalityEpochBlocks > 0 ? SlashingEvidence.WindowBlocks / Globals.FinalityEpochBlocks + 1 : 0;
+        /// <summary>
+        /// Finality votes kept on disk at once: <see cref="MaxFinalityVoters"/> voters, <see cref="MaxFinalityTextsPerVoterEpoch"/>
+        /// texts each, for every target epoch in the window (295,936 rows on mainnet; an honest network keeps one carried vote
+        /// per voter per epoch, half of it). The overflow rule: past it a vote is still compared with those kept, so it can
+        /// complete a pair, but it is not kept itself until the window has passed older votes (<see cref="Prune"/>); only
+        /// votes a block carried or a voter of the link signed (FinalityVotePool.Receive) are kept, so only voters fill it.
+        /// </summary>
+        public static long MaxFinalityVotes => MaxFinalityVotesForTests ?? MaxFinalityVoters * MaxFinalityTextsPerVoterEpoch * FinalityWindowEpochs;
+
+        /// <summary>Test seam: a smaller <see cref="MaxFinalityVotes"/>.</summary>
+        internal static long? MaxFinalityVotesForTests;
+        /// <summary>Same-block alarms remembered (so each is counted once) inside the window; past it, a new one is not raised.</summary>
+        public const int MaxAlarms = 4_096;
+        public static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(1);
+
+        private static readonly object PairLock = new();
+        private static readonly object TextLock = new();
+        private static readonly object ElectionLock = new();
+        private static readonly object FinalityLock = new();
+        private static long _finalityVotesNotKept;
+        /// <summary>The rows of the finality store, counted once when it is opened and kept with every insert and delete.</summary>
+        private static long _finalityVotesHeld;
+        private static long _sameHashAlarms, _pairsFound, _submissions;
+        private static readonly HashSet<string> AlarmsRaised = new(StringComparer.Ordinal);
+
+        private static ILiteCollection<WatchedPair>? Pairs() => DbContext.DB_Config?.GetCollection<WatchedPair>(Collection);
+
+        private static LiteDatabase? _electionsIndexedIn;
+
+        private static ILiteCollection<WatchedElection>? Elections()
+        {
+            var db = DbContext.DB_Config;
+            if (db == null) return null;
+            var elections = db.GetCollection<WatchedElection>(ElectionCollection);
+            if (!ReferenceEquals(_electionsIndexedIn, db))
+            {
+                elections.EnsureIndex(x => x.EffectiveFromHeight);
+                _electionsIndexedIn = db;
+            }
+            return elections;
+        }
+
+        private static LiteDatabase? _finalityIndexedIn;
+
+        private static ILiteCollection<WatchedFinalityVote>? FinalityVotes()
+        {
+            var db = DbContext.DB_Config;
+            if (db == null) return null;
+            var votes = db.GetCollection<WatchedFinalityVote>(FinalityVoteCollection);
+            if (!ReferenceEquals(_finalityIndexedIn, db))
+                lock (FinalityLock)
+                    if (!ReferenceEquals(_finalityIndexedIn, db))
+                    {
+                        votes.EnsureIndex(x => x.Voter);
+                        votes.EnsureIndex(x => x.TargetEpoch);
+                        votes.EnsureIndex(x => x.SettlesWithBlock);
+                        // Counted once here (a start, or another database); every sighting then reads the count kept in memory.
+                        Interlocked.Exchange(ref _finalityVotesHeld, votes.Count());
+                        _finalityIndexedIn = db;
+                    }
+            return votes;
+        }
+
+        private static LiteDatabase? _textsIndexedIn;
+
+        private static ILiteCollection<WatchedText>? Texts()
+        {
+            var db = DbContext.DB_Config;
+            if (db == null) return null;
+            var texts = db.GetCollection<WatchedText>(TextCollection);
+            if (!ReferenceEquals(_textsIndexedIn, db))
+            {
+                texts.EnsureIndex(x => x.Height);
+                _textsIndexedIn = db;
+            }
+            return texts;
+        }
+
+        private static long Tip => Globals.LastBlock?.Height ?? 0;
+
+        /// <summary>Whether the watcher works: from the evidence height, judged at the next block.</summary>
+        public static bool Watching => SlashingEvidence.Active(Tip + 1);
+
+        /// <summary>
+        /// How long a pair waits before it is sent again: an hour, or a quarter of the window in block time where that is
+        /// shorter (devnet's 600 blocks are two hours, so an hour would give two tries). Each send adds a random part of a
+        /// quarter of it, so the watchers holding one pair do not all send it at once.
+        /// </summary>
+        public static TimeSpan ResubmitInterval =>
+            TimeSpan.FromSeconds(Math.Min(3_600d, SlashingEvidence.WindowBlocks / 4d * Globals.BlockTime / 1_000d));
+
+        /// <summary>Two different texts by one signer for one block seen since start: not an offence (rule D spec 4.2), counted as an alarm.</summary>
+        public static long SameHashAlarms => Interlocked.Read(ref _sameHashAlarms);
+
+        private static bool InWindow(long messageHeight) => messageHeight <= Tip + 1 && messageHeight >= Tip + 1 - SlashingEvidence.WindowBlocks;
+
+        /// <summary>
+        /// An election record's effective height the watcher reads: inside the window, or up to
+        /// <see cref="VreeElection.HandoverBlocks"/> above the next block, where rung 0 of a rotation takes effect at the
+        /// lapse plus the handover and is announced from the lapse.
+        /// </summary>
+        private static bool InElectionWindow(long effective) =>
+            effective <= Tip + 1 + VreeElection.HandoverBlocks && effective >= Tip + 1 - SlashingEvidence.WindowBlocks;
+
+        // ── What the node sees ──────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The attestation store kept <paramref name="arrived"/>, by <paramref name="signer"/> at <paramref name="height"/>;
+        /// <paramref name="kept"/> are its other blocks there. The store keeps only texts whose signature it verified.
+        /// </summary>
+        public static void SawAttestation(long height, string signer, CasterAttestation arrived, IReadOnlyList<CasterAttestation> kept)
+        {
+            OwnKeyAlarm.SawAttestation(height, signer, arrived, verified: true);
+            SawText(height, signer, arrived, kept, verified: true, "EvidenceWatcher.SawAttestation()");
+        }
+
+        /// <summary>The attestation store already held <paramref name="kept"/> for the block <paramref name="arrived"/> names.</summary>
+        public static void SawSameBlock(long height, string signer, CasterAttestation kept, CasterAttestation arrived)
+        {
+            OwnKeyAlarm.SawAttestation(height, signer, arrived, verified: true);
+            if (!Watching) return;
+            try { Compare(height, signer, arrived, kept); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Comparing {signer}'s attestations at {height}: {ex.Message}", "EvidenceWatcher.SawSameBlock()"); }
+        }
+
+        /// <summary>
+        /// A certificate collector counted <paramref name="polled"/>, an attestation a peer served for a block at
+        /// <paramref name="height"/> (its signature verified by the count): against what this node holds from that caster there.
+        /// </summary>
+        public static void SawPolled(long height, CasterAttestation polled)
+        {
+            if (polled == null) return;
+            OwnKeyAlarm.SawAttestation(height, polled.CasterAddress, polled, verified: true);
+            if (!Watching) return;
+            SawText(height, polled.CasterAddress, polled, ConsensusAttestationStore.GetForCaster(height, polled.CasterAddress), verified: true, "EvidenceWatcher.SawPolled()");
+        }
+
+        /// <summary>A block was added: each text in its certificate against what this node holds from that signer there, and kept.</summary>
+        public static void SawBlock(Block? block)
+        {
+            SawCarriedFinalityVotes(block);
+            if (block?.ConsensusCertificate?.Attestations is not { Count: > 0 } entries) return;
+            // This node's own key's texts first, from the V2 height (each verified before it alarms), whether or not the watcher works.
+            foreach (var own in entries.Where(e => e?.Text != null && OwnKeyAlarm.IsOwn(e.CasterAddress)).Take(ConsensusAttestationStore.MaxPerHeight))
+                OwnKeyAlarm.SawAttestation(block.Height, own.CasterAddress, own, verified: false);
+            if (!Watching) return;
+            // A certificate's entries are outside the block's hash: anyone who passes the block on can add some, so each is
+            // verified before it is kept (at most the store's count per height).
+            foreach (var entry in entries.Where(e => e?.Text != null && !string.IsNullOrEmpty(e.CasterAddress)).Take(ConsensusAttestationStore.MaxPerHeight))
+                SawText(block.Height, entry.CasterAddress, entry, ConsensusAttestationStore.GetForCaster(block.Height, entry.CasterAddress), verified: false, "EvidenceWatcher.SawBlock()");
+        }
+
+        /// <summary>
+        /// One text by <paramref name="signer"/> at <paramref name="height"/>: against the texts <paramref name="known"/> in
+        /// memory and those kept on disk, then kept on disk itself (<see cref="Remember"/>).
+        /// </summary>
+        private static void SawText(long height, string signer, CasterAttestation arrived, IEnumerable<CasterAttestation> known, bool verified, string location)
+        {
+            if (!Watching) return;
+            try
+            {
+                if (string.IsNullOrEmpty(signer) || arrived?.Text == null || !AttestationV2.TryParse(arrived.Text, out var fields)
+                    || fields!.Height != height || !InWindow(height))
+                    return;
+                var others = known.Concat(KeptTexts(height, signer))
+                    .Where(o => o?.Text != null && !string.Equals(o.Text, arrived.Text, StringComparison.Ordinal))
+                    .GroupBy(o => o.Text, StringComparer.Ordinal).Select(g => g.First()).ToList();
+                foreach (var other in others)
+                    if (Compare(height, signer, arrived, other)) break;
+                Remember(height, signer, arrived, fields, verified);
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading {signer}'s attestation at {height}: {ex.Message}", location); }
+        }
+
+        /// <summary>
+        /// Two attestation texts by <paramref name="signer"/> at <paramref name="height"/>: a pair the check would take is
+        /// kept, and two texts for one block raise the same-hash alarm. In order of cost: the texts' structure, whether the
+        /// offence is held already, room for the pair, the signer's bond and its seat on a committee either text names, and
+        /// only then both signatures. True once the offence is kept or recorded, so the caller looks no further.
+        /// </summary>
+        internal static bool Compare(long height, string signer, CasterAttestation x, CasterAttestation y)
+        {
+            if (string.IsNullOrEmpty(signer) || x?.Text == null || y?.Text == null || string.Equals(x.Text, y.Text, StringComparison.Ordinal)) return false;
+            // Never evidence against this node's own key: it would burn its own operator. The own-key alarm silences it instead.
+            if (OwnKeyAlarm.IsOwn(signer)) return false;
+            if (!AttestationV2.TryParse(x.Text, out var fx) || !AttestationV2.TryParse(y.Text, out var fy)) return false;
+            if (fx!.Height != height || fy!.Height != height || !InWindow(height)) return false;
+            if (fx.Block == fy.Block)
+            {
+                if (Signed(signer, x) && Signed(signer, y)) SameHashAlarm(height, signer, fx.Block);
+                return false;
+            }
+            var (a, b, fa, fb) = string.CompareOrdinal(fx.Block, fy.Block) < 0 ? (x, y, fx, fy) : (y, x, fy, fx);
+            var chain = ConsensusMessageFormatter.ChainIdAt(height);
+            if (!ConsensusMessageFormatter.NamesTheChainAt(height) || fa.Chain != chain || fb.Chain != chain) return false;
+            if (SlashingEvidence.Exempt(fa, fb)) return false;
+            var key = SlashingEvidence.OffenceKey(signer, SlashingEvidence.AttestationKind, height);
+            if (Held(key)) return true;
+            if (!Room(signer) || ValidatorBond.Row(signer) == null) return false;
+            if (SlashingEvidence.CommitteeRefusal(signer, height, Tip + 1, fa.Committee, fb.Committee) != null) return false;
+            if (!Signed(signer, a) || !Signed(signer, b)) return false;
+            var evidence = new JObject
+            {
+                ["Kind"] = SlashingEvidence.AttestationKind, ["Signer"] = signer,
+                ["A"] = new JObject { ["Text"] = a.Text, ["Signature"] = a.Signature },
+                ["B"] = new JObject { ["Text"] = b.Text, ["Signature"] = b.Signature },
+            };
+            return Keep(key, signer, SlashingEvidence.AttestationKind, height, height, evidence);
+        }
+
+        private static bool Signed(string signer, CasterAttestation att) =>
+            !string.IsNullOrEmpty(att.Signature) && SignatureService.VerifySignature(signer, att.Text!, att.Signature);
+
+        private static void SameHashAlarm(long height, string signer, string block)
+        {
+            lock (AlarmsRaised)
+                if (AlarmsRaised.Count >= MaxAlarms || !AlarmsRaised.Add($"{height}|{signer}|{block}")) return;
+            Interlocked.Increment(ref _sameHashAlarms);
+            ErrorLogUtility.LogError($"ALARM: {signer} signed two different texts for block {block} at height {height}. Not an offence (one block), but an honest signer keeps one text per block.",
+                "EvidenceWatcher.SameHashAlarm()");
+        }
+
+        /// <summary>
+        /// An election record this node judged up to its signatures (<see cref="VreeElection.ContentRefusal"/>), with
+        /// <paramref name="verified"/>, the signatures that judgement verified over <paramref name="payload"/>, each an
+        /// elector's of <paramref name="epoch"/>, at most its ratifying count. Each is kept on disk as that elector's first text
+        /// for the epoch and rung (at most <see cref="MaxElectionTexts"/>, until its window passes), so a later record with
+        /// another text for one of them makes a pair, after a restart too. Nothing is verified here:
+        /// a record whose content is not the rung, or whose signatures do not verify, leaves nothing, and costs nothing more.
+        /// Only records of the V2 election text, inside the window or announced ahead of it, are read.
+        /// </summary>
+        internal static void SawElectionRecord(VreeElection.ElectionEpoch? epoch, CasterMembershipRecord? record, string payload, IReadOnlyList<RecordSignature> verified)
+        {
+            OwnKeyAlarm.SawElectionRecord(epoch, record, verified);
+            if (!Watching || epoch == null || record == null || verified.Count == 0) return;
+            var elections = Elections();
+            if (elections == null) return;
+            try
+            {
+                if (!ElectionTextV2.AppliesTo(record) || string.IsNullOrWhiteSpace(record.EpochHash) || !InElectionWindow(record.EffectiveFromHeight)
+                    || record.Casters is not { Count: > 0 } casters || casters.Count > SlashingEvidence.MaxRecordCasters)
+                    return;
+                var epochHash = ConsensusMessageFormatter.NormalizeHash(record.EpochHash);
+                var bare = WithoutSignatures(record);
+                foreach (var sig in verified.Take(epoch.RatifyNeeded))
+                {
+                    if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
+                    if (OwnKeyAlarm.IsOwn(sig.SignerAddress)) continue;   // never evidence against this node's own key: the own-key alarm instead
+                    var key = SlashingEvidence.OffenceKey(sig.SignerAddress, SlashingEvidence.ElectionKind, epochHash, record.Rung);
+                    WatchedElection? first;
+                    lock (ElectionLock)
+                    {
+                        first = elections.FindById(key);
+                        if (first == null)
+                        {
+                            if (elections.Count() < MaxElectionTexts)
+                                elections.Insert(new WatchedElection
+                                {
+                                    Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
+                                    Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload,
+                                });
+                            continue;
+                        }
+                    }
+                    if (string.Equals(first.Payload, payload, StringComparison.Ordinal) || Held(key)) continue;
+                    if (!Room(sig.SignerAddress) || ValidatorBond.Row(sig.SignerAddress) == null) continue;
+                    // The text is this node's copy of a peer's record, read back as any peer's text is: bounded.
+                    var firstRecord = BoundedJson.Parse(first.Record, BoundedJson.ValidatorApi).ToObject<CasterMembershipRecord>();
+                    if (firstRecord == null) continue;
+                    var evidence = new JObject
+                    {
+                        ["Kind"] = SlashingEvidence.ElectionKind, ["Signer"] = sig.SignerAddress,
+                        ["A"] = new JObject { ["Record"] = JObject.FromObject(firstRecord), ["Signature"] = first.Signature },
+                        ["B"] = new JObject { ["Record"] = JObject.FromObject(bare), ["Signature"] = sig.Signature },
+                    };
+                    Keep(key, sig.SignerAddress, SlashingEvidence.ElectionKind,
+                        Math.Min(first.EffectiveFromHeight, record.EffectiveFromHeight), Math.Max(first.EffectiveFromHeight, record.EffectiveFromHeight), evidence);
+                }
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading election record {record.RecordHash}: {ex.Message}", "EvidenceWatcher.SawElectionRecord()"); }
+        }
+
+        /// <summary>The record field for field, with no signatures (evidence carries the one it names beside it). Copied, never reparsed.</summary>
+        private static CasterMembershipRecord WithoutSignatures(CasterMembershipRecord r) => new()
+        {
+            RecordSeq = r.RecordSeq, EffectiveFromHeight = r.EffectiveFromHeight, PrevRecordHash = r.PrevRecordHash, RecordHash = r.RecordHash,
+            ChangeType = r.ChangeType, ChangedAddress = r.ChangedAddress, EpochHash = r.EpochHash, Rung = r.Rung, SchemeVersion = r.SchemeVersion,
+            LapseHeight = r.LapseHeight, HoldSeconds = r.HoldSeconds, Replaced = r.Replaced?.ToList() ?? new List<string>(),
+            Casters = r.Casters.Select(c => new CasterInfo { Address = c.Address, PeerIP = c.PeerIP, PublicKey = c.PublicKey }).ToList(),
+            Signatures = new List<RecordSignature>(),
+        };
+
+        // ── Finality votes ──────────────────────────────────────────────────────────────────────────
+
+        /// <summary>Whether finality votes are watched: from the finality vote height, judged at the next block.</summary>
+        public static bool WatchingFinality => SlashingEvidence.FinalityActive(Tip + 1);
+
+        /// <summary>
+        /// A block was added: each vote its FINALITY_VOTES transactions carry is kept as where it is (the block, the transaction,
+        /// its place), and compared with the votes of its voter this node holds.
+        /// </summary>
+        private static void SawCarriedFinalityVotes(Block? block)
+        {
+            if (block?.Transactions == null || !WatchingFinality) return;
+            try
+            {
+                foreach (var tx in block.Transactions.Where(t => t?.TransactionType == TransactionType.FINALITY_VOTES))
+                {
+                    var votes = Finality.Parse(tx.Data, block.Height);
+                    if (votes == null) continue;
+                    for (var i = 0; i < votes.Count; i++)
+                        SawFinalityVote(votes[i].Vote, votes[i].Signature, block.Height, tx.Hash ?? "", i);
+                }
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the finality votes of block {block.Height}: {ex.Message}", "EvidenceWatcher.SawCarriedFinalityVotes()"); }
+        }
+
+        /// <summary>
+        /// One finality vote: carried by the block at <paramref name="blockHeight"/> (its transaction and place given), or,
+        /// with <paramref name="blockHeight"/> 0, received in gossip and taken by FinalityVotePool.Receive (a voter of its link,
+        /// its signature verified). It is compared with the votes of its voter kept here, and every double or surround is kept
+        /// as a pair to send unless the check refuses it for good; then it is kept itself, with its text
+        /// (<see cref="MaxFinalityTextsPerVoterEpoch"/> per voter and target epoch, <see cref="MaxFinalityVotes"/> in all). A
+        /// kept vote a block carries again (a reorg) is kept as where it is now carried, its text taken back if it was let go.
+        /// Targets inside the window are read, and up to the epoch after the tip's, as the pool takes them.
+        /// </summary>
+        public static void SawFinalityVote(FinalityVote? vote, string? signature, long blockHeight = 0, string transactionHash = "", int position = 0)
+        {
+            if (vote == null || string.IsNullOrEmpty(signature) || !WatchingFinality) return;
+            var votes = FinalityVotes();
+            if (votes == null) return;
+            try
+            {
+                // By epoch first so no epoch overflows a height: what the pool takes ahead (FinalityVotePool.Receive), then the window.
+                if (vote.TargetEpoch > FinalityVote.EpochOf(Tip) + 1 || FinalityVote.HeightOf(vote.TargetEpoch) < Tip + 1 - SlashingEvidence.WindowBlocks) return;
+                var textHash = HashOf(vote.Text);
+                var id = $"{vote.Voter}|{vote.TargetEpoch}|{textHash}";
+                List<WatchedFinalityVote> conflicting;
+                lock (FinalityLock)
+                {
+                    var mine = votes.Find(x => x.Voter == vote.Voter).Where(r => r.Voter == vote.Voter).ToList();
+                    if (mine.FirstOrDefault(r => r.Id == id) is { } known)
+                    {
+                        // Seen before: compared then. Carried somewhere else now (first carried, or again after a reorg): kept
+                        // as where it is now, with its text until that block can no longer be rolled back.
+                        var moved = blockHeight > 0 && (known.BlockHeight != blockHeight || known.TransactionHash != transactionHash || known.Position != position);
+                        var textBack = string.IsNullOrEmpty(known.Text) && (moved || blockHeight == 0);
+                        if (moved) (known.BlockHeight, known.TransactionHash, known.Position) = (blockHeight, transactionHash, position);
+                        if (textBack) (known.Text, known.Signature) = (vote.Text, signature!);
+                        known.SettlesWithBlock = string.IsNullOrEmpty(known.Text) ? 0 : known.BlockHeight;
+                        if (moved || textBack) votes.Update(known);
+                        return;
+                    }
+                    conflicting = mine.Where(r => ConflictsWith(vote, textHash, r)).OrderBy(r => r.TargetEpoch).ThenBy(r => r.Id, StringComparer.Ordinal).ToList();
+                    if (mine.Count(r => r.TargetEpoch == vote.TargetEpoch) < MaxFinalityTextsPerVoterEpoch)
+                    {
+                        if (Interlocked.Read(ref _finalityVotesHeld) < MaxFinalityVotes)
+                        {
+                            votes.Insert(new WatchedFinalityVote
+                            {
+                                Id = id, Voter = vote.Voter, SourceEpoch = vote.SourceEpoch, TargetEpoch = vote.TargetEpoch, TextHash = textHash,
+                                BlockHeight = blockHeight, TransactionHash = blockHeight > 0 ? transactionHash : "", Position = blockHeight > 0 ? position : 0,
+                                Text = vote.Text, Signature = signature!, SettlesWithBlock = blockHeight,
+                            });
+                            Interlocked.Increment(ref _finalityVotesHeld);
+                        }
+                        else if (Interlocked.Increment(ref _finalityVotesNotKept) == 1)
+                            ErrorLogUtility.LogError($"The watcher holds {MaxFinalityVotes} finality votes: new ones are compared, not kept, until the window passes older ones.", "EvidenceWatcher.SawFinalityVote()");
+                    }
+                }
+                foreach (var other in conflicting)
+                    PairFinalityVotes(vote, signature!, other);
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading {vote.Voter}'s finality vote for epoch {vote.TargetEpoch}: {ex.Message}", "EvidenceWatcher.SawFinalityVote()"); }
+        }
+
+        /// <summary>Whether a kept vote and <paramref name="vote"/> are a double or a surround, from their epochs and text hashes alone.</summary>
+        private static bool ConflictsWith(FinalityVote vote, string textHash, WatchedFinalityVote kept) =>
+            kept.Voter == vote.Voter && kept.TextHash != textHash
+            && (kept.TargetEpoch == vote.TargetEpoch
+                || (kept.SourceEpoch < vote.SourceEpoch && vote.TargetEpoch < kept.TargetEpoch)
+                || (vote.SourceEpoch < kept.SourceEpoch && kept.TargetEpoch < vote.TargetEpoch));
+
+        /// <summary>
+        /// A kept vote's text and signature: its own while it keeps them, otherwise read back from its block. Null when it
+        /// kept no text and the block at its height no longer carries it there: the row goes.
+        /// </summary>
+        private static (string Text, string Signature)? TextOf(WatchedFinalityVote kept)
+        {
+            if (!string.IsNullOrEmpty(kept.Text)) return (kept.Text, kept.Signature);
+            if (CarriedAsKept(kept) is { } carried) return carried;
+            lock (FinalityLock)
+                if (FinalityVotes()?.Delete(kept.Id) == true) Interlocked.Decrement(ref _finalityVotesHeld);
+            return null;
+        }
+
+        /// <summary>The text and signature the block a kept vote names carries at its place, when that is the kept vote; null otherwise.</summary>
+        private static (string Text, string Signature)? CarriedAsKept(WatchedFinalityVote kept)
+        {
+            if (kept.BlockHeight <= 0) return null;
+            var block = BlockchainData.GetBlockByHeight(kept.BlockHeight);
+            var tx = block?.Transactions?.FirstOrDefault(t => t?.TransactionType == TransactionType.FINALITY_VOTES && t.Hash == kept.TransactionHash);
+            var carried = tx == null ? null : Finality.Parse(tx.Data, kept.BlockHeight);
+            return carried != null && kept.Position >= 0 && kept.Position < carried.Count
+                && carried[kept.Position].Vote.Voter == kept.Voter && HashOf(carried[kept.Position].Vote.Text) == kept.TextHash
+                ? (carried[kept.Position].Vote.Text, carried[kept.Position].Signature) : null;
+        }
+
+        /// <summary>
+        /// Lets go of the text of each kept vote whose carrying block is final (Finality.IsFinal) or more than
+        /// ForkChoiceUtility.MAX_REORG_DEPTH below the tip, once that block is read back and still carries it: from then on it
+        /// is read from the block. One that block no longer carries (a reorg replaced it) keeps its text, known from gossip
+        /// alone again, so it can still pair.
+        /// </summary>
+        private static void LetGoOfSettledTexts(ILiteCollection<WatchedFinalityVote> votes)
+        {
+            var settledBelow = Math.Max(Tip - ForkChoiceUtility.MAX_REORG_DEPTH, Finality.LastFinal() is { } final ? FinalityVote.HeightOf(final.Epoch) + 1 : 0);
+            if (settledBelow <= 0) return;
+            lock (FinalityLock)
+                foreach (var kept in votes.Find(x => x.SettlesWithBlock > 0 && x.SettlesWithBlock < settledBelow).ToList())
+                {
+                    if (CarriedAsKept(kept) != null) (kept.Text, kept.Signature) = ("", "");
+                    else (kept.BlockHeight, kept.TransactionHash, kept.Position) = (0, "", 0);
+                    kept.SettlesWithBlock = 0;
+                    votes.Update(kept);
+                }
+        }
+
+        /// <summary>
+        /// A double or a surround of <paramref name="vote"/> with a kept vote: kept as a pair to send unless the check, at the
+        /// next block, refuses it for good (a signature, the form). A refusal that may pass later (the bond or the voters as
+        /// the chain reads them now, a target above the next block, a pin) keeps the pair with that refusal: it is sent when
+        /// its higher target is reached and again on the resubmit timer, judged anew each time, until it is recorded, refused
+        /// for good or out of the window. In order of cost: the offence held already, room for the pair, the text read back,
+        /// and only then the check (both signatures, the link's voters, the bond).
+        /// </summary>
+        private static void PairFinalityVotes(FinalityVote vote, string signature, WatchedFinalityVote kept)
+        {
+            var kind = kept.TargetEpoch == vote.TargetEpoch ? SlashingEvidence.FinalityDoubleKind : SlashingEvidence.FinalitySurroundKind;
+            // The offence from the epochs alone, before the text is read back: a held one costs no block read.
+            var key = kind == SlashingEvidence.FinalityDoubleKind
+                ? SlashingEvidence.OffenceKey(vote.Voter, kind, vote.TargetEpoch)
+                : SlashingEvidence.OffenceKey(vote.Voter, kind, Math.Max(kept.TargetEpoch, vote.TargetEpoch), Math.Min(kept.TargetEpoch, vote.TargetEpoch));
+            if (Held(key) || !Room(vote.Voter)) return;
+            if (TextOf(kept) is not { } other || !FinalityVote.TryParse(other.Text, out var otherVote, out _)) return;
+            if (SlashingEvidence.FinalityOffenceKey(vote.Voter, kind, otherVote!, vote) != key) return;
+            var evidence = new JObject
+            {
+                ["Kind"] = kind, ["Signer"] = vote.Voter,
+                ["A"] = new JObject { ["Text"] = other.Text, ["Signature"] = other.Signature },
+                ["B"] = new JObject { ["Text"] = vote.Text, ["Signature"] = signature },
+            };
+            var (refusal, finding, forGood) = SlashingEvidence.JudgeEvidence(evidence, Tip + 1);
+            if (finding == null && forGood)
+            {
+                LogUtility.Log($"The finality votes of {vote.Voter} ({key}) are not kept as evidence: {refusal}", "EvidenceWatcher.PairFinalityVotes()");
+                return;
+            }
+            var (lower, higher) = (Math.Min(otherVote!.TargetEpoch, vote.TargetEpoch), Math.Max(otherVote.TargetEpoch, vote.TargetEpoch));
+            Keep(key, vote.Voter, kind, FinalityVote.HeightOf(lower), FinalityVote.HeightOf(higher), evidence, finding == null ? refusal : null);
+        }
+
+        /// <summary>Test seam: how many finality votes are kept on disk, and how many of them keep their text.</summary>
+        internal static (int Kept, int WithText) FinalityVotesHeldForTests()
+        {
+            lock (FinalityLock)
+            {
+                var all = FinalityVotes()?.FindAll().ToList();
+                return all == null ? (0, 0) : (all.Count, all.Count(x => !string.IsNullOrEmpty(x.Text)));
+            }
+        }
+
+        // ── The disk store ──────────────────────────────────────────────────────────────────────────
+
+        /// <summary>Whether the offence is kept here already, or recorded on chain under any spelling of its key.</summary>
+        private static bool Held(string key) => Pairs()?.FindById(key) != null || SlashingEvidence.RecordedUnderAnySpelling(key);
+
+        /// <summary>Whether a pair against <paramref name="signer"/> could be kept: checked before any signature is.</summary>
+        private static bool Room(string signer)
+        {
+            var pairs = Pairs();
+            if (pairs == null) return false;
+            lock (PairLock)
+                return pairs.Count() < MaxPairs && pairs.Count(p => p.Signer == signer) < SlashingEvidence.MaxRowsPerSigner;
+        }
+
+        /// <summary>
+        /// Keeps a pair: one per offence (the first found; later texts for it are ignored), at most
+        /// <see cref="SlashingEvidence.MaxRowsPerSigner"/> per signer and <see cref="MaxPairs"/> in all. <paramref name="refusedFor"/>:
+        /// the check refused it for now, not for good (the sends judge it again).
+        /// </summary>
+        private static bool Keep(string key, string signer, string kind, long messageHeight, long dueFromHeight, JObject evidence, string? refusedFor = null)
+        {
+            var pairs = Pairs();
+            if (pairs == null || OwnKeyAlarm.IsOwn(signer)) return false;
+            lock (PairLock)
+            {
+                if (pairs.FindById(key) != null) return true;
+                if (pairs.Count() >= MaxPairs)
+                {
+                    ErrorLogUtility.LogError($"The watcher holds {MaxPairs} pairs: {key} is not kept.", "EvidenceWatcher.Keep()");
+                    return false;
+                }
+                if (pairs.Count(p => p.Signer == signer) >= SlashingEvidence.MaxRowsPerSigner) return false;
+                pairs.Insert(new WatchedPair
+                {
+                    Key = key, Signer = signer, Kind = kind, MessageHeight = messageHeight, DueFromHeight = dueFromHeight,
+                    Evidence = evidence.ToString(Formatting.None), FoundUtc = DateTime.UtcNow, LastRefusal = refusedFor ?? "",
+                });
+            }
+            Interlocked.Increment(ref _pairsFound);
+            ErrorLogUtility.LogError($"EVIDENCE: {signer} signed two conflicting {kind} texts ({key}); kept to send as evidence.", "EvidenceWatcher.Keep()");
+            return true;
+        }
+
+        /// <summary>The texts kept on disk from <paramref name="signer"/> at <paramref name="height"/>.</summary>
+        private static IEnumerable<CasterAttestation> KeptTexts(long height, string signer) =>
+            Texts()?.Find(x => x.Height == height).Where(t => t.Signer == signer)
+                .Select(t => new CasterAttestation { CasterAddress = t.Signer, Text = t.Text, Signature = t.Signature }).ToList()
+            ?? new List<CasterAttestation>();
+
+        /// <summary>
+        /// Keeps a text on disk: the first <see cref="MaxTextsPerSigner"/> distinct texts per signer per height and
+        /// <see cref="MaxTextsPerHeight"/> per height, only a text naming this chain at the height, by a bonded signer, whose
+        /// signature verifies (checked here unless the caller verified it), so a later text there pairs with it, after a
+        /// restart too. Nothing outside the window (<see cref="Prune"/>).
+        /// </summary>
+        private static void Remember(long height, string signer, CasterAttestation att, AttestationV2Fields fields, bool verified)
+        {
+            var texts = Texts();
+            if (texts == null || fields.Chain != ConsensusMessageFormatter.ChainIdAt(height)) return;
+            bool Full(List<WatchedText> here) => here.Any(t => t.Signer == signer && t.Text == att.Text)
+                || here.Count(t => t.Signer == signer) >= MaxTextsPerSigner || here.Count >= MaxTextsPerHeight;
+            lock (TextLock)
+                if (Full(texts.Find(x => x.Height == height).ToList())) return;
+            if (ValidatorBond.Row(signer) == null || (!verified && !Signed(signer, att))) return;
+            lock (TextLock)
+            {
+                if (Full(texts.Find(x => x.Height == height).ToList())) return;
+                texts.Insert(new WatchedText { Id = $"{height}|{signer}|{HashOf(att.Text!)}", Signer = signer, Height = height, Text = att.Text!, Signature = att.Signature });
+            }
+        }
+
+        private static string HashOf(string text)
+        {
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            return Convert.ToHexString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+        }
+
+        /// <summary>The pairs held, oldest message first.</summary>
+        public static List<WatchedPair> HeldPairs() =>
+            Pairs()?.FindAll().OrderBy(p => p.MessageHeight).ThenBy(p => p.Key, StringComparer.Ordinal).ToList() ?? new List<WatchedPair>();
+
+        /// <summary>
+        /// Drops what the window has passed; marks what the chain has recorded (and takes this node's own evidence of it out
+        /// of the pool: it is not mined now), and makes due again at once what it no longer records (a rollback undid it);
+        /// forgets texts, election texts and alarms outside the window.
+        /// </summary>
+        private static void Prune()
+        {
+            var floor = Tip + 1 - SlashingEvidence.WindowBlocks;
+            var pairs = Pairs();
+            if (pairs != null)
+                lock (PairLock)
+                    foreach (var pair in pairs.FindAll().ToList())
+                    {
+                        if (pair.MessageHeight < floor)
+                        {
+                            pairs.Delete(pair.Key);
+                            LogUtility.Log($"Evidence {pair.Key} is outside the window: no longer sent.", "EvidenceWatcher.Prune()");
+                            continue;
+                        }
+                        var recorded = SlashingEvidence.RecordedUnderAnySpelling(pair.Key);
+                        if (recorded == pair.Recorded) continue;
+                        pair.Recorded = recorded;
+                        if (recorded)
+                        {
+                            if (!string.IsNullOrEmpty(pair.LastTransactionHash))
+                                TransactionData.GetPool()?.DeleteManySafe(x => x.Hash == pair.LastTransactionHash);
+                            LogUtility.Log($"Evidence {pair.Key} is recorded: kept unsent until its window passes.", "EvidenceWatcher.Prune()");
+                        }
+                        else
+                        {
+                            pair.NextSubmitUtc = null;
+                            LogUtility.Log($"Evidence {pair.Key} is no longer recorded (a rollback): sent again.", "EvidenceWatcher.Prune()");
+                        }
+                        pairs.Update(pair);
+                    }
+            var texts = Texts();
+            if (texts != null)
+                lock (TextLock)
+                    texts.DeleteMany(x => x.Height < floor);
+            var elections = Elections();
+            if (elections != null)
+                lock (ElectionLock)
+                    elections.DeleteMany(x => x.EffectiveFromHeight < floor);
+            // A finality vote goes once its target's checkpoint is below the window; one whose carrying block is settled lets go of its text.
+            var finality = FinalityVotes();
+            if (finality != null && Globals.FinalityEpochBlocks > 0)
+            {
+                var firstEpoch = floor <= 0 ? 0 : (floor + Globals.FinalityEpochBlocks - 1) / Globals.FinalityEpochBlocks;
+                lock (FinalityLock)
+                    if (finality.DeleteMany(x => x.TargetEpoch < firstEpoch) is var gone and > 0)
+                    {
+                        Interlocked.Add(ref _finalityVotesHeld, -gone);
+                        Interlocked.Exchange(ref _finalityVotesNotKept, 0);
+                    }
+                LetGoOfSettledTexts(finality);
+            }
+            lock (AlarmsRaised)
+                AlarmsRaised.RemoveWhere(a => long.TryParse(a.Split('|')[0], out var h) && h < floor);
+        }
+
+        // ── Sending ─────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>The watcher's loop, started with the node.</summary>
+        public static async Task RunAsync()
+        {
+            while (true)
+            {
+                try { await TickAsync(DateTime.UtcNow); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Watcher tick failed: {ex.Message}", "EvidenceWatcher.RunAsync()"); }
+                await Task.Delay(TickInterval);
+            }
+        }
+
+        /// <summary>
+        /// One tick: prunes, then sends the oldest pair that is due (not recorded, its newer message at or below the next
+        /// block, its time come), from this node's validator account. One at a time: peers take only a sender's next nonce,
+        /// so a second evidence waits until the first is mined or dropped; this node's own stale evidence
+        /// (<see cref="MempoolEvictionUtility.DropStaleEvidence"/>) holds nothing back. Returns the transaction sent, or null.
+        /// </summary>
+        public static async Task<string?> TickAsync(DateTime nowUtc)
+        {
+            if (!Watching) return null;
+            Prune();
+            var account = Globals.ValidatorAddress;
+            var pairs = Pairs();
+            if (string.IsNullOrEmpty(account) || pairs == null) return null;
+            if (TransactionData.GetPool() is { } pool && MempoolEvictionUtility.DropStaleEvidence(pool, pool.Find(x => x.FromAddress == account).ToList()).Count > 0)
+                return null;
+            // The store gives a time back in local time: compared in UTC.
+            var next = Tip + 1;
+            // A pair against this node's own key (kept before its key was this one) is never sent.
+            var due = HeldPairs().FirstOrDefault(p => !p.Recorded && !OwnKeyAlarm.IsOwn(p.Signer) && p.DueFromHeight <= next && (p.NextSubmitUtc is not { } at || nowUtc >= at.ToUniversalTime()));
+            return due == null ? null : await SubmitAsync(pairs, due, account, nowUtc);
+        }
+
+        private static async Task<string?> SubmitAsync(ILiteCollection<WatchedPair> pairs, WatchedPair pair, string account, DateTime nowUtc)
+        {
+            pair.LastSubmittedUtc = nowUtc;
+            pair.NextSubmitUtc = nowUtc + ResubmitInterval + TimeSpan.FromSeconds(Random.Shared.NextDouble() * ResubmitInterval.TotalSeconds / 4);
+            var wallet = AccountData.GetSingleAccount(account);
+            var key = wallet?.GetPrivKey;
+            if (wallet == null || key == null)
+            {
+                pair.LastRefusal = $"No key for {account} in this node's wallet.";
+                pairs.Update(pair);
+                return null;
+            }
+            var evidence = ConsensusData.ParseObjectNoDates(pair.Evidence, Tip + 1);
+            var tx = SlashingEvidence.BuildTransaction(account, SlashingEvidence.InCanonicalOrder(evidence));
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, key, wallet.PublicKey);
+            using var verdict = EvidenceAdmission.Watch();
+            var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            if (!ok)
+            {
+                if (verdict.RefusedForGood)
+                {
+                    pairs.Delete(pair.Key);
+                    ErrorLogUtility.LogError($"Evidence {pair.Key} is refused for good and dropped: {why}", "EvidenceWatcher.SubmitAsync()");
+                    return null;
+                }
+                pair.LastRefusal = why;
+                pairs.Update(pair);
+                return null;
+            }
+            if (await TransactionData.SubmitOwnTransaction(tx, account, tx.Fee + tx.Amount) is { } notSent)
+            {
+                pair.LastRefusal = notSent;
+                pairs.Update(pair);
+                return null;
+            }
+            pair.Submissions++;
+            pair.LastTransactionHash = tx.Hash;
+            pair.LastRefusal = "";
+            pairs.Update(pair);
+            Interlocked.Increment(ref _submissions);
+            LogUtility.Log($"Evidence {pair.Key} sent as {tx.Hash} (send {pair.Submissions}).", "EvidenceWatcher.SubmitAsync()");
+            return tx.Hash;
+        }
+
+        /// <summary>The watcher's counters, for the consensus state route.</summary>
+        public static object Snapshot() => new
+        {
+            Watching,
+            PairsHeld = Pairs()?.Count() ?? 0,
+            PairsRecorded = Pairs()?.Count(p => p.Recorded) ?? 0,
+            TextsHeld = Texts()?.Count() ?? 0,
+            FinalityVotesHeld = FinalityVotes()?.Count() ?? 0,
+            PairsFound = Interlocked.Read(ref _pairsFound),
+            Submissions = Interlocked.Read(ref _submissions),
+            SameHashAlarms,
+            ResubmitSeconds = (long)ResubmitInterval.TotalSeconds,
+        };
+
+        /// <summary>Test seam: forgets what the watcher holds in memory (the disk store goes with its database).</summary>
+        internal static void ForgetForTests()
+        {
+            lock (AlarmsRaised) AlarmsRaised.Clear();
+            Interlocked.Exchange(ref _sameHashAlarms, 0);
+            Interlocked.Exchange(ref _pairsFound, 0);
+            Interlocked.Exchange(ref _submissions, 0);
+            Interlocked.Exchange(ref _finalityVotesNotKept, 0);
+            // As a restart: the finality store's row count is read from disk again when it is next opened.
+            _finalityIndexedIn = null;
+            Interlocked.Exchange(ref _finalityVotesHeld, 0);
+        }
+
+        /// <summary>Test seam: how many first election texts are kept on disk.</summary>
+        internal static int ElectionTextsHeldForTests() { lock (ElectionLock) return Elections()?.Count() ?? 0; }
+    }
+}

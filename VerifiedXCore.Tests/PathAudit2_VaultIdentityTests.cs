@@ -44,6 +44,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorRule = Globals.PathAuditRulesHeight;
         private readonly long _priorRecord = Globals.BitcoinAttestationRecordHeight;
         private readonly long _priorBurnRule = Globals.VaultBurnRuleHeight;
+        private readonly long _priorUidBound = Globals.VaultUidBoundHeight;
         private readonly (long Height, long Prior, long At) _priorRuleTimes = (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime);
         private readonly (PrivateKey Key, string Pub, string Address) _owner = NewKey();
         private readonly List<(PrivateKey Key, string Pub, string Address)> _validators = Enumerable.Range(0, 10).Select(_ => NewKey()).ToList();
@@ -92,6 +93,7 @@ namespace VerifiedXCore.Tests
             Globals.PathAuditRulesHeight = _priorRule;
             Globals.BitcoinAttestationRecordHeight = _priorRecord;
             Globals.VaultBurnRuleHeight = _priorBurnRule;
+            Globals.VaultUidBoundHeight = _priorUidBound;
             (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime) = _priorRuleTimes;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -142,12 +144,12 @@ namespace VerifiedXCore.Tests
             return BodyOf(source.Insert(brace + 1, "\r\n   var later = dateProc(\"638000000000000000\")"));
         }
 
-        private Transaction Create(string uid, string body)
+        private Transaction Create(string uid, string body, TransactionType type = TransactionType.VBTC_V2_CONTRACT_CREATE)
         {
             var tx = new Transaction
             {
                 Timestamp = TimeUtil.GetTime(), FromAddress = _owner.Address, ToAddress = _owner.Address, Amount = 0.0M, Fee = 0, Nonce = 0,
-                TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE,
+                TransactionType = type,
                 Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
             };
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
@@ -388,6 +390,51 @@ namespace VerifiedXCore.Tests
             var fromAfter = UidMade(30 * 60);
             (ok, why) = await Verify(Create(fromAfter, Body(fromAfter, VaultFeature(fromAfter))), Rule);
             Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// From Globals.VaultUidBoundHeight block validation refuses a vault created under a UID that was not made from the
+        /// creating address (FrostDkgAttestation.NewContractUid(owner)), so a UID seen in another owner's key ceremony
+        /// cannot be taken first. The creator's own UID is accepted, and below the height nothing changes.
+        /// </summary>
+        [Fact]
+        public async Task AVaultUnderAUidMadeForAnotherAddress_IsRefusedByBlockValidation_FromTheHeight()
+        {
+            Globals.VaultBurnRuleHeight = DkgRule;   // as released: long before this rule, on every network
+            Globals.VaultUidBoundHeight = Rule;
+            var someoneElses = FrostDkgAttestation.NewContractUid(_validators[0].Address);
+            var (ok, why) = await Verify(Create(someoneElses, Body(someoneElses, VaultFeature(someoneElses))), Rule);
+            Assert.False(ok);
+            Assert.Contains("made for another address", why);                // refused for every kind of creation
+            (ok, why) = await Verify(Create(someoneElses, Body(someoneElses, VaultFeature(someoneElses))), Rule - 1);
+            Assert.True(ok, "below the height: " + why);
+
+            var own = FrostDkgAttestation.NewContractUid(_owner.Address);
+            (ok, why) = await Verify(Create(own, Body(own, VaultFeature(own))), Rule);
+            Assert.True(ok, why);
+        }
+
+        /// <summary>
+        /// From Globals.VaultUidBoundHeight no contract of any kind is created under a vault UID made for another address: a
+        /// plain NFT minted first under a UID seen in an owner's key ceremony would make the owner's vault creation fail.
+        /// </summary>
+        [Fact]
+        public async Task NoContractOfAnyKind_IsCreatedUnderAVaultUidMadeForAnotherAddress_FromTheHeight()
+        {
+            Globals.VaultUidBoundHeight = Rule;
+            var someoneElses = FrostDkgAttestation.NewContractUid(_validators[0].Address);
+            var nft = Create(someoneElses, Body(someoneElses), TransactionType.NFT_MINT);
+            var (ok, why) = await Verify(nft, Rule);
+            Assert.False(ok);
+            Assert.Contains("made for another address", why);
+            (_, why) = await Verify(nft, Rule - 1);
+            Assert.DoesNotContain("made for another address", why ?? "");
+
+            // An ordinary contract's UID (a GUID) is no vault UID, and an address may use a vault UID made for itself.
+            var guid = FrostDkgAttestation.NewContractUid();
+            Assert.Null(LedgerIntegrityRules.CreatedUidIsNotAnothersVault(Create(guid, Body(guid), TransactionType.NFT_MINT), Rule));
+            var own = FrostDkgAttestation.NewContractUid(_owner.Address);
+            Assert.Null(LedgerIntegrityRules.CreatedUidIsNotAnothersVault(Create(own, Body(own), TransactionType.NFT_MINT), Rule));
         }
 
         /// <summary>

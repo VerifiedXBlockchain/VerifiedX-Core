@@ -1,0 +1,257 @@
+using System;
+using System.Linq;
+using System.Net;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.SignalR;
+using Moq;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.P2P;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A validator exit is free. The mempool holds one exit per validator, takes none larger than an honest one needs,
+    /// and a fee-paying transaction displaces free exits, whatever their rating, when the pool is full. An exit and a
+    /// registration or heartbeat of the same validator do not hold each other out, and an exit that can no longer be
+    /// mined does not hold out the one that can. Driven through a peer's SendTxToMempool, as a relayed transaction
+    /// arrives, and through the node's own SendValidatorExit.
+    /// </summary>
+    public partial class ValidatorBondTests
+    {
+        private static int _exitPeer;
+
+        private static Task RelayFromAPeer(Transaction tx)
+        {
+            var context = new Mock<HubCallerContext>();
+            var features = new FeatureCollection();
+            var connection = new Mock<IHttpConnectionFeature>();
+            var n = ++_exitPeer;
+            connection.Setup(x => x.RemoteIpAddress).Returns(IPAddress.Parse($"172.29.{n / 250}.{n % 250 + 1}"));
+            features.Set(connection.Object);
+            context.Setup(x => x.Features).Returns(features);
+            context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
+            return new P2PServer { Context = context.Object }.SendTxToMempool(tx);
+        }
+
+        /// <summary>An exit as ValidatorService.SendValidatorExit builds it; <paramref name="pad"/> adds a field no rule reads.</summary>
+        private static Transaction ExitToRelay(V v, string? pad = null, long secondsAgo = 0)
+        {
+            var data = JObject.FromObject(new
+            {
+                ValidatorAddress = v.Address,
+                ExitBlockHeight = Globals.LastBlock.Height,
+                Signature = SignatureService.CreateSignature(v.Address, v.Key, v.Pub),
+            });
+            if (pad != null) data["Pad"] = pad;
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime() - secondsAgo,
+                FromAddress = v.Address,
+                ToAddress = v.Address.ToAddressNormalize(),
+                Amount = 0M.ToNormalizeDecimal(),
+                Fee = 0M.ToNormalizeDecimal(),
+                Nonce = StateData.GetSpecificAccountStateTrei(v.Address)!.Nonce,
+                TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT,
+                Data = data.ToString(Formatting.None),
+            };
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, v.Key, v.Pub);
+            return tx;
+        }
+
+        private static Transaction[] PooledExitsOf(V v) => TransactionData.GetPool().FindAll()
+            .Where(x => x.FromAddress == v.Address && x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT).ToArray();
+
+        private static bool IsPooled(Transaction tx) => TransactionData.GetPool().FindOne(x => x.Hash == tx.Hash) != null;
+
+        [Fact]
+        public async Task ManyExitVariantsFromOneValidator_LeaveOneInThePool()
+        {
+            await StartTheRule();
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var v = _old[0];
+            var variants = Enumerable.Range(0, 12).Select(i => ExitToRelay(v, pad: $"{i}", secondsAgo: i)).ToList();
+            foreach (var exit in variants)
+            {
+                var (ok, why) = await TransactionValidatorService.VerifyTX(exit);
+                Assert.True(ok, why); // each is a valid exit on its own
+                await RelayFromAPeer(exit);
+            }
+
+            var held = Assert.Single(PooledExitsOf(v));
+            Assert.Equal(variants[0].Hash, held.Hash); // the first to arrive is kept
+
+            // The one that waits, delivered again, is still there and still alone.
+            await RelayFromAPeer(variants[0]);
+            Assert.Single(PooledExitsOf(v));
+
+            // Another validator's exit is still taken.
+            var other = ExitToRelay(_old[1]);
+            await RelayFromAPeer(other);
+            Assert.True(IsPooled(other));
+        }
+
+        [Fact]
+        public async Task AnExitPaddedPastTheCap_IsRefused_AnHonestOneIsTaken()
+        {
+            await StartTheRule();
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var v = _old[0];
+            // Valid by every block rule: the cap is the mempool's, not a block's.
+            var padded = ExitToRelay(v, pad: new string('1', 29_000));
+            var (ok, why) = await TransactionValidatorService.VerifyTX(padded);
+            Assert.True(ok, why);
+            Assert.True(MempoolEvictionUtility.CalculateTransactionSize(padded) > MempoolEvictionUtility.MaxValidatorLifecycleBytes);
+            await RelayFromAPeer(padded);
+            Assert.False(IsPooled(padded));
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(padded, TransactionData.GetPool(), out var refusal));
+            Assert.Contains("at most", refusal);
+
+            var honest = ExitToRelay(v);
+            var (honestOk, honestWhy) = await TransactionValidatorService.VerifyTX(honest);
+            Assert.True(honestOk, honestWhy);
+            Assert.InRange(MempoolEvictionUtility.CalculateTransactionSize(honest), 1, MempoolEvictionUtility.MaxValidatorLifecycleBytes / 2);
+            await RelayFromAPeer(honest);
+            Assert.True(IsPooled(honest));
+        }
+
+        [Fact]
+        public async Task AnExitAndAHeartbeatOfOneValidator_DoNotHoldEachOtherOut()
+        {
+            await StartTheRule();
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var pool = TransactionData.GetPool();
+
+            // A heartbeat waits: the exit is taken beside it.
+            var heartbeat = LifecycleTx(_old[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT);
+            heartbeat.TransactionRating = TransactionRating.A;
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(heartbeat, pool, out var why), why);
+            var exit = ExitToRelay(_old[0]);
+            await RelayFromAPeer(exit);
+            Assert.True(IsPooled(exit));
+
+            // An exit waits: the heartbeat is taken beside it, and a second heartbeat is refused as before.
+            var exitFirst = ExitToRelay(_old[1]);
+            await RelayFromAPeer(exitFirst);
+            Assert.True(IsPooled(exitFirst));
+            var after = LifecycleTx(_old[1], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT);
+            after.TransactionRating = TransactionRating.A;
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(after, pool, out why), why);
+            var second = LifecycleTx(_old[1], TransactionType.VBTC_V2_VALIDATOR_REGISTER);
+            second.TransactionRating = TransactionRating.A;
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(second, pool, out why));
+            Assert.Contains("registration or heartbeat waiting", why);
+        }
+
+        [Fact]
+        public async Task AWaitingExitWhoseNonceWasTaken_DoesNotHoldOutTheNextOne()
+        {
+            await StartTheRule();
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var v = _old[0];
+            var first = ExitToRelay(v);
+            await RelayFromAPeer(first);
+            Assert.True(IsPooled(first));
+
+            // Another of the validator's transactions is mined with that nonce: the waiting exit can never be mined.
+            var state = StateData.GetSpecificAccountStateTrei(v.Address)!;
+            state.Nonce += 1;
+            StateData.GetAccountStateTrei().UpdateSafe(state);
+
+            var next = ExitToRelay(v);
+            Assert.Equal(first.Nonce + 1, next.Nonce);
+            var (ok, why) = await TransactionValidatorService.VerifyTX(next);
+            Assert.True(ok, why);
+            await RelayFromAPeer(next);
+            Assert.True(IsPooled(next));
+            Assert.False(IsPooled(first)); // the stale one is gone, not left beside it
+        }
+
+        [Theory]
+        [InlineData(0.1, TransactionRating.A)]
+        [InlineData(0.05, TransactionRating.B)]
+        public async Task APoolFullOfFreeExits_TakesAFeePayingTransfer_ButNotAnotherFreeExit(double amount, TransactionRating rating)
+        {
+            await StartTheRule();
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            foreach (var v in _old.Take(3))
+                await RelayFromAPeer(ExitToRelay(v));
+            var pool = TransactionData.GetPool();
+            Assert.Equal(3, pool.Count());
+
+            // Free exits from other validators, to within 300 bytes of the pool's size cap (pooled before the per-validator
+            // rule, or each at the cap from its own bonded validator: either way they are rated A and pay nothing). Rows
+            // over a megabyte each, as HeartbeatMempoolAdmissionTests explains.
+            const int Rows = 40;
+            var remaining = Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes - 300;
+            for (var i = 0; i < Rows; i++)
+            {
+                var row = new Transaction
+                {
+                    Hash = $"free-{i}-{Guid.NewGuid():N}", FromAddress = $"xFree{i}", ToAddress = $"xFree{i}", Amount = 0M, Fee = 0M,
+                    Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT,
+                    TransactionRating = TransactionRating.A, Signature = "x", Data = "",
+                };
+                pool.InsertSafe(row); // measured with the row id the insert gives it, as the pool measures it
+                var share = remaining / (Rows - i);
+                row.Data = new string('d', (int)(share - MempoolEvictionUtility.CalculateTransactionSize(row)));
+                remaining -= MempoolEvictionUtility.CalculateTransactionSize(row);
+                Assert.True(pool.UpdateSafe(row), $"free row {i} was not written");
+            }
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            Assert.InRange(Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes, 0, 300);
+
+            // A free exit does not displace another.
+            var late = ExitToRelay(_old[3]);
+            await RelayFromAPeer(late);
+            Assert.False(IsPooled(late));
+
+            // A transfer paying its fee is taken, rated as the exits are or below them: free exits make room for it.
+            var transfer = Send(_owner, _friend, (decimal)amount);
+            Assert.Equal(rating, await TransactionRatingService.GetTransactionRating(transfer));
+            await RelayFromAPeer(transfer);
+            Assert.True(IsPooled(transfer), $"the fee-paying transfer rated {rating} was refused by a pool full of free exits");
+            Assert.True(MempoolEvictionUtility.GetMempoolStats().sizeBytes <= Globals.MaxMempoolSizeBytes);
+        }
+
+        /// <summary>The node's own second exit, while its first waits, is not pooled, not sent and not reported as sent.</summary>
+        [Fact]
+        public async Task TheNodesOwnSecondExit_WhileTheFirstWaits_IsNotSent()
+        {
+            var priorAddress = Globals.ValidatorAddress;
+            var priorSent = Globals.ValidatorExitSent;
+            try
+            {
+                await StartTheRule();
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var v = _old[5];
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = true });
+                Globals.ValidatorAddress = v.Address;
+                Globals.ValidatorExitSent = false;
+
+                var (sent, hash) = await ValidatorService.SendValidatorExit(v.Address);
+                Assert.True(sent, hash);
+                await Task.Delay(1100); // a later second: the next exit is another transaction, not the same one again
+                var (again, why) = await ValidatorService.SendValidatorExit(v.Address);
+                Assert.False(again);
+                Assert.Contains("waiting to be mined", why);
+                var held = Assert.Single(PooledExitsOf(v));
+                Assert.Equal(hash, held.Hash);
+                Assert.True(Globals.ValidatorExitSent); // the first is still on its way
+            }
+            finally
+            {
+                Globals.ValidatorAddress = priorAddress;
+                Globals.ValidatorExitSent = priorSent;
+            }
+        }
+    }
+}

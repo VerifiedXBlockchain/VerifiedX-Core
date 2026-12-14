@@ -75,6 +75,13 @@ namespace VerifiedXCore.Utilities
             // block hash must match the local block store at that height. This rejects snapshots
             // taken on a fork branch that ran deeper than the detector's rollback target.
             var slot = StateSnapshotService.PickVerifiedSlotForRestore(targetHeight);
+            // The blocks above the slot are removed and fetched again: from the finality enforce height never below the last
+            // final checkpoint (Finality.RollbackRefusal), whatever path asked for the restore.
+            if (slot != null && VerifiedXCore.Services.Finality.RollbackRefusal(slot.Height) is { } belowFinal)
+            {
+                ErrorLogUtility.LogError($"[SnapshotRestore] Refused: {belowFinal}.", "SnapshotRestoreUtility.TryRestoreAsync");
+                return false;
+            }
             if (slot == null)
             {
                 LogUtility.Log($"[SnapshotRestore] No usable, anchor-verified snapshot slot at or below height {targetHeight} — caller should fall back to ResetTreis.", "SnapshotRestoreUtility");
@@ -124,6 +131,7 @@ namespace VerifiedXCore.Utilities
                     ErrorLogUtility.LogError("[SnapshotRestore] Slot copy failed after wipe — state left dirty; caller must run ResetTreis.", "SnapshotRestoreUtility");
                     return false;
                 }
+                StateData.NoteStateAppliedThrough(slot.Height); // the slot's state; the replay below takes it on block by block
 
                 // 2) Local wallet transactions above the snapshot height are re-derived by the
                 //    replay below (fork-removed ones disappear, kept ones are re-inserted).
@@ -276,6 +284,21 @@ namespace VerifiedXCore.Utilities
                 {
                     ErrorLogUtility.LogError($"[SnapshotRestore] The restored state must be rebuilt from the chain: {otherSettings}.", "SnapshotRestoreUtility");
                     StateTreiStatusService.SetFailed($"Attestation state built under other settings: {otherSettings}.");
+                    replayedButUnverified = true;
+                    StateTreiStatusService.SetRestoreDestroyed(false); // restored and replayed; flagged for a rebuild, not wiped
+                    return false;
+                }
+
+                // A slot's slashing digest entries must be the ones its evidence rows give: a slot taken without them (an older
+                // build's) restores an empty table beside the rows, and this node would sign another digest than the chain's.
+                // Flagged for a rebuild, as above, never marked good.
+                string? digestMismatch;
+                try { digestMismatch = SlashDigest.MismatchWithEvidence(); }
+                catch (Exception ex) { digestMismatch = $"the slashing digest's table could not be checked against the evidence rows ({ex.Message})."; }
+                if (digestMismatch != null)
+                {
+                    ErrorLogUtility.LogError($"[SnapshotRestore] The restored state must be rebuilt from the chain: {digestMismatch}", "SnapshotRestoreUtility");
+                    StateTreiStatusService.SetIncompleteApply($"Snapshot restore to {targetHeight}: {digestMismatch}");
                     replayedButUnverified = true;
                     StateTreiStatusService.SetRestoreDestroyed(false); // restored and replayed; flagged for a rebuild, not wiped
                     return false;

@@ -347,11 +347,14 @@ namespace VerifiedXCore.P2P
         private static async Task Connect(Peers peer)
         {
             var url = "http://" + peer.PeerIP.Replace("::ffff:", "") + ":" + Globals.ValPort + "/consensus";
+            // Only the attempt that took the lock gives it back. It was taken inside the try, so an attempt that lost the race
+            // freed the lock of one still connecting in its finally, and the next pass of the connect loop started yet another
+            // connection to the same peer.
+            if (!ConnectLock.TryAdd(url, true))
+                return;
             HubConnection? hubConnection = null;
             try
             {
-                if (!ConnectLock.TryAdd(url, true))
-                    return;
 
                 var account = AccountData.GetLocalValidator();
                 var validators = Validators.Validator.GetAll();
@@ -695,11 +698,14 @@ namespace VerifiedXCore.P2P
         public static async Task ConnectBlockcaster(Peers peer)
         {
             var url = "http://" + peer.PeerIP.Replace("::ffff:", "") + ":" + Globals.ValPort + "/blockcaster";
+            // Only the attempt that took the lock gives it back. It was taken inside the try, so an attempt that lost the race
+            // freed the lock of one still connecting in its finally, and the next pass of the connect loop started yet another
+            // connection to the same peer.
+            if (!ConnectBlockcasterLock.TryAdd(url, true))
+                return;
             HubConnection? hubConnection = null;
             try
             {
-                if (!ConnectBlockcasterLock.TryAdd(url, true))
-                    return;
 
                 var account = AccountData.GetLocalValidator();
                 var validators = Validators.Validator.GetAll();
@@ -1363,30 +1369,38 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region Get Validator Status
+        /// <summary>False when the peer says no or cannot answer the call; throws when it does not answer in time, which the
+        /// connect counts as a failed attempt (the call had no limit, so the connect never finished).</summary>
         private static async Task<bool> GetValidatorStatus(HubConnection hubConnection)
         {
-            var result = false;
+            using var cts = new CancellationTokenSource(P2PClient.ConnectCallTimeout);
             try
             {
-                result = await hubConnection.InvokeAsync<bool>("GetValidatorStatus");
+                return await hubConnection.InvokeAsync<bool>("GetValidatorStatus", cts.Token);
             }
-            catch { }
+            catch (Exception ex) when (ex is not OperationCanceledException) { }
 
-            return result;
+            return false;
         }
 
         #endregion
 
         #region Get Node Wallet Version
+        /// <summary>
+        /// The peer's version, or null when it cannot answer the call (a binary without it). A peer that does not answer in
+        /// time throws instead: null stamps the peer, a caster's live entry included, as an old version that caster proofs
+        /// then leave out, and a peer only slow to answer is not one.
+        /// </summary>
         private static async Task<string?> GetWalletVersion(HubConnection hubConnection)
         {
+            using var cts = new CancellationTokenSource(P2PClient.ConnectCallTimeout);
             try
             {
-                var result = await hubConnection.InvokeAsync<string>("GetWalletVersion");
+                var result = await hubConnection.InvokeAsync<string>("GetWalletVersion", cts.Token);
                 if (result != null)
                     return result;
             }
-            catch { }
+            catch (Exception ex) when (ex is not OperationCanceledException) { }
 
             return null;
         }

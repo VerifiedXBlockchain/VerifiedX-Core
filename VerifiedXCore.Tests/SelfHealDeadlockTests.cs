@@ -70,7 +70,8 @@ namespace VerifiedXCore.Tests
         {
             var prev = Rec(14, 1000, "p", "Promotion", CasterDiscoveryService.MaxCasters - 1);
             var atCap = Rec(15, 1001, prev.RecordHash, "Promotion", CasterDiscoveryService.MaxCasters);
-            CasterMembershipStore.ValidateSuccessor(prev, atCap, out var reason);
+            // The records before prev are this test's (none), not whatever the node's record store holds when the test runs.
+            CasterMembershipStore.ValidateSuccessor(prev, atCap, out var reason, bySeq: _ => null);
             Assert.DoesNotContain("exceeds pool cap", reason); // fails later on signatures, never on the cap
         }
 
@@ -331,6 +332,12 @@ namespace VerifiedXCore.Tests
 
             Assert.False(CasterMembershipStore.ValidateBootstrapReset(Reset(seeds), Stale, out var reason));
             Assert.Contains("signatures", reason);                                    // the entries pass; unsigned here
+
+            // An empty entry among the signatures is refused as a record, not met as an error where the signers are read.
+            var withEmptyEntry = Reset(seeds);
+            withEmptyEntry.Signatures.Add(null!);
+            Assert.False(CasterMembershipStore.ValidateBootstrapReset(withEmptyEntry, Stale, out reason));
+            Assert.Equal("a signature entry is empty", reason);
 
             var movedIp = seeds.Select(c => new CasterInfo { Address = c.Address, PeerIP = c.PeerIP, PublicKey = c.PublicKey }).ToList();
             movedIp[0].PeerIP = "203.0.113.9";

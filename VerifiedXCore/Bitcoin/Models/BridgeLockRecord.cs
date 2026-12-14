@@ -38,6 +38,16 @@ namespace VerifiedXCore.Bitcoin.Models
         public Dictionary<string, string>? ValidatorSignatures { get; set; }
         public int RequiredSignatures { get; set; }
         public long MintNonce { get; set; }
+        /// <summary>The Base contract this node mints the lock on (set when the lock is made, or its mint first run here; empty on older records).</summary>
+        public string? MintContract { get; set; }
+        /// <summary>The Base account nonce this node's latest send of the lock's mint was given (null: never sent from here).</summary>
+        public long? MintTxNonce { get; set; }
+        /// <summary>How many times this node's recheck has taken the lock's mint up again without the holder asking.</summary>
+        public int AutoRetries { get; set; }
+        /// <summary>When the recheck next looks at the lock's mint (unix seconds); null when no look is planned.</summary>
+        public long? NextAutoRetryAtUtc { get; set; }
+        /// <summary>True once the recheck has used its last retry: the lock waits for the holder's retry, and an alarm was logged.</summary>
+        public bool AutoRetryGaveUp { get; set; }
         public string? BtcExitDestination { get; set; }
         public string? BtcExitTxHash { get; set; }
         public decimal? BtcExitAmountSent { get; set; }
@@ -109,6 +119,7 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>Called when a VBTC_V2_BRIDGE_LOCK is applied chain-wide (state trei update).</summary>
         public static bool TryMarkVfxLockConfirmed(string lockId, string vfxTxHash, long vfxBlockHeight = 0)
         {
+            lock (Writes)
             try
             {
                 var col = GetCollection();
@@ -130,11 +141,35 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
+        /// <summary>
+        /// One write of a lock at a time: every read-modify-write of the collection holds this, so no write is made from a
+        /// copy read before another write landed.
+        /// </summary>
+        private static readonly object Writes = new();
+
+        /// <summary>
+        /// Writes the whole record, except the fields that say where its mint's sends stand on Base (<see cref="MintTxNonce"/>,
+        /// <see cref="BaseTxHash"/>, <see cref="MintContract"/> and the recheck's <see cref="AutoRetries"/>,
+        /// <see cref="NextAutoRetryAtUtc"/>, <see cref="AutoRetryGaveUp"/>): for a stored lock those are kept as stored, and
+        /// copied into <paramref name="record"/>, because a caller's copy may have been read before a send. They change only
+        /// through <see cref="Change"/> and <see cref="UpdateStatus"/>, which read the stored lock under the same lock.
+        /// </summary>
         public static bool Save(BridgeLockRecord record)
         {
+            lock (Writes)
             try
             {
                 var col = GetCollection();
+                var stored = string.IsNullOrEmpty(record.LockId) ? null : col.FindOne(x => x.LockId == record.LockId);
+                if (stored != null)
+                {
+                    record.MintTxNonce = stored.MintTxNonce;
+                    record.BaseTxHash = stored.BaseTxHash;
+                    record.MintContract = stored.MintContract;
+                    record.AutoRetries = stored.AutoRetries;
+                    record.NextAutoRetryAtUtc = stored.NextAutoRetryAtUtc;
+                    record.AutoRetryGaveUp = stored.AutoRetryGaveUp;
+                }
                 col.Upsert(record);
                 return true;
             }
@@ -146,6 +181,7 @@ namespace VerifiedXCore.Bitcoin.Models
 
         public static bool UpdateStatus(string lockId, BridgeLockStatus newStatus, string? baseTxHash = null, string? errorMessage = null)
         {
+            lock (Writes)
             try
             {
                 var col = GetCollection();
@@ -166,6 +202,25 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             catch
             {
+                return false;
+            }
+        }
+
+        /// <summary>Applies <paramref name="change"/> to the stored lock and writes it back. False when the lock is not stored or the write failed.</summary>
+        public static bool Change(string lockId, Action<BridgeLockRecord> change)
+        {
+            lock (Writes)
+            try
+            {
+                var col = GetCollection();
+                var record = col.FindOne(x => x.LockId == lockId);
+                if (record == null) return false;
+                change(record);
+                return col.Update(record);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not update bridge lock {lockId}: {ex.Message}", "BridgeLockRecord.Change");
                 return false;
             }
         }
@@ -197,6 +252,7 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public static bool TryMarkRedeemingForExit(string lockId, string burnTxHash)
         {
+            lock (Writes)
             try
             {
                 var col = GetCollection();
@@ -220,6 +276,7 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         public static void FinalizeFromChainUnlockIfPending(string lockId)
         {
+            lock (Writes)
             try
             {
                 var col = GetCollection();

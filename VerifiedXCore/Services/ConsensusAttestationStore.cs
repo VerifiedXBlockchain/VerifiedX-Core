@@ -23,9 +23,15 @@ namespace VerifiedXCore.Services
         public const int MaxBlocksPerCaster = 8;
         private const int RetainHeightsBehindTip = 64;
 
+        /// <summary>
+        /// Heights kept behind the tip: 64, and never past the evidence window (<see cref="SlashingEvidence.WindowBlocks"/>),
+        /// whose texts no evidence can name. Every network's window is longer (600 blocks on devnet, 14,400 elsewhere).
+        /// </summary>
+        private static long RetainHeights => Math.Min(RetainHeightsBehindTip, SlashingEvidence.WindowBlocks);
+
         private static void PruneUnsafe(long lastCommittedHeight)
         {
-            var floor = lastCommittedHeight - RetainHeightsBehindTip;
+            var floor = lastCommittedHeight - RetainHeights;
             foreach (var key in Store.Keys.Where(k => k < floor).ToList())
                 Store.Remove(key);
         }
@@ -38,12 +44,20 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Keeps <paramref name="attestation"/>, the caster's signature over <paramref name="blockHash"/> at the height. A hash
-        /// is kept as the signed message spells it (lower case): one signature under another spelling is the same entry.
+        /// is kept as the signed message spells it (lower case): one signature under another spelling is the same entry, and
+        /// a second entry of the caster's over a hash is refused. Except: the witnesses an entry carries are not signed, so
+        /// anyone holding a caster's text could hand it in first with witnesses that prove nothing. With
+        /// <paramref name="proofCounts"/> (the release proof as the block's certificate reads it, where the block is in hand)
+        /// an entry whose proof passes replaces a kept one over the same hash whose proof does not.
         /// </summary>
-        public static bool TryAdd(long height, string casterAddress, string blockHash, CasterAttestation attestation, out string? error)
+        public static bool TryAdd(long height, string casterAddress, string blockHash, CasterAttestation attestation, out string? error,
+            Func<CasterAttestation, bool>? proofCounts = null)
         {
             error = null;
             blockHash = (blockHash ?? "").ToLowerInvariant();
+            // What the evidence watcher is shown once the lock is released (node-local; it never changes what is kept).
+            CasterAttestation? kept;
+            List<CasterAttestation>? otherBlocks = null;
             lock (Mut)
             {
                 PruneUnsafe(Globals.LastBlock.Height);
@@ -65,17 +79,44 @@ namespace VerifiedXCore.Services
                     inner[casterAddress] = mine;
                 }
 
-                if (mine.Any(x => string.Equals(x.Hash, blockHash, StringComparison.Ordinal)))
+                kept = mine.FirstOrDefault(x => string.Equals(x.Hash, blockHash, StringComparison.Ordinal)).Attestation;
+                if (kept == null)
                 {
-                    error = "Duplicate attestation for caster";
-                    return false;
+                    otherBlocks = mine.Select(x => x.Attestation).ToList();
+                    if (mine.Count >= MaxBlocksPerCaster)
+                        mine.RemoveAt(0);
+                    mine.Add((blockHash, attestation));
                 }
-
-                if (mine.Count >= MaxBlocksPerCaster)
-                    mine.RemoveAt(0);
-                mine.Add((blockHash, attestation));
+            }
+            if (kept == null)
+            {
+                EvidenceWatcher.SawAttestation(height, casterAddress, attestation, otherBlocks!);
                 return true;
             }
+            EvidenceWatcher.SawSameBlock(height, casterAddress, kept, attestation);
+
+            // The signature checks of a proof are made outside the lock; the kept entry is replaced only if it is still there.
+            error = "Duplicate attestation for caster";
+            if (proofCounts == null || ReferenceEquals(kept, attestation) || proofCounts(kept) || !proofCounts(attestation))
+                return false;
+            lock (Mut)
+            {
+                if (!Store.TryGetValue(height, out var inner) || !inner.TryGetValue(casterAddress, out var mine)) return false;
+                var at = mine.FindIndex(x => string.Equals(x.Hash, blockHash, StringComparison.Ordinal) && ReferenceEquals(x.Attestation, kept));
+                if (at < 0) return false;
+                mine[at] = (blockHash, attestation);
+            }
+            error = null;
+            return true;
+        }
+
+        /// <summary>The kept attestations of <paramref name="casterAddress"/> at the height, newest first (for the evidence watcher).</summary>
+        public static IReadOnlyList<CasterAttestation> GetForCaster(long height, string casterAddress)
+        {
+            lock (Mut)
+                return Store.TryGetValue(height, out var inner) && inner.TryGetValue(casterAddress, out var mine)
+                    ? Enumerable.Reverse(mine).Select(x => x.Attestation).ToList()
+                    : Array.Empty<CasterAttestation>();
         }
 
         /// <summary>

@@ -38,6 +38,7 @@ namespace VerifiedXCore.Tests
             MintReceiptPolls = 3;
             MintReceiptPollMs = 1;
             MintRetryDelayMs = 1;
+            AccountNoncesForTests = _ => Task.FromResult((0L, 0L));
         }
 
         public void Dispose()
@@ -45,6 +46,7 @@ namespace VerifiedXCore.Tests
             SendMintForTests = null;
             MintReceiptForTests = null;
             LockMintedOnBaseForTests = null;
+            AccountNoncesForTests = null;
             MintReceiptPolls = _priorPolls;
             MintReceiptPollMs = _priorPollMs;
             MintRetryDelayMs = _priorRetryMs;

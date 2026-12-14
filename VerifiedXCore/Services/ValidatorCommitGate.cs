@@ -153,11 +153,9 @@ namespace VerifiedXCore.Services
             {
                 try
                 {
-                    using var client = Globals.HttpClientFactory.CreateClient();
                     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    var resp = await client.GetAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{height}", cts.Token);
-                    if (!resp.IsSuccessStatusCode) return null;
-                    var body = await resp.Content.ReadAsStringAsync();
+                    // A vote is a hash and a few fields: an answer is read no further than that, within the one deadline.
+                    var body = await VerifiedXCore.Utilities.NodeHttp.GetForShortReplyAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{height}", cts.Token, TimeSpan.FromSeconds(3));
                     if (string.IsNullOrEmpty(body) || body == "0") return null;
                     var parsed = JsonConvert.DeserializeAnonymousType(body, new { Hash = "", Validator = "", Height = 0L, Committed = (bool?)null });
                     if (parsed == null || string.IsNullOrEmpty(parsed.Hash)) return null;

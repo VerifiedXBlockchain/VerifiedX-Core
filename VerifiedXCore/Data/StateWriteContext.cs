@@ -32,5 +32,33 @@ namespace VerifiedXCore.Data
                 return h != Unset ? h : Globals.LastBlock.Height + 1;
             }
         }
+
+        private static long _settlingAfter = Unset;
+
+        /// <summary>
+        /// Height a delayed reserve row's status change belongs to (Models.ReserveStatusChange): the block being applied, or,
+        /// while the rows that fell due after a block are settled, that block. Settlement runs after its block is stored and
+        /// before the snapshot cycle at that height, so the cycle takes it in.
+        /// </summary>
+        public static long StatusHeight
+        {
+            get
+            {
+                var h = Interlocked.Read(ref _settlingAfter);
+                return h != Unset ? h : StampHeight;
+            }
+        }
+
+        /// <summary>Marks the status changes made until disposal as those of the rows that fell due after block <paramref name="height"/>.</summary>
+        public static IDisposable SettlingAfter(long height)
+        {
+            Interlocked.Exchange(ref _settlingAfter, height);
+            return new SettlingScope();
+        }
+
+        private sealed class SettlingScope : IDisposable
+        {
+            public void Dispose() => Interlocked.Exchange(ref _settlingAfter, Unset);
+        }
     }
 }

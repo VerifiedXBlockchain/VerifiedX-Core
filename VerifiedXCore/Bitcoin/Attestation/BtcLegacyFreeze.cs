@@ -91,8 +91,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (IsLegacy(vault)) return Frozen(vault!);
                 }
                 // What the transaction says that cannot be read is no vault here; a fault of this node's disk while a
-                // vault is decompiled is passed on (VBTCService.DecompileFaultIsNodeLocal), not read as "not frozen".
-                catch (Exception ex) when (!VBTCService.DecompileFaultIsNodeLocal(ex)) { }
+                // vault is decompiled is passed on (VBTCService.DecompileFaultIsNodeLocal), not read as "not frozen", and so is
+                // a fault of this node's store while a lock's record is read (StateData.IsNodeLocalFault).
+                catch (Exception ex) when (!VBTCService.DecompileFaultIsNodeLocal(ex) && !VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) { }
             }
 
             if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_CANCEL)

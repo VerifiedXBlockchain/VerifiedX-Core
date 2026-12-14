@@ -83,7 +83,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // earliest copy of a report. A copy timed at the far edge of what is still accepted would be the earliest,
             // push the honest copies out, and itself be too old to mine a second later. So a copy enters a mempool only
             // while it is fresh; one already held is judged as before (it was fresh when it came).
-            if (admission && tx.Timestamp < TimeUtil.GetTime() - MaxAgeAtAdmissionSeconds && !HeldInMempool(tx))
+            if (admission && TooOldForPeers(tx, TimeUtil.GetTime()) && !HeldInMempool(tx))
                 return (false, $"A Bitcoin attestation transaction is admitted within {MaxAgeAtAdmissionSeconds} seconds of its timestamp.");
 
             switch (tx.TransactionType)
@@ -118,29 +118,62 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return (false, $"Bitcoin rewind refused: {outcome.Error}");
                     return (true, "Transaction has been verified.");
                 }
+                case TransactionType.VBTC_V2_BTC_STALLED_REPORT:
+                {
+                    if (!BtcReport.TryParse(tx.Data, out var stalled, out var parseReason) || stalled == null)
+                        return (false, parseReason ?? "The stalled Bitcoin report does not parse.");
+                    // One copy of a stalled report waits in the mempool, as one of a report does.
+                    if (admission && CopyInMempool(tx, stalled.Hash(), height))
+                        return (false, "This stalled Bitcoin report is already in the mempool.");
+                    var refusal = BtcReportOutage.Refusal(stalled, height, tx.Timestamp);
+                    if (refusal != null)
+                        return (false, $"Stalled Bitcoin report refused: {refusal}");
+                    return (true, "Transaction has been verified.");
+                }
                 case TransactionType.VBTC_V2_VAULT_REKEY:
                 {
                     if (!BtcRekey.TryParse(tx.Data, out var rekey, out var parseReason) || rekey == null)
                         return (false, parseReason ?? "The re-key does not parse.");
+                    // Refused before its ceremony proof is checked when a valid re-key of the vault is held: anyone can wrap
+                    // a pending re-key anew, and each copy's proof costs a full check.
+                    if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
+                        return (false, "A re-key of this vault is already in the mempool.");
                     var refusal = BtcVaultKeys.RekeyRefusal(rekey, tx.Timestamp, height, out _);
                     if (refusal != null)
                         return (false, $"Re-key refused: {refusal}");
-                    if (admission && RekeyInMempool(rekey.ContractUID, height, tx.Hash))
-                        return (false, "A re-key of this vault is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
                 case TransactionType.VBTC_V2_PAYMENT_BOOKED:
                 {
                     if (!BtcPaymentBooking.TryParse(tx.Data, out var booking, out var parseReason) || booking == null)
                         return (false, parseReason ?? "The payment booking does not parse.");
-                    var refusal = BtcPaymentBooking.Refusal(booking, height, out _);
+                    // A copy of a held booking is refused before its signatures are checked, as a re-key's is.
+                    if (admission && BookingInMempool(booking.PaymentId, tx.Hash))
+                        return (false, "A booking of this payment is already in the mempool.");
+                    var refusal = BtcPaymentBooking.Refusal(booking, height, out _, admission: admission);
                     if (refusal != null)
                         return (false, $"Payment booking refused: {refusal}");
                     // At admission, the smallest-position rule every block applies to the booking's debit.
                     if (admission && SameBlockDebitGuard.MinimumPositionRefusal(tx) is { } position)
                         return (false, position);
-                    if (admission && BookingInMempool(booking.PaymentId, tx.Hash))
-                        return (false, "A booking of this payment is already in the mempool.");
+                    return (true, "Transaction has been verified.");
+                }
+                case TransactionType.VBTC_V2_BURN_ATTESTATION:
+                {
+                    var attested = VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height);
+                    if (VerifiedXCore.Bitcoin.Services.BurnAttestations.Refusal(attested, height) is { } refusal)
+                        return (false, $"Burn attestation refused: {refusal}");
+                    if (admission && BurnAttestationInMempool(attested!.Claim.BurnHash, attested.Claim.BurnType, tx.Hash))
+                        return (false, "An attestation of this burn is already in the mempool.");
+                    return (true, "Transaction has been verified.");
+                }
+                case TransactionType.FINALITY_VOTES:
+                {
+                    var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, height);
+                    if (VerifiedXCore.Services.Finality.Refusal(votes, height) is { } refusal)
+                        return (false, $"Finality votes refused: {refusal}");
+                    if (admission && FinalityVotesInMempool(votes!, tx.Hash))
+                        return (false, "A vote this transaction carries is already in the mempool.");
                     return (true, "Transaction has been verified.");
                 }
                 default:
@@ -156,12 +189,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static string? FirstCopyRefusal(Transaction tx)
         {
+            // One copy of a finality vote waits in the mempool, in whichever transaction came first.
+            if (tx.TransactionType == TransactionType.FINALITY_VOTES)
+                return VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } votes && FinalityVotesInMempool(votes, tx.Hash)
+                    ? "A vote this transaction carries is already in the mempool." : null;
+            // One attestation of a burn waits in the mempool: two copies arriving together both passed the check before it.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
+                return VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } burn
+                    && BurnAttestationInMempool(burn.Claim.BurnHash, burn.Claim.BurnType, tx.Hash)
+                    ? "An attestation of this burn is already in the mempool." : null;
             if (ReportHashOf(tx) is not { } reportHash)
                 return null;
             if (CopyInMempool(tx, reportHash, (Globals.LastBlock?.Height ?? 0) + 1))
-                return tx.TransactionType == TransactionType.VBTC_V2_BTC_REPORT
-                    ? "This Bitcoin report is already in the mempool."
-                    : "This Bitcoin rewind is already in the mempool.";
+                return tx.TransactionType switch
+                {
+                    TransactionType.VBTC_V2_BTC_REPORT => "This Bitcoin report is already in the mempool.",
+                    TransactionType.VBTC_V2_BTC_STALLED_REPORT => "This stalled Bitcoin report is already in the mempool.",
+                    _ => "This Bitcoin rewind is already in the mempool.",
+                };
             return null;
         }
 
@@ -179,7 +224,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The hash of the report or rewind <paramref name="tx"/> carries; null for any other transaction.</summary>
         private static string? ReportHashOf(Transaction tx)
         {
-            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG)
+            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG
+                && tx.TransactionType != TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                 return null;
             if (!BtcReport.TryParse(tx.Data, out var report, out _) || report == null)
                 return null; // refused by its verification, which every path ran first
@@ -271,7 +317,93 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY).ToList())
                     if (held.Hash != exceptHash && BtcRekey.TryParse(held.Data, out var other, out _) && other != null
                         && string.Equals(other.ContractUID, vaultUid, StringComparison.Ordinal)
-                        && BtcVaultKeys.RekeyRefusal(other, held.Timestamp, height, out _) == null)
+                        && HeldRekeyStands(held, other, height))
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
+        /// Whether a held re-key is valid at <paramref name="height"/>, its ceremony proof checked once for each tip it is
+        /// asked at, also by copies asking at the same moment: every re-key of the vault that arrives while it is held asks.
+        /// The verdicts are dropped when the tip changes (a new block, or one taken back), as the state they were read from
+        /// does; while the tip's state is not applied in full (the tip moves before its block's state is applied) the
+        /// held re-key is judged afresh and nothing is kept.
+        /// </summary>
+        private static bool HeldRekeyStands(Transaction held, BtcRekey rekey, long height)
+        {
+            // The ceremony time reads only the transaction and the height: judged every time. The rest (the proof) is kept.
+            if (BtcVaultKeys.CeremonyTimeRefusal(rekey, held.Timestamp, height) != null) return false;
+            bool Judge() => BtcVaultKeys.Refusal(rekey, height, out _) == null;
+            var tip = Globals.LastBlock;
+            if (tip == null || VerifiedXCore.Data.StateData.StateAppliedThrough != tip.Height)
+                return Judge();
+            HeldRekeyVerdicts verdicts;
+            // Callers that arrive together after the tip moves renew the verdicts once and share them.
+            lock (HeldRekeyVerdictsLock)
+            {
+                verdicts = _heldRekeyVerdicts;
+                if (!ReferenceEquals(verdicts.Tip, tip) || verdicts.Stands.Count >= MaxHeldRekeyVerdicts)
+                {
+                    BeforeHeldRekeyVerdictsRenewedForTests?.Invoke();
+                    _heldRekeyVerdicts = verdicts = new HeldRekeyVerdicts(tip);
+                }
+            }
+            return verdicts.Stands.GetOrAdd($"{held.Hash}|{height}", _ => new Lazy<bool>(Judge, LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+        }
+
+        private sealed record HeldRekeyVerdicts(Block? Tip)
+        {
+            public System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<bool>> Stands { get; } = new(StringComparer.Ordinal);
+        }
+
+        private static HeldRekeyVerdicts _heldRekeyVerdicts = new(null);
+        private static readonly object HeldRekeyVerdictsLock = new();
+        internal static Action? BeforeHeldRekeyVerdictsRenewedForTests;
+        private const int MaxHeldRekeyVerdicts = 256;
+
+        /// <summary>Whether an attestation of this burn and kind is already waiting in this node's mempool: one is mined per burn.</summary>
+        public static bool BurnAttestationInMempool(string burnHash, string burnType, string? exceptHash = null)
+        {
+            try
+            {
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                var hash = ConsensusMessageFormatter.NormalizeHash((burnHash ?? "").Trim());
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION).ToList())
+                    if (held.Hash != exceptHash && VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(held.Data, next) is { } other
+                        && ConsensusMessageFormatter.NormalizeHash(other.Claim.BurnHash.Trim()) == hash && other.Claim.BurnType == burnType)
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>Every vote (target epoch and voter) waiting in this node's mempool.</summary>
+        public static HashSet<string> FinalityVoteKeysInMempool()
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.FINALITY_VOTES).ToList())
+                    foreach (var v in VerifiedXCore.Services.Finality.Parse(held.Data, next) ?? new List<VerifiedXCore.Services.Finality.Carried>())
+                        keys.Add($"{v.Vote.TargetEpoch}|{v.Vote.Voter}");
+            }
+            catch { }
+            return keys;
+        }
+
+        /// <summary>Whether a vote (voter and target) of <paramref name="votes"/> is already waiting in this node's mempool in another transaction.</summary>
+        public static bool FinalityVotesInMempool(List<VerifiedXCore.Services.Finality.Carried> votes, string? exceptHash = null)
+        {
+            try
+            {
+                var next = (Globals.LastBlock?.Height ?? 0) + 1;
+                var keys = votes.Select(v => $"{v.Vote.TargetEpoch}|{v.Vote.Voter}").ToHashSet(StringComparer.Ordinal);
+                foreach (var held in TransactionData.GetPool().Find(x => x.TransactionType == TransactionType.FINALITY_VOTES).ToList())
+                    if (held.Hash != exceptHash && VerifiedXCore.Services.Finality.Parse(held.Data, next) is { } other
+                        && other.Any(v => keys.Contains($"{v.Vote.TargetEpoch}|{v.Vote.Voter}")))
                         return true;
             }
             catch { }
@@ -310,6 +442,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>How old a report's transaction may be when a mempool first takes it, in seconds.</summary>
         public const int MaxAgeAtAdmissionSeconds = 120;
 
+        /// <summary>
+        /// Whether a mempool that does not hold this transaction yet refuses it for its age at <paramref name="nowUnix"/>: an
+        /// attestation transaction older than <see cref="MaxAgeAtAdmissionSeconds"/>. Admission and the mempool's re-sends
+        /// read the same rule, so a node does not send its peers what they refuse.
+        /// </summary>
+        public static bool TooOldForPeers(Transaction tx, long nowUnix) =>
+            BtcAttestTx.IsAttestationType(tx.TransactionType) && tx.Timestamp < nowUnix - MaxAgeAtAdmissionSeconds;
+
         private static bool HeldInMempool(Transaction tx)
         {
             try { return TransactionData.GetPool().Exists(x => x.Hash == tx.Hash); }
@@ -337,6 +477,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var set = BtcAttestStore.SignerSet(held.SignerEpoch);
             if (set == null) return false;
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+            members.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(set.Addresses, height)); // a slashed signer counts for nothing
             return held.Signers.Count(members.Contains) >= BtcAttestRules.RequiredSignatures(set.Addresses.Count);
         }
 
@@ -353,7 +494,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (string.Equals(other.Hash, tx.Hash, StringComparison.Ordinal)) continue;
                     var held = HeldReport(other);
-                    if (held != null && held.ReportHash == reportHash && CarriesEnoughSigners(held, height))
+                    // A stalled report carries fewer signatures than its quorum by its nature: any held copy of it counts.
+                    if (held != null && held.ReportHash == reportHash
+                        && (type == TransactionType.VBTC_V2_BTC_STALLED_REPORT || CarriesEnoughSigners(held, height)))
                         return true;
                 }
             }
@@ -380,11 +523,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly HashSet<string> BookedPayments = new(StringComparer.Ordinal);
             /// <summary>Each vault part of a withdrawal request the block mines or books ("request hash|vault").</summary>
             public readonly HashSet<string> RequestParts = new(StringComparer.Ordinal);
+            /// <summary>The burns a burn attestation of this block attests ("hash|kind").</summary>
+            public readonly HashSet<string> AttestedBurns = new(StringComparer.Ordinal);
+            /// <summary>The finality votes this block carries ("target epoch|voter").</summary>
+            public readonly HashSet<string> FinalityVotes = new(StringComparer.Ordinal);
         }
 
         public const string OneReportReason = "A block carries at most one Bitcoin report or rewind.";
         public const string OneBumpReason = "A block carries at most one fee bump for a withdrawal.";
         public const string OneRekeyReason = "A block carries at most one re-key for a vault.";
+        public const string OneBurnAttestationReason = "A block carries at most one attestation of a burn.";
+        public const string OneFinalityVoteReason = "A block carries a voter's vote for a checkpoint at most once.";
         public const string OneBookingReason = "A block books a payment at most once.";
         public const string RequestOnceReason = "A block mines or books a withdrawal request's part on a vault at most once.";
 
@@ -394,6 +543,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static (bool Ok, string Reason) TryRegister(Transaction tx, State state)
         {
+            // Each votes transaction is judged against a state without this block's other votes: a voter and target once a block.
+            if (tx.TransactionType == TransactionType.FINALITY_VOTES)
+            {
+                var votes = VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1);
+                if (votes == null) return (true, "");
+                var keys = votes.Select(v => $"{v.Vote.TargetEpoch}|{v.Vote.Voter}").ToList();
+                if (keys.Any(state.FinalityVotes.Contains)) return (false, OneFinalityVoteReason);
+                foreach (var k in keys) state.FinalityVotes.Add(k);
+                return (true, "");
+            }
+            // Each attestation is judged against a state with no row for its burn; a second would record nothing.
+            if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
+            {
+                var attested = VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1);
+                var key = attested == null ? tx.Hash : $"{ConsensusMessageFormatter.NormalizeHash(attested.Claim.BurnHash.Trim())}|{attested.Claim.BurnType}";
+                return state.AttestedBurns.Add(key ?? "") ? (true, "") : (false, OneBurnAttestationReason);
+            }
             if (tx.TransactionType == TransactionType.VBTC_V2_COIN_PIN)
             {
                 var bumped = BtcWithdrawals.FeeBumpRef(tx);
@@ -426,8 +592,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var part in parts) state.RequestParts.Add(part);
                 return (true, "");
             }
-            // A rewind takes the report's place in a block: each is judged against the state before the block.
-            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG) return (true, "");
+            // A rewind takes the report's place in a block, and so does a stalled report: each is judged against the state before the block.
+            if (tx.TransactionType != TransactionType.VBTC_V2_BTC_REPORT && tx.TransactionType != TransactionType.VBTC_V2_BTC_REORG
+                && tx.TransactionType != TransactionType.VBTC_V2_BTC_STALLED_REPORT) return (true, "");
             if (state.ReportHash != null) return (false, OneReportReason);
             state.ReportHash = tx.Hash;
             return (true, "");

@@ -48,6 +48,17 @@ namespace VerifiedXCore.Extensions
             }
         }
 
+        private static bool RecordStatus(bool updated, ReserveTransactions row)
+        {
+            if (updated) ReserveStatusChange.Record(row);
+            return updated;
+        }
+
+        private static void RecordStatuses(IEnumerable<ReserveTransactions> rows)
+        {
+            foreach (var row in rows) ReserveStatusChange.Record(row);
+        }
+
         private static IEnumerable<AccountStateTrei> Stamp(IEnumerable<AccountStateTrei> entities)
         {
             var h = StateWriteContext.StampHeight;
@@ -159,14 +170,29 @@ namespace VerifiedXCore.Extensions
         public static int InsertBulkSafe(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities, int batchSize = 5000)
             => DbExtensions.InsertBulkSafe<ReserveTransactions>(col, Stamp(entities), batchSize);
 
+        // A row's body never changes once written: an update moves its status only. The row keeps its stamp and the change
+        // is recorded apart (ReserveStatusChange), so a snapshot slot takes the new status without copying the row and its
+        // data again.
+
         public static bool UpdateSafe(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
-            => DbExtensions.UpdateSafe<ReserveTransactions>(col, Stamp(entity));
+            => RecordStatus(DbExtensions.UpdateSafe<ReserveTransactions>(col, entity), entity);
 
         public static int UpdateSafe(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities)
-            => DbExtensions.UpdateSafe<ReserveTransactions>(col, Stamp(entities));
+        {
+            var rows = entities.ToList();
+            var updated = DbExtensions.UpdateSafe<ReserveTransactions>(col, rows);
+            if (updated > 0) RecordStatuses(rows);
+            return updated;
+        }
 
+        // An upsert writes the whole row (stamped, so copied again) and records its status too, so the latest record of a
+        // row is always its status.
         public static bool UpsertSafe(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
-            => DbExtensions.UpsertSafe<ReserveTransactions>(col, Stamp(entity));
+        {
+            var written = DbExtensions.UpsertSafe<ReserveTransactions>(col, Stamp(entity));
+            ReserveStatusChange.Record(entity);
+            return written;
+        }
 
         public static Task<BsonValue> InsertSafeAsync(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
             => DbExtensions.InsertSafeAsync<ReserveTransactions>(col, Stamp(entity));
@@ -177,13 +203,22 @@ namespace VerifiedXCore.Extensions
         public static Task<int> InsertBulkSafeAsync(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities, int batchSize = 5000)
             => DbExtensions.InsertBulkSafeAsync<ReserveTransactions>(col, Stamp(entities), batchSize);
 
-        public static Task<bool> UpdateSafeAsync(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
-            => DbExtensions.UpdateSafeAsync<ReserveTransactions>(col, Stamp(entity));
+        public static async Task<bool> UpdateSafeAsync(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
+            => RecordStatus(await DbExtensions.UpdateSafeAsync<ReserveTransactions>(col, entity), entity);
 
-        public static Task<int> UpdateSafeAsync(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities)
-            => DbExtensions.UpdateSafeAsync<ReserveTransactions>(col, Stamp(entities));
+        public static async Task<int> UpdateSafeAsync(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities)
+        {
+            var rows = entities.ToList();
+            var updated = await DbExtensions.UpdateSafeAsync<ReserveTransactions>(col, rows);
+            if (updated > 0) RecordStatuses(rows);
+            return updated;
+        }
 
-        public static Task<bool> UpsertSafeAsync(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
-            => DbExtensions.UpsertSafeAsync<ReserveTransactions>(col, Stamp(entity));
+        public static async Task<bool> UpsertSafeAsync(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
+        {
+            var written = await DbExtensions.UpsertSafeAsync<ReserveTransactions>(col, Stamp(entity));
+            ReserveStatusChange.Record(entity);
+            return written;
+        }
     }
 }

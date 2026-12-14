@@ -1,0 +1,434 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Data;
+using VerifiedXCore.EllipticCurve;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Trillium;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// From Globals.StoredReadBudgetHeight every contract body read while a transaction is judged (admission, and a block
+    /// being built or verified at its own height) runs within a ContractReadBudget of its own: the stored body a rewrite's
+    /// royalty and evolving rules read, the one a sale completion reads, the one the vault checks read. A read a limit
+    /// stops refuses the transaction, also where the reader caught the throw and answered for it, and no held failure or
+    /// answer read without a budget stands in for the read. Below the height those reads run as before.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class StoredContractReadBudgetTests : IDisposable
+    {
+        private const long Gate = 8_000_000;
+        private const string Refused = "Contract code costs more to read than a contract may: ";
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly Block _priorLastBlock = Globals.LastBlock;
+        private readonly long _priorGate = Globals.StoredReadBudgetHeight;
+        private readonly long _priorReadLimits = Globals.ContractReadLimitsHeight;
+        private readonly long _priorRunLimits = Globals.ContractRunLimitsHeight;
+        private readonly (PrivateKey Key, string Pub, string Address) _minter = NewKey();
+        private readonly (PrivateKey Key, string Pub, string Address) _owner = NewKey();
+        private readonly long _now = TimeUtil.GetTime();
+
+        public StoredContractReadBudgetTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"stored_read_budget_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+            Globals.StoredReadBudgetHeight = Gate;
+            // As on every network: the limits on carried bodies are in force before stored reads are budgeted.
+            Globals.ContractReadLimitsHeight = Gate - 1_000;
+            Globals.ContractRunLimitsHeight = Gate - 1_000;
+            Globals.LastBlock = new Block { Height = Gate - 1 };
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _minter.Address, Balance = 1000M, Nonce = 0 });
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _owner.Address, Balance = 1000M, Nonce = 0 });
+        }
+
+        public void Dispose()
+        {
+            Globals.StoredReadBudgetHeight = _priorGate;
+            Globals.ContractReadLimitsHeight = _priorReadLimits;
+            Globals.ContractRunLimitsHeight = _priorRunLimits;
+            Globals.LastBlock = _priorLastBlock;
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static (PrivateKey Key, string Pub, string Address) NewKey()
+        {
+            var key = new PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            return (key, pub, AccountData.GetHumanAddress(pub));
+        }
+
+        private static string NewUid() => Guid.NewGuid().ToString("N") + ":" + TimeUtil.GetTime();
+        private static void TipBelowGate() => Globals.LastBlock = new Block { Height = Gate - 2 };
+        private static void TipAtGate() => Globals.LastBlock = new Block { Height = Gate - 1 };
+
+        // ── Bodies ──────────────────────────────────────────────────────────────────────────────────────────────
+
+        private SmartContractFeatures Royalty() => new SmartContractFeatures
+        {
+            FeatureName = FeatureName.Royalty,
+            FeatureFeatures = JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Percent, RoyaltyAmount = 0.05M, RoyaltyPayToAddress = _minter.Address }),
+        };
+
+        private string EvolvingWithRoyalty(string uid, string description) => VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures>
+        {
+            Royalty(),
+            new SmartContractFeatures
+            {
+                FeatureName = FeatureName.Evolving,
+                FeatureFeatures = JArray.FromObject(new[]
+                {
+                    new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first" },
+                    new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second" },
+                }),
+            },
+        }, description: description);
+
+        /// <summary>The node's own largest kind of contract: a royalty, 25 states that evolve at dates, 25 assets.</summary>
+        private string LargestOwnContract(string uid, string description)
+        {
+            var evolve = Enumerable.Range(1, 25).Select(i => new EvolvingFeature
+            {
+                EvolutionState = i, Name = "state" + i, Description = "state " + i + " of a long evolving collectible",
+                IsDynamic = true, EvolveDate = new DateTime(2025, 1, 1).AddDays(i),
+                Properties = new Dictionary<string, string> { ["color"] = "blue" + i, ["power"] = (i * 10).ToString() },
+                SmartContractAsset = new SmartContractAsset { Name = "asset" + i + ".png", Location = "", AssetAuthorName = "artist", FileSize = 1000 + i, Extension = ".png" },
+            }).ToList();
+            var assets = Enumerable.Range(1, 25).Select(i => new MultiAssetFeature { AssetId = new Guid(i, 0, 0, new byte[8]), AssetAuthorName = "artist", FileName = "extra" + i + ".png", Location = "Asset Folder", Extension = ".png", FileSize = 2000 + i }).ToList();
+            return VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures>
+            {
+                Royalty(),
+                new SmartContractFeatures { FeatureName = FeatureName.Evolving, FeatureFeatures = JArray.FromObject(evolve) },
+                new SmartContractFeatures { FeatureName = FeatureName.MultiAsset, FeatureFeatures = JArray.FromObject(assets) },
+            }, name: "Largest", description: description);
+        }
+
+        private static long Ticks(long unixSeconds) => DateTimeOffset.FromUnixTimeSeconds(unixSeconds).UtcDateTime.Ticks;
+
+        /// <summary>
+        /// A royalty contract whose feature list doubles itself <paramref name="doublings"/> times: one more run for each
+        /// entry, each compiling every run before it again. With <paramref name="fromDate"/> it does so only once that date
+        /// has passed (a short list until then, so it is read cheaply at its mint); without, always.
+        /// </summary>
+        private string Grown(string uid, int doublings, long? fromDate)
+        {
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, name: "Grown")).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = ", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            var end = source.IndexOf('\n', at);
+            var doubling = string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", doublings));
+            var features = "var Features = \"1\"\n" + (fromDate is long date
+                ? "if(dateProc(\"" + Ticks(date) + "\") == true)\n{\n" + doubling + "}\n"
+                : doubling);
+            return NEW29_ContractCodeTests.Body(source.Substring(0, at) + features + source.Substring(end + 1));
+        }
+
+        private string Stored(string body, string uid, string owner, bool listed = false)
+        {
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = body, MinterAddress = _minter.Address, OwnerAddress = owner,
+                IsLocked = listed, NextOwner = listed ? _owner.Address : null, PurchaseAmount = listed ? 10M : null, Nonce = 0,
+            });
+            return uid;
+        }
+
+        // ── Transactions ────────────────────────────────────────────────────────────────────────────────────────
+
+        private static Transaction Signed(Transaction tx, (PrivateKey Key, string Pub, string Address) by)
+        {
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Key, by.Pub);
+            return tx;
+        }
+
+        private Transaction Evolve(string uid, string body) => Signed(new Transaction
+        {
+            FromAddress = _minter.Address, ToAddress = _owner.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
+            Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_TX,
+            Data = JsonConvert.SerializeObject(new[] { new { Function = "Evolve()", ContractUID = uid, Data = body, MD5List = "NA", ToAddress = _owner.Address } }),
+        }, _minter);
+
+        /// <summary>A completion shaped the way the wallet shapes a royalty-less one: one inner payment to the seller.</summary>
+        private Transaction SaleComplete(string uid)
+        {
+            var inner = Signed(new Transaction
+            {
+                FromAddress = _owner.Address, ToAddress = _minter.Address, Amount = 10M, Fee = 0.00000100M, Nonce = 0,
+                Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_SALE,
+                Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid, Royalty = false, TXNum = "1/1" }),
+            }, _owner);
+            return Signed(new Transaction
+            {
+                FromAddress = _owner.Address, ToAddress = _minter.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
+                Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_SALE,
+                Data = JsonConvert.SerializeObject(new { Function = "Sale_Complete()", ContractUID = uid, Royalty = false, Transactions = new List<Transaction> { inner }, KeySign = Guid.NewGuid().ToString("N") }),
+            }, _owner);
+        }
+
+        private Transaction Burn(string uid) => Signed(new Transaction
+        {
+            FromAddress = _owner.Address, ToAddress = _owner.Address, Amount = 0M, Fee = 0.00000100M, Nonce = 0,
+            Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.NFT_BURN,
+            Data = JsonConvert.SerializeObject(new[] { new { Function = "Burn()", ContractUID = uid } }),
+        }, _owner);
+
+        private Task<(bool, string)> Admit(Transaction tx) => TransactionValidatorService.VerifyTX(tx);
+        private Task<(bool, string)> InBlock(Transaction tx, long height) =>
+            TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: height, blockTimestamp: _now);
+
+        // ── A stored body that grew after its mint ──────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task AnEvolveOnAStoredBodyWhoseFeatureListGrew_IsRefusedFromTheGate_AtAdmissionAndInABlock()
+        {
+            var uid = NewUid();
+            // Cheap to read at its mint, a long feature list once its date has passed.
+            Assert.Single(SmartContractMain.GenerateSmartContractInMemory(Grown(uid, 8, fromDate: _now + 3600)).Features);
+            var grown = Grown(uid, 8, fromDate: _now - 3600);
+            Stored(grown, uid, _owner.Address);
+            Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count); // each run alone within its limits
+            Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(grown)); // so no vault check runs it first: the royalty rule does
+
+            var evolve = Evolve(uid, EvolvingWithRoyalty(uid, "evolved"));
+
+            TipAtGate();
+            var (ok, why) = await Admit(evolve);
+            Assert.False(ok);
+            Assert.StartsWith(Refused + "Reading the code ", why);
+            var (okBlock, whyBlock) = await InBlock(evolve, Gate);
+            Assert.False(okBlock);
+            Assert.StartsWith(Refused, whyBlock);
+            var (okAbove, whyAbove) = await InBlock(evolve, Gate + 10);
+            Assert.False(okAbove);
+            Assert.StartsWith(Refused, whyAbove);
+
+            // Below the gate the whole list is read, as before, and the transaction is judged on what it says.
+            TipBelowGate();
+            var (_, whyBelow) = await Admit(evolve);
+            Assert.DoesNotContain("costs more to read", whyBelow);
+            var (_, whyBlockBelow) = await InBlock(evolve, Gate - 1);
+            Assert.DoesNotContain("costs more to read", whyBlockBelow);
+        }
+
+        [Fact]
+        public async Task ASaleOfAStoredBodyWhoseFeatureListGrew_IsRefusedFromTheGate_NotBelow()
+        {
+            var uid = NewUid();
+            Stored(Grown(uid, 8, fromDate: _now - 3600), uid, _minter.Address, listed: true);
+            var sale = SaleComplete(uid);
+
+            TipAtGate();
+            var (ok, why) = await Admit(sale);
+            Assert.False(ok);
+            Assert.StartsWith(Refused, why);
+            var (okBlock, whyBlock) = await InBlock(sale, Gate);
+            Assert.False(okBlock);
+            Assert.StartsWith(Refused, whyBlock);
+
+            TipBelowGate();
+            var (_, whyBelow) = await Admit(sale);
+            Assert.DoesNotContain("costs more to read", whyBelow);
+            var (_, whyBlockBelow) = await InBlock(sale, Gate - 1);
+            Assert.DoesNotContain("costs more to read", whyBlockBelow);
+        }
+
+        /// <summary>
+        /// The vault check reads a timeless stored body and answers "not a vault" for one it cannot read. Within the
+        /// budget a read it stops refuses the transaction every time: the check neither holds the failure as its answer
+        /// after a few tries nor takes the answer it cached when it read the body below the gate without a budget.
+        /// </summary>
+        [Fact]
+        public async Task AReadTheVaultCheckCatches_StillRefuses_EveryTime_WhateverThisNodeReadBefore()
+        {
+            var uid = NewUid();
+            var body = Grown(uid, 8, fromDate: null);
+            Assert.True(LedgerIntegrityRules.ContractCodeIsTimeless(body));
+            Stored(body, uid, _owner.Address);
+            var burn = Burn(uid);
+
+            TipBelowGate();
+            var (_, whyBelow) = await Admit(burn); // read in full, and its answer cached
+            Assert.DoesNotContain("costs more to read", whyBelow);
+            Assert.False(Bitcoin.Services.VBTCService.IsVbtcV2Contract(SmartContractStateTrei.GetSmartContractState(uid)));
+
+            TipAtGate();
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                var (ok, why) = await Admit(burn);
+                Assert.False(ok, $"attempt {attempt}");
+                Assert.StartsWith(Refused, why);
+                var (okBlock, whyBlock) = await InBlock(burn, Gate);
+                Assert.False(okBlock, $"attempt {attempt} in a block");
+                Assert.StartsWith(Refused, whyBlock);
+            }
+        }
+
+        /// <summary>
+        /// The work each call makes the evaluator lay out (here a function with two thousand branches after its return,
+        /// called a hundred times on every read of the contract's id) is counted for every run of a stored read too.
+        /// </summary>
+        [Fact]
+        public async Task CallWorkIsCountedOnEveryRunOfAStoredRead()
+        {
+            var uid = NewUid();
+            var fat = "function Fat() {\n return\n" + string.Concat(Enumerable.Range(0, 2_000).Select(i => " if 1 == " + i + " { print(\"" + i + "\") }\n")) + "}\n"
+                + "function Ten() {\n" + string.Concat(Enumerable.Repeat(" Fat()\n", 10)) + "}\n"
+                + "function Hundred() {\n" + string.Concat(Enumerable.Repeat(" Ten()\n", 10)) + "}\n";
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, _minter.Address, null, name: "Busy")).Replace("\r\n", "\n");
+            Assert.Contains("   return SmartContractUID\n", source);
+            var body = NEW29_ContractCodeTests.Body(source.Replace("   return SmartContractUID\n", "   Hundred()\n   return SmartContractUID\n") + "\n" + fat);
+            var perRun = LedgerIntegrityRules.ContractCallWork(LedgerIntegrityRules.ParseContractBody(NEW29_ContractCodeTests.Source(body)).Root).Work;
+            Assert.True(perRun < LedgerIntegrityRules.MaxContractCallWork, $"per run {perRun}"); // within one run's call limit ...
+            Assert.True(perRun * 14 > ContractReadBudget.MaxCallWork, $"per run {perRun}");    // ... over the read's in the runs a read makes
+            Assert.True(LedgerIntegrityRules.ContractCodeIsTimeless(body));
+            Assert.Equal(uid, SmartContractMain.GenerateSmartContractInMemory(body).SmartContractUID); // each run alone within the run limits
+            Stored(body, uid, _owner.Address);
+            var burn = Burn(uid);
+
+            TipAtGate();
+            var (ok, why) = await Admit(burn);
+            Assert.False(ok);
+            Assert.Equal(Refused + $"Reading the code lays out more than {ContractReadBudget.MaxCallWork} units of called code.", why);
+
+            TipBelowGate();
+            var (_, whyBelow) = await Admit(burn);
+            Assert.DoesNotContain("costs more to read", whyBelow);
+        }
+
+        /// <summary>
+        /// An evolving royalty contract that names <paramref name="dates"/> past dates (in a function it never calls) and
+        /// lists its royalty <paramref name="royalties"/> more times: in a block every run compiles the clock function
+        /// written in front of it, with a branch for each date, again.
+        /// </summary>
+        private string Dated(string uid, int royalties, int dates, string description)
+        {
+            var source = NEW29_ContractCodeTests.Source(EvolvingWithRoyalty(uid, description)).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = \"", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            var end = source.IndexOf('\n', at);
+            var listed = source.Substring(at + "let Features = \"".Length, end - at - "let Features = \"".Length - 1);
+            source = source.Substring(0, at) + "let Features = \"" + string.Concat(Enumerable.Repeat("1:", royalties)) + listed + "\"\n" + source.Substring(end + 1);
+            var clock = "function Clock() : bool {\n var r = false\n"
+                + string.Concat(Enumerable.Range(0, dates).Select(i => " r = dateProc(\"" + Ticks(_now - 86_400 - i * 60) + "\")\n")) + " return r\n}\n";
+            return NEW29_ContractCodeTests.Body(source + "\n" + clock);
+        }
+
+        /// <summary>
+        /// Admission reads a stored body that reads the clock as the next block will compile it, with the clock function
+        /// in front of it: a contract near the compile limit gets the same verdict at admission and in a block. (Read
+        /// without the clock function, as admission used to count it, both contracts compile within the limit.)
+        /// </summary>
+        [Theory]
+        [InlineData(35, true)]
+        [InlineData(40, false)]
+        public async Task AStoredBodyThatReadsTheClock_GetsTheSameVerdictAtAdmissionAndInABlock(int dates, bool fits)
+        {
+            var uid = NewUid();
+            var stored = Dated(uid, 160, dates, "first");
+            Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(stored));
+            using (var raw = ContractReadBudget.Begin())
+            {
+                SmartContractMain.GenerateSmartContractInMemory(stored);
+                Assert.True(raw.Spent.CompileWork < ContractReadBudget.MaxCompileWork, $"compiled {raw.Spent.CompileWork}");
+            }
+            Stored(stored, uid, _owner.Address);
+            // The evolution carries a light body (the same royalty, still evolving): only the stored read is near the limit.
+            var evolve = Evolve(uid, EvolvingWithRoyalty(uid, "second"));
+
+            TipAtGate();
+            var (ok, why) = await Admit(evolve);
+            var (okBlock, whyBlock) = await InBlock(evolve, Gate);
+            Assert.Equal(fits, ok);
+            Assert.Equal(fits, okBlock);
+            if (!fits)
+            {
+                Assert.Equal(why, whyBlock);
+                Assert.EndsWith($"compiles more than {ContractReadBudget.MaxCompileWork} units.", why);
+            }
+        }
+
+        // ── Honest contracts ────────────────────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task AnHonestEvolveOfAnEvolvingRoyaltyContract_IsAcceptedFromTheGate()
+        {
+            var uid = NewUid();
+            Stored(EvolvingWithRoyalty(uid, "first"), uid, _owner.Address);
+            var evolve = Evolve(uid, EvolvingWithRoyalty(uid, "second"));
+
+            TipAtGate();
+            var (ok, why) = await Admit(evolve);
+            Assert.True(ok, why);
+            var (okBlock, whyBlock) = await InBlock(evolve, Gate);
+            Assert.True(okBlock, whyBlock);
+        }
+
+        [Fact]
+        public async Task AnEvolveOfTheNodesLargestKindOfContract_IsReadWithinTheBudget()
+        {
+            var uid = NewUid();
+            Stored(LargestOwnContract(uid, new string('d', 500)), uid, _owner.Address);
+            var evolve = Evolve(uid, LargestOwnContract(uid, new string('e', 500)));
+
+            TipAtGate();
+            var (ok, why) = await Admit(evolve);
+            Assert.True(ok, why);
+            var (okBlock, whyBlock) = await InBlock(evolve, Gate);
+            Assert.True(okBlock, whyBlock);
+        }
+
+        [Fact]
+        public async Task AnHonestSale_IsAcceptedFromTheGate()
+        {
+            var uid = Stored(VbtcTestContracts.PlainNftContractData, NewUid(), _minter.Address, listed: true);
+            var sale = SaleComplete(uid);
+
+            TipAtGate();
+            var (ok, why) = await Admit(sale);
+            Assert.True(ok, why);
+            var (okBlock, whyBlock) = await InBlock(sale, Gate);
+            Assert.True(okBlock, whyBlock);
+        }
+
+        [Fact]
+        public void OutsideAJudgment_ReadsRunAsBefore_WithNoBudgetOfTheirOwn()
+        {
+            Assert.False(ContractReadScope.IsOpen);
+            var grown = Grown(NewUid(), 8, fromDate: null);
+            Assert.Equal(256, SmartContractMain.GenerateSmartContractInMemory(grown).Features.Count);
+            var plain = VbtcTestContracts.PlainNftContractData;
+            using (var scope = ContractReadScope.Begin(Gate))
+            {
+                Assert.NotNull(SmartContractMain.GenerateSmartContractInMemory(plain)); // a light read fits its budget
+                Assert.Null(scope.Stopped);
+                Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown));
+                Assert.StartsWith("Reading the code ", scope.Stopped);
+                // The transaction is refused now: no later read of its judgment runs, light or not.
+                Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(plain));
+            }
+            using (ContractReadScope.Begin(Gate))
+            {
+                // A budget already counting the read (the carried-body rules') is the one it counts against.
+                using var outer = ContractReadBudget.Begin();
+                Assert.Throws<ContractReadLimitException>(() => SmartContractMain.GenerateSmartContractInMemory(grown));
+            }
+            Assert.False(ContractReadScope.IsOpen);
+        }
+    }
+}

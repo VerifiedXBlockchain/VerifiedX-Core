@@ -537,7 +537,7 @@ namespace VerifiedXCore.Nodes
                     _ = ReceiveForkCorrection(data, ipAddress);
                     break;
                 case "7777":
-                    _ = TxMessage(data);
+                    _ = TxMessage(data, ipAddress);
                     break;
                 case "9999":
                     _ = FailedToConnect(data);
@@ -632,11 +632,13 @@ namespace VerifiedXCore.Nodes
         //7
         public static async Task ReceiveConfirmedBlock(string data, string? senderIp = null)
         {
-            if (string.IsNullOrEmpty(data)) return;
+            // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
+            if (string.IsNullOrEmpty(data) || PeerReplyLimits.BlockTextRefusal(data) != null) return;
 
-            var nextBlock = JsonConvert.DeserializeObject<Block>(data);
+            var nextBlock = JsonConvert.DeserializeObject<Block>(data, JsonSecurityHelper.PeerObjectSettings);
 
             if (nextBlock == null) return;
+            BlockStaging.TrimCertificate(nextBlock);   // only entries that could count, as a staged or fetched block keeps
 
             var lastBlockHeight = Globals.LastBlock.Height;
             if (lastBlockHeight < nextBlock.Height)
@@ -704,7 +706,7 @@ namespace VerifiedXCore.Nodes
         }
 
         //7777
-        private static async Task TxMessage(string data)
+        private static async Task TxMessage(string data, string? ipAddress = null)
         {
             // A peer's transaction: only validators check vBTC owner deposits against Electrum.
             using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);
@@ -728,7 +730,10 @@ namespace VerifiedXCore.Nodes
                         if (txFound == null)
                         {
                             var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
+                            // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
+                            using var evidenceVerdict = EvidenceAdmission.Watch();
                             var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
+                            if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "ValidatorNode.TxMessage()");
                             if (txResult.Item1 == true)
                             {
                                 var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
@@ -802,7 +807,10 @@ namespace VerifiedXCore.Nodes
                     else
                     {
                         var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
+                        // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
+                        using var evidenceVerdict = EvidenceAdmission.Watch();
                         var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
+                        if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "ValidatorNode.TxMessage()");
                         if (txResult.Item1 == true)
                         {
                             var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);

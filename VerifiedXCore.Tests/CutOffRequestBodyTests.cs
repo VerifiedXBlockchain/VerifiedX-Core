@@ -176,6 +176,8 @@ namespace VerifiedXCore.Tests
                 host.Dispose();
                 Globals.BannedIPs = priorBanned;
                 Globals.ValidatorAddress = priorValidator;
+                // The start set the signing record's process-wide state (restart floor, missing-record wait, writer lock).
+                SigningRecord.ResetForTests();
                 try { VerifiedXCore.Data.DbContext.CloseDB(); } catch { }
                 Globals.CustomPath = priorPath;
                 try { System.IO.Directory.Delete(tempRoot, recursive: true); } catch { }
@@ -221,6 +223,8 @@ namespace VerifiedXCore.Tests
                 host.Dispose();
                 Globals.BannedIPs = priorBanned;
                 Globals.ValidatorAddress = priorValidator;
+                // The start set the signing record's process-wide state (restart floor, missing-record wait, writer lock).
+                SigningRecord.ResetForTests();
                 try { VerifiedXCore.Data.DbContext.CloseDB(); } catch { }
                 Globals.CustomPath = priorPath;
                 try { System.IO.Directory.Delete(tempRoot, recursive: true); } catch { }

@@ -21,6 +21,9 @@ namespace VerifiedXCore.Tests
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly System.Net.Http.IHttpClientFactory? _priorFactory = Globals.HttpClientFactory;
+        // Downloads here are judged on what they are, not on room: the asset folder and the disk are the machine's own.
+        private readonly long _priorMaxStored = BeaconClient.MaxStoredAssetBytes;
+        private readonly long _priorMinFree = BeaconClient.MinFreeDiskBytes;
 
         public NftAssetDownloadTargetTests()
         {
@@ -32,12 +35,16 @@ namespace VerifiedXCore.Tests
             NodeHttp.AddNodeHttpClients(services);
             Globals.HttpClientFactory = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services)
                 .GetService(typeof(System.Net.Http.IHttpClientFactory)) as System.Net.Http.IHttpClientFactory;
+            BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;
+            BeaconClient.MinFreeDiskBytes = 0;
         }
 
         public void Dispose()
         {
             Globals.CustomPath = _priorCustomPath;
             Globals.HttpClientFactory = _priorFactory;
+            BeaconClient.MaxStoredAssetBytes = _priorMaxStored;
+            BeaconClient.MinFreeDiskBytes = _priorMinFree;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 

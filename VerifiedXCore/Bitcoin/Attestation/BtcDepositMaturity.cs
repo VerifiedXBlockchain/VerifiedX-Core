@@ -25,9 +25,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The depth a block's credits need, by what the block credited to vaults in all: the usual depth up to 10 BTC, then
         /// 12 blocks up to 100 BTC, 36 up to 1,000 BTC and 144 above. Ordinary deposits never wait longer than they do today.
         /// </summary>
+        /// <summary>What a block may credit and still need only the usual depth: an ordinary deposit's reorg risk.</summary>
+        public const long UsualTierSats = 10 * SatsPerBtc;
+
         public static int ForCredit(long sats) =>
             Math.Max(BtcAttestRules.Depth,
-                sats <= 10 * SatsPerBtc ? BtcAttestRules.Depth
+                sats <= UsualTierSats ? BtcAttestRules.Depth
                 : sats <= 100 * SatsPerBtc ? 12
                 : sats <= 1_000 * SatsPerBtc ? 36
                 : MostRequired);
@@ -35,6 +38,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The depth <paramref name="coin"/> needs before its owner can spend it, by its own kind and its block's credits.</summary>
         public static int RequiredDepth(VaultCoinRow coin, LiteDatabase? db = null, Dictionary<long, long>? credits = null)
         {
+            if (coin.RequiredDepthAtCredit > 0) return coin.RequiredDepthAtCredit;
             if (coin.IsCoinbase) return Math.Max(BtcAttestRules.Depth, BtcAttestRules.CoinbaseMaturity);
             if (coin.VaultMade) return BtcAttestRules.Depth;
             long credit;
@@ -43,9 +47,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return ForCredit(credit);
         }
 
+        /// <summary>
+        /// The depth a deposit credited in the Bitcoin block at <paramref name="height"/> needs, fixed when it is credited (from
+        /// <see cref="Globals.DepthAtCreditHeight"/>). An ordinary block (no more than the usual tier, 10 BTC) needs the usual
+        /// depth, whatever came before it. A larger one is counted with the larger blocks of the <see cref="MostRequired"/>
+        /// before it, as one reorganisation would undo them together: for each such earlier block, the depth their sum asks
+        /// less the blocks between, so a deposit split over several blocks is spendable no sooner than made in one, and no
+        /// coin waits past the deepest of them. Ordinary deposits are never held up by others' earlier blocks.
+        /// </summary>
+        public static int DepthAtCredit(long height, Func<long, long> creditOf)
+        {
+            var own = creditOf(height);
+            var depth = ForCredit(own);
+            if (depth <= BtcAttestRules.Depth) return depth;
+            var sum = own;
+            for (var b = height - 1; b > height - MostRequired && b >= 0; b--)
+            {
+                var credit = creditOf(b);
+                if (ForCredit(credit) <= BtcAttestRules.Depth) continue;
+                sum += credit;
+                depth = Math.Max(depth, ForCredit(sum) - (int)(height - b));
+            }
+            return depth;
+        }
+
         /// <summary>What the Bitcoin block at <paramref name="bitcoinHeight"/> credited to every vault, its vaults' own change left out.</summary>
+        /// From <see cref="Globals.VaultFiguresHeight"/> it is one row kept in state (<see cref="VaultFigures"/>): reading
+        /// every coin a block made, for every coin of every vault whose maturity is asked, let anyone who paid many small
+        /// outputs to any vault slow every node.
         public static long BlockCreditSats(long bitcoinHeight, LiteDatabase? db = null) =>
-            Coins(db).Find(c => c.CreatedInHeight == bitcoinHeight)
+            VaultFigures.CreditSats(bitcoinHeight, db)
+            ?? Coins(db).Find(c => c.CreatedInHeight == bitcoinHeight)
                 .Where(c => !c.VaultMade && c.Status != VaultCoinStatus.Orphaned)
                 .Sum(c => c.ValueSats);
 
@@ -64,7 +96,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             public readonly LiteDatabase? Db;
             public readonly Dictionary<long, long> Credits;
-            public readonly Dictionary<long, Dictionary<(string Txid, string Vault), List<VaultCoinRow>>> SpentIn = new();
             public readonly Dictionary<string, long> Known = new(StringComparer.Ordinal);
             public Reading(LiteDatabase? db, Dictionary<long, long> credits) { Db = db; Credits = credits; }
         }
@@ -77,7 +108,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var from = coin.CreatedInHeight + RequiredDepth(coin, reading.Db, reading.Credits);
             // No coin waits past its own block plus MostRequired, so an input whose block is that far below what this coin
             // waits for already cannot add to it: the walk back through earlier change stops there.
-            if (coin.VaultMade)
+            // From VaultMadeWithinInputsHeight an output past the value its transaction's vault coins carried is a deposit, not
+            // vault-made (BtcAttestApply.VaultMadeOutputs), and it waits for those coins all the same: Bitcoin from outside
+            // added to a young coin does not shorten its wait. A deposit no vault coin went into has no such inputs.
+            if (coin.VaultMade || coin.CreditedAtVfxHeight >= Globals.VaultMadeWithinInputsHeight)
                 foreach (var input in InputsOf(coin, reading))
                     if (input.CreatedInHeight + MostRequired > from)
                         from = Math.Max(from, SpendableFrom(input, reading));
@@ -85,23 +119,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return from;
         }
 
-        /// <summary>The coins of the same vault that the transaction which made <paramref name="coin"/> spent, all spent in the coin's block.</summary>
+        /// <summary>
+        /// The coins of the same vault that the transaction which made <paramref name="coin"/> spent, all spent in the coin's
+        /// block. Read through the index on the spending transaction: only that transaction's inputs, not every coin any
+        /// vault spent in the block.
+        /// </summary>
         private static List<VaultCoinRow> InputsOf(VaultCoinRow coin, Reading reading)
         {
-            if (!reading.SpentIn.TryGetValue(coin.CreatedInHeight, out var bySpender))
-            {
-                bySpender = new Dictionary<(string Txid, string Vault), List<VaultCoinRow>>();
-                foreach (var spent in Coins(reading.Db).Find(c => c.SpentInHeight == coin.CreatedInHeight))
-                {
-                    if (spent.SpentByTxid == null) continue;
-                    var key = (spent.SpentByTxid, spent.SmartContractUID);
-                    if (!bySpender.TryGetValue(key, out var list)) bySpender[key] = list = new List<VaultCoinRow>();
-                    list.Add(spent);
-                }
-                reading.SpentIn[coin.CreatedInHeight] = bySpender;
-            }
             var txid = coin.Outpoint[..coin.Outpoint.LastIndexOf(':')];
-            return bySpender.TryGetValue((txid, coin.SmartContractUID), out var inputs) ? inputs : new List<VaultCoinRow>();
+            return Coins(reading.Db).Find(c => c.SpentByTxid == txid)
+                .Where(c => c.SpentByTxid == txid && c.SpentInHeight == coin.CreatedInHeight && c.SmartContractUID == coin.SmartContractUID)
+                .ToList();
         }
 
         /// <summary>
@@ -130,10 +158,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var now = meta.EventsThroughHeight + BtcAttestRules.Depth;
             var reading = new Reading(db, new Dictionary<long, long>());                    // each block, each coin, read once
             long young = 0;
-            foreach (var coin in Coins(db).Find(c => c.CreatedInHeight > now - MostRequired))
+            // Only this vault's recent coins are read (indexed by vault and height), not every vault's.
+            foreach (var coin in BtcAttestStore.CoinsOfVaultMadeAbove(scUID, now - MostRequired, db))
             {
-                if (!string.Equals(coin.SmartContractUID, scUID, StringComparison.Ordinal) || coin.CreditedAtVfxHeight == 0) continue;
+                if (coin.CreditedAtVfxHeight == 0) continue;
                 if (coin.Status != VaultCoinStatus.Unspent && coin.Status != VaultCoinStatus.Pinned) continue;
+                if (coin.BacksNothing) continue;                          // not in the backing to begin with
                 if (Mature(coin, meta, reading)) continue;
                 if (BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0) continue;
                 young += coin.ValueSats;

@@ -310,7 +310,7 @@ namespace VerifiedXCore.Commands
         {
             if(Globals.EncryptPassword.Length == 0)
             {
-                Console.WriteLine($"Please enter your encryption password to decrypt wallet for {Globals.PasswordClearTime} minutes.");
+                Console.WriteLine($"Please enter your encryption password to decrypt wallet {ClientCallService.PasswordKeptFor()}.");
                 var pwd = new SecureString();
                 while (true)
                 {
@@ -345,7 +345,7 @@ namespace VerifiedXCore.Commands
                             if (sigVerify)
                             {
                                 VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
-                                Console.WriteLine($"Password has been entered and will be stored for {Globals.PasswordClearTime} minutes.");
+                                Console.WriteLine($"Password has been entered and will be stored {ClientCallService.PasswordKeptFor()}.");
                                 break;
                             }
                             else
@@ -2242,6 +2242,7 @@ namespace VerifiedXCore.Commands
             table.AddRow("[blue]/clear[/]", "[green]This will clear the current console window.[/]");
             table.AddRow("[blue]/update[/]", "[green]This will download latest CLI client to VFX folder location under 'Download'.[/]");
             table.AddRow("[blue]/depart[/]", "[green]Gracefully departs the caster pool (waits for network confirmation), then exits.[/]");
+            table.AddRow("[blue]/resumeafterrestart,not-restored-or-copied[/]", "[green]Validator: after a restart, lifts the restart floor once synced. You state that this node's disk was not restored from a snapshot or backup, and that no other copy of its key or signing record exists that may have signed. A false statement can cost you your bond.[/]");
             table.AddRow("[blue]/maintenance[/]", "[green]Caster: before a planned restart, holds your committee seat for 10 minutes (instead of 5). Then stop the node normally.[/]");
             table.AddRow("[blue]/safe-update[/]", "[green]Departs gracefully, downloads + applies the latest release for this OS, then restarts.[/]");
             table.AddRow("[blue]/mempool[/]", "[green]This will print out the current state of the mempool.[/]");

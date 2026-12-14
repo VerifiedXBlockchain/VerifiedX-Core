@@ -499,7 +499,7 @@ namespace VerifiedXCore.Controllers
                             Bitcoin.Services.BitcoinKeystore.SealPlaintextAccountsIfUnlocked(); // VX-13
                             VerifiedXCore.Bitcoin.FROST.Models.FrostValidatorKeyStore.SealPlaintextSharesIfUnlocked(); // FROST key shares follow the wallet too
                             VerifiedXCore.Services.WalletEncryptionService.RewrapLegacyKeystoresIfUnlocked(); // VX-14: legacy keystore wraps -> KDF-based
-                            output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Password has been stored for {Globals.PasswordClearTime} minutes." });
+                            output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Password has been stored {ClientCallService.PasswordKeptFor()}." });
                         }
                         else
                         {
@@ -1337,6 +1337,10 @@ namespace VerifiedXCore.Controllers
 
             message = message.Replace("%2F", "/");
 
+            // A consensus text two of which are slashing evidence is signed only through the consensus path, never here.
+            if (ApiSigningGuard.Refusal(message, Globals.LastBlock.Height + 1) is { } refusal)
+                return $"ERROR - {refusal}";
+
             var account = AccountData.GetSingleAccount(address);
             if(account != null)
             {
@@ -2124,6 +2128,34 @@ namespace VerifiedXCore.Controllers
             var output = await StaticVariableUtility.GetClientInfo();
 
             return output;
+        }
+
+        /// <summary>
+        /// The operator's resume statement after a restart (SigningRecord.ResumeAfterRestart): lifts this node's restart floor
+        /// once synced. <paramref name="statement"/> must be the phrase "not-restored-or-copied", by which the operator states
+        /// that this node's disk was not restored from a snapshot or backup, and that no other copy of its key or signing
+        /// record exists that may have signed. Never lifts a missing-record silence or the operator's clear. The operator's
+        /// route on this machine only, never on the validator port peers reach.
+        /// </summary>
+        [HttpPost("ResumeAfterRestart/{statement}")]
+        [OperatorRoute]
+        public string ResumeAfterRestart(string statement)
+        {
+            var (resumed, message) = SigningRecord.ResumeAfterRestart(statement);
+            return JsonConvert.SerializeObject(new { Success = resumed, Message = message, Statement = SigningRecord.ResumeStatement });
+        }
+
+        /// <summary>
+        /// The operator acknowledges the own-key alarm (OwnKeyAlarm): a text signed by this node's key that its signing record
+        /// lacks was seen, and the node signs nothing slashable through the height it set. Acknowledging only marks the alarm
+        /// as seen; it never shortens that silence. The operator's route on this machine only, never on the validator port.
+        /// </summary>
+        [HttpPost("AcknowledgeOwnKeyAlarm")]
+        [OperatorRoute]
+        public string AcknowledgeOwnKeyAlarm()
+        {
+            var (acknowledged, message) = OwnKeyAlarm.Acknowledge();
+            return JsonConvert.SerializeObject(new { Success = acknowledged, Message = message, Alarm = OwnKeyAlarm.Snapshot() });
         }
 
         /// <summary>

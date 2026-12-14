@@ -29,8 +29,14 @@ namespace VerifiedXCore.Nodes
                         ErrorLogUtility.LogError($"Oversized or invalid block payload from {ipAddress}. Size: {data?.Length ?? 0} bytes", "NodeDataProcessor.ProcessData");
                         return;
                     }
+                    // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
+                    if (PeerReplyLimits.BlockTextRefusal(data) is { } refusal)
+                    {
+                        ErrorLogUtility.LogError($"Block payload from {ipAddress} is no block: {refusal}.", "NodeDataProcessor.ProcessData");
+                        return;
+                    }
 
-                    var nextBlock = JsonConvert.DeserializeObject<Block>(data);
+                    var nextBlock = JsonConvert.DeserializeObject<Block>(data, JsonSecurityHelper.PeerObjectSettings);
 
                     if(nextBlock != null)
                     {
@@ -93,6 +99,8 @@ namespace VerifiedXCore.Nodes
 
                     // A peer's transaction: only validators check vBTC owner deposits against Electrum.
                     using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);
+                    // Evidence refused for good costs its relayer (EvidenceAdmission).
+                    using var evidenceVerdict = EvidenceAdmission.Watch();
                     var transaction = JsonConvert.DeserializeObject<Transaction>(data);
                     if (transaction != null)
                     {
@@ -130,6 +138,8 @@ namespace VerifiedXCore.Nodes
                                             VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // verified but not pooled: claims nothing (round 32)
                                         }
                                     }
+                                    else
+                                        EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "NodeDataProcessor.ProcessData()");
 
                                 }
                                 else
@@ -170,6 +180,8 @@ namespace VerifiedXCore.Nodes
                                         VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(transaction.Hash); // verified but not pooled: claims nothing (round 32)
                                     }
                                 }
+                                else
+                                    EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "NodeDataProcessor.ProcessData()");
                             }
                         }
 

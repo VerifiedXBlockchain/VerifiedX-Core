@@ -27,13 +27,26 @@ namespace VerifiedXCore.Trillium
             blockHeight is long h && h < Globals.ContractRunLimitsHeight ? EvaluationLimits.None : Contract;
 
         /// <summary>
-        /// Why a run of <paramref name="body"/> as the node reads it (<see cref="SmartContractMain.GenerateSmartContractInMemory"/>)
-        /// stops at a limit; null when it does not. A body that fails to run for any other reason is not judged here.
+        /// The limits for a run that compiles <paramref name="compileWork"/>: <see cref="For(long?)"/>, and within a
+        /// <see cref="ContractReadBudget"/> no more than the read has left (counting the run against it).
         /// </summary>
-        public static string? StoppedBy(string body)
+        internal static EvaluationLimits For(long? blockHeight, ContractReadBudget? budget, long compileWork) =>
+            budget?.BeforeRun(compileWork, For(blockHeight)) ?? For(blockHeight);
+
+        /// <summary>
+        /// Why a run of <paramref name="body"/> as the node reads it (<see cref="SmartContractMain.GenerateSmartContractInMemory"/>)
+        /// stops at a limit, of a run or (within one) of the <see cref="ContractReadBudget"/>; null when it does not. A body
+        /// that fails to run for any other reason is not judged here.
+        /// </summary>
+        public static string? StoppedBy(string body) => StoppedBy(body, out _);
+
+        /// <summary><see cref="StoppedBy(string)"/>, handing back the contract as the run read it (null when it did not).</summary>
+        public static string? StoppedBy(string body, out SmartContractMain? read)
         {
-            try { SmartContractMain.GenerateSmartContractInMemory(body); }
+            read = null;
+            try { read = SmartContractMain.GenerateSmartContractInMemory(body); }
             catch (EvaluationLimitException ex) { return ex.Message; }
+            catch (ContractReadLimitException ex) { return ex.Message; }
             catch { }
             return null;
         }

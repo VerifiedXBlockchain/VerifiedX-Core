@@ -221,10 +221,15 @@ namespace VerifiedXCore.Data
         public const string RSRV_VBTC_V2_CANCELLATIONS = "rsrv_vbtc_v2_cancellations";
         public const string RSRV_SNAPSHOT_MANIFEST = "snapshot_manifest";
         public const string RSRV_STATE_TOMBSTONES = "state_tombstones";
+        public const string RSRV_RESERVE_STATUS_CHANGES = "reserve_status_changes";
+
+        /// <summary>Whether the config database (which holds the signing record) was on disk when <see cref="Initialize"/> opened it.</summary>
+        internal static bool ConfigExistedAtOpen { get; private set; }
 
         internal static void Initialize()
         {
             string path = GetPathUtility.GetDatabasePath();
+            ConfigExistedAtOpen = File.Exists(path + RSRV_DB_CONFIG);
 
             var mapper = CreateDbMapper();
 
@@ -317,6 +322,9 @@ namespace VerifiedXCore.Data
             var vaultLedger = DB_SmartContractStateTrei.GetCollection<VaultLedgerEntry>(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.CollectionName);
             vaultLedger.EnsureIndexSafe(x => x.ContractUid, false);
             vaultLedger.EnsureIndexSafe(x => x.LastModifiedHeight, false);
+            // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.
+            DB_SmartContractStateTrei.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultClaims.ClaimRow>(VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName)
+                .EnsureIndexSafe(x => x.LastModifiedHeight, false);
             // Not indexed by owner or token owner: an owner change writes the text a transaction names (TokenContractOwnerChange
             // takes any string), LiteDB refuses an index key over 1,023 bytes and the write was lost on a node with the
             // index and kept on one without it (round 33 added them, round 34 drops them where a node built them).
@@ -492,6 +500,8 @@ namespace VerifiedXCore.Data
             DB_Reserve.Rollback();
             DB_Privacy.Rollback();
             DB_BtcAttest.Rollback();
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // vault key rows written in the rolled-back writes are gone
+            VerifiedXCore.Bitcoin.Attestation.BtcReportSignatures.ForgetSignerSets(); // so is a signer set written in them
         }
 
         public static void DeleteCorruptDb()
@@ -687,6 +697,7 @@ namespace VerifiedXCore.Data
 
         public static void CloseDB()
         {
+            Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed
             DB.Dispose();
             DB_Mempool.Dispose();
             DB_Wallet.Dispose();

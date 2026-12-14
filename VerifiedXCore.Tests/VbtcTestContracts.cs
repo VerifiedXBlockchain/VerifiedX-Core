@@ -77,7 +77,7 @@ namespace VerifiedXCore.Tests
             }, name: "vBTC");
 
         /// <summary>A fungible-token deploy body (Token feature) with the given embedded identity and supply.</summary>
-        public static string TokenContractData(string embeddedUid, string embeddedMinter, long supply, int decimals = 2, string tokenName = "Fixture Token")
+        public static string TokenContractData(string embeddedUid, string embeddedMinter, long supply, int decimals = 2, string tokenName = "Fixture Token", string? tokenImageBase = null, string? tokenImageUrl = null)
             => BuildContractData(embeddedUid, embeddedMinter, new List<SmartContractFeatures>
             {
                 new SmartContractFeatures
@@ -92,6 +92,8 @@ namespace VerifiedXCore.Tests
                         TokenBurnable = false,
                         TokenVoting = false,
                         TokenMintable = false,
+                        TokenImageBase = tokenImageBase,
+                        TokenImageURL = tokenImageUrl,
                     }),
                 },
             }, name: "Fixture Token");

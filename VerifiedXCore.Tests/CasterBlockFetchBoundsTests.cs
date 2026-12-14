@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Security;
@@ -19,7 +20,8 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A caster asking another caster for a round's block waits no longer than the round's deadline for asking, and reads
     /// no more than a block can be: a caster that takes the request and never answers, or answers with far more than a
-    /// block, holds the round neither for minutes nor in memory.
+    /// block, holds the round neither for minutes nor in memory. Its answer is judged as text before a block is built
+    /// from it: one that lists more than a block does is no block, however few bytes it is.
     /// </summary>
     [Collection("DbContextSequential")]
     public class CasterBlockFetchBoundsTests : IDisposable
@@ -148,6 +150,139 @@ namespace VerifiedXCore.Tests
             var block = await CasterBlockFetch.TryFetchBlockAsync(Caster, Height, "xWinner");
 
             Assert.Equal(Height, block?.Height);
+        }
+
+        /// <summary>A block of the round's height by its winner, as a caster serves it, with <paramref name="entries"/> entries of <c>{}</c> in a list.</summary>
+        private static string Padded(string list, int entries) =>
+            "{\"Height\":" + Height + ",\"Validator\":\"xWinner\",\"Hash\":\"" + new string('c', 64) + "\",\"" + list + "\":["
+            + string.Join(",", Enumerable.Repeat("{}", entries)) + "]}";
+
+        /// <summary>
+        /// The fetch as a round makes it, or as a seed caster makes it while the chain is restarted (a mode no test can
+        /// put the node in, so that request is called as the fetch calls it).
+        /// </summary>
+        private static Task<Block?> Fetch(bool restarting) => !restarting
+            ? CasterBlockFetch.TryFetchBlockAsync(Caster, Height, "xWinner")
+            : (Task<Block?>)typeof(CasterBlockFetch).GetMethod("GetBlockLegacyAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .Invoke(null, new object[] { "http://10.0.0.7/valapi/validator/", Height, CancellationToken.None })!;
+
+        private static Answering Serving(string body)
+        {
+            var serving = new Answering(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+            NodeHttp.PeerHandlerForTests = serving;
+            return serving;
+        }
+
+        [Theory]
+        [InlineData(false, "Transactions")]
+        [InlineData(false, "MembershipRun")]
+        [InlineData(true, "Transactions")]
+        [InlineData(true, "MembershipRun")]
+        public async Task AnAnswerListingMoreThanABlockHolds_IsNoBlock_AndIsNotAskedForAgain(bool restarting, string list)
+        {
+            // Three bytes an entry: a few hundred kilobytes of answer, far within what is read of one.
+            var body = Padded(list, 100_000);
+            Assert.True(body.Length < NodeHttp.MaxBlockAnswerBytes / 10);
+            var serving = Serving(body);
+
+            var block = await Fetch(restarting);
+
+            Assert.Null(block);
+            Assert.Equal(1, serving.Requests);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ABlockOfAsManyTransactionsAsABlockCarries_IsStillTaken(bool restarting)
+        {
+            var full = new Block
+            {
+                Height = Height, Validator = "xWinner", Hash = new string('c', 64), ChainRefId = "ref",
+                Transactions = Enumerable.Range(0, Globals.MaxTransactionsPerBlock).Select(i => new Transaction
+                {
+                    Id = LiteDB.ObjectId.NewObjectId(), Hash = new string('a', 64), FromAddress = new string('x', 34), ToAddress = new string('y', 34),
+                    Amount = 1.5M, Nonce = i, Signature = new string('s', 190), Data = "{\"Function\":\"Transfer()\"}",
+                }).ToList(),
+                ConsensusCertificate = new ConsensusCertificate
+                {
+                    Attestations = Enumerable.Range(0, 5).Select(i => new CasterAttestation { CasterAddress = "xCaster" + i, Signature = new string('s', 190) }).ToList(),
+                },
+            };
+            // One transaction of the largest size a vault transaction may be, among them.
+            full.Transactions[1].Data = new string('d', Globals.MaxVbtcVaultTxSizeBytes);
+            Serving(Newtonsoft.Json.JsonConvert.SerializeObject(full));
+
+            var block = await Fetch(restarting);
+
+            Assert.Equal(Globals.MaxTransactionsPerBlock, block?.Transactions.Count);
+            Assert.Equal(5, block?.ConsensusCertificate?.Attestations.Count);
+        }
+
+        /// <summary>
+        /// A block of the round's height by its winner whose first transaction carries <paramref name="dataChars"/> of Data and
+        /// names itself with "$id", followed by <paramref name="references"/> entries that are no more than a "$ref" to it.
+        /// </summary>
+        private static string Referencing(int dataChars, int references)
+        {
+            var transaction = new Transaction { Hash = new string('a', 64), FromAddress = new string('x', 34), ToAddress = new string('y', 34), Amount = 1M, Data = new string('d', dataChars) };
+            var transactionJson = Newtonsoft.Json.JsonConvert.SerializeObject(transaction);
+            var block = Newtonsoft.Json.JsonConvert.SerializeObject(new Block { Height = Height, Validator = "xWinner", Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction> { transaction } });
+            var referencing = "[{\"$id\":\"1\"," + transactionJson.Substring(1) + "," + string.Join(",", Enumerable.Repeat("{\"$ref\":\"1\"}", references)) + "]";
+            var body = block.Replace("[" + transactionJson + "]", referencing);
+            Assert.NotEqual(block, body);
+            return body;
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnAnswerWhoseEntriesReferToAnother_IsNotBuiltIntoCopiesOfIt(bool restarting)
+        {
+            const int references = 2_000;
+            var body = Referencing(20_000, references);
+            Serving(body);
+
+            var block = await Fetch(restarting);
+
+            // Taken, as the text is within a block's bounds, but it holds no entry twice: served on, it is about as long as
+            // the answer was, not one copy of the first transaction's Data for every entry.
+            Assert.NotNull(block);
+            Assert.Equal(references + 1, block!.Transactions.Count);
+            Assert.DoesNotContain(block.Transactions.Skip(1), t => ReferenceEquals(t, block.Transactions[0]));
+            var servedOn = Newtonsoft.Json.JsonConvert.SerializeObject(block);
+            Assert.True(servedOn.Length <= body.Length + references * 512L, $"{servedOn.Length} chars served on from a {body.Length}-char answer");
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ABlockAnswer_IsTakenAsItWasServed(bool restarting)
+        {
+            var served = new Block
+            {
+                Height = Height, Validator = "xWinner", Hash = new string('c', 64), ChainRefId = "ref", PrevHash = new string('p', 64),
+                Transactions = Enumerable.Range(0, 3).Select(i => new Transaction
+                {
+                    Hash = new string('a', 64), FromAddress = new string('x', 34), ToAddress = new string('y', 34),
+                    Amount = 0.00001M, Nonce = i, Signature = new string('s', 190),
+                    // Data is text: names in it that a reader could take for its own are left as they are.
+                    Data = "{\"$id\":\"1\",\"$ref\":\"1\",\"$type\":\"System.Object\",\"Function\":\"Transfer()\"}",
+                }).ToList(),
+                ConsensusCertificate = new ConsensusCertificate
+                {
+                    Attestations = Enumerable.Range(0, 3).Select(i => new CasterAttestation { CasterAddress = "xCaster" + i, Signature = new string('s', 190) }).ToList(),
+                },
+            };
+            BlockStaging.TrimCertificate(served);
+            var json = Newtonsoft.Json.JsonConvert.SerializeObject(served);
+            Serving(json);
+
+            var block = await Fetch(restarting);
+
+            Assert.NotNull(block);
+            Assert.Equal(json, Newtonsoft.Json.JsonConvert.SerializeObject(block));
+            Assert.Equal(served.GetBlockHash(), block!.GetBlockHash());
         }
     }
 }

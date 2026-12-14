@@ -119,6 +119,8 @@ namespace VerifiedXCore.Tests
                 // V5: the pending removal's nonce (proposed on V5) and the casters a replacement would seat (none).
                 [Selector("pendingRemovalNonce()")] = Encoded("uint256", new BigInteger(removing.Count == 0 ? 0 : nonce)),
                 [Selector("getPendingCasterAdds()")] = Encoded("address[]", new List<string>()),
+                // The contract's delay (the least it allows): the veto's turns run from eta less it.
+                [Selector("upgradeDelay()")] = Encoded("uint256", new BigInteger(BaseRemovalProposal.MinDelaySeconds)),
             };
             p.On = (method, args) =>
             {

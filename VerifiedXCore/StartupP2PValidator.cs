@@ -3,6 +3,7 @@ using VerifiedXCore.Controllers;
 using VerifiedXCore.Nodes;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 
 
 namespace VerifiedXCore
@@ -41,7 +42,7 @@ namespace VerifiedXCore
             {
                 options.EnableDetailedErrors = false; // VX-23 (follow-up): no exception detail to remote peers
                 options.MaximumReceiveMessageSize = 8388608;
-            });
+            }).WithBoundedRequests();
 
             //Create hosted service for just consensus measures
             services.AddHostedService<ValidatorNode>();

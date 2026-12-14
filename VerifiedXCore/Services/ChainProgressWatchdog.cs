@@ -106,6 +106,7 @@ namespace VerifiedXCore.Services
 
                     case Level.Escalate:
                         var msg = $"[{caller}] WATCHDOG-STALL: no new block for {stalled}s (tip h={tip.Height} {Short(tip.Hash)}). " +
+                                  $"peers={Globals.Nodes.Count} validatorPeers={Globals.ValidatorNodes.Count} " +
                                   $"casters={Globals.BlockCasters.Count} isCaster={Globals.IsBlockCaster} bootstrap={Globals.IsBootstrapMode} " +
                                   $"forkState={ForkDetectionService.SyncState}/{ForkDetectionService.ForkStatusText}. Kicking heal + fork check.";
                         ErrorLogUtility.LogError(msg, "ChainProgressWatchdog");
@@ -131,5 +132,59 @@ namespace VerifiedXCore.Services
         }
 
         private static string Short(string? h) => string.IsNullOrEmpty(h) ? "" : h[..Math.Min(16, h.Length)];
+
+        /// <summary>The height the live watchdog last saw (for tests).</summary>
+        internal static long TrackedHeight => _live.LastHeight;
+
+        /// <summary>Since when a height loop has had no peer, and when it last said so.</summary>
+        public sealed class Peerless
+        {
+            public long SinceUnix;
+            public long LastLogUnix;
+        }
+
+        /// <summary>The P2P height loop's clock (Program.BlockHeightCheck).</summary>
+        public static readonly Peerless NoP2PPeers = new();
+
+        /// <summary>The validator height loop's clock (ValidatorService.BlockHeightCheck).</summary>
+        public static readonly Peerless NoValidatorPeers = new();
+
+        /// <summary>
+        /// Pure: notes that the loop has no peer at <paramref name="nowUnix"/> and returns whether a line is due: once it has
+        /// had none for <see cref="WarnAfterSeconds"/>, then every <see cref="RepeatEverySeconds"/>.
+        /// </summary>
+        public static bool NoPeersDue(Peerless p, long nowUnix)
+        {
+            if (p.SinceUnix == 0)
+                p.SinceUnix = nowUnix;
+            if (nowUnix - p.SinceUnix < WarnAfterSeconds)
+                return false;
+            if (p.LastLogUnix != 0 && nowUnix - p.LastLogUnix < RepeatEverySeconds)
+                return false;
+            p.LastLogUnix = nowUnix;
+            return true;
+        }
+
+        /// <summary>The loop has a peer again: its clock starts afresh.</summary>
+        public static void PeersSeen(Peerless p)
+        {
+            p.SinceUnix = 0;
+            p.LastLogUnix = 0;
+        }
+
+        /// <summary>
+        /// A height loop's pass with no peer: says so once it has lasted, and still runs the stall watchdog, which the loop
+        /// skipped while it waited for a peer, so a node that lost its last peer logged nothing.
+        /// </summary>
+        public static async Task NoPeersTickAsync(Peerless p, string caller, string kind)
+        {
+            var now = TimeUtil.GetTime();
+            if (NoPeersDue(p, now))
+                ErrorLogUtility.LogError(
+                    $"[{caller}] NO-PEERS: no {kind} peer for {now - p.SinceUnix}s (tip h={Globals.LastBlock?.Height}). " +
+                    "Height checks, downloads and fork checks wait for one; reconnects keep trying.",
+                    "ChainProgressWatchdog");
+            await TickAsync(caller);
+        }
     }
 }

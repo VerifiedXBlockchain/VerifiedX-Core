@@ -633,7 +633,10 @@ namespace VerifiedXCore.Controllers
                 if(scMain == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "SC Main was null" });
 
-                var result = await SmartContractWriterService.WriteSmartContract(scMain);
+                // A raw caller is not this node's owner: it names no UID and copies in only what it uploaded.
+                (string, SmartContractMain, bool) result;
+                using (NFTAssetFileUtility.RawCallerScope())
+                    result = await SmartContractWriterService.WriteSmartContract(scMain);
 
                 var txData = "";
 
@@ -684,7 +687,10 @@ namespace VerifiedXCore.Controllers
                 if (scMain == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "SC Main was null" });
 
-                var result = await SmartContractWriterService.WriteSmartContract(scMain);
+                // A raw caller is not this node's owner: it names no UID and copies in only what it uploaded.
+                (string, SmartContractMain, bool) result;
+                using (NFTAssetFileUtility.RawCallerScope())
+                    result = await SmartContractWriterService.WriteSmartContract(scMain);
 
                 var txData = "";
 
@@ -1078,6 +1084,10 @@ namespace VerifiedXCore.Controllers
                 {
                     transaction.ToAddress = transaction.ToAddress.ToAddressNormalize();
                     transaction.Amount = transaction.Amount.ToNormalizeDecimal();
+                    // A signer that writes the high form of s (some key stores do) is taken: the node keeps the low form, the
+                    // same signature, which a transaction's signature has from Globals.CanonicalReadsHeight.
+                    if (!string.IsNullOrEmpty(transaction.Signature) && !SignatureSpelling.HasLowS(transaction.Signature))
+                        transaction.Signature = SignatureSpelling.NodeForm(transaction.Signature);
 
                     var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
                     var result = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
@@ -1127,6 +1137,10 @@ namespace VerifiedXCore.Controllers
                 {
                     transaction.ToAddress = transaction.ToAddress.ToAddressNormalize();
                     transaction.Amount = transaction.Amount.ToNormalizeDecimal();
+                    // A signer that writes the high form of s (some key stores do) is taken: the node keeps the low form, the
+                    // same signature, which a transaction's signature has from Globals.CanonicalReadsHeight.
+                    if (!string.IsNullOrEmpty(transaction.Signature) && !SignatureSpelling.HasLowS(transaction.Signature))
+                        transaction.Signature = SignatureSpelling.NodeForm(transaction.Signature);
 
                     var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
                     var result = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);

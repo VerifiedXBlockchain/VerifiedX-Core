@@ -851,6 +851,7 @@ namespace VerifiedXCore.Data
                 _ = ValidatorService.UpdateActiveValidators(block);
 
                 Services.MembershipChain.AfterCommit(block); // this node's records and caster pool follow the chain
+                Services.EvidenceWatcher.SawBlock(block);    // node-local: the certificate's texts against those this node holds
 
                 if (notifyCLI)
                 {

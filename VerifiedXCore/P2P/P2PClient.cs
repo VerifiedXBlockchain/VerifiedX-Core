@@ -432,11 +432,14 @@ namespace VerifiedXCore.P2P
                 return;
 
             var url = "http://" + peer.PeerIP + ":" + Globals.Port + "/blockchain";
+            // Only the attempt that took the lock gives it back. It was taken inside the try, so an attempt that lost the race
+            // freed the lock of one still connecting in its finally, and the next pass of the connect loop started yet another
+            // connection to the same peer.
+            if (!ConnectLock.TryAdd(url, true))
+                return;
             HubConnection? hubConnection = null;
             try
             {
-                if (!ConnectLock.TryAdd(url, true))
-                    return;
                 hubConnection = new HubConnectionBuilder().WithBoundedReplies()
                        .WithUrl(url, options =>
                        {
@@ -473,6 +476,7 @@ namespace VerifiedXCore.P2P
                     if (peer.FailCount > 4)
                         peer.IsOutgoing = false;
                     Peers.GetAll()?.UpdateSafe(peer);
+                    await NodeInfo.DisposeQuietly(hubConnection); // started but never connected: nothing else holds it
                     return;
                 }
                     
@@ -653,10 +657,13 @@ namespace VerifiedXCore.P2P
             try
             {
                 var url = "http://" + peerIP + ":" + Globals.Port + "/blockchain";
-                var connection = new HubConnectionBuilder().WithBoundedReplies().WithUrl(url, options => options.StayAtItsHost()).Build();
+                // Runs inside the asking peer's hub call: bounded, and the connection closed, or the call held its slot
+                // for as long as the peer did not answer and the connection stayed open after it.
+                await using var connection = new HubConnectionBuilder().WithBoundedReplies().WithUrl(url, options => options.StayAtItsHost()).Build();
                 string response = "";
-                await connection.StartAsync();
-                response = await connection.InvokeAsync<string>("PingBackPeer");
+                using var cts = new CancellationTokenSource(ConnectCallTimeout);
+                await connection.StartAsync(cts.Token);
+                response = await connection.InvokeAsync<string>("PingBackPeer", cts.Token);
 
                 if (response == "HelloBackPeer")
                 {
@@ -748,9 +755,23 @@ namespace VerifiedXCore.P2P
         public static int MaxRemoteDecompressedBytes =>
             (int)(2 * (BlockServeLimits.MaxListBytes + (Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760))) + 1024 * 1024; // unset -> config default (10 MB), as BlockStaging
 
-        /// <summary>VX-20: decodes a SendBlockList reply; throws InvalidDataException when it expands past the bound.</summary>
-        public static List<Block>? DecodeBlockSpan(string blockSpan) =>
-            JsonConvert.DeserializeObject<List<Block>>(blockSpan.ToDecompress(MaxRemoteDecompressedBytes));
+        /// <summary>
+        /// VX-20: decodes a SendBlockList reply; throws InvalidDataException when it expands past the bound, or when its
+        /// text holds more objects and lists than blocks of its length can, before any of them is built.
+        /// </summary>
+        public static List<Block>? DecodeBlockSpan(string blockSpan)
+        {
+            var text = blockSpan.ToDecompress(MaxRemoteDecompressedBytes);
+            if (PeerReplyLimits.BlockTextRefusal(text) is { } refusal)
+                throw new InvalidDataException($"{BlockListRefused}{refusal}.");
+            return JsonConvert.DeserializeObject<List<Block>>(text, JsonSecurityHelper.PeerObjectSettings);
+        }
+
+        private const string BlockListRefused = "A block list is refused: ";
+
+        /// <summary>Why the peer that sent a block list <see cref="DecodeBlockSpan"/> refused is banned, as the ban records it.</summary>
+        internal static string BlockSpanBanReason(InvalidDataException refused) =>
+            refused.Message.StartsWith(BlockListRefused, StringComparison.Ordinal) ? "Block list text is not that of a list of blocks" : "Oversized compressed block span";
 
         public static async Task<List<Block>?> GetBlockList((long, long) heightSpan, NodeInfo node) //base example
         {
@@ -780,10 +801,10 @@ namespace VerifiedXCore.P2P
             }
             catch (InvalidDataException ex)
             {
-                // VX-20: a reply that expands past the bound is a peer offence, not a transient error.
+                // VX-20: a reply that expands past the bound, or whose text is not that of blocks, is a peer offence, not a transient error.
                 ErrorLogUtility.LogError($"Block span from {node?.NodeIP} rejected: {ex.Message}", "P2PClient.GetBlockList()");
                 if (!string.IsNullOrEmpty(node?.NodeIP))
-                    BanService.BanPeer(node.NodeIP, "Oversized compressed block span", "P2PClient.GetBlockList()");
+                    BanService.BanPeer(node.NodeIP, BlockSpanBanReason(ex), "P2PClient.GetBlockList()");
             }
             catch (OutOfMemoryException)
             {
@@ -1994,16 +2015,24 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region Get Validator Status
+        /// <summary>
+        /// How long a call made while connecting waits for the peer's answer. The calls had no limit: against a peer that held
+        /// or never answered them, the connect never finished and its connection stayed open.
+        /// </summary>
+        internal static TimeSpan ConnectCallTimeout = TimeSpan.FromSeconds(10); // test seam
+
+        /// <summary>False when the peer says no or cannot answer the call; throws when it does not answer in time, which the
+        /// connect counts as a failed attempt.</summary>
         private static async Task<bool> GetValidatorStatus(HubConnection hubConnection)
         {
-            var result = false;
+            using var cts = new CancellationTokenSource(ConnectCallTimeout);
             try
             {
-                result = await hubConnection.InvokeAsync<bool>("GetValidatorStatus");
+                return await hubConnection.InvokeAsync<bool>("GetValidatorStatus", cts.Token);
             }
-            catch { }
+            catch (Exception ex) when (ex is not OperationCanceledException) { }
 
-            return result;
+            return false;
         }
 
         #endregion
@@ -2024,15 +2053,20 @@ namespace VerifiedXCore.P2P
         #endregion
 
         #region Get Node Wallet Version
+        /// <summary>
+        /// The peer's version, or null when it cannot answer the call (a binary without it). A peer that does not answer in
+        /// time throws instead: null marks the peer as an old version, and a peer only slow to answer is not one.
+        /// </summary>
         private static async Task<string?> GetWalletVersion(HubConnection hubConnection)
         {
+            using var cts = new CancellationTokenSource(ConnectCallTimeout);
             try
             {
-                var result = await hubConnection.InvokeAsync<string>("GetWalletVersion");
+                var result = await hubConnection.InvokeAsync<string>("GetWalletVersion", cts.Token);
                 if (result != null)
                     return result;
             }
-            catch { }
+            catch (Exception ex) when (ex is not OperationCanceledException) { }
 
             return null;
         }

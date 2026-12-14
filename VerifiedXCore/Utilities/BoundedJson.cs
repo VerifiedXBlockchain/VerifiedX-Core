@@ -129,12 +129,29 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public static string? Refusal(ReadOnlySpan<byte> utf8, JsonShape shape, Type? model = null)
         {
-            var reader = new Utf8JsonReader(utf8, new JsonReaderOptions
-            {
-                MaxDepth = shape.MaxDepth,
-                CommentHandling = JsonCommentHandling.Disallow,
-                AllowTrailingCommas = false,
-            });
+            var reader = new Utf8JsonReader(utf8, ReaderOptions(shape));
+            return Refusal(ref reader, shape, model);
+        }
+
+        /// <summary>The same for a text held in pieces, as a connection hands over what it read: judged where it lies.</summary>
+        public static string? Refusal(in ReadOnlySequence<byte> utf8, JsonShape shape, Type? model = null)
+        {
+            var reader = new Utf8JsonReader(utf8, ReaderOptions(shape));
+            return Refusal(ref reader, shape, model);
+        }
+
+        private static JsonReaderOptions ReaderOptions(JsonShape shape) => new()
+        {
+            MaxDepth = shape.MaxDepth,
+            CommentHandling = JsonCommentHandling.Disallow,
+            AllowTrailingCommas = false,
+        };
+
+        /// <summary>The bytes of the name, text or number just read, as written.</summary>
+        private static long Written(ref Utf8JsonReader reader) => reader.HasValueSequence ? reader.ValueSequence.Length : reader.ValueSpan.Length;
+
+        private static string? Refusal(ref Utf8JsonReader reader, JsonShape shape, Type? model)
+        {
             var frames = new Frame[shape.MaxDepth + 1];
             var depth = 0;
             var containers = 0;
@@ -151,7 +168,7 @@ namespace VerifiedXCore.Utilities
                             {
                                 ref var obj = ref frames[depth - 1];
                                 if (++obj.Count > obj.Limit) return $"an object holds more than {obj.Limit} members";
-                                if (reader.ValueSpan.Length > MaxNameBytes) return $"a member name is longer than {MaxNameBytes} bytes";
+                                if (Written(ref reader) > MaxNameBytes) return $"a member name is longer than {MaxNameBytes} bytes";
                                 next = obj.MembersAreValues ? obj.Element : obj.Element.ForMember(ref reader, shape);
                                 continue;
                             }
@@ -178,10 +195,10 @@ namespace VerifiedXCore.Utilities
                             frames[depth++] = reader.TokenType == JsonTokenType.StartArray ? next.OpenList(shape) : next.OpenObject(shape);
                             break;
                         case JsonTokenType.String:
-                            if (reader.ValueSpan.Length > next.StringBytes) return $"a text value is longer than {next.StringBytes} bytes";
+                            if (Written(ref reader) > next.StringBytes) return $"a text value is longer than {next.StringBytes} bytes";
                             break;
                         case JsonTokenType.Number:
-                            if (reader.ValueSpan.Length > MaxNumberBytes) return $"a number is longer than {MaxNumberBytes} characters";
+                            if (Written(ref reader) > MaxNumberBytes) return $"a number is longer than {MaxNumberBytes} characters";
                             break;
                     }
                 }
@@ -197,7 +214,7 @@ namespace VerifiedXCore.Utilities
         public static string? Refusal(string? text, JsonShape shape, Type? model = null)
         {
             if (string.IsNullOrEmpty(text)) return null;
-            var buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetMaxByteCount(text.Length));
+            var buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(text)); // its own bytes: the most a text of its length could take is three times as many
             try
             {
                 var length = Encoding.UTF8.GetBytes(text, 0, text.Length, buffer, 0);
@@ -215,6 +232,60 @@ namespace VerifiedXCore.Utilities
         {
             if (Refusal(text, shape) is { } refusal) throw new Newtonsoft.Json.JsonReaderException("Refused: " + refusal);
             return Newtonsoft.Json.Linq.JToken.Parse(text);
+        }
+
+        /// <summary>
+        /// The text of a field another party sent where a text belongs. A value gives its own text, whole, as
+        /// <see cref="Newtonsoft.Json.Linq.JToken.ToString()"/> does. An object or a list sent in its place is written
+        /// as that method writes it (indented), but only its first <paramref name="maxChars"/> + 1 characters: indented,
+        /// a deeply nested list is hundreds of times as long as the text it was read from, and what reads the field
+        /// refuses it by its length or by its first characters. A caller that holds the field to a length passes that
+        /// length, and sees a longer text as longer.
+        /// </summary>
+        public static string? TextOf(Newtonsoft.Json.Linq.JToken? token, int maxChars)
+        {
+            if (token == null) return null;
+            if (token is not Newtonsoft.Json.Linq.JContainer) return token.ToString();
+            var text = new FirstChars(Math.Max(0, maxChars) + 1);
+            var writer = new Newtonsoft.Json.JsonTextWriter(text) { Formatting = Newtonsoft.Json.Formatting.Indented };
+            try { token.WriteTo(writer); }
+            catch (FirstChars.Full) { }
+            return text.ToString();
+        }
+
+        /// <summary>Keeps the first characters written to it, and ends the writing once it has them.</summary>
+        private sealed class FirstChars : TextWriter
+        {
+            public sealed class Full : Exception { }
+            private readonly StringBuilder _kept = new();
+            private readonly int _room;
+
+            public FirstChars(int room) : base(System.Globalization.CultureInfo.InvariantCulture) { _room = room; }
+
+            public override Encoding Encoding => Encoding.Unicode;
+
+            public override void Write(char value)
+            {
+                if (_kept.Length >= _room) throw new Full();
+                _kept.Append(value);
+            }
+
+            public override void Write(char[] buffer, int index, int count)
+            {
+                var taken = Math.Min(count, _room - _kept.Length);
+                _kept.Append(buffer, index, taken);
+                if (taken < count) throw new Full();
+            }
+
+            public override void Write(string? value)
+            {
+                if (string.IsNullOrEmpty(value)) return;
+                var taken = Math.Min(value.Length, _room - _kept.Length);
+                _kept.Append(value, 0, taken);
+                if (taken < value.Length) throw new Full();
+            }
+
+            public override string ToString() => _kept.ToString();
         }
 
         /// <summary>A list or object being read: how many entries it has and may have, and what each may be.</summary>
@@ -368,7 +439,10 @@ namespace VerifiedXCore.Utilities
         {
             var canHaveBody = context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody
                 ?? (context.Request.ContentLength > 0 || context.Request.Headers.ContainsKey("Transfer-Encoding"));
-            if (!Globals.BoundRequestBodies || !canHaveBody || context.Request.ContentLength == 0)
+            // A length is announced by a Content-Length that stands alone: sent in pieces, a body is as long as its pieces,
+            // whatever length is written beside them (a zero too).
+            var announced = context.Request.Headers.ContainsKey("Transfer-Encoding") ? null : context.Request.ContentLength;
+            if (!Globals.BoundRequestBodies || !canHaveBody || announced == 0)
             {
                 await next();
                 return;
@@ -376,8 +450,6 @@ namespace VerifiedXCore.Utilities
 
             // A body longer than the server or the route takes, or cut off, ends this read with the error the route's own
             // read would have met; the host answers it as before (CutOffBodyQuieting, FrostRequestBodyLimits).
-            // A length is announced by a Content-Length that stands alone: sent in pieces, a body is as long as its pieces.
-            var announced = context.Request.Headers.ContainsKey("Transfer-Encoding") ? null : context.Request.ContentLength;
             // Read without the request's abort token: a body cut off then ends in the server's own error, which the hosts
             // count and answer quietly, as they did when routes read the body themselves.
             var serverLimit = context.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize;

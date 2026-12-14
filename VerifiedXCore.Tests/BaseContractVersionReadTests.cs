@@ -30,6 +30,19 @@ namespace VerifiedXCore.Tests
         }
 
 
+        /// <summary>
+        /// Whether the contract takes seat signatures: 1 says so; a revert is the first V6 build, which has no such function;
+        /// any other failure is the provider's and is thrown, so that provider gives no view.
+        /// </summary>
+        [Fact]
+        public async Task SeatSignatures_AreReadFromTheContract_AndOnlyARevertMeansTheFirstV6Build()
+        {
+            Assert.True(await BaseBridgeService.ReadSeatSignaturesAsync(() => Task.FromResult(BigInteger.One)));
+            Assert.False(await BaseBridgeService.ReadSeatSignaturesAsync(() => Task.FromResult(BigInteger.Zero)));
+            Assert.False(await BaseBridgeService.ReadSeatSignaturesAsync(() => throw Rpc(3, "execution reverted")));
+            await Assert.ThrowsAnyAsync<Exception>(() => BaseBridgeService.ReadSeatSignaturesAsync(() => throw Rpc(-32603, "Internal error")));
+        }
+
         private static Exception Rpc(int code, string message) => new Nethereum.JsonRpc.Client.RpcResponseException(new Nethereum.JsonRpc.Client.RpcError(code, message));
 
         private static BaseBridgeService.SignerView View(int version) =>

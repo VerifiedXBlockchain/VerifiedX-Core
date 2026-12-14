@@ -78,7 +78,7 @@ namespace VerifiedXCore.Tests
             var (keyPackages, pubkeyPackage) = RealDkg();
             var dkgIds = FrostMPCService.BuildAddressToFrostIdentifierMap(DkgParticipants);
 
-            var nonceSecrets = new Dictionary<string, string>();
+            var nonceSecrets = new Dictionary<string, byte[]>();
             var commitmentsByAddress = new Dictionary<string, string>();
             foreach (var signer in signers)
             {

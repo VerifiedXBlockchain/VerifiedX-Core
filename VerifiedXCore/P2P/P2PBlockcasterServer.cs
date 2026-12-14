@@ -446,6 +446,11 @@ namespace VerifiedXCore.P2P
                     return false;
                 });
             }
+            catch (NodeStateFaultException ex)
+            {
+                // A fault of this node's own store while it judged what the peer sent: no verdict on it, so no ban.
+                ErrorLogUtility.LogError($"ReceiveBlockVal: not judged now, this node could not read its own state: {ex.Message}", "P2PBlockcasterServer.ReceiveBlockVal()");
+            }
             catch (Exception ex)
             {
                 // HAL-048 Fix: Log exceptions and ban peer for security-critical method

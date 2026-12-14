@@ -96,11 +96,16 @@ namespace VerifiedXCore.Controllers
             var reqIp = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
             try
             {
-                var (signature, reason) = await Bitcoin.Services.BaseValidatorSyncService.SignValidatorUpdateAsync(request);
+                var leftOutSigned = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var (signature, reason) = await Bitcoin.Services.BaseValidatorSyncService.SignValidatorUpdateAsync(request, leftOutSigned);
                 if (signature == null)
                 {
                     LogUtility.Log($"[BaseValidatorSync] SignValidatorUpdate REJECTED from IP={reqIp}, action={request?.Action}, epoch={request?.VfxBlockHeight}: {reason}",
                         "ValidatorController.SignValidatorUpdate");
+                    // A part refused because a candidate it leaves out signed its own seat here: that signature goes back to the
+                    // member that asked, which can then send the full list. Sent with 200 so the asker reads the body.
+                    if (leftOutSigned.Count > 0)
+                        return Ok(JsonConvert.SerializeObject(new { Success = false, Message = reason, LeftOutSignatures = leftOutSigned }));
                     return StatusCode(403, JsonConvert.SerializeObject(new { Success = false, Message = reason }));
                 }
                 return Ok(JsonConvert.SerializeObject(new { Success = true, Signature = signature }));
@@ -621,7 +626,20 @@ namespace VerifiedXCore.Controllers
                 if (!IsCasterParticipantAddress(body.CasterAddress))
                     return Unauthorized();
 
-                var msg = ConsensusMessageFormatter.FormatAttestationV1(body.BlockHeight, body.BlockHash, body.WinnerAddress, body.PrevHash);
+                // From the V2 height the body carries the exact text signed. It must name this chain and the block the body
+                // names, and the signature must be over it; it is kept as it came. What only the block tells (its time and
+                // committee) is read by the collector that counts it (ConsensusCertificateVerifier.CountV2).
+                string? text = null;
+                if (ConsensusMessageFormatter.NamesTheChainAt(body.BlockHeight))
+                {
+                    if (!AttestationV2.TryParse(body.Text, out var named) || named!.Chain != ConsensusMessageFormatter.ChainIdAt(body.BlockHeight)
+                        || named.Height != body.BlockHeight || named.Block != ConsensusMessageFormatter.NormalizeHash(body.BlockHash)
+                        || named.Winner != body.WinnerAddress || named.Prev != ConsensusMessageFormatter.NormalizeHash(body.PrevHash))
+                        return BadRequest("the text is not an attestation of this block");
+                    text = body.Text;
+                }
+
+                var msg = text ?? ConsensusMessageFormatter.FormatAttestation(body.BlockHeight, body.BlockHash, body.WinnerAddress, body.PrevHash);
                 if (!SignatureService.VerifySignature(body.CasterAddress, msg, body.Signature))
                     return Unauthorized();
 
@@ -629,10 +647,21 @@ namespace VerifiedXCore.Controllers
                 {
                     CasterAddress = body.CasterAddress,
                     Signature = body.Signature,
-                    Timestamp = TimeUtil.GetTime()
+                    Timestamp = TimeUtil.GetTime(),
+                    Text = text,
+                    Proof = text == null ? null : body.Proof
                 };
+                // Witnesses are kept only beside a text naming blocks given up at the height, and only as many as may be read.
+                ConsensusCertificateVerifier.KeepReadFields(att, body.BlockHeight);
 
-                if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, body.BlockHash, att, out var err))
+                // Where the block is in hand (the one this caster signed there, or one staged), a copy whose release proof passes
+                // replaces one kept first whose proof does not. The block is looked for only when two copies meet.
+                var proofCounts = new Lazy<Func<CasterAttestation, bool>?>(() => ConsensusCertificateVerifier.ProofCountsFor(
+                    AttestationGuard.SignedBlockAt(body.BlockHeight) is { } signedHere && string.Equals(signedHere.Hash, body.BlockHash, StringComparison.OrdinalIgnoreCase) ? signedHere
+                    : BlockDownloadService.BlockDict.TryGetValue(body.BlockHeight, out var staged)
+                        ? staged.ToList().Select(x => x.block).FirstOrDefault(b => string.Equals(b?.Hash, body.BlockHash, StringComparison.OrdinalIgnoreCase)) : null));
+                if (!ConsensusAttestationStore.TryAdd(body.BlockHeight, body.CasterAddress, body.BlockHash, att, out var err,
+                        text == null ? null : a => proofCounts.Value?.Invoke(a) ?? false))
                     return Conflict(err);
 
                 return Ok();
@@ -1357,6 +1386,100 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// Who is on the way into P (TM-V3): the events above <paramref name="sinceHeight"/> (a bond funded, a seat aged,
+        /// queued, or entered P), and the alarm: the stake waiting to join against N, at a tenth, a third and a half. Chain
+        /// state only; enforces nothing.
+        /// </summary>
+        [HttpGet]
+        [Route("GetSeatNotices")]
+        public ActionResult<string> GetSeatNotices([FromQuery] long sinceHeight = 0)
+        {
+            var tip = Globals.LastBlock?.Height ?? 0;
+            return Ok(JsonConvert.SerializeObject(new { Success = true, AsOfHeight = tip, Events = SeatNotices.Events(sinceHeight, tip), Alarm = SeatNotices.AlarmAt(tip) }));
+        }
+
+        /// <summary>
+        /// Evidence recorded against validators (TM-S3), one row per offence: the kind (two attestations at one height, or
+        /// two election records for one rung), the older message's height, the transaction and the evidence itself, which
+        /// anyone can check again. Chain state only. With <paramref name="address"/>, that validator's alone.
+        /// </summary>
+        [HttpGet]
+        [Route("GetEvidence")]
+        public ActionResult<string> GetEvidence([FromQuery] string? address = null)
+        {
+            var rows = string.IsNullOrEmpty(address)
+                ? SlashingEvidence.AllRows()
+                : SlashingEvidence.RowsFor(address);
+            return Ok(JsonConvert.SerializeObject(new { Success = true, Evidence = rows }));
+        }
+
+        /// <summary>
+        /// LOCALHOST ONLY: sends evidence that one validator key signed two conflicting messages (TM-S3), from an account
+        /// of this node's wallet, with no fee. The body is { FromAddress, Evidence }: the Kind, the Signer and the
+        /// two messages, as <see cref="SlashingEvidence"/> reads them. The same rules hold for a pre-signed transaction
+        /// sent to TXV1/SendRawTransaction.
+        /// </summary>
+        [HttpPost]
+        [OperatorRoute]
+        [Route("SubmitEvidence")]
+        public async Task<ActionResult<string>> SubmitEvidence([FromBody] Newtonsoft.Json.Linq.JObject? body)
+        {
+            try
+            {
+                var from = body?["FromAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["FromAddress"] : null;
+                if (string.IsNullOrEmpty(from) || body?["Evidence"] is not Newtonsoft.Json.Linq.JObject evidence)
+                    return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "The body needs FromAddress and Evidence." }));
+                var account = AccountData.GetSingleAccount(from);
+                var key = account?.GetPrivKey;
+                if (account == null || key == null)
+                    return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = $"No key for {from} in this node's wallet." }));
+                // Two attestations are sent in one order (A's block hash below B's): sorted here for the caller.
+                var tx = SlashingEvidence.BuildTransaction(from, SlashingEvidence.InCanonicalOrder(evidence));
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, key, account.PublicKey);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                if (!ok)
+                    return Ok(JsonConvert.SerializeObject(new { Success = false, Message = why }));
+                if (await TransactionData.SubmitOwnTransaction(tx, from, tx.Fee + tx.Amount) is { } notSent)
+                    return Ok(JsonConvert.SerializeObject(new { Success = false, Message = notSent }));
+                return Ok(JsonConvert.SerializeObject(new { Success = true, Hash = tx.Hash }));
+            }
+            catch (Exception ex)
+            {
+                return Ok(JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }));
+            }
+        }
+
+        /// <summary>
+        /// A seat's signature over a Base burn (TM-X2), given only when this node is a seat of the P in force at the epoch
+        /// named and its own read of Base (two agreeing providers at a finalized block) shows the burn exactly so. The body is
+        /// { Claim, Epoch, Asker, Time, Signature }: the asker, a seat or a caster of the committee, signs the request with its
+        /// validator key (BurnAttestations.AskMessage). The answer is { Signer, Signature }, or the refusal.
+        /// </summary>
+        [HttpPost]
+        [Route("SignBurnAttestation")]
+        public async Task<ActionResult<string>> SignBurnAttestation([FromBody] Newtonsoft.Json.Linq.JObject? body)
+        {
+            try
+            {
+                var claim = body?["Claim"] is Newtonsoft.Json.Linq.JObject c ? c.ToObject<VerifiedXCore.Bitcoin.Services.BurnAttestations.Claim>() : null;
+                var epoch = body?["Epoch"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (long)body["Epoch"]! : -1;
+                if (claim == null || epoch < 0)
+                    return BadRequest(JsonConvert.SerializeObject(new { Success = false, Message = "The body needs Claim and Epoch." }));
+                var asker = body?["Asker"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["Asker"] : null;
+                var time = body?["Time"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (long)body["Time"]! : 0;
+                var askSignature = body?["Signature"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)body["Signature"] : null;
+                var (signature, refusal) = await VerifiedXCore.Bitcoin.Services.BurnAttestations.SignAskedAsync(claim, epoch, asker, time, askSignature);
+                return Ok(signature != null
+                    ? JsonConvert.SerializeObject(new { Success = true, signature.Signer, signature.Signature })
+                    : JsonConvert.SerializeObject(new { Success = false, Message = refusal }));
+            }
+            catch (Exception ex)
+            {
+                return Ok(JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }));
+            }
+        }
+
+        /// <summary>
         /// Operator maintenance, LOCALHOST ONLY: wipes the caster membership record chain and
         /// returns the node to the legacy era (cert enforcement disarmed). For disaster recovery
         /// when the stored chain has diverged from the live network — e.g. seeds holding a
@@ -1379,16 +1502,17 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
-        /// LOCALHOST ONLY: forgets which block this caster signed at each height (AttestationGuard). The claims are stored
-        /// on disk so a restart keeps them; this is the deliberate way to release a height that can never be certified
-        /// with the block this node signed.
+        /// LOCALHOST ONLY. Once forgot which block this caster signed at each height; forgetting let it sign a second block
+        /// at a height it signed. Now the claims are kept and the node signs nothing slashable for the signing record's
+        /// window (Globals.SigningRecordBlocks) from its tip. A claim proven never to be certified is given up on its own.
         /// </summary>
         [HttpPost]
         [OperatorRoute]
         [Route("ClearAttestationGuard")]
         public ActionResult<string> ClearAttestationGuard()
         {
-            return Ok(JsonConvert.SerializeObject(new { Success = true, ClaimsRemoved = AttestationGuard.ClearForOperatorReset() }));
+            var (kept, through) = AttestationGuard.ClearForOperatorReset();
+            return Ok(JsonConvert.SerializeObject(new { Success = through >= 0, ClaimsRemoved = 0, ClaimsKept = kept, SilencedThroughHeight = through }));
         }
 
         /// <summary>
@@ -1497,6 +1621,19 @@ namespace VerifiedXCore.Controllers
         /// Wave 3: receives a finalized (majority-signed) membership record. Full validation runs
         /// in TryAppend; on success the live caster pool is reconciled to the record.
         /// </summary>
+        /// <summary>
+        /// A seat's finality vote, posted by the voter to every seat. Held when it is a seat's validly signed vote for this
+        /// chain inside the epochs kept (FinalityVotePool); nothing else is done with it here.
+        /// </summary>
+        [HttpPost]
+        [Route("FinalityVote")]
+        public ActionResult<string> FinalityVote([FromBody] FinalityVoteMessage? message)
+        {
+            if (message == null) return BadRequest();
+            var refusal = FinalityVotePool.Receive(message.Text, message.Signature);
+            return refusal == null || refusal == "known" ? Ok(refusal ?? "held") : BadRequest(refusal);
+        }
+
         [HttpPost]
         [Route("AnnounceMembershipRecord")]
         public ActionResult<string> AnnounceMembershipRecord([FromBody] CasterMembershipRecord? record)
@@ -1556,6 +1693,10 @@ namespace VerifiedXCore.Controllers
                 IsBlockCaster = Globals.IsBlockCaster,
                 // SEAT-HEAL: casting right now (resumed, record current). Peers time a member's absence by this.
                 Casting = CasterSeatService.CastingNow,
+                // The height through which this node signs nothing slashable (a stored silence or the restart floor); 0 when
+                // none, long.MaxValue while unknown. Peers' absence timers allow a short one; an election counts a candidate
+                // silenced past the tip as down. Reported by every validator, caster or not.
+                SilencedThrough = SigningRecord.SilencedThroughReported(),
                 InBootstrap = Globals.IsBootstrapMode,
                 BootstrapState = BootstrapCoordinationService.State.ToString(),
                 StateTreiSynced = StateTreiStatusService.IsSynced(),
@@ -1968,7 +2109,9 @@ namespace VerifiedXCore.Controllers
                         .ToList(),
                     ApprovedBlockHashes = approvedHashes,
                     RecentRounds = rounds,
-                    AttestationCounts = attestationCounts
+                    AttestationCounts = attestationCounts,
+                    EvidenceWatcher = EvidenceWatcher.Snapshot(),
+                    OwnKeyAlarm = OwnKeyAlarm.Snapshot()
                 };
                 return Ok(JsonConvert.SerializeObject(payload, Formatting.Indented));
             }

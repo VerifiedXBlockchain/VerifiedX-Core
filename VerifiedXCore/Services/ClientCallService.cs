@@ -160,18 +160,53 @@ namespace VerifiedXCore.Services
 
         private void DoPasswordClearWork(object? state) => VerifiedXCore.Utilities.SafeTask.Forget(DoPasswordClearWorkAsync(state), "ClientCallService.DoPasswordClearWork");
 
-        private async Task DoPasswordClearWorkAsync(object? state)
+        private async Task DoPasswordClearWorkAsync(object? state) => ClearPasswordIfDue();
+
+        private static bool _toldHolderIsLocked;
+
+        internal static void ClearPasswordIfDue()
         {
             if(Globals.IsWalletEncrypted == true)
             {
                 if(string.IsNullOrEmpty(Globals.ValidatorAddress) && Globals.AdjudicateAccount == null && !Globals.NFTsDownloading)
                 {
+                    // A node that stopped validating still signs for the vault keys it holds shares of while they hold
+                    // coins (a replaced key's sweep, withdrawals pinned under it), and its shares open only under the
+                    // password: it is kept until then, as it is while validating. With no password in memory the
+                    // operator is told once to unlock.
+                    // A held answer that says no is read again now before the password goes: coins may have come
+                    // to a key of this node's since it was worked out.
+                    if (VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith()
+                        || VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(fresh: true))
+                    {
+                        if (Globals.EncryptPassword.Length > 0) _toldHolderIsLocked = false;
+                        else if (!_toldHolderIsLocked)
+                        {
+                            _toldHolderIsLocked = true;
+                            LogUtility.Log("This node holds vault key shares sealed under the wallet password and the wallet is locked: it cannot sign for its keys until the wallet is unlocked. Once unlocked it stays unlocked while those keys hold coins.", "ClientCallService.ClearPasswordIfDue");
+                            Console.WriteLine("This node holds vault key shares and its wallet is locked. Unlock the wallet so it can sign for its keys.");
+                        }
+                        return;
+                    }
                     Globals.EncryptPassword.Dispose();
                     Globals.EncryptPassword = new SecureString();
                 }
                 //Password must remain in order to continue validating. It is not recommend to have your validator be your main source of funds wallet.
                 //Recommend transferring funds out to a secure offline wallet. 
             }
+        }
+
+        /// <summary>
+        /// How long a password entered now is kept, in the words the operator is told: by the rule
+        /// <see cref="ClearPasswordIfDue"/> applies. The timer runs on its own clock and skips a turn while assets download, so
+        /// the minutes are only about how long it stays.
+        /// </summary>
+        internal static string PasswordKeptFor()
+        {
+            if (!string.IsNullOrEmpty(Globals.ValidatorAddress) || Globals.AdjudicateAccount != null) return "while this node validates";
+            var holds = false;
+            try { holds = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith() || VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.HoldsAShareToSignWith(fresh: true); } catch { }
+            return holds ? "while this node holds a share of a vault key that holds coins" : $"for about {Globals.PasswordClearTime} minutes";
         }
         #endregion
 
@@ -242,72 +277,86 @@ namespace VerifiedXCore.Services
                             Globals.NFTFilesReadyEPN = false;
                         }
 
-                        var curDate = DateTime.UtcNow;
-                        var aqCompleteList = aqDB.Find(x =>  x.IsComplete == true && x.IsDownloaded == false &&
-                            x.AssetTransferType == AssetQueue.TransferType.Download && x.NextAttempt <= curDate).ToList();
-
-                        if(aqCompleteList.Count() > 0)
-                        {
-                            foreach(var aq in aqCompleteList)
-                            {
-                                try
-                                {
-                                    await NFTAssetFileUtility.CheckForAssets(aq);
-                                    aq.Attempts = aq.Attempts < 4 ? aq.Attempts + 1 : aq.Attempts;
-                                    var nextAttemptValue = AssetQueue.GetNextAttemptInterval(aq.Attempts);
-                                    aq.NextAttempt = DateTime.UtcNow.AddSeconds(nextAttemptValue);
-                                    //attempt to get file again. call out to beacon
-                                    if (aq.MediaListJson != null)
-                                    {
-                                        var assetList = JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson);
-                                        if (assetList != null)
-                                        {
-                                            if (assetList.Count() > 0)
-                                            {
-                                                foreach (string asset in assetList)
-                                                {
-                                                    var path = NFTAssetFileUtility.NFTAssetPath(asset, aq.SmartContractUID);
-                                                    var fileExist = System.IO.File.Exists(path);
-                                                    if (!fileExist)
-                                                    {
-                                                        try
-                                                        {
-                                                            var fileCheckResult = await P2PClient.BeaconFileReadyCheck(aq.SmartContractUID, asset, aq.Locator);
-                                                            if (fileCheckResult)
-                                                            {
-                                                                var beaconString = aq.Locator.ToStringFromBase64();
-                                                                var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(beaconString);
-
-                                                                if (beacon != null)
-                                                                {
-                                                                    BeaconResponse rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID);
-                                                                    if (rsp.Status != 1)
-                                                                    {
-                                                                        //failed to download
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                        catch { }
-                                                    }
-                                                }
-                                                   
-                                            }
-                                        }
-                                            
-                                    }
-                                        
-                                    
-                                    //Look to see if media exist
-                                    await NFTAssetFileUtility.CheckForAssets(aq);
-                                }
-                                catch { }
-                            }
-                        }
+                        await DownloadAcceptedAssetsAsync(aqDB, DateTime.UtcNow);
                     }
                 }
 
                 AssetLock = false;
+            }
+        }
+
+        /// <summary>Asks whether the beacon has an asset ready. Not a method call only so that tests can stand in for the beacon.</summary>
+        internal static Func<string, string, string, Task<bool>> BeaconFileReady = P2PClient.BeaconFileReadyCheck;
+
+        /// <summary>
+        /// Downloads the assets of every accepted download that is due. Each pass over a download counts as one attempt and is
+        /// saved with the time of the next one, so the wait between attempts grows and holds across restarts. A download
+        /// still missing files after <see cref="AssetQueue.MaxDownloadAttempts"/> attempts, or one whose asset this node
+        /// refuses (its kind, its length, or no room to keep it), is parked: it is not attempted again on its own until the
+        /// owner asks for the download again.
+        /// </summary>
+        internal static async Task DownloadAcceptedAssetsAsync(LiteDB.ILiteCollection<AssetQueue> aqDB, DateTime now)
+        {
+            var aqCompleteList = aqDB.Find(x => x.IsComplete == true && x.IsDownloaded == false &&
+                x.AssetTransferType == AssetQueue.TransferType.Download && x.NextAttempt <= now &&
+                x.Attempts < AssetQueue.MaxDownloadAttempts).ToList();
+
+            foreach (var aq in aqCompleteList)
+            {
+                try
+                {
+                    await NFTAssetFileUtility.CheckForAssets(aq);
+                    if (aq.IsDownloaded)
+                        continue;
+
+                    aq.Attempts += 1;
+                    aq.LastAttempt = DateTime.UtcNow;
+                    aq.NextAttempt = DateTime.UtcNow.AddSeconds(AssetQueue.GetNextAttemptInterval(aq.Attempts));
+                    // Counted before the beacon is asked, so a pass the node does not live through still counts.
+                    aqDB.UpdateSafe(aq);
+                    var refused = false;
+                    //attempt to get file again. call out to beacon
+                    var assetList = aq.MediaListJson != null ? JsonConvert.DeserializeObject<List<string>>(aq.MediaListJson) : null;
+                    foreach (string asset in assetList ?? new List<string>())
+                    {
+                        var path = NFTAssetFileUtility.NFTAssetPath(asset, aq.SmartContractUID);
+                        if (System.IO.File.Exists(path))
+                            continue;
+                        try
+                        {
+                            if (!await BeaconFileReady(aq.SmartContractUID, asset, aq.Locator))
+                                continue;
+                            var beacon = JsonConvert.DeserializeObject<BeaconInfo.BeaconInfoJson>(aq.Locator.ToStringFromBase64());
+                            if (beacon == null)
+                                continue;
+                            BeaconResponse rsp = await BeaconClient.Receive_New(asset, beacon.IPAddress, beacon.Port, aq.SmartContractUID);
+                            if (rsp.Refused)
+                            {
+                                refused = true;
+                                SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked: {asset} was refused ({rsp.Description}).", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SCLogUtility.Log($"Asset {asset} of {aq.SmartContractUID} was not downloaded. Error: {ex.Message}", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                        }
+                    }
+
+                    //Look to see if media exist
+                    await NFTAssetFileUtility.CheckForAssets(aq);
+                    if (aq.IsDownloaded)
+                        continue;
+
+                    if (refused)
+                        aq.Attempts = AssetQueue.MaxDownloadAttempts;
+                    else if (aq.Attempts >= AssetQueue.MaxDownloadAttempts)
+                        SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked after {aq.Attempts} attempts.", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                    aqDB.UpdateSafe(aq);
+                }
+                catch (Exception ex)
+                {
+                    SCLogUtility.Log($"Error performing asset download of {aq.SmartContractUID}. Error: {ex.Message}", "ClientCallService.DownloadAcceptedAssetsAsync()");
+                }
             }
         }
         #endregion

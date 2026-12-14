@@ -48,7 +48,8 @@ async function main() {
         request.signing = "EIP-191 personal_sign over the 32-byte hash";
     } else {
         // V4+: proposeUpgrade (EIP-712), then executeUpgrade after upgradeDelay().
-        const domain = { name: "vBTCb", version: "4", chainId: chainId.toString(), verifyingContract: proxy };
+        // V4 and V5 sign under domain version "4"; V6 under "6".
+        const domain = { name: "vBTCb", version: version >= 6 ? "6" : "4", chainId: chainId.toString(), verifyingContract: proxy };
         const value = { implementation, adminNonce: adminNonce.toString() };
         request.typedData = { domain, primaryType: "ProposeUpgrade", types: PROPOSE_UPGRADE_TYPES, value };
         request.hash = ethers.TypedDataEncoder.hash(domain, PROPOSE_UPGRADE_TYPES, value);

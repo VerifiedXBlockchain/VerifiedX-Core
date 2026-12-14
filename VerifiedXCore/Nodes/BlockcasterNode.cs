@@ -410,6 +410,7 @@ namespace VerifiedXCore.Nodes
                 // SEAT-HEAL: time every member's absence, and past the grace period remove one (seat proposer only).
                 try
                 {
+                    await CasterSeatService.DepartIfEjectedAsync();
                     await CasterSeatService.ObserveCommitteeAsync();
                     await CasterSeatService.TryRemoveAbsentAsync();
                 }
@@ -2231,13 +2232,12 @@ namespace VerifiedXCore.Nodes
                 {
                     try
                     {
-                        using var client = Globals.HttpClientFactory.CreateClient();
                         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                         var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{myHeight}";
-                        var resp = await client.GetAsync(uri, cts.Token);
-                        if (resp.IsSuccessStatusCode)
+                        // A vote is a hash and a few fields: an answer is read no further than that, within the one deadline.
+                        var body = await NodeHttp.GetForShortReplyAsync(uri, cts.Token, TimeSpan.FromSeconds(3));
+                        if (body != null)
                         {
-                            var body = await resp.Content.ReadAsStringAsync();
                             if (!string.IsNullOrEmpty(body) && body != "0")
                             {
                                 // Only a block the peer committed counts. A peer still one behind answers with its round
@@ -2336,7 +2336,15 @@ namespace VerifiedXCore.Nodes
                 reason = committee != null && (string.IsNullOrEmpty(Globals.ValidatorAddress) || !committee.Contains(Globals.ValidatorAddress))
                     ? "this node is not in the chain's committee" : null;
             }
-            return reason ?? VreeService.StandDownReason(height);
+            // A member slashed or exited as of the round's parent has ended its role, whatever the record still lists. From the
+            // burn height a node whose state is missing writes (a burn's debit that faulted, among others) may not see a slash
+            // the network made: it casts nothing until a restore or rebuild repairs it. Nor does a node outvoted on the
+            // slashing digest.
+            return reason ?? CasterSeatService.EjectedReason(height)
+                ?? (ValidatorBond.BurnActive(height) && StateTreiStatusService.NeedsRepair() ? "this node's state is missing writes until a restore or rebuild" : null)
+                // A node outvoted on the slashing digest signs nothing until a restore or rebuild: its caster sits out with it.
+                ?? (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted ? $"this node was outvoted on the slashing digest until a restore or rebuild: {outvoted}" : null)
+                ?? VreeService.StandDownReason(height);
         }
 
         /// <summary>
@@ -2515,7 +2523,13 @@ namespace VerifiedXCore.Nodes
                                 ConsoleWriterService.OutputValCaster($"[HeightSync] {bestPeerIP} has no block {h}. Stopping catch-up.");
                                 break;
                             }
-                            var block = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(json);
+                            // Judged as text before any of it is built: no block of any height holds more objects and lists.
+                            if (BoundedJson.Refusal(json, PeerReplyLimits.Replies) is { } refusal)
+                            {
+                                ConsoleWriterService.OutputValCaster($"[HeightSync] {bestPeerIP} answered for block {h} with a text that is no block ({refusal}). Stopping catch-up.");
+                                break;
+                            }
+                            var block = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(json, JsonSecurityHelper.PeerObjectSettings);
                             if (block != null)
                             {
                                 // FIX (Issue 3): Cross-validate block hash against other peers
@@ -2528,13 +2542,11 @@ namespace VerifiedXCore.Nodes
                                     {
                                         try
                                         {
-                                            using var xClient = Globals.HttpClientFactory.CreateClient();
                                             using var xCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                                             var xUri = $"http://{crossPeerIP.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{h}";
-                                            var xResp = await xClient.GetAsync(xUri, xCts.Token);
-                                            if (xResp.IsSuccessStatusCode)
+                                            var xBody = await NodeHttp.GetForShortReplyAsync(xUri, xCts.Token, TimeSpan.FromSeconds(3));
+                                            if (xBody != null)
                                             {
-                                                var xBody = await xResp.Content.ReadAsStringAsync();
                                                 if (!string.IsNullOrEmpty(xBody) && xBody != "0")
                                                 {
                                                     var peerResult = JsonConvert.DeserializeAnonymousType(xBody, new { Hash = "", Validator = "", Height = 0L });
@@ -3251,7 +3263,7 @@ namespace VerifiedXCore.Nodes
                     _ = ReceiveForkCorrection(data, ipAddress);
                     break;
                 case "7777":
-                    _ = TxMessage(data);
+                    _ = TxMessage(data, ipAddress);
                     break;
                 case "9999":
                     _ = FailedToConnect(data);
@@ -3451,11 +3463,13 @@ namespace VerifiedXCore.Nodes
         //7
         public static async Task ReceiveConfirmedBlock(string data, string? senderIp = null)
         {
-            if (string.IsNullOrEmpty(data)) return;
+            // Judged as text before any of it is built: no block holds more objects and lists than its text has room for.
+            if (string.IsNullOrEmpty(data) || PeerReplyLimits.BlockTextRefusal(data) != null) return;
 
-            var nextBlock = JsonConvert.DeserializeObject<Block>(data);
+            var nextBlock = JsonConvert.DeserializeObject<Block>(data, JsonSecurityHelper.PeerObjectSettings);
 
             if (nextBlock == null) return;
+            BlockStaging.TrimCertificate(nextBlock);   // only entries that could count, as a staged or fetched block keeps
 
             var lastBlockHeight = Globals.LastBlock.Height;
             if (lastBlockHeight < nextBlock.Height)
@@ -3542,8 +3556,7 @@ namespace VerifiedXCore.Nodes
                         // this exact block — never a blind accept.
                         // Its hash is registered as the agreed one on acceptance: only for a block that is exactly that hash.
                         var attested = nextBlock.GetBlockHash() == nextBlock.Hash
-                            && await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(
-                                nextBlock.Height, nextBlock.Hash, nextBlock.Validator, nextBlock.PrevHash);
+                            && await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(nextBlock);
                         if (!attested)
                         {
                             ConsoleWriterService.OutputValCaster($"[Consensus Gate] Mid-round REJECT: height {nextBlock.Height} — no agreement after {spin.ElapsedMilliseconds}ms spin and no majority attestation quorum. Round retry will resolve.");
@@ -3566,8 +3579,7 @@ namespace VerifiedXCore.Nodes
                     // A4 FIX: require a majority attestation quorum instead of trusting the broadcast.
                     // Its hash is registered as the agreed one on acceptance: only for a block that is exactly that hash.
                     var attested = nextBlock.GetBlockHash() == nextBlock.Hash
-                        && await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(
-                            nextBlock.Height, nextBlock.Hash, nextBlock.Validator, nextBlock.PrevHash);
+                        && await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(nextBlock);
                     if (!attested)
                     {
                         ConsoleWriterService.OutputValCaster($"[Consensus Gate] No-round REJECT: height {nextBlock.Height} — no majority attestation quorum for peer broadcast. Reconcile will resolve.");
@@ -3661,7 +3673,7 @@ namespace VerifiedXCore.Nodes
         }
 
         //7777
-        private static async Task TxMessage(string data)
+        private static async Task TxMessage(string data, string? ipAddress = null)
         {
             // A peer's transaction: only validators check vBTC owner deposits against Electrum.
             using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);
@@ -3685,7 +3697,10 @@ namespace VerifiedXCore.Nodes
                         if (txFound == null)
                         {
                             var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
+                            // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
+                            using var evidenceVerdict = EvidenceAdmission.Watch();
                             var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
+                            if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
                             if (txResult.Item1 == true)
                             {
                                 var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
@@ -3727,7 +3742,10 @@ namespace VerifiedXCore.Nodes
                     else
                     {
                         var twSkipVerify = transaction.TransactionType == TransactionType.TKNZ_WD_OWNER ? true : false;
+                        // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
+                        using var evidenceVerdict = EvidenceAdmission.Watch();
                         var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(transaction) : await TransactionValidatorService.VerifyTX(transaction, false, false, true);
+                        if (!txResult.Item1) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "BlockcasterNode.TxMessage()");
                         if (txResult.Item1 == true)
                         {
                             var dblspndChk = await TransactionData.DoubleSpendReplayCheck(transaction);
@@ -3966,6 +3984,17 @@ namespace VerifiedXCore.Nodes
         }
 
         /// <summary>
+        /// The most bytes read of a caster's answer to a winner vote or a proof set exchange; a longer answer is not read
+        /// further. The answer carries one signed entry a committee member, at most <see cref="BoundedJson.CommitteeItems"/>
+        /// as its shape is held to, and each entry a list of at most one address a validator
+        /// (<see cref="BoundedJson.ValidatorItems"/>: a vote's exclusions, a commitment's proof addresses) beside a few fixed
+        /// fields. An address is 34 characters, 37 bytes with its quotes and comma: 48 are allowed for each, 2 KiB for an
+        /// entry's other fields and signature, and 1 KiB for the answer's own fields.
+        /// </summary>
+        internal static int MaxCommitteeExchangeReplyBytes =>
+            (int)Math.Min(int.MaxValue - 1L, BoundedJson.CommitteeItems * ((long)BoundedJson.ValidatorItems * 48 + 2048) + 1024);
+
+        /// <summary>
         /// CASTER-CONSENSUS-FIX: Mandatory winner agreement phase.
         /// After each caster independently picks a winner from its proof snapshot,
         /// exchange winner votes with all peer casters. Only proceed if a supermajority
@@ -3975,7 +4004,7 @@ namespace VerifiedXCore.Nodes
         /// consecutive failures at the same height, uses deterministic tiebreaker (lowest VRF from all votes).
         /// Returns the agreed winner address, or null if no agreement was reached.
         /// </summary>
-        private static async Task<string?> ReachWinnerAgreementAsync(long height, string myChosenWinner)
+        internal static async Task<string?> ReachWinnerAgreementAsync(long height, string myChosenWinner)
         {
             // Wave 3: quorum N + eligible voters come from the membership committee when active.
             var (casters, committeeCount) = GetQuorumCasters(height);
@@ -4042,8 +4071,6 @@ namespace VerifiedXCore.Nodes
                     {
                         try
                         {
-                            using var client = Globals.HttpClientFactory.CreateClient();
-                            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                             var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/ExchangeWinnerVote";
                             var voteReq = new WinnerVoteRequest
                             {
@@ -4054,14 +4081,10 @@ namespace VerifiedXCore.Nodes
                                 Sequence = myVote.Sequence,
                                 Signature = myVote.Signature,
                             };
-                            using var content = new StringContent(
-                                JsonConvert.SerializeObject(voteReq),
-                                Encoding.UTF8,
-                                "application/json");
-                            var resp = await client.PostAsync(uri, content, cts.Token);
-                            if (resp.IsSuccessStatusCode)
+                            // Within 2 seconds, body included, and no more of it read than the committee's votes can be.
+                            var body = await NodeHttp.PostForBoundedReplyAsync(uri, JsonConvert.SerializeObject(voteReq), MaxCommitteeExchangeReplyBytes, timeout: TimeSpan.FromSeconds(2));
+                            if (body != null)
                             {
-                                var body = await resp.Content.ReadAsStringAsync();
                                 if (!string.IsNullOrEmpty(body) && body != "0")
                                 {
                                     // Held to its shape before it is read: one vote a committee member, not thousands.
@@ -4247,16 +4270,9 @@ namespace VerifiedXCore.Nodes
                     {
                         try
                         {
-                            using var client = Globals.HttpClientFactory.CreateClient();
-                            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                             var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/ExchangeProofSet";
-                            using var content = new StringContent(
-                                JsonConvert.SerializeObject(myCommitment),
-                                Encoding.UTF8,
-                                "application/json");
-                            var resp = await client.PostAsync(uri, content, cts.Token).ConfigureAwait(false);
-                            if (!resp.IsSuccessStatusCode) return;
-                            var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            // Within 2 seconds, body included, and no more of it read than the committee's commitments can be.
+                            var body = await NodeHttp.PostForBoundedReplyAsync(uri, JsonConvert.SerializeObject(myCommitment), MaxCommitteeExchangeReplyBytes, timeout: TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                             if (string.IsNullOrEmpty(body) || body == "0") return;
                             // Held to its shape before it is read: one commitment a committee member, not thousands.
                             if (Utilities.BoundedJson.Refusal(body, Utilities.BoundedJson.ValidatorApi, typeof(Models.ProofSetExchangeResponse)) != null) return;
@@ -4724,7 +4740,7 @@ namespace VerifiedXCore.Nodes
                 CasterLogUtility.Log($"GOSSIP-GATE REFUSE: h={block.Height} hash={shortHash} from {source} — the block is not its own hash.", "GOSSIP-GATE");
                 return false;
             }
-            var attested = await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(block.Height, block.Hash, block.Validator, block.PrevHash);
+            var attested = await ConsensusCertificateHelper.TryGetMajorityAttestationsAsync(block);
             if (attested)
             {
                 RegisterGossipPin(block.Height, block.Hash!);
@@ -4949,6 +4965,12 @@ namespace VerifiedXCore.Nodes
         /// </summary>
         private static async Task ForkRecoveryAsync(long stuckHeight)
         {
+            if (ForkRecoveryUtility.OutvotedRefusal() is { } outvoted)
+            {
+                ForkRecoveryUtility.LogCertifiedTipRefusal("CasterSelfHeal", outvoted);
+                return;
+            }
+
             var certifiedTip = ForkRecoveryUtility.CertifiedTipRefusal(Globals.LastBlock);
             if (certifiedTip != null)
             {
@@ -4975,6 +4997,20 @@ namespace VerifiedXCore.Nodes
                     return;
                 }
                 holdsRecovery = true;
+
+                // The rollback below removes the tip: not when that crosses a ratified election record. Read once a
+                // block validation already under way has committed what it will.
+                if (!await ForkRecoveryUtility.DrainValidationAsync())
+                {
+                    ForkRecoveryUtility.LogCertifiedTipRefusal("CasterSelfHeal", "a block validation under way did not finish; nothing is rolled back");
+                    return;
+                }
+                var crossing = ForkRecoveryUtility.ElectionCrossingRefusal(Globals.LastBlock.Height, 1);
+                if (crossing != null)
+                {
+                    ForkRecoveryUtility.LogCertifiedTipRefusal("CasterSelfHeal", crossing);
+                    return;
+                }
 
                 CasterLogUtility.Log(
                     $"FORK-RECOVERY: Initiating self-heal at height {stuckHeight}. " +
@@ -5117,13 +5153,12 @@ namespace VerifiedXCore.Nodes
                     {
                         try
                         {
-                            using var client = Globals.HttpClientFactory.CreateClient();
                             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                             var uri = $"http://{caster.PeerIP!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{height}";
-                            var resp = await client.GetAsync(uri, cts.Token);
-                            if (resp.IsSuccessStatusCode)
+                            // A vote is a hash and a few fields: an answer is read no further than that, within the one deadline.
+                            var body = await NodeHttp.GetForShortReplyAsync(uri, cts.Token, TimeSpan.FromSeconds(3));
+                            if (body != null)
                             {
-                                var body = await resp.Content.ReadAsStringAsync();
                                 if (!string.IsNullOrEmpty(body) && body != "0")
                                 {
                                     var peerResult = JsonConvert.DeserializeAnonymousType(body, new { Hash = "", Validator = "", Height = 0L });
@@ -5241,17 +5276,15 @@ namespace VerifiedXCore.Nodes
 
                     try
                     {
-                        using var client = Globals.HttpClientFactory.CreateClient();
-                        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(CASTER_VOTE_WINDOW));
                         var cleanIP = validator.PeerIP.Replace("::ffff:", "");
                         var uri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/SendWinningProof/{proof.BlockHeight}";
                         CasterLogUtility.Log($"ProofFetch → {cleanIP} height={proof.BlockHeight}", "PROOFDIAG");
-                        var response = await client.GetAsync(uri, cts.Token);
-                        var responseJson = await response.Content.ReadAsStringAsync();
-                        CasterLogUtility.Log($"ProofFetch ← {cleanIP} status={response.StatusCode} body={responseJson?.Substring(0, Math.Min(responseJson?.Length ?? 0, 120))}", "PROOFDIAG");
-                        if (response.IsSuccessStatusCode)
+                        // One proof is a short answer: one within the window, body included, or none; a longer one is not read further.
+                        var responseJson = await NodeHttp.GetForShortReplyAsync(uri, timeout: TimeSpan.FromMilliseconds(CASTER_VOTE_WINDOW));
+                        CasterLogUtility.Log($"ProofFetch ← {cleanIP} body={(responseJson == null ? "(no short successful answer)" : responseJson.Substring(0, Math.Min(responseJson.Length, 120)))}", "PROOFDIAG");
+                        if (responseJson != null)
                         {
-                            if (responseJson != null && responseJson != "0" && responseJson != "\"0\"")
+                            if (responseJson != "0" && responseJson != "\"0\"")
                             {
                                 var remoteCasterProof = JsonConvert.DeserializeObject<Proof>(responseJson);
                                 // VX-05: same ingress validation as the push route.

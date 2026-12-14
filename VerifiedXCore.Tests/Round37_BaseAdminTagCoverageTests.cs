@@ -52,9 +52,14 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void TheV4Contract_SignsNoPackedMessage()
         {
-            var source = ContractSource("vBTCb.sol");
-            Assert.DoesNotContain("toEthSignedMessageHash", source);
-            Assert.Matches(@"MESSAGE_VERSION\s*=\s*" + VbtcbTypedData.MessageVersion + ";", source);
+            // V5, whose messages Core signs until Globals.BaseBridgeV6Height, at the version Core signs them under.
+            var v5 = ContractSource("legacy", "vBTCbV5.sol");
+            Assert.DoesNotContain("toEthSignedMessageHash", v5);
+            Assert.Matches(@"MESSAGE_VERSION\s*=\s*" + VbtcbTypedData.MessageVersion + ";", v5);
+            // V6, the current contract, signs nothing packed either.
+            var v6 = ContractSource("vBTCb.sol");
+            Assert.DoesNotContain("toEthSignedMessageHash", v6);
+            Assert.Matches(@"MESSAGE_VERSION\s*=\s*6;", v6);
         }
     }
 }

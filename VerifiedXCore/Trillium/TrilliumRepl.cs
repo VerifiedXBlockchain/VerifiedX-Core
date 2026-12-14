@@ -14,6 +14,8 @@ namespace VerifiedXCore.Trillium
 		private static readonly Compilation emptyCompilation = Compilation.CreateScript(null);
 
 		private Compilation _previous;
+		/// <summary>The compile work of the submissions <see cref="_previous"/> holds (counted only within a ContractReadBudget).</summary>
+		private long _compiledWork;
 		private bool _showTree;
 		private bool _showProgram;
 		private readonly Dictionary<VariableSymbol, object> _variables = new Dictionary<VariableSymbol, object>();
@@ -60,6 +62,7 @@ namespace VerifiedXCore.Trillium
 		private void EvaluateReset()
 		{
 			_previous = null;
+			_compiledWork = 0;
 			_variables.Clear();
 			ClearSubmissions();
 		}
@@ -169,7 +172,13 @@ namespace VerifiedXCore.Trillium
 
 			// Every run within the contract limits (steps, string length, text worked through): a body that builds a huge
 			// string without a loop or a call stops here, on every node at the same point.
-			var result = compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight));
+			// Within the contract-body rules every run of the read is counted together: this run compiles every earlier
+			// submission again with its own.
+			var budget = ContractReadBudget.Active;
+			var compileWork = budget == null ? 0L : VerifiedXCore.Services.LedgerIntegrityRules.ContractCompileCost(syntaxTree.Root).Work
+				+ (_previous == null ? budget.TakeBodyCompileWork() : 0); // the body is the first submission
+			var result = compilation.Evaluate(_variables, ContractRunLimits.For(VerifiedXCore.Services.ContractClock.BlockHeight, budget, _compiledWork + compileWork));
+			budget?.AfterRun(result);
 
 			if (!result.Diagnostics.Any())
 			{
@@ -184,6 +193,7 @@ namespace VerifiedXCore.Trillium
                     Console.ResetColor();
 				}
 				_previous = compilation;
+				_compiledWork += compileWork;
 
 				//SaveSubmission(text);
 			}

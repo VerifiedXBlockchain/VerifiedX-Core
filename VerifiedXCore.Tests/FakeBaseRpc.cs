@@ -100,6 +100,9 @@ namespace VerifiedXCore.Tests
         /// <summary>Answers a request before the defaults: the result, or null to leave it to them.</summary>
         public Func<string, JArray, JToken?>? On { get; set; }
 
+        /// <summary>Logs added to every eth_getLogs answer, given the request's filter, whatever block they name (a provider that makes them up).</summary>
+        public Func<JObject, IEnumerable<JObject>>? ExtraLogs { get; set; }
+
         public FakeBaseRpc()
         {
             _listener.Start();
@@ -218,6 +221,7 @@ namespace VerifiedXCore.Tests
                                 && (addresses.Count == 0 || addresses.Contains(l["address"]!.ToString(), StringComparer.OrdinalIgnoreCase))
                                 && (topic0 == null || topic0.Contains(((JArray)l["topics"]!)[0]!.ToString(), StringComparer.OrdinalIgnoreCase));
                         }).ToList();
+                    if (ExtraLogs != null) served.AddRange(ExtraLogs(filter));
                     return Result(id, new JArray(served));
                 default:
                     return Error(id, -32601, "method not found");

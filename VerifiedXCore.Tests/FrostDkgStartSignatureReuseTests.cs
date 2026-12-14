@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
     /// this node holds as a signing session or that reads as an abort's.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FrostDkgStartSignatureReuseTests : BtcAttestTestBase
+    public partial class FrostDkgStartSignatureReuseTests : BtcAttestTestBase
     {
         private readonly bool _priorSynced = Globals.IsChainSynced;
         private readonly string _priorValidator = Globals.ValidatorAddress;

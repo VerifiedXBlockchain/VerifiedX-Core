@@ -343,7 +343,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit)
         {
-            if (!await AddToPool(transaction))
+            if (!await AddToPool(transaction, oneWaitingPerSender: true))
             {
                 var limit = MempoolEvictionUtility.SenderLimitRefusal(transaction);
                 return limit == null ? $"{MempoolRefusedPrefix} (it conflicts with one already waiting)." : $"{MempoolRefusedPrefix}: {limit}";
@@ -354,7 +354,10 @@ namespace VerifiedXCore.Data
             return null;
         }
 
-        public static async Task<bool> AddToPool(Transaction transaction)
+        /// <param name="oneWaitingPerSender">This node's own transaction: once nonces are enforced it is not put beside another
+        /// of its sender's waiting transactions (AccountStateTrei.NonceForOwnTransaction), judged under the admission lock, so
+        /// one put in the pool while this one was being built and checked keeps the nonce.</param>
+        public static async Task<bool> AddToPool(Transaction transaction, bool oneWaitingPerSender = false)
         {
             var TransactionPool = GetPool();
 
@@ -378,6 +381,11 @@ namespace VerifiedXCore.Data
                 if (MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } overLimit)
                 {
                     LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {overLimit}", "TransactionData.AddToPool()");
+                    return false;
+                }
+                if (oneWaitingPerSender && AccountStateTrei.NonceForOwnTransaction(transaction.FromAddress).Waits is { } waits)
+                {
+                    LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {waits}", "TransactionData.AddToPool()");
                     return false;
                 }
                 if (TransactionPool.InsertSafe(transaction) == null)
@@ -747,6 +755,26 @@ namespace VerifiedXCore.Data
             // txs that redeem the same burn or draw on the same lock, so an honest producer must not
             // select such a pair in the first place.
             var poolBridgeState = new VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.State();
+            // Bridge transactions this pass left out only because BridgeIntraBlockGuard refused them (what the block's earlier
+            // selected transactions claimed): tried again when a replaced transaction gives its claims back.
+            var leftOutForClaims = new List<Transaction>();
+            // Takes those left out whose claims are free now, in their order: each only at a sender and nonce no selected
+            // transaction holds, and none at the one reserved for a replacement about to take its place.
+            void TakeLeftOut(string? reservedSender, long reservedNonce)
+            {
+                foreach (var leftOut in leftOutForClaims.ToList())
+                {
+                    if (leftOut.FromAddress == reservedSender && leftOut.Nonce == reservedNonce)
+                        continue;
+                    if (approvedMemPoolList.Any(a => a.FromAddress == leftOut.FromAddress && a.Nonce == leftOut.Nonce))
+                        continue;
+                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState).Ok)
+                    {
+                        approvedMemPoolList.Add(leftOut);
+                        leftOutForClaims.Remove(leftOut);
+                    }
+                }
+            }
             var queuedMempoolTxList = new List<Transaction>();
 
             queuedMempoolTxList = Globals.NetworkBlockQueue.Values.SelectMany(x => x.Transactions).ToList();
@@ -787,6 +815,7 @@ namespace VerifiedXCore.Data
                                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
                                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
                                 tx.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
+                                tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
                                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
                                 tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
                                 tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_UNLOCK &&
@@ -1055,6 +1084,9 @@ namespace VerifiedXCore.Data
                                                      && x.Hash != tx.Hash)
                                             .ToList();
 
+                                        // Each approved transfer read once, not once per vault this one draws on.
+                                        var approvedOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs);
+
                                         foreach (var (txScUID, txAmount) in txOutflows)
                                         {
                                             if (reject)
@@ -1062,13 +1094,10 @@ namespace VerifiedXCore.Data
 
                                             // Sum amounts already approved for same sender + contract
                                             decimal pendingTotal = txAmount;
-                                            foreach (var otx in otherVbtcTxs)
+                                            if (approvedOutflows.TryGetValue(txScUID, out var approvedOnVault))
                                             {
-                                                foreach (var (otxScUID, otxAmount) in Bitcoin.Services.VBTCService.GetVbtcV2TransferOutflows(otx))
-                                                {
-                                                    if (otxScUID == txScUID)
-                                                        pendingTotal += otxAmount;
-                                                }
+                                                foreach (var otxAmount in approvedOnVault)
+                                                    pendingTotal += otxAmount;
                                             }
 
                                             // Get sender's vBTC balance from State Trei
@@ -1258,6 +1287,13 @@ namespace VerifiedXCore.Data
                                                 if (tx.Fee > existingTx.Fee)
                                                 {
                                                     approvedMemPoolList.Remove(existingTx);
+                                                    // What it claimed for this block (a burn, locks, room under the lock ceiling) goes with it.
+                                                    VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(existingTx, poolBridgeState);
+                                                    // Those its claims kept out earlier in this pass are taken now, in their order, ahead of the
+                                                    // replacement: left out, a sender could keep other draws on its locks out of every block
+                                                    // with a bridge transaction it replaces itself. The replacement's own sender and nonce stay
+                                                    // reserved for it.
+                                                    TakeLeftOut(tx.FromAddress, tx.Nonce);
                                                     await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash);
                                                     ReleasePrivateMempoolNullifiersForTx(existingTx.Hash); // its nullifier claims go with it (round 20)
 
@@ -1270,15 +1306,21 @@ namespace VerifiedXCore.Data
                                                         await localTxDb.UpdateSafeAsync(localTx);
                                                     }
 
-                                                    var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
+                                                    var (bridgeBatchOk, bridgeBatchReason) = approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce)
+                                                        ? (false, $"nonce {tx.Nonce} of {tx.FromAddress} is already taken in this block")
+                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState);
 
                                                     if (bridgeBatchOk)
 
                                                         approvedMemPoolList.Add(tx);
 
                                                     else
-
+                                                    {
                                                         LogUtility.Log($"[ProcessTxPool] Skipping bridge tx {tx.Hash} for this block: {bridgeBatchReason}", "TransactionData.ProcessTxPool()");
+                                                        leftOutForClaims.Add(tx);
+                                                        // Not taken: its nonce is free again for one left out earlier.
+                                                        TakeLeftOut(null, 0);
+                                                    }
                                                 }
                                                 else
                                                 {
@@ -1294,7 +1336,10 @@ namespace VerifiedXCore.Data
                                                 if (bridgeBatchOk)
                                                     approvedMemPoolList.Add(tx);
                                                 else
+                                                {
                                                     LogUtility.Log($"[ProcessTxPool] Skipping bridge tx {tx.Hash} for this block: {bridgeBatchReason}", "TransactionData.ProcessTxPool()");
+                                                    leftOutForClaims.Add(tx);
+                                                }
                                             }
                                             else
                                             {
@@ -1316,6 +1361,12 @@ namespace VerifiedXCore.Data
                                     {
                                         // Not invalid, just unconfirmable right now: retried next block, and the
                                         // 60-minute timestamp rule removes it if Electrum never answers.
+                                        LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
+                                    }
+                                    else if (!txVerify.Item1 && VerifiedXCore.Bitcoin.Services.BridgeLockCeiling.IsCeilingRefusal(txVerify.Item2))
+                                    {
+                                        // A bridge lock over the ceiling is not invalid: it fits once locks are drawn or the seats
+                                        // grow. It stays in the pool; the 60-minute timestamp rule removes it if it never fits.
                                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
                                     }
                                     else if (!txVerify.Item1 && VerifiedXCore.Bitcoin.Services.BaseBridgeService.IsNotYet(txVerify.Item2))
@@ -1455,7 +1506,7 @@ namespace VerifiedXCore.Data
             TransactionType.RESERVE, TransactionType.NFT_SALE, TransactionType.VBTC_V2_VALIDATOR_REGISTER,
             TransactionType.VBTC_V2_VALIDATOR_EXIT, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, TransactionType.VBTC_V2_CONTRACT_CREATE,
             TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE,
-            TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_COIN_PIN, TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
+            TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_COIN_PIN, TransactionType.VALIDATOR_EVIDENCE, TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
             TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
             TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE,
             TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL, TransactionType.VFX_SHIELD, TransactionType.VFX_UNSHIELD,
@@ -1646,16 +1697,16 @@ namespace VerifiedXCore.Data
                             && x.FromAddress == tx.FromAddress
                             && x.Hash != tx.Hash).ToList();
 
+                        // Each waiting transfer read once, not once per vault this one draws on.
+                        var waitingOutflows = Bitcoin.Services.VBTCService.TransferOutflowsByVault(otherVbtcTxs);
+
                         foreach (var (txScUID, txAmount) in txOutflows)
                         {
                             decimal pendingTotal = txAmount;
-                            foreach (var otx in otherVbtcTxs)
+                            if (waitingOutflows.TryGetValue(txScUID, out var waitingOnVault))
                             {
-                                foreach (var (otxScUID, otxAmount) in Bitcoin.Services.VBTCService.GetVbtcV2TransferOutflows(otx))
-                                {
-                                    if (otxScUID == txScUID)
-                                        pendingTotal += otxAmount;
-                                }
+                                foreach (var otxAmount in waitingOnVault)
+                                    pendingTotal += otxAmount;
                             }
 
                             var scState = SmartContractStateTrei.GetSmartContractState(txScUID);
@@ -1700,6 +1751,7 @@ namespace VerifiedXCore.Data
                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
                 tx.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
+                tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
                 tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
                 tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
                 tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_UNLOCK &&

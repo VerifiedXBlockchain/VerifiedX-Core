@@ -68,6 +68,57 @@ namespace VerifiedXCore.Tests
             Assert.False(Start("sixth").Blocked);
         }
 
+        /// <summary>
+        /// A payment has one set of records however its vault and its reference are spelled: the look-ups behind a
+        /// signing start take a UID in another letter case, or with characters that are not shown, for the UID, so each
+        /// spelling made a record of its own, and one payment filled every place.
+        /// </summary>
+        [Fact]
+        public void A_payment_named_in_other_spellings_has_the_one_record()
+        {
+            FrostWithdrawalSigningTracker.MaxRecords = 4_096;
+            Assert.False(Start("payment-1").Blocked);
+            FrostWithdrawalSigningTracker.RecordSigningCompleted(Vault, "payment-1", "session-payment-1", 0, "aa11");
+            Assert.Equal(1, FrostWithdrawalSigningTracker.RecordCount);
+
+            var spellings = new[] { Vault.ToUpperInvariant(), "Vbtc-Record-Bounds", Vault.Insert(4, "\u200d"), Vault + "\u200b\u200c", "\ufeff" + Vault };
+            foreach (var vault in spellings)
+            {
+                // The same transaction again finds the record; another transaction for the payment is refused by it.
+                Assert.False(FrostWithdrawalSigningTracker.TryBeginSigning(vault, "payment-1", "session-again", 0, "aa11", new List<string> { "aa11" }).Blocked);
+                Assert.True(FrostWithdrawalSigningTracker.TryBeginSigning(vault, "payment-1", "session-other", 0, "bb22", new List<string> { "bb22" }).Blocked);
+                Assert.True(FrostWithdrawalSigningTracker.TryBeginSigning(vault, "PAYMENT-1\u200d", "session-other", 0, "bb22", new List<string> { "bb22" }).Blocked);
+            }
+            Assert.Equal(1, FrostWithdrawalSigningTracker.RecordCount);
+
+            // Another vault, and another payment of this one, have records of their own.
+            Assert.False(FrostWithdrawalSigningTracker.TryBeginSigning(Vault + "-2", "payment-1", "s", 0, "cc33", new List<string> { "cc33" }).Blocked);
+            Assert.False(Start("payment-2", "dd44").Blocked);
+            Assert.Equal(3, FrostWithdrawalSigningTracker.RecordCount);
+        }
+
+        /// <summary>One payment holds no more records than a payment has transactions; the rest stay free for other payments.</summary>
+        [Fact]
+        public void One_payment_holds_no_more_records_than_a_payment_has()
+        {
+            FrostWithdrawalSigningTracker.MaxRecords = 4_096;
+            var per = FrostWithdrawalSigningTracker.MaxRecordsPerPayment;
+            (bool Blocked, string Reason) StartScoped(int i) => FrostWithdrawalSigningTracker.TryBeginSigning(Vault, "payment-1", "session-" + i, 0,
+                "aa" + i.ToString("x4"), new List<string> { "aa" + i.ToString("x4") }, transactionScope: "tx" + i);
+
+            for (var i = 0; i < per; i++) Assert.False(StartScoped(i).Blocked, "transaction " + i);
+            Assert.Equal(per, FrostWithdrawalSigningTracker.RecordCount);
+
+            var refused = StartScoped(per);
+            Assert.True(refused.Blocked);
+            Assert.Equal(FrostWithdrawalSigningTracker.PaymentFullReason, refused.Reason);
+            Assert.Equal(per, FrostWithdrawalSigningTracker.RecordCount);
+
+            // A transaction it already has a record for is found, and another payment starts.
+            Assert.False(StartScoped(0).Blocked);
+            Assert.False(Start("payment-2", "dd44").Blocked);
+        }
+
         /// <summary>Starts for different payments at once: the records made never pass the limit.</summary>
         [Fact]
         public void Starts_at_once_never_make_more_records_than_the_limit()

@@ -120,7 +120,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The vault's coins a new withdrawal paying <paramref name="feeRate"/> may be fixed on although they are
         /// held: every withdrawal that holds the coin has stopped moving. With each coin, its holders.
         /// </summary>
-        internal static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db)
+        internal static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> TakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db) =>
+            TakeableCoinsRead(scUID, feeRate, vfxHeight, db, () => ReadTakeableCoins(scUID, feeRate, vfxHeight, db)); // once per fee rate in a retry pass
+
+        private static List<(VaultCoinRow Coin, List<VaultWithdrawalRow> Holders)> ReadTakeableCoins(string scUID, long feeRate, long vfxHeight, LiteDatabase? db)
         {
             var result = new List<(VaultCoinRow, List<VaultWithdrawalRow>)>();
             var stuck = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Pinned, db).Where(r => IsStuck(r, feeRate, vfxHeight, db)).ToList();
@@ -188,9 +191,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             // And a bridge exit's part reopened after its transactions were voided: its wait ends with Bitcoin's height,
-            // whether or not its vault's coins move.
-            foreach (var waiting in InTurn(BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db).Where(w => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0)))
-                TryPin(waiting, vfxHeight, db);
+            // whether or not its vault's coins move. From Globals.DepthAtCreditHeight every waiting exit part: a coin that
+            // was too young to pay it matures with Bitcoin's height too, without a coin of its vault moving.
+            var everyExit = vfxHeight >= Globals.DepthAtCreditHeight;
+            // Each vault's figures, coins and payments are read once for its rows (RetryReadsOnce), not once per row.
+            using (RetryReadsOnce(db))
+                foreach (var waiting in InTurn(BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Waiting, db).Where(w => !w.IsBridgeExit || w.ReopenedAtBitcoinHeight > 0 || everyExit)))
+                {
+                    BeginRowReads();
+                    TryPin(waiting, vfxHeight, db);
+                }
         }
 
         // ── Release ─────────────────────────────────────────────────────────────────────────────────────────

@@ -215,15 +215,29 @@ namespace VerifiedXCore.Tests
         /// <summary>The block at the recording height: the Bitcoin view starts and the first signer set is stored.</summary>
         protected static Task Start() => Apply(H1);
 
+        /// <summary>What <paramref name="work"/> returns, and how many signature checks it ran (each held up by <paramref name="slowBy"/>).</summary>
+        protected static async Task<(T Result, int Checks)> CountingChecks<T>(Func<Task<T>> work, int slowBy = 0)
+        {
+            var checks = 0;
+            var prior = SignatureService.BeforeVerifyForTests;
+            SignatureService.BeforeVerifyForTests = () =>
+            {
+                System.Threading.Interlocked.Increment(ref checks);
+                if (slowBy > 0) System.Threading.Thread.Sleep(slowBy);
+            };
+            try { return (await work(), checks); }
+            finally { SignatureService.BeforeVerifyForTests = prior; }
+        }
+
         /// <summary>
         /// Creates a vBTC V2 vault on chain (a contract creation applied in a block) and returns its identity.
         /// <paramref name="keyHolders"/> are the validators that hold its key shares (the four funded validators when given).
         /// </summary>
-        protected async Task<(string Uid, string Address, NBitcoin.Script Script)> CreateVault(long vfxHeight, string? depositAddress = null, IEnumerable<V>? keyHolders = null)
+        protected async Task<(string Uid, string Address, NBitcoin.Script Script)> CreateVault(long vfxHeight, string? depositAddress = null, IEnumerable<V>? keyHolders = null, bool isS3C = false)
         {
             var address = depositAddress ?? NewTaprootAddress();
             var uid = FrostDkgAttestation.NewContractUid();
-            var body = VbtcTestContracts.VaultContractData(uid, Minter.Address, address, snapshot: keyHolders?.Select(k => k.Address));
+            var body = VbtcTestContracts.VaultContractData(uid, Minter.Address, address, isS3C: isS3C, snapshot: keyHolders?.Select(k => k.Address));
             var tx = new VfxTx
             {
                 Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Minter.Address, Amount = 0M, Fee = 0M, Nonce = 0,

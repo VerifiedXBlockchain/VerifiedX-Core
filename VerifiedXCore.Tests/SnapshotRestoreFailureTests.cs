@@ -38,6 +38,8 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             SnapshotRestoreUtility.ClearStateDestroyed();
+            // A test that runs the start sets the signing record's process-wide state (restart floor, missing-record wait, writer lock).
+            SigningRecord.ResetForTests();
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
             Globals.IsResyncing = _priorResyncing;

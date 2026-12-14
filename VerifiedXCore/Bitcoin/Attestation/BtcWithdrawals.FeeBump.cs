@@ -123,14 +123,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Its fee comes out of the refund.
                 if (replacement.FeeSats > row.AmountSats)
                     return $"At {feeRate} sat/vB the release costs {replacement.FeeSats} sats of Bitcoin fee, more than the {row.AmountSats} sats the withdrawal is for; the fee is taken out of the refund.";
-                return OutbidRefusal(replacement, live, feeRate, vfxHeight);
+                return OutbidRefusal(replacement, live, feeRate, vfxHeight) ?? OtherHoldersRefusal(row, replacement, feeRate, vfxHeight, db);
             }
 
             if (live.Any(p => p.IsRelease))
                 return "This withdrawal is being released back to the vault; its payment is not raised any more. A release at a higher fee rate is accepted.";
             replacement = BtcCanonicalWithdrawal.BuildReplacement(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), feeRate, newest.Inputs, row.Ref, out var reason, db);
             if (replacement == null) return $"The replacement cannot be built: {reason}.";
-            return OutbidRefusal(replacement, live, feeRate, vfxHeight);
+            return OutbidRefusal(replacement, live, feeRate, vfxHeight) ?? OtherHoldersRefusal(row, replacement, feeRate, vfxHeight, db);
         }
 
         /// <summary>
@@ -146,6 +146,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The rate named is the one that outbids every live transaction, not only the first found short of it.
             var needed = live.Where(p => !BtcCanonicalWithdrawal.Outbids(replacement, p)).Max(p => BtcCanonicalWithdrawal.LowestOutbiddingRate(replacement, p));
             return $"At {feeRate} sat/vB this transaction pays less per byte on Bitcoin than the withdrawal's transaction {kept.Txid}, which is smaller; Bitcoin nodes would keep that one. Name at least {needed} sat/vB.";
+        }
+
+        /// <summary>
+        /// Why <paramref name="replacement"/> is not fixed while another withdrawal also holds some of its coins (one took
+        /// them, or took them from it), or null. Bitcoin nodes that hold that withdrawal's transaction replace it only by
+        /// one that pays a higher fee rate by real signed sizes and more in all, by at least its own relay cost; compared
+        /// only with the withdrawal's own transactions, a release or raise was fixed and signed that Bitcoin refused, and it
+        /// still used one of the withdrawal's slots. Every live transaction of the other holders that spends one of these
+        /// coins counts, and their fees are added up as for a takeover (<see cref="BtcCanonicalWithdrawal.BuildTaking"/>):
+        /// holders of different coins can be on Bitcoin together. From <see cref="Globals.SharedCoinReplacementHeight"/>.
+        /// </summary>
+        private static string? OtherHoldersRefusal(VaultWithdrawalRow row, BtcCanonicalTx replacement, long feeRate, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight < Globals.SharedCoinReplacementHeight) return null;
+            var others = new SortedDictionary<string, List<VaultPin>>(StringComparer.Ordinal);
+            foreach (var outpoint in replacement.Inputs)
+            {
+                var coin = BtcAttestStore.Coin(outpoint, db);
+                if (coin == null) continue;
+                foreach (var holder in HoldersOf(coin, db))
+                    if (holder.Ref != row.Ref && !others.ContainsKey(holder.Ref))
+                        others[holder.Ref] = holder.Pins.Where(p => !p.Dead && p.Inputs.Any(replacement.Inputs.Contains)).ToList();
+            }
+            if (others.Count == 0) return null;
+
+            var theirs = others.Values.SelectMany(pins => pins).ToList();
+            var size = BtcCanonicalWithdrawal.VSize(replacement.Inputs.Count);
+            var atLeast = others.Values.Sum(pins => pins.Max(p => p.FeeSats)) + size;
+            var kept = theirs.FirstOrDefault(p => !BtcCanonicalWithdrawal.Outbids(replacement, p));
+            if (kept == null && replacement.FeeSats >= atLeast) return null;
+
+            // The rate named: the lowest that pays enough in all and outbids every one of them by real sizes.
+            var needed = Math.Max((atLeast + size - 1) / size,
+                theirs.Where(p => !BtcCanonicalWithdrawal.Outbids(replacement, p)).Select(p => BtcCanonicalWithdrawal.LowestOutbiddingRate(replacement, p)).DefaultIfEmpty(0).Max());
+            return kept != null
+                ? $"At {feeRate} sat/vB this transaction pays less per byte on Bitcoin than transaction {kept.Txid} of another withdrawal that holds the same coins; Bitcoin nodes would keep that one. Name at least {needed} sat/vB."
+                : $"At {feeRate} sat/vB this transaction pays {replacement.FeeSats} sats; another withdrawal holds the same coins, and Bitcoin nodes replace its transaction only by one that pays at least {atLeast} sats. Name at least {needed} sat/vB.";
         }
 
         /// <summary>

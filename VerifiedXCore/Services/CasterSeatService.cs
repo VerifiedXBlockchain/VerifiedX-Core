@@ -113,7 +113,7 @@ namespace VerifiedXCore.Services
 
             var now = TimeUtil.GetTime();
             var height = Globals.LastBlock?.Height ?? 0;
-            var results = await Task.WhenAll(members.Select(async m => (m.Address, Present: await IsCastingAsync(m.PeerIP))));
+            var results = await Task.WhenAll(members.Select(async m => (m.Address, Present: await IsPresentAsync(m.PeerIP, height))));
             foreach (var r in results)
                 Observe(r.Address, r.Present, now, height);
         }
@@ -135,21 +135,48 @@ namespace VerifiedXCore.Services
             catch { return false; }
         }
 
-        /// <summary>Present = reachable and reporting that it casts (<c>Casting</c>; older builds: <c>IsBlockCaster</c>).</summary>
-        internal static async Task<bool> IsCastingAsync(string? peerIp)
+        /// <summary>
+        /// How far past the observer's own tip a member's reported silence may run and the member still count as present for
+        /// its absence timer: a restart floor (13 blocks) does not start the grace period; a missing-record silence does.
+        /// </summary>
+        internal const long SilenceAbsenceBlocks = 25;
+
+        /// <summary>
+        /// Pure: whether a member counts as present for its absence timer. Casting, or not casting only because it is silenced
+        /// through a height at most <see cref="SilenceAbsenceBlocks"/> past <paramref name="observerTip"/> (0: no silence).
+        /// </summary>
+        internal static bool PresentForAbsence(bool casting, long silencedThrough, long observerTip) =>
+            casting || (silencedThrough > 0 && silencedThrough <= observerTip + SilenceAbsenceBlocks);
+
+        /// <summary>
+        /// The absence timer's probe: reachable, and casting or briefly silenced (<see cref="PresentForAbsence"/>). An old build
+        /// without <c>SilencedThrough</c> reads as 0.
+        /// </summary>
+        internal static async Task<bool> IsPresentAsync(string? peerIp, long observerTip) =>
+            await ReadHealthAsync(peerIp) is { } h && PresentForAbsence(h.Casting, h.SilencedThrough, observerTip);
+
+        /// <summary>
+        /// Present = reachable and reporting that it casts (<c>Casting</c>; older builds: <c>IsBlockCaster</c>). The heal re-add
+        /// probe reads this: a silenced member is not re-added as casting.
+        /// </summary>
+        internal static async Task<bool> IsCastingAsync(string? peerIp) =>
+            await ReadHealthAsync(peerIp) is { } h && h.Casting;
+
+        /// <summary>A member's Health: whether it casts, and the height it signs nothing through (0: none; older builds: 0). Null when unreachable.</summary>
+        private static async Task<(bool Casting, long SilencedThrough)?> ReadHealthAsync(string? peerIp)
         {
-            if (!InputValidationHelper.IsPeerIPAddress(peerIp)) return false;
+            if (!InputValidationHelper.IsPeerIPAddress(peerIp)) return null;
             try
             {
                 using var client = Globals.HttpClientFactory.CreateClient();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                var resp = await client.GetAsync($"http://{peerIp.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/Health", cts.Token);
-                if (!resp.IsSuccessStatusCode) return false;
+                var resp = await client.GetAsync($"http://{peerIp!.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/Health", cts.Token);
+                if (!resp.IsSuccessStatusCode) return null;
                 var body = await resp.Content.ReadAsStringAsync();
-                var health = JsonConvert.DeserializeAnonymousType(body, new { IsBlockCaster = (bool?)null, Casting = (bool?)null });
-                return health?.Casting ?? health?.IsBlockCaster ?? false;
+                var health = JsonConvert.DeserializeAnonymousType(body, new { IsBlockCaster = (bool?)null, Casting = (bool?)null, SilencedThrough = (long?)null });
+                return (health?.Casting ?? health?.IsBlockCaster ?? false, health?.SilencedThrough ?? 0);
             }
-            catch { return false; }
+            catch { return null; }
         }
 
         // ── This node's casting state ───────────────────────────────────────────────────────────────
@@ -164,8 +191,57 @@ namespace VerifiedXCore.Services
 
         public static bool NeedsResume => CasterMembershipStore.RecordEraActive && !ResumeConfirmed && !Globals.IsBootstrapMode;
 
-        /// <summary>What /Health reports as <c>Casting</c>, and what peers time absence by.</summary>
-        public static bool CastingNow => Globals.IsBlockCaster && !NeedsResume && !HeldByRecord;
+        /// <summary>
+        /// What /Health reports as <c>Casting</c>, and what peers time absence by: also false while the signing record holds
+        /// the next height back (a missing record, a stored silence, the restart floor), since the node then signs nothing,
+        /// and never once this node is ejected (<see cref="EjectedReason"/>).
+        /// </summary>
+        public static bool CastingNow => Globals.IsBlockCaster && !NeedsResume && !HeldByRecord
+            && SigningRecord.Refusal((Globals.LastBlock?.Height ?? -1) + 1) == null
+            && EjectedReason((Globals.LastBlock?.Height ?? -1) + 1) == null;
+
+        /// <summary>
+        /// Why this node's own role on a committee has ended for a block at <paramref name="height"/>, or null: from
+        /// Globals.SlashBurnHeight, its bond was slashed or its exit recorded by a block below it, or no bond held a stake for
+        /// it there (<see cref="ValidatorBond.DepartedAmong"/>). It then casts nothing,
+        /// reports that it is not casting, and departs (<see cref="DepartIfEjectedAsync"/>).
+        /// </summary>
+        public static string? EjectedReason(long height)
+        {
+            var self = Globals.ValidatorAddress;
+            if (!ValidatorBond.BurnActive(height) || string.IsNullOrEmpty(self)) return null;
+            var row = ValidatorBond.Row(self);
+            if (ValidatorBond.SlashedBefore(row, height)) return $"this validator was slashed at block {row!.SlashedAtHeight}";
+            if (ValidatorBond.ExitedBefore(row, height)) return $"this validator's exit was recorded at block {ValidatorBond.ExitAsOf(row, height)}";
+            if (ValidatorBond.UnbondedBefore(row, height)) return "this validator holds no validator bond";
+            return null;
+        }
+
+        /// <summary>The members of <paramref name="head"/> slashed, exited or holding no bond as of the block after this node's tip (none below Globals.SlashBurnHeight).</summary>
+        internal static HashSet<string> Departed(CasterMembershipRecord head) =>
+            ValidatorBond.DepartedAmong(head.Casters.Select(c => c.Address), (Globals.LastBlock?.Height ?? -1) + 1);
+
+        private static long _lastEjectedDeparture;
+
+        /// <summary>
+        /// Monitor tick: a member that finds itself slashed or exited, still listed by the record, sends its departure notice
+        /// (at most once a minute), so the removal goes the way an honest operator's does. The others remove it anyway: an
+        /// ejected member is removal evidence on its own (<see cref="RemovalRefusal"/>).
+        /// </summary>
+        public static async Task DepartIfEjectedAsync()
+        {
+            // The bond row first: below the burn height, or for a member still in role, the record is never read.
+            var why = EjectedReason((Globals.LastBlock?.Height ?? -1) + 1);
+            if (why == null) return;
+            var head = CasterMembershipStore.GetCurrent();
+            var self = Globals.ValidatorAddress;
+            if (head == null || string.IsNullOrEmpty(self) || !head.Casters.Any(c => c.Address == self)) return;
+            var now = TimeUtil.GetTime();
+            if (now - _lastEjectedDeparture < ActionIntervalSeconds) return;
+            _lastEjectedDeparture = now;
+            CasterLogUtility.Log($"SEAT: departing the committee — {why}.", "SEAT");
+            await CasterDiscoveryService.BroadcastDeparture();
+        }
 
         public static void ConfirmCasting(string reason)
         {
@@ -179,7 +255,7 @@ namespace VerifiedXCore.Services
             _absent.Clear(); _maintenanceUntil.Clear(); _departures.Clear(); _outdated.Clear(); _departureNoticeHeights.Clear(); _demotionNoticeHeights.Clear();
             _removalSigned.Clear(); _resumeApproved.Clear();
             ResumeConfirmed = false; HeldByRecord = false; MaintenanceAnnounced = false;
-            _lastRemovalAttempt = 0; _lastPromotionAttempt = 0; _lastResumeAttempt = 0;
+            _lastRemovalAttempt = 0; _lastPromotionAttempt = 0; _lastResumeAttempt = 0; _lastEjectedDeparture = 0;
         }
 
         // ── Removal after the grace period ──────────────────────────────────────────────────────────
@@ -191,18 +267,26 @@ namespace VerifiedXCore.Services
         internal static string? SeatProposer(IEnumerable<string> members, Func<string, bool> isPresent) =>
             members.Where(isPresent).OrderBy(a => a, StringComparer.Ordinal).FirstOrDefault();
 
-        /// <summary>Pure: the member to remove — the longest absent past its grace period, or null.</summary>
-        internal static string? PickRemoval(IEnumerable<string> members, Func<string, long?> absentSeconds, Func<string, long> graceFor) =>
-            members.Where(a => absentSeconds(a) is long s && s >= graceFor(a))
-                .OrderByDescending(a => absentSeconds(a))
-                .ThenBy(a => a, StringComparer.Ordinal)
-                .FirstOrDefault();
+        /// <summary>
+        /// Pure: the member to remove — one slashed or exited (<paramref name="departed"/>, lowest address first), with no
+        /// grace; otherwise the longest absent past its grace period; or null.
+        /// </summary>
+        internal static string? PickRemoval(IEnumerable<string> members, Func<string, long?> absentSeconds, Func<string, long> graceFor, IReadOnlySet<string>? departed = null)
+        {
+            var list = members.ToList();
+            return list.Where(a => departed?.Contains(a) ?? false).OrderBy(a => a, StringComparer.Ordinal).FirstOrDefault()
+                ?? list.Where(a => absentSeconds(a) is long s && s >= graceFor(a))
+                    .OrderByDescending(a => absentSeconds(a))
+                    .ThenBy(a => a, StringComparer.Ordinal)
+                    .FirstOrDefault();
+        }
 
-        private static bool IsPresentForProposer(string address) =>
-            address == Globals.ValidatorAddress ? CastingNow : !_absent.ContainsKey(address);
+        /// <summary>Present for the proposer's pick: casting (this node) or not timed absent (another), and not slashed or exited.</summary>
+        private static bool IsPresentForProposer(string address, IReadOnlySet<string> departed) =>
+            !departed.Contains(address) && (address == Globals.ValidatorAddress ? CastingNow : !_absent.ContainsKey(address));
 
-        private static bool IsSeatProposer(CasterMembershipRecord head) =>
-            SeatProposer(head.Casters.Select(c => c.Address), IsPresentForProposer) == Globals.ValidatorAddress;
+        private static bool IsSeatProposer(CasterMembershipRecord head, IReadOnlySet<string> departed) =>
+            SeatProposer(head.Casters.Select(c => c.Address), a => IsPresentForProposer(a, departed)) == Globals.ValidatorAddress;
 
         /// <summary>Monitor tick: the seat proposer proposes removing one member past its grace period.</summary>
         public static async Task TryRemoveAbsentAsync()
@@ -211,14 +295,17 @@ namespace VerifiedXCore.Services
             if (head == null || !CastingNow || Globals.IsBootstrapMode || string.IsNullOrEmpty(Globals.ValidatorAddress)) return;
             var now = TimeUtil.GetTime();
             if (now - _lastRemovalAttempt < ActionIntervalSeconds) return;
-            if (!IsSeatProposer(head)) return;
+            var departed = Departed(head);
+            if (!IsSeatProposer(head, departed)) return;
 
             var target = PickRemoval(head.Casters.Select(c => c.Address).Where(a => a != Globals.ValidatorAddress),
-                a => AbsentSeconds(a, now), GraceFor);
+                a => AbsentSeconds(a, now), GraceFor, departed);
             if (target == null) return;
 
             _lastRemovalAttempt = now;
-            CasterLogUtility.Log($"SEAT: proposing removal of {target} — absent {AbsentSeconds(target, now)}s (grace {GraceFor(target)}s).", "SEAT");
+            CasterLogUtility.Log(departed.Contains(target)
+                ? $"SEAT: proposing removal of {target} — slashed or exited as of block {Globals.LastBlock?.Height}."
+                : $"SEAT: proposing removal of {target} — absent {AbsentSeconds(target, now)}s (grace {GraceFor(target)}s).", "SEAT");
             if (await CasterMembershipService.ProposeRotationAsync("Demotion", target, null))
             {
                 _absent.TryRemove(target, out _);
@@ -237,7 +324,7 @@ namespace VerifiedXCore.Services
             if (head.Casters.Count >= CasterDiscoveryService.MaxCasters)
                 return $"record is full ({head.Casters.Count}/{CasterDiscoveryService.MaxCasters}); a seat frees only after a removal";
             if (!CastingNow) return "this caster is not casting";
-            if (!IsSeatProposer(head)) return "another member is the seat proposer";
+            if (!IsSeatProposer(head, Departed(head))) return "another member is the seat proposer";
             var now = TimeUtil.GetTime();
             if (now - _lastPromotionAttempt < ActionIntervalSeconds)
                 return $"last promotion attempt {now - _lastPromotionAttempt}s ago";
@@ -302,11 +389,16 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Why this node will not sign removing <paramref name="address"/>, or null. A removal needs this node's own
-        /// evidence: the member's signed departure, its absence past the grace period by our timer, an outdated version
-        /// we saw ourselves, or a promotion in the head record that never took. Never while we approved its resume.
+        /// evidence: the member slashed or exited as of the block after our tip (from Globals.SlashBurnHeight, with no grace
+        /// and whatever else holds), the member's signed departure, its absence past the grace period by our timer, an
+        /// outdated version we saw ourselves, or a promotion in the head record that never took. Never while we approved its
+        /// resume.
         /// </summary>
         internal static string? RemovalRefusal(string changeType, string address, CasterMembershipRecord head, long nowUnix)
         {
+            // Slashed or exited as of the block after our tip: its role has ended, whatever it answers, with no grace.
+            if (Departed(head).Contains(address))
+                return null;
             if (changeType == "Departure" && _departures.TryGetValue(address, out var departed) && nowUnix - departed <= MaintenanceGraceSeconds)
                 return null;
             if (_resumeApproved.TryGetValue(address, out var approved) && approved.Seq == head.RecordSeq && nowUnix - approved.At <= ResumeApprovalHoldSeconds)
@@ -370,6 +462,7 @@ namespace VerifiedXCore.Services
                 HeadSeq = head?.RecordSeq ?? -1,
             };
             var refusal = ResumeRefusal(req, head, Globals.ValidatorAddress, now, SignatureService.VerifySignature);
+            if (refusal == null && head != null && Departed(head).Contains(req.Address)) refusal = "it is slashed or has exited";
             var account = refusal == null ? AccountData.GetLocalValidator() : null;
             if (refusal == null && account?.GetPrivKey == null) refusal = "no validator key";
             if (refusal != null)
@@ -477,7 +570,7 @@ namespace VerifiedXCore.Services
                 var gone = tip.Timestamp - b.Timestamp;
                 if (gone > graceSeconds)
                     return (false, $"no attestation of ours in the last {graceSeconds}s of chain (searched back to {h})");
-                if (b.ConsensusCertificate?.Attestations?.Any(a => a.CasterAddress == self) == true)
+                if (b.ConsensusCertificate?.Attestations?.Any(a => a?.CasterAddress == self) == true)
                     return (true, $"last attested block {h}, {gone}s before the tip");
                 if (h <= seatEffectiveHeight)
                     return (true, $"seat took effect at {seatEffectiveHeight}, {gone}s before the tip");

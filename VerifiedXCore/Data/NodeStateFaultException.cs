@@ -8,6 +8,56 @@ namespace VerifiedXCore.Data
     /// </summary>
     public sealed class NodeStateFaultException : InvalidOperationException
     {
-        public NodeStateFaultException(string message, Exception? inner = null) : base(message, inner) { }
+        public NodeStateFaultException(string message, Exception? inner = null) : base(message, inner) { Watch.Current.Value?.Note(this); }
+
+        /// <summary>
+        /// Whether a fault of this node arose while something was being judged (<see cref="Watching"/>): seen whether or not
+        /// a catch on the way then answered for it, so a verdict reached through one is known to be no verdict.
+        /// </summary>
+        public sealed class Watch : IDisposable
+        {
+            internal static readonly AsyncLocal<Watch?> Current = new();
+            private readonly Watch? _outer;
+            private bool _disposed;
+
+            internal Watch(Watch? outer) => _outer = outer;
+
+            /// <summary>The first fault seen, or null.</summary>
+            public NodeStateFaultException? Seen { get; private set; }
+
+            internal void Note(NodeStateFaultException fault)
+            {
+                if (_disposed) return;
+                Seen ??= fault;
+                _outer?.Note(fault);
+            }
+
+            public void Dispose()
+            {
+                _disposed = true;
+                Current.Value = _outer;
+            }
+        }
+
+        /// <summary>Starts watching for faults of this node in the calls made from here (async ones included) until disposed.</summary>
+        public static Watch Watching()
+        {
+            var watch = new Watch(Watch.Current.Value);
+            Watch.Current.Value = watch;
+            return watch;
+        }
+
+        /// <summary>
+        /// A read of this node's own store that takes nothing from a transaction but a key: whatever it throws (a disk or
+        /// lock fault, a closed database, a row that no longer reads) is a fault of this node, thrown as one, never an
+        /// answer such as "nothing recorded". In validation the transaction or block is then not taken now and is asked
+        /// again; in a block's apply the step fails and the block is flagged.
+        /// </summary>
+        public static T OnRead<T>(string what, Func<T> read)
+        {
+            try { return read(); }
+            catch (NodeStateFaultException) { throw; }
+            catch (Exception ex) { throw new NodeStateFaultException($"{what} could not be read on this node: {ex.Message}", ex); }
+        }
     }
 }

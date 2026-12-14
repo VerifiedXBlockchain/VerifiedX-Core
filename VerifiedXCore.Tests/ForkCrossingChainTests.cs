@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -156,6 +158,131 @@ namespace VerifiedXCore.Tests
 
             Assert.False(MembershipChain.ActiveAt(Tip + 1));
             Assert.NotNull(ForkDetectionService.CrossingRefusalAt(Tip, Tip, NextBlock(null, null)));
+        }
+
+        /// <summary>
+        /// A reorg waits for a block validation already under way before it rewinds. A block that validation commits meanwhile
+        /// is counted: the reorg rolls back to the divergence from the tip it finds, not the tip it started at, and adopts the
+        /// other branch.
+        /// </summary>
+        [Fact(Timeout = 60_000)]
+        public async Task AReorg_CountsABlockCommittedWhileItWaited()
+        {
+            await StartTheChain();
+            var divergence = Tip + 1;
+            var mine = NextBlock(null, null);
+            await Task.Delay(1_100);   // another second: another block
+            var other = NextBlock(Casters.Skip(1).Take(3), null);
+            Assert.NotEqual(mine.Hash, other.Hash);
+            BlockchainData.GetBlocks().InsertSafe(mine);
+            Globals.LastBlock = mine;
+
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();   // a validation under way
+            Task<bool> reorg;
+            try
+            {
+                reorg = ForkRecoveryUtility.ReorgToBranchAsync(divergence, other.Hash, "127.0.0.1", "ForkCorrection", other);
+                await Task.Delay(300);
+                Assert.False(reorg.IsCompleted);
+                var committed = NextBlock(null, null);                       // what it commits before it lets go
+                BlockchainData.GetBlocks().InsertSafe(committed);
+                Globals.LastBlock = committed;
+            }
+            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+
+            await reorg;
+            Assert.Equal(other.Hash, BlockchainData.GetBlockByHeight(divergence)?.Hash);
+            Assert.Null(BlockchainData.GetBlockByHeight(divergence + 1));
+        }
+
+        // ── Self-heal ──────────────────────────────────────────────────────────────────────────
+
+        private static void SetRecoveryFailures(int failures) =>
+            typeof(ForkRecoveryUtility).GetField("_consecutiveRecoveryFailures", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, failures);
+
+        /// <summary>
+        /// A self-heal rewinds blindly, with no replacement in hand: the shared recovery (a rollback, or a snapshot restore
+        /// once rollbacks have failed) and the caster's own. None of them removes the block an election this chain carries
+        /// takes effect at, the reorg fork choice refuses. One that stays above the election still rolls back. No tip here
+        /// carries a certificate the certified-tip refusal would keep, so the election is all that stops a rewind.
+        /// </summary>
+        [Fact(Timeout = 60_000)]
+        public async Task ASelfHeal_DoesNotRewindPastAnElectionTheChainCarries_AndStillRollsBackAboveIt()
+        {
+            await StartTheChain();
+            TheChainCarriesTheElection();
+            var electionAt = Tip;
+            var electionBlock = Globals.LastBlock.Hash;
+            var above = NextBlock(null, null);   // uncertified, as a self-heal's tip is
+            BlockchainData.GetBlocks().InsertSafe(above);
+            Globals.LastBlock = above;
+            Assert.Null(ForkRecoveryUtility.CertifiedTipRefusal(Globals.LastBlock));
+            Assert.NotNull(ForkRecoveryUtility.ElectionCrossingRefusal(Tip, 2));
+            Assert.Null(ForkRecoveryUtility.ElectionCrossingRefusal(Tip, 1));
+
+            // A certified correction pushed by a caster reorgs through the shared reorg, not through fork choice: the block it
+            // brings at the election's height carries no record, so it outranks nothing and the reorg rolls nothing back.
+            var parent = BlockchainData.GetBlockByHeight(electionAt - 1)!;
+            Globals.LastBlock = parent;
+            var correction = NextBlock(null, null);
+            Globals.LastBlock = above;
+            Assert.Null(ForkRecoveryUtility.ReplacementRefusal(correction, electionAt, correction.Hash));
+            Assert.False(await ForkRecoveryUtility.ReorgToBranchAsync(electionAt, correction.Hash, "127.0.0.1", "ForkCorrection", correction));
+            Assert.Equal(above.Hash, Globals.LastBlock.Hash);
+            Assert.Equal(electionBlock, BlockchainData.GetBlockByHeight(electionAt)?.Hash);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+
+            try
+            {
+                Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "BlockValidatorService.HEIGHT-GAP", 2));   // rollback
+                SetRecoveryFailures(ForkRecoveryUtility.ESCALATION_THRESHOLD);
+                Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile", 2));                     // snapshot restore
+                Assert.Equal(above.Hash, Globals.LastBlock.Hash);
+                Assert.Equal(electionBlock, BlockchainData.GetBlockByHeight(electionAt)?.Hash);
+                Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+            }
+            finally { ForkRecoveryUtility.ResetEscalation(); }
+
+            // A block validation already under way (it holds the validation lock) may still commit a block: the recovery
+            // reads the tip only once it is done, and rewinds nothing if it does not finish in time.
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            var released = false;
+            var priorDrain = ForkRecoveryUtility.ValidationDrainTimeoutMs;
+            try
+            {
+                ForkRecoveryUtility.ValidationDrainTimeoutMs = 200;
+                Assert.False(await ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile"));
+                Assert.Equal(above.Hash, Globals.LastBlock.Hash);
+                ForkRecoveryUtility.ValidationDrainTimeoutMs = priorDrain;
+
+                var recovery = ForkRecoveryUtility.RecoverAsync(Tip, "DesyncReconcile");   // one block, above the election
+                await Task.Delay(500);
+                Assert.False(recovery.IsCompleted);
+                Assert.Equal(above.Hash, Globals.LastBlock.Hash);
+                BlockValidatorService.ValidateBlockSemaphore.Release();
+                released = true;
+                await recovery;
+            }
+            finally
+            {
+                ForkRecoveryUtility.ValidationDrainTimeoutMs = priorDrain;
+                if (!released) BlockValidatorService.ValidateBlockSemaphore.Release();
+            }
+            Assert.Equal(electionAt, Tip);
+            Assert.Equal(electionBlock, Globals.LastBlock.Hash);
+            Assert.Null(BlockchainData.GetBlockByHeight(electionAt + 1));
+
+            // The caster's self-heal at the election's block: remove the certificate so the certified-tip refusal is out of the way.
+            var stored = BlockchainData.GetBlockByHeight(electionAt)!;
+            stored.ConsensusCertificate = null;
+            BlockchainData.GetBlocks().UpdateSafe(stored);
+            Globals.LastBlock = stored;
+            Assert.Null(ForkRecoveryUtility.CertifiedTipRefusal(Globals.LastBlock));
+            var selfHeal = typeof(VerifiedXCore.Nodes.BlockcasterNode).GetMethod("ForkRecoveryAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            await (Task)selfHeal.Invoke(null, new object[] { Tip })!;
+            Assert.Equal(electionBlock, Globals.LastBlock.Hash);
+            Assert.Equal(electionBlock, BlockchainData.GetBlockByHeight(electionAt)?.Hash);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
         }
     }
 }

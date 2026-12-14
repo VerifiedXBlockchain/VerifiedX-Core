@@ -22,6 +22,12 @@ namespace VerifiedXCore.Models
         public TransferType AssetTransferType { get; set; }
         public bool IsComplete { get; set; }
         public bool IsDownloaded { get; set; }
+
+        /// <summary>
+        /// How many passes an accepted download gets before it is parked: the sender of an NFT names the beacon its assets
+        /// come from, so a download that never completes is not retried for ever.
+        /// </summary>
+        public const int MaxDownloadAttempts = 5;
         
         public enum TransferType
         {

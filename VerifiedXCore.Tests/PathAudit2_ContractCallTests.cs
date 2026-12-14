@@ -230,7 +230,9 @@ namespace VerifiedXCore.Tests
 
             foreach (var function in new[] { "Update()", "Transfer()", "Evolve()" })
             {
-                var plain = Signed(TransactionType.NFT_TX, new[] { new { Function = function, ContractUID = uid, Data = swapped, ToAddress = _other.Address } }, _other.Address);
+                // The minter evolves to the owner (here the same account); any other recipient is refused as not the owner first.
+                var to = function == "Evolve()" ? _owner.Address : _other.Address;
+                var plain = Signed(TransactionType.NFT_TX, new[] { new { Function = function, ContractUID = uid, Data = swapped, ToAddress = to } }, to);
                 var (ok, why) = await Verify(plain, Rule - 1);
                 Assert.False(ok, $"{function} with new code was accepted");
                 Assert.Contains("cannot be changed after creation", why);

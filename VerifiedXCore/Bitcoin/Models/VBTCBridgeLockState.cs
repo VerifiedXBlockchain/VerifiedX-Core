@@ -69,7 +69,45 @@ namespace VerifiedXCore.Bitcoin.Models
             c.EnsureIndex(x => x.OwnerAddress, false);
             c.EnsureIndex(x => x.ExitBurnTxHash, false); // the locks an exit drew: whether a burn was used reads only these
             c.EnsureIndex(OpenLockIndexName, OpenLockIndexExpression, false); // a vault's open locks: unlocked ones are never read
+            c.EnsureIndex(x => x.IsUnlocked, false); // the Bitcoin still locked for vBTC.b (BridgeLockCeiling) reads only these
+            c.EnsureIndex(LockVaultIndexName, LockVaultIndexExpression, false); // whether a vault UID has any lock, open or closed
             return c;
+        }
+
+        /// <summary>
+        /// Writes a lock row (an update, or the insert of a new one): every write of this store goes here, so the holder
+        /// count's claims move with it (VaultClaims, from Globals.VaultFiguresHeight).
+        /// </summary>
+        private static bool Write(ILiteCollection<VBTCBridgeLockState> col, VBTCBridgeLockState rec, bool insert = false)
+        {
+            var before = !insert && VerifiedXCore.Bitcoin.Attestation.VaultFigures.Built() ? col.FindById(rec.LockId) : null;
+            var written = insert ? col.Insert(rec) != null : col.Update(rec);
+            if (written) VerifiedXCore.Bitcoin.Attestation.VaultClaims.OnLockSaved(before, rec);
+            return written;
+        }
+
+        /// <summary>
+        /// The index on a lock's vault UID, open or closed: the UID when it is at most 200 characters, '|long' for a longer
+        /// one (LiteDB refuses a key over 1,023 bytes, which is why the plain index on the field was dropped in round 34).
+        /// </summary>
+        internal const string LockVaultIndexExpression = "IIF(LENGTH($.SmartContractUID) <= 200, $.SmartContractUID, '|long')";
+        internal const string LockVaultIndexName = "LockVault";
+
+        /// <summary>
+        /// Whether any lock, open or closed, names a vault UID equal to <paramref name="scUID"/> as the database compares
+        /// it. Read through <see cref="LockVaultIndexExpression"/>: the locks keyed under the UID, and those of a UID too
+        /// long to key, each checked against it. A UID the index does not key (empty, or over 200 characters) is read as
+        /// before. The same answer as reading every lock.
+        /// </summary>
+        public static bool AnyOfVault(string? scUID)
+        {
+            var col = GetCollection();
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200)
+                return col.Exists(x => x.SmartContractUID == scUID);
+            var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
+            // Each lock found is checked against the UID: the key '|long' is also a UID anyone could ask about.
+            return col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, scUID)).Concat(col.Find(LiteDB.Query.EQ(LockVaultIndexExpression, "|long")))
+                .Any(x => !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0);
         }
 
         /// <summary>
@@ -101,8 +139,9 @@ namespace VerifiedXCore.Bitcoin.Models
 
         public static VBTCBridgeLockState? GetByLockId(string lockId)
         {
-            if (string.IsNullOrWhiteSpace(lockId)) return null;
-            return GetCollection().FindOne(x => x.LockId == lockId.Trim());
+            if (string.IsNullOrWhiteSpace(lockId) || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
+            // A store that cannot be read throws: "no such lock" is an answer only from a store read in full.
+            return NodeStateFaultException.OnRead("the bridge locks", () => GetCollection().FindOne(x => x.LockId == lockId.Trim()));
         }
 
         /// <summary>
@@ -150,7 +189,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 rec.IsUnlocked = false; // un-mark fully consumed since we restored
             }
 
-            return col.Update(rec);
+            return Write(col, rec);
         }
 
         /// <summary>
@@ -165,7 +204,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 rec.IsBlacklisted = false;
                 rec.BlacklistReason += $" (given back at {Globals.BridgeVoidKeepsLocksHeight})";
-                col.Update(rec);
+                Write(col, rec);
             }
             return voided.Count;
         }
@@ -182,7 +221,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 rec.IsBlacklisted = false;
                 rec.BlacklistReason += $" (given back at {Globals.BridgeFailKeepsLocksHeight})";
-                col.Update(rec);
+                Write(col, rec);
             }
             return failed.Count;
         }
@@ -199,7 +238,7 @@ namespace VerifiedXCore.Bitcoin.Models
             rec.UnlockedAmount = Math.Max(0, rec.UnlockedAmount - restoreAmount);
             rec.UnlockedAmountSats = Math.Max(0, rec.UnlockedAmountSats - restoreSats);
             rec.IsUnlocked = false;
-            return col.Update(rec);
+            return Write(col, rec);
         }
 
         /// <summary>
@@ -246,7 +285,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     IsUnlocked = false
                 };
                 InsertStepForTests?.Invoke(rec);
-                GetCollection().Insert(rec);
+                Write(GetCollection(), rec, insert: true);
                 return LockInsert.Inserted;
             }
             catch (Exception ex)
@@ -287,7 +326,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (rec.UnlockedAmount >= rec.Amount || rec.UnlockedAmountSats >= rec.AmountSats)
                     rec.IsUnlocked = true;
 
-                GetCollection().Update(rec);
+                Write(GetCollection(), rec);
                 return true;
             }
             catch (Exception ex)
@@ -310,7 +349,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 rec.UnlockedAmountSats = rec.AmountSats;
                 rec.UnlockTxHash = tx.Hash;
                 rec.ExitBurnTxHash = exitBurnTxHash.Trim();
-                GetCollection().Update(rec);
+                Write(GetCollection(), rec);
                 return true;
             }
             catch (Exception ex)

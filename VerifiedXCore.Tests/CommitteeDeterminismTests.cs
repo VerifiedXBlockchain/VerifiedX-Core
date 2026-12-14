@@ -11,14 +11,18 @@ namespace VerifiedXCore.Tests
     /// the hard-coded seed allowlist). Node-local live caster views (BlockCasters, KnownCasters) are
     /// excluded.
     /// </summary>
+    [Collection("DbContextSequential")]
     public class CommitteeDeterminismTests
     {
         [Fact]
         public void WithoutMembershipRecord_FallbackIsExactlyTheSeedAllowlist()
         {
-            // No DB / no record era in this test process: the fallback must be the seed set, and
-            // must NOT include whatever happens to be in the live caster bag.
+            // No DB / no record era: the fallback must be the seed set, and must NOT include whatever happens to be in
+            // the live caster bag. (A config store an earlier test closed is not "no DB": it is a fault, and throws.)
             Globals.BlockCasters.Add(new Models.Peers { ValidatorAddress = "xLiveOnlyCaster", PeerIP = "1.2.3.4" });
+            var config = VerifiedXCore.Data.DbContext.DB_Config;
+            VerifiedXCore.Data.DbContext.DB_Config = null;
+            VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
             try
             {
                 var committee = BridgeCasterConsensus.GetCommitteeForHeight(123);
@@ -27,6 +31,8 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
+                VerifiedXCore.Data.DbContext.DB_Config = config;
+                VerifiedXCore.Services.CasterMembershipStore.InvalidateCache();
                 var kept = Globals.BlockCasters.Where(p => p.ValidatorAddress != "xLiveOnlyCaster").ToList();
                 Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Models.Peers>(kept);
             }

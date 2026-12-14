@@ -237,6 +237,10 @@ namespace VerifiedXCore.Tests
             public int AnswerCap = 2000;
             /// <summary>While set, a header request is taken and not answered until this ends.</summary>
             public Task? Stalled;
+            /// <summary>How long each header request takes to answer.</summary>
+            public TimeSpan AnswerDelay;
+            /// <summary>While set, every header request is answered with these, whatever it asks for.</summary>
+            public List<BtcHeader>? AlwaysAnswer;
 
             public Source(string name, Func<Btc> chain)
             {
@@ -248,6 +252,8 @@ namespace VerifiedXCore.Tests
             {
                 HeaderRequests++;
                 if (Stalled != null) await Stalled;
+                if (AnswerDelay > TimeSpan.Zero) await Task.Delay(AnswerDelay, ct);
+                if (AlwaysAnswer != null) return AlwaysAnswer.ToList();
                 return await HeadersAsync(locator);
             }
 
@@ -422,6 +428,160 @@ namespace VerifiedXCore.Tests
             Assert.Equal(_btc.Tip, client.TipHeight);
             Assert.Equal(_btc.Header(_btc.Tip).Hash, client.HeaderAt(_btc.Tip)!.Hash);
             Assert.Equal(1, client.PeerCount); // the peer showing the lighter branch is kept: that is not an offence
+        }
+
+        /// <summary>
+        /// The same, when the branch leaves the one held so far back that the source's first answers hold only headers
+        /// the node already has (the source answers from the newest hash it knows, which can be well below where the
+        /// branches part). The turn goes on from the last of them until the heavier branch is reached and followed.
+        /// </summary>
+        [Fact]
+        public async Task AHeavierBranch_IsFollowed_WhenTheSourcesFirstAnswersHoldOnlyHeadersAlreadyHeld()
+        {
+            _btc.MineEmpty(30);
+            var fork = _btc.Tip;
+            var shown = _btc.ForkAfter(fork);
+            shown.MineEmpty(40);
+            _btc.MineEmpty(45);
+            var other = new Source("validator-b", () => _btc) { AnswerCap = 12 };
+            using var client = NewClient(new[] { new Source("10.9.0.1:8333", () => shown) }, validators: () => new List<IBtcSource> { other });
+            client.ValidatorRound = TimeSpan.Zero;
+
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(_btc.Header(fork + 1).Hash, client.HeaderAt(fork + 1)!.Hash);
+
+            for (var i = 0; i < 3 && client.TipHeight < _btc.Tip; i++) await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(_btc.Tip, client.TipHeight);
+            Assert.Equal(_btc.Header(_btc.Tip).Hash, client.HeaderAt(_btc.Tip)!.Hash);
+            Assert.Equal(1, client.PeerCount);
+        }
+
+        /// <summary>
+        /// A slow source (an explorer, a few headers a call) cannot show in one turn all a heavier branch needs: the
+        /// headers already held up to where the branches part, and then enough of its own to outweigh the branch held.
+        /// Where its turn was cut short is taken up again on its next turn, so the time limit delays the heavier
+        /// branch and does not keep it from the node.
+        /// </summary>
+        [Fact]
+        public async Task AHeavierBranchShownTooSlowlyForOneTurn_IsFollowedOverSeveralTurns()
+        {
+            _btc.MineEmpty(30);
+            var fork = _btc.Tip;
+            var shown = _btc.ForkAfter(fork);
+            shown.MineEmpty(40);
+            _btc.MineEmpty(45);
+            // No peers: the explorers are the sources. One shows the lighter branch at once; the other shows Bitcoin's,
+            // 12 headers a call and slowly, so that one turn holds three calls.
+            var quick = new Source("explorer-quick", () => shown);
+            var slow = new Source("explorer-slow", () => _btc) { AnswerCap = 12, AnswerDelay = TimeSpan.FromMilliseconds(100) };
+            using var client = NewClient(Array.Empty<Source>(), new List<IBtcSource> { quick, slow });
+            client.HeaderTurn = TimeSpan.FromMilliseconds(250);
+
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(shown.Header(fork + 1).Hash, client.HeaderAt(fork + 1)!.Hash);
+            Assert.True(slow.HeaderRequests <= 4, $"asked {slow.HeaderRequests} times in one turn");
+
+            for (var i = 0; i < 12 && client.TipHeight < _btc.Tip; i++) await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(_btc.Tip, client.TipHeight);
+            Assert.Equal(_btc.Header(fork + 1).Hash, client.HeaderAt(fork + 1)!.Hash);
+            Assert.Equal(_btc.Header(_btc.Tip).Hash, client.HeaderAt(_btc.Tip)!.Hash);
+        }
+
+        /// <summary>
+        /// A source that answers every request with the same stale header (a real side branch, with less work than the
+        /// best chain) adds nothing after its first answer: its turn ends there, and the sources after it are asked in
+        /// the same pass. It is kept, as an honest peer that knows a stale block is.
+        /// </summary>
+        [Fact]
+        public async Task ASourceThatRepeatsOneStaleHeader_EndsItsTurn_AndTheNextSourceIsAsked()
+        {
+            _btc.MineEmpty(6);
+            var repeater = new Source("10.9.0.1:8333", () => _btc);
+            var later = new Source("validator-b", () => _btc);
+            using var client = NewClient(new[] { repeater }, validators: () => new List<IBtcSource> { later });
+            client.ValidatorRound = TimeSpan.Zero;
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(_btc.Tip, client.TipHeight);
+
+            var stale = _btc.ForkAfter(_btc.Tip - 3);
+            stale.MineEmpty(1);
+            repeater.AlwaysAnswer = new List<BtcHeader> { stale.Header(stale.Tip) };
+            _btc.MineEmpty(4);
+            var asked = repeater.HeaderRequests;
+            var laterAsked = later.HeaderRequests;
+
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.True(repeater.HeaderRequests - asked <= 2, $"asked {repeater.HeaderRequests - asked} times in one pass");
+            Assert.True(later.HeaderRequests > laterAsked);
+            Assert.Equal(_btc.Tip, client.TipHeight);                                  // from the source after it
+            Assert.Equal(1, client.PeerCount);
+        }
+
+        /// <summary>
+        /// A source that moves its turn on a little with every answer, slowly, no longer holds the pass: no request
+        /// starts once the turn has run its time, and the sources after it are asked in the same pass. A turn that ran
+        /// its whole time without the best chain moving is not given again for a while.
+        /// </summary>
+        [Fact]
+        public async Task ASlowSourceThatKeepsMovingItsTurnOn_StopsBeingAsked_OnceTheTurnHasRunItsTime()
+        {
+            _btc.MineEmpty(2);
+            var fork = _btc.Tip;
+            var weak = _btc.ForkAfter(fork);
+            weak.MineEmpty(40);
+            _btc.MineEmpty(45);
+            // One header an answer, each a little late: a side branch the node does not yet hold, header after header.
+            var slow = new Source("validator-slow", () => weak) { AnswerCap = 1, AnswerDelay = TimeSpan.FromMilliseconds(100) };
+            var later = new Source("validator-later", () => _btc);
+            using var client = NewClient(new[] { new Source("10.9.0.1:8333", () => _btc) }, validators: () => new List<IBtcSource> { slow, later });
+            client.ValidatorRound = TimeSpan.Zero;
+            client.HeaderTurn = TimeSpan.FromSeconds(1);
+
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.InRange(slow.HeaderRequests, 3, 15);     // it moved on for a few answers, then its time was up
+            Assert.True(later.HeaderRequests >= 1);
+            Assert.Equal(_btc.Tip, client.TipHeight);
+            Assert.Equal(_btc.Header(_btc.Tip).Hash, client.HeaderAt(_btc.Tip)!.Hash);
+
+            var asked = slow.HeaderRequests;
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(asked, slow.HeaderRequests);       // left alone for a while
+            Assert.True(later.HeaderRequests >= 2);
+        }
+
+        /// <summary>
+        /// A header timed too far ahead is not followed yet, nor anything after it. A side branch that carries one adds
+        /// nothing checked however far it goes on, so the source is not asked on past it.
+        /// </summary>
+        [Fact]
+        public async Task ASideBranchWithAHeaderTimedTooFarAhead_IsNotAskedOnPastIt()
+        {
+            _btc.MineEmpty(6);
+            var current = _btc;
+            var source = new Source("10.9.0.1:8333", () => current);
+            using var client = NewClient(new[] { source });
+            await client.RunOnceAsync(CancellationToken.None);
+            Assert.Equal(_btc.Tip, client.TipHeight);
+
+            var stale = _btc.ForkAfter(_btc.Tip - 3);
+            stale.MineEmpty(30);
+            var firstStale = stale.Header(_btc.Tip - 2);
+            Assert.True(stale.Header(_btc.Tip - 1).Time > firstStale.Time);
+            var prior = BtcHeaderChain.Now;
+            try
+            {
+                // The node's clock is such that only the first header of the branch may be followed yet.
+                BtcHeaderChain.Now = () => firstStale.Time - BtcHeaderChain.MaxFutureSeconds;
+                current = stale;
+                source.AnswerCap = 1;
+                var asked = source.HeaderRequests;
+
+                await client.RunOnceAsync(CancellationToken.None);
+                Assert.True(source.HeaderRequests - asked <= 2, $"asked {source.HeaderRequests - asked} times in one pass");
+                Assert.Equal(_btc.Header(_btc.Tip).Hash, client.HeaderAt(_btc.Tip)!.Hash);
+                Assert.Equal(1, client.PeerCount);
+            }
+            finally { BtcHeaderChain.Now = prior; }
         }
 
         // ── Other validators as a source of headers ─────────────────────────────────────────────────────────

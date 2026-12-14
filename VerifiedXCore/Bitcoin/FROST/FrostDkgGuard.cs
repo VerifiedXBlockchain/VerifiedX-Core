@@ -150,8 +150,84 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// Group public key for a contract from the local contract record or the state trei
         /// (TokenizationV2 feature). Empty when the contract does not exist yet.
         /// </summary>
-        public static string ResolveOnChainGroupPublicKey(string smartContractUID)
+        public static string ResolveOnChainGroupPublicKey(string smartContractUID) =>
+            ResolveOnChainGroupPublicKey(smartContractUID, out _);
+
+        /// <summary>
+        /// Most ids whose answer <see cref="ResolveOnChainGroupPublicKeyAtTip"/> holds at one tip; an id past them is read
+        /// each time.
+        /// </summary>
+        internal const int MaxTipReads = 4096;
+
+        private static readonly object TipReadsLock = new();
+        private static readonly Dictionary<string, TipRead> TipReads = new(StringComparer.Ordinal);
+        private static (long Height, string Hash, long StateAppliedThrough, object? StateDb) TipReadsAt = (-2, string.Empty, -2, null);
+
+        /// <summary>One id's read at a tip: made by the caller that found no read of it, and waited on by any other.</summary>
+        private sealed class TipRead
         {
+            public readonly ManualResetEventSlim Done = new(false);
+            public string GroupKey = string.Empty;
+            public bool Kept;
+        }
+
+        private static (long Height, string Hash, long StateAppliedThrough, object? StateDb) TipNow()
+        {
+            var tip = Globals.LastBlock;
+            return (tip?.Height ?? -1, tip?.Hash ?? string.Empty, VerifiedXCore.Data.StateData.StateAppliedThrough, VerifiedXCore.Data.DbContext.DB_SmartContractStateTrei);
+        }
+
+        /// <summary>
+        /// <see cref="ResolveOnChainGroupPublicKey(string)"/>, read once an id for as long as the chain stays at the same
+        /// tip with the same state applied: reading a contract runs its body, and the answer cannot change until a block
+        /// is applied. Callers that ask for an id while it is being read wait for that read. A read that failed, that
+        /// overlapped a block being applied, or that was made while the state is not applied through the tip (a block
+        /// stored and not yet applied, or applied in part) is not held: the callers that waited on it read again.
+        /// </summary>
+        public static string ResolveOnChainGroupPublicKeyAtTip(string smartContractUID)
+        {
+            var at = TipNow();
+            if (Globals.TreisUpdating || at.StateAppliedThrough != at.Height) return ResolveOnChainGroupPublicKey(smartContractUID);
+
+            TipRead? read;
+            var mine = false;
+            lock (TipReadsLock)
+            {
+                if (!TipReadsAt.Equals(at)) { TipReads.Clear(); TipReadsAt = at; }
+                if (!TipReads.TryGetValue(smartContractUID, out read) && TipReads.Count < MaxTipReads)
+                {
+                    read = new TipRead();
+                    TipReads[smartContractUID] = read;
+                    mine = true;
+                }
+            }
+            if (read == null) return ResolveOnChainGroupPublicKey(smartContractUID);
+
+            if (mine)
+            {
+                try
+                {
+                    var applyingBefore = Globals.TreisUpdating;
+                    read.GroupKey = ResolveOnChainGroupPublicKey(smartContractUID, out var readFailed);
+                    read.Kept = !readFailed && !applyingBefore && !Globals.TreisUpdating && TipNow().Equals(at);
+                }
+                finally
+                {
+                    if (!read.Kept)
+                        lock (TipReadsLock)
+                            if (TipReads.TryGetValue(smartContractUID, out var held) && ReferenceEquals(held, read)) TipReads.Remove(smartContractUID);
+                    read.Done.Set();
+                }
+                return read.GroupKey;
+            }
+
+            read.Done.Wait();
+            return read.Kept ? read.GroupKey : ResolveOnChainGroupPublicKey(smartContractUID);
+        }
+
+        private static string ResolveOnChainGroupPublicKey(string smartContractUID, out bool readFailed)
+        {
+            readFailed = false;
             // A later key of a vault the chain watches (plan 8.8) is filed under a UID of its own, which is no contract.
             try
             {
@@ -159,7 +235,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (key != null && key.Generation > 0 && string.Equals(key.KeyUID, smartContractUID, StringComparison.Ordinal))
                     return key.GroupKeyHex ?? string.Empty;
             }
-            catch { }
+            catch { readFailed = true; }
 
             try
             {
@@ -167,7 +243,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (local != null && !string.IsNullOrWhiteSpace(local.FrostGroupPublicKey))
                     return local.FrostGroupPublicKey;
             }
-            catch { }
+            catch { readFailed = true; }
 
             try
             {
@@ -182,6 +258,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             catch (Exception ex)
             {
+                readFailed = true;
                 ErrorLogUtility.LogError($"ResolveOnChainGroupPublicKey({smartContractUID}) failed: {ex.Message}", "FrostDkgGuard");
                 return string.Empty;
             }

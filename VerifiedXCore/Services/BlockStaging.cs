@@ -102,14 +102,63 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Queue cost for a received block (local size, clamped to int, at least 1 KB). A block past the size limit was
-        /// not measured to its end, so it costs more than any budget holds and is not queued.
+        /// Queue cost for a received block: about the memory the decoded block holds while it waits, two bytes a
+        /// character of its text and a fixed amount for each text and object, at least 1 KB. It is counted from the
+        /// block's fields and writes nothing out: it runs for every block a peer sends, before any check of the block.
         /// </summary>
         public static int QueueCost(Block? block)
         {
-            var size = LocalSize(block);
-            if (size > (Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760)) return int.MaxValue;
-            return (int)Math.Max(1024, size);
+            if (block == null) return 1024;
+            long cost = 1024 + Held(block.ChainRefId) + Held(block.Hash) + Held(block.PrevHash) + Held(block.MerkleRoot)
+                + Held(block.StateRoot) + Held(block.Validator) + Held(block.ValidatorSignature) + Held(block.ValidatorAnswer)
+                + Held(block.AdjudicatorSignature) + Held(block.VrfProof) + Held(block.VrfMix) + Held(block.MembershipRecord);
+            if (block.Transactions != null)
+                foreach (var tx in block.Transactions)
+                    cost += HeldObjectBytes + (tx == null ? 0 : Held(tx.Hash) + Held(tx.ToAddress) + Held(tx.FromAddress) + Held(tx.Data) + Held(tx.Signature));
+            // Every entry holds its place in the list, an empty one too: each costs at least what an object does.
+            if (block.MembershipRun != null)
+                foreach (var record in block.MembershipRun)
+                    cost += record == null ? HeldObjectBytes : Held(record);
+            if (block.ConsensusCertificate is { } certificate)
+            {
+                cost += HeldObjectBytes + Held(certificate.BlockHash) + Held(certificate.WinnerAddress) + Held(certificate.PrevHash);
+                if (certificate.Attestations != null)
+                    foreach (var a in certificate.Attestations)
+                        cost += HeldObjectBytes + (a == null ? 0 : Held(a.CasterAddress) + Held(a.Signature) + Held(a.Text) + Held(a.Proof));
+            }
+            return (int)Math.Min(int.MaxValue, cost);
+        }
+
+        /// <summary>What an object of a decoded block takes beside its text: its own fields, and its place in a list.</summary>
+        internal const int HeldObjectBytes = 160;
+
+        /// <summary>What a decoded text takes: two bytes a character, and the text's own header.</summary>
+        private static long Held(string? text) => text == null ? 0 : 32 + 2L * text.Length;
+
+        private static long Held(List<AttestationWitness>? witnesses)
+        {
+            long cost = 0;
+            if (witnesses != null)
+                foreach (var w in witnesses)
+                    cost += HeldObjectBytes + (w == null ? 0 : Held(w.CasterAddress) + Held(w.Text) + Held(w.Signature));
+            return cost;
+        }
+
+        private static long Held(CasterMembershipRecord? record)
+        {
+            if (record == null) return 0;
+            long cost = HeldObjectBytes + Held(record.PrevRecordHash) + Held(record.RecordHash) + Held(record.ChangeType)
+                + Held(record.ChangedAddress) + Held(record.EpochHash);
+            if (record.Casters != null)
+                foreach (var c in record.Casters)
+                    cost += HeldObjectBytes + (c == null ? 0 : Held(c.Address) + Held(c.PeerIP) + Held(c.PublicKey));
+            if (record.Signatures != null)
+                foreach (var s in record.Signatures)
+                    cost += HeldObjectBytes + (s == null ? 0 : Held(s.SignerAddress) + Held(s.Signature));
+            if (record.Replaced != null)
+                foreach (var replaced in record.Replaced)
+                    cost += 8 + Held(replaced);
+            return cost;
         }
 
         /// <summary>
@@ -123,6 +172,7 @@ namespace VerifiedXCore.Services
             if (block == null) { reason = "null block"; return false; }
             if (block.ChainRefId != BlockchainData.ChainRef) { reason = "wrong chain"; return false; }
             if (block.Size < 0) { reason = "negative size"; return false; }
+            TrimCertificate(block);   // measured as it would be kept
             var size = LocalSize(block);
             var maxSize = Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760; // unset → config default (10 MB)
             if (size > maxSize) { reason = $"size {size} exceeds {maxSize}"; return false; }
@@ -167,7 +217,9 @@ namespace VerifiedXCore.Services
         /// Cuts a block's certificate down to entries that could count: named and signed, no longer than an address and a
         /// signature can be, one per address, at most <see cref="MaxCertificateEntries"/>. The certificate is not covered by the block's hash, so whoever passes a block
         /// on can add to it; a copy with a few hundred thousand empty entries still verified, and was too large to store.
-        /// An honest certificate (one attestation per committee member) is left as it is.
+        /// An honest certificate (one attestation per committee member) is left as it is. Each kept entry carries only what a
+        /// rule at the block's height reads (<see cref="ConsensusCertificateVerifier.KeepReadFields(CasterAttestation, long)"/>):
+        /// below Globals.SlashableMessageV2Height no text and no witnesses, before the block is sized or kept.
         /// </summary>
         public static void TrimCertificate(Block? block)
         {
@@ -181,6 +233,7 @@ namespace VerifiedXCore.Services
                 if (a == null || string.IsNullOrEmpty(a.CasterAddress) || string.IsNullOrEmpty(a.Signature)
                     || a.CasterAddress.Length > MaxAttestationAddressChars || a.Signature.Length > MaxAttestationSignatureChars
                     || !seen.Add(a.CasterAddress)) continue;
+                ConsensusCertificateVerifier.KeepReadFields(a, block!.Height);
                 kept.Add(a);
             }
             if (kept.Count != entries.Count)

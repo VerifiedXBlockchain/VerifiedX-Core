@@ -132,7 +132,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
 
                 // Generate unique ceremony ID. NEW-26: it is the contract UID (the validators attest the DKG for it).
-                var ceremonyId = FrostDkgAttestation.NewContractUid();
+                var ceremonyId = FrostDkgAttestation.NewContractUid(ownerAddress);
                 var currentTime = TimeUtil.GetTime();
 
                 // Create initial ceremony state
@@ -481,6 +481,28 @@ namespace VerifiedXCore.Bitcoin.Controllers
         }
 
         /// <summary>
+        /// The slashing gate's readout, as of this node's tip: every committee member, elector (of an emergency election at the
+        /// tip, and of the open term's rotation) and hard-coded seed that would hold no role from SlashBurnHeight, because it
+        /// was slashed, its exit was recorded, or no bond holds its stake, with why. Clear is true when there are none and
+        /// everything was read: run it before the height is set and again before the gate is reached. Read-only; answers
+        /// whether or not the gate is set.
+        /// </summary>
+        [HttpGet("GetSlashGateReadout")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public Task<string> GetSlashGateReadout()
+        {
+            try
+            {
+                var report = VerifiedXCore.Services.SlashBurnGateReadout.Compute();
+                return Task.FromResult(JsonConvert.SerializeObject(new { Success = true, Message = VerifiedXCore.Services.SlashBurnGateReadout.Line(report), Readout = report }));
+            }
+            catch (Exception ex)
+            {
+                return Task.FromResult(JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }));
+            }
+        }
+
+        /// <summary>
         /// Send the validator exit transaction for an address this wallet holds: the graceful way out. The validator
         /// stops counting on chain at once, and its bonded 5,000 VFX unlocks 1,200 blocks after the exit is mined.
         /// Works for a validator that is no longer running too (it is still bonded until it exits). If this node is
@@ -506,7 +528,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 return JsonConvert.SerializeObject(new
                 {
                     Success = ok,
-                    Message = ok ? $"Exit transaction sent{(stopped ? ", and this node has stopped validating" : "")}. The stake unlocks {VerifiedXCore.Services.ValidatorBond.ExitWaitBlocks} blocks after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults that hold coins, keep its node running with its key shares: it keeps signing for them, and their withdrawals still need its signature." : message,
+                    Message = ok ? $"Exit transaction sent{(stopped ? ", and this node has stopped validating" : "")}. The stake unlocks {VerifiedXCore.Services.ValidatorBond.WaitForAnExitNowWords} after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults that hold coins, keep its node running with its key shares: it keeps signing for them, and their withdrawals still need its signature." : message,
                     ExitTxHash = ok ? message : null,
                     Bond = VerifiedXCore.Services.ValidatorBond.Describe(address.Trim()),
                 });
@@ -568,7 +590,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 }
 
                 // Generate unique ceremony ID. NEW-26: it is the contract UID (the validators attest the DKG for it).
-                var ceremonyId = FrostDkgAttestation.NewContractUid();
+                var ceremonyId = FrostDkgAttestation.NewContractUid(ownerAddress);
                 var currentTime = TimeUtil.GetTime();
 
                 // Create initial ceremony state
@@ -1251,6 +1273,20 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     });
                 }
 
+                // From Globals.UnsweptResponseHeight a vault whose current key a departed holder still has a share of, long after
+                // its exit, is not offered for deposits: its key is being replaced first, and what still arrives is swept with the rest.
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldPastExit((Globals.LastBlock?.Height ?? 0) + 1, onlyVault: scUID)
+                        .FirstOrDefault(k => !k.Retired) is { } pastExit)
+                {
+                    return JsonConvert.SerializeObject(new
+                    {
+                        Success = false,
+                        KeyHeldPastExit = true,
+                        Message = $"DO NOT DEPOSIT: a holder of this vault's key ({pastExit.Holder}) left at block {pastExit.HolderExitHeight} and the key is not replaced yet. Ask again once its new key is in place.",
+                        SmartContractUID = scUID,
+                    });
+                }
+
                 // Bitcoin sent to a frozen vault is never credited; a caller about to deposit must be told.
                 var depositKind = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID);
                 return JsonConvert.SerializeObject(new
@@ -1263,6 +1299,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Attested = depositKind.Attested,
                     Legacy = depositKind.Legacy,
                     Frozen = depositKind.Frozen,
+                    depositKind.CustodyModel,
                     Note = depositKind.Note,
                     // A watched vault moved to a new key (plan 8.8) is deposited to at its current key's address.
                     DepositAddress = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(scUID)?.DepositAddress ?? vault.Feature.DepositAddress,
@@ -3964,6 +4001,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// and returns the exact messages the web wallet must sign for leader authentication.
         /// Call this first, sign the messages client-side, then call ExecuteMPCCeremonyRaw.
         /// </summary>
+        internal const string CoordinatorKeysFull = "This node has as many vault preparations waiting as it keeps; try again later (each waits an hour at most).";
+
         [HttpPost("PrepareMPCCeremonyRaw")]
         [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
         public async Task<string> PrepareMPCCeremonyRaw([FromBody] PrepareMPCCeremonyRawPayload payload)
@@ -3978,6 +4017,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     c.OwnerAddress == payload.OwnerAddress && !IsCeremonyTerminal(c.Status));
                 if (existingActive != null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Active ceremony already in progress.", ExistingCeremonyId = existingActive.CeremonyId });
+
+                // A full store of waiting coordinator keys refuses a new preparation before any validator is probed: no
+                // waiting key is dropped to make room (a user who signed for it could no longer execute).
+                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
+                    && !VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.HasRoom())
+                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
 
                 // Probe validators
                 var allValidators = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(Services.VBTCValidatorRegistry.GetPublicValidators(), (Globals.LastBlock?.Height ?? 0) + 1);   // S3C §7.1: exclusion-only (public mints never use S3C validators); NEW-26 (follow-up): funded only
@@ -3995,7 +4040,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Generate session ID and ceremony ID
                 var sessionId = Guid.NewGuid().ToString();
-                var ceremonyId = FrostDkgAttestation.NewContractUid(); // NEW-26: the contract UID
+                var ceremonyId = FrostDkgAttestation.NewContractUid(payload.OwnerAddress); // NEW-26: the contract UID
 
                 // Generate timestamps for the leader auth messages
                 var startTimestamp = TimeUtil.GetTime();
@@ -4007,17 +4052,30 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Sessions for reruns: a ceremony drops participants that fail it and runs again, and each run needs its
                 // own session signed by the owner. Signing these is optional; without them the ceremony runs once.
-                var retrySessions = Enumerable.Range(1, Services.FrostMPCService.MaxDkgAttempts - 1).Select(i =>
+                // From the signed-start height (TM-K1) every start is signed in full: the owner signs once more for each attempt,
+                // delegating its starts and round messages to a single-use key this node makes for the ceremony. Each rerun
+                // runs under its own vault UID, given here so the owner's delegation for it can name it.
+                var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight);
+                var coordinatorAddress = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(ceremonyId)?.Address : null;
+                if (signedStarts && coordinatorAddress == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
+                string? DelegationFor(string uid) => coordinatorAddress == null ? null
+                    : VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, uid, coordinatorAddress);
+                var delegationMessage = DelegationFor(ceremonyId);
+                var retrySessions = Enumerable.Range(1, Services.FrostMPCService.PreSignedAttemptsFor(signedStarts) - 1).Select(i =>
                 {
                     var retrySessionId = Guid.NewGuid().ToString();
                     var retryStart = startTimestamp + 2 * i;
+                    var retryUid = signedStarts ? FrostDkgAttestation.NewContractUid(payload.OwnerAddress) : null;
                     return new
                     {
                         SessionId = retrySessionId,
                         StartMessage = $"{retrySessionId}.{payload.OwnerAddress}.{retryStart}",
                         StartTimestamp = retryStart,
                         ShareDistributionMessage = $"{retrySessionId}.{payload.OwnerAddress}.{retryStart + 1}",
-                        ShareDistributionTimestamp = retryStart + 1
+                        ShareDistributionTimestamp = retryStart + 1,
+                        ContractUid = retryUid,
+                        DelegationMessage = retryUid == null ? null : DelegationFor(retryUid),
                     };
                 }).ToList();
 
@@ -4025,7 +4083,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 {
                     Success = true,
                     Message = "Sign both LeaderAuthMessages with your private key (ECDSA secp256k1) and submit via ExecuteMPCCeremonyRaw. " +
-                        "Also sign the messages in RetrySessions and submit them, so the ceremony can rerun without validators that fail it.",
+                        "Also sign the messages in RetrySessions and submit them, so the ceremony can rerun without validators that fail it." +
+                        (delegationMessage == null ? "" : " Sign DelegationMessage too and submit it as DelegationSignature: it lets this node's single-use coordinator key sign this vault's ceremony starts and round messages."),
+                    DelegationMessage = delegationMessage,
+                    CoordinatorAddress = coordinatorAddress,
                     CeremonyId = ceremonyId,
                     SessionId = sessionId,
                     OwnerAddress = payload.OwnerAddress,
@@ -4075,7 +4136,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Optional pre-signed sessions for reruns (see PrepareMPCCeremonyRaw).
                 var retryAuths = new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth>();
-                foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.MaxDkgAttempts - 1))
+                foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
                 {
                     if (string.IsNullOrEmpty(retry.SessionId) || retry.SessionId == payload.SessionId
                         || !SignatureService.VerifySignature(payload.OwnerAddress, $"{retry.SessionId}.{payload.OwnerAddress}.{retry.StartTimestamp}", retry.StartSignature)
@@ -4089,6 +4150,29 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         ShareDistributionSignature = retry.ShareDistributionSignature,
                         ShareDistributionTimestamp = retry.ShareDistributionTimestamp
                     });
+                }
+
+                // From the signed-start height (TM-K1): the owner's delegation to the coordinator key made at Prepare.
+                (VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey Key, string Signature)? delegation = null;
+                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight))
+                {
+                    if (string.IsNullOrEmpty(payload.DelegationSignature))
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "DelegationSignature is required: sign the DelegationMessage PrepareMPCCeremonyRaw returned." });
+                    var coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId);
+                    if (coordinator == null)
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareMPCCeremonyRaw again (a key is kept for an hour)." });
+                    if (!SignatureService.VerifySignature(payload.OwnerAddress,
+                            VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, payload.CeremonyId, coordinator.Address),
+                            payload.DelegationSignature))
+                        return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
+                    // Each rerun under the UID Prepare gave it, with the owner's delegation naming that UID.
+                    foreach (var retry in (payload.RetrySessions ?? new List<RawCeremonySession>()).Take(Services.FrostMPCService.PreSignedAttemptsFor(VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)) - 1))
+                        if (string.IsNullOrEmpty(retry.ContractUid) || string.IsNullOrEmpty(retry.DelegationSignature)
+                            || !SignatureService.VerifySignature(payload.OwnerAddress,
+                                VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, retry.ContractUid, coordinator.Address),
+                                retry.DelegationSignature))
+                            return JsonConvert.SerializeObject(new { Success = false, Message = $"Invalid delegation for retry session {retry.SessionId}" });
+                    delegation = (coordinator, payload.DelegationSignature);
                 }
 
                 // Anti-spam checks
@@ -4115,6 +4199,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 if (!_ceremonies.TryAdd(payload.CeremonyId, ceremony))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Failed to create ceremony" });
+                // The coordinator key is taken only now the ceremony is admitted: a request refused before this leaves it waiting.
+                if (delegation is { } claimed && !VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Claim(payload.CeremonyId, claimed.Key))
+                {
+                    _ceremonies.TryRemove(payload.CeremonyId, out _);
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "This ceremony's coordinator key was taken by another request." });
+                }
 
                 // Build pre-signed auth object
                 var preSignedAuth = new VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth
@@ -4123,8 +4213,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     StartSignature = payload.StartSignature,
                     StartTimestamp = payload.StartTimestamp,
                     ShareDistributionSignature = payload.ShareDistributionSignature,
-                    ShareDistributionTimestamp = payload.ShareDistributionTimestamp
+                    ShareDistributionTimestamp = payload.ShareDistributionTimestamp,
+                    DelegationSignature = delegation?.Signature,
+                    Coordinator = delegation?.Key,
                 };
+                foreach (var (retryAuth, retry) in retryAuths.Zip(payload.RetrySessions ?? new List<RawCeremonySession>()))
+                {
+                    retryAuth.Coordinator = delegation?.Key;
+                    retryAuth.DelegationSignature = delegation == null ? null : retry.DelegationSignature;
+                    retryAuth.ContractUid = delegation == null ? null : retry.ContractUid;
+                }
 
                 // Start background DKG with pre-signed auth
                 _ = Task.Run(async () =>
@@ -4542,6 +4640,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     kind.Legacy,
                     kind.FreezeHeight,
                     kind.Frozen,
+                    kind.CustodyModel,
                     VaultNote = kind.Note,
                     Address = address,
                     SmartContractUID = scUID,
@@ -4653,6 +4752,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                                 kind.Legacy,
                                 kind.FreezeHeight,
                                 kind.Frozen,
+                                kind.CustodyModel,
                                 DepositAddress = depositAddress,
                                 Balance = contractBalance,
                                 DepositAddressBalance = isOwner ? depositBalance : (decimal?)null,
@@ -4873,6 +4973,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     // A vault the chain watches can have several withdrawals open at once; each is listed with its
                     // Bitcoin transaction under Bitcoin.OpenWithdrawals.
                     Attested = VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID),
+                    CustodyModel = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.CustodyModelOf(scUID),
                     Bitcoin = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Vault(scUID)
                 });
             }
@@ -5134,6 +5235,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         kind.Legacy,
                         kind.FreezeHeight,
                         kind.Frozen,
+                        kind.CustodyModel,
                         Balance = kind.Attested ? VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.DepositBtc(v.SmartContractUID) : c?.Balance ?? 0M,
                         v.Feature.ValidatorAddressesSnapshot,
                         v.Feature.FrostGroupPublicKey,
@@ -5261,9 +5363,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         Vault = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID)
                     }));
                 var withdrawal = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Withdrawal(scUID, withdrawalRequestHash);
+                var custody = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.CustodyModelOf(scUID);
                 return Task.FromResult(JsonConvert.SerializeObject(withdrawal == null
-                    ? new { Success = false, Attested = true, Message = "No such withdrawal request is recorded on this vault. If it was just sent, it has not been mined yet.", Withdrawal = (object?)null }
-                    : new { Success = true, Attested = true, Message = "Withdrawal retrieved", Withdrawal = (object?)withdrawal }));
+                    ? new { Success = false, Attested = true, CustodyModel = custody, Message = "No such withdrawal request is recorded on this vault. If it was just sent, it has not been mined yet.", Withdrawal = (object?)null }
+                    : new { Success = true, Attested = true, CustodyModel = custody, Message = "Withdrawal retrieved", Withdrawal = (object?)withdrawal }));
             }
             catch (Exception ex)
             {
@@ -5316,6 +5419,28 @@ namespace VerifiedXCore.Bitcoin.Controllers
             catch (Exception ex)
             {
                 return Task.FromResult(JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" }));
+            }
+        }
+
+        /// <summary>
+        /// What secures vBTC, as chain state holds it: the bonded validator stake, the Bitcoin locked for vBTC.b, and every
+        /// public vault address (retired ones included) with the Bitcoin at it, its threshold and its holders. The same on
+        /// every node at the same height; read-only.
+        /// </summary>
+        [HttpGet("GetSecurityFigures")]
+        [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+        public async Task<string> GetSecurityFigures()
+        {
+            try
+            {
+                var figures = await Services.SecurityFigures.ComputeAsync(TimeSpan.FromSeconds(10));
+                return figures == null
+                    ? JsonConvert.SerializeObject(new { Success = false, Message = "The node is applying a block or recovering from a fork; ask again shortly." })
+                    : JsonConvert.SerializeObject(new { Success = true, Message = "Security figures retrieved", Figures = figures });
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Message = $"Error: {ApiErrorText.For(ex)}" });
             }
         }
 
@@ -5865,7 +5990,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 ContractAddress = VbtcBaseBridge.ContractAddress,
                 ChainId = VbtcBaseBridge.BaseChainId,
                 Network = VbtcBaseBridge.BaseNetworkDisplayName,
-                Abi = Services.BaseBridgeService.CONTRACT_ABI
+                // From Globals.BaseBridgeV6Height the contract is V6 (TM-B2): its ABI, and its message version.
+                Abi = Services.VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == Services.VbtcbTypedData.MessageVersionV6
+                    ? Services.BaseBridgeService.CONTRACT_ABI_V6 : Services.BaseBridgeService.CONTRACT_ABI,
+                MessageVersion = Services.VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1),
             });
         }
 
@@ -6305,6 +6433,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
         public string StartSignature { get; set; } = "";
         public long ShareDistributionTimestamp { get; set; }
         public string ShareDistributionSignature { get; set; } = "";
+        /// <summary>From the signed-start height (TM-K1): the vault UID PrepareMPCCeremonyRaw gave this rerun, and the owner's signature over its DelegationMessage.</summary>
+        public string? ContractUid { get; set; }
+        public string? DelegationSignature { get; set; }
     }
 
     public class ExecuteMPCCeremonyRawPayload
@@ -6316,6 +6447,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
         public string StartSignature { get; set; } = "";
         public long ShareDistributionTimestamp { get; set; }
         public string ShareDistributionSignature { get; set; } = "";
+        /// <summary>From the signed-start height (TM-K1): the owner's signature over the DelegationMessage PrepareMPCCeremonyRaw returned.</summary>
+        public string? DelegationSignature { get; set; }
         /// <summary>Optional signed sessions from the RetrySessions of PrepareMPCCeremonyRaw: one ceremony rerun each.</summary>
         public List<RawCeremonySession>? RetrySessions { get; set; }
     }

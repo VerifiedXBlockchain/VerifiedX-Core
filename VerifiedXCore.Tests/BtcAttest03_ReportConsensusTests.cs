@@ -22,7 +22,7 @@ namespace VerifiedXCore.Tests
     /// here goes through those two. The Bitcoin side is a chain of real blocks mined at regtest difficulty.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BtcAttest03_ReportConsensusTests : BtcAttestTestBase
+    public partial class BtcAttest03_ReportConsensusTests : BtcAttestTestBase
     {
         private const long Checkpoint = 4032; // the first block of a difficulty interval
         private const long First = Checkpoint + 1;
@@ -93,6 +93,66 @@ namespace VerifiedXCore.Tests
             Assert.Equal(3, next.Addresses.Count);
             Assert.DoesNotContain(Signers[3].Address, next.Addresses);
             Assert.Equal(4, BtcAttestStore.SignerSet(0)!.Addresses.Count); // the earlier epoch's set is a record, not rewritten
+        }
+
+        /// <summary>
+        /// From SeatRolesHeight an epoch's report signers are the seats in force at its first block (ValidatorSeats): a seat
+        /// whose heartbeats no block carries is a signer, an active validator that is not a seat is not, and an S3C
+        /// validator never is. Below the height the set is taken as before.
+        /// </summary>
+        [Fact]
+        public async Task FromSeatRolesHeight_TheReportSignersAreTheSeats()
+        {
+            var prior = (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks);
+            try
+            {
+                var next = H1 + BtcAttestRules.EpochBlocks;
+                Globals.SeatPopulationHeight = H1;                                             // the seats start with the recording
+                Globals.SeatChangePointBlocks = 100;
+                Globals.SeatRolesHeight = next;
+                await Start();
+                Assert.Equal(4, BtcAttestStore.SignerSet(0)!.Addresses.Count);                 // below the height: as before
+
+                var silentSeat = "xSilentSeatWithNoHeartbeat00000001";
+                var seats = new[] { Signers[0].Address, Signers[1].Address, silentSeat }.OrderBy(a => a, StringComparer.Ordinal).ToList();
+                VerifiedXCore.Data.DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Services.SeatSetRow>(VerifiedXCore.Services.ValidatorSeats.SetsCollection)
+                    .Upsert(new VerifiedXCore.Services.SeatSetRow { ChangePointHeight = VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(next - 1), Members = seats, Reference = 3 });
+                await Apply(next);
+
+                Assert.Equal(seats, BtcAttestStore.SignerSet(1)!.Addresses);
+                Assert.DoesNotContain(Signers[2].Address, BtcAttestStore.SignerSet(1)!.Addresses);   // active and funded, but no seat
+                Assert.Equal(3, BtcAttestRules.RequiredSignatures(3));                          // two thirds in integers, at least three
+            }
+            finally
+            {
+                (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = prior;
+            }
+        }
+
+        /// <summary>
+        /// A signer-set member whose heartbeats no block carries (a seat left out of the active list) is still reached to trade
+        /// report signatures, at the address this node's validator directory holds for it; a member known nowhere is not.
+        /// </summary>
+        [Fact]
+        public async Task ASignerOutsideTheActiveList_IsStillReachedForSignatures_ThroughTheValidatorDirectory()
+        {
+            await Start();
+            const string silentSeat = "xSilentSeatLeftOutOfTheActiveList1";
+            const string unknown = "xSeatThisNodeKnowsNoAddressFor0001";
+            Globals.NetworkValidators[silentSeat] = new VerifiedXCore.Models.NetworkValidator { Address = silentSeat, IPAddress = "10.20.30.40" };
+            try
+            {
+                var members = new HashSet<string>(new[] { Signers[0].Address, silentSeat, unknown }, StringComparer.Ordinal);
+                var peers = BtcReportService.SignatureExchangePeers(members, Globals.LastBlock.Height);
+                Assert.Contains(peers, p => p.ValidatorAddress == Signers[0].Address);
+                Assert.Contains(peers, p => p.ValidatorAddress == silentSeat && p.IPAddress == "10.20.30.40");
+                Assert.DoesNotContain(peers, p => p.ValidatorAddress == unknown);
+                Assert.DoesNotContain(peers, p => p.ValidatorAddress == Signers[1].Address);   // not a member
+            }
+            finally
+            {
+                Globals.NetworkValidators.TryRemove(silentSeat, out _);
+            }
         }
 
         /// <summary>
@@ -1088,7 +1148,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(buriedAt, Meta.TipHeight);
             Assert.Equal(quietThrough, Meta.EventsThroughHeight);
             Assert.Equal(0, BtcAttestStore.Total(vault.Uid).HeldSats);
-            await Refused(quiet, h + 1, "does not extend"); // once
+            await Refused(quiet, h + 1, "names the hash of the last block of its range"); // once: its range has moved on
 
             // The deposit just after the quiet day is reported as usual, with only the header it still needs.
             var report = Forward(at);

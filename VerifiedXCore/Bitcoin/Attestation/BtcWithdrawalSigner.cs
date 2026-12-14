@@ -117,6 +117,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var me = VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.Current;
                     // Where the key holders are, kept while they are active: asked for their share after they exit.
                     if (!string.IsNullOrEmpty(me)) VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.NoteActiveHolders();
+                    // A holder that has left says where it is now, and where the others that left said they are is asked:
+                    // apart from this loop, which signs without waiting for it.
+                    if (!string.IsNullOrEmpty(me)) VerifiedXCore.Bitcoin.FROST.FrostHolderEndpoints.KeepFound(me);
                     if (!string.IsNullOrEmpty(me)
                         && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.BitcoinAttestationRecordHeight
                         && VBTCCancellationVoteService.NodeIsAtNetworkHeight().Ready)
@@ -152,6 +155,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var signers = BtcVaultKeys.Holders(key);
                 if (!signers.Contains(me, StringComparer.Ordinal)) continue;
                 if (tipHeight < pin.PinnedAtVfxHeight + SettleBlocks + (long)Turn(pin.Txid, me, signers) * TurnBlocks) continue;
+                if (VerifiedXCore.Services.Finality.BitcoinActRefusal(pin.PinnedAtVfxHeight) != null) continue;
 
                 // Led by this node a moment ago: give Bitcoin's relay and the other signers time before trying again.
                 if (Attempts.TryGetValue(pin.Txid, out var last) && DateTime.UtcNow - last.At < TimeSpan.FromMinutes(last.Broadcast ? 30 : 3))

@@ -288,6 +288,238 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        // ── the answer is kept with the height it was read at ──
+
+        /// <summary>
+        /// A contract that declares the V1 Tokenization feature and evolves with the chain's height, whose code fails when
+        /// it is handed <paramref name="failsAt"/>: read at that height it is no V1 contract (its code does not run), read
+        /// at any other it is one.
+        /// </summary>
+        private string HeightDependentV1(string uid, long failsAt)
+        {
+            var evolving = new SmartContractFeatures
+            {
+                FeatureName = FeatureName.Evolving,
+                FeatureFeatures = Newtonsoft.Json.Linq.JArray.FromObject(new[]
+                {
+                    new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first", IsDynamic = true, EvolveBlockHeight = 1 },
+                    new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second", IsDynamic = true, EvolveBlockHeight = 2 },
+                }),
+            };
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, _owner.Address, new List<SmartContractFeatures> { evolving, V1Feature() }, name: "Evolving"));
+            const string head = "function DynamicEvolve(evoDate : int, evoBlock : int) : int";
+            var at = source.IndexOf(head, StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            at = source.IndexOf('{', at) + 1;
+            source = source.Insert(at, Environment.NewLine + "   var fails = 1 / (evoBlock - " + failsAt + ")" + Environment.NewLine);
+            // Written by hand, as anyone can: the conversions the writer's evolve functions use are not timeless built-ins.
+            source = System.Text.RegularExpressions.Regex.Replace(source, @"\bstring\(\w+\)", "\"0\"");
+            source = System.Text.RegularExpressions.Regex.Replace(source, @"\bint\(\w+\)", "0");
+            var body = NEW29_ContractCodeTests.Body(source);
+            Assert.Null(LedgerIntegrityRules.NotTimelessBecause(body));
+            Save(uid, body);
+            return body;
+        }
+
+        /// <summary>
+        /// A node read a contract at its own tip while judging a transaction that was then refused, and kept the answer.
+        /// Later, judging a block, it answered from what it had kept instead of reading the contract at the block's height
+        /// as every other node did, so it alone refused the block. The answer is kept with the height it was read at, and
+        /// a block is judged by the contract as it reads at the block's height, whatever this node judged before.
+        /// </summary>
+        [Fact]
+        public async Task ARefusedTransaction_DoesNotChangeHowALaterBlockReadsTheContract()
+        {
+            var priorRule = Globals.PathAuditRulesHeight;
+            Globals.PathAuditRulesHeight = _gate; // in a block the contract is handed the block before it
+            try
+            {
+                var uid = Guid.NewGuid().ToString("N") + ":1790700005";
+                var block = Globals.LastBlock.Height + 10;                                    // read at the block before it
+                var body = HeightDependentV1(uid, failsAt: block - 1);
+                var transfer = Tx(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = _other.Address, Data = body } }, TransactionType.TKNZ_TX);
+                var blockTime = TimeUtil.GetTime();
+
+                // Every node reading the block: at the block's height the contract is no V1 contract.
+                var before = await TransactionValidatorService.VerifyTX(transfer, false, true, false, null, false, block, blockTime);
+                Assert.True(before.Item1, before.Item2);
+
+                // This node is sent the transaction now: at its tip the contract reads as V1, and the transaction is refused.
+                var admission = await TransactionValidatorService.VerifyTX(transfer);
+                Assert.False(admission.Item1);
+                Assert.Equal(LedgerIntegrityRules.VbtcV1RetiredMessage, admission.Item2);
+
+                // The block reads as it did before, live and in a download.
+                Assert.Equal(before, await TransactionValidatorService.VerifyTX(transfer, false, true, false, null, false, block, blockTime));
+                Assert.Equal(before, await TransactionValidatorService.VerifyTX(transfer, true, true, false, null, false, block, blockTime));
+
+                // A block at a height where the contract reads as V1 still refuses it.
+                var atTip = await TransactionValidatorService.VerifyTX(transfer, false, true, false, null, false, Globals.LastBlock.Height + 1, blockTime);
+                Assert.False(atTip.Item1);
+                Assert.Equal(LedgerIntegrityRules.VbtcV1RetiredMessage, atTip.Item2);
+            }
+            finally { Globals.PathAuditRulesHeight = priorRule; }
+        }
+
+        /// <summary>
+        /// Code that failed three times in a row is not run again for a while, and is answered "not V1" meanwhile. Code that
+        /// fails only at some heights was held at every height, so a node that had judged it at a height where it fails
+        /// answered a block at another height differently from a node that had not. The failure is held for the height it
+        /// was read at only: a block at another height is judged by the code as it reads there, on every node.
+        /// </summary>
+        [Fact]
+        public async Task AFailureHeldAtOneHeight_DoesNotDecideABlockAtAnother()
+        {
+            var priorRule = Globals.PathAuditRulesHeight;
+            var priorClock = VBTCService.DecompileClockMs;
+            Globals.PathAuditRulesHeight = _gate; // in a block the contract is handed the block before it
+            VBTCService.DecompileClockMs = () => 5_000_000; // the three failures fall within one hold
+            try
+            {
+                var uid = Guid.NewGuid().ToString("N") + ":1790700006";
+                var tip = Globals.LastBlock.Height;
+                var body = HeightDependentV1(uid, failsAt: tip);                              // fails where admission reads it
+                var transfer = Tx(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = _other.Address, Data = body } }, TransactionType.TKNZ_TX);
+                var blockTime = TimeUtil.GetTime();
+                var reads = 0;
+                SmartContractMain.DecompileForTests = text => { if (text == body) reads++; };
+
+                // Three transactions judged at this node's tip: the code fails each time, and the failure is now held.
+                for (var i = 0; i < 3; i++)
+                    Assert.NotEqual(LedgerIntegrityRules.VbtcV1RetiredMessage, (await TransactionValidatorService.VerifyTX(transfer)).Item2);
+                reads = 0;
+                Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(transfer, tip + 1));
+                Assert.Equal(0, reads);                                                        // held at that height: not run again
+
+                // A block read at the same height gets the answer the code gives there: not V1.
+                var sameHeight = await TransactionValidatorService.VerifyTX(transfer, false, true, false, null, false, tip + 1, blockTime);
+                Assert.True(sameHeight.Item1, sameHeight.Item2);
+
+                // A block read at another height, where the code runs and declares V1, is refused, as a node that never
+                // judged the transaction refuses it.
+                var other = tip + 10;
+                var otherHeight = await TransactionValidatorService.VerifyTX(transfer, false, true, false, null, false, other, blockTime);
+                Assert.False(otherHeight.Item1);
+                Assert.Equal(LedgerIntegrityRules.VbtcV1RetiredMessage, otherHeight.Item2);
+                Assert.Equal(LedgerIntegrityRules.VbtcV1RetiredMessage, (await TransactionValidatorService.VerifyTX(transfer, true, true, false, null, false, other, blockTime)).Item2);
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                VBTCService.DecompileClockMs = priorClock;
+                Globals.PathAuditRulesHeight = priorRule;
+            }
+        }
+
+        /// <summary>Code that fails before it is handed any height fails alike at every height, so its failure is held at every height.</summary>
+        [Fact]
+        public void AFailureReadWithoutAHeight_IsHeldAtEveryHeight()
+        {
+            var priorClock = VBTCService.DecompileClockMs;
+            var priorTip = Globals.LastBlock;
+            VBTCService.DecompileClockMs = () => 5_000_000;
+            var uid = Guid.NewGuid().ToString("N") + ":1736000003";
+            var body = V1Body(uid);
+            Save(uid, body);
+            var transfer = Tx(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = _other.Address, Data = body } }, TransactionType.TKNZ_TX);
+            var reads = 0;
+            try
+            {
+                SmartContractMain.DecompileForTests = text => { if (text == body) { reads++; throw new FormatException("not base64"); } };
+                for (var i = 0; i < 3; i++)
+                    Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(transfer, Globals.LastBlock.Height + 1));
+                Assert.Equal(3, reads);
+
+                Globals.LastBlock = new Block { Height = priorTip.Height + 5 };
+                Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(transfer, Globals.LastBlock.Height + 1));
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), priorTip.Height + 50))
+                    Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(transfer, priorTip.Height + 50));
+                Assert.Equal(3, reads);
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                VBTCService.DecompileClockMs = priorClock;
+                Globals.LastBlock = priorTip;
+            }
+        }
+
+        /// <summary>
+        /// A transaction its sender did not sign is refused before any rule runs the code of a contract it names, so no
+        /// number of them counts toward holding a failure. A signed one still reads the contract and is refused as V1.
+        /// </summary>
+        [Fact]
+        public async Task ATransactionNobodySigned_NeverRunsTheContractItNames()
+        {
+            var priorRule = Globals.PathAuditRulesHeight;
+            var priorClock = VBTCService.DecompileClockMs;
+            Globals.PathAuditRulesHeight = _gate;
+            VBTCService.DecompileClockMs = () => 5_000_000;
+            try
+            {
+                var uid = Guid.NewGuid().ToString("N") + ":1790700007";
+                var tip = Globals.LastBlock.Height;
+                var body = HeightDependentV1(uid, failsAt: tip);
+                var signed = Tx(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = _other.Address, Data = body } }, TransactionType.TKNZ_TX);
+                var forged = Tx(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = _other.Address, Data = body } }, TransactionType.TKNZ_TX);
+                forged.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(forged.Hash, _other.Key, _other.Pub);
+                var unsigned = Tx(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = _other.Address, Data = body } }, TransactionType.TKNZ_TX);
+                unsigned.Signature = null;
+                var reads = 0;
+                SmartContractMain.DecompileForTests = text => { if (text == body) reads++; };
+
+                for (var i = 0; i < 4; i++)
+                {
+                    var forgedVerdict = await TransactionValidatorService.VerifyTX(forged);
+                    Assert.False(forgedVerdict.Item1);
+                    Assert.Equal("Signature Failed to verify.", forgedVerdict.Item2);
+                    var unsignedVerdict = await TransactionValidatorService.VerifyTX(unsigned);
+                    Assert.False(unsignedVerdict.Item1);
+                    Assert.Equal("Signature cannot be null.", unsignedVerdict.Item2);
+                }
+                Assert.Equal(0, reads);
+
+                // Nothing is held: the rule still runs the code. In a block where the code declares V1 the transaction is refused.
+                Assert.Null(LedgerIntegrityRules.VbtcV1Frozen(signed, tip + 1));
+                Assert.Equal(1, reads);
+                var refused = await TransactionValidatorService.VerifyTX(signed, false, true, false, null, false, tip + 10, TimeUtil.GetTime());
+                Assert.False(refused.Item1);
+                Assert.Equal(LedgerIntegrityRules.VbtcV1RetiredMessage, refused.Item2);
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                VBTCService.DecompileClockMs = priorClock;
+                Globals.PathAuditRulesHeight = priorRule;
+            }
+        }
+
+        /// <summary>A contract whose reading does not depend on the height is read once, at any height, as before.</summary>
+        [Fact]
+        public void AContractThatDoesNotEvolve_IsReadOnce_AtAnyHeight()
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1736000002";
+            var body = V1Body(uid);
+            Save(uid, body);
+            var reads = 0;
+            var priorTip = Globals.LastBlock;
+            try
+            {
+                SmartContractMain.DecompileForTests = text => { if (text == body) reads++; };
+                Assert.True(VBTCService.IsVbtcV1Contract(SmartContractStateTrei.GetSmartContractState(uid)));
+                Globals.LastBlock = new Block { Height = priorTip.Height + 5 };
+                Assert.True(VBTCService.IsVbtcV1Contract(SmartContractStateTrei.GetSmartContractState(uid)));
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), priorTip.Height + 50))
+                    Assert.True(VBTCService.IsVbtcV1Contract(SmartContractStateTrei.GetSmartContractState(uid)));
+                Assert.Equal(1, reads);
+            }
+            finally
+            {
+                SmartContractMain.DecompileForTests = null;
+                Globals.LastBlock = priorTip;
+            }
+        }
+
         private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
     }
 }

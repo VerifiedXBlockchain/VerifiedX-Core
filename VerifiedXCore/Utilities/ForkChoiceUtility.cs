@@ -86,8 +86,16 @@ namespace VerifiedXCore.Utilities
         {
             if (block?.ConsensusCertificate?.Attestations == null)
                 return 0;
+            // From the V2 height, as block validation counts it: each entry's carried text, read against the block, by the
+            // block's own attestors (CountAttestationsAsAt judges it as its validation does).
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+            {
+                var v2 = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+                ConsensusCertificateVerifier.CountAttestationsAsAt(block, block.ConsensusCertificate.Attestations, int.MaxValue, v2);
+                return v2.Count;
+            }
             var attestorSet = ConsensusCertificateVerifier.AttestorSetFor(block);
-            var msg = ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            var msg = ConsensusMessageFormatter.FormatAttestation(block.Height, block.Hash, block.Validator, block.PrevHash);
             // From the height, as block validation counts it: one check per committee member at most.
             if (block.Height >= Globals.CertificateCheckBoundHeight)
             {

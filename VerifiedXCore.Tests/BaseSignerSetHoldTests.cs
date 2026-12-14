@@ -1,0 +1,117 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.EllipticCurve;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The V6 Base list is P and the seats that left P whose bond still holds the stake. From SlashBurnHeight a seat whose
+    /// exit point was still locked there is held through the evidence window, so it stays on the list that much longer, and
+    /// the key it last gave is looked up over that hold. A seat freed before the gate goes as before. For P of three to 512.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class BaseSignerSetHoldTests : IDisposable
+    {
+        private const long Gate = 10_000;
+        private const long ChangePoint = 15_000;
+        private const long Tip = 15_050;
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly (long, long, long, long, long) _prior =
+            (Globals.SeatPopulationHeight, Globals.SeatChangePointBlocks, Globals.SeatSignOfLifeBlocks, Globals.SlashBurnHeight, Globals.SigningRecordBlocks);
+
+        public BaseSignerSetHoldTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"basehold_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+            Globals.SeatPopulationHeight = 0;
+            Globals.SeatChangePointBlocks = 100;
+            Globals.SeatSignOfLifeBlocks = 100;
+            Globals.SlashBurnHeight = Gate;
+            Globals.SigningRecordBlocks = Globals.SigningRecordStandardBlocks;
+            VBTCValidatorRegistry.InvalidateCache();
+        }
+
+        public void Dispose()
+        {
+            (Globals.SeatPopulationHeight, Globals.SeatChangePointBlocks, Globals.SeatSignOfLifeBlocks, Globals.SlashBurnHeight, Globals.SigningRecordBlocks) = _prior;
+            VBTCValidatorRegistry.InvalidateCache();
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private sealed record Seat(string Pub, string Address);
+
+        private static Seat NewSeat()
+        {
+            var key = new PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            return new Seat(pub, AccountData.GetHumanAddress(pub));
+        }
+
+        /// <summary>A block at <paramref name="height"/> carrying a heartbeat from each seat, with its key.</summary>
+        private static void Heartbeats(long height, IEnumerable<Seat> seats) =>
+            BlockchainData.GetBlocks().InsertSafe(new Block
+            {
+                Height = height, Hash = $"hb{height}-{Guid.NewGuid():N}",
+                Transactions = seats.Select(s => new Transaction
+                {
+                    TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, FromAddress = s.Address, ToAddress = s.Address, Hash = $"t{height}{s.Address}",
+                    Data = JsonConvert.SerializeObject(new { ValidatorAddress = s.Address, IPAddress = "10.0.0.1", FrostPublicKey = s.Pub }),
+                }).ToList(),
+            });
+
+        /// <summary>A seat that left P at <paramref name="exitPoint"/>, its bond's exit recorded there.</summary>
+        private static void LeftAt(Seat seat, long exitPoint)
+        {
+            DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                .Upsert(new ValidatorSeatRow { Address = seat.Address, State = SeatState.Out, ExitPointHeight = exitPoint });
+            DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
+                .Upsert(new ValidatorBondRow { Address = seat.Address, BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = exitPoint });
+        }
+
+        private static string Base(Seat s) => BaseSignerSetPolicy.BaseAddressOf(s.Pub).ToLowerInvariant();
+
+        [Theory]
+        [InlineData(3)]
+        [InlineData(10)]
+        [InlineData(512)]
+        public void ASeatLeftAfterTheGate_StaysOnTheBaseListThroughItsHold_AndOneFreedBeforeItGoes(int n)
+        {
+            var p = Enumerable.Range(0, n).Select(_ => NewSeat()).ToList();
+            var (held, freed) = (NewSeat(), NewSeat());
+            DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection)
+                .Upsert(new SeatSetRow { ChangePointHeight = ChangePoint, Members = p.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = n });
+            LeftAt(held, Gate);                    // its exit point is the gate: held 14,500 blocks
+            LeftAt(freed, Gate - 1_200);           // freed by the gate's own block: stays free
+            Heartbeats(Gate - 50, new[] { held });
+            Heartbeats(Gate - 1_250, new[] { freed });
+            Heartbeats(Tip - 50, p);
+
+            // Its last key was given long before the old window (sign of life + change point + 1,200 blocks) began.
+            Assert.True(Gate - 50 < Tip - (Globals.SeatSignOfLifeBlocks + Globals.SeatChangePointBlocks + ValidatorBond.ExitWaitBlocks));
+            Assert.Equal(held.Pub, BaseSignerSetPolicy.SeatContactsV6(Tip)[held.Address].PublicKey);
+            var target = BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!;
+            Assert.Equal(p.Append(held).Select(Base).OrderBy(a => a, StringComparer.Ordinal), target);
+            Assert.DoesNotContain(Base(freed), target);
+
+            // Below the gate the hold is 1,200 blocks: the seat that left is off the list, as before.
+            Globals.SlashBurnHeight = long.MaxValue;
+            VBTCValidatorRegistry.InvalidateCache();
+            Assert.False(BaseSignerSetPolicy.SeatContactsV6(Tip).ContainsKey(held.Address));
+            Assert.Equal(p.Select(Base).OrderBy(a => a, StringComparer.Ordinal), BaseSignerSetPolicy.TargetV6(ChangePoint, Tip + 1)!);
+        }
+    }
+}

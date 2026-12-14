@@ -56,7 +56,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// One pass: the keys that are due, the vaults holding the most Bitcoin first; this validator leads at most one
+        /// One pass: the keys that are due, those a departed holder still has a share of long after its exit first
+        /// (Globals.UnsweptResponseHeight), then the vaults holding the most Bitcoin; this validator leads at most one
         /// ceremony, for the first whose turn has come to it. Returns the vaults it led a re-key for.
         /// </summary>
         internal static async Task<List<string>> TickAsync(string me, long tipHeight)
@@ -65,10 +66,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var eligible = Eligible(tipHeight);
             if (!eligible.Contains(me, StringComparer.Ordinal)) return led;
 
+            // From Globals.UnsweptResponseHeight a key a departed holder still has a share of, long after its exit, goes first.
+            var pastExit = BtcVaultKeys.HeldPastExit(tipHeight + 1).Where(k => !k.Retired).Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal);
             var due = BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
                 .Find(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0).ToList()
                 .Where(k => VBTCChainView.GetVault(k.SmartContractUID) is { } v && !v.Feature.IsS3C)
-                .OrderByDescending(k => BtcAttestStore.Total(k.SmartContractUID).HeldSats).ThenBy(k => k.ScriptHex, StringComparer.Ordinal)
+                .OrderByDescending(k => pastExit.Contains(k.ScriptHex))
+                .ThenByDescending(k => BtcAttestStore.Total(k.SmartContractUID).HeldSats).ThenBy(k => k.ScriptHex, StringComparer.Ordinal)
                 .ToList();
             foreach (var key in due)
             {
@@ -144,7 +148,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vault == null) return (false, "the vault is not in state");
             var all = VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetPublicValidators(), tip + 1);
             var reachable = await FrostMPCService.ProbeValidatorReachability(all);
-            var share = FrostDkgAttestation.RekeyParticipation(tip + 1);
+            // The 80% step only when a key from the reachable validators would leave the vault better off (BtcVaultKeys.RekeySteppedDown,
+            // as block validation judges it); the result is checked again on who actually took part.
+            var steppedDown = BtcVaultKeys.RekeySteppedDown(key, reachable.Select(v => v.ValidatorAddress), tip + 1);
+            var share = FrostDkgAttestation.RekeyParticipation(tip + 1, steppedDown ? key.RekeyDueSinceVfxHeight : 0);
             var shortfall = FrostDkgAttestation.PreCeremonyShortfall(reachable.Count, false, all.Count, share);
             if (shortfall != null) return (false, shortfall);
 
@@ -155,7 +162,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 rekeyOf: vaultUid, newContractUid: () => BtcVaultKeys.NewKeyUid(key, me));
             var result = run.Result;
             if (result == null || string.IsNullOrEmpty(run.ContractUID)) return (false, run.Error ?? "the key ceremony did not complete");
-            var resultError = FrostDkgAttestation.CeremonyResultError(run.ContractUID!, result.GroupPublicKey, result.TaprootAddress, result.DKGProof, result.ParticipantAddresses, false, me, rekeyOf: vaultUid);
+            var resultError = FrostDkgAttestation.CeremonyResultError(run.ContractUID!, result.GroupPublicKey, result.TaprootAddress, result.DKGProof, result.ParticipantAddresses, false, me, rekeyOf: vaultUid,
+                rekeySteppedDown: steppedDown && BtcVaultKeys.RekeySteppedDown(key, result.ParticipantAddresses ?? new List<string>(), tip + 1));
             if (resultError != null) return (false, resultError);
 
             var rekey = new BtcRekey { ContractUID = vaultUid, DKGProof = result.DKGProof ?? "" };

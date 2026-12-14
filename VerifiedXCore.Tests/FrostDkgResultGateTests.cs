@@ -158,5 +158,52 @@ namespace VerifiedXCore.Tests
             Assert.True(session.EnterResultAsk("198.51.100.0/24"));
             Assert.False(session.EnterResultAsk("198.51.100.0/24"));  // a refused request took no place
         }
+
+        /// <summary>
+        /// A result request signed by the session's leader has places of its own, keyed by the leader, wherever it comes
+        /// from: one leaving from another address than its start (a proxy, or a start a participant relayed that arrived
+        /// first) was counted with its network, and a host there holding unread requests had it refused and the validator
+        /// left out. An unsigned request, or one signed by someone else, is counted with its network as before.
+        /// </summary>
+        [Fact]
+        public void ALeadersSignedResultRequest_HasPlacesOfItsOwn_WhateverNetworkItComesFrom()
+        {
+            var prior = Globals.CeremonyStartSignedHeight;
+            try
+            {
+                Globals.CeremonyStartSignedHeight = 0;
+                var key = new EllipticCurve.PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                var leader = VerifiedXCore.Data.AccountData.GetHumanAddress(pub);
+                var other = new EllipticCurve.PrivateKey("secp256k1");
+                var otherPub = "04" + Convert.ToHexString(other.publicKey().toString()).ToLowerInvariant();
+                var session = Held();
+                session.LeaderAddress = leader;
+                session.StartRemoteIp = "192.0.2.10";
+                IHeaderDictionary Signed(string caller, EllipticCurve.PrivateKey k, string p)
+                {
+                    using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, "http://x/");
+                    FrostReadAuth.Sign(request, FrostReadAuth.DkgResult, session.SessionId, caller, m => VerifiedXCore.Services.SignatureService.CreateSignature(m, k, p));
+                    var headers = new HeaderDictionary();
+                    foreach (var h in request.Headers) headers[h.Key] = h.Value.First();
+                    return headers;
+                }
+                var neighbour = IPAddress.Parse("198.51.100.77");
+
+                var byLeader = FrostStartup.ResultAskSource(session, neighbour, Signed(leader, key, pub), session.SessionId);
+                Assert.Equal("leader:" + leader, byLeader);
+                // The neighbours' requests are counted with their network, and fill only its places.
+                var network = FrostStartup.ResultAskSource(session, neighbour, new HeaderDictionary(), session.SessionId);
+                Assert.NotEqual(byLeader, network);
+                for (var i = 0; i < DKGSession.MAX_RESULT_ASKS_PER_SOURCE; i++) Assert.True(session.EnterResultAsk(network));
+                Assert.False(session.EnterResultAsk(network));
+                Assert.True(session.EnterResultAsk(byLeader));
+                // Signed by somebody else as the leader: the network's count.
+                var otherAddress = VerifiedXCore.Data.AccountData.GetHumanAddress(otherPub);
+                Assert.Equal(network, FrostStartup.ResultAskSource(session, neighbour, Signed(otherAddress, other, otherPub), session.SessionId));
+                Assert.Equal(network, FrostStartup.ResultAskSource(session, neighbour, Signed(leader, other, otherPub), session.SessionId));
+            }
+            finally { Globals.CeremonyStartSignedHeight = prior; }
+        }
     }
 }

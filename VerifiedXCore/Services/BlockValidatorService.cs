@@ -245,6 +245,11 @@ namespace VerifiedXCore.Services
             {
                 _cleanBlockStreak = 0;
             }
+            // Nor is a slashing state a quorum outvoted made the chain's by blocks applied on it.
+            else if (StateTreiStatusService.SlashDigestOutvoted() != null)
+            {
+                _cleanBlockStreak = 0;
+            }
             // A failed restore's stop is lifted only by a restore that succeeds or a rebuild, never by a
             // clean streak on the wiped state.
             else if (SnapshotRestoreUtility.StateDestroyedByFailedRestore || StateTreiStatusService.GetStatus() is { } st && (st.RestoreDestroyed == true || st.RebuildInProgress == true))
@@ -261,6 +266,47 @@ namespace VerifiedXCore.Services
                     "BlockValidatorService");
             }
         }
+
+        private static string? _lastOutvotedRefusal;
+
+        /// <summary>
+        /// Logs that a node outvoted on the slashing digest refused <paramref name="block"/>: once per block (a block delivered
+        /// again, by gossip or a download, says nothing more), with the outvoted mark that holds it.
+        /// </summary>
+        private static void NoteOutvotedRefusal(Block block, string outvoted, bool alreadyLogged = false)
+        {
+            var key = $"{block.Height}|{block.Hash}";
+            if (Interlocked.Exchange(ref _lastOutvotedRefusal, key) == key || alreadyLogged) return;
+            ErrorLogUtility.LogError($"Block {block.Height} ({block.Hash}) not judged: this node was outvoted on the slashing digest ({outvoted}). Rebuild the state ('rebuildstate') or restore a snapshot.",
+                "BlockValidatorService.ValidateBlock()-slashDigestOutvoted");
+        }
+
+        /// <summary>
+        /// For a block whose certificate was refused, from the evidence height: the outvoted fault's message when a quorum of
+        /// otherwise valid texts signed one digest other than this node's (ConsensusCertificateVerifier.TallyDigests), or null.
+        /// When it is not that, the digests the certificate's otherwise valid texts signed are logged once per block and tally,
+        /// so a split with no quorum is visible. A fault reading the table is logged and is not an outvote.
+        /// </summary>
+        private static string? DigestRefusal(Block block)
+        {
+            if (!SlashDigest.Active(block.Height)) return null;
+            ConsensusCertificateVerifier.DigestTally? tally;
+            try { tally = ConsensusCertificateVerifier.TallyDigests(block); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Block {block.Height}: the slashing digests its certificate signed could not be tallied: {ex.Message}", "BlockValidatorService.DigestRefusal()");
+                return null;
+            }
+            if (tally == null) return null;
+            if (tally.Outvoting is { } theirs)
+                return SlashDigest.OutvotedFault(block, tally.Local!, theirs.Digest, theirs.Count, tally.Need).Message;
+            var line = $"Block {block.Height} ({block.Hash}): certificate refused; otherwise valid texts by slashing digest: {tally.Describe()}.";
+            if (Interlocked.Exchange(ref _lastDigestTally, line) != line)
+                LogUtility.Log(line, "BlockValidatorService.ValidateBlock()-slashDigestTally");
+            return null;
+        }
+
+        private static string? _lastDigestTally;
 
         /// <summary>Test seam: forgets the probation streak and verdict.</summary>
         internal static void ResetProbationForTests()
@@ -590,7 +636,16 @@ namespace VerifiedXCore.Services
         {
             try
             {
-                return await StateData.UpdateTreis(block);
+                // The first block applied once synced: what the node holds before it is taken as seen, so the notices tell
+                // only what this block and later ones change.
+                var notices = Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning;
+                if (notices) SeatNotices.PrimeIfNeeded(block.Height - 1);
+                var applied = await StateData.UpdateTreis(block);
+                // Once the block's state is in (the bonds and seats it moved): bonds funded, seats aged, queued or entered,
+                // and the join alarm, on a synced node. Display only; it never throws.
+                if (applied && Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning)
+                    SeatNotices.AfterCommit(block.Height);
+                return applied;
             }
             catch (Exception ex)
             {
@@ -747,6 +802,8 @@ namespace VerifiedXCore.Services
 
             await ValidateBlockSemaphore.WaitAsync();
             using var judging = MembershipChain.Judging(block); // committee reads in this validation: the chain's and this block's own
+            // Its certificate's entries carry only what a rule at its height reads, before anything judges or stores it.
+            ConsensusCertificateVerifier.KeepReadFields(block);
 
             long? committedHeight = null; // set once the block is written: from then on a failure leaves the state behind it
             Action? undoCarriedRecord = null; // set once the block's record replaces siblings, cleared once the block is taken
@@ -757,7 +814,9 @@ namespace VerifiedXCore.Services
                 // rebuild held the lock and did not finish)
                 if (BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning
                     || SnapshotRestoreUtility.StateDestroyedByFailedRestore
-                    || VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks())
+                    || VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks()
+                    // Nor while a burn a stop cut off owes its debit and cannot be completed (no block is applied here now).
+                    || SlashingEvidence.HoldsBlocks())
                 {
                     return false;
                 }
@@ -770,6 +829,14 @@ namespace VerifiedXCore.Services
 
                 if (block?.Height <= Globals.LastBlock.Height)
                     return block.Hash == Globals.LastBlock.Hash;
+
+                // A node outvoted on the slashing digest judges no block until its state is rebuilt or restored (slashing
+                // design v1 §8): its slashing state is not the chain's. Said once per block, not on every delivery.
+                if (block != null && StateTreiStatusService.SlashDigestOutvoted() is { } outvoted)
+                {
+                    NoteOutvotedRefusal(block, outvoted);
+                    return false;
+                }
 
                 if (block?.Height % 150 == 0)
                 {
@@ -861,6 +928,15 @@ namespace VerifiedXCore.Services
                     return result;//block rejected due to chainref difference
                 }
 
+                // From the finality enforce height a release's checkpoint pins name blocks of this network's chain: a block
+                // at a pinned height with another hash is from a chain that is not this network's, however it arrived.
+                if (Finality.PinnedChainRefusal(block) is { } notPinned)
+                {
+                    NoteRefusedForItsContents(block);
+                    DbContext.Rollback("BlockValidatorService.ValidateBlock()-checkpointPin", notPinned);
+                    return result;
+                }
+
                 var blockVersion = BlockVersionUtility.GetBlockVersion(block.Height);
 
                 if (block.Version != blockVersion)
@@ -936,6 +1012,18 @@ namespace VerifiedXCore.Services
                 if (!validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null || DownloadNeedsCertificate(block))
                     && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                 {
+                    // From the evidence height: refused because a quorum signed a slashing digest other than this node's as of
+                    // the tip the block extends. This node is the odd one out: it stops here, naming both digests, records it
+                    // durably (it then judges no block and signs nothing until a rebuild or restore), bans no peer and rolls
+                    // nothing back (slashing design v1 §8). Any other refusal at the height logs the digests the texts signed,
+                    // so a split with no quorum is seen.
+                    if (DigestRefusal(block) is { } outvotedFault)
+                    {
+                        DbContext.Rollback("BlockValidatorService.ValidateBlock()-slashDigest", outvotedFault);
+                        StateTreiStatusService.SetSlashDigestOutvoted(block.Height, outvotedFault); // after the rollback: nothing undoes it
+                        NoteOutvotedRefusal(block, outvotedFault, alreadyLogged: true);
+                        return result;
+                    }
                     // The next block's certificate, refused on who may attest or how many must: the committee is this
                     // node's record's. A missing certificate, or one for another block, is refused under any record.
                     if (block.Height == Globals.LastBlock.Height + 1 && ConsensusCertificateVerifier.RefusalDependsOnCommittee(block))
@@ -1384,6 +1472,8 @@ namespace VerifiedXCore.Services
 
                         // Each sibling's contract call is read once for the block, not once per pair of one sender's transactions.
                         var siblingCalls = new TransactionUtility.ScDataOnce();
+                        // What a sender's other transactions in the block call and draw, worked out once per sender.
+                        var siblings = new SameSenderSiblings(block.Transactions, VbtcOutflows, siblingCalls, block.Height >= Globals.VaultBlockTotalExactHeight);
 
                         var heldBeforeTransactions = HeldRecord(); // before any transaction's committee is read
                         foreach (Transaction blkTransaction in orderedTransactions)
@@ -1500,6 +1590,7 @@ namespace VerifiedXCore.Services
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
+                                    blkTransaction.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
                                     blkTransaction.TransactionType != TransactionType.VBTC_V2_BRIDGE_UNLOCK &&
@@ -1543,93 +1634,16 @@ namespace VerifiedXCore.Services
                                                     {
                                                         case "Transfer()":
                                                             {
-                                                                var otherTxs = block.Transactions.Where(x => x.FromAddress == blkTransaction.FromAddress && x.Hash != blkTransaction.Hash).ToList();
-                                                                if (otherTxs.Count() > 0)
-                                                                {
-                                                                    foreach (var otx in otherTxs)
-                                                                    {
-                                                                        if (otx.TransactionType == TransactionType.NFT_TX ||
-                                                                            otx.TransactionType == TransactionType.NFT_BURN ||
-                                                                            otx.TransactionType == TransactionType.NFT_MINT || 
-                                                                            otx.TransactionType == TransactionType.TKNZ_TX ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_BURN ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_MINT ||
-                                                                            otx.TransactionType == TransactionType.SC_TX ||
-                                                                            otx.TransactionType == TransactionType.SC_BURN ||
-                                                                            otx.TransactionType == TransactionType.SC_MINT)
-                                                                        {
-                                                                            scUID = (string?)scData["ContractUID"];
-                                                                            if (otx.Data != null)
-                                                                            {
-                                                                                var memscInfo = siblingCalls.Info(otx);
-                                                                                if (memscInfo.Item2)
-                                                                                {
-                                                                                    var ottxDataArray = memscInfo.Item5;
-                                                                                    if (ottxDataArray != null)
-                                                                                    {
-                                                                                        var ottxData = ottxDataArray[0];
-
-                                                                                        var ottxFunction = (string?)ottxData["Function"];
-                                                                                        var ottxscUID = (string?)ottxData["ContractUID"];
-                                                                                        if (!string.IsNullOrWhiteSpace(ottxFunction))
-                                                                                        {
-                                                                                            if (ottxscUID == scUID)
-                                                                                            {
-                                                                                                rejectBlock = true;
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                                    
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
+                                                                // The sender's other contract transactions in the block, each read once for the block.
+                                                                if (siblings.OtherCallOnContract(blkTransaction, (string?)scData["ContractUID"]))
+                                                                    rejectBlock = true;
                                                             }
                                                             break;
                                                         case "Burn()":
                                                             {
-                                                                var otherTxs = block.Transactions.Where(x => x.FromAddress == blkTransaction.FromAddress && x.Hash != blkTransaction.Hash).ToList();
-                                                                if (otherTxs.Count() > 0)
-                                                                {
-                                                                    foreach (var otx in otherTxs)
-                                                                    {
-                                                                        if (otx.TransactionType == TransactionType.NFT_TX ||
-                                                                            otx.TransactionType == TransactionType.NFT_BURN ||
-                                                                            otx.TransactionType == TransactionType.NFT_MINT ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_TX ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_BURN ||
-                                                                            otx.TransactionType == TransactionType.TKNZ_MINT ||
-                                                                            otx.TransactionType == TransactionType.SC_TX ||
-                                                                            otx.TransactionType == TransactionType.SC_BURN ||
-                                                                            otx.TransactionType == TransactionType.SC_MINT)
-                                                                        {
-                                                                            scUID = (string?)scData["ContractUID"];
-                                                                            if (otx.Data != null)
-                                                                            {
-                                                                                var memscInfo = siblingCalls.Info(otx);
-                                                                                if (memscInfo.Item2)
-                                                                                {
-                                                                                    var ottxDataArray = memscInfo.Item5;
-                                                                                    if (ottxDataArray != null)
-                                                                                    {
-                                                                                        var ottxData = ottxDataArray[0];
-
-                                                                                        var ottxFunction = (string?)ottxData["Function"];
-                                                                                        var ottxscUID = (string?)ottxData["ContractUID"];
-                                                                                        if (!string.IsNullOrWhiteSpace(ottxFunction))
-                                                                                        {
-                                                                                            if (ottxscUID == scUID)
-                                                                                            {
-                                                                                                rejectBlock = true;
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
+                                                                // The sender's other contract transactions in the block, each read once for the block.
+                                                                if (siblings.OtherCallOnContract(blkTransaction, (string?)scData["ContractUID"]))
+                                                                    rejectBlock = true;
                                                             }
                                                             break;
                                                         case string i when i == "TokenTransfer()" || i == "TokenBurn()":
@@ -1721,31 +1735,14 @@ namespace VerifiedXCore.Services
                                         var vbtcOutflows = VbtcOutflows(blkTransaction);
                                         if (vbtcOutflows.Any())
                                         {
-                                            var otherVbtcTxs = block.Transactions
-                                                .Where(x => x.TransactionType == TransactionType.VBTC_V2_TRANSFER
-                                                          && x.FromAddress == blkTransaction.FromAddress
-                                                          && x.Hash != blkTransaction.Hash)
-                                                .ToList();
-
                                             foreach (var (vbtcScUID, vbtcAmount) in vbtcOutflows)
                                             {
                                                 if (rejectBlock)
                                                     break;
 
                                                 // Sum all outflows for the same sender + contract in this block
-                                                decimal blockTotal = vbtcAmount;
-                                                bool sameContractSibling = false;
-                                                foreach (var otx in otherVbtcTxs)
-                                                {
-                                                    foreach (var (otxScUID, otxAmount) in VbtcOutflows(otx))
-                                                    {
-                                                        if (otxScUID == vbtcScUID)
-                                                        {
-                                                            blockTotal += otxAmount;
-                                                            sameContractSibling = true;
-                                                        }
-                                                    }
-                                                }
+                                                var blockTotal = siblings.OnVault(blkTransaction, vbtcScUID, vbtcAmount);
+                                                bool sameContractSibling = blockTotal.OthersDraw;
 
                                                 // Reserve single-flight: at most ONE reserve exit per sender+contract
                                                 // may be in flight — a block carrying two is invalid regardless of balance.
@@ -1769,7 +1766,7 @@ namespace VerifiedXCore.Services
                                                         var receivedPlusSent = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.ReceivedPlusSent(scState, blkTransaction.FromAddress);
                                                         decimal vbtcBalance = receivedPlusSent - pendingReserveOut;
 
-                                                        if (blockTotal > vbtcBalance)
+                                                        if (blockTotal.Exceeds(vbtcBalance))
                                                             rejectBlock = true; // vBTC overspend in block
                                                     }
                                                 }
@@ -2178,10 +2175,12 @@ namespace VerifiedXCore.Services
                                     }
 
                                     //these are for NFT sales 1. seller 2. royalty
+                                    // Only a sale payment is handed on as one: an entry of another type or function is
+                                    // not this wallet's to act on, at any height.
                                     if(nftSellerAddress != null)
                                     {
                                         var nftSellerAccount = AccountData.GetAccounts().FindOne(x => x.Address == nftSellerAddress);
-                                        if (nftSellerTX != null && nftSellerAccount != null)
+                                        if (nftSellerTX != null && nftSellerAccount != null && LedgerIntegrityRules.IsSalePayment(nftSellerTX))
                                         {
                                             await BlockTransactionValidatorService.ProcessIncomingTransactions(nftSellerTX, nftSellerAccount, block.Height);
                                         }
@@ -2189,7 +2188,7 @@ namespace VerifiedXCore.Services
                                     if (nftRoyaltyAddress != null)
                                     {
                                         var nftRoyaltyAccount = AccountData.GetAccounts().FindOne(x => x.Address == nftRoyaltyAddress);
-                                        if (nftRoyaltyTX != null && nftRoyaltyAccount != null)
+                                        if (nftRoyaltyTX != null && nftRoyaltyAccount != null && LedgerIntegrityRules.IsSalePayment(nftRoyaltyTX))
                                         {
                                             await BlockTransactionValidatorService.ProcessIncomingTransactions(nftRoyaltyTX, nftRoyaltyAccount, block.Height);
                                         }
@@ -2257,12 +2256,13 @@ namespace VerifiedXCore.Services
                         // Wave 5 deep anchors: coarse-cadence slots so even a deep fork restores in
                         // minutes (never a genesis rebuild). Anchor refresh runs INSTEAD of the fine
                         // cycle on its heights — it snapshots the same state, one copy is enough.
+                        // A slot to be retaken whole is copied in the background, never while this block waits.
                         if (block.Height % SnapshotManifest.AnchorCadence1000 == 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot1000);
+                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
                         else if (block.Height % SnapshotManifest.AnchorCadence100 == 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot100);
+                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
                         else
-                            await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash);
+                            await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash, rebuildInBackground: true);
                     }
 
                     // Wave 4: publish during bootstrap too — bootstrap blocks carry seed attestations.

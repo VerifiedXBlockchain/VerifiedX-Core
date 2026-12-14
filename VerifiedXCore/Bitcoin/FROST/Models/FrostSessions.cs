@@ -23,6 +23,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string? RekeyOf { get; set; }
         /// <summary>The leader signed the start in full (<see cref="FrostDkgLeaderAuth"/>): its Round 2 set and share batch must be signed too.</summary>
         public bool LeaderSigned { get; set; }
+        /// <summary>The address the start, Round 2 set and share batches are signed by: the coordinator a web wallet's owner named, else the leader.</summary>
+        public string? ContentSigner { get; set; }
         /// <summary>
         /// The exact address the start came from (FrostSigningAuthorization.NormalizeRemoteIp). A session its leader did not
         /// sign in full (a web wallet's creation) takes its Round 2 set and share batches from that endpoint only.
@@ -83,6 +85,14 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 _resultAsks.TryRemove(new KeyValuePair<string, int>(key, 0));
         }
 
+        /// <summary>
+        /// The answer this validator gave for the finished session's result, and whether it names the key package's hash.
+        /// A finished session's result does not change, and making it signs twice with this validator's keys, so it is
+        /// made once and given again. Memory only.
+        /// </summary>
+        [Newtonsoft.Json.JsonIgnore]
+        internal (bool WithKeyPackageHash, string Answer)? ResultAnswer { get; set; }
+
         /// <summary>The one-time key each of this validator's shares was sealed with, by recipient identifier (revealed only to settle that recipient's signed report).</summary>
         [Newtonsoft.Json.JsonIgnore]
         public ConcurrentDictionary<string, string> SealEphemerals { get; set; } = new();
@@ -122,6 +132,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         /// <summary>Its coordinator gave it up (<c>POST /frost/dkg/abort/{sessionId}</c>): it holds no place and its secrets are gone.</summary>
         public bool IsAborted { get; set; }
+
+        /// <summary>
+        /// What the participant list and the participants' keys were last counted for (<see cref="FrostSessionStorage.DkgHeldBytes"/>),
+        /// with the list and table counted: they are set at the start and do not change, and every request that takes
+        /// room counts every session.
+        /// </summary>
+        internal (object? List, int Count, object? Keys, int KeyCount, long Bytes) ParticipantBytes;
 
         public DKGSession()
         {
@@ -185,7 +202,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         
         // FROST native library state for this validator's participation
         public string? MyKeyPackage { get; set; }              // This validator's key package (loaded from persistent store)
-        public string? NonceSecret { get; set; }               // Secret nonce from SignRound1Nonces (kept private)
+        public byte[]? NonceSecret { get; set; }               // Secret nonce from SignRound1Nonces (kept private): bytes, so it can be zeroed
 
         private readonly object _nonceGate = new();
 
@@ -196,12 +213,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// Hands out the secret nonce EXACTLY ONCE and wipes it. Signing twice with the same nonce
         /// against different commitment sets leaks this validator's long-term key share, so any
         /// second request (replayed leader headers, coordinator retry, malicious peer) must fail.
+        /// The session keeps no reference: the bytes handed out are the only copy, zeroed by the signing call.
         /// </summary>
-        public bool TryConsumeNonceSecret(out string? nonceSecret)
+        public bool TryConsumeNonceSecret(out byte[]? nonceSecret)
         {
             lock (_nonceGate)
             {
-                if (NonceConsumed || string.IsNullOrEmpty(NonceSecret))
+                if (NonceConsumed || NonceSecret == null || NonceSecret.Length == 0)
                 {
                     nonceSecret = null;
                     return false;
@@ -210,6 +228,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 NonceSecret = null;
                 NonceConsumed = true;
                 return true;
+            }
+        }
+
+        /// <summary>
+        /// Zeroes a nonce this session still holds, for a session given up before its Round 2: the nonce was never
+        /// signed with and no share can be given from this session afterwards.
+        /// </summary>
+        public void WipeNonceSecret()
+        {
+            lock (_nonceGate)
+            {
+                if (NonceSecret != null)
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(NonceSecret);
+                NonceSecret = null;
             }
         }
 
@@ -648,13 +680,35 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         {
             var v = Math.Clamp(validators, 1, PlannedMaxValidators);
             var coefficients = (long)Math.Ceiling(v * 0.67);
-            return 2L * v * (coefficients * 66 + 512) + 2048L * v;
+            return 2L * v * (coefficients * 66 + 512) + 2048L * v + DkgSessionBaseBytes + HonestSessionTextBytes + v * HonestParticipantBytes;
         }
+
+        /// <summary>
+        /// What a session holds for each participant beside its commitment and shares (<see cref="DkgHeldBytes"/>): its
+        /// address in the list, its key, the one-time key its share was sealed with, and its place in each table.
+        /// </summary>
+        public const long HonestParticipantBytes = 2048;
+
+        /// <summary>What a session holds once, beside its tables: its ids, its leader, where it came from, and its result.</summary>
+        public const long HonestSessionTextBytes = 8192;
+
+        /// <summary>
+        /// The leaders the holders' and casters' room is for: the key holders' set (FrostDkgAttestation.SigningLeadersAtTip:
+        /// the seats and S3C validators from SeatRolesHeight, the active validators below it), and the casters (a caster
+        /// leads there whether or not that set names it), each with <see cref="MAX_SIGNING_SESSIONS_PER_LEADER"/> places. A
+        /// caster the set also names is counted twice, which only makes the room larger.
+        /// </summary>
+        /// <summary>The holders' and casters' room as a start is judged against now.</summary>
+        internal static int HoldersRoomNow() => SigningRoomForValidators(ActiveValidatorCount());
 
         private static int ActiveValidatorCount()
         {
-            try { return VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorCount(); }
-            catch { return 0; }
+            var validators = 0;
+            try { validators = FrostDkgAttestation.SigningLeadersAtTip().Count; }   // the leaders a holder is checked against
+            catch { }
+            int casters;
+            lock (Globals.KnownCastersLock) casters = Globals.KnownCasters.Count;
+            return validators + casters + Globals.BootstrapCasterAddresses.Count;
         }
         private static readonly object DkgMemoryGate = new();
         /// <summary>Room taken for state a session is about to keep, until it keeps it (<see cref="MakeRoomForDkgState"/>).</summary>
@@ -690,11 +744,43 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             }
         }
 
-        /// <summary>About what a session holds in memory, as text.</summary>
-        public static long DkgHeldBytes(DKGSession s) => 2L * (
-            s.Round1Commitments.Values.Sum(v => (long)(v?.Length ?? 0)) + s.ReceivedSharesJson.Values.Sum(v => (long)(v?.Length ?? 0))
-            + (s.GeneratedSharesJson?.Length ?? 0) + (s.Round1SecretPackage?.Length ?? 0) + (s.Round2Secret?.Length ?? 0)
-            + (s.FinalKeyPackage?.Length ?? 0) + (s.FinalPubkeyPackage?.Length ?? 0));
+        /// <summary>
+        /// What a session holds before anything is kept in it: itself and its seven tables, each made with a lock for
+        /// every processor.
+        /// </summary>
+        public static long DkgSessionBaseBytes => 1024 + 7L * (512 + 40L * Environment.ProcessorCount);
+
+        /// <summary>What a kept text holds beside its characters: the string itself and its place in a list or a table.</summary>
+        public const int DkgTextOverheadBytes = 64;
+
+        private static long DkgText(string? text) => text == null ? 0 : 2L * text.Length + DkgTextOverheadBytes;
+
+        private static long DkgTexts(IEnumerable<KeyValuePair<string, string>> table) => table.Sum(e => DkgText(e.Key) + DkgText(e.Value));
+
+        private static long DkgParticipantBytes(DKGSession s)
+        {
+            var counted = s.ParticipantBytes;
+            int count = s.ParticipantAddresses?.Count ?? 0, keyCount = s.ParticipantKeys.Count;
+            if (ReferenceEquals(counted.List, s.ParticipantAddresses) && counted.Count == count && ReferenceEquals(counted.Keys, s.ParticipantKeys) && counted.KeyCount == keyCount)
+                return counted.Bytes;
+            var bytes = (s.ParticipantAddresses?.Sum(DkgText) ?? 0) + DkgTexts(s.ParticipantKeys);
+            s.ParticipantBytes = (s.ParticipantAddresses, count, s.ParticipantKeys, keyCount, bytes);
+            return bytes;
+        }
+
+        /// <summary>
+        /// About what a session holds in memory: everything kept with it, from its start on. The participant list and
+        /// each participant's key are kept from the start, so a session that never went further holds them too, and
+        /// they are most of what such a session holds.
+        /// </summary>
+        public static long DkgHeldBytes(DKGSession s) => DkgSessionBaseBytes
+            + DkgText(s.SessionId) + DkgText(s.SmartContractUID) + DkgText(s.LeaderAddress) + DkgText(s.SourceIp) + DkgText(s.RekeyOf)
+            + DkgText(s.ContentSigner) + DkgText(s.StartRemoteIp) + DkgText(s.StartBodyHash)
+            + DkgParticipantBytes(s) + DkgTexts(s.SealEphemerals)
+            + DkgTexts(s.Round1Commitments) + DkgTexts(s.ReceivedSharesJson) + s.Round3Verifications.Keys.Sum(DkgText)
+            + DkgText(s.GeneratedSharesJson) + DkgText(s.Round1SecretPackage) + DkgText(s.Round2Secret)
+            + DkgText(s.FinalKeyPackage) + DkgText(s.FinalPubkeyPackage)
+            + DkgText(s.GroupPublicKey) + DkgText(s.TaprootAddress) + DkgText(s.DKGProof);
 
         /// <summary>
         /// Whether a session may be dropped to make room: it holds no place (finished, given up, or without progress for
@@ -782,6 +868,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             s.GeneratedSharesJson = null;
             s.ReceivedSharesJson.Clear();
             s.ReceivedShares.Clear();
+            // Nothing is asked of a given-up ceremony again (a later attempt runs under a new session id, and this one's
+            // id stays refused as a start already used): it is not kept, so what it held is free at once.
+            if (s.SessionId != null) DKGSessions.TryRemove(new KeyValuePair<string, DKGSession>(s.SessionId, s));
             return true;
         }
 
@@ -790,10 +879,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// cap, any address can fill the global cap and block legitimate contract creation. Must
         /// exceed the coordinator's own start-retry count (each retry opens a new session id under
         /// the same leader) or a legitimate retry would be refused by exactly the validators it needs.
-        /// The coordinator makes up to MaxDkgAttempts attempts, each a new session; a web wallet's (pre-signed) attempts are
-        /// not given up on the participants and hold their places for two minutes, so the fifth and sixth were refused (#274).
+        /// A web wallet's attempts signed by its owner alone, up to MaxPreSignedDkgAttempts, are not given up on the
+        /// participants and hold their places for two minutes, so the fifth and sixth were refused (#274). A coordinator
+        /// holding the leader's key, or the key a web wallet's owner delegated to, gives up each failed attempt here before
+        /// the next, so its later attempts take the places its earlier ones left.
         /// </summary>
-        public const int MAX_DKG_SESSIONS_PER_LEADER = VerifiedXCore.Bitcoin.Services.FrostMPCService.MaxDkgAttempts + 1;
+        public const int MAX_DKG_SESSIONS_PER_LEADER = 7;
 
         /// <summary>An in-progress DKG session older than this no longer counts against its leader.</summary>
         public const int DKG_LEADER_CAP_WINDOW_SECONDS = 900;
@@ -932,7 +1023,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                          && kv.Value.WithdrawalRequestHash == requestHash && kv.Value.InputIndex == inputIndex && kv.Value.LeaderStartTimestamp <= timestamp
                          && (!finishedOnly || kv.Value.NonceConsumed)
                          && !string.Equals(kv.Key, sessionId, StringComparison.Ordinal)).ToList())
-                SigningSessions.TryRemove(id, out _);
+                DropSigningSession(id);
         }
 
         /// <summary>
@@ -950,9 +1041,20 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             static long Of(string? text) => text?.Length ?? 0;
             static long All(IEnumerable<string>? texts) => texts?.Sum(t => 16L + (t?.Length ?? 0)) ?? 0;
             return 2L * (Of(s.SessionId) + Of(s.MessageHash) + Of(s.SmartContractUID) + Of(s.LeaderAddress) + Of(s.VaultUID) + Of(s.WithdrawalRequestHash)
-                + Of(s.StartContentSignature) + Of(s.StartMessage) + Of(s.LeaderStartSignature) + Of(s.LeaderRemoteIp) + Of(s.BtcTxId) + Of(s.MyKeyPackage) + Of(s.NonceSecret)
+                + Of(s.StartContentSignature) + Of(s.StartMessage) + Of(s.LeaderStartSignature) + Of(s.LeaderRemoteIp) + Of(s.BtcTxId) + Of(s.MyKeyPackage)
                 + All(s.SignerAddresses) + All(s.TxInputOutpoints) + All(s.StoredParticipantOrder)
-                + s.Round1Nonces.Sum(n => 16L + n.Key.Length + (n.Value?.Length ?? 0)));
+                + s.Round1Nonces.Sum(n => 16L + n.Key.Length + (n.Value?.Length ?? 0))) + (s.NonceSecret?.Length ?? 0);
+        }
+
+        /// <summary>
+        /// Takes a signing session out of the store. A nonce it still holds is zeroed with it rather than left in memory
+        /// until the collector reuses it; a Round 2 already running for the session finds no nonce and gives no share.
+        /// </summary>
+        public static bool DropSigningSession(string id)
+        {
+            if (!SigningSessions.TryRemove(id, out var dropped)) return false;
+            dropped.WipeNonceSecret();
+            return true;
         }
 
         /// <summary>Notes a signing session id this validator opened (kept twice the longest a start's signature is in date).</summary>
@@ -990,7 +1092,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             if (over > 0)
             {
                 var oldest = finished.Where(kv => !Kept(kv)).OrderBy(kv => kv.Value.StartTimestamp).Take(over).ToList();
-                foreach (var kv in oldest) SigningSessions.TryRemove(kv.Key, out _);
+                foreach (var kv in oldest) DropSigningSession(kv.Key);
                 finished = finished.Except(oldest).ToList();
             }
 
@@ -1007,7 +1109,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             {
                 var most = droppable.Keys.OrderByDescending(l => leaderBytes[l]).ThenBy(l => l, StringComparer.Ordinal).First();
                 var drop = droppable[most].Dequeue();
-                SigningSessions.TryRemove(drop.Key, out _);
+                DropSigningSession(drop.Key);
                 total -= held[drop.Key];
                 leaderBytes[most] -= held[drop.Key];
                 if (droppable[most].Count == 0) droppable.Remove(most);
@@ -1021,6 +1123,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <see cref="SigningStartRefusal"/> is a fast refusal: between it and here the route loads the key and makes the
         /// nonce, and other starts were kept meanwhile, so the place is judged again as the session is put in. Null when it
         /// was kept; otherwise why not, with <paramref name="idTaken"/> set when another session already has its id.
+        /// A session not kept is never signed in: its nonce is zeroed here.
         /// </summary>
         public static string? TryKeepSigningSession(SigningSession session, out bool idTaken)
         {
@@ -1028,8 +1131,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             lock (SigningPlaceGate)
             {
                 if (SigningStartRefusal(SigningSessions.Values.ToList(), session.LeaderAddress, session.MessageHash, session.LedByRequester, session.VaultUID) is { } noRoom)
+                {
+                    session.WipeNonceSecret();
                     return noRoom;
+                }
                 if (SigningSessions.TryAdd(session.SessionId, session)) return null;
+                session.WipeNonceSecret();
                 idTaken = true;
                 return "Signing session already exists";
             }
@@ -1207,6 +1314,27 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
             return false;
         }
 
+        /// <summary>
+        /// The leader of the key ceremony this validator took part in under <paramref name="smartContractUID"/> with
+        /// <paramref name="participant"/>: the leader of the one it finished with <paramref name="groupPublicKey"/>, else
+        /// the leader of every session it holds under that id when they have one leader. Null when it holds none, or
+        /// sessions of several leaders with none finished for that key. With <paramref name="finishedOnly"/>, only the
+        /// leader of a ceremony it finished with that key: what this validator knows at first hand.
+        /// </summary>
+        public static string? CeremonyLeaderOf(string? smartContractUID, string? participant, string? groupPublicKey, bool finishedOnly = false)
+        {
+            if (string.IsNullOrEmpty(smartContractUID) || string.IsNullOrEmpty(participant)) return null;
+            static string Key(string? k) => (k ?? "").Trim().StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? k!.Trim().Substring(2) : (k ?? "").Trim();
+            var held = DKGSessions.Values.Where(s => string.Equals(s.SmartContractUID, smartContractUID, StringComparison.Ordinal)
+                && !string.IsNullOrEmpty(s.LeaderAddress) && s.ParticipantAddresses != null && s.ParticipantAddresses.Contains(participant)).ToList();
+            var finished = held.Where(s => s.IsCompleted && Key(groupPublicKey).Length > 0 && string.Equals(Key(s.GroupPublicKey), Key(groupPublicKey), StringComparison.OrdinalIgnoreCase))
+                .Select(s => s.LeaderAddress).Distinct(StringComparer.Ordinal).ToList();
+            if (finished.Count == 1) return finished[0];
+            if (finishedOnly) return null;
+            var leaders = held.Select(s => s.LeaderAddress).Distinct(StringComparer.Ordinal).ToList();
+            return leaders.Count == 1 ? leaders[0] : null;
+        }
+
         /// <summary>Pure cap rule, testable without touching the storage.</summary>
         public static bool LeaderMayOpenDkgSession(int openSessionsForLeader) => openSessionsForLeader < MAX_DKG_SESSIONS_PER_LEADER;
         public static ConcurrentDictionary<string, SigningSession> SigningSessions { get; } = new();
@@ -1233,7 +1361,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 .Select(kvp => kvp.Key).ToList();
             foreach (var key in oldSigning)
             {
-                SigningSessions.TryRemove(key, out _);
+                DropSigningSession(key);
             }
         }
     }

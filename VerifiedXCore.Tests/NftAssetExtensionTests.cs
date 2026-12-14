@@ -26,6 +26,9 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly ConcurrentBag<string> _priorRejected = Globals.RejectAssetExtensionTypes;
         private readonly HttpClient _priorClient = BeaconClient.AssetDownloadClient;
+        // Downloads here are judged on what they are, not on room: the asset folder and the disk are the machine's own.
+        private readonly long _priorMaxStored = BeaconClient.MaxStoredAssetBytes;
+        private readonly long _priorMinFree = BeaconClient.MinFreeDiskBytes;
         private readonly Beacon _beacon = new();
 
         /// <summary>Stands in for the beacon: answers every request with a small file and counts the requests.</summary>
@@ -48,11 +51,15 @@ namespace VerifiedXCore.Tests
             File.WriteAllLines(GetPathUtility.GetConfigPath() + "config.txt", new[] { "Port=3338" });
             Globals.RejectAssetExtensionTypes = new ConcurrentBag<string>(Config.Config.ReadConfigFile().RejectAssetExtensionTypes);
             BeaconClient.AssetDownloadClient = new HttpClient(_beacon);
+            BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;
+            BeaconClient.MinFreeDiskBytes = 0;
         }
 
         public void Dispose()
         {
             BeaconClient.AssetDownloadClient = _priorClient;
+            BeaconClient.MaxStoredAssetBytes = _priorMaxStored;
+            BeaconClient.MinFreeDiskBytes = _priorMinFree;
             Globals.RejectAssetExtensionTypes = _priorRejected;
             Globals.CustomPath = _priorCustomPath;
             RemoveContractFolders();

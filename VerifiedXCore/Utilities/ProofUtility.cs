@@ -834,15 +834,14 @@ namespace VerifiedXCore.Utilities
 
             try
             {
-                using var client = Globals.HttpClientFactory.CreateClient();
                 var hgTimeout = IsStalling ? 1500 : 2000;
                 var heightUri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/GetBlockHeight";
-                var heightResp = await GetWithinAsync(client, heightUri, hgTimeout, ct);
+                // A short answer within the timeout, body included; a longer one is not read further and counts as no answer.
+                var heightStr = await NodeHttp.GetForShortReplyAsync(heightUri, ct, TimeSpan.FromMilliseconds(hgTimeout));
 
-                if (heightResp != null && heightResp.IsSuccessStatusCode)
+                if (heightStr != null)
                 {
-                    var heightStr = await heightResp.Content.ReadAsStringAsync(ct);
-                    if (long.TryParse(heightStr?.Trim(), out var peerHeight) && peerHeight > 0 && !ct.IsCancellationRequested)
+                    if (long.TryParse(heightStr.Trim(), out var peerHeight) && peerHeight > 0 && !ct.IsCancellationRequested)
                     {
                         // Cache on the NetworkValidator entry
                         if (Globals.NetworkValidators.TryGetValue(validatorAddress, out var nvUpdate))
@@ -860,22 +859,6 @@ namespace VerifiedXCore.Utilities
             }
 
             return (-1, false);
-        }
-
-        /// <summary>
-        /// GET <paramref name="uri"/>, given up after <paramref name="timeoutMs"/> (a <see cref="TimeoutException"/>) or when
-        /// <paramref name="ct"/> is cancelled (an <see cref="OperationCanceledException"/>). Either way the request itself is
-        /// cancelled, not left running.
-        /// </summary>
-        private static async Task<HttpResponseMessage> GetWithinAsync(HttpClient client, string uri, int timeoutMs, CancellationToken ct)
-        {
-            using var call = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            call.CancelAfter(timeoutMs);
-            try { return await client.GetAsync(uri, call.Token); }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                throw new TimeoutException($"no answer within {timeoutMs}ms");
-            }
         }
 
         /// <summary>
@@ -967,163 +950,155 @@ namespace VerifiedXCore.Utilities
 
         private static async Task<(bool, Block?)> VerifyWinnerAvailabilityAtProducer(Proof winningProof, long nextBlock, CancellationToken ct)
         {
-            using (var client = Globals.HttpClientFactory.CreateClient())
+            try
             {
-                try
+                //skip call because current winner is our node (unless it cannot verify private-tx proofs yet).
+                if (winningProof.Address == Globals.ValidatorAddress)
                 {
-                    //skip call because current winner is our node (unless it cannot verify private-tx proofs yet).
-                    if (winningProof.Address == Globals.ValidatorAddress)
-                    {
-                        return (Globals.ProofVerifierReady, null);
-                    }
+                    return (Globals.ProofVerifierReady, null);
+                }
 
-                    var cleanIP = winningProof.IPAddress.Replace("::ffff:", "");
+                var cleanIP = winningProof.IPAddress.Replace("::ffff:", "");
 
-                    // FIX B: Version gate — reject validators on outdated versions.
-                    // Old nodes won't have the GetWalletVersion endpoint → 404 → rejected.
-                    // OPTIMIZATION: Skip the HTTP version gate if the winner is already a known
-                    // BlockCaster with a validated WalletVersion. GenerateCasterProofs already
-                    // filters by IsMajorVersionCurrent, so reaching here means the version was
-                    // already confirmed. This saves ~200ms per round.
-                    var skipVersionGate = Globals.BlockCasters.Any(c =>
-                        c.ValidatorAddress == winningProof.Address &&
-                        !string.IsNullOrEmpty(c.WalletVersion) &&
-                        IsMajorVersionCurrent(c.WalletVersion));
+                // FIX B: Version gate — reject validators on outdated versions.
+                // Old nodes won't have the GetWalletVersion endpoint → 404 → rejected.
+                // OPTIMIZATION: Skip the HTTP version gate if the winner is already a known
+                // BlockCaster with a validated WalletVersion. GenerateCasterProofs already
+                // filters by IsMajorVersionCurrent, so reaching here means the version was
+                // already confirmed. This saves ~200ms per round.
+                var skipVersionGate = Globals.BlockCasters.Any(c =>
+                    c.ValidatorAddress == winningProof.Address &&
+                    !string.IsNullOrEmpty(c.WalletVersion) &&
+                    IsMajorVersionCurrent(c.WalletVersion));
 
-                    // FIX: Also skip VersionGate for recently-seen NetworkValidators (seen within 120s).
-                    // These validators just passed discovery checks recently and the HTTP call is
-                    // redundant — avoids timeout-induced exclusion for nodes under transient load.
-                    if (!skipVersionGate)
-                    {
-                        var now = TimeUtil.GetTime();
-                        skipVersionGate = Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvRecent)
-                            && nvRecent.CheckFailCount <= 3
-                            && nvRecent.LastSeen > 0
-                            && (now - nvRecent.LastSeen) < 120;
-                        if (skipVersionGate)
-                            CasterLogUtility.Log($"VersionGate: Skipping for {winningProof.Address} — recently seen ({now - nvRecent!.LastSeen}s ago).", "VERSIONGATE");
-                    }
-
+                // FIX: Also skip VersionGate for recently-seen NetworkValidators (seen within 120s).
+                // These validators just passed discovery checks recently and the HTTP call is
+                // redundant — avoids timeout-induced exclusion for nodes under transient load.
+                if (!skipVersionGate)
+                {
+                    var now = TimeUtil.GetTime();
+                    skipVersionGate = Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvRecent)
+                        && nvRecent.CheckFailCount <= 3
+                        && nvRecent.LastSeen > 0
+                        && (now - nvRecent.LastSeen) < 120;
                     if (skipVersionGate)
+                        CasterLogUtility.Log($"VersionGate: Skipping for {winningProof.Address} — recently seen ({now - nvRecent!.LastSeen}s ago).", "VERSIONGATE");
+                }
+
+                if (skipVersionGate)
+                {
+                    // Version already confirmed by GenerateCasterProofs or recent liveness — skip HTTP call
+                }
+                else try
+                {
+                    var versionUri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/GetWalletVersion";
+                    // STALL-HEAL: Use shorter timeout during stall conditions (1.5s vs 3s)
+                    // to cycle through offline validators faster.
+                    var vgTimeout = IsStalling ? 1500 : 3000;
+                    // A short answer within the timeout, body included; a longer one is not read further.
+                    var peerVersion = await NodeHttp.GetForShortReplyAsync(versionUri, ct, TimeSpan.FromMilliseconds(vgTimeout));
+                    if (ct.IsCancellationRequested)
+                        return (false, null);
+                    if (peerVersion == null)
                     {
-                        // Version already confirmed by GenerateCasterProofs or recent liveness — skip HTTP call
-                    }
-                    else try
-                    {
-                        var versionUri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/GetWalletVersion";
-                        // STALL-HEAL: Use shorter timeout during stall conditions (1.5s vs 3s)
-                        // to cycle through offline validators faster.
-                        var vgTimeout = IsStalling ? 1500 : 3000;
-                        var versionResp = await GetWithinAsync(client, versionUri, vgTimeout, ct);
-                        if (ct.IsCancellationRequested)
-                            return (false, null);
-                        if (versionResp == null || !versionResp.IsSuccessStatusCode)
-                        {
-                            CasterLogUtility.Log($"VersionGate: Winner {winningProof.Address} at {cleanIP} — GetWalletVersion returned {versionResp?.StatusCode}. Rejecting.", "VERSIONGATE");
-                            // FIX: Hard-set CheckFailCount=4 for definitive HTTP failures (404, 500, etc.)
-                            // These indicate a genuine version mismatch, not a transient issue.
-                            if (Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvFail1))
-                                nvFail1.CheckFailCount = 4;
-                            // STALL-HEAL: Clear proof cache so this validator is immediately excluded from next round
-                            ClearProofGenerationCache();
-                            return (false, null);
-                        }
-                        var peerVersion = await versionResp.Content.ReadAsStringAsync(ct);
-                        if (ct.IsCancellationRequested)
-                            return (false, null);
-                        if (string.IsNullOrEmpty(peerVersion) || !IsMajorVersionCurrent(peerVersion))
-                        {
-                            CasterLogUtility.Log($"VersionGate: Winner {winningProof.Address} at {cleanIP} reports version '{peerVersion}' — outdated (need major >= {Globals.MajorVer}). Rejecting.", "VERSIONGATE");
-                            if (Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvFail2))
-                                nvFail2.CheckFailCount = 4;
-                            // STALL-HEAL: Clear proof cache so this validator is immediately excluded from next round
-                            ClearProofGenerationCache();
-                            return (false, null);
-                        }
-                    }
-                    catch (Exception vex)
-                    {
-                        if (ct.IsCancellationRequested)
-                            return (false, null); // the budget ran out: not the candidate's failure to count
-                        var isTimeout = vex is TimeoutException || vex is TaskCanceledException || vex is OperationCanceledException;
-                        CasterLogUtility.Log($"VersionGate: Winner {winningProof.Address} at {cleanIP} — version check failed: {vex.Message}. Rejecting (timeout={isTimeout}).", "VERSIONGATE");
-                        if (Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvFail3))
-                        {
-                            if (isTimeout && !IsStalling)
-                            {
-                                // Normal mode: Gradual increment — allows 3 timeouts before exclusion from proof generation
-                                nvFail3.CheckFailCount = Math.Min(nvFail3.CheckFailCount + 1, 4);
-                                CasterLogUtility.Log($"VersionGate: {winningProof.Address} CheckFailCount incremented to {nvFail3.CheckFailCount}/4.", "VERSIONGATE");
-                            }
-                            else
-                            {
-                                // STALL-HEAL: During stall, set CheckFailCount=4 immediately on ANY timeout.
-                                // No point being gentle when the network is already stuck — every 3s timeout
-                                // compounds the stall. Also handles definitive failures (DNS, connection refused).
-                                nvFail3.CheckFailCount = 4;
-                                if (isTimeout)
-                                    CasterLogUtility.Log($"VersionGate: {winningProof.Address} STALL-HEAL: CheckFailCount set to 4 immediately (stalling={IsStalling}).", "VERSIONGATE");
-                            }
-                        }
+                        CasterLogUtility.Log($"VersionGate: Winner {winningProof.Address} at {cleanIP} — GetWalletVersion gave no short successful answer. Rejecting.", "VERSIONGATE");
+                        // FIX: Hard-set CheckFailCount=4 for definitive HTTP failures (404, 500, etc.)
+                        // These indicate a genuine version mismatch, not a transient issue.
+                        if (Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvFail1))
+                            nvFail1.CheckFailCount = 4;
                         // STALL-HEAL: Clear proof cache so this validator is immediately excluded from next round
                         ClearProofGenerationCache();
                         return (false, null);
                     }
-
-                    // HEIGHT-GATE: After version gate passes, check the validator's block height.
-                    // A validator running the right version but still syncing (far behind chain tip)
-                    // will pass the version gate but fail to produce blocks, wasting ~10s per round
-                    // on block fetch retries. This gate catches that case early.
-                    // NOTE: This is NOT skipped by the "recently seen" optimization — a validator
-                    // can be recently seen (version OK) but still syncing. The height check uses
-                    // its own cache (HEIGHT_CACHE_TTL_SECONDS) to avoid excessive HTTP calls.
+                    if (string.IsNullOrEmpty(peerVersion) || !IsMajorVersionCurrent(peerVersion))
                     {
-                        var chainTip = Globals.LastBlock.Height;
-                        var heightOk = await IsValidatorAtHeight(winningProof.Address, cleanIP, chainTip, ct);
-                        if (ct.IsCancellationRequested)
-                            return (false, null);
-                        if (!heightOk)
-                        {
-                            // Validator is still syncing — exclude from future proof rounds
-                            if (Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvHeightFail))
-                            {
-                                nvHeightFail.CheckFailCount = 4;
-                            }
-                            ClearProofGenerationCache();
-                            return (false, null);
-                        }
+                        CasterLogUtility.Log($"VersionGate: Winner {winningProof.Address} at {cleanIP} reports version '{peerVersion}' — outdated (need major >= {Globals.MajorVer}). Rejecting.", "VERSIONGATE");
+                        if (Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvFail2))
+                            nvFail2.CheckFailCount = 4;
+                        // STALL-HEAL: Clear proof cache so this validator is immediately excluded from next round
+                        ClearProofGenerationCache();
+                        return (false, null);
                     }
-
-                    // Wave 5 PRODUCER-READY GATE: a validator mid-recovery (fork recovery/reorg,
-                    // snapshot restore, resync, state probation) advertises ProducerReady=false —
-                    // skip it instead of wasting a round on a winner that can't produce. State-driven:
-                    // clears itself when its recovery completes. A 404 (pre-Wave-5 node) is treated
-                    // as ready; only an explicit "false" rejects.
-                    try
-                    {
-                        var prUri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/ProducerReady";
-                        var prResp = await GetWithinAsync(client, prUri, 1500, ct);
-                        if (prResp != null && prResp.IsSuccessStatusCode)
-                        {
-                            var prBody = (await prResp.Content.ReadAsStringAsync(ct))?.Trim().Trim('"').ToLowerInvariant();
-                            if (prBody == "false" && !ct.IsCancellationRequested)
-                            {
-                                CasterLogUtility.Log($"ProducerReadyGate: Winner {winningProof.Address} at {cleanIP} reports NOT READY (recovering). Skipping this round.", "PRODUCER-READY");
-                                ClearProofGenerationCache();
-                                return (false, null);
-                            }
-                        }
-                    }
-                    catch { /* unreachable/legacy — fall through to the block-fetch check */ }
-
-                    // The block itself, fetched as the block fetch fetches it: a candidate passes only by serving it.
-                    // Every refusal is logged there (BlockFetch reason), so a split vote stays explainable from the log.
-                    return await VerifyValAvailability(cleanIP, winningProof.Address, nextBlock, ct);
                 }
-                catch (Exception ex)
+                catch (Exception vex)
                 {
-                    CasterLogUtility.Log($"[VERIFY] VerifyWinnerAvailability failed for {winningProof.Address}: {ex.Message}", "CONSENSUS");
+                    if (ct.IsCancellationRequested)
+                        return (false, null); // the budget ran out: not the candidate's failure to count
+                    var isTimeout = vex is TimeoutException || vex is TaskCanceledException || vex is OperationCanceledException;
+                    CasterLogUtility.Log($"VersionGate: Winner {winningProof.Address} at {cleanIP} — version check failed: {vex.Message}. Rejecting (timeout={isTimeout}).", "VERSIONGATE");
+                    if (Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvFail3))
+                    {
+                        if (isTimeout && !IsStalling)
+                        {
+                            // Normal mode: Gradual increment — allows 3 timeouts before exclusion from proof generation
+                            nvFail3.CheckFailCount = Math.Min(nvFail3.CheckFailCount + 1, 4);
+                            CasterLogUtility.Log($"VersionGate: {winningProof.Address} CheckFailCount incremented to {nvFail3.CheckFailCount}/4.", "VERSIONGATE");
+                        }
+                        else
+                        {
+                            // STALL-HEAL: During stall, set CheckFailCount=4 immediately on ANY timeout.
+                            // No point being gentle when the network is already stuck — every 3s timeout
+                            // compounds the stall. Also handles definitive failures (DNS, connection refused).
+                            nvFail3.CheckFailCount = 4;
+                            if (isTimeout)
+                                CasterLogUtility.Log($"VersionGate: {winningProof.Address} STALL-HEAL: CheckFailCount set to 4 immediately (stalling={IsStalling}).", "VERSIONGATE");
+                        }
+                    }
+                    // STALL-HEAL: Clear proof cache so this validator is immediately excluded from next round
+                    ClearProofGenerationCache();
+                    return (false, null);
                 }
+
+                // HEIGHT-GATE: After version gate passes, check the validator's block height.
+                // A validator running the right version but still syncing (far behind chain tip)
+                // will pass the version gate but fail to produce blocks, wasting ~10s per round
+                // on block fetch retries. This gate catches that case early.
+                // NOTE: This is NOT skipped by the "recently seen" optimization — a validator
+                // can be recently seen (version OK) but still syncing. The height check uses
+                // its own cache (HEIGHT_CACHE_TTL_SECONDS) to avoid excessive HTTP calls.
+                {
+                    var chainTip = Globals.LastBlock.Height;
+                    var heightOk = await IsValidatorAtHeight(winningProof.Address, cleanIP, chainTip, ct);
+                    if (ct.IsCancellationRequested)
+                        return (false, null);
+                    if (!heightOk)
+                    {
+                        // Validator is still syncing — exclude from future proof rounds
+                        if (Globals.NetworkValidators.TryGetValue(winningProof.Address, out var nvHeightFail))
+                        {
+                            nvHeightFail.CheckFailCount = 4;
+                        }
+                        ClearProofGenerationCache();
+                        return (false, null);
+                    }
+                }
+
+                // Wave 5 PRODUCER-READY GATE: a validator mid-recovery (fork recovery/reorg,
+                // snapshot restore, resync, state probation) advertises ProducerReady=false —
+                // skip it instead of wasting a round on a winner that can't produce. State-driven:
+                // clears itself when its recovery completes. A 404 (pre-Wave-5 node) is treated
+                // as ready; only an explicit "false" rejects.
+                try
+                {
+                    var prUri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/ProducerReady";
+                    // A short answer within the timeout, body included; a longer one is not read further and counts as no answer.
+                    var prBody = (await NodeHttp.GetForShortReplyAsync(prUri, ct, TimeSpan.FromMilliseconds(1500)))?.Trim().Trim('"').ToLowerInvariant();
+                    if (prBody == "false" && !ct.IsCancellationRequested)
+                    {
+                        CasterLogUtility.Log($"ProducerReadyGate: Winner {winningProof.Address} at {cleanIP} reports NOT READY (recovering). Skipping this round.", "PRODUCER-READY");
+                        ClearProofGenerationCache();
+                        return (false, null);
+                    }
+                }
+                catch { /* unreachable/legacy — fall through to the block-fetch check */ }
+
+                // The block itself, fetched as the block fetch fetches it: a candidate passes only by serving it.
+                // Every refusal is logged there (BlockFetch reason), so a split vote stays explainable from the log.
+                return await VerifyValAvailability(cleanIP, winningProof.Address, nextBlock, ct);
+            }
+            catch (Exception ex)
+            {
+                CasterLogUtility.Log($"[VERIFY] VerifyWinnerAvailability failed for {winningProof.Address}: {ex.Message}", "CONSENSUS");
             }
 
             return (false, null);
@@ -1182,6 +1157,13 @@ namespace VerifiedXCore.Utilities
             block != null && !string.IsNullOrEmpty(block.Hash) && _servedByProducer.TryGetValue(block.Hash, out var served)
             && served.Height == block.Height && served.Fingerprint == CopyFingerprint(block);
 
+        /// <summary>
+        /// Why a text a producer served as its block is not built into one, or null: it is held to the shape and the list
+        /// bounds a block posted to this node's validator API is held to (<see cref="BoundedJson.ValidatorApi"/>).
+        /// </summary>
+        internal static string? ServedBlockRefusal(string blockJson) =>
+            BoundedJson.Refusal(blockJson, BoundedJson.ValidatorApi, typeof(Block));
+
         public static async Task<(bool, Block?)> VerifyValAvailability(string ip, string winningAddress, long nextBlock, CancellationToken ct = default)
         {
             using (var client = Globals.HttpClientFactory.CreateClient())
@@ -1206,13 +1188,13 @@ namespace VerifiedXCore.Utilities
                     try
                     {
                         var versionUri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/GetWalletVersion";
-                        var versionResp = await GetWithinAsync(client, versionUri, 1500, ct);
-                        if (versionResp == null || !versionResp.IsSuccessStatusCode)
+                        // A short answer within the timeout, body included; a longer one is not read further.
+                        var peerVersion = await NodeHttp.GetForShortReplyAsync(versionUri, ct, TimeSpan.FromMilliseconds(1500));
+                        if (peerVersion == null)
                         {
-                            CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — GetWalletVersion returned {(versionResp == null ? "no response" : ((int)versionResp.StatusCode).ToString())}.", "BLOCKFETCH");
+                            CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — GetWalletVersion gave no short successful answer.", "BLOCKFETCH");
                             return (false, null);
                         }
-                        var peerVersion = await versionResp.Content.ReadAsStringAsync(ct);
                         if (string.IsNullOrEmpty(peerVersion) || !IsMajorVersionCurrent(peerVersion))
                         {
                             CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — version '{peerVersion}' outdated.", "BLOCKFETCH");
@@ -1226,20 +1208,58 @@ namespace VerifiedXCore.Utilities
                     }
 
                     var uri = $"http://{cleanIP}:{Globals.ValAPIPort}/valapi/validator/VerifyBlock/{nextBlock}/aaa";
-                    var response = await GetWithinAsync(client, uri, 2000, ct);
+                    // One deadline for the answer, body included, and no more of it read than a block can be.
+                    using var fetch = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    fetch.CancelAfter(2000);
+                    // Read to its headers only, so the answer is given back on every way out of here.
+                    HttpResponseMessage? response = null;
+                    string? blockJson = null;
+                    try
+                    {
+                        response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, fetch.Token);
+                        if (response != null && response.IsSuccessStatusCode)
+                        {
+                            blockJson = await VerifiedXCore.Services.CasterDiscoveryService.ReadBodyBoundedAsync(response.Content, NodeHttp.MaxBlockAnswerBytes, fetch.Token);
+                            if (blockJson == null)
+                            {
+                                CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} answered with more than a block can be.", "BLOCKFETCH");
+                                response.Dispose();
+                                return (false, null);
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        response?.Dispose();
+                        throw new TimeoutException("no answer within 2000ms");
+                    }
+                    catch
+                    {
+                        response?.Dispose();
+                        throw;
+                    }
+                    using var answered = response;
 
                     if (response != null)
                     {
                         if (response.IsSuccessStatusCode)
                         {
-                            var blockJson = await response.Content.ReadAsStringAsync(ct);
                             if (string.IsNullOrWhiteSpace(blockJson) || blockJson == "0")
                             {
                                 CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} returned HTTP 200 with an empty body (producer has no block staged for this height).", "BLOCKFETCH");
                                 return (false, null);
                             }
 
-                            var block = JsonConvert.DeserializeObject<Block>(blockJson);
+                            // Judged as text before any of it is built: a block of entries that are no transactions is
+                            // three bytes each as sent and an object each once built.
+                            if (ServedBlockRefusal(blockJson) is { } refusal)
+                            {
+                                CasterLogUtility.Log($"BlockFetch reason: {winningAddress} at {cleanIP} — VerifyBlock {nextBlock} served a text that is no block: {refusal}.", "BLOCKFETCH");
+                                return (false, null);
+                            }
+
+                            var block = JsonConvert.DeserializeObject<Block>(blockJson, JsonSecurityHelper.PeerObjectSettings);
+                            BlockStaging.TrimCertificate(block);   // kept in the round and served on: only the fields its height reads
 
                             if (block == null)
                             {

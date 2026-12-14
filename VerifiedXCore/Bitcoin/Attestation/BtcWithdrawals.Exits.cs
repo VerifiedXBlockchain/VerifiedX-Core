@@ -91,12 +91,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return ReadAllocations(exit?.AllocationsJson);
         }
 
-        /// <summary>A list of allocations as this node wrote it to an exit's record; empty when there is none or it cannot be read.</summary>
+        /// <summary>
+        /// A list of allocations as this node wrote it to an exit's record; empty when there is none. A list that does not
+        /// read is a damaged row of this node (it wrote every one from a serialized list) and throws: read as empty, it made
+        /// an exit on watched vaults an unwatched one here alone.
+        /// </summary>
         private static List<PoolUnlockAllocation> ReadAllocations(string? json)
         {
             if (string.IsNullOrWhiteSpace(json)) return new List<PoolUnlockAllocation>();
-            try { return JsonConvert.DeserializeObject<List<PoolUnlockAllocation>>(json) ?? new List<PoolUnlockAllocation>(); }
-            catch { return new List<PoolUnlockAllocation>(); }
+            return VerifiedXCore.Data.NodeStateFaultException.OnRead("a bridge exit's recorded allocations",
+                () => JsonConvert.DeserializeObject<List<PoolUnlockAllocation>>(json) ?? new List<PoolUnlockAllocation>());
         }
 
         /// <summary>
@@ -241,7 +245,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         return null;
                 }
             }
-            catch (Exception ex)
+            // What the transaction says that cannot be read is refused; a fault of this node's own store is passed on (in a
+            // block's apply the step fails and the block is flagged), never read as "not refused here".
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsNodeLocalFault(ex))
             {
                 return $"The bridge exit transaction could not be read: {ex.Message}";
             }
@@ -309,7 +315,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (parts.Count == 0) return false;
             // A part paid already, by a transaction the chain had not seen an exit for (payment attribution), is settled by it;
             // the exit is then paying, and its other parts are fixed each as it can be.
-            if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => ClaimRememberedPayment(p, vfxHeight, db)) > 0)
+            if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure); }) > 0)
                 parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.
             var committed = parts.Any(p => p.State is VaultWithdrawalState.Pinned or VaultWithdrawalState.Settled || RefundedByRule(p));
@@ -569,7 +575,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void RecordPartRefund(VBTCBridgeBtcExitState exit, VaultWithdrawalRow part, long vfxHeight)
         {
-            var owed = OwedSats(part);
+            var owed = OwedSats(part) - part.OwnVaultFeeSats;
             if (owed <= 0) return;
             VBTCBridgeRefundState.TryInsert(new VBTCBridgeRefundState
             {
@@ -700,11 +706,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return;
             }
 
+            // A part that paid its own vault cost the vault that transaction's fee: from Globals.VaultFeesBookedHeight it is taken off
+            // the locks the part gives back (and off its burner's refund, RecordPartRefund) and booked as paid out for the
+            // exit, so neither the vault's owner nor its holders bear it.
+            // Only where what the part still owes is refunded to its burner (from ExitPartUnpaidRefundHeight, with the burner
+            // known): the part counts as paid less that refund, and its exit is not failed (a failed burn is exited again in
+            // full, from locks that would then be short by the fee). Otherwise its locks come back in full, as before.
+            var feeBooked = neverPayable && row.OwnVaultFeeSats > 0 && vfxHeight >= Globals.ExitPartUnpaidRefundHeight
+                && !string.IsNullOrEmpty(exit.BaseBurner) && !exit.IsComplete;
+            if (neverPayable && row.OwnVaultFeeSats > 0 && !feeBooked)
+            {
+                row.OwnVaultFeeSats = 0;
+                BtcAttestStore.SaveWithdrawal(row, db);
+            }
+            var feeLeft = feeBooked ? row.OwnVaultFeeSats : 0;
             foreach (var allocation in LessSharesGivenBack(GivenBackAllocationsOf(exit, vfxHeight).Where(a => VaultOfLock(a) == row.SmartContractUID), new[] { row }))
-                GiveBackVoided(allocation, vfxHeight, why);
+            {
+                var given = allocation;
+                if (feeLeft > 0)
+                {
+                    var take = Math.Min(feeLeft, SatsOf(allocation.UnlockAmount));
+                    feeLeft -= take;
+                    BtcAttestStore.AddSettledExit(row.SmartContractUID, take, db);
+                    given = new PoolUnlockAllocation { LockId = allocation.LockId, SmartContractUID = allocation.SmartContractUID, UnlockAmount = allocation.UnlockAmount - take / 100_000_000M };
+                    if (given.UnlockAmount <= 0) continue;
+                }
+                GiveBackVoided(given, vfxHeight, why);
+            }
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
             var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
-            if (!anyOpen && !anyPaid && !exit.IsComplete)
+            if (!anyOpen && !anyPaid && !exit.IsComplete && !feeBooked)
             {
                 // A part fixed again earlier (waiting, with dead pins) goes with the exit: it is made again from other locks.
                 foreach (var refixed in others.Where(p => p.State == VaultWithdrawalState.Waiting && p.Pins.Count > 0))

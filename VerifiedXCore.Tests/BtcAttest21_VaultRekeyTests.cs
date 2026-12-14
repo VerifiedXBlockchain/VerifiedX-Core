@@ -38,7 +38,7 @@ namespace VerifiedXCore.Tests
     {
         private const long Checkpoint = 4032;
         private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-        private readonly Btc _btc = new(Checkpoint - 11);
+        private Btc _btc = new(Checkpoint - 11);
         private readonly Network? _priorNetwork = Globals.BTCNetwork;
 
         public BtcAttest21_VaultRekeyTests() : base(realMainnetRules: false)
@@ -147,10 +147,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A key ceremony as validators run it: a new key UID, a real key, and each participant's attestation.</summary>
-        private static (string KeyUid, string Address, NBitcoin.Script Script, string Proof) Ceremony(string rekeyOf, IEnumerable<V> participants, int threshold, string leader, string? uidOfVault = null)
+        private static (string KeyUid, string Address, NBitcoin.Script Script, string Proof) Ceremony(string rekeyOf, IEnumerable<V> participants, int threshold, string leader, string? uidOfVault = null,
+            long? dueOnOtherBranch = null)
         {
-            // The UID the chain fixes for the vault's next key (its due key's NextKeyHex, and a time).
+            // The UID the chain fixes for the vault's next key (its due key's NextKeyHex, and a time). On another branch the
+            // key may have fallen due at another block.
             var current = BtcAttestStore.ScriptRowForVault(uidOfVault ?? rekeyOf);
+            if (current != null && dueOnOtherBranch != null)
+                current = new VaultDepositScriptRow { SmartContractUID = current.SmartContractUID, Generation = current.Generation, RekeyDueSinceVfxHeight = dueOnOtherBranch.Value };
             var keyUid = current != null ? BtcVaultKeys.NewKeyUid(current) : FrostDkgAttestation.NewContractUid();
             var groupKey = Convert.ToHexString(new Key().PubKey.ToBytes()[1..]).ToLowerInvariant();
             var address = FrostDkgAttestation.DeriveTaprootAddress(groupKey, FrostDkgAttestation.ConsensusNetwork)!;
@@ -284,7 +288,8 @@ namespace VerifiedXCore.Tests
             await Refused(RekeyTx(vault.Uid, BuildWithUid(asVault, vault.Uid, stillHere)), "the new key's UID is the vault's own");
             // And the vault is named exactly; an S3C vault's key is not the chain's to move.
             var s3c = await CreateS3CVault(Tip + 1);
-            await Refused(RekeyTx(vault.Uid.ToUpperInvariant(), ceremony.Proof), "does not match the stored contract");
+            // (by the re-key's own rule, judged before the exact-UID rule looks the contract up)
+            await Refused(RekeyTx(vault.Uid.ToUpperInvariant(), ceremony.Proof), "a re-key names the vault's UID exactly");
             await Refused(RekeyTx(s3c, ceremony.Proof), "is not due for replacement");
 
             var rekey = RekeyTx(vault.Uid, ceremony.Proof);
@@ -1694,6 +1699,25 @@ namespace VerifiedXCore.Tests
                 sold.PurchaseKeys = Enumerable.Range(0, BtcVaultLedger.MaxPurchaseKeys).Select(i => "k" + i).ToList();
                 SmartContractStateTrei.GetSCST().Update(sold);
                 Assert.Contains("can change hands by Transfer()", BtcVaultLedger.SaleRefusal(Sell("abcdefghij")));
+                // Nor without bound by the buyers of cancelled keyless sales: from the height a vault keeping the most of them
+                // takes no new sale start (each cancel recorded its buyer for good, with no other bound).
+                sold.PurchaseKeys = null;
+                sold.CancelledSaleBuyers = Enumerable.Range(0, BtcVaultLedger.MaxCancelledSaleBuyers).Select(i => $"xBuyer{i:D29}").ToList();
+                SmartContractStateTrei.GetSCST().Update(sold);
+                var priorCap = Globals.SaleBuyerCapHeight;
+                try
+                {
+                    Globals.SaleBuyerCapHeight = Tip + 1;
+                    Assert.Null(BtcVaultLedger.SaleRefusal(Sell("abcdefghij"), Tip));                                     // below the height
+                    Assert.Contains("sales cancelled, the most it keeps", BtcVaultLedger.SaleRefusal(Sell("abcdefghij"), Tip + 1));
+                    var (admitted, why) = await Verify(Sell("abcdefghij"), Tip + 1);                                        // as validation judges it
+                    Assert.False(admitted);
+                    Assert.Contains("sales cancelled, the most it keeps", why);
+                    sold.CancelledSaleBuyers!.RemoveAt(0);
+                    SmartContractStateTrei.GetSCST().Update(sold);
+                    Assert.Null(BtcVaultLedger.SaleRefusal(Sell("abcdefghij"), Tip + 1));                                // one place left
+                }
+                finally { Globals.SaleBuyerCapHeight = priorCap; }
                 Assert.Null(BtcVaultLedger.HolderLimitRefusal(PoolUnlock(holder.Address)));
                 // A pool unlock naming a numerically named lock as a JSON number: read as apply reads it (round 13).
                 var numberedLock = "9" + Random.Shared.Next(100_000, 999_999);

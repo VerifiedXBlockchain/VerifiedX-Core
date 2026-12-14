@@ -31,6 +31,13 @@ namespace VerifiedXCore.Services
         /// no longer land, and two differently signed records at one sequence are never both carryable.</summary>
         public const int CarryWindowBlocks = 30;
 
+        /// <summary>
+        /// How many blocks past Globals.MembershipChainHeight the chain must have started by (from
+        /// Globals.MembershipChainStartRequiredHeight, <see cref="NotStartedRefusal"/>). Every producer that holds the anchor
+        /// carries it on the first block it makes at or after the height (<see cref="AttachPending"/>).
+        /// </summary>
+        public const long StartWindowBlocks = 1_000;
+
         /// <summary>The most records an ordinary block carries.</summary>
         public const int MaxRunRecords = 8;
 
@@ -125,6 +132,43 @@ namespace VerifiedXCore.Services
         /// carried election or reset at that height must extend.</summary>
         public static List<CasterMembershipRecord>? ChainBefore(long height) => Cached(height, carriedAtHeight: false);
 
+        /// <summary>
+        /// The committee field of a V2 attestation of <paramref name="block"/> (rule D spec 2.2), from chain data only: '-'
+        /// where the chain does not judge the block's height; the election or reset the block validly carries; else the last
+        /// record the chain has in force before the block. Read as block validation reads it (inside <see cref="Judging"/>),
+        /// never from a record this node merely holds. False when the block is not on this node's chain (its parent is not
+        /// the block this node holds below it) or carries a record that cannot be judged yet: nothing is signed then, since
+        /// the records before the block depend on its parent. A verifier (<paramref name="parentHere"/> false) reads the field
+        /// for a block whose parent it does not hold as it reads that block's attestors, from the chain it holds.
+        /// </summary>
+        public static bool TryCommitteeField(Block block, out string field, bool parentHere = true)
+        {
+            field = AttestationV2.None;
+            if (parentHere && block.Height > 0)
+            {
+                var tip = Globals.LastBlock;
+                var parent = tip != null && tip.Height == block.Height - 1 ? tip : BlockchainData.GetBlockByHeight(block.Height - 1);
+                if (parent?.Hash != block.PrevHash) return false;
+            }
+            var before = ChainBefore(block.Height);
+            if (before == null || before.Count == 0) return true;
+            if (block.MembershipRecord is { } carried && IsCarriedType(carried.ChangeType))
+            {
+                using (Judging(block))
+                {
+                    var verdict = VreeElection.JudgeCarried(block);
+                    if (verdict == VreeElection.CarriedVerdict.CannotJudge) return false;
+                    if (verdict == VreeElection.CarriedVerdict.Valid)
+                    {
+                        field = carried.RecordHash.ToLowerInvariant();
+                        return true;
+                    }
+                }
+            }
+            field = before[^1].RecordHash.ToLowerInvariant();
+            return true;
+        }
+
         private static List<CasterMembershipRecord>? Cached(long height, bool carriedAtHeight)
         {
             if (!Configured || height <= Globals.MembershipChainHeight) return null;
@@ -205,11 +249,30 @@ namespace VerifiedXCore.Services
         // ── Judging a run ────────────────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// From Globals.MembershipChainStartRequiredHeight, why a block more than <see cref="StartWindowBlocks"/> past
+        /// Globals.MembershipChainHeight is refused because the membership chain has not started: neither below it nor with
+        /// its own run (which then begins with the anchor; <see cref="RunRefusal"/> judges the rest). Until the chain starts a
+        /// downloaded block needs no caster certificate (BlockValidatorService.DownloadNeedsCertificate), so a chain that never
+        /// carried the anchor kept a node that synced it on blocks any producer key could make. The anchor is pinned by hash:
+        /// a chain that carries it is governed by its committee from the block after.
+        /// </summary>
+        public static string? NotStartedRefusal(Block block)
+        {
+            if (!Configured || block.Height < Globals.MembershipChainStartRequiredHeight || block.Height - Globals.MembershipChainHeight <= StartWindowBlocks) return null;
+            if (ChainBefore(block.Height) != null) return null;
+            if (block.MembershipRun is { Count: > 0 } run && run[0] != null
+                && string.Equals(run[0].RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
+                return null;
+            return $"the membership chain has not started {StartWindowBlocks} blocks after block {Globals.MembershipChainHeight}: a block past that follows the anchor record, or carries it";
+        }
+
+        /// <summary>
         /// Why the run <paramref name="block"/> carries is not one this chain can take at its height, or null. Reads the
         /// block, the blocks below it and nothing else: no clock, no tip, no record this node holds.
         /// </summary>
         public static string? RunRefusal(Block block)
         {
+            if (NotStartedRefusal(block) is { } notStarted) return notStarted;
             var run = block.MembershipRun;
             if (run == null || run.Count == 0) return null;
             if (block.Height < Globals.MembershipChainHeight) return null; // not the block's below the height (dropped)
@@ -281,6 +344,8 @@ namespace VerifiedXCore.Services
             if (CasterMembershipStore.ComputeRecordHash(r) != r.RecordHash) return "its fields do not hash to its record hash";
             if (r.EffectiveFromHeight >= height) return $"it takes effect at {r.EffectiveFromHeight}, not before this block";
             if (r.EffectiveFromHeight <= prev.EffectiveFromHeight) return "effective height not advancing";
+            // As a carried record is judged at the block it rode on (VreeElection.JudgeCarried); none can below the burn height.
+            if (CasterMembershipStore.SeatsDepartedRefusal(prev, r, r.EffectiveFromHeight) is { } seatsSlashed) return seatsSlashed;
             if (r.ChangeType == CasterMembershipStore.BootstrapResetChangeType)
                 return CasterMembershipStore.ValidateBootstrapReset(r, long.MaxValue, out var why) ? null : why;
             // An election is judged on its own, against the record before it as this run carries it, on this chain's

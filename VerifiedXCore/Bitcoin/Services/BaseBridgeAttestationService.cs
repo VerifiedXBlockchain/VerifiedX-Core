@@ -87,7 +87,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static bool InsideReorgWindow(VBTCBridgeLockState chainLock) =>
             chainLock.LockBlockHeight > 0
-            && (Globals.LastBlock?.Height ?? 0) - chainLock.LockBlockHeight < MintAttestationDepth;
+            && ((Globals.LastBlock?.Height ?? 0) - chainLock.LockBlockHeight < MintAttestationDepth
+                || VerifiedXCore.Services.Finality.BitcoinActRefusal(chainLock.LockBlockHeight) != null);
+
+        /// <summary>
+        /// The places the lines of a signature given are logged from, apart from the routes' other lines. A log keeps only
+        /// so many lines a minute from one place (LogFile.MaxLinesPerSourceAMinute), and anyone can have a request
+        /// refused: under one place, refusals used the minute up and the line of a signature given was not written.
+        /// </summary>
+        internal const string SignedMintLogSource = "BaseBridgeAttestationService.HandleMintAttestationRequest.Signed";
+        internal const string SignedRefundLogSource = "BaseBridgeAttestationService.HandleRefundAttestationRequestAsync.Signed";
 
         public static Task<(bool success, string? signatureHex, string? error)> HandleMintAttestationRequest(MintAttestationRequest request)
         {
@@ -171,10 +180,26 @@ namespace VerifiedXCore.Bitcoin.Services
                     return Task.FromResult<(bool, string?, string?)>((false, null, ContractOrChainMismatchReason));
                 }
 
-                if (request.MessageVersion is not (0 or 3 or VbtcbTypedData.MessageVersion))
+                // From Globals.BaseBridgeV6Height only a V6 mint is signed, and before it never one (TM-B2).
+                var expectedVersion = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1);
+                if (expectedVersion == VbtcbTypedData.MessageVersionV6 ? request.MessageVersion != VbtcbTypedData.MessageVersionV6
+                    : request.MessageVersion is not (0 or 3 or VbtcbTypedData.MessageVersion))
                 {
                     LogUtility.Log($"[BridgeAttest] REJECT: unsupported message version {request.MessageVersion}. lockId={request.LockId}", TAG);
                     return Task.FromResult<(bool, string?, string?)>((false, null, UnsupportedMessageVersionReason));
+                }
+
+                // A V6 mint names the block its lock was mined in: the one this node's chain holds, or it is not signed.
+                (long Height, string Hash)? lockBlock = null;
+                if (request.MessageVersion == VbtcbTypedData.MessageVersionV6)
+                {
+                    lockBlock = BaseMintV6.LockBlock(chainLock.LockId);
+                    if (lockBlock is not { } held || request.VfxHeight != held.Height
+                        || !string.Equals((request.VfxBlockHash ?? "").Replace("0x", "", StringComparison.OrdinalIgnoreCase), held.Hash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        LogUtility.Log($"[BridgeAttest] REJECT: lock {chainLock.LockId} was not mined in block {request.VfxHeight} ({request.VfxBlockHash}) on this chain.", TAG);
+                        return Task.FromResult<(bool, string?, string?)>((false, null, "The mint names another VFX block than the one the lock was mined in."));
+                    }
                 }
 
                 // Last before the key: a request that is right in itself is signed only by a node on the network's chain.
@@ -201,16 +226,14 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // V4 reads an EIP-712 Mint; the deployed V3 reads the packed hash under the personal-message prefix. Either
                 // signature is worthless to the other contract version.
-                var typed = request.MessageVersion == VbtcbTypedData.MessageVersion;
-                var hash = typed
-                    ? VbtcbTypedData.MintDigest(request.EvmDestination, request.AmountSats, chainLock.LockId, request.Nonce, request.ChainId, BaseBridgeService.ContractAddress)
-                    : ConstructMintMessageHash(request.EvmDestination, request.AmountSats, chainLock.LockId, request.Nonce, request.ChainId, BaseBridgeService.ContractAddress);
+                var typed = request.MessageVersion is VbtcbTypedData.MessageVersion or VbtcbTypedData.MessageVersionV6;
+                var hash = BaseMintV6.Digest(request.MessageVersion, request.EvmDestination, request.AmountSats, chainLock.LockId, request.Nonce, request.ChainId, BaseBridgeService.ContractAddress, lockBlock)!;
 
-                LogUtility.Log($"[BridgeAttest] Message hash constructed (v{(typed ? 4 : 3)}): 0x{Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 16)}... Params: to={request.EvmDestination}, amount={request.AmountSats}, lockId={request.LockId}, nonce={request.Nonce}, chainId={request.ChainId}, contract={request.ContractAddress}", TAG);
+                LogUtility.Log($"[BridgeAttest] Message hash constructed (v{(typed ? request.MessageVersion : 3)}): 0x{Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 16)}... Params: to={request.EvmDestination}, amount={request.AmountSats}, lockId={request.LockId}, nonce={request.Nonce}, chainId={request.ChainId}, contract={request.ContractAddress}", TAG);
 
                 var sigHex = typed ? ValidatorEthKeyService.SignDigestHex(hash, privBytes) : ValidatorEthKeyService.EthSignMessageHex(hash, privBytes);
                 
-                LogUtility.Log($"[BridgeAttest] SIGNED successfully. lockId={request.LockId}, sig={sigHex?.Substring(0, Math.Min(20, sigHex?.Length ?? 0))}..., signerBase={derivedBaseAddr}", TAG);
+                LogUtility.Log($"[BridgeAttest] SIGNED successfully. lockId={request.LockId}, sig={sigHex?.Substring(0, Math.Min(20, sigHex?.Length ?? 0))}..., signerBase={derivedBaseAddr}", SignedMintLogSource);
 
                 return Task.FromResult<(bool, string?, string?)>((true, sigHex, null));
             }
@@ -245,7 +268,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     LogUtility.Log($"[BridgeAttest] REJECT refund: {request.RefundId} not found in consensus state.", TAG);
                     return (false, null, RefundNotFoundReason);
                 }
-                if (refund.VfxHeight > 0 && (Globals.LastBlock?.Height ?? 0) - refund.VfxHeight < MintAttestationDepth)
+                if (refund.VfxHeight > 0 && ((Globals.LastBlock?.Height ?? 0) - refund.VfxHeight < MintAttestationDepth
+                    || VerifiedXCore.Services.Finality.BitcoinActRefusal(refund.VfxHeight) != null))
                     return (false, null, RefundInsideReorgWindowReason);
                 if (!string.Equals(refund.BaseBurner, (request.To ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
                     return (false, null, "Refund recipient mismatch");
@@ -257,7 +281,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     || string.IsNullOrEmpty(BaseBridgeService.ContractAddress)
                     || !string.Equals(request.ContractAddress.Trim(), BaseBridgeService.ContractAddress, StringComparison.OrdinalIgnoreCase))
                     return (false, null, ContractOrChainMismatchReason);
-                if (request.MessageVersion != VbtcbTypedData.MessageVersion)
+                // V4/V5 before Globals.BaseBridgeV6Height, V6 from it (TM-B2): the refund is the same, its domain the version's.
+                if (!VbtcbTypedData.IsExpected(request.MessageVersion, (Globals.LastBlock?.Height ?? 0) + 1))
                     return (false, null, UnsupportedMessageVersionReason);
                 if (NotReadyToAttest() is { } notReady)
                     return (false, null, notReady);
@@ -274,9 +299,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (account == null) return (false, null, "Validator account not loaded");
                 var privHex = account.GetKey;
                 if (privHex.Length % 2 != 0) privHex = "0" + privHex;
-                var digest = VbtcbTypedData.RefundDigest(refund.BaseBurner, refund.AmountSats, refund.RefundId, request.ChainId, BaseBridgeService.ContractAddress);
+                var digest = VbtcbTypedData.RefundDigest(refund.BaseBurner, refund.AmountSats, refund.RefundId, request.ChainId, BaseBridgeService.ContractAddress, request.MessageVersion);
                 var sigHex = ValidatorEthKeyService.SignDigestHex(digest, BoundedDecode.Hex(privHex, 33));
-                LogUtility.Log($"[BridgeAttest] Signed refund {refund.RefundId}: to={refund.BaseBurner}, amount={refund.AmountSats}", TAG);
+                LogUtility.Log($"[BridgeAttest] Signed refund {refund.RefundId}: to={refund.BaseBurner}, amount={refund.AmountSats}", SignedRefundLogSource);
                 return (true, sigHex, null);
             }
             catch (Exception ex)
@@ -291,7 +316,12 @@ namespace VerifiedXCore.Bitcoin.Services
 
         private static async Task<string?> BurnOnBaseRefusal(VBTCBridgeRefundState refund)
         {
-            var (ok, burn, why) = await BaseBridgeService.TryGetBurnEventAsync(refund.BaseBurnTxHash, vfxExit: false);
+            // The burn of the kind the reason names, else of the other kind: the chain records a refund under the reason the
+            // committee gave, and its votes bind the burn, the amount and the burner, not the kind of exit.
+            var vfxExit = BridgeBurnRefundRules.RefundsAVfxExit(refund.Reason);
+            var read = await BaseBridgeService.ReadBurnAsync(refund.BaseBurnTxHash, vfxExit);
+            if (!read.Ok && !read.NotYet) read = await BaseBridgeService.ReadBurnAsync(refund.BaseBurnTxHash, !vfxExit);
+            var (ok, burn, why) = (read.Ok, read.Info, read.Reason);
             if (!ok || burn == null) return $"{BurnNotOnBaseReason}: {why}";
             var wholeBurn = string.Equals(refund.RefundId, refund.BaseBurnTxHash, StringComparison.Ordinal);
             if (!string.Equals(burn.Burner, refund.BaseBurner, StringComparison.OrdinalIgnoreCase)
@@ -381,15 +411,20 @@ namespace VerifiedXCore.Bitcoin.Services
             // Asked in the form the contract reads (MESSAGE_VERSION()), and kept only when it recovers to the validator asked:
             // a signature in the other form, or by another key, is one the contract does not count.
             var view = await BaseBridgeService.ReadSignerViewAsync();
-            if (view == null || view.MessageVersion is not (3 or VbtcbTypedData.MessageVersion))
+            var expectedVersion = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1);
+            if (view == null || (expectedVersion == VbtcbTypedData.MessageVersionV6 ? view.MessageVersion != expectedVersion : view.MessageVersion is not (3 or VbtcbTypedData.MessageVersion)))
             {
                 LogUtility.Log($"[BaseBridgeAttestation] Could not read a Base contract version this node collects for (lock {record.LockId}). Retrying next round.", "BaseBridgeAttestationService");
                 return;
             }
-            var typed = view.MessageVersion == VbtcbTypedData.MessageVersion;
-            var hash = typed
-                ? VbtcbTypedData.MintDigest(record.EvmDestination, record.AmountSats, record.LockId, nonce, Globals.BaseEvmChainId, contract)
-                : ConstructMintMessageHash(record.EvmDestination, record.AmountSats, record.LockId, nonce, Globals.BaseEvmChainId, contract);
+            var typed = view.MessageVersion is VbtcbTypedData.MessageVersion or VbtcbTypedData.MessageVersionV6;
+            var lockBlock = view.MessageVersion == VbtcbTypedData.MessageVersionV6 ? BaseMintV6.LockBlock(record.LockId) : null;
+            var hash = BaseMintV6.Digest(view.MessageVersion, record.EvmDestination, record.AmountSats, record.LockId, nonce, Globals.BaseEvmChainId, contract, lockBlock);
+            if (hash == null)
+            {
+                LogUtility.Log($"[BaseBridgeAttestation] Lock {record.LockId}'s VFX block is not known here; a V6 mint names it. Retrying next round.", "BaseBridgeAttestationService");
+                return;
+            }
 
             // Everyone the contract counts, validators and casters: it needs both groups (UserBridgeMintService.Enough).
             var validators = UserBridgeMintService.ContractSigners(view);
@@ -402,7 +437,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 ChainId = Globals.BaseEvmChainId,
                 ContractAddress = contract,
                 SmartContractUID = record.SmartContractUID,
-                MessageVersion = view.MessageVersion
+                MessageVersion = view.MessageVersion,
+                VfxHeight = lockBlock?.Height ?? 0,
+                VfxBlockHash = lockBlock?.Hash ?? "",
             });
             var required = Math.Max(requiredSignatures, view.RequiredMintSignatures);
             // Collected apart from the state other threads read, and with a short wait for spare signatures: the ones kept
@@ -423,6 +460,27 @@ namespace VerifiedXCore.Bitcoin.Services
             Keep(state);
         }
 
+        /// <summary>
+        /// Collects attestations for this node's locks still waiting for them. Each lock is collected for while holding its
+        /// place (<see cref="UserBridgeMintService.TryHoldMint"/>), as its mint, retries and recheck do, and from the lock as
+        /// stored then: a lock whose mint is under way is left to it, and nothing is written from a copy read before a send.
+        /// </summary>
+        internal static async Task CollectPendingAttestationsAsync(int required)
+        {
+            foreach (var rec in BridgeLockRecord.GetPendingV2Attestations())
+            {
+                if (rec.Status == BridgeLockStatus.AttestationReady) continue;
+                if (!UserBridgeMintService.TryHoldMint(rec.LockId)) continue;
+                try
+                {
+                    var stored = BridgeLockRecord.GetByLockId(rec.LockId);
+                    if (stored?.Status is BridgeLockStatus.Locked or BridgeLockStatus.AttestationPending)
+                        await CollectMintAttestationsForLock(stored, required);
+                }
+                finally { UserBridgeMintService.ReleaseMint(rec.LockId); }
+            }
+        }
+
         /// <summary>Background: casters collect attestations for V2 locks that just confirmed on VFX.</summary>
         public static async Task ProcessPendingAttestationsLoop()
         {
@@ -434,14 +492,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     PruneAttestationStates(TimeUtil.GetTime());
                     if (Globals.IsBlockCaster && BaseBridgeService.IsBridgeConfigured)
-                    {
-                        var required = await BaseBridgeService.GetRequiredMintSignaturesFromChainAsync();
-                        foreach (var rec in BridgeLockRecord.GetPendingV2Attestations())
-                        {
-                            if (rec.Status == BridgeLockStatus.AttestationReady) continue;
-                            await CollectMintAttestationsForLock(rec, required);
-                        }
-                    }
+                        await CollectPendingAttestationsAsync(await BaseBridgeService.GetRequiredMintSignaturesFromChainAsync());
                 }
                 catch (Exception ex)
                 {

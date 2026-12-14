@@ -8,7 +8,7 @@ namespace VerifiedXCore.Bitcoin.Services
     /// Finishes reclaim withdrawals of this node's own wallet. A withdrawal whose Bitcoin tx took back coins of a
     /// withheld transaction is completed on VFX only after that tx confirms (VBTCService.CompleteWithdrawal records
     /// CompleteAfterBtcTxId and returns "awaiting confirmation"). This timer calls CompleteWithdrawal again for those
-    /// rows, which submits the COMPLETE once the tx has confirmed, rebroadcasts it if no server knows it, or rebuilds
+    /// rows, which submits the COMPLETE once the tx has confirmed, rebroadcasts it if fewer than two Electrum hosts know it, or rebuilds
     /// if the withheld tx won. Local-only: reads its own rows, signs with its own keys, changes no consensus data.
     /// </summary>
     public class VBTCDeferredCompletionService

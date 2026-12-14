@@ -332,6 +332,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     if (!_withdrawals.ContainsKey(key))
                     {
+                        if (RecordsOfPayment(scUID, withdrawalRequestHash) >= MaxRecordsPerPayment)
+                            return (true, PaymentFullReason);
                         if (_withdrawals.Count >= MaxRecords && MakeRoom(TimeUtil.GetTime()) == 0 && _withdrawals.Count >= MaxRecords)
                             return (true, NoRoomReason);
                         made = new WithdrawalRecord { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash };
@@ -805,8 +807,38 @@ namespace VerifiedXCore.Bitcoin.Services
             _contractPins.Clear();
         }
 
+        /// <summary>
+        /// A payment's records are kept under one spelling of its vault and reference: the look-ups that tell which vault
+        /// and payment a start names take a UID in any letter case, and with characters that are not shown, for the UID.
+        /// </summary>
         private static string BuildKey(string scUID, string withdrawalRequestHash, string? transactionScope = null)
-            => string.IsNullOrEmpty(transactionScope) ? $"{scUID}:{withdrawalRequestHash}" : $"{scUID}:{withdrawalRequestHash}#{transactionScope.ToLowerInvariant()}";
+            => string.IsNullOrEmpty(transactionScope) ? PaymentKey(scUID, withdrawalRequestHash) : $"{PaymentKey(scUID, withdrawalRequestHash)}#{transactionScope.ToLowerInvariant()}";
+
+        private static string PaymentKey(string scUID, string withdrawalRequestHash) => $"{OneSpelling(scUID)}:{OneSpelling(withdrawalRequestHash)}";
+
+        /// <summary>The printable ASCII of a UID or reference, in lower case.</summary>
+        internal static string OneSpelling(string? text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            var kept = new System.Text.StringBuilder(text.Length);
+            foreach (var c in text)
+                if (c > 0x20 && c < 0x7F) kept.Append(c >= 'A' && c <= 'Z' ? (char)(c + 32) : c);
+            return kept.ToString();
+        }
+
+        /// <summary>
+        /// The records one payment may have: one for the payment and one for each Bitcoin transaction the chain fixes for
+        /// it, with as many again to spare.
+        /// </summary>
+        internal const int MaxRecordsPerPayment = 2 * (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.MaxPins + 1);
+        public const string PaymentFullReason = "This validator holds as many signing records for this payment as one payment has";
+
+        /// <summary>How many records are held for one payment, whatever transaction each is for.</summary>
+        private static int RecordsOfPayment(string scUID, string withdrawalRequestHash)
+        {
+            var payment = PaymentKey(scUID, withdrawalRequestHash);
+            return _withdrawals.Keys.Count(k => k.StartsWith(payment, StringComparison.Ordinal) && (k.Length == payment.Length || k[payment.Length] == '#'));
+        }
 
         private static ConcurrentDictionary<string, ContractOutpointPin> NewPinSet()
             => new ConcurrentDictionary<string, ContractOutpointPin>(StringComparer.OrdinalIgnoreCase);

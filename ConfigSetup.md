@@ -107,3 +107,20 @@ The point of this paper is to outline the config file setup and features it has.
 	+ a.	Type List<string>
 	+ b.	Ex: AllowedExtensionsTypes=pdf,doc,xls
 	+ c.	This will remove extension types to the already defined list and will allow any NFT assets with these known extension types to be downloaded
+
+22.	BtcNodeRpc (default is empty)
+	+ a.	Type string (an http or https URL)
+	+ b.	Ex: BtcNodeRpc=http://rpcuser:rpcpassword@127.0.0.1:8332
+	+ c.	Validators only. The JSON-RPC address of your own Bitcoin Core node (a pruned node is enough). Before signing a Bitcoin report, the validator checks that each block it reports is on this node's main chain, so a block Bitcoin refuses is never reported. The node is used once it answers, is on the right network (its block at the checkpoint height matches) and has finished its first sync; until then, or when this is empty, the public block explorers are asked and the validator warns about it. A coming release will require every report signer to have a working own node: from that block a signer without one signs no Bitcoin report. Check the state with the FROST server's /health route (BtcOwnNode: None, Unusable or Working).
+
+	Running a pruned Bitcoin Core node for a validator:
+	+ a.	Install Bitcoin Core (bitcoincore.org) on the validator's machine or one it reaches privately. A pruned node needs about 10 GB of disk; the first sync takes several hours to a day.
+	+ b.	bitcoin.conf (mainnet):
+		server=1
+		prune=10000
+		rpcbind=127.0.0.1
+		rpcallowip=127.0.0.1
+		rpcauth=<a line made by Bitcoin Core's share/rpcauth/rpcauth.py for your user>
+	+ c.	Keep the RPC port (8332) closed to the internet: bind it to the machine, or to a private network the validator alone reaches.
+	+ d.	Set BtcNodeRpc=http://<user>:<password>@127.0.0.1:8332 in the validator's config and restart it.
+	+ e.	Once the node's first sync is done, /health shows BtcOwnNode: Working, and the error log stops warning.

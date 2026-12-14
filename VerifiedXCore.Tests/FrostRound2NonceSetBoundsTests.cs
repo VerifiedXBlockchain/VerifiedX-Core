@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
             var session = new SigningSession
             {
                 SessionId = Guid.NewGuid().ToString("N"), LeaderAddress = leader, LeaderStartTimestamp = TimeUtil.GetTime(), StartTimestamp = TimeUtil.GetTime(),
-                SmartContractUID = "", MessageHash = new string('a', 64), MyKeyPackage = "key-package", NonceSecret = "secret-nonce",
+                SmartContractUID = "", MessageHash = new string('a', 64), MyKeyPackage = "key-package", NonceSecret = new byte[] { (byte)'n', 0 },
                 SignerAddresses = new List<string> { _me, Peer }, RequiredThreshold = 100,
             };
             session.Round1Nonces.TryAdd(_me, MyCommitment);

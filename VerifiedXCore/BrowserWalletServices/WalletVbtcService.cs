@@ -433,6 +433,9 @@ namespace VerifiedXCore.BrowserWalletServices
                     return new { success = false, message = $"Bridge lock not found: {lockId}" };
 
                 var sigCount = record.ValidatorSignatures?.Count ?? 0;
+                // A V6 mint (TM-B2) names the lock's VFX block, and takes its signatures in ascending signer order only.
+                var v6 = VerifiedXCore.Bitcoin.Services.VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == VerifiedXCore.Bitcoin.Services.VbtcbTypedData.MessageVersionV6;
+                var lockBlock = v6 ? VerifiedXCore.Bitcoin.Services.BaseMintV6.LockBlock(record.LockId) : null;
 
                 return new
                 {
@@ -453,6 +456,10 @@ namespace VerifiedXCore.BrowserWalletServices
                     requiredSignatures = record.RequiredSignatures,
                     mintNonce = record.MintNonce,
                     signatures = record.ValidatorSignatures,
+                    messageVersion = v6 ? VerifiedXCore.Bitcoin.Services.VbtcbTypedData.MessageVersionV6 : VerifiedXCore.Bitcoin.Services.VbtcbTypedData.MessageVersion,
+                    mintVfxHeight = lockBlock?.Height,
+                    mintVfxBlockHash = lockBlock == null ? null : "0x" + lockBlock.Value.Hash.ToLowerInvariant(),
+                    signaturesInSignerOrder = record.ValidatorSignatures == null ? null : VerifiedXCore.Bitcoin.Services.BaseMintV6.InSignerOrder(record.ValidatorSignatures),
                     createdAtUtc = record.CreatedAtUtc,
                     relayedAtUtc = record.RelayedAtUtc,
                     finalizedAtUtc = record.FinalizedAtUtc,

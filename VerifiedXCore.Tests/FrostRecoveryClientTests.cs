@@ -186,6 +186,79 @@ namespace VerifiedXCore.Tests
             Assert.True(clock.ElapsedMilliseconds < 3_000);
         }
 
+        /// <summary>
+        /// The look-up that tells whether an id names a contract takes every spelling of the id for it, so a peer that
+        /// sends each spelling of a real id had every one kept. One is kept, and an id not written in plain ASCII none.
+        /// </summary>
+        [Fact]
+        public async Task An_answer_keeps_one_item_for_a_contract_however_its_id_is_spelled()
+        {
+            var items = new List<object>();
+            // Every upper and lower case spelling of the first ten letters, as a collation that ignores case reads them.
+            for (var i = 0; i < 1_024; i++)
+                items.Add(new { SmartContractUID = new string("abcdefghij".Select((c, bit) => (i >> bit & 1) == 1 ? char.ToUpperInvariant(c) : c).ToArray()) + ":1", EncryptedBlob = "junk" + i, PlaintextHash = "", Version = 1 });
+            items.Add(new { SmartContractUID = "abcdefghij:1\u200b", EncryptedBlob = "x", PlaintextHash = "", Version = 1 });
+            items.Add(new { SmartContractUID = "abcdefghi\u212a:1", EncryptedBlob = "x", PlaintextHash = "", Version = 1 });
+            items.Add(new { SmartContractUID = "another:1", EncryptedBlob = "x", PlaintextHash = "", Version = 1 });
+            var answer = JsonConvert.SerializeObject(new { Success = true, Backups = items });
+
+            var read = (await FrostKeyBackupService.ReadRecoveryAnswerAsync(new MemoryStream(Encoding.UTF8.GetBytes(answer)), default,
+                uid => uid.StartsWith("abcdefghi", StringComparison.OrdinalIgnoreCase) || uid == "another:1"))!;
+
+            Assert.True(read.Complete);
+            Assert.Equal(new[] { "abcdefghij:1", "another:1" }, read.Items.Select(i => i.SmartContractUID));
+        }
+
+        /// <summary>
+        /// A copy is opened as it is read from its peer, and not kept until every peer has answered: the copies of all
+        /// peers together are as long as the peers make them.
+        /// </summary>
+        [Fact]
+        public async Task A_copy_is_restored_as_its_peer_answers_and_is_not_held_until_every_peer_has()
+        {
+            var honest = Honest("sc-early");
+            var firstAnswered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var heldWhileOthersAnswer = false;
+            FrostKeyBackupService.FetchFromPeerForTests = async p =>
+            {
+                if (p.ValidatorAddress == "xPeer0")
+                {
+                    firstAnswered.SetResult();
+                    return new() { honest };
+                }
+                // The other peers answer only after the first has, with copies that open nothing.
+                await firstAnswered.Task;
+                for (var i = 0; i < 100 && !heldWhileOthersAnswer; i++)
+                {
+                    heldWhileOthersAnswer = FrostValidatorKeyStore.GetKeyPackage("sc-early", _address) != null;
+                    if (!heldWhileOthersAnswer) await Task.Delay(20);
+                }
+                return new() { new() { SmartContractUID = "sc-early", EncryptedBlob = "junk-" + p.ValidatorAddress } };
+            };
+
+            var result = await FrostKeyBackupService.RecoverKeysFromPeers(_address, Peers(3));
+
+            Assert.True(heldWhileOthersAnswer, "the first peer's copy was not restored while the other peers were still answering");
+            Assert.Contains("sc-early", result.RestoredContracts);
+            Assert.Equal(3, result.PeersAsked);
+            Assert.Equal(0, result.PeersFailed);
+        }
+
+        /// <summary>Read for a recovery, an answer hands each kept item on once and keeps only its id.</summary>
+        [Fact]
+        public async Task An_answer_read_for_a_recovery_hands_each_item_on_and_keeps_no_blob()
+        {
+            var answer = JsonConvert.SerializeObject(new { Success = true, Backups = new[] { Honest("sc-one"), Honest("sc-two"), Honest("sc-one") } });
+            var handedOn = new List<FrostKeyBackupService.BackupRecoveryItem>();
+
+            var read = (await FrostKeyBackupService.ReadRecoveryAnswerAsync(new MemoryStream(Encoding.UTF8.GetBytes(answer)), default, _ => true, taken: handedOn.Add))!;
+
+            Assert.Equal(new[] { "sc-one", "sc-two" }, handedOn.Select(i => i.SmartContractUID));
+            Assert.All(handedOn, i => Assert.NotEmpty(i.EncryptedBlob));
+            Assert.Equal(new[] { "sc-one", "sc-two" }, read.Items.Select(i => i.SmartContractUID));
+            Assert.All(read.Items, i => Assert.Empty(i.EncryptedBlob));
+        }
+
         [Fact]
         public async Task An_answer_keeps_one_item_a_contract_and_few_under_ids_that_name_none()
         {

@@ -71,15 +71,37 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static HashSet<string> ActiveVoters(string scUID, long atHeight)
         {
+            var vault = VBTCChainView.GetVault(scUID);
+            var snapshot = vault?.Feature.ValidatorAddressesSnapshot;
+            // From SeatRolesHeight a public vault's voters are counted from the seats in force at the block: its holders that
+            // are seats, or (no snapshot) every seat. An S3C vault's holders are its owner's validators, never seats, and
+            // keep the active-set rule.
+            if (atHeight + 1 >= Globals.SeatRolesHeight && vault?.Feature.IsS3C != true)
+            {
+                var seats = new HashSet<string>(VerifiedXCore.Services.ValidatorSeats.SetInForceAt(atHeight + 1)?.Members ?? new List<string>(), StringComparer.Ordinal);
+                if (snapshot != null && snapshot.Count > 0) seats.IntersectWith(snapshot);
+                // From the burn height a seat slashed by this block or earlier votes on nothing, from the next.
+                seats.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(seats, atHeight + 1));
+                return seats;
+            }
             var active = VBTCValidatorRegistry.GetActiveValidatorsAt(atHeight);
-            var snapshot = VBTCChainView.GetVault(scUID)?.Feature.ValidatorAddressesSnapshot;
+            HashSet<string> voters;
             if (snapshot != null && snapshot.Count > 0)
             {
                 var members = new HashSet<string>(snapshot, StringComparer.Ordinal);
-                return active.Where(v => members.Contains(v.ValidatorAddress)).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+                voters = active.Where(v => members.Contains(v.ValidatorAddress)).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
             }
             // No snapshot (legacy contract): the public validators. S3C validators never vote on a public contract.
-            return active.Where(v => !v.IsS3C).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+            else voters = active.Where(v => !v.IsS3C).Select(v => v.ValidatorAddress).ToHashSet(StringComparer.Ordinal);
+            voters.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(voters, atHeight + 1));
+            return voters;
+        }
+
+        /// <summary>The approvals and rejections among <paramref name="votes"/> cast by <paramref name="voters"/>.</summary>
+        internal static (int Approve, int Reject) CountsAmong(IReadOnlyDictionary<string, bool>? votes, IReadOnlySet<string> voters)
+        {
+            var counted = (votes ?? new Dictionary<string, bool>()).Where(v => voters.Contains(v.Key)).ToList();
+            return (counted.Count(v => v.Value), counted.Count(v => !v.Value));
         }
 
         private static (string? Uid, bool Approve, string? SignedBtcTxId) ParseVote(Transaction tx)
@@ -252,15 +274,20 @@ namespace VerifiedXCore.Bitcoin.Services
 
             var (uid, approve, signedTxId) = ParseVote(tx);
             // Read before the write (a read error is thrown, not answered "no"): the voters as of the block before the vote.
-            var activeVoters = ActiveVoters(VBTCWithdrawalCancellation.GetCancellation(uid!)!.SmartContractUID, tx.Height - 1).Count;
+            var voters = ActiveVoters(VBTCWithdrawalCancellation.GetCancellation(uid!)!.SmartContractUID, tx.Height - 1);
+            var activeVoters = voters.Count;
             var namesSignedTx = !approve && IsBtcTxId(signedTxId);
             var outcome = Outcome.Pending;
+            // From the burn height the totals are of the same voters as the denominator: a vote cast before its voter was
+            // slashed (or left the set) counts for nothing once the denominator no longer holds it.
+            var countOnlyVoters = VerifiedXCore.Services.ValidatorBond.BurnActive(tx.Height);
 
             // The vote and the decision it makes are one write: a vote counted without its decision was refused on replay
             // as a second vote, and the cancellation stayed undecided.
             var cancellation = VBTCWithdrawalCancellation.AddVoteAndDecide(uid!, tx.FromAddress, approve, tx.Hash, c =>
             {
-                outcome = Decide(c.ApproveCount, c.RejectCount, activeVoters, namesSignedTx);
+                var (approvals, rejections) = countOnlyVoters ? CountsAmong(c.ValidatorVotes, voters) : (c.ApproveCount, c.RejectCount);
+                outcome = Decide(approvals, rejections, activeVoters, namesSignedTx);
                 return outcome switch
                 {
                     Outcome.Rejected => new VBTCWithdrawalCancellation.VoteDecision(false, tx.Height, tx.Hash,

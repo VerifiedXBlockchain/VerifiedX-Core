@@ -1,4 +1,4 @@
-using Microsoft.AspNetCore.Http.Features;
+﻿using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
@@ -117,27 +117,20 @@ namespace VerifiedXCore.P2P
                 throw new HubException("Server at maximum capacity. Too many global connections.");
             }
 
-            if (Globals.GlobalBufferCost + sizeCost > Globals.MaxGlobalBufferCost)
+            if (Globals.PeerRequestBytes + sizeCost > Globals.MaxPeerRequestBytesAllIPs)
             {
                 throw new HubException("Server at maximum capacity. Too much global buffer usage.");
             }
 
             if (Globals.MessageLocks.TryGetValue(ipAddress, out var Lock))
-            {                               
-                var prev = Interlocked.Exchange(ref Lock.LastRequestTime, now);               
+            {
+                Lock.RecordRequest(now);
                 if (Lock.ConnectionCount > Globals.MaxConnectionsPerIP)
                     BanService.BanPeer(ipAddress, ipAddress + ": Connection count exceeded limit.  Peer failed to wait for responses before sending new requests.", func.Method.Name);                                        
                 
-                if (Lock.BufferCost + sizeCost > Globals.MaxBufferCostPerIP)
+                if (Lock.BufferCost + sizeCost > Globals.MaxPeerRequestBytesPerIP)
                 {
                     throw new HubException("Too much buffer usage.  Message was dropped.");
-                }
-                if (now - prev < 1000)
-                    Interlocked.Increment(ref Lock.DelayLevel);
-                else
-                {
-                    Interlocked.CompareExchange(ref Lock.DelayLevel, 1, 0);
-                    Interlocked.Decrement(ref Lock.DelayLevel);
                 }
 
                 return await SignalRQueue(Lock, sizeCost, messageType, func);
@@ -149,15 +142,8 @@ namespace VerifiedXCore.P2P
                     return await SignalRQueue(newLock, sizeCost, messageType, func);
                 else
                 {
-                    Lock = Globals.MessageLocks[ipAddress];                    
-                    var prev = Interlocked.Exchange(ref Lock.LastRequestTime, now);
-                    if (now - prev < 1000)
-                        Interlocked.Increment(ref Lock.DelayLevel);
-                    else
-                    {
-                        Interlocked.CompareExchange(ref Lock.DelayLevel, 1, 0);
-                        Interlocked.Decrement(ref Lock.DelayLevel);
-                    }
+                    Lock = Globals.MessageLocks[ipAddress];
+                    Lock.RecordRequest(now);
 
                     return await SignalRQueue(Lock, sizeCost, messageType, func);
                 }
@@ -171,20 +157,20 @@ namespace VerifiedXCore.P2P
         }
 
         /// <summary>
-        /// Queue cost of a received transaction: every text field the hub decoded, not only Data, so the cost
-        /// follows the memory the request holds while it waits.
+        /// Queue cost of a received transaction: every text field the hub decoded, not only Data, at the two bytes
+        /// a character its decoded text takes, so the cost follows the memory the request holds while it waits.
         /// </summary>
         public static int TransactionQueueCost(Transaction? tx)
         {
             if (tx == null)
                 return 1024;
-            long size = 1024L + (tx.Data?.Length ?? 0) + (tx.Hash?.Length ?? 0) + (tx.ToAddress?.Length ?? 0)
-                + (tx.FromAddress?.Length ?? 0) + (tx.Signature?.Length ?? 0);
+            long size = 1024L + 2L * ((long)(tx.Data?.Length ?? 0) + (tx.Hash?.Length ?? 0) + (tx.ToAddress?.Length ?? 0)
+                + (tx.FromAddress?.Length ?? 0) + (tx.Signature?.Length ?? 0));
             return (int)Math.Min(int.MaxValue, size);
         }
 
         /// <summary>
-        /// Atomically adds a request's cost to its peer's budget and to the global budget, or throws without
+        /// Atomically adds a request's cost to its peer's budget and to the peer hubs' total, or throws without
         /// charging either when one of them would be exceeded. The caller releases the cost when the request ends.
         /// </summary>
         private static void ReserveBufferCost(MessageLock Lock, int sizeCost)
@@ -196,14 +182,14 @@ namespace VerifiedXCore.P2P
             do
             {
                 current = Volatile.Read(ref Lock.BufferCost);
-                if (sizeCost > Globals.MaxBufferCostPerIP - current)
+                if (sizeCost > Globals.MaxPeerRequestBytesPerIP - current)
                     throw new HubException("Too much buffer usage.  Message was dropped.");
             }
             while (Interlocked.CompareExchange(ref Lock.BufferCost, current + sizeCost, current) != current);
 
-            if (Interlocked.Add(ref Globals.GlobalBufferCost, sizeCost) > Globals.MaxGlobalBufferCost)
+            if (Interlocked.Add(ref Globals.PeerRequestBytes, sizeCost) > Globals.MaxPeerRequestBytesAllIPs)
             {
-                Interlocked.Add(ref Globals.GlobalBufferCost, -sizeCost);
+                Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
                 Interlocked.Add(ref Lock.BufferCost, -sizeCost);
                 throw new HubException("Server at maximum capacity. Too much global buffer usage.");
             }
@@ -225,6 +211,13 @@ namespace VerifiedXCore.P2P
             // decoded payload, so it counts against the per-peer and global budgets like a running one.
             ReserveBufferCost(Lock, sizeCost);
 
+            // The delay runs from the request's arrival, so the time it waits for a slot counts toward it. Started once the
+            // slot was taken, a burst's later requests waited out every earlier batch's delay before their own and passed
+            // the caller's timeout. A block is never held: the peer's other traffic raises its level, and a block held
+            // behind its transactions reached the validators late or not at all. Its single slot and the budgets still bound it.
+            var delayMs = messageType == SignalRMessageType.Block ? 0 : Lock.DelayMs;
+            var held = delayMs == 0 ? Task.CompletedTask : Task.Delay(delayMs);
+
             T Result = default;
             try
             {
@@ -235,11 +228,7 @@ namespace VerifiedXCore.P2P
                 Interlocked.Increment(ref Globals.GlobalConnectionCount);
 
                 var task = func();
-                if (Lock.DelayLevel == 0)
-                    return await task;
-
-                var delayTask = Task.Delay(500 * (1 << (Lock.DelayLevel - 1)));
-                await Task.WhenAll(delayTask, task);
+                await Task.WhenAll(held, task);
                 Result = await task;
             }
             catch (Exception ex)
@@ -256,7 +245,7 @@ namespace VerifiedXCore.P2P
                     
                     // HAL-054 Fix: Release global resources
                     Interlocked.Decrement(ref Globals.GlobalConnectionCount);
-                    Interlocked.Add(ref Globals.GlobalBufferCost, -sizeCost);
+                    Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
                     
                     semaphore.Release(); 
                 } 
@@ -503,6 +492,8 @@ namespace VerifiedXCore.P2P
                 {
                     // A peer's transaction: only validators check vBTC owner deposits against Electrum.
                     using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);
+                    // Evidence refused for good costs its relayer (EvidenceAdmission).
+                    using var evidenceVerdict = EvidenceAdmission.Watch();
                     var result = "";
 
                     var data = JsonConvert.SerializeObject(txReceived);
@@ -524,6 +515,7 @@ namespace VerifiedXCore.P2P
                                 var txResult = !twSkipVerify ? await TransactionValidatorService.VerifyTX(txReceived) : await TransactionValidatorService.VerifyTX(txReceived, false, false, true); //sends tx to connected peers
                                 if (txResult.Item1 == false)
                                 {
+                                    EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PServer.SendTxToMempool()");
                                     try
                                     {
                                         ErrorLogUtility.LogError($"TX Failed From Remote Node: {txResult.Item2}", "P2PServer.SendTxToMempool()-3");
@@ -658,6 +650,7 @@ namespace VerifiedXCore.P2P
                             var txResult = await TransactionValidatorService.VerifyTX(txReceived);
                             if (!txResult.Item1)
                             {
+                                EvidenceAdmission.PenaliseRelayer(GetIP(Context), txReceived, evidenceVerdict, "P2PServer.SendTxToMempool()");
                                 try
                                 {
                                     ErrorLogUtility.LogError($"TX Failed From Remote Node: {txResult.Item2}", "P2PServer.SendTxToMempool()-4");

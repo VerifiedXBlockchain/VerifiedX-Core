@@ -104,6 +104,39 @@ namespace VerifiedXCore.Tests
             };
         }
 
+        /// <summary>
+        /// From SeatRolesHeight nobody sits out: the report signers are all of P, so a report needs two thirds of P itself. A
+        /// bench of up to a third, taken before the two thirds, would let 4/9 of P pass one.
+        /// </summary>
+        [Fact]
+        public async Task FromSeatRolesHeight_NoSeatSitsOut_AndAReportNeedsTwoThirdsOfP()
+        {
+            var prior = (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks);
+            try
+            {
+                Globals.SeatPopulationHeight = H1;
+                Globals.SeatChangePointBlocks = 100_000;                                       // one set for every height here
+                Globals.SeatRolesHeight = EpochStart(2);
+                await Start();
+                VerifiedXCore.Data.DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Services.SeatSetRow>(VerifiedXCore.Services.ValidatorSeats.SetsCollection)
+                    .Upsert(new VerifiedXCore.Services.SeatSetRow { ChangePointHeight = H1, Members = Signers.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 4 });
+                var vault = await CreateVault(H1 + 1);
+                var silent = Signers[3];
+                await MinedReport(vault.Script, Signers.Take(3));                              // the fourth never signs
+
+                await AdvanceTo(EpochStart(2));
+                var row2 = BtcAttestStore.SignerSet(2)!;
+                Assert.Contains(silent.Address, row2.Addresses);                               // not benched: still a signer
+                Assert.Null(row2.Benched);
+                Assert.Equal(4, row2.Addresses.Count);
+                Assert.Equal(3, BtcAttestRules.RequiredSignatures(row2.Addresses.Count));     // two thirds of P
+            }
+            finally
+            {
+                (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = prior;
+            }
+        }
+
         [Fact]
         public async Task AMemberThatNeverSigns_SitsOut_AndTakesPartAgainByEndorsingAMinedReport()
         {
@@ -241,5 +274,39 @@ namespace VerifiedXCore.Tests
             Assert.Single(BtcSignerAttendance.Bench(92, eligible.Take(4).ToList()));
             Assert.Empty(BtcSignerAttendance.Bench(92, eligible.Take(3).ToList()));
         }
+        /// <summary>
+        /// From SeatRolesHeight endorsements decide nobody's place either: three of four seats endorse, in their heartbeats, a
+        /// report hash the fourth never endorsed, a majority-endorsed hash the fourth did not take part in. Below the seats that
+        /// benched it; with the seats it stays a signer, and a report still needs two thirds of P.
+        /// </summary>
+        [Fact]
+        public async Task FromSeatRolesHeight_AMajoritysEndorsementsBenchNobody()
+        {
+            var prior = (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks);
+            try
+            {
+                Globals.SeatPopulationHeight = H1;
+                Globals.SeatChangePointBlocks = 100_000;
+                Globals.SeatRolesHeight = EpochStart(2);
+                await Start();
+                VerifiedXCore.Data.DbContext.DB_BtcAttest.GetCollection<VerifiedXCore.Services.SeatSetRow>(VerifiedXCore.Services.ValidatorSeats.SetsCollection)
+                    .Upsert(new VerifiedXCore.Services.SeatSetRow { ChangePointHeight = H1, Members = Signers.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList(), Reference = 4 });
+                var vault = await CreateVault(H1 + 1);
+                var outvoted = Signers[3];
+                var majorityHash = await MinedReport(vault.Script, Signers.Take(3));
+                foreach (var v in Signers.Take(3)) await Apply(Tip + 1, Heartbeat(v, 0, majorityHash));
+
+                await AdvanceTo(EpochStart(2));
+                var row2 = BtcAttestStore.SignerSet(2)!;
+                Assert.Contains(outvoted.Address, row2.Addresses);
+                Assert.Null(row2.Benched);
+                Assert.Equal(3, BtcAttestRules.RequiredSignatures(row2.Addresses.Count));
+            }
+            finally
+            {
+                (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = prior;
+            }
+        }
+
     }
 }

@@ -240,10 +240,17 @@ namespace VerifiedXCore.Services
         /// blocks carry (MembershipChain), and below the chain's anchor the ones this node holds that the anchor chains back
         /// to. Before the start, this node's records decide, as every other committee read there. The newest record this node
         /// held used to decide from the start too: one no block carried, one that expired or one of an older history, so two
-        /// honest nodes with the same blocks made opposite choices.
+        /// honest nodes with the same blocks made opposite choices. A null <paramref name="remote"/> is a rewind with no
+        /// replacement in hand (a self-heal): nothing outranks the record, so any record crossed refuses it.
         /// </summary>
-        internal static string? CrossingRefusalAt(long divergenceHeight, long tipHeight, Block remote)
+        internal static string? CrossingRefusalAt(long divergenceHeight, long tipHeight, Block? remote)
         {
+            // From the finality enforce height a branch that parts from this one at or below its last final checkpoint loses
+            // before anything else is compared: taking it would undo a final block (Finality.RollbackRefusal; a release's
+            // pinned checkpoint is the one way past). Another branch's own finality is a peer's claim this node cannot
+            // check without its votes, so only this node's final checkpoint decides here.
+            if (Finality.RollbackRefusal(divergenceHeight - 1) is { } belowFinal)
+                return belowFinal;
             var chain = MembershipChain.ChainAt(tipHeight + 1);
             if (chain == null || chain.Count == 0)
                 return VreeElection.CrossingRefusal(CasterMembershipStore.GetCurrent(), divergenceHeight, tipHeight, remote, CasterMembershipStore.GetBySeq);
@@ -522,12 +529,10 @@ namespace VerifiedXCore.Services
         {
             try
             {
-                using var client = Globals.HttpClientFactory.CreateClient();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetBlockHash/{height}";
-                var resp = await client.GetAsync(uri, cts.Token);
-                if (!resp.IsSuccessStatusCode) return null;
-                var body = await resp.Content.ReadAsStringAsync();
+                // A vote is a hash and a few fields: an answer is read no further than that, within the one deadline.
+                var body = await VerifiedXCore.Utilities.NodeHttp.GetForShortReplyAsync(uri, cts.Token, TimeSpan.FromSeconds(3));
                 if (string.IsNullOrEmpty(body) || body == "0") return null;
                 // A peer's round draft for a height above its tip (Committed=false) is not a block it holds: counted, it
                 // made a quorum of casters still one behind read as the majority against a certified tip (mainnet 7,562,232).

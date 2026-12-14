@@ -247,6 +247,56 @@ namespace VerifiedXCore.Bitcoin.Attestation
             { return null; } // unreadable data is refused by the transaction's own rules
         }
 
+        /// <summary>
+        /// Why drawing <paramref name="draw"/> from bridge lock <paramref name="lockRecord"/> is refused from
+        /// Globals.VaultRemainderMinimumHeight: the lock is on a watched vault and would keep at least a satoshi but less than
+        /// <see cref="MinPositionBtc"/>. An open lock keeps its owner on the vault's ledger (<see cref="OpenClaimants"/>), so a
+        /// lock is drawn whole or keeps what a position keeps. Less than a satoshi left (a lock from before amounts were held
+        /// to 8 places) counts as drawn whole. The caller checks the height. Null otherwise.
+        /// </summary>
+        public static string? LockRemainderRefusal(VBTCBridgeLockState? lockRecord, decimal draw)
+        {
+            if (lockRecord == null) return null;
+            var left = lockRecord.RemainingAmount - draw;
+            if (left < 0.00000001M || left >= MinPositionBtc || !BtcAttestBalance.IsAttestedVault(lockRecord.SmartContractUID)) return null;
+            return $"drawing {draw} from lock {lockRecord.LockId} on vault {lockRecord.SmartContractUID} leaves it {left}; a lock there is drawn whole or keeps at least {MinPositionBtc} vBTC.";
+        }
+
+        /// <summary>
+        /// What a pool unlock credits on each watched vault it draws on, read as <see cref="PoolUnlockPositionRefusal"/> reads
+        /// it: its allocations on one vault added up, to the address it credits. The vault's owner, whose balance has no
+        /// smallest position, is left out. Empty for every other transaction and for data that cannot be read.
+        /// </summary>
+        public static List<(string ContractUid, string Holder, decimal Share)> PoolUnlockShares(Transaction tx, long height)
+        {
+            var shares = new List<(string, string, decimal)>();
+            if (tx?.Data == null || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK) return shares;
+            try
+            {
+                var data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height); // as validation reads the unlock
+                var destination = VerifiedXCore.Bitcoin.Services.BridgeTxRules.PoolUnlockCredited(data, height);
+                if (string.IsNullOrEmpty(destination)) return shares;
+                var byVault = new Dictionary<string, decimal>(StringComparer.Ordinal);
+                foreach (var allocation in data["Allocations"]?.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>() ?? new())
+                {
+                    if (string.IsNullOrWhiteSpace(allocation?.LockId) || allocation.UnlockAmount <= 0M) continue;
+                    var uid = VBTCBridgeLockState.GetByLockId(allocation.LockId)?.SmartContractUID;
+                    if (string.IsNullOrEmpty(uid)) continue;
+                    byVault[uid] = (byVault.TryGetValue(uid, out var s) ? s : 0M) + allocation.UnlockAmount;
+                }
+                foreach (var (uid, share) in byVault)
+                {
+                    if (!BtcAttestBalance.IsAttestedVault(uid)) continue;
+                    var contract = SmartContractStateTrei.GetSmartContractHeader(uid); // the owner only, not the ledger rows
+                    if (contract == null || string.Equals(destination, contract.OwnerAddress, StringComparison.Ordinal)) continue;
+                    shares.Add((contract.SmartContractUID, destination, share));
+                }
+                return shares;
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException)
+            { return new List<(string, string, decimal)>(); } // unreadable data is refused by the transaction's own rules
+        }
+
         /// <summary>The longest sale key a watched vault's sale carries (a wallet's is 10 letters).</summary>
         public const int MaxSaleKeyLength = 64;
 
@@ -257,13 +307,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const int MaxPurchaseKeys = 1_000;
 
         /// <summary>
+        /// Buyers of cancelled sales started without a purchase key a watched vault's state keeps, from
+        /// Globals.SaleBuyerCapHeight: each such cancel adds its buyer for good, with no other bound, so a vault's owner
+        /// could grow its document to LiteDB's limit by starting and cancelling sales to new buyers.
+        /// </summary>
+        public const int MaxCancelledSaleBuyers = 1_000;
+
+        /// <summary>
         /// Why a sale of a watched vault is refused: its key is longer than <see cref="MaxSaleKeyLength"/>, or the vault
         /// already keeps <see cref="MaxPurchaseKeys"/> purchase keys. Each completed sale adds its key to the vault's
         /// state document for good, and a key could be about 29 KB: an owner selling the vault to itself about 575 times
         /// took the document past LiteDB's limit and froze every holder (fourth review, round 9). After the last sale it
         /// can still change hands by Transfer().
+        /// From Globals.NftSaleFieldBoundHeight the key's bound holds for every NFT's sale, and a sale start also names its
+        /// buyer as a valid address and carries a key that is not blank: a blank key is stored as no key, so the sale's
+        /// cancel kept its buyer string on the contract's document for good instead of retiring a short key.
         /// </summary>
-        public static string? SaleRefusal(Transaction tx)
+        public static string? SaleRefusal(Transaction tx, long height = long.MaxValue)
         {
             try
             {
@@ -272,19 +332,53 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var function = data["Function"]?.Type == JTokenType.String ? (string)data["Function"]! : null;
                 if (function != "Sale_Start()" && function != "M_Sale_Start()" && function != "Sale_Complete()" && function != "M_Sale_Complete()" && function != "Sale_Cancel()") return null;
                 var uid = data["ContractUID"]?.Type == JTokenType.String ? (string)data["ContractUID"]! : null;
-                if (string.IsNullOrEmpty(uid) || !BtcAttestBalance.IsAttestedVault(uid)) return null;
+                var everySale = height >= Globals.NftSaleFieldBoundHeight;
+                var vault = !string.IsNullOrEmpty(uid) && BtcAttestBalance.IsAttestedVault(uid);
+                if (!vault && !everySale) return ContractPurchaseKeyCapRefusal(function, uid, height);
+                // Any other contract's sale is read as its validation and apply read it, so a key that looks like a date
+                // stays the text they keep; a vault's is read as its own rule always read it.
+                if (!vault) data = VerifiedXCore.Utilities.ConsensusData.ParseObjectNoDates(tx.Data, height);
+                var what = vault ? "vault" : "contract";
                 // Read as validation and apply read it (a number becomes its digits), so the bound is exact (round 10).
                 if (data["KeySign"] is JToken keyToken && keyToken.Type != JTokenType.Null && keyToken.Type != JTokenType.String)
-                    return $"A sale of vault {uid} carries its key as text.";
+                    return $"A sale of {what} {uid} carries its key as text.";
                 var key = data["KeySign"]?.Type == JTokenType.String ? (string)data["KeySign"]! : null;
                 if (key != null && key.Length > MaxSaleKeyLength)
-                    return $"A sale of vault {uid} carries a key of at most {MaxSaleKeyLength} characters.";
-                if ((function == "Sale_Start()" || function == "M_Sale_Start()")
-                    && (SmartContractStateTrei.GetSmartContractState(uid)?.PurchaseKeys?.Count ?? 0) >= MaxPurchaseKeys)
-                    return $"Vault {uid} has been sold {MaxPurchaseKeys} times, the most it keeps; it can change hands by Transfer().";
+                    return $"A sale of {what} {uid} carries a key of at most {MaxSaleKeyLength} characters.";
+                if (everySale && (function == "Sale_Start()" || function == "M_Sale_Start()"))
+                {
+                    if (string.IsNullOrWhiteSpace(key))
+                        return $"A sale of {what} {uid} starts with a purchase key that is not blank.";
+                    var buyer = data["NextOwner"]?.Type == JTokenType.String ? (string)data["NextOwner"]! : null;
+                    if (buyer == null || !VerifiedXCore.Utilities.AddressValidateUtility.ValidateRBXAddress(buyer))
+                        return $"A sale of {what} {uid} names its buyer as a valid address.";
+                }
+                if (!vault) return ContractPurchaseKeyCapRefusal(function, uid, height);
+                if (function == "Sale_Start()" || function == "M_Sale_Start()")
+                {
+                    var state = SmartContractStateTrei.GetSmartContractState(uid);
+                    if ((state?.PurchaseKeys?.Count ?? 0) >= MaxPurchaseKeys)
+                        return $"Vault {uid} has been sold {MaxPurchaseKeys} times, the most it keeps; it can change hands by Transfer().";
+                    if (height >= Globals.SaleBuyerCapHeight && (state?.CancelledSaleBuyers?.Count ?? 0) >= MaxCancelledSaleBuyers)
+                        return $"Vault {uid} has had {MaxCancelledSaleBuyers} sales cancelled, the most it keeps; it can change hands by Transfer().";
+                }
                 return null;
             }
             catch (Newtonsoft.Json.JsonException) { return null; } // unreadable data is refused by the sale's own rules
+        }
+
+        /// <summary>
+        /// From Globals.NftPurchaseKeyCapHeight a sale start of any contract that is not a watched vault is refused once the
+        /// contract keeps <see cref="MaxPurchaseKeys"/> purchase keys, as a vault's is: each completed or cancelled sale adds
+        /// its key to the contract's state document for good. After that the contract can still change hands by Transfer().
+        /// </summary>
+        private static string? ContractPurchaseKeyCapRefusal(string? function, string? uid, long height)
+        {
+            if (height < Globals.NftPurchaseKeyCapHeight || string.IsNullOrEmpty(uid)) return null;
+            if (function != "Sale_Start()" && function != "M_Sale_Start()") return null;
+            return SmartContractStateTrei.GetPurchaseKeyCount(uid) >= MaxPurchaseKeys
+                ? $"Contract {uid} has been sold {MaxPurchaseKeys} times, the most it keeps; it can change hands by Transfer()."
+                : null;
         }
 
         /// <summary>

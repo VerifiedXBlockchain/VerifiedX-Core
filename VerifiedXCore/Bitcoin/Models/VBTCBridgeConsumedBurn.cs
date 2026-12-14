@@ -51,11 +51,10 @@ namespace VerifiedXCore.Bitcoin.Models
             return false;
         }
 
-        public static bool IsConsumed(string? hash)
-        {
-            try { return IsConsumedOrThrow(hash); }
-            catch { return false; }
-        }
+        /// <summary>Whether the burn is recorded as redeemed. A store that cannot be read throws a <see cref="NodeStateFaultException"/>: never "not redeemed".</summary>
+        public static bool IsConsumed(string? hash) =>
+            DbContext.DB_VBTCWithdrawalRequests != null // no store at all (a tool or a test that never opened the databases) holds nothing
+            && NodeStateFaultException.OnRead("the record of redeemed burns", () => IsConsumedOrThrow(hash));
 
         /// <summary><see cref="IsConsumed"/> for a caller that must tell "not consumed" from "could not be read": a failed read throws.</summary>
         internal static bool IsConsumedOrThrow(string? hash)
@@ -81,24 +80,17 @@ namespace VerifiedXCore.Bitcoin.Models
         public static bool IsBurnUsedAnywhere(string? hash)
         {
             var n = Normalize(hash);
-            if (n.Length == 0) return false;
+            if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return false; // no store at all holds nothing
             if (IsConsumed(n)) return true;
-            try
-            {
-                // A FAILED exit restored its locks and paid nothing: the burn is still redeemable.
-                if (VBTCBridgeBtcExitState.GetCollection().FindAll().Any(x => Overlaps(Normalize(x.BaseBurnTxHash), n) && !x.IsFailedRecord))
-                    return true;
-            }
-            catch { }
-            try
-            {
-                // Only the locks an exit drew (a non-empty ExitBurnTxHash, read from its index): a lock never drawn, a holder's
-                // one-satoshi ones included, cannot match, and reading them all made every exit's check grow with the bridge.
-                if (VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.GT(nameof(VBTCBridgeLockState.ExitBurnTxHash), ""))
-                        .Any(x => !string.IsNullOrEmpty(x.ExitBurnTxHash) && Overlaps(Normalize(x.ExitBurnTxHash), n)))
-                    return true;
-            }
-            catch { }
+            // A store that cannot be read throws (NodeStateFaultException.OnRead): "unused" is an answer only from stores read in full.
+            // A FAILED exit restored its locks and paid nothing: the burn is still redeemable.
+            if (NodeStateFaultException.OnRead("the bridge exit records", () => VBTCBridgeBtcExitState.GetCollection().FindAll().Any(x => Overlaps(Normalize(x.BaseBurnTxHash), n) && !x.IsFailedRecord)))
+                return true;
+            // Only the locks an exit drew (a non-empty ExitBurnTxHash, read from its index): a lock never drawn, a holder's
+            // one-satoshi ones included, cannot match, and reading them all made every exit's check grow with the bridge.
+            if (NodeStateFaultException.OnRead("the bridge locks", () => VBTCBridgeLockState.GetCollection().Find(LiteDB.Query.GT(nameof(VBTCBridgeLockState.ExitBurnTxHash), ""))
+                    .Any(x => !string.IsNullOrEmpty(x.ExitBurnTxHash) && Overlaps(Normalize(x.ExitBurnTxHash), n))))
+                return true;
             return false;
         }
 
@@ -122,6 +114,8 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             catch (Exception ex)
             {
+                // A fault of this node's storage stops it as a failed apply, as the other bridge writers do; the caller still sees false.
+                StateData.NoteApplyStepFailed(blockHeight, ex);
                 ErrorLogUtility.LogError($"VBTCBridgeConsumedBurn.TryMarkConsumed failed for {n}: {ex.Message}", "VBTCBridgeConsumedBurn");
                 return false;
             }

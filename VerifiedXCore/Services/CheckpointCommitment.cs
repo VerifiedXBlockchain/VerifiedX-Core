@@ -1,0 +1,228 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using LiteDB;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+
+namespace VerifiedXCore.Services
+{
+    /// <summary>The state commitment of one finality checkpoint (Services.CheckpointCommitment). The id is the checkpoint's height.</summary>
+    public sealed class CheckpointCommitmentRow
+    {
+        [BsonId(false)] public long Height { get; set; }
+        /// <summary>SHA-256, lowercase hex.</summary>
+        public string Commitment { get; set; } = "";
+        /// <summary>The checkpoint before's commitment it chains from; empty for the first one from the gate and the first one from Globals.CommitmentDefaultFieldsHeight.</summary>
+        public string Previous { get; set; } = "";
+        /// <summary>Rows hashed into it.</summary>
+        public int Rows { get; set; }
+        public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>
+    /// A commitment to chain state at each finality checkpoint (Globals.FinalityVoteHeight), which the seats' votes sign
+    /// (FinalityVote), so two thirds of the seats agree on state and not only on block hashes: a block's state root does
+    /// not cover balances or the vBTC tables.
+    /// <list type="bullet">
+    /// <item>A checkpoint is every block whose height is a multiple of <see cref="Globals.FinalityEpochBlocks"/>.</item>
+    /// <item>commit(t) = SHA256(commit(t - E) | every row of chain state), over every collection the snapshots copy
+    /// (StateSnapshotService: the chain-derived state a replay rebuilds), each row in a canonical form (keys sorted, numbers
+    /// in one spelling, the write height left out and, from <see cref="Globals.CommitmentDefaultFieldsHeight"/>, a field
+    /// at its class's own value left out), ordered by collection and then key.</item>
+    /// <item>It is computed as block t + 1 starts, so it covers the state through block t, and stored: a replay computes it
+    /// again, a snapshot copies it, the rollback guard sees it.</item>
+    /// </list>
+    /// The whole state, not the rows written since the checkpoint before: a rollback writes back the rows it restores at
+    /// its own height, so which rows carry a write height in a window differs between nodes whose state is the same.
+    /// The state is a few megabytes; it is read once a checkpoint.
+    /// </summary>
+    public static class CheckpointCommitment
+    {
+        public const string Collection = "finality_commitments";
+        private const string Domain = "VFX_CHECKPOINT_COMMITMENT_V1";
+
+        private static ILiteCollection<CheckpointCommitmentRow> Rows(LiteDatabase? db) =>
+            (db ?? BtcAttestStore.Db).GetCollection<CheckpointCommitmentRow>(Collection);
+
+        public static bool Active(long height) => height >= Globals.FinalityVoteHeight;
+
+        /// <summary>Whether <paramref name="height"/> is a finality checkpoint.</summary>
+        public static bool IsCheckpoint(long height) => height > 0 && Globals.FinalityEpochBlocks > 0 && height % Globals.FinalityEpochBlocks == 0;
+
+        public static void EnsureIndexes(LiteDatabase db) => db.GetCollection<CheckpointCommitmentRow>(Collection).EnsureIndex(x => x.LastModifiedHeight);
+
+        /// <summary>Whether a row of this table was written by a block above <paramref name="vfxHeight"/> (the rollback guard).</summary>
+        public static bool ChangedAbove(long vfxHeight, LiteDatabase? db = null) => Rows(db).Exists(x => x.LastModifiedHeight > vfxHeight);
+
+        /// <summary>The commitment stored for checkpoint <paramref name="height"/>, or null.</summary>
+        public static CheckpointCommitmentRow? At(long height, LiteDatabase? db = null) => Rows(db).FindById(height);
+
+        /// <summary>Before a block's transactions: when the block before it was a checkpoint from the gate, its commitment is computed and stored.</summary>
+        public static void OnBlockStart(Block block, LiteDatabase? db = null)
+        {
+            var checkpoint = (block?.Height ?? 0) - 1;
+            if (block == null || !Active(checkpoint) || !IsCheckpoint(checkpoint)) return;
+            if (Rows(db).FindById(checkpoint) != null) return;
+            // No catch: these rows are consensus state, read by every vote. A failure fails the block's application.
+            var previousHeight = checkpoint - Globals.FinalityEpochBlocks;
+            // The first checkpoint from CommitmentDefaultFieldsHeight chains from nothing, as the gate's first one does: the
+            // commitment before it was taken under the old rule, where a node upgraded in place and a node that replayed the
+            // chain can differ on the same state, and chaining it would carry that difference past the height.
+            var chains = Active(previousHeight)
+                && (checkpoint < Globals.CommitmentDefaultFieldsHeight || previousHeight >= Globals.CommitmentDefaultFieldsHeight);
+            var previous = chains ? Rows(db).FindById(previousHeight)?.Commitment ?? "" : "";
+            var (commitment, rows) = Compute(checkpoint, previous);
+            Rows(db).Upsert(new CheckpointCommitmentRow
+            {
+                Height = checkpoint, Commitment = commitment, Previous = previous, Rows = rows,
+                LastModifiedHeight = StateWriteContext.StampHeight,
+            });
+        }
+
+        /// <summary>
+        /// The commitment of checkpoint <paramref name="checkpoint"/> from this node's state now: <paramref name="previous"/> and
+        /// every row of chain state, with the number of rows hashed.
+        /// </summary>
+        public static (string Commitment, int Rows) Compute(long checkpoint, string previous)
+        {
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            void Add(string s) { var b = Encoding.UTF8.GetBytes(s); sha.AppendData(BitConverter.GetBytes(b.Length)); sha.AppendData(b); }
+            Add(Domain);
+            Add(checkpoint.ToString(CultureInfo.InvariantCulture));
+            Add(previous ?? "");
+            var rows = 0;
+            foreach (var (tag, sourceDb, coll) in StateSnapshotService.CommittedSources.OrderBy(s => s.Tag, StringComparer.Ordinal))
+            {
+                var db = sourceDb();
+                if (db == null)
+                    throw new NodeStateFaultException($"the state database of '{tag}' is not open, so checkpoint {checkpoint}'s commitment cannot be computed");
+                // Accounts and contracts are numbered by the order a node inserted them (an auto id), which differs between
+                // nodes that applied the same blocks: they are keyed by their address and UID, and the number is left out.
+                var natural = NaturalKeys.TryGetValue(tag, out var field) ? field : null;
+                var defaults = checkpoint >= Globals.CommitmentDefaultFieldsHeight ? DefaultFields(tag, db) : null;
+                var all = db.GetCollection(coll).FindAll()
+                    .Select(doc => (Key: Canonical(natural == null ? doc["_id"] : doc[natural]), Row: CanonicalRow(doc, dropId: natural != null, defaults)))
+                    .OrderBy(r => r.Key, StringComparer.Ordinal);
+                Add(tag);
+                foreach (var (key, row) in all)
+                {
+                    Add(key);
+                    Add(row);
+                    rows++;
+                }
+            }
+            return (Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant(), rows);
+        }
+
+        /// <summary>The collections whose rows are keyed by a field of their own rather than their auto-numbered id.</summary>
+        private static readonly Dictionary<string, string> NaturalKeys = new(StringComparer.Ordinal)
+        {
+            ["astate"] = "Key",
+            ["scstate"] = "SmartContractUID",
+        };
+
+        /// <summary>
+        /// The class each committed collection's rows are read as. From <see cref="Globals.CommitmentDefaultFieldsHeight"/> a
+        /// field holding the value the class gives it is left out of the canonical row, so a row written before the field
+        /// existed (without it) and the same row written again by a replay (with it) commit to the same value. A test checks
+        /// every committed collection is here.
+        /// </summary>
+        internal static readonly Dictionary<string, Type> RowTypes = new(StringComparer.Ordinal)
+        {
+            ["astate"] = typeof(AccountStateTrei),
+            ["scstate"] = typeof(SmartContractStateTrei),
+            ["vledger"] = typeof(VaultLedgerEntry),
+            ["btchdr"] = typeof(AttestedHeaderRow),
+            ["btcscript"] = typeof(VaultDepositScriptRow),
+            ["btccoin"] = typeof(VaultCoinRow),
+            ["btctotal"] = typeof(VaultDepositTotalRow),
+            ["btcmeta"] = typeof(AttestationMetaRow),
+            ["btcsigners"] = typeof(AttestationSignerSetRow),
+            ["btcwd"] = typeof(VaultWithdrawalRow),
+            ["btcpay"] = typeof(VaultPaymentRow),
+            ["valbond"] = typeof(ValidatorBondRow),
+            ["valseat"] = typeof(ValidatorSeatRow),
+            ["valseatset"] = typeof(SeatSetRow),
+            ["valevid"] = typeof(ValidatorEvidenceRow),
+            ["burnatt"] = typeof(VerifiedXCore.Bitcoin.Services.BurnAttestationRow),
+            ["fnvotes"] = typeof(FinalityVoteRow),
+            ["fnckpt"] = typeof(FinalityCheckpointRow),
+        };
+
+        /// <summary>
+        /// What the database's mapper writes for a new row of the collection's class: the value each field is read back as
+        /// when the row lacks it. Null for a collection with no class (its rows are hashed as stored).
+        /// </summary>
+        internal static BsonDocument? DefaultFields(string tag, LiteDatabase db) =>
+            RowTypes.TryGetValue(tag, out var type) ? db.Mapper.ToDocument(type, Activator.CreateInstance(type)) : null;
+
+        /// <summary>
+        /// A row in canonical form: its fields by name, the write height left out (and the auto id, when the row has a key of
+        /// its own). With <paramref name="defaults"/> (<see cref="DefaultFields"/>), a field holding the value a row lacking it
+        /// is read back as into its class is left out too: the class's own value, or null for a field the class leaves unset.
+        /// The mapper writes an empty string as null, so for a text field that starts empty a stored null and no field are one
+        /// value (rules treat an empty and a missing text alike). A field whose value differs, a meaningful zero where the
+        /// class starts at -1 for one, is kept. The id is always kept. Fields inside nested documents, and fields the class no
+        /// longer has, are hashed as stored. A query that matches on a field's value in the database rather than in the class
+        /// does not see a missing field as its class's value, so a rule must not select rows that way on a field older rows
+        /// may lack.
+        /// </summary>
+        internal static string CanonicalRow(BsonDocument doc, bool dropId = false, BsonDocument? defaults = null)
+        {
+            var sb = new StringBuilder("{");
+            foreach (var key in doc.Keys.Where(k => k != "LastModifiedHeight" && !(dropId && k == "_id")).OrderBy(k => k, StringComparer.Ordinal))
+            {
+                var value = Canonical(doc[key]);
+                if (defaults != null && key != "_id" && value == (defaults.TryGetValue(key, out var unset) ? Canonical(unset) : "null")) continue;
+                sb.Append(Quote(key)).Append(':').Append(value).Append(',');
+            }
+            return sb.Append('}').ToString();
+        }
+
+        /// <summary>
+        /// A value in one spelling: a document's keys sorted, a decimal with no trailing zeros, a double round-trippable,
+        /// whole numbers as integers whatever their width, dates in UTC ticks.
+        /// </summary>
+        internal static string Canonical(BsonValue v)
+        {
+            switch (v.Type)
+            {
+                case BsonType.Null:
+                case BsonType.MinValue:
+                case BsonType.MaxValue:
+                    return "null";
+                case BsonType.Int32:
+                    return ((long)v.AsInt32).ToString(CultureInfo.InvariantCulture);
+                case BsonType.Int64:
+                    return v.AsInt64.ToString(CultureInfo.InvariantCulture);
+                case BsonType.Decimal:
+                    return "d" + v.AsDecimal.ToString("0.############################", CultureInfo.InvariantCulture);
+                case BsonType.Double:
+                    return "f" + v.AsDouble.ToString("R", CultureInfo.InvariantCulture);
+                case BsonType.String:
+                    return Quote(v.AsString);
+                case BsonType.Boolean:
+                    return v.AsBoolean ? "true" : "false";
+                case BsonType.DateTime:
+                    return "t" + v.AsDateTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture);
+                case BsonType.Guid:
+                    return "g" + v.AsGuid.ToString("N");
+                case BsonType.ObjectId:
+                    return "o" + v.AsObjectId.ToString();
+                case BsonType.Binary:
+                    return "b" + Convert.ToHexString(v.AsBinary).ToLowerInvariant();
+                case BsonType.Array:
+                    return "[" + string.Join(",", v.AsArray.Select(Canonical)) + "]";
+                case BsonType.Document:
+                    var doc = v.AsDocument;
+                    return "{" + string.Concat(doc.Keys.OrderBy(k => k, StringComparer.Ordinal).Select(k => Quote(k) + ":" + Canonical(doc[k]) + ",")) + "}";
+                default:
+                    return Quote(v.ToString());
+            }
+        }
+
+        private static string Quote(string s) => "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+    }
+}

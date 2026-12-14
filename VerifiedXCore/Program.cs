@@ -446,6 +446,10 @@ namespace VerifiedXCore
 
             await DbContext.CheckPoint(); //checkpoints db log files
 
+            // A fast rollback that stopped after removing evidence rows and before removing its blocks: the rows go back and
+            // the node is flagged, before a revert or rebuild below and before any block is taken or made.
+            BlockRollbackUtility.RepairInterruptedEvidenceRollback();
+
             // STARTUP REVERT: If revertblock=N was passed, revert chain + state to height N.
             // Snapshot restore handles block deletion itself, so nothing is destroyed unless
             // recovery to the target is actually possible. A revert below every snapshot slot is
@@ -681,6 +685,7 @@ namespace VerifiedXCore
             //await StartupService.GetAdjudicatorPool();
             StartupService.DisplayValidatorAddress();
             StartupService.CheckForDuplicateBlocks();
+            SlashBurnGateReadout.LogAtStartup(); // who would hold no role from SlashBurnHeight, as of the stored tip
 
 
             await StartupService.SetSelfBeacon();
@@ -746,8 +751,14 @@ namespace VerifiedXCore
             // Caster attestation loop kept for backwards compatibility — but user nodes now handle minting directly via UserBridgeMintService.
             _ = Task.Run(Bitcoin.Services.BaseBridgeAttestationService.ProcessPendingAttestationsLoop);
 
+            // VBTCb: a holder's node takes up again its own locks whose mint on Base stopped short (failed, or sent and not followed).
+            _ = Task.Run(Bitcoin.Services.UserBridgeMintService.RecheckLoop);
+
             // vBTC.b: contract validators keep the Base contract's validator set in step with VFX (from BaseBridgeV4Height)
             _ = Task.Run(Bitcoin.Services.BaseValidatorSyncService.ValidatorSyncLoop);
+
+            // Finality (from FinalityVoteHeight): seats vote on checkpoints; casters gather the votes into blocks.
+            _ = Task.Run(Services.FinalityVoteService.VoteLoop);
 
             // V2 Bridge: Caster consensus for burn exits
             _ = Task.Run(() => Bitcoin.Services.BurnExitConsensusService.ConsensusLoop(CancellationToken.None));
@@ -938,6 +949,7 @@ namespace VerifiedXCore
             _ = FortisPoolService.PopulateFortisPoolCache();
             _ = MempoolBroadcastService.Run();
             _ = ValidatorMembershipPull.RunLoop();
+            _ = EvidenceWatcher.RunAsync();
 
             //_ = ValidatorService.ValidatingMonitorService();
 
@@ -1181,8 +1193,15 @@ namespace VerifiedXCore
             {
                 try
                 {
-                    while (!Globals.Nodes.Any())
-                        await Task.Delay(20);
+                    // With no peer there is no height to compare, but the stall watchdog still runs. This used to wait here
+                    // for a peer, so a node that lost its last one stopped every check below and went silent.
+                    if (!Globals.Nodes.Any())
+                    {
+                        await ChainProgressWatchdog.NoPeersTickAsync(ChainProgressWatchdog.NoP2PPeers, "Program.BlockHeightCheck", "P2P");
+                        await Task.Delay(1000);
+                        continue;
+                    }
+                    ChainProgressWatchdog.PeersSeen(ChainProgressWatchdog.NoP2PPeers);
 
                     await P2PClient.UpdateNodeHeights();
 

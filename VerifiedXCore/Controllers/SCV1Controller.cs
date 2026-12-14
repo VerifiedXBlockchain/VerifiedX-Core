@@ -187,6 +187,7 @@ namespace VerifiedXCore.Controllers
                     foreach (var scState in scStateMainList)
                     {
                         var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        TokenIconFormat.BlankUndrawableIcons(scMain);
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
                         scMain.Id = scMainRec != null ? scMainRec.Id : 0;
@@ -316,6 +317,7 @@ namespace VerifiedXCore.Controllers
                     foreach (var scState in scStateMainList)
                     {
                         var scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData);
+                        TokenIconFormat.BlankUndrawableIcons(scMain);
                         var scMainRec = scs.Where(x => x.SmartContractUID == scMain.SmartContractUID).FirstOrDefault();
 
                         scMain.Id = scMainRec != null ? scMainRec.Id : 0;
@@ -389,6 +391,7 @@ namespace VerifiedXCore.Controllers
                     if (scStateTrei != null)
                     {
                         var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                        TokenIconFormat.BlankUndrawableIcons(scMain);
                         if (scMain.Features != null)
                         {
                             scMain.Id = sc.Id;
@@ -458,6 +461,8 @@ namespace VerifiedXCore.Controllers
                 if (sc == null)
                     return "null";
 
+                // Before the code is written from it, so neither the contract nor its code carries an icon a wallet may not draw.
+                TokenIconFormat.BlankUndrawableIcons(sc);
                 var result = await SmartContractReaderService.ReadSmartContract(sc);
 
                 var scMain = result.Item2;
@@ -1613,6 +1618,7 @@ namespace VerifiedXCore.Controllers
                     if (scStateTrei != null)
                     {
                         var scMain = SmartContractMain.GenerateSmartContractInMemory(scStateTrei.ContractData);
+                        TokenIconFormat.BlankUndrawableIcons(scMain);
                         output = JsonConvert.SerializeObject(new { SmartContractMain = scMain, CurrentOwner = scStateTrei.OwnerAddress });
                     }
                     exit = true;

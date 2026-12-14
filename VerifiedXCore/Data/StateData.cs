@@ -206,9 +206,19 @@ namespace VerifiedXCore.Data
                     return true;
                 if (IsLiteDbIntegrityFailure(e))
                     return true;
+                // A document past LiteDB's size (thrown with no error code): the write did not happen, and the steps of the
+                // transaction before it did. Taken as a step that wrote, a bridge lock was recorded while its debit was lost
+                // (vBTC.b minted against an unchanged balance) and an unlock consumed its burn while its credit was lost.
+                // Every node fails the same way; the block is not applied anywhere.
+                if (IsDocumentTooLarge(e))
+                    return true;
             }
             return false;
         }
+
+        /// <summary>LiteDB's refusal of a document over its size, matched on its message: the bundled 5.0 build throws it with code 0.</summary>
+        internal static bool IsDocumentTooLarge(Exception? e) =>
+            e is LiteDB.LiteException && e.Message.StartsWith("Document size exceed", StringComparison.Ordinal);
 
         /// <summary>The message prefix of LiteDB's internal consistency check (ENSURE) in the bundled 5.0.15.</summary>
         internal const string LiteDbEnsurePrefix = "LiteDB ENSURE: ";
@@ -254,9 +264,60 @@ namespace VerifiedXCore.Data
             return names.ToArray();
         }
 
-        /// <summary>The height of the last block whose state was applied in full (an incomplete or failed apply does not count), or -1. Read without a lock.</summary>
+        /// <summary>
+        /// The height of the last block whose state was applied in full (an incomplete or failed apply does not count), or -1.
+        /// Read without a lock. Lowered where the state is taken back (a wipe for a rebuild or restore, the slot a restore
+        /// copies, a fast rollback's undo) and seeded with the stored tip at start; the slashing digest of a block is read
+        /// only once this reaches its parent (SlashDigest.ForBlock).
+        /// </summary>
         public static long StateAppliedThrough => Volatile.Read(ref _stateAppliedThrough);
         private static long _stateAppliedThrough = -1;
+
+        /// <summary>
+        /// The state was taken back to, or put back as of, block <paramref name="height"/> (-1: wiped). Lowering always
+        /// holds. Raising does not while the state waits for a rebuild or a restore
+        /// (<see cref="Services.StateTreiStatusService.HoldsStateAppliedThroughDown"/>): blocks applied on a state missing
+        /// writes, or on one outvoted on the slashing digest, do not make it applied through them. Only a completed rebuild
+        /// or restore lifts it (<see cref="RaiseStateAppliedThroughOnRepair"/>).
+        /// </summary>
+        internal static void NoteStateAppliedThrough(long height)
+        {
+            if (height > StateAppliedThrough && Services.StateTreiStatusService.HoldsStateAppliedThroughDown()) return;
+            Volatile.Write(ref _stateAppliedThrough, height);
+        }
+
+        /// <summary>
+        /// The state was just marked as needing a rebuild or a restore: it is applied through no block above the one below the
+        /// tip, so the slashing digest of the next block is not settled (SlashDigest.ForBlock), and no count or signature
+        /// reads it, until a rebuild or a restore completes.
+        /// </summary>
+        internal static void HoldStateAppliedThroughBelowTip()
+        {
+            var belowTip = (Globals.LastBlock?.Height ?? 0) - 1;
+            if (StateAppliedThrough > belowTip) Volatile.Write(ref _stateAppliedThrough, belowTip);
+        }
+
+        /// <summary>A completed rebuild or restore (the state marked synced at <paramref name="height"/>): applied through it.</summary>
+        internal static void RaiseStateAppliedThroughOnRepair(long height)
+        {
+            if (height > StateAppliedThrough) Volatile.Write(ref _stateAppliedThrough, height);
+        }
+
+        /// <summary>
+        /// At start, once the tip is read from the store: the state on disk was applied through it, unless a rebuild or a
+        /// restore that did not finish says otherwise (that node judges no block until one completes). A state that is
+        /// missing writes, or was outvoted on the slashing digest, is held below the tip: a block is stored before its state
+        /// is applied, so the tip's own writes may be the missing ones, and its digest is not read until a rebuild or a
+        /// restore repairs it. Nothing changes when this process already applied or rebuilt state.
+        /// </summary>
+        internal static void SeedStateAppliedThroughAtStart()
+        {
+            if (StateAppliedThrough >= 0 || Globals.LastBlock == null || Globals.LastBlock.Height < 0) return;
+            var status = Services.StateTreiStatusService.GetStatus();
+            if (status?.RestoreDestroyed == true || status?.RebuildInProgress == true || Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
+            var tip = Globals.LastBlock.Height;
+            Volatile.Write(ref _stateAppliedThrough, Services.StateTreiStatusService.HoldsStateAppliedThroughDown() ? tip - 1 : tip);
+        }
 
         public static async Task<bool> UpdateTreis(Block block)
         {
@@ -300,7 +361,7 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"Block {block.Height}: {stateWrites.Count} write(s) to the state failed on this node's storage; the block's apply is incomplete.", "StateData.UpdateTreis()");
                     return false;
                 }
-                if (applied) Volatile.Write(ref _stateAppliedThrough, block.Height); // only a block applied in full
+                if (applied) NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
                 return applied;
             }
             finally
@@ -325,6 +386,19 @@ namespace VerifiedXCore.Data
             StateWriteContext.SetHeight(block.Height); //stamp LastModifiedHeight on state writes for snapshot diffing
             LedgerIntegrityRules.NormalizeTransactionHeights(block); // NEW-13: every apply path uses the block's height
             using var contractClock = ContractClock.ForBlock(block.Timestamp, block.Height); // contract code is read as of this block
+            // First, before anything this block changes: the state through the block before, when it was a finality checkpoint,
+            // is committed. Every later block-start step (burns, the pools' reset, expiries, bonds, seats) is this block's.
+            var commitmentFailed = false;
+            try
+            {
+                VerifiedXCore.Services.CheckpointCommitment.OnBlockStart(block);
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) commitmentFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the checkpoint commitment step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
             await ApplyForgedVfxBurnsAsync(block); // fund-loss audit item 1 (burn): at ForgedVfxBurnHeight, before the block's transactions
             try
             {
@@ -339,7 +413,7 @@ namespace VerifiedXCore.Data
             // The steps a block takes before its transactions write consensus state (signer sets, bonds). One that
             // fails on this node is counted like a transaction that failed to apply: the block's state is reported as
             // incomplete, so the node is flagged, not left quietly holding other state than its peers.
-            var blockStartFailed = false;
+            var blockStartFailed = commitmentFailed;
             if (block.Height >= Globals.VaultLedgerHeight)
             {
                 // The contracts' ledgers move into their own collection at the height (or at the first block after it on a
@@ -393,6 +467,66 @@ namespace VerifiedXCore.Data
                 if (IsNodeLocalFault(ex)) blockStartFailed = true;
                 NoteApplyStepFailed(block.Height, ex); // marks BlockStartFailedAtHeight for those same faults (a rebuild keeps its stop)
                 ErrorLogUtility.LogError($"Block {block.Height}: the validator bond block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
+            try
+            {
+                // After the bonds' step: a change point reads the bonds as this block starts.
+                VerifiedXCore.Services.ValidatorSeats.OnBlockStart(block.Height); // the seats: judged and stored at each change point
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the validator seats block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
+            try
+            {
+                // After the seats' step (a change point judges the slash as the parent left it), before the transactions (the
+                // block's evidence is applied after its corrections, and their digest entries follow): slashing design v1 §7.3.
+                VerifiedXCore.Services.SlashingEvidence.ApplyCorrections(block.Height, block.StateRoot);
+            }
+            catch (Exception ex)
+            {
+                // Every step of a correction is this node's own: any failure leaves its state unlike its peers'.
+                blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex as NodeStateFaultException ?? new NodeStateFaultException($"the slash corrections of block {block.Height} failed: {ex.Message}", ex));
+                ErrorLogUtility.LogError($"Block {block.Height}: the slash corrections failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
+            try
+            {
+                // After the corrections, before the transactions: a resume pinned at the block below ends a pause of burning
+                // from here, and the held offences it lists burn here, before any evidence of the block; a resume pinned at this
+                // block writes only its digest entry (Globals.SlashEjectionCapHeight).
+                VerifiedXCore.Services.SlashingEvidence.ApplyResumes(block.Height, block.StateRoot);
+            }
+            catch (Exception ex)
+            {
+                // Every step of a held burn is this node's own: any failure leaves its state unlike its peers'.
+                blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex as NodeStateFaultException ?? new NodeStateFaultException($"the held burns of block {block.Height} failed: {ex.Message}", ex));
+                ErrorLogUtility.LogError($"Block {block.Height}: the held burns failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
+            try
+            {
+                // After the seats' step: the seed of the next committee's draw is fixed at a change point, and its seed at the deadline.
+                VerifiedXCore.Services.CommitteeSeed.OnBlockStart(block);
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the committee seed block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
+            }
+            try
+            {
+                // The first checkpoint from the gate is justified and final by definition.
+                VerifiedXCore.Services.Finality.OnBlockStart(block);
+            }
+            catch (Exception ex)
+            {
+                if (IsNodeLocalFault(ex)) blockStartFailed = true;
+                NoteApplyStepFailed(block.Height, ex);
+                ErrorLogUtility.LogError($"Block {block.Height}: the finality block-start step failed: {ex}", "StateData.UpdateTreis() - block start");
             }
             var txList = block.Transactions.ToList();
             var txCount = txList.Count();
@@ -865,9 +999,14 @@ namespace VerifiedXCore.Data
                             || tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT)
                         {
                             VerifiedXCore.Services.ValidatorBond.OnTransactionApplied(tx, block.Height);
+                            VerifiedXCore.Services.ValidatorSeats.OnTransactionApplied(tx, block.Height); // a sign of life, and the S3C flag
                             // A report signer's heartbeat endorses the report it signed last (BtcSignerAttendance).
                             VerifiedXCore.Bitcoin.Attestation.BtcSignerAttendance.OnHeartbeat(tx, block.Height);
                         }
+
+                        // Evidence of a validator's conflicting signatures: recorded (TM-S3), and from the burn height burned and ejected.
+                        if (tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE)
+                            VerifiedXCore.Services.SlashingEvidence.OnTransactionApplied(tx, block.Height, stateRoot: block.StateRoot);
 
                         if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST)
                         {
@@ -1001,6 +1140,12 @@ namespace VerifiedXCore.Data
                         VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.ApplyRekey(tx, block.Height);
                     if (tx.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED)
                         VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Apply(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)
+                        VerifiedXCore.Bitcoin.Services.BurnAttestations.Apply(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.FINALITY_VOTES)
+                        VerifiedXCore.Services.Finality.Apply(tx, block.Height);
+                    if (tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
+                        VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.Apply(tx, block.Height);
 
                     txTreiUpdateSuccessCount += 1;
                 }
@@ -1065,6 +1210,7 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
+            using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
             var accStTrei = GetAccountStateTrei();
             var rtxDb = ReserveTransactions.GetReserveTransactionsDb();
             var txDb = Transaction.GetAll();
@@ -1269,10 +1415,26 @@ namespace VerifiedXCore.Data
                         }
 
                         if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
-                            && PathAuditRulesAtTime(rtx.ConfirmTimestamp) && !DeferredVbtcTransferStillCovered(vbtcScUID, rtx.FromAddress, vbtcAmount.Value))
+                            && PathAuditRulesAtTime(rtx.ConfirmTimestamp) && !DeferredVbtcTransferStillCovered(vbtcScUID, rtx.FromAddress, vbtcAmount.Value, asOf != null ? asOf.Height + 1 : StateWriteContext.StampHeight))
                         {
                             // Judged again now that it falls due: nothing was taken from the sender when it was sent.
                             ErrorLogUtility.LogError($"UpdateTreiFromReserve: vBTC transfer {rtx.Hash} of {vbtcAmount.Value} on {vbtcScUID} from {rtx.FromAddress} is no longer covered by its sender's balance; not applied.", "StateData.UpdateTreiFromReserve()");
+                            rtx.ReserveTransactionStatus = ReserveTransactionStatus.CalledBack;
+                            await Written(rtxDb.UpdateSafeAsync(rtx), "rtx");
+                            await TransactionData.UpdateTxStatusForAllByHash(rtx.Hash, TransactionStatus.Failed);
+                            continue;
+                        }
+
+                        // From Globals.VaultChangingHandsHeight the rule an owner's send is held to when it is mined holds when it
+                        // settles too: a watched vault its sender still owns that is marked for a new owner, or locked, keeps its
+                        // owner's balance for that owner (LedgerIntegrityRules.OwnerKeepsAVaultWholeWhileItChangesHands).
+                        if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
+                            && (asOf?.Height ?? StateWriteContext.StampHeight) >= Globals.VaultChangingHandsHeight
+                            && SmartContractStateTrei.GetSmartContractHeader(vbtcScUID) is { } inTransit
+                            && inTransit.OwnerAddress == rtx.FromAddress && (inTransit.NextOwner != null || inTransit.IsLocked)
+                            && VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(inTransit.SmartContractUID))
+                        {
+                            ErrorLogUtility.LogError($"UpdateTreiFromReserve: vBTC transfer {rtx.Hash} on {vbtcScUID} from its owner {rtx.FromAddress} is not applied: the vault is being transferred or sold.", "StateData.UpdateTreiFromReserve()");
                             rtx.ReserveTransactionStatus = ReserveTransactionStatus.CalledBack;
                             await Written(rtxDb.UpdateSafeAsync(rtx), "rtx");
                             await TransactionData.UpdateTxStatusForAllByHash(rtx.Hash, TransactionStatus.Failed);
@@ -1809,7 +1971,7 @@ namespace VerifiedXCore.Data
                                     var vbtcScUID = vbtcData["ContractUID"]?.ToObject<string?>();
                                     var vbtcAmount = vbtcData["Amount"]?.ToObject<decimal?>();
                                     if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
-                                        && (height < Globals.PathAuditRulesHeight || DeferredVbtcTransferStillCovered(vbtcScUID, rTX.FromAddress, vbtcAmount.Value)))
+                                        && (height < Globals.PathAuditRulesHeight || DeferredVbtcTransferStillCovered(vbtcScUID, rTX.FromAddress, vbtcAmount.Value, height)))
                                     {
                                         ApplyVBTCV2LedgerPair(vbtcScUID, rTX.FromAddress, recoveryAddress, vbtcAmount.Value, rTX.Hash);
                                     }
@@ -3730,13 +3892,16 @@ namespace VerifiedXCore.Data
         /// claimed twice. (The owner of a vault of the earlier kind is judged as the owner only: its deposit is not
         /// in state, as for its transfers in a block.)
         /// </summary>
-        internal static bool DeferredVbtcTransferStillCovered(string scUID, string fromAddress, decimal amount)
+        /// <param name="ruleHeight">The height the owner's rules are judged at: the block after the one whose time made the
+        /// transfer fall due, or the block a recovery is applied in. Passed in, so a live node, a replay, a rebuild and a
+        /// snapshot restore all judge one settlement alike, whatever this node's tip is when it runs.</param>
+        internal static bool DeferredVbtcTransferStillCovered(string scUID, string fromAddress, decimal amount, long ruleHeight)
         {
             var contract = SmartContractStateTrei.GetSmartContractState(scUID);
             if (contract == null) return false;
             if (contract.OwnerAddress == fromAddress)
                 return !VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID)
-                    || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue) >= amount;
+                    || Bitcoin.Services.VBTCService.AttestedOwnerSpendable(contract, fromAddress, long.MaxValue, feesFromHeight: ruleHeight) >= amount;
             var held = VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(contract, fromAddress);
             return held >= amount;
         }

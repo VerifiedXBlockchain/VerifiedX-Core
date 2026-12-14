@@ -384,6 +384,49 @@ namespace VerifiedXCore.Tests
             Assert.Equal(5M, after.UnspentBalance);
         }
 
+        /// <summary>The verdict of <paramref name="work"/> and the contract headers it read.</summary>
+        private static async Task<((bool ok, string message) Verdict, int Reads)> CountingHeaderReads(Func<Task<(bool ok, string message)>> work)
+        {
+            var reads = 0;
+            var prior = SmartContractStateTrei.HeaderReadForTests;
+            SmartContractStateTrei.HeaderReadForTests = _ => System.Threading.Interlocked.Increment(ref reads);
+            try { return (await work(), reads); }
+            finally { SmartContractStateTrei.HeaderReadForTests = prior; }
+        }
+
+        [Fact]
+        public async Task AnHonestShieldAndUnshield_PassTheChecksBeforeTheContractLookups_AndTheContractsTheyNameAreStillRead()
+        {
+            if (!ParamsLoaded()) return;
+            var prior = Globals.PrivateTxContractsNamedHeight;
+            Globals.PrivateTxContractsNamedHeight = Height + 1;
+            try
+            {
+                // A shield signed by its sender: accepted in a block and at admission.
+                var shield = PrivateRawTxService.BuildShield(_funder.Address, _alice.ZfxAddress, 5M, null, null, Db, Height + 1);
+                Assert.True(shield.Success, shield.Message);
+                shield.Transaction!.Signature = SignatureService.CreateSignature(shield.Hash!, _funder.Key, _funder.Pub);
+                var (inBlock, _) = await CountingHeaderReads(() => TransactionValidatorService.VerifyTX(shield.Transaction, false, true, false, null, false, Height + 1));
+                Assert.True(inBlock.ok, inBlock.message);
+                var (admitted, _) = await CountingHeaderReads(() => PrivateRawTxService.VerifyAsync(shield.Hash, shield.Transaction.Signature));
+                Assert.True(admitted.ok, admitted.message);
+                await Mine(Height + 1, shield.Transaction);
+                PrivateRawTxService.ClearPending();
+
+                // An unshield authorized by its proof names its pool, within the cap: accepted, and the pool is still looked up.
+                var unshield = PrivateRawTxService.BuildUnshield(_alice.ZfxAddress, _alice.ViewingKey32, NewKey().Address, 3M, null, Db, Height + 2);
+                Assert.True(unshield.Success, unshield.Message);
+                Assert.InRange(LedgerIntegrityRules.ReferencedContractUids(unshield.Transaction!).Count, 1, PrivateTransactionValidatorService.MaxContractsNamed);
+                var (unshieldInBlock, blockReads) = await CountingHeaderReads(() => TransactionValidatorService.VerifyTX(unshield.Transaction, false, true, false, null, false, Height + 2));
+                Assert.True(unshieldInBlock.ok, unshieldInBlock.message);
+                Assert.True(blockReads > 0);
+                var (unshieldAdmitted, admissionReads) = await CountingHeaderReads(() => PrivateRawTxService.VerifyAsync(unshield.Hash, null));
+                Assert.True(unshieldAdmitted.ok, unshieldAdmitted.message);
+                Assert.True(admissionReads > 0);
+            }
+            finally { Globals.PrivateTxContractsNamedHeight = prior; }
+        }
+
         [Fact]
         public async Task RawUnshield_NodeSelectsProvesAndTheCallerJustSubmits()
         {

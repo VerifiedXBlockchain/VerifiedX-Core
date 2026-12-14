@@ -33,6 +33,23 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         internal const string NonCanonicalReference = "WithdrawalRequestHash must be written exactly as the chain records the payment";
 
+        /// <summary>
+        /// Whether <paramref name="uid"/> names a vault or a key exactly as the chain records it. A UID that names nothing
+        /// this node knows passes: the rules that follow refuse it for that.
+        /// </summary>
+        internal static bool IsUidAsRecorded(string? uid)
+        {
+            if (string.IsNullOrEmpty(uid)) return true;
+            try
+            {
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(uid) is { } key)
+                    return string.Equals(key.KeyUID, uid, StringComparison.Ordinal) || string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal);
+                var recorded = VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID;
+                return recorded == null || string.Equals(recorded, uid, StringComparison.Ordinal);
+            }
+            catch { return true; } // state that cannot be read names nothing: the rules that follow refuse the start
+        }
+
         public static (bool Ok, string Reason) Authorize(FrostSigningStartRequest request)
         {
             try
@@ -532,6 +549,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (requestHeight <= 0 || SigningDepthOverride == 0) return null;
             if (tipHeight - requestHeight < (SigningDepthOverride ?? WithdrawalSigningDepth))
                 return $"Withdrawal request is in block {requestHeight}, {Math.Max(0, tipHeight - requestHeight)} below the tip; signing starts at {WithdrawalSigningDepth} blocks";
+            if (VerifiedXCore.Services.Finality.BitcoinActRefusal(requestHeight) is { } notFinal) return notFinal;
             return blockHoldsRequest(requestHeight, wrh) ? null : $"Withdrawal request is no longer in block {requestHeight} of this chain";
         }
 
@@ -542,10 +560,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static async Task WaitForRequestToSettleAsync(long requestHeight, int maxSeconds = 300)
         {
+            // From the finality enforce height the signers wait for the request's block to be final, which takes longer.
+            if ((Globals.LastBlock?.Height ?? 0) + 1 >= Globals.FinalityEnforceHeight) maxSeconds = Math.Max(maxSeconds, VerifiedXCore.Services.Finality.WaitSeconds);
             for (var waited = 0; waited < maxSeconds; waited += 2)
             {
                 var tip = Globals.LastBlock?.Height ?? -1;
-                if (requestHeight <= 0 || tip < requestHeight || tip - requestHeight >= WithdrawalSigningDepth) return;
+                if (requestHeight <= 0 || tip < requestHeight
+                    || (tip - requestHeight >= WithdrawalSigningDepth && VerifiedXCore.Services.Finality.BitcoinActRefusal(requestHeight) == null)) return;
                 await Task.Delay(TimeSpan.FromSeconds(2));
             }
         }
@@ -897,7 +918,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         internal static bool IsCommitteeCaster(string? address) =>
             !string.IsNullOrEmpty(address)
-            && BridgeCasterConsensus.GetCommitteeForHeight((Globals.LastBlock?.Height ?? 0) + 1).Contains(address);
+            && BridgeCasterConsensus.CountingCommitteeForHeight((Globals.LastBlock?.Height ?? 0) + 1).Contains(address); // a slashed, exited or unbonded caster leads nothing
 
         internal static bool IsKnownCaster(string address)
         {
@@ -917,9 +938,45 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// vault, four addresses could keep every older vault's owner out until those vaults freeze (fifth review, round
         /// 25), and counted with the key holders instead, a few owners' addresses took the holders' room.
         /// </summary>
+        /// <remarks>
+        /// A holder of the key that is not one of the room's leaders for its key's class is counted as a requester too
+        /// (<see cref="LeadsInTheHoldersRoom"/>). The holders' and casters' room is sized by those leaders (eight places
+        /// each): former validators that kept a share could lead there as well, and enough of them filled it, so every
+        /// later start led by a holder or a caster was refused on that validator. With only the leaders and casters in it,
+        /// the room is full only when every one of them holds its eight, so a leader with fewer always has a place.
+        /// </remarks>
         internal static bool LedByRequester(string? leaderAddress, string? keyUid) =>
             !string.IsNullOrEmpty(leaderAddress) && keyUid != null
-            && !Attestation.BtcWithdrawalSigner.SignersOf(keyUid).Contains(leaderAddress, StringComparer.Ordinal)
+            && !(Attestation.BtcWithdrawalSigner.SignersOf(keyUid).Contains(leaderAddress, StringComparer.Ordinal) && LeadsInTheHoldersRoom(leaderAddress, keyUid))
             && !IsKnownCaster(leaderAddress);
+
+        /// <summary>
+        /// Whether the address is one of the holders' room's leaders for the class of <paramref name="keyUid"/> (the set the
+        /// room is sized by, FrostDkgAttestation.SigningLeadersAtTip): a seat for a public key or a re-key's key, an active S3C
+        /// validator for an S3C vault's key; below SeatRolesHeight an active validator, for either.
+        /// </summary>
+        internal static bool LeadsInTheHoldersRoom(string address, string keyUid)
+        {
+            // Read at the tip from the chain, synced or not: the room's own count does not turn every holder into a requester
+            // while this node catches up.
+            try
+            {
+                if (Globals.LastBlock == null) return false;
+                var leaders = FrostDkgAttestation.SigningLeadersAtTip();
+                return (IsS3CKey(keyUid) ? leaders.S3CHolders : leaders.PublicHolders).Contains(address);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// An S3C vault's own key (generation 0); a re-key's key is judged as a public vault's. Every watched vault has a key
+        /// row, S3C ones included, so the row alone does not tell a re-key from a vault's own key: its generation does.
+        /// </summary>
+        private static bool IsS3CKey(string keyUid)
+        {
+            var row = Attestation.BtcVaultKeys.KeyRow(keyUid);
+            if (row != null && row.Generation > 0) return false;
+            return Services.VBTCChainView.GetVault(row?.SmartContractUID ?? keyUid)?.Feature?.IsS3C == true;
+        }
     }
 }

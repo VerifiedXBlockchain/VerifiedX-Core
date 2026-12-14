@@ -38,6 +38,27 @@ namespace VerifiedXCore.Bitcoin.Models
         public const string MinPayoutExitFailedReason = "MIN_PAYOUT_EXIT_FAILED";
 
         /// <summary>
+        /// The refund of a Bitcoin exit burn whose destination is not a Bitcoin address on this network
+        /// (Globals.BridgeUnpayableBurnRefundHeight): no exit to it is accepted. The refund carries the destination.
+        /// </summary>
+        public const string UnpayableBtcDestinationReason = "UNPAYABLE_BTC_DESTINATION";
+
+        /// <summary>
+        /// The refund of an exit to VFX below the smallest position a holder keeps on a watched vault
+        /// (BtcVaultLedger.MinPositionBtc, Globals.BridgeUnpayableBurnRefundHeight): no pool unlock may pay it to a
+        /// destination that holds no position there.
+        /// </summary>
+        public const string BelowSmallestPositionReason = "BELOW_SMALLEST_POSITION";
+
+        /// <summary>
+        /// The refund of an exit to VFX of at least the smallest position that no pool unlock can pay to its destination
+        /// because of the vaults' minimums (Globals.UnplannableBurnRefundHeight; BridgePoolUnlockService.UnlockBlockedByMinimums):
+        /// the locks hold enough, but no split keeps each vault's share and each lock's remainder at its minimum. The
+        /// refund carries the destination, which its votes sign and validators plan for.
+        /// </summary>
+        public const string NoUnlockPlanReason = "NO_UNLOCK_PLAN";
+
+        /// <summary>
         /// A part of an exit that its vault could not pay after its transaction was voided while another part was paid
         /// (Globals.ExitPartRefundHeight): written by the chain, not by a transaction, under "{burn}#{vault}".
         /// </summary>
@@ -53,18 +74,17 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>The refund recorded under exactly this id, or null.</summary>
         public static VBTCBridgeRefundState? Get(string? refundId)
         {
-            if (string.IsNullOrEmpty(refundId)) return null;
-            try { return GetCollection().FindById(refundId); }
-            catch { return null; }
+            if (string.IsNullOrEmpty(refundId) || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
+            // A store that cannot be read throws: "no refund recorded" is an answer only from a store read in full.
+            return NodeStateFaultException.OnRead("the bridge refund records", () => GetCollection().FindById(refundId));
         }
 
         /// <summary>Whether a refund of the whole burn is recorded under any spelling of it (or of the transaction's hash, VBTCBridgeConsumedBurn.Overlaps).</summary>
         public static bool IsBurnRefunded(string? burnId)
         {
             var n = VBTCBridgeConsumedBurn.Normalize(burnId);
-            if (n.Length == 0) return false;
-            try { return GetCollection().FindAll().Any(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n)); }
-            catch { return false; }
+            if (n.Length == 0 || DbContext.DB_VBTCWithdrawalRequests == null) return false; // no store at all holds nothing
+            return NodeStateFaultException.OnRead("the bridge refund records", () => GetCollection().FindAll().Any(r => r.RefundId == r.BaseBurnTxHash && VBTCBridgeConsumedBurn.Overlaps(VBTCBridgeConsumedBurn.Normalize(r.BaseBurnTxHash), n)));
         }
 
         /// <summary>Records the refund unless one is recorded under its id. A storage fault stops the node as a failed apply.</summary>

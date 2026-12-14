@@ -36,6 +36,8 @@ namespace VerifiedXCore.Config
 		public bool BoundRequestBodies { get; set; } = true;
 		public int PasswordClearTime { get; set; }
         public bool AutoDownloadNFTAsset { get; set; }
+        /// <summary>The most the node keeps in its NFT asset folder when it downloads another asset, in MiB.</summary>
+        public long NFTAssetStorageMaxMB { get; set; } = Beacon.BeaconClient.DefaultStoredAssetMB;
         public bool IgnoreIncomingNFTs { get; set; }
 		public string? MotherAddress { get; set; }
 		public string? MotherPassword { get; set; }
@@ -57,6 +59,8 @@ namespace VerifiedXCore.Config
 		public int ElmahFileStore { get; set; }
 		public string? ReportedIP { get; set; }
         public string? TestNetName { get; set; }
+        /// <summary>A custom testnet's chain epochs, "height:number,..." (Services.ChainEpochs). Ignored on mainnet and the live testnet.</summary>
+        public string? ChainEpochs { get; set; }
         public Bitcoin.Bitcoin.BitcoinAddressFormat BitcoinAddressFormat { get; set; }
         
         // HAL-17 Fix: Configurable timeout settings
@@ -82,6 +86,8 @@ namespace VerifiedXCore.Config
         // S3C (Self-Custodial Smart Contracts)
         public string? S3C { get; set; }            // minting node: comma-separated IP:ValidatorAddress pairs
         public bool S3CValidator { get; set; }      // validator node: this validator is private/S3C-only
+        public string ValidatorOperator { get; set; } = "";   // validator node: the operator it declares in its heartbeats
+        public string BtcNodeRpc { get; set; } = "";          // validator node: its own Bitcoin Core node, http://user:password@host:port
 
         public static Config ReadConfigFile()
         {
@@ -166,8 +172,10 @@ namespace VerifiedXCore.Config
                 config.ReportedIP = dict.ContainsKey("IPAddress") ? dict["IPAddress"] : 
                                     dict.ContainsKey("ReportedIP") ? dict["ReportedIP"] : null;
                 config.TestNetName = dict.ContainsKey("TestNetName") ? dict["TestNetName"] : null;
+                config.ChainEpochs = dict.ContainsKey("ChainEpochs") ? dict["ChainEpochs"] : null;
 
                 config.AutoDownloadNFTAsset = dict.ContainsKey("AutoDownloadNFTAsset") ? Convert.ToBoolean(dict["AutoDownloadNFTAsset"]) : false;
+                config.NFTAssetStorageMaxMB = dict.ContainsKey("NFTAssetStorageMaxMB") ? Convert.ToInt64(dict["NFTAssetStorageMaxMB"]) : Beacon.BeaconClient.DefaultStoredAssetMB;
                 config.IgnoreIncomingNFTs = dict.ContainsKey("IgnoreIncomingNFTs") ? Convert.ToBoolean(dict["IgnoreIncomingNFTs"]) : false;
 			config.RejectAssetExtensionTypes = new List<string>();
                 config.ElmahFileStore = dict.ContainsKey("ElmahFileStore") ? Convert.ToInt32(dict["ElmahFileStore"]) : 1000;
@@ -216,6 +224,8 @@ namespace VerifiedXCore.Config
                 // S3C — value may contain ':' and ',', preserved as the whole right-hand side.
                 config.S3C = dict.ContainsKey("S3C") ? dict["S3C"] : null;
                 config.S3CValidator = dict.ContainsKey("S3CValidator") ? Convert.ToBoolean(dict["S3CValidator"]) : false;
+                config.ValidatorOperator = dict.ContainsKey("ValidatorOperator") ? dict["ValidatorOperator"] : "";
+                config.BtcNodeRpc = dict.ContainsKey("BtcNodeRpc") ? dict["BtcNodeRpc"] : "";
 
                 config.MotherAddress = dict.ContainsKey("MotherAddress") ? dict["MotherAddress"] : null;
                 config.MotherPassword = dict.ContainsKey("MotherPassword") ? dict["MotherPassword"] : null;
@@ -291,6 +301,7 @@ namespace VerifiedXCore.Config
 					Globals.RejectAssetExtensionTypes.Add(type);
 			Globals.IgnoreIncomingNFTs = config.IgnoreIncomingNFTs;
 			Globals.AutoDownloadNFTAsset = config.AutoDownloadNFTAsset;
+			Beacon.BeaconClient.MaxStoredAssetBytes = Math.Clamp(config.NFTAssetStorageMaxMB, 0, long.MaxValue / (1024 * 1024)) * 1024 * 1024;
 			Globals.LogAPI = config.LogAPI;
 			Globals.RefuseToCallSeed = config.RefuseToCallSeed;
 			Globals.OpenAPI = Globals.OpenAPI != true ? config.OpenAPI : true;
@@ -302,6 +313,12 @@ namespace VerifiedXCore.Config
 			Globals.BlockSeedCalls = config.BlockSeedCalls;
 			Globals.CasterLogEnabled = config.CasterLog;
             Globals.IsS3CValidator = config.S3CValidator;
+            Globals.ValidatorOperator = config.ValidatorOperator ?? "";
+            Globals.BtcNodeRpc = config.BtcNodeRpc ?? "";
+            if (Globals.BtcNodeRpc.Length > 0 && !VerifiedXCore.Bitcoin.Attestation.Net.BtcCoreRpcSource.TryCreate(Globals.BtcNodeRpc, out _))
+                Console.WriteLine("[Bitcoin] BtcNodeRpc= is not an http(s) URL (http://user:password@host:port): the public explorers are asked instead.");
+            if (Globals.ValidatorOperator.Length > 0 && Bitcoin.Services.SecurityFigures.OperatorName(Globals.ValidatorOperator) == null)
+                Console.WriteLine($"[Operator] ValidatorOperator= is not a valid name (1 to {Bitcoin.Services.SecurityFigures.OperatorNameMaxLength} ASCII letters, digits, spaces or . - _ & ' ( ) ,): nothing is declared.");
             if (!string.IsNullOrEmpty(config.S3C))
             {
                 if (Bitcoin.Services.S3CService.ParseAndValidate(config.S3C))
@@ -462,6 +479,7 @@ namespace VerifiedXCore.Config
                         FailCount = 0
                     }).ToList();
                     // The heights were applied before this config was read; again now, with Marigold's (all rules by 401).
+                    Globals.CustomTestNetChainEpochs = config.ChainEpochs ?? "";
                     Globals.ApplyNetworkHeights();
                 }
                 else if(config.TestNetName == "someothernet")
@@ -711,7 +729,7 @@ namespace VerifiedXCore.Config
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeRpcUrl=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[0]
                         + Environment.NewLine + "BaseBridgeRpcUrl2=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[1]
                         + Environment.NewLine + "BaseBridgeRpcUrl3=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[2]);
-                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0x9a922F72d5F3c51690C76eACaeBB25258e71b538");
+                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0xcb19DFF4Fa8B0B02D5551B2DB801f8814b976D0D");
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeChainId=84532");
                 }
                 else //testnet
@@ -726,7 +744,7 @@ namespace VerifiedXCore.Config
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeRpcUrl=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[0]
                         + Environment.NewLine + "BaseBridgeRpcUrl2=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[1]
                         + Environment.NewLine + "BaseBridgeRpcUrl3=" + Bitcoin.Services.BaseRpc.TestnetDefaultProviders[2]);
-                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0x9B067738b2Dd3ECC9A315ACf6a1701196888eE19");
+                    File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeContract=0xF683163F8B1f7EC5bE070D9ad949C252Fb9ADfBc");
                     File.AppendAllText(path + "config.txt", Environment.NewLine + "BaseBridgeChainId=84532");
                 }
 				

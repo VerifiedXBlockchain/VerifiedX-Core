@@ -57,20 +57,32 @@ namespace VerifiedXCore.Tests
             store.Available = true;
             Assert.True(AttestationGuard.TryClaim(7_414_816, Agreed));
 
-            // The operator reset is the only thing that releases a height.
-            Assert.Equal(2, AttestationGuard.ClearForOperatorReset());
-            Assert.True(AttestationGuard.TryClaim(7_414_815, Stale));
+            // The operator reset no longer forgets: the claims stay, and nothing new is signed for the window.
+            try
+            {
+                Assert.Equal(2, AttestationGuard.ClearForOperatorReset().ClaimsKept);
+                Assert.False(AttestationGuard.TryClaim(7_414_815, Stale));
+                Assert.False(AttestationGuard.TryClaim(7_414_817, Agreed));
+                Assert.True(AttestationGuard.TryClaim(7_414_815, Agreed));      // the same block again is no new signature
+            }
+            finally { SigningRecord.ResetForTests(); }
         }
 
         [Fact]
         public void OldClaims_ArePruned_FromMemoryAndTheStore()
         {
             var store = AttestationGuard.ResetForTests();
-            for (var h = 1; h <= 401; h++)
-                Assert.True(AttestationGuard.TryClaim(h, Agreed));
-            Assert.Null(AttestationGuard.SignedAt(1));                      // more than 200 heights back: dropped
-            Assert.Equal(Agreed, AttestationGuard.SignedAt(300));
-            Assert.DoesNotContain(store.Load()!, r => r.Id < 201);
+            var prior = Globals.SigningRecordBlocks;
+            Globals.SigningRecordBlocks = 200;
+            try
+            {
+                for (var h = 1; h <= 401; h++)
+                    Assert.True(AttestationGuard.TryClaim(h, Agreed));
+                Assert.Null(AttestationGuard.SignedAt(1));                  // more than the window back: dropped
+                Assert.Equal(Agreed, AttestationGuard.SignedAt(300));
+                Assert.DoesNotContain(store.Load()!, r => r.Id < 201);
+            }
+            finally { Globals.SigningRecordBlocks = prior; }
         }
 
         [Fact]

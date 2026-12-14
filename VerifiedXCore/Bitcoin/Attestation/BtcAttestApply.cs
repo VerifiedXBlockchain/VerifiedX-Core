@@ -17,7 +17,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         public static bool IsAttestationType(TransactionType type) =>
             type == TransactionType.VBTC_V2_BTC_REPORT || type == TransactionType.VBTC_V2_BTC_REORG || type == TransactionType.VBTC_V2_VAULT_REKEY
-            || type == TransactionType.VBTC_V2_PAYMENT_BOOKED;
+            || type == TransactionType.VBTC_V2_PAYMENT_BOOKED || type == TransactionType.VBTC_V2_BURN_ATTESTATION
+            || type == TransactionType.FINALITY_VOTES || type == TransactionType.VBTC_V2_BTC_STALLED_REPORT;
     }
 
     /// <summary>
@@ -38,12 +39,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (BtcAttestStore.GetMeta(db) == null)
                     Initialize(vfxHeight, db);
+                VaultFigures.OnBlockStart(vfxHeight, db); // first: every write after it moves the totals
                 if (BtcAttestRules.IsEpochStart(vfxHeight))
                     StoreSignerSet(vfxHeight, db);
                 // Which vault keys have too few holders left (plan 8.8). Every 100 blocks: an exit takes effect in less than
                 // an epoch, and a key must be found due while its old holders can still sign.
                 // And at RekeyDueTimeBackfillHeight itself, so a key already due has its time from that very block.
-                if (vfxHeight % BtcVaultKeys.HealthCheckBlocks == 0 || BtcAttestRules.IsEpochStart(vfxHeight) || vfxHeight == Globals.RekeyDueTimeBackfillHeight)
+                if (BtcVaultKeys.IsHealthCheckBlock(vfxHeight))
                     BtcVaultKeys.CheckHealth(vfxHeight, db, blockTimestamp);
                 if (vfxHeight == Globals.BridgeVoidKeepsLocksHeight)
                     VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GiveBackVoidBlacklisted(); // locks blacklisted by voids before it
@@ -94,15 +96,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             // The registry reads committed blocks only; the balance is the state after the previous block (this runs
             // before the block's own transactions). Both are the same on every node, live or replaying.
-            var addresses = VerifiedXCore.Services.ValidatorBond.SignerEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db)
-                .Select(v => v.ValidatorAddress)
-                .Where(a => !string.IsNullOrEmpty(a))
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
+            // From SeatRolesHeight the signers are the seats in force at this block (ValidatorSeats): bonded, aged 30 days,
+            // public, and not decided by whose heartbeats were mined. S3C validators are never seats.
+            // An epoch that starts at the seats' first change point is drawn before the seats' own step of that block stores the
+            // first set (StateData.UpdateTreis), so no set is in force yet: from Globals.TrustModelRepairHeight the seats sign
+            // only once a set is in force, and until then the epoch is drawn by the rule before the seats, not left with none.
+            var bySeats = vfxHeight >= Globals.SeatRolesHeight
+                && (vfxHeight < Globals.TrustModelRepairHeight || VerifiedXCore.Services.ValidatorSeats.SetInForceAt(vfxHeight, db) != null);
+            var addresses = bySeats
+                ? (VerifiedXCore.Services.ValidatorSeats.SetInForceAt(vfxHeight, db)?.Members ?? new List<string>()).ToList()
+                : VerifiedXCore.Services.ValidatorBond.SignerEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db)
+                    .Select(v => v.ValidatorAddress)
+                    .Where(a => !string.IsNullOrEmpty(a))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+            // From SlashBurnHeight an address slashed by a block below this one signs for no epoch: a seat is ejected from P only
+            // at its next change point, and until then it is left out here. Read from the bond rows as the block starts, which
+            // validation, a rebuild and a restore all carry.
+            var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(addresses, vfxHeight, db);
+            if (slashed.Count > 0) addresses = addresses.Where(a => !slashed.Contains(a)).ToList();
             // From SignerEndorsementHeight members that did not take part sit out (BtcSignerAttendance): judged before the
-            // seats are drawn, so a validator that signs keeps its chance of a seat.
+            // seats are drawn, so a validator that signs keeps its chance of a seat. Not from SeatRolesHeight: a report then
+            // needs two thirds of P itself (a silent seat is suspended by the seats' own rule), and a bench of up to a third
+            // would let 4/9 of P pass one. Above BtcAttestRules.MaxSignerSet seats the set is a VRF draw from P, as below.
             List<string>? benched = null;
-            if (vfxHeight >= Globals.SignerEndorsementHeight)
+            if (vfxHeight >= Globals.SignerEndorsementHeight && !bySeats)
             {
                 benched = BtcSignerAttendance.Bench(BtcAttestRules.EpochOf(vfxHeight), addresses, db);
                 addresses = addresses.Except(benched, StringComparer.Ordinal).ToList();
@@ -227,6 +245,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
+            // From Globals.DepthAtCreditHeight each new coin's depth is fixed from its block's credits as this whole report
+            // leaves them (read before any coin of it is written), so outputs of one block written one by one all wait alike.
+            Func<long, int>? depthOf = null;
+            var vaultMade = VaultMadeOutputs(outcome.Effects, vfxHeight);
+            if (vfxHeight >= Globals.DepthAtCreditHeight)
+            {
+                var pending = new Dictionary<long, long>();
+                foreach (var e in outcome.Effects.Where(e => !e.IsSpend && !e.IsFreeze && !vaultMade(e)))
+                    pending[e.BitcoinHeight] = (pending.TryGetValue(e.BitcoinHeight, out var p) ? p : 0) + e.Sats;
+                var credits = new Dictionary<long, long>();
+                long CreditOf(long h) => credits.TryGetValue(h, out var c) ? c
+                    : credits[h] = BtcDepositMaturity.BlockCreditSats(h, db) + (pending.TryGetValue(h, out var more) ? more : 0);
+                var depths = new Dictionary<long, int>();
+                depthOf = h => depths.TryGetValue(h, out var d) ? d : depths[h] = BtcDepositMaturity.DepthAtCredit(h, CreditOf);
+                foreach (var h in pending.Keys.ToList()) depthOf(h);                       // every credit read before any write
+                // A block too large for one report comes in parts, each with its own credits: a later part of the forward scan
+                // raises what the block's earlier parts fixed. None of the block's coins is spendable before its last part
+                // moves the events-through height past it, so this makes no spendable coin young. A backfill never does it.
+                if (report.Scope == BtcReport.ScopeAll)
+                    foreach (var h in pending.Keys.OrderBy(h => h).ToList())
+                    {
+                        var depth = depthOf(h);
+                        foreach (var earlier in BtcAttestStore.CoinsCreatedIn(h, db)
+                                     .Where(c => !c.VaultMade && !c.IsCoinbase && c.RequiredDepthAtCredit > 0 && c.RequiredDepthAtCredit < depth)
+                                     .OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList())
+                        {
+                            var raised = Clone(earlier);
+                            raised.RequiredDepthAtCredit = depth;
+                            BtcAttestStore.SaveCoin(raised, earlier, db);
+                        }
+                    }
+            }
+
             foreach (var effect in outcome.Effects)
             {
                 var existing = BtcAttestStore.Coin(effect.Outpoint, db);
@@ -261,8 +312,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         PinnedToRef = existing?.PinnedToRef, AlsoPinnedTo = existing?.AlsoPinnedTo?.ToList(),
                         CreatedInHeight = effect.BitcoinHeight, IsCoinbase = effect.IsCoinbase, ScriptHex = effect.ScriptHex,
                         CreditedAtVfxHeight = vfxHeight >= Globals.DepositMaturityHeight ? vfxHeight : 0,
-                        VaultMade = outcome.Effects.Any(e => e.IsSpend && e.Txid == effect.Txid && e.SmartContractUID == effect.SmartContractUID),
+                        VaultMade = vaultMade(effect),
                     };
+                    if (depthOf != null)
+                        created.RequiredDepthAtCredit = created.IsCoinbase ? Math.Max(BtcAttestRules.Depth, BtcAttestRules.CoinbaseMaturity)
+                            : created.VaultMade ? BtcAttestRules.Depth : depthOf(effect.BitcoinHeight);
+                    created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
+                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db));
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db);
                 }
@@ -289,6 +345,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             BtcAttestStore.SaveMeta(meta, db);
+            BtcReportOutage.OnReportMined(vfxHeight, db); // a report reached its quorum: the stalled ones say nothing any more
             // The coins have moved: settle what Bitcoin now shows, void what can no longer confirm, pin what was waiting.
             BtcSignerAttendance.OnMined(report, outcome.ReportHash!, vfxHeight, db);
             BtcWithdrawals.OnCoinsChanged(outcome.Effects, tx!, vfxHeight, db);
@@ -339,17 +396,57 @@ namespace VerifiedXCore.Bitcoin.Attestation
             meta.PendingNextPart = 0;
             meta.PendingLastPosition = 0;
             BtcAttestStore.SaveMeta(meta, db);
+            BtcReportOutage.OnReportMined(vfxHeight, db); // a state the rewind returns to is not the one stalled reports were recorded on
             ErrorLogUtility.LogError($"Bitcoin rewind {tx!.Hash} applied at block {vfxHeight}: Bitcoin reorganised below reported events. Back to block {to} (events were applied through {before.EventsThroughHeight}, attested tip was {before.TipHeight}); the attested tip is now {outcome.NewTipHeight}. The new branch is reported from {to + 1}.",
                 "BtcAttestApply.ApplyRewind()");
             return outcome;
         }
+
+        /// <summary>Whether the transaction that made <paramref name="output"/> also spent a coin of the same vault (only its signers could make it).</summary>
+        private static bool MadeByTheVault(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output) =>
+            effects.Any(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID);
+
+        /// <summary>
+        /// Which new coins of a report the vault made itself. Below <see cref="Globals.VaultMadeWithinInputsHeight"/>: every output
+        /// of a transaction that spent one of the same vault's coins (<see cref="MadeByTheVault"/>). From it, such outputs only up
+        /// to the value of the vault's coins the transaction spent, taken in the order of the outputs: a coin the vault made
+        /// carries value it already held, and Bitcoin from outside added to the transaction did not come from the vault. An
+        /// output past that value is judged as a deposit (its block's depth, and backing only when it pays the vault's current
+        /// key, <see cref="BtcVaultKeys.Backs"/>), so holders of a retired key cannot mix their own Bitcoin into a vault output
+        /// and have it credited as backing at a vault coin's depth. A withdrawal's change and a sweep's output are worth less than
+        /// what they spent and are unchanged.
+        /// </summary>
+        internal static Func<BtcCoinEffect, bool> VaultMadeOutputs(IReadOnlyList<BtcCoinEffect> effects, long vfxHeight)
+        {
+            if (vfxHeight < Globals.VaultMadeWithinInputsHeight) return output => MadeByTheVault(effects, output);
+            var made = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var tx in effects.Where(e => !e.IsFreeze).GroupBy(e => (e.Txid, e.SmartContractUID)))
+            {
+                var spent = tx.Where(e => e.IsSpend).Sum(e => e.Sats);
+                if (spent <= 0) continue;
+                long used = 0;
+                foreach (var output in tx.Where(e => !e.IsSpend))
+                {
+                    if (output.Sats > spent - used) continue; // past what the vault's coins carried in: from outside
+                    used += output.Sats;
+                    made.Add(output.Outpoint);
+                }
+            }
+            return output => made.Contains(output.Outpoint);
+        }
+
+        /// <summary>Whether every coin of <paramref name="output"/>'s vault that its transaction spent backed (none was credited as backing nothing).</summary>
+        private static bool MadeFromBacking(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output, LiteDatabase? db) =>
+            effects.Where(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID)
+                .All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true);
 
         private static VaultCoinRow Clone(VaultCoinRow c) => new()
         {
             Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade,
+            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
+            RequiredDepthAtCredit = c.RequiredDepthAtCredit,
         };
     }
 }

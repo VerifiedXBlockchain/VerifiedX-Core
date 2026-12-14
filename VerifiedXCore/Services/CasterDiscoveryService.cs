@@ -316,13 +316,18 @@ namespace VerifiedXCore.Services
                 foreach (var member in seatHead?.Casters ?? new List<CasterInfo>())
                     currentCasterAddresses.Add(member.Address);
 
+                // From the seats' roles height a caster candidate is a seat in force at the next block (ValidatorSeats).
+                var seatHeight = (Globals.LastBlock?.Height ?? 0) + 1;
                 var candidates = validators
                     .Where(v => !string.IsNullOrEmpty(v.Address)
                              && !string.IsNullOrEmpty(v.IPAddress)
                              && !string.IsNullOrEmpty(v.PublicKey)
                              && !currentCasterAddresses.Contains(v.Address)
                              && v.CheckFailCount < 10
-                             && v.IsFullyTrusted)
+                             && v.IsFullyTrusted
+                             && (seatHeight < Globals.SeatRolesHeight || ValidatorSeats.IsSeatAt(v.Address, seatHeight))
+                             // From the burn height a slashed or exited validator is never promoted: it would be removed at once.
+                             && ValidatorBond.DepartedAmong(new[] { v.Address }, seatHeight).Count == 0)
                     .ToList();
 
                 // Emit per-validator filter diagnostics so it's obvious why a validator isn't in the candidate pool.
@@ -384,6 +389,16 @@ namespace VerifiedXCore.Services
                     .OrderByDescending(x => x.Balance)
                     .ThenBy(x => x.Validator.Address ?? "", StringComparer.Ordinal)
                     .ToList();
+
+                // From the draw's gate a vacant seat goes to the next address in the term's draw order and nobody else
+                // (VreeElection.DrawRefusal): the committee may fill the seat or leave it empty, not choose who fills it.
+                if (seatHead != null && currentHeight + 1 >= Globals.DrawnCommitteeHeight
+                    && VreeElection.NextFill(seatHead, CasterMembershipStore.GetBySeq) is var drawn
+                    && VreeElection.TermOf(seatHead, CasterMembershipStore.GetBySeq)?.ChangeType == VreeElection.DrawnTermChangeType)
+                {
+                    rankedCandidates = rankedCandidates.Where(x => string.Equals(x.Validator.Address, drawn, StringComparison.Ordinal)).ToList();
+                    CasterLogUtility.Log($"EvalTick — drawn term: the next seat goes to {drawn ?? "nobody (the draw order is used up)"}; {(rankedCandidates.Count == 0 ? "not an eligible candidate here, the seat stays empty" : "eligible")}", "CasterFlow");
+                }
 
                 int slotsAvailable = seatHead != null ? 1 : MaxCasters - currentCasters.Count;
                 // FIX A: Iterate ALL ranked candidates (not .Take(slotsAvailable)) so that
@@ -1761,6 +1776,11 @@ namespace VerifiedXCore.Services
         {
             if (added == null || string.IsNullOrEmpty(added.Address))
                 return "no added caster";
+            // From the seats' roles height a caster must be a seat: a record that seats anyone else is not signed.
+            if (currentHeight + 1 >= Globals.SeatRolesHeight && !ValidatorSeats.IsSeatAt(added.Address, currentHeight + 1))
+                return "candidate is not a validator seat";
+            if (ValidatorBond.DepartedAmong(new[] { added.Address }, currentHeight + 1).Count > 0)
+                return "candidate is slashed or has exited";
             if (!Globals.NetworkValidators.TryGetValue(added.Address, out var validator) || validator == null)
                 return "candidate not in NetworkValidators";
             string? keyAddress = null;
@@ -1803,6 +1823,19 @@ namespace VerifiedXCore.Services
                 if (!Globals.NetworkValidators.TryGetValue(proposal.CandidateAddress, out var validator))
                 {
                     response.Reason = "Candidate not in NetworkValidators";
+                    return response;
+                }
+
+                // Seat gate: from the seats' roles height a caster must be a seat in force at the next block.
+                var seatHeight = (Globals.LastBlock?.Height ?? 0) + 1;
+                if (seatHeight >= Globals.SeatRolesHeight && !ValidatorSeats.IsSeatAt(proposal.CandidateAddress, seatHeight))
+                {
+                    response.Reason = "Candidate is not a validator seat";
+                    return response;
+                }
+                if (ValidatorBond.DepartedAmong(new[] { proposal.CandidateAddress }, seatHeight).Count > 0)
+                {
+                    response.Reason = "Candidate is slashed or has exited";
                     return response;
                 }
 

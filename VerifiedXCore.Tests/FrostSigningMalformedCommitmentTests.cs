@@ -143,6 +143,34 @@ namespace VerifiedXCore.Tests
             finally { Globals.FrostFFIAvailable = prior; }
         }
 
+        /// <summary>
+        /// A commitment is sent on as a text inside the commitment set, where some characters take more room than in the
+        /// commitment itself. One that fits an entry as its holder sent it and no longer fits once written into the set
+        /// is no commitment: sent on, the set was longer than the other signers take, and they were named for giving no
+        /// share.
+        /// </summary>
+        [Fact]
+        public void ACommitmentThatGrowsPastAnEntrysLengthInTheSet_IsNotACommitment()
+        {
+            var max = SigningSession.MaxCommitmentChars;
+            var plain = Commitment();
+            // The same commitment with line breaks between its members: each is one character here and two in the set.
+            string Padded(int breaks) => plain.Insert(1, new string('\n', breaks));
+
+            var fits = Padded((max - JsonConvert.ToString(plain).Length) / 2);
+            Assert.True(JsonConvert.ToString(fits).Length <= max);
+            Assert.True(FrostMPCService.IsSigningCommitment(fits));
+
+            var grows = Padded(max - plain.Length);
+            Assert.Equal(max, grows.Length);
+            Assert.True(JsonConvert.ToString(grows).Length > max);
+            Assert.False(FrostMPCService.IsSigningCommitment(grows));
+
+            // Whatever a holder sends, a set of commitments that are each taken is no longer than a signer takes.
+            var set = Enumerable.Range(0, 3).ToDictionary(i => "xHolderAddress" + i, _ => fits);
+            Assert.True(JsonConvert.SerializeObject(set).Length <= 3L * (max + 128) + 1024);
+        }
+
         [Theory]
         [InlineData("", false)]
         [InlineData("nonce-xA", false)]

@@ -1,0 +1,503 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Data;
+using VerifiedXCore.EllipticCurve;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The royalty and evolving rules on a rewrite read the stored body's features once and keep them by the body's
+    /// digest: a rewrite refused again and again (the owner's own, with no fee) runs the stored body once, not once per
+    /// attempt. Only a read that finished is kept, only for timeless code, and while a transaction is judged under the read
+    /// budget only a read made within a budget is taken. From Globals.RewriteRuleTypesHeight the two rules judge only the
+    /// transaction types the function dispatch checks. The tests drive VerifyTX, except where they look at what one rule
+    /// reads or at the read scope's state, which call the rule itself; the stored body's runs are counted as it is
+    /// decompiled.
+    /// </summary>
+    [Collection("DbContextSequential")]
+    public class RewriteStoredReadOnceTests : IDisposable
+    {
+        private const long Gate = 8_000_000;
+        private const string RoyaltyRefusal = "A contract's Royalty feature cannot be changed after creation";
+        private const string BudgetRefusal = "Contract code costs more to read than a contract may: ";
+        private readonly string _tempRoot;
+        private readonly string? _priorCustomPath = Globals.CustomPath;
+        private readonly Block _priorLastBlock = Globals.LastBlock;
+        private readonly long _priorRoyaltyRules = Globals.RoyaltyRewriteRulesHeight;
+        private readonly long _priorEvolveRules = Globals.EvolveRulesHeight;
+        private readonly long _priorBudget = Globals.StoredReadBudgetHeight;
+        private readonly long _priorReadLimits = Globals.ContractReadLimitsHeight;
+        private readonly long _priorRunLimits = Globals.ContractRunLimitsHeight;
+        private readonly long _priorTypes = Globals.RewriteRuleTypesHeight;
+        private readonly Action<string>? _priorDecompileHook = SmartContractMain.DecompileForTests;
+        private readonly int _priorMaxKept = LedgerIntegrityRules.MaxStoredFeatureReads;
+        private readonly (PrivateKey Key, string Pub, string Address) _minter = NewKey();
+        private readonly (PrivateKey Key, string Pub, string Address) _owner = NewKey();
+        private readonly (PrivateKey Key, string Pub, string Address) _stranger = NewKey();
+        private readonly Dictionary<string, int> _decompiles = new(StringComparer.Ordinal);
+
+        public RewriteStoredReadOnceTests()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), $"rewrite_read_once_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(_tempRoot);
+            Globals.CustomPath = _tempRoot;
+            DbContext.Initialize();
+            Globals.RoyaltyRewriteRulesHeight = 1000;
+            Globals.EvolveRulesHeight = 1000;
+            Globals.ContractReadLimitsHeight = Gate - 1_000;
+            Globals.ContractRunLimitsHeight = Gate - 1_000;
+            Globals.StoredReadBudgetHeight = Gate;
+            Globals.RewriteRuleTypesHeight = Gate;
+            Globals.LastBlock = new Block { Height = Gate - 2 };
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            SmartContractMain.DecompileForTests = text => { lock (_decompiles) _decompiles[text] = _decompiles.GetValueOrDefault(text) + 1; };
+            foreach (var account in new[] { _minter, _owner, _stranger })
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = account.Address, Balance = 1000M, Nonce = 0 });
+        }
+
+        public void Dispose()
+        {
+            SmartContractMain.DecompileForTests = _priorDecompileHook;
+            LedgerIntegrityRules.MaxStoredFeatureReads = _priorMaxKept;
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            Globals.RoyaltyRewriteRulesHeight = _priorRoyaltyRules;
+            Globals.EvolveRulesHeight = _priorEvolveRules;
+            Globals.StoredReadBudgetHeight = _priorBudget;
+            Globals.ContractReadLimitsHeight = _priorReadLimits;
+            Globals.ContractRunLimitsHeight = _priorRunLimits;
+            Globals.RewriteRuleTypesHeight = _priorTypes;
+            Globals.LastBlock = _priorLastBlock;
+            try { DbContext.CloseDB(); } catch { }
+            Globals.CustomPath = _priorCustomPath;
+            try { Directory.Delete(_tempRoot, recursive: true); } catch { }
+        }
+
+        private static (PrivateKey Key, string Pub, string Address) NewKey()
+        {
+            var key = new PrivateKey("secp256k1");
+            var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+            return (key, pub, AccountData.GetHumanAddress(pub));
+        }
+
+        private static string NewUid() => Guid.NewGuid().ToString("N") + ":" + TimeUtil.GetTime();
+        private static void TipBelowGate() => Globals.LastBlock = new Block { Height = Gate - 2 };
+        private static void TipAtGate() => Globals.LastBlock = new Block { Height = Gate - 1 };
+        private int Reads(string body) { lock (_decompiles) return _decompiles.GetValueOrDefault(body); }
+
+        private SmartContractFeatures Royalty(decimal amount = 0.05M) => new SmartContractFeatures
+        {
+            FeatureName = FeatureName.Royalty,
+            FeatureFeatures = JObject.FromObject(new RoyaltyFeature { RoyaltyType = RoyaltyType.Percent, RoyaltyAmount = amount, RoyaltyPayToAddress = _minter.Address }),
+        };
+
+        /// <summary>A body with a royalty to the minter and the Evolving feature.</summary>
+        private string Evolving(string uid, string description, decimal royalty = 0.05M) => VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures>
+        {
+            Royalty(royalty),
+            new SmartContractFeatures
+            {
+                FeatureName = FeatureName.Evolving,
+                FeatureFeatures = JArray.FromObject(new[]
+                {
+                    new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first" },
+                    new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second" },
+                }),
+            },
+        }, description: description);
+
+        /// <summary>A timeless royalty contract whose feature list doubles itself eight times: 256 entries, more runs than a read's budget allows.</summary>
+        private string Grown(string uid)
+        {
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, name: "Grown")).Replace("\r\n", "\n");
+            var at = source.IndexOf("let Features = ", StringComparison.Ordinal);
+            Assert.True(at >= 0);
+            var end = source.IndexOf('\n', at);
+            var features = "var Features = \"1\"\n" + string.Concat(Enumerable.Repeat("Features = Features + \":\" + Features\n", 8));
+            return NEW29_ContractCodeTests.Body(source.Substring(0, at) + features + source.Substring(end + 1));
+        }
+
+        private string Stored(string uid, string body)
+        {
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = body, MinterAddress = _minter.Address, OwnerAddress = _owner.Address, IsLocked = false, Nonce = 0,
+            });
+            return body;
+        }
+
+        private static Transaction Call(string function, string uid, string? body, (PrivateKey Key, string Pub, string Address) sender, string to,
+            TransactionType type = TransactionType.NFT_TX, decimal amount = 0M)
+        {
+            var call = body == null
+                ? JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, MD5List = "NA", ToAddress = to } })
+                : JsonConvert.SerializeObject(new[] { new { Function = function, ContractUID = uid, Data = body, MD5List = "NA", ToAddress = to } });
+            var tx = new Transaction
+            {
+                FromAddress = sender.Address, ToAddress = to, Amount = amount, Fee = 0.00000100M, Nonce = 0,
+                Timestamp = TimeUtil.GetTime(), TransactionType = type, Data = call,
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
+            return tx;
+        }
+
+        private static Task<(bool, string)> Admit(Transaction tx) => TransactionValidatorService.VerifyTX(tx);
+        private static Task<(bool, string)> InBlock(Transaction tx, long height) =>
+            TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: height, blockTimestamp: TimeUtil.GetTime());
+
+        // ── One stored read for a rewrite refused again and again ───────────────────────────────────────────────
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheOwnersRefusedEmptyUpdate_ReadsTheStoredBodyOnce_NotOncePerAttempt(bool underTheBudget)
+        {
+            var uid = NewUid();
+            var stored = Stored(uid, Evolving(uid, "first"));
+            Assert.Equal("it calls string()", LedgerIntegrityRules.NotTimelessBecause(stored)); // a conversion: its features are kept all the same
+            if (underTheBudget) TipAtGate(); else TipBelowGate();
+
+            var (ok, why) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
+            Assert.False(ok);
+            Assert.StartsWith(RoyaltyRefusal, why);
+            var first = Reads(stored);
+            Assert.True(first > 0);
+
+            for (var attempt = 0; attempt < 4; attempt++)
+            {
+                var (okAgain, whyAgain) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
+                Assert.False(okAgain, $"attempt {attempt}");
+                Assert.Equal(why, whyAgain);
+            }
+            Assert.Equal(first, Reads(stored));
+
+            // In a block at the next height (the same height handed to the code) the answer kept at admission is the one used.
+            var (okBlock, whyBlock) = await InBlock(Call("Update()", uid, "", _owner, _owner.Address), Globals.LastBlock.Height + 1);
+            Assert.False(okBlock);
+            Assert.Equal(why, whyBlock);
+            Assert.Equal(first, Reads(stored));
+        }
+
+        [Fact]
+        public async Task ARepeatedEvolve_ReadsTheStoredBodyNoMore_ForEitherItsRoyaltyOrItsEvolvingFeature()
+        {
+            var uid = NewUid();
+            var stored = Stored(uid, Evolving(uid, "first"));
+            TipAtGate();
+
+            var (ok, why) = await Admit(Call("Evolve()", uid, Evolving(uid, "second"), _minter, _owner.Address));
+            Assert.True(ok, why);
+            var first = Reads(stored);
+            var (okAgain, whyAgain) = await Admit(Call("Evolve()", uid, Evolving(uid, "third"), _minter, _owner.Address));
+            Assert.True(okAgain, whyAgain);
+            Assert.Equal(first, Reads(stored));
+        }
+
+        // ── What is never kept ──────────────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A read the budget stops answers "no royalty" to the rule that caught it, and the stop refuses the transaction.
+        /// That answer is never kept: each judgment reads the body again. The answer of a read made without a budget is
+        /// kept for reads without one, but does not stand in for a read under the budget.
+        /// </summary>
+        [Fact]
+        public async Task AStoppedRead_IsNeverKept_AndAnAnswerReadWithoutABudgetIsNotTakenUnderIt()
+        {
+            var uid = NewUid();
+            var stored = Stored(uid, Grown(uid));
+            Assert.True(LedgerIntegrityRules.ContractCodeIsTimeless(stored));
+            var update = Call("Update()", uid, "", _owner, _owner.Address);
+
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                using var scope = Trillium.ContractReadScope.Begin(Gate);
+                LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate);
+                Assert.StartsWith("Reading the code ", scope.Stopped);
+                Assert.Equal(attempt, Reads(stored));
+            }
+
+            // Without a budget the read finishes, and is kept for reads without one ...
+            Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate - 1));
+            Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate - 1));
+            Assert.Equal(3, Reads(stored));
+
+            // ... but under the budget the body is read again, and stopped again.
+            using (var scope = Trillium.ContractReadScope.Begin(Gate))
+            {
+                LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, Gate);
+                Assert.StartsWith("Reading the code ", scope.Stopped);
+                Assert.Equal(4, Reads(stored));
+            }
+
+            // Through VerifyTX: refused by the budget on every attempt, at admission and in a block.
+            TipAtGate();
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var (ok, why) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
+                Assert.False(ok, $"attempt {attempt}");
+                Assert.StartsWith(BudgetRefusal, why);
+                var (okBlock, whyBlock) = await InBlock(Call("Update()", uid, "", _owner, _owner.Address), Gate);
+                Assert.False(okBlock, $"attempt {attempt} in a block");
+                Assert.StartsWith(BudgetRefusal, whyBlock);
+            }
+        }
+
+        /// <summary>Code that reads the clock may answer differently later, so its features are read every time, as before.</summary>
+        [Fact]
+        public async Task AStoredBodyThatIsNotTimeless_IsReadEachTime()
+        {
+            var uid = NewUid();
+            var source = NEW29_ContractCodeTests.Source(Evolving(uid, "first")).Replace("\r\n", "\n");
+            var stored = Stored(uid, NEW29_ContractCodeTests.Body(source + "\nfunction Clock() : bool {\n return dateProc(\"1\")\n}\n"));
+            Assert.False(LedgerIntegrityRules.ContractCodeIsTimeless(stored));
+            TipAtGate();
+
+            var (ok, why) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
+            Assert.False(ok);
+            Assert.StartsWith(RoyaltyRefusal, why);
+            var first = Reads(stored);
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                var (okAgain, whyAgain) = await Admit(Call("Update()", uid, "", _owner, _owner.Address));
+                Assert.False(okAgain);
+                Assert.Equal(why, whyAgain);
+                Assert.Equal(first + attempt, Reads(stored));
+            }
+        }
+
+        // ── Honest rewrites ─────────────────────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public async Task HonestRewritesStillPass_AndAChangedRoyaltyIsStillRefused_WithTheStoredReadKept()
+        {
+            var uid = NewUid();
+            var stored = Stored(uid, Evolving(uid, "first"));
+            TipAtGate();
+
+            var (okUpdate, whyUpdate) = await Admit(Call("Update()", uid, Evolving(uid, "updated"), _owner, _owner.Address));
+            Assert.True(okUpdate, whyUpdate);
+            // (A transfer carries the stored body itself, which the carried-body rules read as the transfer's own.)
+            var (okTransfer, whyTransfer) = await Admit(Call("Transfer()", uid, stored, _owner, _stranger.Address));
+            Assert.True(okTransfer, whyTransfer);
+            var first = Reads(stored);
+            var (okEvolve, whyEvolve) = await InBlock(Call("Evolve()", uid, Evolving(uid, "second"), _minter, _owner.Address), Gate);
+            Assert.True(okEvolve, whyEvolve);
+
+            var (okRaised, whyRaised) = await Admit(Call("Update()", uid, Evolving(uid, "raised", royalty: 0.5M), _owner, _owner.Address));
+            Assert.False(okRaised);
+            Assert.Equal($"{RoyaltyRefusal} (stored: 0.05 to {_minter.Address}; carried: 0.5 to {_minter.Address}).", whyRaised);
+            var (okFlat, whyFlat) = await Admit(Call("Evolve()", uid, VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, description: "flat"), _minter, _owner.Address));
+            Assert.False(okFlat);
+            Assert.Equal("An evolution carries the contract's whole body, Evolving feature included.", whyFlat);
+            Assert.Equal(first, Reads(stored));
+        }
+
+        [Fact]
+        public async Task AnEvolveOfAContractWithoutTheEvolvingFeature_IsStillRefused_WhenItsFeaturesAreKept()
+        {
+            var uid = NewUid();
+            var stored = Stored(uid, VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures> { Royalty() }, description: "plain"));
+            TipAtGate();
+            var (ok, why) = await Admit(Call("Evolve()", uid, Evolving(uid, "second"), _minter, _owner.Address));
+            Assert.False(ok);
+            Assert.Equal("Only a contract with the Evolving feature can be evolved or devolved.", why);
+            var first = Reads(stored);
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var (okAgain, whyAgain) = await Admit(Call("Evolve()", uid, Evolving(uid, "second"), _minter, _owner.Address));
+                Assert.False(okAgain);
+                Assert.Equal(why, whyAgain);
+            }
+            Assert.Equal(first, Reads(stored));
+        }
+
+        // ── The transaction types the rules judge ───────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Below the gate the royalty rule judged a rewrite named in any transaction type, reading the named contract's
+        /// stored body for it; from the gate it and the evolving rule judge only the types the function dispatch checks.
+        /// </summary>
+        [Fact]
+        public void TheRewriteRules_JudgeOnlyTheDispatchsTypes_FromTheGate()
+        {
+            var uid = NewUid();
+            var stored = Stored(uid, Evolving(uid, "first"));
+            var payment = Call("Transfer()", uid, null, _stranger, _stranger.Address, TransactionType.TX, amount: 0.5M);
+            var vaultEvolve = Call("Evolve()", uid, "", _minter, _owner.Address, TransactionType.VBTC_V2_CONTRACT_CREATE);
+
+            Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(payment, Gate - 1));
+            Assert.Equal("An evolution carries the contract's whole body, Evolving feature included.", LedgerIntegrityRules.EvolutionNeedsAnEvolvingContract(vaultEvolve, Gate - 1));
+            Assert.Equal(1, Reads(stored));
+
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            foreach (var height in new[] { Gate, Gate + 10 })
+            {
+                Assert.Null(LedgerIntegrityRules.RoyaltyUnchangedByRewrite(payment, height));
+                Assert.Null(LedgerIntegrityRules.RoyaltyUnchangedByRewrite(vaultEvolve, height));
+                Assert.Null(LedgerIntegrityRules.EvolutionNeedsAnEvolvingContract(vaultEvolve, height));
+            }
+            Assert.Equal(1, Reads(stored)); // not read for them
+
+            // A dispatched type is judged on both sides of the gate.
+            var update = Call("Update()", uid, "", _owner, _owner.Address);
+            var evolve = Call("Evolve()", uid, "", _minter, _owner.Address);
+            foreach (var height in new[] { Gate - 1, Gate })
+            {
+                Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(update, height));
+                Assert.Equal("An evolution carries the contract's whole body, Evolving feature included.", LedgerIntegrityRules.EvolutionNeedsAnEvolvingContract(evolve, height));
+            }
+        }
+
+        /// <summary>A plain payment whose Data names a rewrite is applied as a payment and nothing else: from the gate the royalty rule no longer refuses it.</summary>
+        [Fact]
+        public async Task APlainPaymentNamingARewrite_IsNoLongerRefusedByTheRoyaltyRule_FromTheGate()
+        {
+            var uid = NewUid();
+            Stored(uid, Evolving(uid, "first"));
+            var payment = Call("Transfer()", uid, null, _stranger, _stranger.Address, TransactionType.TX, amount: 0.5M);
+
+            TipBelowGate();
+            var (okBelow, whyBelow) = await Admit(payment);
+            Assert.False(okBelow);
+            Assert.StartsWith(RoyaltyRefusal, whyBelow);
+            var (okBlockBelow, whyBlockBelow) = await InBlock(payment, Gate - 1);
+            Assert.False(okBlockBelow);
+            Assert.StartsWith(RoyaltyRefusal, whyBlockBelow);
+
+            TipAtGate();
+            var (ok, why) = await Admit(payment);
+            Assert.True(ok, why);
+            var (okBlock, whyBlock) = await InBlock(payment, Gate);
+            Assert.True(okBlock, whyBlock);
+        }
+
+        /// <summary>A vault creation carrying a rewrite instead of a Mint() is refused, and from the gate by its own rules, not by the rewrite rules.</summary>
+        [Theory]
+        [InlineData("Update()")]
+        [InlineData("Evolve()")]
+        public async Task AVaultCreationNamingARewrite_IsStillRefused_FromTheGate(string function)
+        {
+            var uid = NewUid();
+            Stored(uid, Evolving(uid, "first"));
+            var creation = Call(function, uid, "", _minter, _owner.Address, TransactionType.VBTC_V2_CONTRACT_CREATE);
+
+            TipBelowGate();
+            var (okBelow, whyBelow) = await Admit(creation);
+            Assert.False(okBelow);
+            Assert.StartsWith(RoyaltyRefusal, whyBelow);
+
+            TipAtGate();
+            // The creation rules judge the body it carries (here none), and the creation branch takes Mint() only.
+            const string refusal = "A vBTC V2 vault's contract code must read the same on every node at every time: it is empty.";
+            var (ok, why) = await Admit(creation);
+            Assert.False(ok);
+            Assert.Equal(refusal, why);
+            var (okBlock, whyBlock) = await InBlock(creation, Gate);
+            Assert.False(okBlock);
+            Assert.Equal(refusal, whyBlock);
+        }
+
+        // ── What a kept answer is taken for ─────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A block below Globals.ContractRunLimitsHeight reads with no limit on each run. Its answer is not taken by a read
+        /// with the limits (admission, a later block), which reads the body itself, and keeps that answer.
+        /// </summary>
+        [Fact]
+        public async Task AnAnswerReadWithoutRunLimits_IsNotTakenByAReadWithThem()
+        {
+            var uid = NewUid();
+            var stored = Stored(uid, Evolving(uid, "first"));
+            var update = Call("Update()", uid, "", _owner, _owner.Address);
+
+            var (okOld, whyOld) = await InBlock(update, Globals.ContractRunLimitsHeight - 1);
+            Assert.False(okOld);
+            Assert.StartsWith(RoyaltyRefusal, whyOld);
+            var unlimited = Reads(stored);
+
+            TipBelowGate();
+            var (ok, why) = await Admit(update);
+            Assert.False(ok);
+            Assert.Equal(whyOld, why);
+            var limited = Reads(stored);
+            Assert.True(limited > unlimited, "admission reads the body again, with the run limits");
+
+            var (okAgain, _) = await Admit(update);
+            Assert.False(okAgain);
+            var (okOldAgain, _) = await InBlock(update, Globals.ContractRunLimitsHeight - 1); // a stricter read's answer serves it
+            Assert.False(okOldAgain);
+            Assert.Equal(limited, Reads(stored));
+        }
+
+        /// <summary>
+        /// A contract that evolves at block heights is handed the chain height while it is read. Its answer is taken only
+        /// at the height it was handed: once the tip moves the body is read again.
+        /// </summary>
+        [Fact]
+        public async Task AnAnswerReadAtOneHeight_IsReadAgainOnceTheTipMoves()
+        {
+            var uid = NewUid();
+            var stored = Stored(uid, VbtcTestContracts.BuildContractData(uid, _minter.Address, new List<SmartContractFeatures>
+            {
+                Royalty(),
+                new SmartContractFeatures
+                {
+                    FeatureName = FeatureName.Evolving,
+                    FeatureFeatures = JArray.FromObject(new[]
+                    {
+                        new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first", IsDynamic = true, EvolveBlockHeight = 10 },
+                        new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second", IsDynamic = true, EvolveBlockHeight = 20 },
+                    }),
+                },
+            }, description: "dynamic"));
+            Assert.DoesNotContain(LedgerIntegrityRules.ClockBuiltin, NEW29_ContractCodeTests.Source(stored));
+            var update = Call("Update()", uid, "", _owner, _owner.Address);
+
+            TipBelowGate();
+            var mark = ContractClock.HeightMark;
+            var (ok, why) = await Admit(update);
+            Assert.False(ok);
+            Assert.StartsWith(RoyaltyRefusal, why);
+            Assert.NotNull(ContractClock.HeightHandedSince(mark)); // it was handed the height
+            var first = Reads(stored);
+            await Admit(update);
+            Assert.Equal(first, Reads(stored));
+
+            Globals.LastBlock = new Block { Height = Gate - 3 };
+            var (okMoved, whyMoved) = await Admit(update);
+            Assert.False(okMoved);
+            Assert.Equal(why, whyMoved);
+            Assert.True(Reads(stored) > first, "read again at the new height");
+        }
+
+        [Fact]
+        public void TheKeptAnswersAreBounded()
+        {
+            LedgerIntegrityRules.MaxStoredFeatureReads = 2;
+            var calls = Enumerable.Range(0, 3).Select(_ =>
+            {
+                var uid = NewUid();
+                return (Body: Stored(uid, Evolving(uid, "first")), Update: Call("Update()", uid, "", _owner, _owner.Address));
+            }).ToList();
+            foreach (var call in calls)
+                Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(call.Update, Gate - 1));
+            // The third answer started the record again: the first is read again, the third is still kept.
+            Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(calls[0].Update, Gate - 1));
+            Assert.StartsWith(RoyaltyRefusal, LedgerIntegrityRules.RoyaltyUnchangedByRewrite(calls[2].Update, Gate - 1));
+            Assert.Equal(2, Reads(calls[0].Body));
+            Assert.Equal(1, Reads(calls[2].Body));
+        }
+    }
+}

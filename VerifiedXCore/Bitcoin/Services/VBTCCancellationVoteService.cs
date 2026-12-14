@@ -199,6 +199,17 @@ namespace VerifiedXCore.Bitcoin.Services
             if (durable == null && pin == null && !trackerSigned && !rowHolds)
                 return new SigningEvidence { HasEvidence = false };
 
+            // A pin naming another transaction than the durable record: each is judged on its own coins, with only itself
+            // set aside as their spender (the other may be what spent them), and the withdrawal reads as unpaid only once
+            // both can never confirm.
+            if (durable != null && pin != null && VBTCCancellationVoting.IsBtcTxId(durable.BtcTxId) && VBTCCancellationVoting.IsBtcTxId(pin.BtcTxId)
+                && !string.Equals(durable.BtcTxId, pin.BtcTxId, StringComparison.OrdinalIgnoreCase))
+            {
+                var ofRecord = await JudgeSignedTransactionAsync(scUID, durable.BtcTxId.ToLowerInvariant(), durable.Outpoints.Distinct().ToList());
+                if (!ofRecord.ProvenDead) return ofRecord;
+                return await JudgeSignedTransactionAsync(scUID, pin.BtcTxId.ToLowerInvariant(), pin.Outpoints.Distinct().ToList());
+            }
+
             var txId = new[] { durable?.BtcTxId, pin?.BtcTxId, localRow?.LastSignedBtcTxId }
                 .FirstOrDefault(VBTCCancellationVoting.IsBtcTxId)?.ToLowerInvariant();
             var outpoints = (durable?.Outpoints ?? new List<string>()).Concat(pin?.Outpoints ?? new List<string>()).Distinct().ToList();
@@ -211,12 +222,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (txId == null || outpoints.Count == 0)
                 return new SigningEvidence { HasEvidence = true, BtcTxId = txId };
 
-            // Confirmed or in a mempool: it pays (or paid). Unknown to every server: dead only when one of its
-            // inputs was spent by a CONFIRMED transaction (the same rule the signing guard uses).
-            var lookup = await BitcoinTransactionService.GetTransactionConfirmationsResilient(txId);
-            if (lookup.Confirmations.HasValue)
-                return new SigningEvidence { HasEvidence = true, BtcTxId = txId };
-
+            // Dead only when one of its inputs was spent by another transaction proven confirmed against the attested,
+            // buried Bitcoin headers (the same rule the signing guard uses). What an Electrum server says of the
+            // transaction itself is not asked: one server's answer would decide. Confirmed or in a mempool, it
+            // leaves no other confirmed spender of its inputs, so it still reads as able to pay.
             var depositAddress = VBTCChainView.GetVault(scUID)?.Feature.DepositAddress;
             if (string.IsNullOrEmpty(depositAddress))
                 return new SigningEvidence { HasEvidence = true, BtcTxId = txId, Inconclusive = true };
@@ -267,6 +276,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (account == null)
                     return (false, $"Validator account not found in this wallet: {address}");
 
+                // One transaction of this address waits at a time once nonces are enforced (AccountStateTrei.NonceForOwnTransaction):
+                // the vote is cast at a later pass.
+                var (ownNonce, waits) = AccountStateTrei.NonceForOwnTransaction(address);
+                if (waits != null)
+                    return (false, waits);
+
                 var voteTx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(),
@@ -274,7 +289,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     ToAddress = address,
                     Amount = 0.0M,
                     Fee = 0.0M,
-                    Nonce = AccountStateTrei.GetNextNonce(address),
+                    Nonce = ownNonce,
                     TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
                     Data = BuildVoteData(cancellation, approve, signedBtcTxId, reason)
                 };
@@ -290,10 +305,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!valid)
                     return (false, $"Vote refused: {verifyReason}");
 
-                await TransactionData.AddTxToWallet(voteTx, true);
-                await AccountData.UpdateLocalBalance(address, voteTx.Fee + voteTx.Amount);
-                await TransactionData.AddToPool(voteTx);
-                await P2PClient.SendTXMempool(voteTx);
+                if (await TransactionData.SubmitOwnTransaction(voteTx, address, voteTx.Fee + voteTx.Amount) is { } notSent)
+                    return (false, notSent);
 
                 LogUtility.Log($"[VBTC V2] Cancellation vote broadcast: {(approve ? "APPROVE" : "REJECT")} {cancellation.CancellationUID} (withdrawal {cancellation.WithdrawalRequestHash} on {cancellation.SmartContractUID}) - {reason}. Tx: {voteTx.Hash}",
                     "VBTCCancellationVoteService.CastVote()");

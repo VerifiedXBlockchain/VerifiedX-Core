@@ -72,7 +72,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (view == null) return Fail("Could not read the Base contract");
             var v3 = action == Upgrade;
             if (v3 && view.MessageVersion != 3) return Fail($"UPGRADE is the V3 contract's message; this contract reads version {view.MessageVersion}");
-            if (!v3 && view.MessageVersion != VbtcbTypedData.MessageVersion) return Fail($"{action} needs a version 4 contract; this one reads version {view.MessageVersion}");
+            // V4/V5 before Globals.BaseBridgeV6Height, V6 from it (TM-B2): the same actions under that version's domain.
+            var expected = VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1);
+            if (!v3 && view.MessageVersion != expected) return Fail($"{action} needs a version {expected} contract; this one reads version {view.MessageVersion}");
 
             long chainId = BaseBridgeService.BaseChainId;
             var contract = BaseBridgeService.ContractAddress;
@@ -90,12 +92,12 @@ namespace VerifiedXCore.Bitcoin.Services
                     codeHash = Hex(VbtcbTypedData.Keccak(code));
                     digest = v3
                         ? V3UpgradeHash(req.Implementation.Trim(), view.AdminNonce, chainId, contract)
-                        : VbtcbTypedData.ProposeUpgradeDigest(req.Implementation.Trim(), view.AdminNonce, chainId, contract);
+                        : VbtcbTypedData.ProposeUpgradeDigest(req.Implementation.Trim(), view.AdminNonce, chainId, contract, view.MessageVersion);
                     break;
                 case ProposeUpgradeDelay:
                     if (req.DelaySeconds is not long delay || delay < MinUpgradeDelay || delay > MaxUpgradeDelay)
                         return Fail($"DelaySeconds must be from {MinUpgradeDelay} to {MaxUpgradeDelay}");
-                    digest = VbtcbTypedData.ProposeUpgradeDelayDigest(delay, view.AdminNonce, chainId, contract);
+                    digest = VbtcbTypedData.ProposeUpgradeDelayDigest(delay, view.AdminNonce, chainId, contract, view.MessageVersion);
                     break;
                 case ProposeRemoval:
                     var targets = (req.Validators ?? Array.Empty<string>()).Select(t => t?.Trim() ?? "").ToArray();
@@ -110,17 +112,33 @@ namespace VerifiedXCore.Bitcoin.Services
                     // The way out for validators and casters that went dark: not for one that still runs as a vBTC
                     // validator, or that still sits in the caster committee. Judged by the rule the members' veto of a
                     // pending removal is judged by, at this node's tip, so what is signed here is not what it cancels.
-                    // A validator the operator names as not signing on Base is not held back by being seen on VFX: that
-                    // is the very case, and only the operator can say it (this route answers the node's own operator only).
+                    // On V6 that rule is the list the seats rule keeps (BaseSignerSetPolicy.KeptForRemovalV6At), before it
+                    // whether the validator was seen on VFX (BaseSignerSetPolicy.LiveForRemovalAt).
+                    // A validator the operator names as not signing on Base is not held back by either: that is the very
+                    // case, and only the operator can say it (this route answers the node's own operator only).
                     var notSigning = (req.NotSigningOnBase ?? Array.Empty<string>()).Select(t => t?.Trim() ?? "").ToArray();
                     if (notSigning.Any(t => !targets.Contains(t, StringComparer.OrdinalIgnoreCase)))
                         return Fail("NotSigningOnBase names only validators the proposal removes");
-                    var stillLive = BaseSignerSetPolicy.LiveForRemovalAt(Globals.LastBlock?.Height ?? -1);
-                    if (stillLive.LiveValidator(targets.Where(t => !notSigning.Contains(t, StringComparer.OrdinalIgnoreCase))) is { } live)
+                    var signingTip = Globals.LastBlock?.Height ?? -1;
+                    var unnamed = targets.Where(t => !notSigning.Contains(t, StringComparer.OrdinalIgnoreCase)).ToArray();
+                    var stillLive = BaseSignerSetPolicy.LiveForRemovalAt(signingTip);
+                    if (view.MessageVersion == VbtcbTypedData.MessageVersionV6)
+                    {
+                        var kept = BaseSignerSetPolicy.KeptForRemovalV6At(signingTip);
+                        if (unnamed.FirstOrDefault(t => kept.Contains(t.ToLowerInvariant())) is { } seat)
+                            return Fail($"{seat} is kept on the V6 list (a seat, or a seat inside its exit hold); name it in NotSigningOnBase if it no longer signs on Base");
+                    }
+                    else if (stillLive.LiveValidator(unnamed) is { } live)
                         return Fail($"{live} is still a registered vBTC validator (seen on VFX in the last {BaseSignerSetPolicy.RemovalLiveBlocks} blocks)");
                     if (stillLive.LiveCaster(casterTargets) is { } sitting) return Fail($"{sitting} is still in the caster committee");
                     if (req.VfxBlockHeight is not long height || height < 0) return Fail("VfxBlockHeight required");
-                    digest = VbtcbTypedData.ProposeRemovalDigest(targets, casterTargets, height, view.AdminNonce, chainId, contract);
+                    // V6 has no casters: its removal names validators only, in ascending order (it refuses any other).
+                    if (view.MessageVersion == VbtcbTypedData.MessageVersionV6
+                        && !targets.Select(t => t.ToLowerInvariant()).SequenceEqual(targets.Select(t => t.ToLowerInvariant()).OrderBy(t => t, StringComparer.Ordinal).Distinct()))
+                        return Fail("A V6 removal names its validators in ascending address order, each once");
+                    digest = view.MessageVersion == VbtcbTypedData.MessageVersionV6
+                        ? VbtcbTypedData.ProposeRemovalDigestV6(targets, height, view.AdminNonce, chainId, contract)
+                        : VbtcbTypedData.ProposeRemovalDigest(targets, casterTargets, height, view.AdminNonce, chainId, contract);
                     if (notSigning.Length > 0)
                     {
                         // Recorded under the digest signed and the nonce it is good at, with the removal pending now (if
@@ -132,7 +150,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     break;
                 default:
-                    digest = VbtcbTypedData.CancelPendingDigest(view.AdminNonce, chainId, contract);
+                    digest = VbtcbTypedData.CancelPendingDigest(view.AdminNonce, chainId, contract, view.MessageVersion);
                     break;
             }
 

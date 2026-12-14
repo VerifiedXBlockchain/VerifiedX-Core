@@ -400,6 +400,10 @@ namespace VerifiedXCore.Services
         {
             if (request?.Candidate == null)
                 return null;
+            // An election or rotation is never signed here (the electorate signs it, VreeService), and every one was refused
+            // below. From the V2 height it is refused first: its text is built only from a record known to be in its grammar.
+            if (ElectionTextV2.AppliesTo(request.Candidate))
+                return null;
 
             // Wave 6: GENESIS signing — only a hardcoded seed, only while in an active bootstrap
             // agreement, and only for the exact boundary that agreement produced. This is how the
@@ -414,7 +418,7 @@ namespace VerifiedXCore.Services
 
             // BOOTSTRAP-RESET: seed-majority supersession of a stale committee — its own rule.
             if (string.Equals(candidate.ChangeType, CasterMembershipStore.BootstrapResetChangeType, StringComparison.Ordinal))
-                return HandleBootstrapResetSignRequest(request, head);
+                return HandleBootstrapResetSignRequest(request, CasterMembershipStore.HeadToExtend() ?? head);
 
             // Structural derivation checks (signature-quorum check deliberately excluded here).
             if (candidate.RecordSeq != head.RecordSeq + 1) return null;
@@ -549,7 +553,7 @@ namespace VerifiedXCore.Services
 
             var account = AccountData.GetLocalValidator();
             if (account?.GetPrivKey == null) return null;
-            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight))
+            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight, candidate.PrevRecordHash))
             {
                 CasterLogUtility.Log($"MEMBERSHIP: REFUSED bootstrap-reset double-sign at seq {candidate.RecordSeq}. Proposer={request.ProposerAddress}", "MEMBERSHIP");
                 return null;

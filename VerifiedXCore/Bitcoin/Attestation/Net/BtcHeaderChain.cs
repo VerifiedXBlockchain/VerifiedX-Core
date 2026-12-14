@@ -15,6 +15,8 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         SideBranch,
         /// <summary>The run does not connect to any header held: another chain, or beyond what this node follows.</summary>
         Unconnected,
+        /// <summary>The run holds a block a validating Bitcoin node refused (<see cref="BtcHeaderChain.Refuse"/>): not followed.</summary>
+        Refused,
         /// <summary>A header breaks Bitcoin's rules.</summary>
         Invalid,
     }
@@ -131,6 +133,31 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
         /// <summary>This node's clock, in seconds. Replaceable for tests.</summary>
         internal static Func<long> Now = () => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
+        /// <summary>Blocks a validating Bitcoin node refused, each until a time; a branch through one is not followed until then.</summary>
+        private readonly Dictionary<string, DateTime> _refused = new(StringComparer.Ordinal);
+        /// <summary>This node's clock for refusals. Replaceable for tests.</summary>
+        internal Func<DateTime> UtcNow = () => DateTime.UtcNow;
+
+        /// <summary>
+        /// Keeps the block <paramref name="hash"/> out of the best chain until <paramref name="until"/>, as a Bitcoin node keeps
+        /// out a block it found invalid: when it is on the best chain, the chain is cut back to its parent, and no branch through
+        /// it is followed again however much work it carries. A branch without it is then followed from the parent on.
+        /// </summary>
+        public void Refuse(string hash, DateTime until)
+        {
+            lock (_lock)
+            {
+                _refused[hash] = until;
+                foreach (var stale in _refused.Where(e => e.Value <= UtcNow()).Select(e => e.Key).ToList()) _refused.Remove(stale);
+                if (!_heightByHash.TryGetValue(hash, out var height) || height <= CheckpointHeight) return;
+                while (_firstHeight + _headers.Count - 1 >= height)
+                {
+                    _heightByHash.Remove(_headers[^1].Hash);
+                    _headers.RemoveAt(_headers.Count - 1);
+                }
+            }
+        }
+
         public BtcHeaderAdd Add(IReadOnlyList<BtcHeader> run, out string? reason)
         {
             reason = null;
@@ -176,6 +203,13 @@ namespace VerifiedXCore.Bitcoin.Attestation.Net
                     reason = $"header {run[start].Hash} is timed more than two hours ahead of this node's clock; not followed yet";
                     return BtcHeaderAdd.Nothing;
                 }
+
+                for (var i = start; i < notYet; i++)
+                    if (_refused.TryGetValue(run[i].Hash, out var until) && until > UtcNow())
+                    {
+                        reason = $"block {run[i].Hash} was refused by a validating Bitcoin node";
+                        return BtcHeaderAdd.Refused;
+                    }
 
                 var branch = new Dictionary<long, BtcHeader>();
                 BtcHeader? Lookup(long h) => h > forkHeight ? (branch.TryGetValue(h, out var b) ? b : null) : At(h);

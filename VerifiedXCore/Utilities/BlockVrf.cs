@@ -102,8 +102,7 @@ namespace VerifiedXCore.Utilities
             {
                 if (!Services.SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature)) return null;
                 var parts = block.ValidatorSignature.Split('.', 2);
-                var hex = HexByteUtility.ByteToHex(Base58Utility.Base58Decode(parts[1]));
-                if (hex.Length / 2 == 63) hex = "00" + hex; // as the signature check reads it
+                var hex = Services.SignatureSpelling.KeyHexAsRead(HexByteUtility.ByteToHex(Base58Utility.Base58Decode(parts[1]))); // as the signature check reads it
                 var key = EllipticCurve.PublicKey.fromString(HexByteUtility.HexToByte(hex));
                 return Convert.FromHexString("04" + HexByteUtility.ByteToHex(key.toString()));
             }

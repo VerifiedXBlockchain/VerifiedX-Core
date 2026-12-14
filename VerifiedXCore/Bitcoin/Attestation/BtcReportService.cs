@@ -81,8 +81,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var current = BtcAttestRules.EpochOf(tipHeight);
             if (epoch < 0 || (epoch != current && epoch != current - 1))
                 return (false, $"epoch {epoch} is not the current epoch ({current}) or the one before it");
-            var set = BtcAttestStore.SignerSet(epoch, db);
-            if (set == null || !set.Addresses.Contains(address, StringComparer.Ordinal))
+            var signers = SignerAddresses(epoch, tipHeight, db);
+            if (signers == null || !signers.Contains(address))
                 return (false, $"{address} is not a signer in epoch {epoch}");
             // A signer's signature already held for this report is not checked again: copies of it (hundreds in one
             // answer from another validator) cost nothing (fourth review, round 2).
@@ -107,6 +107,56 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return (true, "");
         }
 
+        /// <summary>The signers of the epochs asked about at one tip (its height and block hash), as read from one database.</summary>
+        private sealed record SignerSetsAtTip(LiteDatabase Db, long Height, string Hash, ConcurrentDictionary<long, Lazy<HashSet<string>?>> ByEpoch);
+        private static SignerSetsAtTip? _signerSets; // a reference: read atomically, replaced under the lock below
+        private static readonly object SignerSetsGate = new();
+
+        /// <summary>Tests only: how many times an epoch's signer set was read from the database.</summary>
+        internal static int SignerSetReadsForTests;
+
+        /// <summary>
+        /// The addresses of an epoch's signer set, or null when none is stored. Every signature handed to this node asks,
+        /// refused ones included, and the stored record also holds its members' endorsements, so from the node's own
+        /// database it is read once for each epoch at a tip: a set changes only as a block is applied or undone, and
+        /// either gives the node another tip. Read each time from a database that is handed in, and while the tip named
+        /// is not this node's last block.
+        /// </summary>
+        private static HashSet<string>? SignerAddresses(long epoch, long tipHeight, LiteDatabase? db)
+        {
+            var last = Globals.LastBlock;
+            var own = db == null ? BtcAttestStore.Db : null;
+            if (own == null || last == null || last.Height != tipHeight || string.IsNullOrEmpty(last.Hash))
+                return ReadSignerAddresses(epoch, db);
+            bool Current(SignerSetsAtTip? sets) => sets != null && ReferenceEquals(sets.Db, own) && sets.Height == tipHeight && string.Equals(sets.Hash, last.Hash, StringComparison.Ordinal);
+            var held = _signerSets;
+            if (!Current(held))
+                lock (SignerSetsGate)
+                {
+                    held = _signerSets;
+                    if (!Current(held))
+                        _signerSets = held = new SignerSetsAtTip(own, tipHeight, last.Hash, new ConcurrentDictionary<long, Lazy<HashSet<string>?>>());
+                }
+            // One read for callers that ask at once: the first reads, the others wait for what it read.
+            var read = held!.ByEpoch.GetOrAdd(epoch, e => new Lazy<HashSet<string>?>(() => ReadSignerAddresses(e, null)));
+            HashSet<string>? signers;
+            try { signers = read.Value; }
+            catch { held.ByEpoch.TryRemove(new KeyValuePair<long, Lazy<HashSet<string>?>>(epoch, read)); throw; }
+            // An epoch without a stored set is asked for again: its set may be stored by the block being applied.
+            if (signers == null) held.ByEpoch.TryRemove(new KeyValuePair<long, Lazy<HashSet<string>?>>(epoch, read));
+            return signers;
+        }
+
+        private static HashSet<string>? ReadSignerAddresses(long epoch, LiteDatabase? db)
+        {
+            Interlocked.Increment(ref SignerSetReadsForTests);
+            var set = BtcAttestStore.SignerSet(epoch, db);
+            return set == null ? null : new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+        }
+
+        /// <summary>Drops the signer sets kept from the node's own database: one of them has been written, or all were removed.</summary>
+        internal static void ForgetSignerSets() => _signerSets = null;
+
         /// <summary>The signatures held for a report, in address order.</summary>
         public static List<BtcReportSignature> For(string reportHash, long epoch) =>
             ByReport.TryGetValue(Key(reportHash, epoch), out var held)
@@ -119,6 +169,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Planned.Clear();
             KnownInvalid.Clear();
             JunkAnswers.Clear();
+            ForgetSignerSets();
         }
 
         /// <summary>
@@ -232,6 +283,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static bool TryTake(string source) => TryTake(source, ChecksPerSourceAMinute);
 
+        /// <summary>
+        /// The same budget for the signatures on a key holder's word of where it is (FrostHolderEndpoints), in a table
+        /// of its own: sources filling one route's table never refuse a new source on the other.
+        /// </summary>
+        private static readonly Dictionary<string, (long WindowStartMs, int Used)> UsedForHolderAddresses = new(StringComparer.Ordinal);
+
+        /// <summary>Takes one check of a holder's signature posted by <paramref name="caller"/>, from its source's budget.</summary>
+        public static bool TryTakeForHolderAddress(System.Net.IPAddress? caller) =>
+            TryTake(UsedForHolderAddresses, "source:" + (VerifiedXCore.Utilities.RemoteIp.Group(caller, v4Bits: 32) ?? "unknown"), ChecksPerSourceAMinute, MaxSources);
+
         private static bool TryTake(string source, int perMinute) => TryTake(Used, source, perMinute, MaxSources);
 
         private static bool TryTakeMember(string member) =>
@@ -262,7 +323,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static void Clear()
         {
-            lock (Used) { Used.Clear(); UsedByMembers.Clear(); }
+            lock (Used) { Used.Clear(); UsedByMembers.Clear(); UsedForHolderAddresses.Clear(); }
             _registeredIps = null;
         }
     }
@@ -294,6 +355,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? Waiting { get; set; }
         /// <summary>Set when this validator is a report signer of the epoch but its own Bitcoin view is behind the chain's.</summary>
         public string? SignerWarning { get; set; }
+        /// <summary>This validator's own Bitcoin node (BtcNodeRpc): None, Unusable or Working (Net.BtcOwnNode).</summary>
+        public string? OwnBitcoinNode { get; set; }
+        /// <summary>Set while it has no working own Bitcoin node: what that means now, and from when one is required.</summary>
+        public string? OwnBitcoinNodeWarning { get; set; }
         /// <summary>Set while the backfill sweep's position cannot be saved: a restart then may not offer a backfill still owed.</summary>
         public string? SweepPositionProblem { get; set; }
         public List<object> Offered { get; set; } = new();
@@ -317,9 +382,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static readonly ConcurrentDictionary<string, DateTime> FirstReady = new(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, DateTime> Submitted = new(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, DateTime> LastAsked = new(StringComparer.Ordinal);
+        /// <summary>
+        /// When this node first held its own signature over a report still short of its quorum, by what the report covers
+        /// (BtcReportOutage.CoverageKey): each new Bitcoin header gives the planned report another hash, so a wait kept by hash
+        /// would start again with every Bitcoin block and never end.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, DateTime> ShortSince = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// How long a report this node signed may stay short of its quorum before the node mines it as a stalled report
+        /// (BtcReportOutage): the evidence that a report was ready, from which the chain counts an attestation outage.
+        /// </summary>
+        internal static TimeSpan StalledAfter = TimeSpan.FromMinutes(10);
 
         public static BtcReportStatus Status { get; private set; } = new();
         private static DateTime _signerWarningLogged = DateTime.MinValue;
+        private static DateTime _ownNodeWarningLogged = DateTime.MinValue;
 
         /// <summary>
         /// What this validator's next heartbeat endorses (<see cref="BtcSignerAttendance"/>): its signature over the report it
@@ -422,6 +500,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Status = status;
             var tip = status.VfxTip;
 
+            // A signer is to run its own validating Bitcoin node; one without a working node is told so, here and in the error
+            // log now and then (Net.BtcOwnNode). It is not stopped until a working own node is required.
+            if (view is Net.BtcLightClient client)
+            {
+                status.OwnBitcoinNode = client.OwnNodeState.ToString();
+                status.OwnBitcoinNodeWarning = Net.BtcOwnNode.Warning(client.OwnNodeState, client.OwnNodeProblem, tip + 1);
+                if (status.OwnBitcoinNodeWarning != null && DateTime.UtcNow - _ownNodeWarningLogged > TimeSpan.FromMinutes(30))
+                {
+                    _ownNodeWarningLogged = DateTime.UtcNow;
+                    ErrorLogUtility.LogError(status.OwnBitcoinNodeWarning, "BtcReportService.StepAsync()");
+                }
+            }
+
             // From the observation height the node follows Bitcoin; there is nothing to sign until the recording
             // height, when the chain's own view of Bitcoin starts.
             var meta = BtcAttestStore.GetMeta();
@@ -443,7 +534,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (signers != null && !string.IsNullOrEmpty(Globals.ValidatorAddress) && signers.Addresses.Contains(Globals.ValidatorAddress, StringComparer.Ordinal)
                 && view.TipHeight < meta.TipHeight)
             {
-                status.SignerWarning = $"this validator is a Bitcoin report signer of epoch {signers.Epoch}, but its Bitcoin view (block {view.TipHeight}) is behind the chain's ({meta.TipHeight}): it signs no report until its Bitcoin connection catches up";
+                status.SignerWarning = $"this validator is a Bitcoin report signer of epoch {signers.Epoch}, but its Bitcoin view (block {view.TipHeight}, as far as a validating Bitcoin node confirms it) is behind the chain's ({meta.TipHeight}): it signs no report until its Bitcoin connection, or a validating Bitcoin node, catches up";
                 if (DateTime.UtcNow - _signerWarningLogged > TimeSpan.FromMinutes(30))
                 {
                     _signerWarningLogged = DateTime.UtcNow;
@@ -468,9 +559,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             status.Waiting = plan.Waiting;
             status.SweepPositionProblem = Planner.PositionProblem;
 
-            foreach (var planned in plan.Reports)
+            // From BtcReportOutage's height: a recorded stalled report this node's own view confirms in full is signed too, as
+            // a report of its own plan is, so a true report other signers chose (fewer events in a part, say) is mined.
+            var reports = plan.Reports.Select(p => (p.Kind, p.Report)).ToList();
+            reports.AddRange(CoSignable(view, plan, meta, tip).Select(r => ("stalled", r)));
+
+            foreach (var (kind, report) in reports)
             {
-                var report = planned.Report;
+                var planned = new { Kind = kind };
                 var hash = report.Hash();
                 BtcReportSignatures.NotePlanned(hash);
                 var mine = SignAsThisValidator(report, hash, tip);
@@ -492,6 +588,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var missing = set == null ? new List<string>() : set.Addresses.Except(held.Select(h => h.ValidatorAddress), StringComparer.Ordinal).ToList();
                 status.Offered.Add(new { planned.Kind, ReportHash = hash, report.BlockHeight, report.Part, report.Scope, Headers = report.Headers.Count, Events = report.Events.Count, Signatures = held.Count, Required = required, SignedByThisNode = mine != null, NotSignedBy = missing });
 
+                if (set != null && held.Count < required && mine != null)
+                    await MineAsStalledWhenLong(report, hash, held, status, ct);
                 if (set == null || held.Count < required) continue;
                 var tx = Assemble(report, hash);
                 if (tx == null) continue;
@@ -512,8 +610,89 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// This validator's signature over a report hash when the report's signer set benched it: kept for its heartbeat's
-        /// endorsement, which is how it takes part again, and not sent to the other signers (it does not count for them).
+        /// A report this node signed has stayed short of its quorum for <see cref="StalledAfter"/>: from BtcReportOutage's height
+        /// it is mined as a stalled report with every signature held, once, unless one is recorded for it already. A forward
+        /// report only.
+        /// </summary>
+        private static async Task MineAsStalledWhenLong(BtcReport report, string reportHash, List<BtcReportSignature> held, BtcReportStatus status, CancellationToken ct)
+        {
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (!BtcReportOutage.Active(next) || report.Scope != BtcReport.ScopeAll || report.ReplaceAbove != 0 || report.Rewind != null) return;
+            var meta = BtcAttestStore.GetMeta();
+            if (meta == null) return;
+            var since = ShortSince.GetOrAdd(BtcReportOutage.CoverageKey(meta, report), _ => DateTime.UtcNow);
+            if (DateTime.UtcNow - since < StalledAfter || BtcReportOutage.IsRecorded(reportHash) || BtcAttestTxValidator.ReportInMempool(reportHash)) return;
+            var set = BtcAttestStore.SignerSet(report.SignerEpoch);
+            if (set == null) return;
+            var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+            members.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(set.Addresses, next));
+            var signatures = held.Where(s => members.Contains(s.ValidatorAddress)).OrderBy(s => s.ValidatorAddress, StringComparer.Ordinal).ToList();
+            if (signatures.Count == 0 || signatures.Count >= BtcAttestRules.RequiredSignatures(set.Addresses.Count)) return;
+            if (!BtcReport.TryParse(report.ToCanonicalJson(), out var copy, out _) || copy == null) return;
+            copy.Signatures = signatures;
+            var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BTC_STALLED_REPORT, copy.ToCanonicalJson());
+            var (ok, why) = await SubmitAsync(tx);
+            if (ok)
+                LogUtility.Log($"Bitcoin report {reportHash} short of its quorum for {StalledAfter.TotalMinutes:0} minutes ({signatures.Count} of {BtcAttestRules.RequiredSignatures(set.Addresses.Count)}): mined as a stalled report in {tx.Hash}.", "BtcReportService.MineAsStalledWhenLong()");
+            else if (!why.Contains("already", StringComparison.Ordinal))
+                status.Waiting = $"stalled report {reportHash} was not admitted: {why}";
+        }
+
+        /// <summary>
+        /// The recorded stalled reports on the attested state as it stands (BtcReportOutage) that this node's own view confirms in
+        /// full: the same block, part and scope as a report of its own plan, its headers this node's own, and its events the
+        /// first ones of that report in order, all of them when it is the block's last part (a final part that left one out
+        /// would move the events-through height past it, and a part that skipped one would have the next part start after
+        /// it); or the same quiet range. Such a report is true, so signing it is safe, and signing it lets it reach its quorum
+        /// whichever true report the others signed. A report signed under an epoch past the one before the current one can be
+        /// neither mined nor endorsed any more, and is left out: its signature would only take the place of a usable one.
+        /// </summary>
+        internal static List<BtcReport> CoSignable(IBtcChainView view, BtcPlan plan, AttestationMetaRow meta, long tip)
+        {
+            var result = new List<BtcReport>();
+            if (!BtcReportOutage.Active(tip + 1)) return result;
+            try
+            {
+                var planned = plan.Reports.Select(p => p.Report).ToList();
+                var plannedHashes = planned.Select(r => r.Hash()).ToHashSet(StringComparer.Ordinal);
+                var current = BtcAttestRules.EpochOf(tip + 1);
+                foreach (var row in BtcReportOutage.OnTheCurrentState())
+                {
+                    if (plannedHashes.Contains(row.Id) || row.Epoch < current - 1) continue;
+                    var tx = BlockchainData.GetBlockByHeight(row.AtVfxHeight)?.Transactions?.FirstOrDefault(t => t.Hash == row.TxHash);
+                    if (tx == null || !BtcReport.TryParse(tx.Data, out var recorded, out _) || recorded == null) continue;
+                    var own = planned.FirstOrDefault(p => p.Scope == recorded.Scope && p.BlockHeight == recorded.BlockHeight && p.Part == recorded.Part
+                                                          && p.ReplaceAbove == 0 && p.Rewind == null && string.Equals(p.BlockHash, recorded.BlockHash, StringComparison.Ordinal));
+                    if (own == null) continue;
+                    // Its events are the first of this node's own, in the same order, and all of them if it is the block's last part.
+                    if (recorded.Final != own.Final && recorded.Final) continue;
+                    if (recorded.Final ? recorded.Events.Count != own.Events.Count : recorded.Events.Count > own.Events.Count) continue;
+                    var prefix = true;
+                    for (var i = 0; i < recorded.Events.Count && prefix; i++)
+                        prefix = JsonConvert.SerializeObject(recorded.Events[i], BtcReport.Canonical) == JsonConvert.SerializeObject(own.Events[i], BtcReport.Canonical);
+                    if (!prefix) continue;
+                    var headersOurs = true;
+                    for (var i = 0; i < recorded.Headers.Count && headersOurs; i++)
+                        headersOurs = string.Equals(view.HeaderAt(meta.TipHeight + 1 + i)?.Hex, recorded.Headers[i], StringComparison.OrdinalIgnoreCase);
+                    if (!headersOurs) continue;
+                    // The signatures it carried are held as any others are, so a quorum can be reached with them.
+                    foreach (var s in recorded.Signatures ?? new List<BtcReportSignature>())
+                        BtcReportSignatures.Accept(row.Id, recorded.SignerEpoch, s.ValidatorAddress, s.Signature, tip);
+                    recorded.Signatures = null;
+                    result.Add(recorded);
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Reading recorded stalled reports failed: {ex.Message}", "BtcReportService.CoSignable()");
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// This validator's signature over a report hash when the report's signer set benched it, or (from BtcReportOutage's
+        /// height) while it is a seat suspended for an attestation outage: kept for its heartbeat's endorsement, which is how it
+        /// takes part again, and not sent to the other signers (it does not count for them).
         /// </summary>
         private static string? SignWhileBenched(BtcReport report, string reportHash)
         {
@@ -521,7 +700,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var address = Globals.ValidatorAddress;
                 if (string.IsNullOrEmpty(address)) return null;
-                if (!(BtcAttestStore.SignerSet(report.SignerEpoch)?.Benched?.Contains(address, StringComparer.Ordinal) ?? false)) return null;
+                var benched = BtcAttestStore.SignerSet(report.SignerEpoch)?.Benched?.Contains(address, StringComparer.Ordinal) ?? false;
+                var suspended = BtcReportOutage.Active((Globals.LastBlock?.Height ?? 0) + 1) && BtcReportOutage.IsSuspended(address);
+                if (!benched && !suspended) return null;
                 var account = AccountData.GetSingleAccount(address);
                 if (account == null) return null;
                 var signature = VerifiedXCore.Services.SignatureService.CreateSignature(BtcReport.SigningMessage(reportHash), AccountData.GetPrivateKey(account), account.PublicKey);
@@ -574,6 +755,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (set == null) return null;
             var required = BtcAttestRules.RequiredSignatures(set.Addresses.Count);
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
+            // A member slashed by the next block's parent counts for nothing there (BtcReportVerifier.CheckSignatures).
+            members.ExceptWith(VerifiedXCore.Services.ValidatorBond.SlashedAmong(set.Addresses, (Globals.LastBlock?.Height ?? 0) + 1));
             // What this node was sent, and what members endorsed on chain in their heartbeats: a seat's published endorsement
             // is its signature, whether or not it sent it.
             var held = BtcReportSignatures.For(reportHash, report.SignerEpoch)
@@ -625,6 +808,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var entry in FirstReady.Where(e => e.Value < old).ToList()) FirstReady.TryRemove(entry.Key, out _);
             foreach (var entry in Submitted.Where(e => e.Value < old).ToList()) Submitted.TryRemove(entry.Key, out _);
             foreach (var entry in LastAsked.Where(e => e.Value < old).ToList()) LastAsked.TryRemove(entry.Key, out _);
+            foreach (var entry in ShortSince.Where(e => e.Value < old).ToList()) ShortSince.TryRemove(entry.Key, out _);
         }
 
         // ── Between validators ──────────────────────────────────────────────────────────────────────────────
@@ -718,6 +902,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return kept;
         }
 
+        /// <summary>
+        /// Where this node can reach the members of a report's signer set: each member's address from the validators active at
+        /// the tip, and, for a member that is not among them, from this node's validator directory (Globals.NetworkValidators).
+        /// From the seats' roles height the set is the seats, whose heartbeats need not have been mined: a seat left out of the
+        /// active list still signs, and must still be reachable to trade signatures with. Who is asked is this node's choice;
+        /// what counts is decided by the signatures themselves.
+        /// </summary>
+        internal static List<VerifiedXCore.Bitcoin.Models.VBTCValidator> SignatureExchangePeers(HashSet<string> members, long tip)
+        {
+            var peers = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
+                .Where(v => members.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress))
+                .GroupBy(v => v.ValidatorAddress, StringComparer.Ordinal).Select(g => g.First())
+                .ToDictionary(v => v.ValidatorAddress, StringComparer.Ordinal);
+            foreach (var member in members)
+                if (!peers.ContainsKey(member) && Globals.NetworkValidators.TryGetValue(member, out var known) && !string.IsNullOrEmpty(known?.IPAddress))
+                    peers[member] = new VerifiedXCore.Bitcoin.Models.VBTCValidator { ValidatorAddress = member, IPAddress = known.IPAddress };
+            return peers.Values.ToList();
+        }
+
         private static async Task GossipOverHttpAsync(BtcReport report, string reportHash, BtcReportSignature? mine, CancellationToken ct)
         {
             if (mine == null) return; // a node that is not a signer has nothing to offer
@@ -726,8 +929,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (set == null) return;
             var have = new HashSet<string>(BtcReportSignatures.For(reportHash, report.SignerEpoch).Select(s => s.ValidatorAddress), StringComparer.Ordinal);
             var members = new HashSet<string>(set.Addresses, StringComparer.Ordinal);
-            var targets = VBTCValidatorRegistry.GetActiveValidatorsAt(tip)
-                .Where(v => members.Contains(v.ValidatorAddress) && !have.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress))
+            var targets = SignatureExchangePeers(members, tip)
+                .Where(v => !have.Contains(v.ValidatorAddress))
                 .Where(v => !LastAsked.TryGetValue($"{reportHash}|{v.ValidatorAddress}", out var at) || DateTime.UtcNow - at > TimeSpan.FromSeconds(3 * LoopSeconds))
                 // A member whose answers are no longer read this epoch is not asked: its answer would cost a download and a
                 // wait for nothing. Its own signature still reaches this node when it posts it.

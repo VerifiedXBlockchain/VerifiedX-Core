@@ -122,6 +122,12 @@ namespace VerifiedXCore.Utilities
             if (WaitsForWithdrawalStore(caller, "FORK-RECOVERY"))
                 return false;
 
+            if (OutvotedRefusal() is { } outvoted)
+            {
+                LogCertifiedTipRefusal(caller, outvoted);
+                return false;
+            }
+
             var certifiedTip = CertifiedTipRefusal(Globals.LastBlock);
             if (certifiedTip != null)
             {
@@ -141,6 +147,21 @@ namespace VerifiedXCore.Utilities
             bool success = false;
             try
             {
+                // Both ways this rewinds (the rollback and the snapshot restore below) remove the newest blocksToRollback
+                // blocks. Checked once no validation is under way: from then on block validation drops blocks while the
+                // interlock is held, so the tip cannot move.
+                if (!await DrainValidationAsync())
+                {
+                    LogCertifiedTipRefusal(caller, "a block validation under way did not finish; nothing is rewound");
+                    return false;
+                }
+                var crossing = ElectionCrossingRefusal(Globals.LastBlock.Height, blocksToRollback);
+                if (crossing != null)
+                {
+                    LogCertifiedTipRefusal(caller, crossing);
+                    return false;
+                }
+
                 // ═══════════════════════════════════════════════════════════════
                 // ESCALATION CHECK: If we've failed recovery too many times,
                 // rollback+download isn't fixing it. Escalate to a snapshot state
@@ -429,6 +450,12 @@ namespace VerifiedXCore.Utilities
             if (WaitsForWithdrawalStore(caller, "REORG"))
                 return false;
 
+            if (OutvotedRefusal() is { } outvoted)
+            {
+                LogCertifiedTipRefusal(caller, outvoted);
+                return false;
+            }
+
             if (Interlocked.CompareExchange(ref _recoveryInProgress, 1, 0) != 0)
             {
                 LogUtility.Log($"[{caller}] REORG: recovery already in progress, skipping.", $"{caller}.Reorg");
@@ -451,6 +478,19 @@ namespace VerifiedXCore.Utilities
                 {
                     LogUtility.Log($"[{caller}] REORG-REFUSED before rollback: {refusal}", $"{caller}.Reorg");
                     _consecutiveRecoveryFailures++;
+                    return false;
+                }
+                var crossing = await ReorgCrossingRefusalAsync(divergenceHeight, prefetched!);
+                if (crossing != null)
+                {
+                    LogUtility.Log($"[{caller}] REORG-REFUSED before rollback: {crossing}", $"{caller}.Reorg");
+                    return false;
+                }
+                // A validation that was under way may have added a block: the rollback reaches the divergence from the tip now.
+                depth = (int)(Globals.LastBlock.Height - divergenceHeight + 1);
+                if (depth < 1 || depth > ForkChoiceUtility.MAX_REORG_DEPTH)
+                {
+                    LogUtility.Log($"[{caller}] REORG-REFUSED: depth {depth} outside bound 1..{ForkChoiceUtility.MAX_REORG_DEPTH} once validation under way was done (divergence {divergenceHeight}, tip {Globals.LastBlock.Height}).", $"{caller}.Reorg");
                     return false;
                 }
 
@@ -563,6 +603,12 @@ namespace VerifiedXCore.Utilities
             if (WaitsForWithdrawalStore(caller, "DEEP-REORG"))
                 return false;
 
+            if (OutvotedRefusal() is { } outvoted)
+            {
+                LogCertifiedTipRefusal(caller, outvoted);
+                return false;
+            }
+
             if (Interlocked.CompareExchange(ref _recoveryInProgress, 1, 0) != 0)
             {
                 LogUtility.Log($"[{caller}] DEEP-REORG: recovery already in progress, skipping.", $"{caller}.DeepReorg");
@@ -588,6 +634,13 @@ namespace VerifiedXCore.Utilities
                     _consecutiveRecoveryFailures++;
                     return false;
                 }
+                var crossing = await ReorgCrossingRefusalAsync(divergenceHeight, prefetched!);
+                if (crossing != null)
+                {
+                    LogUtility.Log($"[{caller}] DEEP-REORG-REFUSED before the restore: {crossing}", $"{caller}.DeepReorg");
+                    return false;
+                }
+                depth = Globals.LastBlock.Height - divergenceHeight + 1; // a validation that was under way may have added a block
 
                 var wasResyncing = Globals.IsResyncing;
                 var wasStopTimers = Globals.StopAllTimers;
@@ -742,6 +795,56 @@ namespace VerifiedXCore.Utilities
             return $"tip {tip.Height} {tip.Hash[..Math.Min(16, tip.Hash.Length)]} carries a valid committee certificate; a self-heal does not roll it back (fork choice weighs a certified competitor)";
         }
 
+        /// <summary>
+        /// Why no self-heal, reorg or snapshot restore runs on its own, or null: this node was outvoted on the slashing digest
+        /// (slashing design v1 §8). Its tip is the chain's (a quorum signed the next block on it); its slashing state is not.
+        /// Rewinding blocks repairs nothing there and a restore it chose itself would clear the mark without the operator, so
+        /// the node stays where it is, logs, and waits for a rebuild or a restore.
+        /// </summary>
+        internal static string? OutvotedRefusal() =>
+            Services.StateTreiStatusService.SlashDigestOutvoted() is { } outvoted
+                ? $"this node was outvoted on the slashing digest ({outvoted}); nothing is rolled back or restored until the operator rebuilds the state or restores a snapshot"
+                : null;
+
+        /// <summary>
+        /// Why a self-heal that rewinds the newest <paramref name="blocks"/> blocks (a rollback, or a snapshot restore below
+        /// them) must not, or null: it would cross a ratified election record this chain is under. Fork choice refuses that
+        /// reorg unless the other branch carries a record that outranks it (ForkDetectionService.CrossingRefusalAt). A
+        /// self-heal has no replacement in hand, so nothing outranks the record, and the node stays where it is.
+        /// </summary>
+        internal static string? ElectionCrossingRefusal(long tipHeight, long blocks) =>
+            blocks < 1 ? null : ForkDetectionService.CrossingRefusalAt(tipHeight - blocks + 1, tipHeight, null);
+
+        /// <summary>
+        /// Why a reorg onto <paramref name="replacement"/> at <paramref name="divergenceHeight"/> must not rewind, or null: the
+        /// rule fork choice applies (ForkDetectionService.CrossingRefusalAt), here at the shared reorg itself so a caller
+        /// that is not fork choice (a pushed fork correction) is held to it too. Read with the interlock held and once a
+        /// block validation under way is done, so the tip judged is the tip rewound.
+        /// </summary>
+        private static async Task<string?> ReorgCrossingRefusalAsync(long divergenceHeight, Models.Block replacement)
+        {
+            if (!await DrainValidationAsync())
+                return "a block validation under way did not finish; nothing is rewound";
+            return ForkDetectionService.CrossingRefusalAt(divergenceHeight, Globals.LastBlock.Height, replacement);
+        }
+
+        /// <summary>How long a rewind waits for a block validation already under way.</summary>
+        internal static int ValidationDrainTimeoutMs = 30_000;
+
+        /// <summary>
+        /// Called with the recovery interlock held, before the tip a rewind removes is read. A block validation that took
+        /// the validation lock before the interlock was taken is past its recovery guard and may still commit a block (one
+        /// an election takes effect at, too); this waits for it. A validation that takes the lock later sees the interlock
+        /// and drops its block. False when the one under way does not finish in time: the caller then rewinds nothing.
+        /// </summary>
+        internal static async Task<bool> DrainValidationAsync()
+        {
+            if (!await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(ValidationDrainTimeoutMs))
+                return false;
+            BlockValidatorService.ValidateBlockSemaphore.Release();
+            return true;
+        }
+
         private static long _lastCertifiedTipRefusalLog;
 
         /// <summary>Logs a refusal at most every 30 s: the stuck-round loops ask again every round.</summary>
@@ -807,7 +910,7 @@ namespace VerifiedXCore.Utilities
                     var body = await resp.Content.ReadAsStringAsync();
                     if (!string.IsNullOrEmpty(body) && body != "0")
                     {
-                        var b = Newtonsoft.Json.JsonConvert.DeserializeObject<Models.Block>(body);
+                        var b = Newtonsoft.Json.JsonConvert.DeserializeObject<Models.Block>(body, JsonSecurityHelper.PeerObjectSettings);
                         if (b != null && b.Height == height) return b;
                     }
                 }

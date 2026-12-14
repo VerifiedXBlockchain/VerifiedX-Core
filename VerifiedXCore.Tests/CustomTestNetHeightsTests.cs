@@ -24,12 +24,14 @@ namespace VerifiedXCore.Tests
             nameof(Globals.V3Height),                             // Program.cs sets 0 on testnet after the config is read
             nameof(Globals.TXHeightRule4),                        // the nonce rule, dark on every network
             nameof(Globals.ShieldedSupplyCorrectionsThroughHeight), // mainnet history
+            nameof(Globals.BtcOwnNodeRequiredHeight),             // signer behaviour (own Bitcoin node), not a rule of the chain; set per release
             nameof(Globals.BitcoinCheckpointHeightMainnet),       // Bitcoin heights
             nameof(Globals.BitcoinCheckpointHeightTestnet),
             nameof(Globals.CertEnforceHeight),                    // armed by the genesis membership record
             nameof(Globals.ValidatorLastBlockHeight),             // runtime state
             nameof(Globals.ValidatorListSyncedHeight),
             nameof(Globals.ConsensusStartHeight),
+            nameof(Globals.SeatAnchorHeight),                     // a block the first seats are read from, not a rule
         };
 
         private readonly Dictionary<FieldInfo, object?> _priorFields;
@@ -71,6 +73,257 @@ namespace VerifiedXCore.Tests
                 .Where(f => f.Name.EndsWith("Height", StringComparison.Ordinal) || f.Name.StartsWith("TXHeightRule", StringComparison.Ordinal))
                 .Where(f => !NotRuleHeights.Contains(f.Name));
 
+        /// <summary>
+        /// The slash corrections are empty on every network, Marigold's drill list included, and a list a node cannot apply
+        /// as every node does stops it where the heights are applied: a malformed entry, one at or below the burn height (or
+        /// with no burn height), an amount not above 0 or above the stake a burn takes at most, heights out of order, an
+        /// offence corrected twice, one address corrected twice in one block. One address corrected at two blocks (a second
+        /// burn after a correction) is a list a node applies.
+        /// </summary>
+        [Fact]
+        public void SlashCorrections_AreEmptyEverywhere_AndAListANodeCannotApplyStopsIt()
+        {
+            Assert.Empty(Globals.SlashCorrectionsMainnet);
+            Assert.Empty(Globals.SlashCorrectionsTestnet);
+            Assert.Empty(Globals.CustomTestNetSlashCorrections);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Empty(Globals.SlashCorrections);
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Empty(Globals.SlashCorrections);
+
+            const string a = "RAddressOfTheCorrectedValidator000";
+            string Key(long h) => Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.AttestationKind, h);
+            Services.SlashCorrection At(string key, long height, decimal amount = 5_000M, string address = a) => new(address, key, height, amount);
+            var good = new[]
+            {
+                At(Key(1_000), 2_000), At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.ElectionKind, new string('e', 64), 1), 2_100, 0.5M),
+                At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalityDoubleKind, 7L), 2_200),
+                At(Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalitySurroundKind, 9L, 8L), 2_300),
+            };
+            Services.SlashCorrections.Validate(good, 1_500);
+            Services.SlashCorrections.Validate(Array.Empty<Services.SlashCorrection>(), long.MaxValue);
+            foreach (var bad in new[]
+            {
+                new[] { At(Key(1_000), 2_000, address: "") },
+                new[] { At("", 2_000) },
+                new[] { At(Services.SlashingEvidence.OffenceKey("ROther", Services.SlashingEvidence.AttestationKind, 1_000), 2_000) },
+                new[] { At($"{a}|Downtime|1000", 2_000) },
+                new[] { At(Key(1_000), 1_500) },
+                new[] { At(Key(1_000), 2_000, 0M) },
+                new[] { At(Key(1_000), 2_000, -1M) },
+                new[] { At(Key(1_000), 2_000, 5_000.00000001M) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_100), 1_900) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_000), 2_100) },
+                new[] { At(Key(1_000), 2_000), At(Key(1_100), 2_000) },
+            })
+                Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(bad, 1_500));
+            Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(good, long.MaxValue));
+
+            // A custom testnet's list is applied with its heights: with the burn height unset there, any entry stops the node.
+            var priorCustom = Globals.CustomTestNetSlashCorrections;
+            try
+            {
+                Globals.CustomTestNetSlashCorrections = new[] { At(Key(1_000), 2_000) };
+                Globals.IsTestNet = true;
+                Globals.IsCustomTestNet = true;
+                Assert.Throws<FormatException>(() => Globals.ApplyNetworkHeights());
+            }
+            finally { Globals.CustomTestNetSlashCorrections = priorCustom; }
+        }
+
+        /// <summary>
+        /// The resumes are empty on every network, Marigold's drill list included, and a list a node cannot apply as every
+        /// node does stops it where the heights are applied: a resume at or below the burn height (or with no burn height),
+        /// blocks not rising, a held burn with no address or a malformed offence, an offence listed twice, an address twice
+        /// in one resume. A resume with no held burns, and one address in two resumes, are lists a node applies.
+        /// </summary>
+        [Fact]
+        public void SlashResumes_AreEmptyEverywhere_AndAListANodeCannotApplyStopsIt()
+        {
+            Assert.Empty(Globals.SlashResumesMainnet);
+            Assert.Empty(Globals.SlashResumesTestnet);
+            Assert.Empty(Globals.CustomTestNetSlashResumes);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Empty(Globals.SlashResumes);
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Empty(Globals.SlashResumes);
+
+            const string a = "RAddressOfTheHeldValidator00000000", b = "RAddressOfAnotherHeldValidator0000";
+            string Key(string who, long h) => Services.SlashingEvidence.OffenceKey(who, Services.SlashingEvidence.AttestationKind, h);
+            Services.SlashResume At(long height, params (string Who, string Key)[] held) => new(height, held.Select(x => new Services.SlashHeldBurn(x.Who, x.Key)).ToList());
+            var good = new[]
+            {
+                At(2_000), At(2_100, (a, Key(a, 1_000)), (b, Key(b, 1_000))),
+                At(2_200, (a, Services.SlashingEvidence.OffenceKey(a, Services.SlashingEvidence.FinalitySurroundKind, 9L, 8L))),
+            };
+            Services.SlashResumes.Validate(good, 1_500);
+            Services.SlashResumes.Validate(Array.Empty<Services.SlashResume>(), long.MaxValue);
+            foreach (var bad in new[]
+            {
+                new[] { At(1_500) },
+                new[] { At(2_000), At(2_000) },
+                new[] { At(2_000), At(1_900) },
+                new[] { At(2_000, ("", Key(a, 1_000))) },
+                new[] { At(2_000, (a, "")) },
+                new[] { At(2_000, (a, Key(b, 1_000))) },
+                new[] { At(2_000, (a, $"{a}|Downtime|1000")) },
+                new[] { At(2_000, (a, Key(a, 1_000)), (a, Key(a, 1_100))) },
+                new[] { At(2_000, (a, Key(a, 1_000))), At(2_100, (a, Key(a, 1_000))) },
+            })
+                Assert.Throws<FormatException>(() => Services.SlashResumes.Validate(bad, 1_500));
+            Assert.Throws<FormatException>(() => Services.SlashResumes.Validate(good, long.MaxValue));
+
+            // A custom testnet's list is applied with its heights: with the burn height unset there, any entry stops the node.
+            var priorCustom = Globals.CustomTestNetSlashResumes;
+            try
+            {
+                Globals.CustomTestNetSlashResumes = new[] { At(2_000) };
+                Globals.IsTestNet = true;
+                Globals.IsCustomTestNet = true;
+                Assert.Throws<FormatException>(() => Globals.ApplyNetworkHeights());
+            }
+            finally { Globals.CustomTestNetSlashResumes = priorCustom; }
+        }
+
+        /// <summary>
+        /// No offence burns without the ejection cap: on any network the attestation, election and finality burn heights are
+        /// raised to the cap's height when a release sets them below it, all three are unset while the cap is, and a burn
+        /// above the cap is left where it is.
+        /// </summary>
+        [Fact]
+        public void NoBurnHeight_IsEverBelowTheEjectionCap()
+        {
+            void Apply(long cap, long burn, long election, long finality)
+            {
+                Globals.IsTestNet = false;
+                Globals.IsCustomTestNet = false;
+                (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+                (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.MembershipChainHeight, Globals.VreeActivationHeight) = (8_000_000L, 8_000_000L, 8_000_000L, 8_000_000L);
+                (Globals.SlashableMessageV2Height, Globals.EvidenceRecordHeight, Globals.ReleaseProofHeight, Globals.ValidatorBondHeight) = (8_000_000L, 8_000_000L, 8_000_000L, 8_000_000L);
+                (Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight) = (8_000_000L, 8_000_000L);
+                Globals.SlashEjectionCapHeight = cap;
+                (Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight, Globals.FinalitySlashBurnHeight) = (burn, election, finality);
+                Globals.ApplyNetworkHeights();
+            }
+
+            Apply(9_100_000L, 9_020_000L, 9_030_000L, 9_040_000L);
+            Assert.Equal((9_100_000L, 9_100_000L, 9_100_000L), (Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight, Globals.FinalitySlashBurnHeight));
+            Assert.Equal(9_100_000L, Globals.SlashEjectionCapHeight);
+
+            Apply(long.MaxValue, 9_020_000L, 9_030_000L, 9_040_000L);
+            Assert.Equal((long.MaxValue, long.MaxValue, long.MaxValue), (Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight, Globals.FinalitySlashBurnHeight));
+
+            Apply(9_000_000L, 9_050_000L, 9_060_000L, 9_070_000L);
+            Assert.Equal((9_050_000L, 9_060_000L, 9_070_000L), (Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight, Globals.FinalitySlashBurnHeight));
+            Assert.Equal(9_000_000L, Globals.SlashEjectionCapHeight);               // the cap itself is never moved
+
+            // The cap at a burn height: both may be the same block.
+            Apply(9_050_000L, 9_050_000L, 9_050_000L, 9_050_000L);
+            Assert.Equal((9_050_000L, 9_050_000L, 9_050_000L), (Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight, Globals.FinalitySlashBurnHeight));
+        }
+
+        /// <summary>
+        /// Marigold's ejection cap is its attestation burn height, so the clamp that keeps every burn height at or above the cap
+        /// leaves Marigold's three burn heights exactly as set.
+        /// </summary>
+        [Fact]
+        public void MarigoldsCap_IsItsBurnHeight_AndLeavesItsBurnHeightsWhereTheyAreSet()
+        {
+            Assert.Equal(Globals.CustomTestNetSlashBurnHeight, Globals.CustomTestNetSlashEjectionCapHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.True(Globals.IsCustomTestNet);
+            Assert.Equal(Globals.CustomTestNetSlashEjectionCapHeight, Globals.SlashEjectionCapHeight);
+            Assert.Equal(
+                (Globals.CustomTestNetSlashBurnHeight, Globals.CustomTestNetElectionSlashBurnHeight, Globals.CustomTestNetFinalitySlashBurnHeight),
+                (Globals.SlashBurnHeight, Globals.ElectionSlashBurnHeight, Globals.FinalitySlashBurnHeight));
+            Assert.True(Globals.SlashBurnHeight < long.MaxValue);
+        }
+
+        /// <summary>
+        /// A correction names its offence as evidence records it, every part present and well formed for its kind: a key with a
+        /// part missing, a part too many, or a height, epoch, rung or hash that is not one stops the node at start, never a
+        /// silent no-op at its block.
+        /// </summary>
+        [Theory]
+        [InlineData("Attestation|1000", true)]
+        [InlineData("Attestation|0", true)]
+        [InlineData("Attestation|", false)]
+        [InlineData("Attestation", false)]
+        [InlineData("Attestation|x", false)]
+        [InlineData("Attestation|-5", false)]
+        [InlineData("Attestation|+5", false)]
+        [InlineData("Attestation|05", false)]
+        [InlineData("Attestation| 5", false)]
+        [InlineData("Attestation|1.5", false)]
+        [InlineData("Attestation|99999999999999999999", false)]
+        [InlineData("Attestation|1000|7", false)]
+        [InlineData("Election|HASH|2", true)]
+        [InlineData("Election|HASH|0", true)]
+        [InlineData("Election|HASH|", false)]
+        [InlineData("Election|HASH", false)]
+        [InlineData("Election||2", false)]
+        [InlineData("Election|e|2", false)]
+        [InlineData("Election|UPPERHASH|2", false)]
+        [InlineData("Election|HASH|-1", false)]
+        [InlineData("Election|HASH|r", false)]
+        [InlineData("Election|HASH|2147483648", false)]
+        [InlineData("Election|HASH|2|3", false)]
+        [InlineData("FinalityDouble|7", true)]
+        [InlineData("FinalityDouble|", false)]
+        [InlineData("FinalityDouble", false)]
+        [InlineData("FinalityDouble|seven", false)]
+        [InlineData("FinalityDouble|7|8", false)]
+        [InlineData("FinalitySurround|9|8", true)]
+        [InlineData("FinalitySurround|9|", false)]
+        [InlineData("FinalitySurround||8", false)]
+        [InlineData("FinalitySurround|9", false)]
+        [InlineData("FinalitySurround|9|x", false)]
+        [InlineData("FinalitySurround|8|8", false)]
+        [InlineData("FinalitySurround|8|9", false)]
+        [InlineData("FinalitySurround|9|8|7", false)]
+        [InlineData("attestation|1000", false)]
+        public void SlashCorrections_AnOffenceKeyMissingOrMalformingAPart_StopsTheNode(string offence, bool taken)
+        {
+            const string a = "RAddressOfTheCorrectedValidator000";
+            var key = $"{a}|{offence.Replace("UPPERHASH", new string('E', 64)).Replace("HASH", new string('e', 64))}";
+            var list = new[] { new Services.SlashCorrection(a, key, 2_000, 5_000M) };
+            if (taken)
+            {
+                Services.SlashCorrections.Validate(list, 1_500);
+                Assert.Null(Services.SlashCorrections.OffenceKeyRefusal(a, key));
+            }
+            else
+            {
+                var refused = Assert.Throws<FormatException>(() => Services.SlashCorrections.Validate(list, 1_500));
+                Assert.Contains("is not an offence of", refused.Message);
+            }
+        }
+
+        /// <summary>
+        /// The smallest position's hold on what a block leaves (a lock's remainder, a holder's position after the block) is
+        /// unset on mainnet and the live testnet until a release sets it, and starts on Marigold above the blocks made
+        /// before it.
+        /// </summary>
+        [Fact]
+        public void TheVaultRemainderMinimum_IsUnsetOnMainnet_AndSetOnTheTestnets()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.VaultRemainderMinimumHeight);
+
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(378_500L, Globals.VaultRemainderMinimumHeight);
+
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetVaultRemainderMinimumHeight, Globals.VaultRemainderMinimumHeight);
+            Assert.True(Globals.VaultRemainderMinimumHeight > Globals.CustomTestNetTrustModelRepairHeight);
+        }
+
         [Fact]
         public void Marigold_EveryRuleIsActiveBy401_ExceptRulesAddedWhileItRuns()
         {
@@ -80,7 +333,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(401, Globals.CustomTestNetRulesHeight);
             // Rules added after Marigold was already running start at CustomTestNetInputRulesHeight instead (a past
             // height would judge blocks produced under the old rules); every other rule is active by 401.
-            var addedWhileRunning = new[] { nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight), nameof(Globals.ReplacementRealSizeHeight), nameof(Globals.CertificateCheckBoundHeight), nameof(Globals.RetiredKeyHealthHeight), nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.DownloadCertificateHeight), nameof(Globals.VreeRungReplaceHeight), nameof(Globals.RewindMustDivergeHeight), nameof(Globals.ExitReopenFromVoidingBlockHeight), nameof(Globals.BtcTxMoneyRangeHeight), nameof(Globals.BtcHeaderLimitsHeight), nameof(Globals.FreezeRecreatedCoinHeight), nameof(Globals.ShownPaymentHoldsItsCoinsHeight), nameof(Globals.RekeyEligibleBeforeBlockHeight), nameof(Globals.SignerSetCapHeight), nameof(Globals.SignerEndorsementHeight), nameof(Globals.DepositMaturityHeight), nameof(Globals.RekeyCeremonyTimeHeight), nameof(Globals.VaultKeyPairHeight), nameof(Globals.SiblingKeyHeight), nameof(Globals.RekeyDueTimeHeight), nameof(Globals.RekeyDueTimeBackfillHeight), nameof(Globals.KeyAbovePairHeight), nameof(Globals.WithdrawalUniqueIdUnpaddedHeight), nameof(Globals.ExitBurnerRequiredHeight), nameof(Globals.SalePaymentsReadAsAppliedHeight), nameof(Globals.BridgeAllocationsDrawnHeight), nameof(Globals.ExitShareGivenBackHeight) };
+            var addedWhileRunning = new[] { nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight), nameof(Globals.ReplacementRealSizeHeight), nameof(Globals.CertificateCheckBoundHeight), nameof(Globals.RetiredKeyHealthHeight), nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.DownloadCertificateHeight), nameof(Globals.VreeRungReplaceHeight), nameof(Globals.RewindMustDivergeHeight), nameof(Globals.ExitReopenFromVoidingBlockHeight), nameof(Globals.BtcTxMoneyRangeHeight), nameof(Globals.BtcHeaderLimitsHeight), nameof(Globals.FreezeRecreatedCoinHeight), nameof(Globals.ShownPaymentHoldsItsCoinsHeight), nameof(Globals.RekeyEligibleBeforeBlockHeight), nameof(Globals.SignerSetCapHeight), nameof(Globals.SignerEndorsementHeight), nameof(Globals.DepositMaturityHeight), nameof(Globals.RekeyCeremonyTimeHeight), nameof(Globals.VaultKeyPairHeight), nameof(Globals.SiblingKeyHeight), nameof(Globals.RekeyDueTimeHeight), nameof(Globals.RekeyDueTimeBackfillHeight), nameof(Globals.KeyAbovePairHeight), nameof(Globals.WithdrawalUniqueIdUnpaddedHeight), nameof(Globals.ExitBurnerRequiredHeight), nameof(Globals.SalePaymentsReadAsAppliedHeight), nameof(Globals.BridgeAllocationsDrawnHeight), nameof(Globals.ExitShareGivenBackHeight), nameof(Globals.SeatPopulationHeight), nameof(Globals.SeatRolesHeight), nameof(Globals.CeremonyStartSignedHeight), nameof(Globals.SlashableMessageV2Height), nameof(Globals.EvidenceRecordHeight), nameof(Globals.BaseBridgeV6Height), nameof(Globals.ReleaseProofHeight), nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.DrawnCommitteeHeight), nameof(Globals.FinalityVoteHeight), nameof(Globals.FinalityEnforceHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.SlashEjectionCapHeight), nameof(Globals.StaggerMoveOnHeight), nameof(Globals.UnsweptResponseHeight), nameof(Globals.MigrateFirstHeight), nameof(Globals.KeyShareHoldHeight), nameof(Globals.TrustModelRepairHeight), nameof(Globals.ContractReadLimitsHeight), nameof(Globals.VaultRemainderMinimumHeight), nameof(Globals.StrictBookingAttestationsHeight), nameof(Globals.VaultFiguresHeight), nameof(Globals.BridgeUnpayableBurnRefundHeight), nameof(Globals.CanonicalReadsHeight), nameof(Globals.TokenIconFormatHeight), nameof(Globals.SaleBuyerCapHeight), nameof(Globals.SharedCoinReplacementHeight), nameof(Globals.VaultUidBoundHeight), nameof(Globals.TakeoverPayoutBoundHeight), nameof(Globals.CoinBacksHeight), nameof(Globals.VaultBlockTotalExactHeight), nameof(Globals.DepthAtCreditHeight), nameof(Globals.ReplacedKeyCoinsHeight), nameof(Globals.VaultFeesBookedHeight), nameof(Globals.VaultChangingHandsHeight), nameof(Globals.SweepRateRingHeight), nameof(Globals.MembershipChainStartRequiredHeight), nameof(Globals.RekeyFloorStepHeight), nameof(Globals.CheckBlockHealthHeight), nameof(Globals.RekeyPackageHashRecordedHeight), nameof(Globals.StoredReadBudgetHeight), nameof(Globals.SaleEntriesPaymentsOnlyHeight), nameof(Globals.NftSaleFieldBoundHeight), nameof(Globals.VaultMadeWithinInputsHeight), nameof(Globals.MembershipUncarriedReplaceHeight), nameof(Globals.AttestationOutageSuspendHeight), nameof(Globals.RewriteRuleTypesHeight), nameof(Globals.UnplannableBurnRefundHeight), nameof(Globals.PrivateTxContractsNamedHeight), nameof(Globals.SweepAndStepAgreeHeight), nameof(Globals.NftPurchaseKeyCapHeight), nameof(Globals.WithdrawalGateBlockHeightHeight), nameof(Globals.CommitmentDefaultFieldsHeight) };
             var late = RuleHeights()
                 .Where(f => !addedWhileRunning.Contains(f.Name))
                 .Select(f => (f.Name, Value: (long)f.GetValue(null)!))
@@ -289,6 +542,599 @@ namespace VerifiedXCore.Tests
             Assert.Equal(307_500L, Globals.VaultShortfallSharedFromStartHeight);
             Assert.Equal(307_500L, Globals.RekeyCeremonyTimeHeight);
             Assert.Equal(266_400L, Globals.BaseCasterCatchUpHeight);
+            Assert.Equal(378_500L, Globals.StrictBookingAttestationsHeight);
+            Assert.Equal(378_500L, Globals.TokenIconFormatHeight);
+            Assert.Equal(378_500L, Globals.CanonicalReadsHeight);
+            Assert.Equal(378_500L, Globals.BridgeUnpayableBurnRefundHeight);
+            Assert.Equal(long.MaxValue, Globals.BtcOwnNodeRequiredHeight);   // signer behaviour, not set on any network yet
+            // Version 11 sets the V2 height on the live testnet: a version 10 peer is still a peer below it, so the testnet
+            // upgrades one node at a time, and from it a peer must run 11.
+            Assert.Equal(11, Globals.SlashableMessageV2MajorVer);
+            Assert.Equal(10, Globals.MinimumPeerMajorVersion(378_499L));
+            Assert.Equal(11, Globals.MinimumPeerMajorVersion(378_500L));
+        }
+
+        public static IEnumerable<object[]> SeatGates() => new[]
+        {
+            new object[] { nameof(Globals.SeatPopulationHeight) }, new object[] { nameof(Globals.SeatRolesHeight) },
+            new object[] { nameof(Globals.CeremonyStartSignedHeight) }, new object[] { nameof(Globals.SlashableMessageV2Height) },
+            new object[] { nameof(Globals.EvidenceRecordHeight) }, new object[] { nameof(Globals.BaseBridgeV6Height) },
+            new object[] { nameof(Globals.ReleaseProofHeight) }, new object[] { nameof(Globals.SlashBurnHeight) },
+            new object[] { nameof(Globals.ElectionSlashBurnHeight) }, new object[] { nameof(Globals.SlashEjectionCapHeight) },
+            new object[] { nameof(Globals.DrawnCommitteeHeight) }, new object[] { nameof(Globals.FinalityVoteHeight) },
+            new object[] { nameof(Globals.FinalityEnforceHeight) }, new object[] { nameof(Globals.FinalitySlashBurnHeight) },
+            new object[] { nameof(Globals.StaggerMoveOnHeight) },
+            new object[] { nameof(Globals.UnsweptResponseHeight) },
+            new object[] { nameof(Globals.MigrateFirstHeight) },
+            new object[] { nameof(Globals.KeyShareHoldHeight) },
+        };
+
+        private static long Gate(string name) => (long)typeof(Globals).GetField(name, BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+
+        /// <summary>
+        /// The seats and the rules built on them: each height is unset on mainnet; on the live testnet it is 378,500 (385,700
+        /// for the burns and the key-share hold, a day later), except the signed ceremony start, which waits for the web wallet
+        /// (#744); and Marigold's is its trust-model height (its burn height for the burns and the key-share hold), as a node
+        /// sets them at start.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(SeatGates))]
+        public void TheSeatRules_AreUnsetOnMainnet_AndSetOnTheTestnets(string gate)
+        {
+            var burns = new[] { nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.KeyShareHoldHeight), nameof(Globals.SlashEjectionCapHeight) };
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Gate(gate));
+
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.False(Globals.IsCustomTestNet);
+            Assert.Equal(gate == nameof(Globals.CeremonyStartSignedHeight) ? long.MaxValue : burns.Contains(gate) ? 385_700L : 378_500L, Gate(gate));
+
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.True(Globals.IsCustomTestNet);
+            Assert.Equal(burns.Contains(gate) ? Globals.CustomTestNetSlashBurnRulesHeight : Globals.CustomTestNetTrustModelRulesHeight, Gate(gate));
+        }
+
+        /// <summary>
+        /// The trust model's repairs start with the trust model itself on mainnet and the live testnet (0: every rule they
+        /// gate acts only once the seats are on), and on Marigold, where the trust model already ran without them, only at the
+        /// height its release sets.
+        /// </summary>
+        [Fact]
+        public void TheRepairs_StartWithTheTrustModel_ExceptOnMarigold()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(0, Globals.TrustModelRepairHeight);
+
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(0, Globals.TrustModelRepairHeight);
+
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetTrustModelRepairHeight, Globals.TrustModelRepairHeight);
+            Assert.True(Globals.TrustModelRepairHeight > Globals.CustomTestNetTrustModelRulesHeight);
+            // On a seat change point, so the seats' step at the gate is the first judged by the repairs.
+            Assert.True(Services.ValidatorSeats.IsChangePoint(Globals.TrustModelRepairHeight));
+            Assert.Equal(112_900, Globals.TrustModelRepairHeight);
+        }
+
+        /// <summary>The rules answering ChainSecurity's second report: unset on mainnet and the live testnet, and on Marigold
+        /// from its one height for them, above the trust model's repairs.</summary>
+        [Fact]
+        public void ReportV2Rules_AreUnsetOnMainnet_AndStartTogetherOnTheTestnets()
+        {
+            var gates = new[] { nameof(Globals.VaultFiguresHeight), nameof(Globals.BridgeUnpayableBurnRefundHeight), nameof(Globals.CanonicalReadsHeight), nameof(Globals.TokenIconFormatHeight), nameof(Globals.SaleBuyerCapHeight), nameof(Globals.SharedCoinReplacementHeight), nameof(Globals.VaultUidBoundHeight), nameof(Globals.TakeoverPayoutBoundHeight), nameof(Globals.CoinBacksHeight), nameof(Globals.VaultBlockTotalExactHeight), nameof(Globals.DepthAtCreditHeight), nameof(Globals.ReplacedKeyCoinsHeight), nameof(Globals.VaultFeesBookedHeight), nameof(Globals.VaultChangingHandsHeight), nameof(Globals.SweepRateRingHeight), nameof(Globals.MembershipChainStartRequiredHeight), nameof(Globals.RekeyFloorStepHeight), nameof(Globals.CheckBlockHealthHeight), nameof(Globals.RekeyPackageHashRecordedHeight), /* v2 gates */ };
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
+            StartTestnetNode(new Config.Config { TestNet = true });
+            foreach (var gate in gates) Assert.Equal(378_500L, Gate(gate));
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetReportV2RulesHeight, Gate(gate));
+            Assert.True(Globals.CustomTestNetReportV2RulesHeight > Globals.CustomTestNetTrustModelRepairHeight);
+        }
+
+        /// <summary>The rules from the second check of those answers: unset on mainnet and the live testnet, and on Marigold
+        /// from their one height, above the report's own rules.</summary>
+        [Fact]
+        public void SecondCheckRules_AreUnsetOnMainnet_AndStartTogetherOnTheTestnets()
+        {
+            var gates = new[] { nameof(Globals.StoredReadBudgetHeight), nameof(Globals.SaleEntriesPaymentsOnlyHeight), nameof(Globals.NftSaleFieldBoundHeight), nameof(Globals.VaultMadeWithinInputsHeight), nameof(Globals.MembershipUncarriedReplaceHeight), nameof(Globals.AttestationOutageSuspendHeight), nameof(Globals.RewriteRuleTypesHeight), nameof(Globals.UnplannableBurnRefundHeight), nameof(Globals.PrivateTxContractsNamedHeight), nameof(Globals.SweepAndStepAgreeHeight), nameof(Globals.NftPurchaseKeyCapHeight), nameof(Globals.WithdrawalGateBlockHeightHeight) };
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
+            StartTestnetNode(new Config.Config { TestNet = true });
+            foreach (var gate in gates) Assert.Equal(378_500L, Gate(gate));
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetSecondCheckRulesHeight, Gate(gate));
+            Assert.True(Globals.CustomTestNetSecondCheckRulesHeight > Globals.CustomTestNetReportV2RulesHeight);
+            Assert.True(Globals.StoredReadBudgetHeight > Globals.ContractReadLimitsHeight);
+        }
+
+        /// <summary>The checkpoint commitment's default-fields rule: unset on mainnet, with finality votes on the live testnet,
+        /// and on Marigold with the second-check rules.</summary>
+        [Fact]
+        public void TheCommitmentDefaultFieldsRule_IsUnsetOnMainnet_StartsWithFinalityVotesOnTestnet_AndWithTheSecondCheckRulesOnMarigold()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.CommitmentDefaultFieldsHeight);
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(378_500L, Globals.CommitmentDefaultFieldsHeight);
+            Assert.Equal(Globals.FinalityVoteHeight, Globals.CommitmentDefaultFieldsHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetSecondCheckRulesHeight, Globals.CommitmentDefaultFieldsHeight);
+        }
+
+        /// <summary>
+        /// The limits on reading a transaction's contract bodies in a block are unset on mainnet and the live testnet until
+        /// a release sets them, and start on Marigold above the blocks made before them.
+        /// </summary>
+        [Fact]
+        public void TheContractReadLimits_AreUnsetOnMainnet_AndSetOnTheTestnets()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.ContractReadLimitsHeight);
+
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(378_500L, Globals.ContractReadLimitsHeight);
+
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetContractReadLimitsHeight, Globals.ContractReadLimitsHeight);
+            Assert.True(Globals.ContractReadLimitsHeight > Globals.CustomTestNetTrustModelRepairHeight);
+        }
+
+        /// <summary>
+        /// Marigold seats its first P from the bonds funded by its own anchor, a block already mined, and not from the live
+        /// testnet's 0: with that, no bond qualified and the first P was empty.
+        /// </summary>
+        [Fact]
+        public void Marigold_SeatsItsFirstP_FromItsOwnAnchor()
+        {
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(Globals.SeatAnchorTestnetHeight, Globals.SeatAnchorHeight);
+            Assert.Equal(357_115L, Globals.SeatAnchorHeight);   // the live testnet's tip on 13 December 2026, a block already mined
+            Assert.InRange(Globals.SeatAnchorHeight, 1, Globals.SeatPopulationHeight - 1);
+
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetSeatAnchorHeight, Globals.SeatAnchorHeight);
+            Assert.InRange(Globals.SeatAnchorHeight, 1, Globals.SeatPopulationHeight - 1);
+        }
+
+        /// <summary>
+        /// The order the seat rules depend on holds whatever heights a release gives them: a role reads the seats only once
+        /// they are kept, evidence is recorded only for messages that name the chain, and the Base list is the seats only
+        /// once the roles read them. A release that set them the other way round is put right when the heights are applied.
+        /// </summary>
+        [Fact]
+        public void TheSeatRules_KeepTheirOrder_WhenAReleaseSetsThemOutOfOrder()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SeatPopulationHeight = 9_000_000L;
+            Globals.SeatRolesHeight = 8_000_000L;
+            Globals.SlashableMessageV2Height = 9_100_000L;
+            Globals.EvidenceRecordHeight = 8_100_000L;
+            Globals.BaseBridgeV6Height = 8_200_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SlashEjectionCapHeight = 8_000_000L;   // the cap below every burn: the burns keep their own order
+            Globals.ApplyNetworkHeights();
+
+            Assert.Equal(9_000_000L, Globals.SeatPopulationHeight);
+            Assert.Equal(9_000_000L, Globals.SeatRolesHeight);
+            Assert.Equal(9_100_000L, Globals.EvidenceRecordHeight);
+            Assert.Equal(9_000_000L, Globals.BaseBridgeV6Height);
+        }
+
+        /// <summary>
+        /// Slashing's gates keep their order whatever heights a release gives them: a release proof only on the text that
+        /// carries it, evidence only once data keeps its dates as text and signatures have one spelling, a burn only once
+        /// evidence is recorded, an election record burned only once an attestation is.
+        /// </summary>
+        [Fact]
+        public void TheSlashingGates_KeepTheirOrder_WhenAReleaseSetsThemOutOfOrder()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SlashableMessageV2Height = 9_100_000L;
+            Globals.ReleaseProofHeight = 9_000_000L;
+            Globals.EvidenceRecordHeight = 9_200_000L;
+            Globals.SlashBurnHeight = 9_150_000L;
+            Globals.ElectionSlashBurnHeight = 9_000_000L;
+            Globals.MembershipChainHeight = 8_000_000L;
+            Globals.KeyShareHoldHeight = 9_000_000L;
+            Globals.MigrateFirstHeight = 9_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SlashEjectionCapHeight = 8_000_000L;   // the cap below every burn: the burns keep their own order
+            Globals.ApplyNetworkHeights();
+
+            Assert.Equal(9_100_000L, Globals.ReleaseProofHeight);
+            Assert.Equal(9_200_000L, Globals.EvidenceRecordHeight);
+            Assert.Equal(9_200_000L, Globals.SlashBurnHeight);
+            Assert.Equal(9_200_000L, Globals.ElectionSlashBurnHeight);
+            Assert.Equal(9_200_000L, Globals.KeyShareHoldHeight);       // the key-share hold never before the burn
+
+            // Nor before a leaving seat migrates first (unset there, unset here); the migrate-first height does not move.
+            Globals.MigrateFirstHeight = 9_400_000L;
+            Globals.KeyShareHoldHeight = 9_250_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_400_000L, Globals.KeyShareHoldHeight);
+            Assert.Equal(9_400_000L, Globals.MigrateFirstHeight);
+            Globals.MigrateFirstHeight = 9_000_000L;
+            Globals.KeyShareHoldHeight = 9_250_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_250_000L, Globals.KeyShareHoldHeight);
+            Assert.Equal(9_000_000L, Globals.MigrateFirstHeight);
+            Globals.MigrateFirstHeight = long.MaxValue;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.KeyShareHoldHeight);
+
+            // Evidence set below either data rule moves up to the later of the two, and the burns with it; neither rule moves.
+            Globals.EvidenceRecordHeight = 9_200_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (9_250_000L, 9_300_000L);
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_300_000L, Globals.EvidenceRecordHeight);
+            Assert.Equal((9_250_000L, 9_300_000L), (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight));
+            Assert.Equal(9_300_000L, Globals.SlashBurnHeight);
+            Assert.Equal(9_300_000L, Globals.ElectionSlashBurnHeight);
+            Globals.EvidenceRecordHeight = 9_200_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (9_350_000L, 9_300_000L);
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_350_000L, Globals.EvidenceRecordHeight);
+        }
+
+        /// <summary>
+        /// Drawn committees and finality keep their order whatever heights a release gives them: a committee is drawn only
+        /// from seats the roles read, under the membership chain and the election; votes only once the seats, the chain's
+        /// name and evidence are live; nothing acts on finality before it is recorded; a finality vote burns only once an
+        /// attestation does.
+        /// </summary>
+        [Fact]
+        public void DrawnCommitteeAndFinalityGates_KeepTheirOrder_WhenAReleaseSetsThemOutOfOrder()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SeatPopulationHeight = 9_000_000L;
+            Globals.SeatRolesHeight = 9_010_000L;
+            Globals.MembershipChainHeight = 9_020_000L;
+            Globals.SlashableMessageV2Height = 9_030_000L;
+            Globals.EvidenceRecordHeight = 9_040_000L;
+            Globals.SlashBurnHeight = 9_090_000L;
+            (Globals.ReleaseProofHeight, Globals.ValidatorBondHeight) = (9_000_000L, 9_000_000L);
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SlashEjectionCapHeight = 8_000_000L;   // the cap below every burn: the burns keep their own order
+            Globals.DrawnCommitteeHeight = 9_015_000L;
+            Globals.FinalityVoteHeight = 9_035_000L;
+            Globals.FinalityEnforceHeight = 9_000_000L;
+            Globals.FinalitySlashBurnHeight = 9_050_000L;
+            Globals.ApplyNetworkHeights();
+
+            Assert.Equal(9_020_000L, Globals.DrawnCommitteeHeight);
+            Assert.Equal(9_040_000L, Globals.FinalityVoteHeight);
+            Assert.Equal(9_040_000L, Globals.FinalityEnforceHeight);
+            Assert.Equal(9_090_000L, Globals.FinalitySlashBurnHeight);
+        }
+
+        /// <summary>
+        /// Each prerequisite holds the new gates back on its own: the draw behind the seats' roles, the membership chain and
+        /// the election; votes behind the seats' roles, the V2 messages and evidence; the finality burn behind the
+        /// attestation burn. In each case that prerequisite alone is the highest.
+        /// </summary>
+        [Theory]
+        [InlineData("SeatRoles")]
+        [InlineData("MembershipChain")]
+        [InlineData("Vree")]
+        [InlineData("V2")]
+        [InlineData("Evidence")]
+        [InlineData("SlashBurn")]
+        public void EachPrerequisite_HoldsTheDrawnCommitteeAndFinalityGatesBack(string highest)
+        {
+            const long low = 9_000_000L, top = 9_500_000L;
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SlashEjectionCapHeight = 8_000_000L;   // the cap below every burn: the burns keep their own order
+            Globals.SeatPopulationHeight = low;
+            Globals.SeatRolesHeight = highest == "SeatRoles" ? top : low;
+            Globals.MembershipChainHeight = highest == "MembershipChain" ? top : low;
+            Globals.VreeActivationHeight = highest == "Vree" ? top : low;
+            Globals.SlashableMessageV2Height = highest == "V2" ? top : low;
+            Globals.EvidenceRecordHeight = highest == "Evidence" ? top : low;
+            Globals.SlashBurnHeight = highest == "SlashBurn" ? top : low;
+            (Globals.ReleaseProofHeight, Globals.ValidatorBondHeight) = (low, low);
+            Globals.DrawnCommitteeHeight = low;
+            Globals.FinalityVoteHeight = low;
+            Globals.FinalityEnforceHeight = low;
+            Globals.FinalitySlashBurnHeight = low;
+            Globals.ApplyNetworkHeights();
+
+            var drawHeldBack = highest is "SeatRoles" or "MembershipChain" or "Vree";
+            var votesHeldBack = highest is "SeatRoles" or "V2" or "Evidence";
+            Assert.Equal(drawHeldBack ? top : low, Globals.DrawnCommitteeHeight);
+            Assert.Equal(votesHeldBack ? top : low, Globals.FinalityVoteHeight);
+            Assert.Equal(votesHeldBack ? top : low, Globals.FinalityEnforceHeight);
+            // The finality burn follows the attestation burn wherever the attestation burn's own order puts it.
+            Assert.Equal(Math.Max(votesHeldBack ? top : low, Globals.SlashBurnHeight), Globals.FinalitySlashBurnHeight);
+        }
+
+        /// <summary>
+        /// The order rules only raise a height: finality may be enforced, and burned for, later than it is recorded.
+        /// </summary>
+        [Fact]
+        public void DrawnCommitteeAndFinalityGates_MayBeLaterThanWhatTheyFollow()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SeatPopulationHeight = 9_000_000L;
+            Globals.SeatRolesHeight = 9_000_000L;
+            Globals.MembershipChainHeight = 9_000_000L;
+            Globals.SlashableMessageV2Height = 9_000_000L;
+            Globals.EvidenceRecordHeight = 9_000_000L;
+            Globals.SlashBurnHeight = 9_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SlashEjectionCapHeight = 8_000_000L;   // the cap below every burn: the burns keep their own order
+            Globals.DrawnCommitteeHeight = 9_100_000L;
+            Globals.FinalityVoteHeight = 9_200_000L;
+            Globals.FinalityEnforceHeight = 9_300_000L;
+            Globals.FinalitySlashBurnHeight = long.MaxValue;
+            Globals.ApplyNetworkHeights();
+
+            Assert.Equal(9_100_000L, Globals.DrawnCommitteeHeight);
+            Assert.Equal(9_200_000L, Globals.FinalityVoteHeight);
+            Assert.Equal(9_300_000L, Globals.FinalityEnforceHeight);
+            Assert.Equal(long.MaxValue, Globals.FinalitySlashBurnHeight);
+        }
+
+        /// <summary>
+        /// The draw's and finality's clocks are consensus values: mainnet and the live testnet use the standard ones, Marigold
+        /// its short ones, and applying another network's heights resets them.
+        /// </summary>
+        [Fact]
+        public void DrawnCommitteeAndFinalityClocks_ArePerNetwork()
+        {
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(2L, Globals.CommitteeSeedLagBitcoinBlocks);
+            Assert.Equal(60L, Globals.CommitteeSeedDeadlineBlocks);
+            Assert.Equal(10L, Globals.FinalityEpochBlocks);
+
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.False(Globals.IsCustomTestNet);
+            Assert.Equal(36L, Globals.CommitteeSeedLagBitcoinBlocks);
+            Assert.Equal(300L, Globals.CommitteeSeedDeadlineBlocks);
+            Assert.Equal(50L, Globals.FinalityEpochBlocks);
+
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.FinalityEpochBlocks = 10L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(36L, Globals.CommitteeSeedLagBitcoinBlocks);
+            Assert.Equal(300L, Globals.CommitteeSeedDeadlineBlocks);
+            Assert.Equal(50L, Globals.FinalityEpochBlocks);
+            Assert.Equal(12, Globals.FinalityVoteDelayBlocks);
+        }
+
+        /// <summary>
+        /// The release proof may come after the V2 text, and the election burn later than the attestation burn: the order
+        /// rules only raise a height, never pull one down to its predecessor.
+        /// </summary>
+        [Fact]
+        public void TheSlashingGates_MayBeLaterThanWhatTheyFollow()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SlashableMessageV2Height = 9_000_000L;
+            Globals.ReleaseProofHeight = 9_010_000L;
+            Globals.EvidenceRecordHeight = 9_000_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ElectionSlashBurnHeight = long.MaxValue;
+            Globals.MembershipChainHeight = 8_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SlashEjectionCapHeight = 8_000_000L;   // the cap below every burn: the burns keep their own order
+            Globals.ApplyNetworkHeights();
+
+            Assert.Equal(9_010_000L, Globals.ReleaseProofHeight);
+            Assert.Equal(9_020_000L, Globals.SlashBurnHeight);
+            Assert.Equal(long.MaxValue, Globals.ElectionSlashBurnHeight);
+        }
+
+        /// <summary>
+        /// Nothing burns before the release proof judges released re-signs, nor at or below the block that starts the
+        /// membership chain, whose records the burn's seat and signer checks read: a burn set earlier is raised to the later
+        /// of the two (the block after the chain's start), and an unset proof or chain leaves the burn unset, on any network.
+        /// </summary>
+        [Fact]
+        public void TheBurn_IsNeverBeforeTheReleaseProof_NorAtOrBelowTheMembershipChainsStart()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SlashableMessageV2Height = 9_000_000L;
+            Globals.EvidenceRecordHeight = 9_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SlashEjectionCapHeight = 8_000_000L;   // the cap below every burn: the burns keep their own order
+
+            Globals.ReleaseProofHeight = 9_050_000L;
+            Globals.MembershipChainHeight = 9_040_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ElectionSlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_050_000L, Globals.SlashBurnHeight);
+            Assert.Equal(9_050_000L, Globals.ElectionSlashBurnHeight);
+
+            Globals.ReleaseProofHeight = 9_010_000L;
+            Globals.MembershipChainHeight = 9_060_000L;
+            Globals.SlashBurnHeight = 9_060_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_060_001L, Globals.SlashBurnHeight);
+
+            Globals.ReleaseProofHeight = long.MaxValue;
+            Globals.MembershipChainHeight = 9_000_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.SlashBurnHeight);
+
+            Globals.ReleaseProofHeight = 9_010_000L;
+            Globals.MembershipChainHeight = long.MaxValue;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.SlashBurnHeight);   // no overflow past the unset chain
+        }
+
+        /// <summary>
+        /// The burn is at least two blocks above the block that seeds the bonds, on any network: at or below it every caster
+        /// reads unbonded, and one above it a bond released at its first look reads differently on validate and on rebuild.
+        /// A later burn is left as it is, and an unset bond height leaves the burn unset with no overflow.
+        /// </summary>
+        [Fact]
+        public void TheBurn_IsAtLeastTwoBlocksAboveTheBondsStart()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SlashableMessageV2Height = 9_000_000L;
+            Globals.EvidenceRecordHeight = 9_000_000L;
+            (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
+            Globals.SlashEjectionCapHeight = 8_000_000L;   // the cap below every burn: the burns keep their own order
+            Globals.ReleaseProofHeight = 9_000_000L;
+            Globals.MembershipChainHeight = 8_000_000L;
+
+            Globals.ValidatorBondHeight = 9_100_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ElectionSlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_100_002L, Globals.SlashBurnHeight);
+            Assert.Equal(9_100_002L, Globals.ElectionSlashBurnHeight);
+
+            Globals.ValidatorBondHeight = 9_100_000L;
+            Globals.SlashBurnHeight = 9_100_001L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_100_002L, Globals.SlashBurnHeight);
+
+            Globals.ValidatorBondHeight = 9_000_000L;
+            Globals.SlashBurnHeight = 9_020_000L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(9_020_000L, Globals.SlashBurnHeight);
+
+            foreach (var unset in new[] { long.MaxValue, long.MaxValue - 1, long.MaxValue - 2 })
+            {
+                Globals.ValidatorBondHeight = unset;
+                Globals.SlashBurnHeight = 9_020_000L;
+                Globals.ApplyNetworkHeights();
+                Assert.Equal(long.MaxValue, Globals.SlashBurnHeight);
+            }
+        }
+
+        /// <summary>
+        /// Evidence reaches back exactly as far as a validator's signing record, on every network: 14,400 blocks on mainnet
+        /// and the live testnet, 600 on Marigold. The attestation guard keeps at least that many heights, so a node never
+        /// forgets a signature that evidence could still name.
+        /// </summary>
+        [Fact]
+        public void EvidenceWindow_IsTheSigningRecordWindow_OnEveryNetwork()
+        {
+            // Marigold first: the window is a consensus value, so applying another network's heights must reset it.
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(600L, VerifiedXCore.Services.SlashingEvidence.WindowBlocks);
+            Assert.True(VerifiedXCore.Services.AttestationGuard.RetainHeights >= VerifiedXCore.Services.SlashingEvidence.WindowBlocks);
+            VerifiedXCore.Services.SigningRecord.AssertRetentionCoversEvidenceWindow();
+
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.False(Globals.IsCustomTestNet);
+            Assert.Equal(14_400L, VerifiedXCore.Services.SlashingEvidence.WindowBlocks);
+            VerifiedXCore.Services.SigningRecord.AssertRetentionCoversEvidenceWindow();
+
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.SigningRecordBlocks = 600L;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(14_400L, VerifiedXCore.Services.SlashingEvidence.WindowBlocks);
+            Assert.True(VerifiedXCore.Services.AttestationGuard.RetainHeights >= VerifiedXCore.Services.SlashingEvidence.WindowBlocks);
+            VerifiedXCore.Services.SigningRecord.AssertRetentionCoversEvidenceWindow();
+        }
+
+        /// <summary>
+        /// Until a release names its major version for the V2 messages, the peer gate is what it was at every height.
+        /// </summary>
+        [Fact]
+        public void PeerGate_IsUnchanged_UntilTheV2ReleaseNamesItsMajorVersion()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(0, Globals.SlashableMessageV2MajorVer);
+            var h1 = Math.Min(Globals.BitcoinAttestationRecordHeight, Globals.ValidatorBondHeight);
+            Assert.Equal(Math.Min(Globals.MajorVer, Globals.PriorMajorVer), Globals.MinimumPeerMajorVersion(h1 - 1));
+            Assert.Equal(Globals.MajorVer, Globals.MinimumPeerMajorVersion(h1));
+            Globals.SlashableMessageV2Height = h1 + 1_000;
+            Assert.Equal(Globals.MajorVer, Globals.MinimumPeerMajorVersion(h1 + 2_000));
+        }
+
+        /// <summary>
+        /// Two builds of one major version would disagree on the V2 messages, so the release that sets the V2 height raises
+        /// the major version: from that height its peers must run it, below it the previous major is still a peer, so the
+        /// network upgrades one node at a time.
+        /// </summary>
+        [Fact]
+        public void PeerGate_RequiresTheV2Release_FromTheV2Height_AndAcceptsThePreviousBelowIt()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            var priorMajor = Globals.MajorVer;
+            var h1 = Math.Min(Globals.BitcoinAttestationRecordHeight, Globals.ValidatorBondHeight);
+            var v2 = h1 + 50_000;
+            Globals.MajorVer = priorMajor + 1;
+            Globals.SlashableMessageV2MajorVer = priorMajor + 1;
+            Globals.SlashableMessageV2Height = v2;
+
+            Assert.Equal(priorMajor, Globals.MinimumPeerMajorVersion(v2 - 1));
+            Assert.Equal(priorMajor + 1, Globals.MinimumPeerMajorVersion(v2));
+            Assert.Equal(priorMajor + 1, Globals.MinimumPeerMajorVersion(v2 + 100_000));
+            // Below the earlier release's own fork point its own rule still applies.
+            Assert.Equal(Math.Min(Globals.MajorVer, Globals.PriorMajorVer), Globals.MinimumPeerMajorVersion(h1 - 1));
+        }
+
+        /// <summary>
+        /// The V2 major version is one value for every network, the V2 height one per network: on a network whose V2 height
+        /// is not set yet, the gate is the earlier release's, and never lets in a peer that release would refuse.
+        /// </summary>
+        [Fact]
+        public void PeerGate_IsUnchanged_OnANetworkWhoseV2HeightIsNotSet()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            var priorMajor = Globals.MajorVer;
+            var h1 = Math.Min(Globals.BitcoinAttestationRecordHeight, Globals.ValidatorBondHeight);
+            Globals.MajorVer = priorMajor + 1;
+            Globals.SlashableMessageV2MajorVer = priorMajor + 1;
+            Globals.SlashableMessageV2Height = long.MaxValue;
+
+            Assert.Equal(priorMajor + 1, Globals.MinimumPeerMajorVersion(h1));
+            Assert.Equal(priorMajor + 1, Globals.MinimumPeerMajorVersion(h1 + 1_000_000));
+        }
+
+        /// <summary>
+        /// A network whose V2 height is set runs the release that names its major version: a V2 height set without the
+        /// version bump would let two builds that disagree on the messages peer with each other.
+        /// </summary>
+        [Fact]
+        public void V2Height_IsSetOnlyWithItsMajorVersion_OnEveryNetwork()
+        {
+            foreach (var (testnet, name) in new[] { (false, (string?)null), (true, null), (true, "marigold") })
+            {
+                Globals.IsTestNet = testnet;
+                Globals.IsCustomTestNet = false;
+                if (testnet) StartTestnetNode(new Config.Config { TestNet = true, TestNetName = name });
+                else Globals.ApplyNetworkHeights();
+                if (Globals.SlashableMessageV2Height != long.MaxValue)
+                    Assert.InRange(Globals.SlashableMessageV2MajorVer, 1, Globals.MajorVer);
+            }
         }
 
         [Fact]

@@ -25,6 +25,9 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly HttpClient _priorClient = BeaconClient.AssetDownloadClient;
         private readonly long _priorMaxAssetBytes = BeaconClient.MaxAssetBytes;
+        // Downloads here are judged on what they are, not on room: the asset folder and the disk are the machine's own.
+        private readonly long _priorMaxStored = BeaconClient.MaxStoredAssetBytes;
+        private readonly long _priorMinFree = BeaconClient.MinFreeDiskBytes;
         private byte[] _file = Array.Empty<byte>();
 
         private sealed class Beacon : HttpMessageHandler
@@ -41,12 +44,16 @@ namespace VerifiedXCore.Tests
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
             BeaconClient.AssetDownloadClient = new HttpClient(new Beacon(() => _file));
+            BeaconClient.MaxStoredAssetBytes = long.MaxValue / 4;
+            BeaconClient.MinFreeDiskBytes = 0;
         }
 
         public void Dispose()
         {
             BeaconClient.AssetDownloadClient = _priorClient;
             BeaconClient.MaxAssetBytes = _priorMaxAssetBytes;
+            BeaconClient.MaxStoredAssetBytes = _priorMaxStored;
+            BeaconClient.MinFreeDiskBytes = _priorMinFree;
             Globals.CustomPath = _priorCustomPath;
             RemoveContractFolders();
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }

@@ -49,6 +49,7 @@ namespace VerifiedXCore
             Globals.BridgeVoidKeepsLocksHeight = Globals.IsTestNet ? Globals.BridgeVoidKeepsLocksTestnetHeight : Globals.BridgeVoidKeepsLocksHeight;
             Globals.BridgeFailKeepsLocksHeight = Globals.IsTestNet ? Globals.BridgeFailKeepsLocksTestnetHeight : Globals.BridgeFailKeepsLocksHeight;
             Globals.VaultMinimumPositionHeight = Globals.IsTestNet ? Globals.VaultMinimumPositionTestnetHeight : Globals.VaultMinimumPositionHeight;
+            Globals.VaultRemainderMinimumHeight = Globals.IsTestNet ? Globals.VaultRemainderMinimumTestnetHeight : Globals.VaultRemainderMinimumHeight;
             Globals.RawDataVerbatimHeight = Globals.IsTestNet ? Globals.RawDataVerbatimTestnetHeight : Globals.RawDataVerbatimHeight;
             Globals.ContractBodyKeySpellingHeight = Globals.IsTestNet ? Globals.ContractBodyKeySpellingTestnetHeight : Globals.ContractBodyKeySpellingHeight;
             Globals.ContractRunLimitsHeight = Globals.IsTestNet ? Globals.ContractRunLimitsTestnetHeight : Globals.ContractRunLimitsHeight;
@@ -62,6 +63,9 @@ namespace VerifiedXCore
             Globals.ExitPartUnpaidRefundHeight = Globals.IsTestNet ? Globals.ExitPartUnpaidRefundTestnetHeight : Globals.ExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
+            Globals.StrictBookingAttestationsHeight = Globals.IsTestNet ? Globals.StrictBookingAttestationsTestnetHeight : Globals.StrictBookingAttestationsHeight;
+            Globals.TokenIconFormatHeight = Globals.IsTestNet ? Globals.TokenIconFormatTestnetHeight : Globals.TokenIconFormatHeight;
+            Globals.CanonicalReadsHeight = Globals.IsTestNet ? Globals.CanonicalReadsTestnetHeight : Globals.CanonicalReadsHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
             Globals.ReplacementRealSizeHeight = Globals.IsTestNet ? Globals.ReplacementRealSizeTestnetHeight : Globals.ReplacementRealSizeHeight;
             Globals.DownloadCertificateHeight = Globals.IsTestNet ? Globals.DownloadCertificateTestnetHeight : Globals.DownloadCertificateHeight;
@@ -124,6 +128,68 @@ namespace VerifiedXCore
             Globals.BtcNameSignerOwnsAddressHeight = Globals.IsTestNet ? Globals.LedgerRulesBatchTestnetHeight : Globals.BtcNameSignerOwnsAddressHeight;
             Globals.ValidatorBondHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight - 1 : Globals.ValidatorBondHeight;
             Globals.ValidatorBondGrandfatherHeight = Globals.IsTestNet ? Globals.BitcoinAttestationObserveTestnetHeight : Globals.ValidatorBondGrandfatherHeight;
+            Globals.SeatPopulationHeight = Globals.IsTestNet ? Globals.SeatPopulationTestnetHeight : Globals.SeatPopulationHeight;
+            Globals.SeatAnchorHeight = Globals.IsTestNet ? Globals.SeatAnchorTestnetHeight : Globals.SeatAnchorHeight;
+            Globals.SeatRolesHeight = Globals.IsTestNet ? Globals.SeatRolesTestnetHeight : Globals.SeatRolesHeight;
+            Globals.CeremonyStartSignedHeight = Globals.IsTestNet ? Globals.CeremonyStartSignedTestnetHeight : Globals.CeremonyStartSignedHeight;
+            Globals.SlashableMessageV2Height = Globals.IsTestNet ? Globals.SlashableMessageV2TestnetHeight : Globals.SlashableMessageV2Height;
+            Globals.SlashableMessageV2MajorVer = Globals.IsTestNet ? Globals.SlashableMessageV2MajorVerTestnet : Globals.SlashableMessageV2MajorVer;
+            Globals.EvidenceRecordHeight = Globals.IsTestNet ? Globals.EvidenceRecordTestnetHeight : Globals.EvidenceRecordHeight;
+            Globals.ReleaseProofHeight = Globals.IsTestNet ? Globals.ReleaseProofTestnetHeight : Globals.ReleaseProofHeight;
+            Globals.SlashBurnHeight = Globals.IsTestNet ? Globals.SlashBurnTestnetHeight : Globals.SlashBurnHeight;
+            Globals.ElectionSlashBurnHeight = Globals.IsTestNet ? Globals.ElectionSlashBurnTestnetHeight : Globals.ElectionSlashBurnHeight;
+            Globals.SlashEjectionCapHeight = Globals.IsTestNet ? Globals.SlashEjectionCapTestnetHeight : Globals.SlashEjectionCapHeight;
+            // The evidence window: the same on mainnet and the live testnet, whatever a custom testnet set before.
+            Globals.SigningRecordBlocks = Globals.SigningRecordStandardBlocks;
+            Globals.DrawnCommitteeHeight = Globals.IsTestNet ? Globals.DrawnCommitteeTestnetHeight : Globals.DrawnCommitteeHeight;
+            Globals.FinalityVoteHeight = Globals.IsTestNet ? Globals.FinalityVoteTestnetHeight : Globals.FinalityVoteHeight;
+            Globals.FinalityEnforceHeight = Globals.IsTestNet ? Globals.FinalityEnforceTestnetHeight : Globals.FinalityEnforceHeight;
+            Globals.FinalitySlashBurnHeight = Globals.IsTestNet ? Globals.FinalitySlashBurnTestnetHeight : Globals.FinalitySlashBurnHeight;
+            Globals.UnsweptResponseHeight = Globals.IsTestNet ? Globals.UnsweptResponseTestnetHeight : Globals.UnsweptResponseHeight;
+            Globals.StaggerMoveOnHeight = Globals.IsTestNet ? Globals.StaggerMoveOnTestnetHeight : Globals.StaggerMoveOnHeight;
+            Globals.MigrateFirstHeight = Globals.IsTestNet ? Globals.MigrateFirstTestnetHeight : Globals.MigrateFirstHeight;
+            Globals.KeyShareHoldHeight = Globals.IsTestNet ? Globals.KeyShareHoldTestnetHeight : Globals.KeyShareHoldHeight;
+            Globals.TrustModelRepairHeight = Globals.IsTestNet ? Globals.TrustModelRepairTestnetHeight : Globals.TrustModelRepairHeight;
+            Globals.SaleBuyerCapHeight = Globals.IsTestNet ? Globals.SaleBuyerCapTestnetHeight : Globals.SaleBuyerCapHeight;
+            Globals.ContractReadLimitsHeight = Globals.IsTestNet ? Globals.ContractReadLimitsTestnetHeight : Globals.ContractReadLimitsHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = Globals.IsTestNet ? Globals.BridgeUnpayableBurnRefundTestnetHeight : Globals.BridgeUnpayableBurnRefundHeight;
+            Globals.VaultFiguresHeight = Globals.IsTestNet ? Globals.VaultFiguresTestnetHeight : Globals.VaultFiguresHeight;
+            Globals.SharedCoinReplacementHeight = Globals.IsTestNet ? Globals.SharedCoinReplacementTestnetHeight : Globals.SharedCoinReplacementHeight;
+            Globals.VaultBlockTotalExactHeight = Globals.IsTestNet ? Globals.VaultBlockTotalExactTestnetHeight : Globals.VaultBlockTotalExactHeight;
+            Globals.VaultUidBoundHeight = Globals.IsTestNet ? Globals.VaultUidBoundTestnetHeight : Globals.VaultUidBoundHeight;
+            Globals.TakeoverPayoutBoundHeight = Globals.IsTestNet ? Globals.TakeoverPayoutBoundTestnetHeight : Globals.TakeoverPayoutBoundHeight;
+            Globals.CoinBacksHeight = Globals.IsTestNet ? Globals.CoinBacksTestnetHeight : Globals.CoinBacksHeight;
+            Globals.DepthAtCreditHeight = Globals.IsTestNet ? Globals.DepthAtCreditTestnetHeight : Globals.DepthAtCreditHeight;
+            Globals.ReplacedKeyCoinsHeight = Globals.IsTestNet ? Globals.ReplacedKeyCoinsTestnetHeight : Globals.ReplacedKeyCoinsHeight;
+            Globals.VaultFeesBookedHeight = Globals.IsTestNet ? Globals.VaultFeesBookedTestnetHeight : Globals.VaultFeesBookedHeight;
+            Globals.VaultChangingHandsHeight = Globals.IsTestNet ? Globals.VaultChangingHandsTestnetHeight : Globals.VaultChangingHandsHeight;
+            Globals.SweepRateRingHeight = Globals.IsTestNet ? Globals.SweepRateRingTestnetHeight : Globals.SweepRateRingHeight;
+            Globals.MembershipChainStartRequiredHeight = Globals.IsTestNet ? Globals.MembershipChainStartRequiredTestnetHeight : Globals.MembershipChainStartRequiredHeight;
+            Globals.RekeyFloorStepHeight = Globals.IsTestNet ? Globals.RekeyFloorStepTestnetHeight : Globals.RekeyFloorStepHeight;
+            Globals.CheckBlockHealthHeight = Globals.IsTestNet ? Globals.CheckBlockHealthTestnetHeight : Globals.CheckBlockHealthHeight;
+            Globals.RekeyPackageHashRecordedHeight = Globals.IsTestNet ? Globals.RekeyPackageHashRecordedTestnetHeight : Globals.RekeyPackageHashRecordedHeight;
+            Globals.StoredReadBudgetHeight = Globals.IsTestNet ? Globals.StoredReadBudgetTestnetHeight : Globals.StoredReadBudgetHeight;
+            Globals.NftSaleFieldBoundHeight = Globals.IsTestNet ? Globals.NftSaleFieldBoundTestnetHeight : Globals.NftSaleFieldBoundHeight;
+            Globals.MembershipUncarriedReplaceHeight = Globals.IsTestNet ? Globals.MembershipUncarriedReplaceTestnetHeight : Globals.MembershipUncarriedReplaceHeight;
+            Globals.AttestationOutageSuspendHeight = Globals.IsTestNet ? Globals.AttestationOutageSuspendTestnetHeight : Globals.AttestationOutageSuspendHeight;
+            Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
+            Globals.BtcOwnNodeRequiredHeight = Globals.IsTestNet ? Globals.BtcOwnNodeRequiredTestnetHeight : Globals.BtcOwnNodeRequiredHeight;
+            Globals.SaleEntriesPaymentsOnlyHeight = Globals.IsTestNet ? Globals.SaleEntriesPaymentsOnlyTestnetHeight : Globals.SaleEntriesPaymentsOnlyHeight;
+            Globals.RewriteRuleTypesHeight = Globals.IsTestNet ? Globals.RewriteRuleTypesTestnetHeight : Globals.RewriteRuleTypesHeight;
+            Globals.VaultMadeWithinInputsHeight = Globals.IsTestNet ? Globals.VaultMadeWithinInputsTestnetHeight : Globals.VaultMadeWithinInputsHeight;
+            Globals.UnplannableBurnRefundHeight = Globals.IsTestNet ? Globals.UnplannableBurnRefundTestnetHeight : Globals.UnplannableBurnRefundHeight;
+            Globals.PrivateTxContractsNamedHeight = Globals.IsTestNet ? Globals.PrivateTxContractsNamedTestnetHeight : Globals.PrivateTxContractsNamedHeight;
+            Globals.NftPurchaseKeyCapHeight = Globals.IsTestNet ? Globals.NftPurchaseKeyCapTestnetHeight : Globals.NftPurchaseKeyCapHeight;
+            Globals.WithdrawalGateBlockHeightHeight = Globals.IsTestNet ? Globals.WithdrawalGateBlockHeightTestnetHeight : Globals.WithdrawalGateBlockHeightHeight;
+            Globals.CommitmentDefaultFieldsHeight = Globals.IsTestNet ? Globals.CommitmentDefaultFieldsTestnetHeight : Globals.CommitmentDefaultFieldsHeight;
+            // END v2 testnet
+            // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
+            Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
+            Globals.CommitteeSeedDeadlineBlocks = Globals.CommitteeSeedDeadlineStandardBlocks;
+            Globals.FinalityEpochBlocks = Globals.FinalityEpochStandardBlocks;
+            Globals.PinnedCheckpoints = (Globals.IsTestNet ? Globals.PinnedCheckpointsTestnet : Globals.PinnedCheckpointsMainnet).ToList();
+            Globals.CheckpointPins = (Globals.IsTestNet ? Globals.CheckpointPinsTestnet : Globals.CheckpointPinsMainnet).ToList();
+            Globals.BaseBridgeV6Height = Globals.IsTestNet ? Globals.BaseBridgeV6TestnetHeight : Globals.BaseBridgeV6Height;
             Globals.SaleStartBidRulesHeight = Globals.IsTestNet ? Globals.FundLossAuditTestnetHeight : Globals.SaleStartBidRulesHeight;
             Globals.SalePaymentSharesHeight = Globals.IsTestNet ? Globals.SalePaymentSharesTestnetHeight : Globals.SalePaymentSharesHeight;
             Globals.BridgeVoteOncePerCasterHeight = Globals.IsTestNet ? Globals.BridgeVoteOncePerCasterTestnetHeight : Globals.BridgeVoteOncePerCasterHeight;
@@ -151,11 +217,54 @@ namespace VerifiedXCore
             Globals.MembershipChainHeight = Globals.IsTestNet ? Globals.MembershipChainTestnetHeight : Globals.MembershipChainHeight;
             Globals.MembershipAnchorRecordHash = Globals.IsTestNet ? Globals.MembershipAnchorRecordHashTestnet : Globals.MembershipAnchorRecordHash;
             if (Globals.IsTestNet) Globals.ShieldedSupplyCorrections.Clear(); // the testnet pool was never forged against
+            Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.IsTestNet ? Globals.ChainEpochsTestnet : Globals.ChainEpochsMainnet);
+            Globals.SlashCorrections = Globals.IsTestNet ? Globals.SlashCorrectionsTestnet : Globals.SlashCorrectionsMainnet;
+            Globals.SlashResumes = Globals.IsTestNet ? Globals.SlashResumesTestnet : Globals.SlashResumesMainnet;
             if (Globals.IsCustomTestNet) ApplyCustomTestNetHeights();
             // A bridge exit names the Base address that burned only from ExitPartRefundHeight, and from
             // VaultShortfallSharedFromStartHeight an exit part's unpaid share is refunded to that address: the second is
             // never before the first, on any network.
             Globals.VaultShortfallSharedFromStartHeight = Math.Max(Globals.VaultShortfallSharedFromStartHeight, Globals.ExitPartRefundHeight);
+            // The roles read the seats only once the seats are kept, evidence names messages only in the form that names
+            // the chain, and the Base list is the seats only once the roles read them: on any network.
+            Globals.SeatRolesHeight = Math.Max(Globals.SeatRolesHeight, Globals.SeatPopulationHeight);
+            Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.SlashableMessageV2Height);
+            // Evidence is read with its dates as text and signed in the canonical form: never before either rule.
+            Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.CanonicalSignatureHeight);
+            Globals.EvidenceRecordHeight = Math.Max(Globals.EvidenceRecordHeight, Globals.DataDatesAsTextHeight);
+            // A release proof is checked only on the text that carries it, nothing burns before it is recorded, and an
+            // election record burns only once an attestation does: on any network. Nothing burns before the release proof
+            // judges released re-signs either, nor where the membership chain does not judge the block: the record checks
+            // that keep a slashed address off a committee read the chain's records, so the burn is above the block that
+            // starts the chain.
+            Globals.ReleaseProofHeight = Math.Max(Globals.ReleaseProofHeight, Globals.SlashableMessageV2Height);
+            Globals.SlashBurnHeight = Math.Max(Math.Max(Globals.SlashBurnHeight, Globals.EvidenceRecordHeight), Math.Max(Globals.ReleaseProofHeight,
+                Globals.MembershipChainHeight == long.MaxValue ? long.MaxValue : Globals.MembershipChainHeight + 1));
+            // Roles end for an address no bond held as of a block's parent, so the burn is at least two blocks above the one
+            // that seeds the bonds: at or below it every caster reads unbonded, and one block above it a bond released at its
+            // first look reads differently while the block is judged and when it is rebuilt.
+            Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight,
+                Globals.ValidatorBondHeight >= long.MaxValue - 2 ? long.MaxValue : Globals.ValidatorBondHeight + 2);
+            // No offence burns without the ejection cap: every burn height is at or above it, on any network.
+            Globals.SlashBurnHeight = Math.Max(Globals.SlashBurnHeight, Globals.SlashEjectionCapHeight);
+            Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashEjectionCapHeight);
+            Globals.ElectionSlashBurnHeight = Math.Max(Globals.ElectionSlashBurnHeight, Globals.SlashBurnHeight);
+            // The key-share hold lengthens the evidence-window hold, so it starts no earlier; and it holds a leaving seat only
+            // while its keys move, so it starts no earlier than a leaving seat migrating first: on any network.
+            Globals.KeyShareHoldHeight = Math.Max(Globals.KeyShareHoldHeight, Math.Max(Globals.SlashBurnHeight, Globals.MigrateFirstHeight));
+            // A committee is drawn only from seats the roles read, under the membership chain and the election that ratifies
+            // it; votes are cast by the seats, name the chain and can be evidence; nothing acts on finality before it is
+            // recorded, and a finality vote burns only once an attestation does: on any network.
+            Globals.DrawnCommitteeHeight = Math.Max(Globals.DrawnCommitteeHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.MembershipChainHeight, Globals.VreeActivationHeight)));
+            Globals.FinalityVoteHeight = Math.Max(Globals.FinalityVoteHeight, Math.Max(Globals.SeatRolesHeight, Math.Max(Globals.SlashableMessageV2Height, Globals.EvidenceRecordHeight)));
+            Globals.FinalityEnforceHeight = Math.Max(Globals.FinalityEnforceHeight, Globals.FinalityVoteHeight);
+            Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Math.Max(Globals.FinalityVoteHeight, Globals.SlashBurnHeight));
+            Globals.FinalitySlashBurnHeight = Math.Max(Globals.FinalitySlashBurnHeight, Globals.SlashEjectionCapHeight);
+            Globals.BaseBridgeV6Height = Math.Max(Globals.BaseBridgeV6Height, Globals.SeatRolesHeight);
+            // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
+            // burn height) stops it here, as unreadable chain epochs do.
+            Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
+            Services.SlashResumes.Validate(Globals.SlashResumes, Globals.SlashBurnHeight);
         }
 
         /// <summary>
@@ -190,6 +299,7 @@ namespace VerifiedXCore
         /// Marigold's tip at 51,143, room to upgrade every Marigold node first.
         /// </summary>
         public const long CustomTestNetDecemberRulesHeight = 60_000;
+
 
         /// <summary>
         /// Marigold's height for the rules of the Bitcoin attestation batch of December 2026: above its tip on the day they
@@ -234,14 +344,26 @@ namespace VerifiedXCore
         public const string MembershipAnchorRecordHashTestnet = "a0dbf7253d9dc45efd51924b1d4047bf5543e746a90e402b27aab0fc80ea9ae7";
 
         /// <summary>
-        /// The membership chain on Marigold. Added after Marigold passed <see cref="CustomTestNetLateRulesHeight"/>'s
-        /// planning tip, so a later block again. PLACEHOLDER: to be set to Marigold's tip plus about 3,000 before this
-        /// reaches devnet, with <see cref="CustomTestNetMembershipAnchorRecordHash"/> pinned the same day; until the anchor
-        /// is set the chain's rules do not start here at any height.
+        /// The membership chain on Marigold. Until <see cref="CustomTestNetMembershipAnchorRecordHash"/> is pinned the chain's
+        /// rules do not start here at any height; once it is, the chain starts at the first block that carries it, which every
+        /// producer holding the anchor makes (MembershipChain.AttachPending). Not to be raised: the drawn committees and the
+        /// rules that follow them take the later of their own height and this one (ApplyNetworkHeights), and they are active
+        /// on Marigold already.
         /// </summary>
         public const long CustomTestNetMembershipChainHeight = 60_000;
 
-        /// <summary>The record Marigold's membership chain starts from. Empty: not started (pinned with the height).</summary>
+        /// <summary>
+        /// The record Marigold's membership chain starts from. Empty: not started. Pinned on release day, and before
+        /// Globals.MembershipChainStartRequiredHeight (MembershipChain.NotStartedRefusal) is reached:
+        /// <list type="bullet">
+        /// <item>the newest ScheduledRotation (or election) every node reports (valapi GetMembershipRecord on the seeds and a
+        /// sample of validators, the same sequence and hash): Marigold starts a term every 600 blocks, so every record is
+        /// inside one, and the chain reads no record below its anchor;</item>
+        /// <item>recent: the block that starts the chain carries the anchor and every record after it, at most
+        /// MembershipChain.MaxActivationRunRecords, and a record past that count could not be carried later.</item>
+        /// </list>
+        /// Read 2026-12-12 at tip 117,417: head record 209 (Promotion, from 117,120) on all three seeds, after rotation 208.
+        /// </summary>
         public const string CustomTestNetMembershipAnchorRecordHash = "";
 
         /// <summary>
@@ -250,6 +372,133 @@ namespace VerifiedXCore
         /// if the devnet is near it before the rollout.
         /// </summary>
         public const long CustomTestNetExitPartUnpaidRefundHeight = 72_000;
+
+        /// <summary>
+        /// <see cref="VaultRemainderMinimumHeight"/> on Marigold. Added with Marigold's tip about 111,500 on 11 December 2026,
+        /// so a later block again: 120,000 leaves about a day (7,200 blocks a day) to upgrade every Marigold node first. Move
+        /// it if the devnet is near it before the rollout.
+        /// </summary>
+        public const long CustomTestNetVaultRemainderMinimumHeight = 123_000;
+
+        /// <summary>
+        /// Marigold's height for the trust-model rules (the seats, slashing, drawn committees and finality, the Base V6
+        /// contract, and the key and exit rules after them): released 10 Dec 2026 at Marigold's tip 106,536, about three
+        /// hours ahead.
+        /// </summary>
+        public const long CustomTestNetTrustModelRulesHeight = 107_500;
+        /// <summary>
+        /// Marigold's height for the burns (Globals.SlashBurnHeight, ElectionSlashBurnHeight, FinalitySlashBurnHeight): a day
+        /// (7,200 blocks) after its trust-model height, so the rules run a day before anything is burned. The key-share hold
+        /// starts no earlier than the burn (ApplyNetworkHeights), so it is here too.
+        /// </summary>
+        public const long CustomTestNetSlashBurnRulesHeight = CustomTestNetTrustModelRulesHeight + 7_200;
+        /// <summary>
+        /// The major version of the release that sets Marigold's trust-model heights (Globals.SlashableMessageV2MajorVer):
+        /// from its V2 height a peer must run it, and below it the previous major is still a peer.
+        /// </summary>
+        public const int CustomTestNetSlashableMessageV2MajorVer = 11;
+        /// <summary>
+        /// Marigold's seat anchor (Globals.SeatAnchorHeight): its tip on the day the trust-model heights were released, a block
+        /// already mined. Without it Marigold took the live testnet's 0, no bond was funded by it, and the first P was empty:
+        /// the first drawn term would have lapsed with no seats to elect its successor.
+        /// </summary>
+        public const long CustomTestNetSeatAnchorHeight = 106_536;
+        /// <summary>
+        /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
+        /// it). Set to Marigold's trust-model height.
+        /// </summary>
+        public const long CustomTestNetSeatPopulationHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetSeatRolesHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetCeremonyStartSignedHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetSlashableMessageV2Height = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetEvidenceRecordHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetBaseBridgeV6Height = CustomTestNetTrustModelRulesHeight;
+        /// <summary>
+        /// Marigold's slashing heights (Globals.ReleaseProofHeight, SlashBurnHeight, ElectionSlashBurnHeight): the release proof
+        /// at its trust-model height, the burns at its burn height.
+        /// </summary>
+        public const long CustomTestNetReleaseProofHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetSlashBurnHeight = CustomTestNetSlashBurnRulesHeight;
+        public const long CustomTestNetElectionSlashBurnHeight = CustomTestNetSlashBurnRulesHeight;
+        /// <summary>
+        /// Marigold's corrections (Globals.SlashCorrections), for the drill: pinned in the release that runs it, above its
+        /// SlashBurnHeight. Empty. Set only here (and by the tests).
+        /// </summary>
+        public static IReadOnlyList<Services.SlashCorrection> CustomTestNetSlashCorrections { get; internal set; } = Array.Empty<Services.SlashCorrection>();
+        /// <summary>
+        /// Marigold's height for the ejection cap (Globals.SlashEjectionCapHeight): its attestation burn height, read from that
+        /// constant so the cap moves with it. No burn height is ever below the cap, so Marigold's three burn heights stay
+        /// where they are set.
+        /// </summary>
+        public const long CustomTestNetSlashEjectionCapHeight = CustomTestNetSlashBurnHeight;
+        /// <summary>Marigold's resumes (Globals.SlashResumes), for a pause drill: pinned in the release that runs it. Empty. Set only here (and by the tests).</summary>
+        public static IReadOnlyList<Services.SlashResume> CustomTestNetSlashResumes { get; internal set; } = Array.Empty<Services.SlashResume>();
+        /// <summary>
+        /// Marigold's heights for drawn committees and finality (Globals.DrawnCommitteeHeight, FinalityVoteHeight,
+        /// FinalityEnforceHeight, FinalitySlashBurnHeight): its trust-model height, the finality burn at its burn height.
+        /// </summary>
+        public const long CustomTestNetDrawnCommitteeHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetFinalityVoteHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetFinalityEnforceHeight = CustomTestNetTrustModelRulesHeight;
+        public const long CustomTestNetFinalitySlashBurnHeight = CustomTestNetSlashBurnRulesHeight;
+        /// <summary>Marigold's height for the response to a key a departed holder still has a share of (Globals.UnsweptResponseHeight): its trust-model height.</summary>
+        public const long CustomTestNetUnsweptResponseHeight = CustomTestNetTrustModelRulesHeight;
+        /// <summary>Marigold's height for the stagger moving on past a stuck pick (Globals.StaggerMoveOnHeight): its trust-model height.</summary>
+        public const long CustomTestNetStaggerMoveOnHeight = CustomTestNetTrustModelRulesHeight;
+        /// <summary>Marigold's height for a leaving seat migrating first (Globals.MigrateFirstHeight): its trust-model height.</summary>
+        public const long CustomTestNetMigrateFirstHeight = CustomTestNetTrustModelRulesHeight;
+        /// <summary>Marigold's height for the key-share hold of an exited bond (Globals.KeyShareHoldHeight): its burn height, as the hold starts no earlier than the burn.</summary>
+        public const long CustomTestNetKeyShareHoldHeight = CustomTestNetSlashBurnRulesHeight;
+        /// <summary>
+        /// Marigold's height for the strict booking attestations (Globals.StrictBookingAttestationsHeight): a seat change point
+        /// (107,500 + 32 x 600), about two days past Marigold's tip on 11 December 2026, so every node runs the rule before it.
+        /// </summary>
+        public const long CustomTestNetStrictBookingAttestationsHeight = 126_700;
+        /// <summary>
+        /// Marigold's height for the trust model's repairs (Globals.TrustModelRepairHeight): the trust model already ran there
+        /// without them, so they start above the blocks made before them. A seat change point (107,500 + 9 x 600), four change
+        /// points past Marigold's tip of 110,422 on 11 December 2026 at 17:53 UTC, so every node is rolled one caster at a
+        /// time between change points before it.
+        /// </summary>
+        public const long CustomTestNetTrustModelRepairHeight = 112_900;
+        /// <summary>
+        /// Marigold's height for the rules answering ChainSecurity's second report (December 2026): above its tip on the
+        /// day they merge, so no block mined before every node ran them is judged by them. Marigold's tip was 110,422 on
+        /// 11 December 2026 and moves about 5,000 a day; checked against the tip on merge day.
+        /// </summary>
+        public const long CustomTestNetReportV2RulesHeight = 135_000;
+        public const long CustomTestNetSecondCheckRulesHeight = 145_000;
+        /// <summary>
+        /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
+        /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
+        /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
+        /// </summary>
+        public const long CustomTestNetContractReadLimitsHeight = 123_000;
+        /// <summary>
+        /// Marigold's change points come every 600 blocks, so a term's seed must be fixed nearer and ready sooner (its signet
+        /// is mined by the farm); its checkpoints come every 10 blocks so finality can be soaked in hours.
+        /// </summary>
+        public const long CustomTestNetCommitteeSeedLagBitcoinBlocks = 2L;
+        public const long CustomTestNetCommitteeSeedDeadlineBlocks = 60L;
+        public const long CustomTestNetFinalityEpochBlocks = 10L;
+
+        /// <summary>
+        /// Marigold runs the seats on a short clock, so a seat's age, the join pace and the change points can be soaked in
+        /// days, not months: two days of age, a change point every 600 blocks, the join pace counted over two days. The
+        /// live testnet and mainnet keep the real values.
+        /// </summary>
+        public const long CustomTestNetSeatAgeBlocks = 14_400L;
+        public const long CustomTestNetSeatChangePointBlocks = 600L;
+        public const long CustomTestNetSeatJoinWindowBlocks = 14_400L;
+        /// <summary>On the same short clock: suspended after half a day of silence, an exit two days after that.</summary>
+        public const long CustomTestNetSeatSuspendBlocks = 3_600L;
+        public const long CustomTestNetSeatSuspendedExitBlocks = 14_400L;
+        /// <summary>On the same short clock: a holder silent for 1,200 blocks counts as gone, a re-key is given 2,400, the move to the pair ends after 14,400.</summary>
+        public const long CustomTestNetSeatWatchBlocks = 1_200L;
+        public const long CustomTestNetRekeyBudgetBlocks = 2_400L;
+        public const long CustomTestNetPairMoveLastBlocks = 14_400L;
+        /// <summary>The signing record's window on the same short clock: one change point.</summary>
+        public const long CustomTestNetSigningRecordBlocks = 600L;
 
         /// <summary>
         /// The custom testnet's heights, over the testnet ones. Config.ProcessConfig selects a custom testnet after
@@ -318,6 +567,8 @@ namespace VerifiedXCore
             Globals.ExitPartUnpaidRefundHeight = CustomTestNetExitPartUnpaidRefundHeight;
             Globals.BridgeExitFullReferenceHeight = CustomTestNetDecemberRulesHeight;
             Globals.OrphanedPaymentBookingHeight = CustomTestNetDecemberRulesHeight;
+            Globals.StrictBookingAttestationsHeight = CustomTestNetStrictBookingAttestationsHeight;
+            Globals.CanonicalReadsHeight = CustomTestNetReportV2RulesHeight;
             Globals.CanonicalSignatureHeight = CustomTestNetDecemberRulesHeight;
             Globals.ReplacementRealSizeHeight = CustomTestNetDecemberRulesHeight;
             Globals.DownloadCertificateHeight = CustomTestNetDecemberRulesHeight;
@@ -357,9 +608,82 @@ namespace VerifiedXCore
             Globals.BridgeVotesBoundToAttemptHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeAllocationsSignableHeight = CustomTestNetLateRulesHeight;
             Globals.BridgeLockPartMinimumHeight = CustomTestNetLateRulesHeight;
+            Globals.VaultRemainderMinimumHeight = CustomTestNetVaultRemainderMinimumHeight;
             Globals.BaseCasterCatchUpHeight = CustomTestNetBaseCasterCatchUpHeight;
             Globals.MembershipChainHeight = CustomTestNetMembershipChainHeight;
             Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;
+            Globals.SeatAnchorHeight = CustomTestNetSeatAnchorHeight;
+            Globals.SeatPopulationHeight = CustomTestNetSeatPopulationHeight;
+            Globals.SeatRolesHeight = CustomTestNetSeatRolesHeight;
+            Globals.CeremonyStartSignedHeight = CustomTestNetCeremonyStartSignedHeight;
+            Globals.SlashableMessageV2Height = CustomTestNetSlashableMessageV2Height;
+            Globals.SlashableMessageV2MajorVer = CustomTestNetSlashableMessageV2MajorVer;
+            Globals.EvidenceRecordHeight = CustomTestNetEvidenceRecordHeight;
+            Globals.ReleaseProofHeight = CustomTestNetReleaseProofHeight;
+            Globals.SlashBurnHeight = CustomTestNetSlashBurnHeight;
+            Globals.ElectionSlashBurnHeight = CustomTestNetElectionSlashBurnHeight;
+            Globals.SlashEjectionCapHeight = CustomTestNetSlashEjectionCapHeight;
+            Globals.DrawnCommitteeHeight = CustomTestNetDrawnCommitteeHeight;
+            Globals.FinalityVoteHeight = CustomTestNetFinalityVoteHeight;
+            Globals.FinalityEnforceHeight = CustomTestNetFinalityEnforceHeight;
+            Globals.FinalitySlashBurnHeight = CustomTestNetFinalitySlashBurnHeight;
+            Globals.UnsweptResponseHeight = CustomTestNetUnsweptResponseHeight;
+            Globals.StaggerMoveOnHeight = CustomTestNetStaggerMoveOnHeight;
+            Globals.MigrateFirstHeight = CustomTestNetMigrateFirstHeight;
+            Globals.KeyShareHoldHeight = CustomTestNetKeyShareHoldHeight;
+            Globals.TrustModelRepairHeight = CustomTestNetTrustModelRepairHeight;
+            Globals.SaleBuyerCapHeight = CustomTestNetReportV2RulesHeight;
+            Globals.ContractReadLimitsHeight = CustomTestNetContractReadLimitsHeight;
+            Globals.BridgeUnpayableBurnRefundHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultFiguresHeight = CustomTestNetReportV2RulesHeight;
+            Globals.SharedCoinReplacementHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultBlockTotalExactHeight = CustomTestNetReportV2RulesHeight;
+            Globals.TokenIconFormatHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultUidBoundHeight = CustomTestNetReportV2RulesHeight;
+            Globals.TakeoverPayoutBoundHeight = CustomTestNetReportV2RulesHeight;
+            Globals.CoinBacksHeight = CustomTestNetReportV2RulesHeight;
+            Globals.DepthAtCreditHeight = CustomTestNetReportV2RulesHeight;
+            Globals.ReplacedKeyCoinsHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultFeesBookedHeight = CustomTestNetReportV2RulesHeight;
+            Globals.VaultChangingHandsHeight = CustomTestNetReportV2RulesHeight;
+            Globals.SweepRateRingHeight = CustomTestNetReportV2RulesHeight;
+            Globals.MembershipChainStartRequiredHeight = CustomTestNetReportV2RulesHeight;
+            Globals.RekeyFloorStepHeight = CustomTestNetReportV2RulesHeight;
+            Globals.CheckBlockHealthHeight = CustomTestNetReportV2RulesHeight;
+            Globals.RekeyPackageHashRecordedHeight = CustomTestNetReportV2RulesHeight;
+            Globals.StoredReadBudgetHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.NftSaleFieldBoundHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.MembershipUncarriedReplaceHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.AttestationOutageSuspendHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.SweepAndStepAgreeHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.SaleEntriesPaymentsOnlyHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.RewriteRuleTypesHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.VaultMadeWithinInputsHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.UnplannableBurnRefundHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.PrivateTxContractsNamedHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.NftPurchaseKeyCapHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.WithdrawalGateBlockHeightHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.CommitmentDefaultFieldsHeight = CustomTestNetSecondCheckRulesHeight;
+            // END v2 marigold
+            Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
+            Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;
+            Globals.SeatChangePointBlocks = CustomTestNetSeatChangePointBlocks;
+            Globals.SeatJoinWindowBlocks = CustomTestNetSeatJoinWindowBlocks;
+            Globals.SeatSuspendBlocks = CustomTestNetSeatSuspendBlocks;
+            Globals.SeatSuspendedExitBlocks = CustomTestNetSeatSuspendedExitBlocks;
+            Globals.SeatWatchBlocks = CustomTestNetSeatWatchBlocks;
+            Globals.RekeyBudgetBlocks = CustomTestNetRekeyBudgetBlocks;
+            Globals.PairMoveLastBlocks = CustomTestNetPairMoveLastBlocks;
+            Globals.SigningRecordBlocks = CustomTestNetSigningRecordBlocks;
+            Globals.CommitteeSeedLagBitcoinBlocks = CustomTestNetCommitteeSeedLagBitcoinBlocks;
+            Globals.CommitteeSeedDeadlineBlocks = CustomTestNetCommitteeSeedDeadlineBlocks;
+            Globals.FinalityEpochBlocks = CustomTestNetFinalityEpochBlocks;
+            Globals.PinnedCheckpoints = new List<Services.PinnedCheckpoint>(); // a custom testnet's own pins, if ever, come with its release
+            Globals.CheckpointPins = new List<Services.CheckpointPin>();
+            // A custom testnet's epochs come from its configuration: the farm raises the epoch when it rolls the chain back.
+            Globals.ChainEpochList = Services.ChainEpochs.Parse(Globals.CustomTestNetChainEpochs);
+            Globals.SlashCorrections = CustomTestNetSlashCorrections;
+            Globals.SlashResumes = CustomTestNetSlashResumes;
         }
     }
 }

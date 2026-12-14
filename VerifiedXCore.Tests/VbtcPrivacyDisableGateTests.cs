@@ -32,16 +32,35 @@ namespace VerifiedXCore.Tests
             Globals.VbtcPrivacyDisableHeight = _originalDisableHeight;
         }
 
-        /// <summary>Oversized Data makes VerifyPrivateTX fail deterministically at its first check,
-        /// proving the TX passed (or was stopped by) the disable gate without touching DB state.</summary>
-        private static Transaction MakeTx(TransactionType type) => new Transaction
+        /// <summary>A timestamp no node takes makes VerifyPrivateTX fail deterministically at its first check after the
+        /// Data cap (which is judged before the gate), proving the TX passed (or was stopped by) the disable gate without
+        /// touching DB state.</summary>
+        private const string PastTheGate = "The timestamp of this transaction is too old or too far in the future.";
+
+        /// <summary>A shield is signed by its sender over its hash at <paramref name="blockHeight"/> (admission: tip + 1), as
+        /// VerifyTX checks before the gate; the other types carry a placeholder hash, checked only after it.</summary>
+        private static Transaction MakeTx(TransactionType type, long? blockHeight = null)
         {
-            TransactionType = type,
-            FromAddress = "someAddress",
-            ToAddress = "Shielded_Pool",
-            Hash = "vbtc_privacy_gate_test_" + type,
-            Data = new string('A', Globals.MaxPrivateTxDataSize + 1)
-        };
+            var tx = new Transaction
+            {
+                TransactionType = type,
+                FromAddress = "someAddress",
+                ToAddress = "Shielded_Pool",
+                Amount = 0.0M,
+                Fee = 0.0M,
+                Hash = "vbtc_privacy_gate_test_" + type,
+                Data = new string('A', 16)
+            };
+            if (PrivateTransactionTypes.IsTransparentShield(type))
+            {
+                var key = new VerifiedXCore.EllipticCurve.PrivateKey("secp256k1");
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                tx.FromAddress = VerifiedXCore.Data.AccountData.GetHumanAddress(pub);
+                tx.BuildPrivate(blockHeight ?? Globals.LastBlock.Height + 1);
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
+            }
+            return tx;
+        }
 
         [Theory]
         [InlineData(TransactionType.VBTC_V2_SHIELD)]
@@ -71,7 +90,7 @@ namespace VerifiedXCore.Tests
 
             Assert.False(ok);
             Assert.NotEqual(DisabledMessage, message);
-            Assert.Contains("MaxPrivateTxDataSize", message);
+            Assert.Equal(PastTheGate, message);
         }
 
         [Theory]
@@ -100,11 +119,11 @@ namespace VerifiedXCore.Tests
             Globals.VbtcPrivacyDisableHeight = 1000;
             Globals.LastBlock = new Block { Height = 5000 }; // tip far past the gate
 
-            var (ok, message) = await TransactionValidatorService.VerifyTX(MakeTx(type), blockHeight: 500);
+            var (ok, message) = await TransactionValidatorService.VerifyTX(MakeTx(type, 500), blockHeight: 500);
 
             Assert.False(ok);
             Assert.NotEqual(DisabledMessage, message);
-            Assert.Contains("MaxPrivateTxDataSize", message);
+            Assert.Equal(PastTheGate, message);
         }
 
         [Theory]
@@ -116,7 +135,7 @@ namespace VerifiedXCore.Tests
             Globals.VbtcPrivacyDisableHeight = 1000;
             Globals.LastBlock = new Block { Height = 10 }; // tip below the gate
 
-            var (ok, message) = await TransactionValidatorService.VerifyTX(MakeTx(type), blockHeight: 1000);
+            var (ok, message) = await TransactionValidatorService.VerifyTX(MakeTx(type, 1000), blockHeight: 1000);
 
             Assert.False(ok);
             Assert.Equal(DisabledMessage, message);
@@ -150,7 +169,7 @@ namespace VerifiedXCore.Tests
 
             Assert.False(ok);
             Assert.NotEqual(DisabledMessage, message);
-            Assert.Contains("MaxPrivateTxDataSize", message);
+            Assert.Equal(PastTheGate, message);
         }
 
         [Fact]

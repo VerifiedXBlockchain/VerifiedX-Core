@@ -1,6 +1,9 @@
 using System;
+using System.Linq;
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Text;
+using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Utilities;
 using Xunit;
 
@@ -113,6 +116,92 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Hex(a), Hex(b));
             Assert.False(vrf.Verify(new byte[65], proof, alpha, out _));
             Assert.False(vrf.Verify(Array.Empty<byte>(), proof, alpha, out _));
+        }
+
+        // Proofs made on secp256k1 before the prover multiplied in constant time: the proof must not change.
+        public static TheoryData<string, string, string> Secp256k1ProofsBefore => new()
+        {
+            { "0000000000000000000000000000000000000000000000000000000000000001", "vfx-vrf-block|seed|1",
+              "0260b5f3de75928ae7ee4d67182762c058fa59f53d57bb8ed4b600c9d836b9ac7b03c0fb0d89a7123daa035d1fa9612dc2ec06bfcbda38d2f2944c7bfd18c02f6bb5d3ce68f9e02309bae27cfc1a81ec10" },
+            { "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140", "vfx-vrf-block|seed|2",
+              "03aeef19fcbb348632089504065819db61ed84b9cea1ad0625bc647ecc154a0ccbbad0d224839b5ac1276735a056b1fcb184a861e35f0dad5374efa8cdd00a9e1fca9dbf036154add7e67063b65114bbe8" },
+            { "1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff001", "vfx-vrf-block|seed|1000",
+              "03abedb0d9acc012b76dfadbe47f375e31304a5b93d7c73d9ed2b6733cee4aed4431f5519e68411f57ae747db68940a04d903457b2a2f11c151a133ebf045cedee9b2ed61fa08bcc99689d85d84dba3342" },
+            { "7e57c0de7e57c0de7e57c0de7e57c0de7e57c0de7e57c0de7e57c0de7e57c0de", "message",
+              "033e0604b76b785a61fc72a9854fc972ad6853f6784d48dcd4c37caf3bced77a8591832915f0aa6ac261eac39fcbe79fe1350d32a6ea023d2045381a7f4648f65b1d4c210fc0eceb5f603fc8ec5fb7b9e4" },
+            { "00000000000000000000ff00000000000000000000000000000000000000abcd", "",
+              "022cbbd1648e5ee8b1a788fb5984c39262f0e24b43b728c9288d4d98ce2bc611ee2afc13e57fb6146643fda071e9f2e6801f19a00f5fad2bb0298fde0d450604e175b1fc76f7fb17bf385da4b46dab0404" },
+            { "0000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "vfx-vrf-block|7f3a",
+              "038df3864aae8c77d2de6186b1fca96314f58738b5ce04ccee27cc5ff9d1e3244d872e6fc39332db652226f8ec654933c8b9d4e7a52ec641498be119843cb589ea8563cc7ce02ce493f96fbac1bdee8dc9" },
+        };
+
+        [Theory]
+        [MemberData(nameof(Secp256k1ProofsBefore))]
+        public void A_secp256k1_proof_is_the_one_made_before(string sk, string alpha, string pi)
+        {
+            var vrf = Ecvrf.Secp256k1;
+            var proof = vrf.Prove(Int(sk), Encoding.UTF8.GetBytes(alpha));
+            Assert.Equal(pi, Hex(proof));
+            Assert.True(vrf.Verify(vrf.PublicKeyOf(Int(sk)), proof, Encoding.UTF8.GetBytes(alpha), out var beta));
+            Assert.Equal(Hex(beta), Hex(vrf.ProofToHash(proof)!));
+        }
+
+        /// <summary>The proof as the plain (variable-time) multiplication gives it, step by step from RFC 9381 section 5.1.</summary>
+        private static byte[] PlainProof(BigInteger x, byte[] alpha)
+        {
+            var vrf = Ecvrf.Secp256k1;
+            var curve = Curves.secp256k1;
+            Point Mul(Point p, BigInteger n) => EcdsaMath.multiply(p, n % curve.N, curve.N, curve.A, curve.P);
+            var y = Mul(curve.G, x);
+            var h = vrf.EncodeToCurve(vrf.Encode(y), alpha);
+            var gamma = Mul(h, x);
+            var k = vrf.Nonce(x, vrf.Encode(h));
+            var challenge = SHA256.HashData(new byte[] { 0xFE, 0x02 }
+                .Concat(vrf.Encode(y)).Concat(vrf.Encode(h)).Concat(vrf.Encode(gamma))
+                .Concat(vrf.Encode(Mul(curve.G, k))).Concat(vrf.Encode(Mul(h, k))).Concat(new byte[] { 0x00 }).ToArray());
+            var c = Ecvrf.StringToInt(challenge.AsSpan(0, 16));
+            var s = (k + c * x) % curve.N;
+            return vrf.Encode(gamma).Concat(Ecvrf.IntToString(c, 16)).Concat(Ecvrf.IntToString(s, 32)).ToArray();
+        }
+
+        [Fact]
+        public void A_secp256k1_proof_is_the_plain_multiplications_proof_for_many_keys_and_messages()
+        {
+            var vrf = Ecvrf.Secp256k1;
+            var n = Curves.secp256k1.N;
+            var random = new Random(20261211);
+            for (var i = 0; i < 200; i++)
+            {
+                var bytes = new byte[32];
+                random.NextBytes(bytes);
+                var x = Ecvrf.StringToInt(bytes) >> random.Next(0, 250); // short keys too: their nonces and products still match
+                x %= n;
+                if (x.IsZero) x = BigInteger.One;
+                var alpha = new byte[random.Next(0, 80)];
+                random.NextBytes(alpha);
+
+                var proof = vrf.Prove(x, alpha);
+                Assert.Equal(Hex(PlainProof(x, alpha)), Hex(proof));
+                Assert.True(vrf.Verify(vrf.PublicKeyOf(x), proof, alpha, out var beta));
+                Assert.Equal(Hex(beta), Hex(vrf.ProofToHash(proof)!));
+            }
+        }
+
+        [Fact]
+        public void Proving_on_secp256k1_multiplies_by_no_secret_in_variable_time()
+        {
+            var alpha = Encoding.UTF8.GetBytes("vfx-vrf-block|seed|1000");
+            Ecvrf.VariableTimeMultipliesForTests = 0;
+            var proof = Ecvrf.Secp256k1.Prove(KeyA, alpha);
+            var publicKey = Ecvrf.Secp256k1.PublicKeyOf(KeyA);
+            Assert.Equal(0, Ecvrf.VariableTimeMultipliesForTests);
+
+            // The seam sees the variable-time path: checking a proof (public scalars) and the P-256 vectors' suite take it.
+            Assert.True(Ecvrf.Secp256k1.Verify(publicKey, proof, alpha, out _));
+            Assert.Equal(4, Ecvrf.VariableTimeMultipliesForTests);
+            Ecvrf.VariableTimeMultipliesForTests = 0;
+            Ecvrf.P256.Prove(KeyA, alpha);
+            Assert.Equal(4, Ecvrf.VariableTimeMultipliesForTests);
         }
     }
 }

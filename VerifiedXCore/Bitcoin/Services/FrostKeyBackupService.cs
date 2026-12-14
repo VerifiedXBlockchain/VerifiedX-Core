@@ -44,6 +44,61 @@ namespace VerifiedXCore.Bitcoin.Services
         /// garbage blob and overwrite the honest backup on every peer.
         /// </summary>
         public static string BuildStoreSignMessage(string ownerAddress, string smartContractUID, long timestamp,
+            int version, string? groupPublicKey, string? plaintextHash, string encryptedBlob, string? ceremonyLeader)
+        {
+            var message = BuildStoreSignMessage(ownerAddress, smartContractUID, timestamp, version, groupPublicKey, plaintextHash, encryptedBlob);
+            return string.IsNullOrEmpty(ceremonyLeader) ? message : $"{StoreWithLeaderPrefix}|{ceremonyLeader}|{message}";
+        }
+
+        /// <summary>
+        /// What begins the signed message of a store request that names its ceremony's leader. A request without one is
+        /// signed over the message alone, which begins with the owner's address: with this prefix and its bars, neither
+        /// message can be read as the other, and a leader cannot be added to or taken from a signed request.
+        /// </summary>
+        public const string StoreWithLeaderPrefix = "vfx-frost-backup-store-led";
+
+        /// <summary>
+        /// The leader of the ceremony a share was made in, as the owner's node names it in a store request: from this
+        /// node's own session of that ceremony, while it holds it and while no contract is on chain under the id (a
+        /// peer sets an unbound backup aside for its leader; a vault's own backup has no use for one). Null otherwise,
+        /// and the request is then sent in the form without a leader.
+        /// </summary>
+        internal static string? CeremonyLeaderToName(string ownerAddress, string smartContractUID, FrostValidatorKeyStore? keyStore) =>
+            NotOnChainYet(smartContractUID)
+                ? VerifiedXCore.Bitcoin.FROST.Models.FrostSessionStorage.CeremonyLeaderOf(smartContractUID, ownerAddress, keyStore?.GroupPublicKey, finishedOnly: true)
+                : null;
+
+        /// <summary>
+        /// Sends a store request to one peer. A request naming its ceremony's leader (<paramref name="namingLeader"/>) is
+        /// sent first when there is one; a peer that refuses it as not allowed (a build that knows only the request
+        /// without a leader finds its signature invalid) is sent <paramref name="plain"/>, which every build takes.
+        /// </summary>
+        private static async Task<HttpResponseMessage> PostStoreAsync(string url, string plain, string? namingLeader)
+        {
+            if (namingLeader != null)
+            {
+                var first = await _backupHttpClient.PostAsync(url, new StringContent(namingLeader, Encoding.UTF8, "application/json"));
+                if (first.StatusCode != System.Net.HttpStatusCode.Forbidden) return first;
+                first.Dispose();
+            }
+            return await _backupHttpClient.PostAsync(url, new StringContent(plain, Encoding.UTF8, "application/json"));
+        }
+
+        /// <summary>The store request naming <paramref name="ceremonyLeader"/>, signed by the owner; null when there is no leader to name or it cannot be signed.</summary>
+        private static string? StoreRequestNamingLeader(string? ceremonyLeader, string ownerAddress, string smartContractUID, long timestamp, string? groupPublicKey, string plaintextHash, string encryptedBlob)
+        {
+            if (string.IsNullOrEmpty(ceremonyLeader)) return null;
+            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(ownerAddress,
+                BuildStoreSignMessage(ownerAddress, smartContractUID, timestamp, BACKUP_VERSION, groupPublicKey, plaintextHash, encryptedBlob, ceremonyLeader));
+            if (string.IsNullOrEmpty(signature) || signature == "ERROR") return null;
+            return JsonConvert.SerializeObject(new
+            {
+                OwnerAddress = ownerAddress, SmartContractUID = smartContractUID, EncryptedBlob = encryptedBlob, PlaintextHash = plaintextHash,
+                Version = BACKUP_VERSION, GroupPublicKey = groupPublicKey ?? "", CeremonyLeader = ceremonyLeader, Timestamp = timestamp, Signature = signature,
+            });
+        }
+
+        public static string BuildStoreSignMessage(string ownerAddress, string smartContractUID, long timestamp,
             int version, string? groupPublicKey, string? plaintextHash, string encryptedBlob)
         {
             // Every field the peer stores is covered: an on-path change to GroupPublicKey (which
@@ -56,10 +111,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// What a validator signs to ask one peer for its key backups: the peer's address is in it, so the request is
         /// answered by that peer alone, and it has a prefix of its own and no dots, so it is no other message a node
-        /// verifies (a key ceremony's start is signed over "{session}.{leader}.{timestamp}").
+        /// verifies (a key ceremony's start is signed over "{session}.{leader}.{timestamp}"). With <paramref name="nonce"/>
+        /// (<see cref="NewRecoveryNonce"/>) the request is one a peer answers once: the message has a prefix of its own
+        /// then, so it is never the message of a request without one.
         /// </summary>
-        public static string BuildRecoverySignMessage(string requesterAddress, string peerAddress, long timestamp) =>
-            $"vfx-frost-backup-recover|{requesterAddress}|{peerAddress}|{timestamp}";
+        public static string BuildRecoverySignMessage(string requesterAddress, string peerAddress, long timestamp, string? nonce = null) =>
+            string.IsNullOrEmpty(nonce)
+                ? $"vfx-frost-backup-recover|{requesterAddress}|{peerAddress}|{timestamp}"
+                : $"vfx-frost-backup-recover-once|{requesterAddress}|{peerAddress}|{timestamp}|{nonce}";
+
+        /// <summary>A recovery request's nonce: 16 random bytes in lower-case hex (<see cref="FrostPeerKeyBackup.RecoveryNonceChars"/> characters).</summary>
+        public static string NewRecoveryNonce() => Convert.ToHexString(RandomNumberGenerator.GetBytes(FrostPeerKeyBackup.RecoveryNonceChars / 2)).ToLowerInvariant();
 
         #region Encryption / Decryption
 
@@ -361,11 +423,21 @@ namespace VerifiedXCore.Bitcoin.Services
 
         #region Broadcast
 
-        /// <summary>Whether the chain holds no contract under this id: a ceremony's id before its vault is minted. False when that cannot be read.</summary>
+        /// <summary>
+        /// Whether the chain holds nothing under this id: a ceremony's id before its vault is minted, or a re-key's
+        /// before its key is recorded (a vault's later key is filed under an id of its own, which is no contract).
+        /// False when that cannot be read.
+        /// </summary>
         private static bool NotOnChainYet(string smartContractUID)
         {
-            try { return VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(smartContractUID) == null; }
+            try { if (VerifiedXCore.Models.SmartContractStateTrei.GetSmartContractHeader(smartContractUID) != null) return false; }
             catch { return false; }
+            try
+            {
+                var key = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(smartContractUID);
+                return !(key != null && key.Generation > 0 && string.Equals(key.KeyUID, smartContractUID, StringComparison.Ordinal));
+            }
+            catch { return true; } // no key can be read under it: as an id with no contract
         }
 
         /// <summary>
@@ -454,6 +526,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     Signature = signature
                 });
 
+                var namingLeader = StoreRequestNamingLeader(CeremonyLeaderToName(validatorAddress, smartContractUID, keyStore),
+                    validatorAddress, smartContractUID, timestamp, keyStore?.GroupPublicKey, plaintextHash, encryptedBlob);
+
                 // Compute expected hash for verification
                 var expectedStoredHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(encryptedBlob))).ToLower();
 
@@ -473,8 +548,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         try
                         {
                             var url = $"http://{v.IPAddress}:{Globals.FrostValidatorPort}/frost/backup/store";
-                            var content = new StringContent(requestPayload, Encoding.UTF8, "application/json");
-                            var response = await _backupHttpClient.PostAsync(url, content);
+                            var response = await PostStoreAsync(url, requestPayload, namingLeader);
 
                             if (response.IsSuccessStatusCode)
                             {
@@ -617,6 +691,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var signMessage = BuildStoreSignMessage(validatorAddress, smartContractUID, timestamp, BACKUP_VERSION, keyStore?.GroupPublicKey, plaintextHash, encryptedBlob);
                 var signature = VerifiedXCore.Services.SignatureService.AddressSignature(validatorAddress, signMessage);
                 if (signature == "ERROR") return (0, 0, validators.Count);
+                var namingLeader = StoreRequestNamingLeader(CeremonyLeaderToName(validatorAddress, smartContractUID, keyStore),
+                    validatorAddress, smartContractUID, timestamp, keyStore?.GroupPublicKey, plaintextHash, encryptedBlob);
 
                 var expectedStoredHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(encryptedBlob))).ToLower();
 
@@ -642,8 +718,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 Timestamp = timestamp,
                                 Signature = signature
                             });
-                            var storeContent = new StringContent(storePayload, Encoding.UTF8, "application/json");
-                            var storeResponse = await _backupHttpClient.PostAsync(storeUrl, storeContent);
+                            var storeResponse = await PostStoreAsync(storeUrl, storePayload, namingLeader);
 
                             if (storeResponse.IsSuccessStatusCode)
                             {
@@ -700,8 +775,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 // Every peer is asked, several at once and in an order no peer chooses, each with a request signed for it
                 // alone: a request signed once was accepted for five minutes, so one peer that answered slowly made it
-                // expire for every peer asked after it. The answers are joined per contract (the owner is this validator).
-                var copiesByContract = new Dictionary<string, List<BackupRecoveryItem>>(StringComparer.Ordinal);
+                // expire for every peer asked after it. A copy is opened as it is read from its peer and is not kept: the
+                // copies of every peer together are as long as the peers make them, so what this node holds is the keys
+                // it restored, a hash of each copy it has tried, and the one copy being opened.
                 var blobsByContract = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
                 var merge = new object();
                 var peers = validators.Where(v => v.ValidatorAddress != validatorAddress && !string.IsNullOrEmpty(v.IPAddress))
@@ -714,7 +790,21 @@ namespace VerifiedXCore.Bitcoin.Services
                     {
                         var requestPayload = SignedRecoveryRequest(validatorAddress, validator.ValidatorAddress);
                         if (requestPayload == null) { lock (merge) { result.PeersAsked++; result.PeersFailed++; } return; }
-                        var answer = await FetchBackupsFromPeer(validator, requestPayload);
+                        var fromThisPeer = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var answer = await FetchBackupsFromPeer(validator, requestPayload, backup =>
+                        {
+                            if (backup == null || string.IsNullOrEmpty(backup.SmartContractUID) || backup.EncryptedBlob == null) return;
+                            if (!fromThisPeer.Add(backup.SmartContractUID)) return; // a peer keeps one backup a contract for an owner
+                            lock (merge)
+                            {
+                                // One copy a contract from each peer (the reader hands on no more), distinct copies compared
+                                // by a hash of the blob: no peer can take the places of another peer's copy.
+                                if (!blobsByContract.TryGetValue(backup.SmartContractUID, out var seen))
+                                    blobsByContract[backup.SmartContractUID] = seen = new HashSet<string>(StringComparer.Ordinal);
+                                if (seen.Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(backup.EncryptedBlob)))))
+                                    RestoreCopy(backup, validatorAddress, onlyMissing, result);
+                            }
+                        });
                         var backups = answer?.Items;
                         lock (merge)
                         {
@@ -722,88 +812,20 @@ namespace VerifiedXCore.Bitcoin.Services
                             if (backups == null) { result.PeersFailed++; return; }
                             if (!answer!.Complete) result.PeersIncomplete.Add(validator.ValidatorAddress);
                             result.FromPeer[validator.ValidatorAddress] = backups.Count;
-                            var fromThisPeer = new HashSet<string>(StringComparer.Ordinal);
-                            foreach (var backup in backups.Where(x => x != null && !string.IsNullOrEmpty(x.SmartContractUID)))
-                            {
-                                if (!fromThisPeer.Add(backup.SmartContractUID)) continue; // a peer keeps one backup a contract for an owner
-                                // One copy a contract from each peer (the reader keeps no more), distinct copies compared by a
-                                // hash of the blob: no peer can take the places of another peer's copy.
-                                if (!blobsByContract.TryGetValue(backup.SmartContractUID, out var seen))
-                                {
-                                    blobsByContract[backup.SmartContractUID] = seen = new HashSet<string>(StringComparer.Ordinal);
-                                    copiesByContract[backup.SmartContractUID] = new List<BackupRecoveryItem>();
-                                }
-                                if (seen.Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(backup.EncryptedBlob)))))
-                                    copiesByContract[backup.SmartContractUID].Add(backup);
-                            }
                         }
                         LogUtility.Log($"[FROST Backup] Peer {validator.ValidatorAddress} returned {backups?.Count ?? 0} backup(s)", "FrostKeyBackupService.RecoverKeysFromPeers");
                     }
                     finally { asking.Release(); }
                 }));
 
-                if (copiesByContract.Count == 0)
+                if (blobsByContract.Count == 0)
                 {
                     LogUtility.Log($"[FROST Backup] No backups recovered from any peer ({result.PeersAsked} asked, {result.PeersFailed} failed)",
                         "FrostKeyBackupService.RecoverKeysFromPeers");
                     return result;
                 }
 
-                // Decrypt and restore one copy per contract: the first that decrypts and the key store takes.
-                foreach (var backup in copiesByContract.SelectMany(kv => kv.Value))
-                {
-                    if (result.RestoredContracts.Contains(backup.SmartContractUID)) continue;
-                    if (onlyMissing && FrostValidatorKeyStore.GetKeyPackage(backup.SmartContractUID, validatorAddress) != null) continue;
-                    try
-                    {
-                        var plaintext = DecryptKeyPackage(validatorAddress, backup.SmartContractUID, backup.EncryptedBlob);
-                        if (plaintext == null)
-                        {
-                            LogUtility.Log($"[FROST Backup] Failed to decrypt backup for contract {backup.SmartContractUID} — skipping (may be tampered)",
-                                "FrostKeyBackupService.RecoverKeysFromPeers");
-                            continue;
-                        }
-
-                        if (GroupKeyRefusal(backup.SmartContractUID, plaintext.GroupPublicKey) is { } keyRefusal)
-                        {
-                            LogUtility.Log($"[FROST Backup] Not restoring a backup for {backup.SmartContractUID}: {keyRefusal}", "FrostKeyBackupService.RecoverKeysFromPeers");
-                            continue;
-                        }
-
-                        // The hash a peer returns with a copy is not compared: GCM has authenticated the data, and the
-                        // hash is a hash of the plaintext only in copies written by builds before this one.
-
-                        // Save to local FrostValidatorKeyStore. A share this node did not hold is marked restored: its
-                        // signing records were not in the backups, and it gives no share for a payment opened before now.
-                        var held = FrostValidatorKeyStore.GetKeyPackage(backup.SmartContractUID, validatorAddress);
-                        var keyStoreRecord = new FrostValidatorKeyStore
-                        {
-                            SmartContractUID = backup.SmartContractUID,
-                            ValidatorAddress = validatorAddress,
-                            KeyPackage = plaintext.KeyPackage,
-                            PubkeyPackage = plaintext.PubkeyPackage,
-                            GroupPublicKey = plaintext.GroupPublicKey,
-                            ParticipantOrderJson = plaintext.ParticipantOrderJson,
-                            CreatedTimestamp = TimeUtil.GetTime(),
-                            RestoredFromPeersAt = held != null ? held.RestoredFromPeersAt : TimeUtil.GetTime(),
-                        };
-
-                        if (FrostValidatorKeyStore.SaveKeyPackage(keyStoreRecord))
-                            result.RestoredContracts.Add(backup.SmartContractUID);
-                        else
-                            ErrorLogUtility.LogError($"[FROST Backup] Restore of {backup.SmartContractUID} was refused by the key store (different group key already present).", "FrostKeyBackupService.RecoverKeysFromPeers");
-
-                        LogUtility.Log($"[FROST Backup] Restored key package for contract {backup.SmartContractUID}, GroupPubKey={plaintext.GroupPublicKey?.Substring(0, Math.Min(16, plaintext.GroupPublicKey?.Length ?? 0))}...",
-                            "FrostKeyBackupService.RecoverKeysFromPeers");
-                    }
-                    catch (Exception ex)
-                    {
-                        ErrorLogUtility.LogError($"Failed to restore backup for contract {backup.SmartContractUID}: {ex.Message}",
-                            "FrostKeyBackupService.RecoverKeysFromPeers");
-                    }
-                }
-
-                LogUtility.Log($"[FROST Backup] Recovery complete: {result.RestoredContracts.Count}/{copiesByContract.Count} key packages restored from {result.PeersAsked - result.PeersFailed} of {result.PeersAsked} peers",
+                LogUtility.Log($"[FROST Backup] Recovery complete: {result.RestoredContracts.Count}/{blobsByContract.Count} key packages restored from {result.PeersAsked - result.PeersFailed} of {result.PeersAsked} peers",
                     "FrostKeyBackupService.RecoverKeysFromPeers");
 
                 return result;
@@ -813,6 +835,63 @@ namespace VerifiedXCore.Bitcoin.Services
                 ErrorLogUtility.LogError($"Recovery failed: {ex.Message}",
                     "FrostKeyBackupService.RecoverKeysFromPeers");
                 return result;
+            }
+        }
+
+        /// <summary>
+        /// Decrypts one copy and restores its key, unless its contract is restored already: the first copy of a contract
+        /// that decrypts and that the key store takes is the one restored.
+        /// </summary>
+        private static void RestoreCopy(BackupRecoveryItem backup, string validatorAddress, bool onlyMissing, PeerRecoveryResult result)
+        {
+            if (result.RestoredContracts.Contains(backup.SmartContractUID)) return;
+            if (onlyMissing && FrostValidatorKeyStore.GetKeyPackage(backup.SmartContractUID, validatorAddress) != null) return;
+            try
+            {
+                var plaintext = DecryptKeyPackage(validatorAddress, backup.SmartContractUID, backup.EncryptedBlob);
+                if (plaintext == null)
+                {
+                    LogUtility.Log($"[FROST Backup] Failed to decrypt backup for contract {backup.SmartContractUID} — skipping (may be tampered)",
+                        "FrostKeyBackupService.RecoverKeysFromPeers");
+                    return;
+                }
+
+                if (GroupKeyRefusal(backup.SmartContractUID, plaintext.GroupPublicKey) is { } keyRefusal)
+                {
+                    LogUtility.Log($"[FROST Backup] Not restoring a backup for {backup.SmartContractUID}: {keyRefusal}", "FrostKeyBackupService.RecoverKeysFromPeers");
+                    return;
+                }
+
+                // The hash a peer returns with a copy is not compared: GCM has authenticated the data, and the
+                // hash is a hash of the plaintext only in copies written by builds before this one.
+
+                // Save to local FrostValidatorKeyStore. A share this node did not hold is marked restored: its
+                // signing records were not in the backups, and it gives no share for a payment opened before now.
+                var held = FrostValidatorKeyStore.GetKeyPackage(backup.SmartContractUID, validatorAddress);
+                var keyStoreRecord = new FrostValidatorKeyStore
+                {
+                    SmartContractUID = backup.SmartContractUID,
+                    ValidatorAddress = validatorAddress,
+                    KeyPackage = plaintext.KeyPackage,
+                    PubkeyPackage = plaintext.PubkeyPackage,
+                    GroupPublicKey = plaintext.GroupPublicKey,
+                    ParticipantOrderJson = plaintext.ParticipantOrderJson,
+                    CreatedTimestamp = TimeUtil.GetTime(),
+                    RestoredFromPeersAt = held != null ? held.RestoredFromPeersAt : TimeUtil.GetTime(),
+                };
+
+                if (FrostValidatorKeyStore.SaveKeyPackage(keyStoreRecord))
+                    result.RestoredContracts.Add(backup.SmartContractUID);
+                else
+                    ErrorLogUtility.LogError($"[FROST Backup] Restore of {backup.SmartContractUID} was refused by the key store (different group key already present).", "FrostKeyBackupService.RecoverKeysFromPeers");
+
+                LogUtility.Log($"[FROST Backup] Restored key package for contract {backup.SmartContractUID}, GroupPubKey={plaintext.GroupPublicKey?.Substring(0, Math.Min(16, plaintext.GroupPublicKey?.Length ?? 0))}...",
+                    "FrostKeyBackupService.RecoverKeysFromPeers");
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Failed to restore backup for contract {backup.SmartContractUID}: {ex.Message}",
+                    "FrostKeyBackupService.RecoverKeysFromPeers");
             }
         }
 
@@ -883,18 +962,21 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// A recovery request signed now for one peer, which it names (<see cref="BuildRecoverySignMessage"/>); null when
-        /// this node cannot sign. A peer on a build before this one verifies the old message, and refuses it.
+        /// this node cannot sign. Each request carries a nonce of its own under the signature, so a peer answers it once
+        /// and two requests made in the same second are different requests. A peer on a build before this one verifies
+        /// the old message, and refuses it.
         /// </summary>
         private static string? SignedRecoveryRequest(string validatorAddress, string peerAddress)
         {
             var timestamp = TimeUtil.GetTime();
-            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(validatorAddress, BuildRecoverySignMessage(validatorAddress, peerAddress, timestamp));
+            var nonce = NewRecoveryNonce();
+            var signature = VerifiedXCore.Services.SignatureService.AddressSignature(validatorAddress, BuildRecoverySignMessage(validatorAddress, peerAddress, timestamp, nonce));
             if (signature == "ERROR")
             {
                 ErrorLogUtility.LogError("Failed to sign recovery request", "FrostKeyBackupService.RecoverKeysFromPeers");
                 return null;
             }
-            return JsonConvert.SerializeObject(new { RequesterAddress = validatorAddress, PeerAddress = peerAddress, Timestamp = timestamp, Signature = signature });
+            return JsonConvert.SerializeObject(new { RequesterAddress = validatorAddress, PeerAddress = peerAddress, Timestamp = timestamp, Nonce = nonce, Signature = signature });
         }
 
         /// <summary>
@@ -904,13 +986,18 @@ namespace VerifiedXCore.Bitcoin.Services
         /// and any later one for it is not; items under ids that name no contract on chain are kept up to
         /// <see cref="MaxUnboundItemsPerAnswer"/>. What is kept is therefore one item a contract, whatever the peer sends.
         /// </summary>
+        /// <remarks>
+        /// An id is plain ASCII and is counted once in any letter case: the look-up that tells whether an id names a
+        /// contract goes through the database's collation, which takes every spelling of an id for the id. With
+        /// <paramref name="taken"/>, each kept item is handed on as it is read and only its id stays in the answer.
+        /// </remarks>
         internal static async Task<RecoveryAnswer?> ReadRecoveryAnswerAsync(Stream body, CancellationToken deadline = default, Func<string, bool>? namesAContract = null,
-            int? maxItems = null, long? maxBytes = null)
+            int? maxItems = null, long? maxBytes = null, Action<BackupRecoveryItem>? taken = null)
         {
             var itemLimit = maxItems ?? MaxItemsPerAnswer;
             namesAContract ??= uid => !string.IsNullOrEmpty(VerifiedXCore.Bitcoin.FROST.FrostDkgGuard.ResolveOnChainGroupPublicKey(uid));
             var items = new List<BackupRecoveryItem>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var unbound = 0;
             var read = 0;
             using var limited = new BoundedReadStream(body, maxBytes ?? MaxAnswerBytes, deadline);
@@ -956,14 +1043,25 @@ namespace VerifiedXCore.Bitcoin.Services
                         if (item.SmartContractUID.Length > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxIdChars
                             || item.EncryptedBlob.Length > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.MaxBlobChars + RandomNonceBlobPrefix.Length + 64
                             || (item.PlaintextHash?.Length ?? 0) > VerifiedXCore.Bitcoin.FROST.Models.FrostPeerKeyBackup.PlaintextHashChars) continue;
+                        if (!IsPlainId(item.SmartContractUID)) continue;
                         if (!seen.Add(item.SmartContractUID)) continue; // one a contract from one peer
                         if (!namesAContract(item.SmartContractUID) && ++unbound > MaxUnboundItemsPerAnswer) continue;
-                        items.Add(item);
+                        if (taken == null) { items.Add(item); continue; }
+                        items.Add(new BackupRecoveryItem { SmartContractUID = item.SmartContractUID, Version = item.Version });
+                        taken(item);
                     }
                 }
             }
             catch (BoundedReadStream.LimitReached) { return new RecoveryAnswer(items, Complete: false); } // longer than any honest one: what came first is kept
             return success == false ? null : new RecoveryAnswer(items, Complete: true);
+        }
+
+        /// <summary>Whether an id is written in printable ASCII with no space, as every contract's and ceremony's id is.</summary>
+        internal static bool IsPlainId(string id)
+        {
+            foreach (var c in id)
+                if (c < 0x21 || c > 0x7E) return false;
+            return true;
         }
 
         /// <summary>A stream that ends with <see cref="LimitReached"/> once more than its limit has been read.</summary>
@@ -1012,9 +1110,14 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        private static async Task<RecoveryAnswer?> FetchBackupsFromPeer(VBTCValidator validator, string requestPayload)
+        private static async Task<RecoveryAnswer?> FetchBackupsFromPeer(VBTCValidator validator, string requestPayload, Action<BackupRecoveryItem> taken)
         {
-            if (FetchFromPeerForTests != null) return await FetchFromPeerForTests(validator) is { } given ? new RecoveryAnswer(given, Complete: true) : null;
+            if (FetchFromPeerForTests != null)
+            {
+                if (await FetchFromPeerForTests(validator) is not { } given) return null;
+                foreach (var backup in given) taken(backup);
+                return new RecoveryAnswer(given, Complete: true);
+            }
             try
             {
                 var url = $"http://{validator.IPAddress}:{Globals.FrostValidatorPort}/frost/backup/recover";
@@ -1027,7 +1130,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 await using var body = await response.Content.ReadAsStreamAsync(deadline.Token);
                 // Whatever read is under way at the deadline, closing the body ends it.
                 using var closeAtDeadline = deadline.Token.Register(() => { try { response.Dispose(); } catch { } });
-                return await ReadRecoveryAnswerAsync(body, deadline.Token);
+                return await ReadRecoveryAnswerAsync(body, deadline.Token, taken: taken);
             }
             catch (Exception ex)
             {
@@ -1120,16 +1223,29 @@ namespace VerifiedXCore.Bitcoin.Services
         internal const int OnChainResendGiveUpSeconds = 6 * 3600;
 
         /// <summary>
-        /// This node's shares and their send once their vault is on chain: 0 while no contract is on chain under the id,
-        /// then the time it was first found on chain and still owed, and <see cref="SentAfterMint"/> once a peer stored it
-        /// (or it was left to the re-broadcast).
+        /// How long after a share was made its id is looked up for a vault come on chain. A ceremony's vault is minted
+        /// soon after it or never; past this the share is left to the six-hourly re-broadcast, so the shares followed are
+        /// those of the last day's ceremonies, however many records of earlier ones are held.
         /// </summary>
-        private static readonly ConcurrentDictionary<string, long> _awaitingVault = new(StringComparer.Ordinal);
-        private const long SentAfterMint = -1;
-        private static long _lastOnChainLook;
+        internal const int AwaitVaultSeconds = 24 * 3600;
 
         /// <summary>
-        /// One look over this node's shares. A share whose id names no contract on chain is remembered; one remembered that
+        /// This node's shares followed for their send once their vault is on chain. <c>OwedSince</c> is 0 while no
+        /// contract is on chain under the id, then the time it was first found on chain and still owed; a share is
+        /// followed no longer once a peer stored it (or it was left to the re-broadcast). <c>LookAt</c> is when an id not
+        /// on chain is next looked up: every look in its first hour, then at intervals that grow with its age.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, (long OwedSince, long Created, long LookAt)> _awaitingVault = new(StringComparer.Ordinal);
+        private static long _lastOnChainLook;
+        /// <summary>The newest key record a look has read: the next reads only those added after it.</summary>
+        private static long _lastKeyRecordSeen;
+
+        /// <summary>How many shares are followed now.</summary>
+        internal static int AwaitingVaultCount => _awaitingVault.Count;
+
+        /// <summary>
+        /// One look over this node's shares. Only the records added since the look before are read (the first look reads
+        /// all of them once). A share whose id names no contract on chain is followed; one followed that
         /// has since come on chain, or one saved since the last look whose vault is already on chain (saved and minted
         /// between two looks), has its backup sent now, to its vault's snapshot, rather than at the next six-hourly
         /// re-broadcast. A peer holds a backup sent before the mint as unbound, where junk ceremonies of the same owner can
@@ -1137,30 +1253,39 @@ namespace VerifiedXCore.Bitcoin.Services
         /// A share stays owed until a peer stores it (none reachable, or every one refusing, is tried again at the next
         /// look), for at most <see cref="OnChainResendGiveUpSeconds"/>. Returns how many were sent.
         /// </summary>
-        internal static async Task<int> SendBackupsOfVaultsNowOnChainAsync()
+        internal static async Task<int> SendBackupsOfVaultsNowOnChainAsync(long? nowSeconds = null)
         {
             if (!Globals.IsFrostValidator || string.IsNullOrEmpty(Globals.ValidatorAddress)) return 0;
-            var now = TimeUtil.GetTime();
+            var now = nowSeconds ?? TimeUtil.GetTime();
             var since = _lastOnChainLook == 0 ? now : _lastOnChainLook;
             _lastOnChainLook = now;
-            var held = FrostValidatorKeyStore.HeldContractUids();
-            var cameOnChain = new List<string>();
-            foreach (var (uid, created) in held)
+            foreach (var (id, uid, created) in FrostValidatorKeyStore.RecordsAfter(_lastKeyRecordSeen))
             {
-                if (NotOnChainYet(uid)) { _awaitingVault.TryAdd(uid, 0); continue; }
-                if (!_awaitingVault.TryGetValue(uid, out var owedSince))
+                _lastKeyRecordSeen = Math.Max(_lastKeyRecordSeen, id);
+                if (created < since && now - created > AwaitVaultSeconds) continue; // an old ceremony's: not followed, on chain or not
+                if (_awaitingVault.ContainsKey(uid)) continue;
+                if (NotOnChainYet(uid)) _awaitingVault[uid] = (0, created, now);
+                else if (created >= since) _awaitingVault[uid] = (now, created, now); // made and minted since the last look
+            }
+            var cameOnChain = new List<string>();
+            foreach (var (uid, followed) in _awaitingVault.ToList())
+            {
+                var owedSince = followed.OwedSince;
+                if (owedSince == 0)
                 {
-                    if (created < since) continue;      // made before the last look, when its vault was on chain already
-                    owedSince = 0;
+                    if (followed.LookAt > now) continue;
+                    var age = now - followed.Created;
+                    if (NotOnChainYet(uid))
+                    {
+                        if (age > AwaitVaultSeconds) _awaitingVault.TryRemove(uid, out _);
+                        else _awaitingVault[uid] = (0, followed.Created, age <= 3600 ? now : now + age / 30);
+                        continue;
+                    }
+                    _awaitingVault[uid] = (owedSince = now, followed.Created, now);
                 }
-                if (owedSince == SentAfterMint) continue;
-                if (owedSince == 0) _awaitingVault[uid] = owedSince = now;
-                if (now - owedSince > OnChainResendGiveUpSeconds) { _awaitingVault[uid] = SentAfterMint; continue; }
+                if (now - owedSince > OnChainResendGiveUpSeconds) { _awaitingVault.TryRemove(uid, out _); continue; }
                 cameOnChain.Add(uid);
             }
-            var heldSet = new HashSet<string>(held.Select(h => h.Uid), StringComparer.Ordinal);
-            foreach (var gone in _awaitingVault.Keys.Where(u => !heldSet.Contains(u)).ToList())
-                _awaitingVault.TryRemove(gone, out _);
             if (cameOnChain.Count == 0) return 0;
 
             var validators = VBTCValidatorRegistry.GetActiveValidators();
@@ -1169,10 +1294,10 @@ namespace VerifiedXCore.Bitcoin.Services
             foreach (var uid in cameOnChain)
             {
                 var keyStore = FrostValidatorKeyStore.GetKeyPackage(uid, Globals.ValidatorAddress);
-                if (keyStore == null) { _awaitingVault[uid] = SentAfterMint; continue; }
+                if (keyStore == null) { _awaitingVault.TryRemove(uid, out _); continue; }
                 var (success, _, fail) = await SmartBroadcastBackupToValidators(Globals.ValidatorAddress, uid, keyStore, validators);
                 if (success == 0) continue;
-                _awaitingVault[uid] = SentAfterMint;
+                _awaitingVault.TryRemove(uid, out _);
                 sent++;
                 LogUtility.Log($"[FROST Backup] {uid} is now on chain: its backup was sent to {success} peer(s), {fail} failed.",
                     "FrostKeyBackupService.SendBackupsOfVaultsNowOnChainAsync");
@@ -1194,7 +1319,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        internal static void ResetAwaitingVaultForTests() { _awaitingVault.Clear(); _lastOnChainLook = 0; }
+        internal static void ResetAwaitingVaultForTests() { _awaitingVault.Clear(); _lastOnChainLook = 0; _lastKeyRecordSeen = 0; }
 
         /// <summary>
         /// Periodic cleanup loop. Runs every 24 hours to remove backups for validators

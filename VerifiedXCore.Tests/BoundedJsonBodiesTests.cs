@@ -174,6 +174,50 @@ namespace VerifiedXCore.Tests
             Assert.Contains("not an object", BoundedJson.Refusal("[" + string.Join(",", Enumerable.Repeat("{}", 10)) + "]", FrostRequestBodyLimits.SigningShape));
         }
 
+        /// <summary>A text as a connection hands it over: in pieces of <paramref name="piece"/> bytes.</summary>
+        private static System.Buffers.ReadOnlySequence<byte> InPieces(string text, int piece)
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+            Piece? first = null, last = null;
+            for (var at = 0; at < bytes.Length; at += piece)
+            {
+                var next = new Piece(bytes.AsMemory(at, Math.Min(piece, bytes.Length - at)), last);
+                first ??= next;
+                last = next;
+            }
+            return new System.Buffers.ReadOnlySequence<byte>(first!, 0, last!, last!.Memory.Length);
+        }
+
+        private sealed class Piece : System.Buffers.ReadOnlySequenceSegment<byte>
+        {
+            public Piece(ReadOnlyMemory<byte> memory, Piece? before)
+            {
+                Memory = memory;
+                if (before == null) return;
+                RunningIndex = before.RunningIndex + before.Memory.Length;
+                before.Next = this;
+            }
+        }
+
+        [Fact]
+        public void A_text_held_in_pieces_is_judged_as_the_whole_text_is()
+        {
+            // Every bound, with the name, the text and the number that pass it each lying across several pieces.
+            var texts = new[]
+            {
+                "{\"Height\":" + new string('9', 65) + "}",
+                "{\"Hash\":\"" + new string('a', 64 * 1024 + 1) + "\"}",
+                "{\"" + new string('n', BoundedJson.MaxNameBytes + 1) + "\":1}",
+                "{\"NotAMember\":[" + string.Join(",", Enumerable.Repeat("{}", 300)) + "]}",
+                "{\"Height\":" + new string('9', 20) + ",\"Hash\":\"" + new string('a', 64 * 1024) + "\",\"NotAMember\":[{},{}]}",
+            };
+            foreach (var text in texts)
+                foreach (var piece in new[] { 7, 4096 })
+                    Assert.Equal(BoundedJson.Refusal(text, BoundedJson.ValidatorApi, typeof(VreeProbe)), BoundedJson.Refusal(InPieces(text, piece), BoundedJson.ValidatorApi, typeof(VreeProbe)));
+            Assert.Null(BoundedJson.Refusal(InPieces(texts[4], 7), BoundedJson.ValidatorApi, typeof(VreeProbe)));
+            Assert.Contains("text value is longer", BoundedJson.Refusal(InPieces(texts[1], 7), BoundedJson.ValidatorApi, typeof(VreeProbe)));
+        }
+
         [Fact]
         public void A_member_name_in_another_letter_case_is_held_to_the_same_bound()
         {

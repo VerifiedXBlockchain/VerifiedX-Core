@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Http;
 using VerifiedXCore.Models;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -32,7 +33,7 @@ namespace VerifiedXCore
                 options.StreamBufferCapacity = 25; //was 1024
                 options.EnableDetailedErrors = false; // VX-23 (follow-up): no exception detail to remote peers
                 options.MaximumParallelInvocationsPerClient = 200; // HAL-054 Fix: Limit concurrent invocations per client
-            });
+            }).WithBoundedRequests();
             services.AddHostedService<ClientCallService>();
         }
 
