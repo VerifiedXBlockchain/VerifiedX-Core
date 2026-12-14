@@ -351,5 +351,35 @@ namespace VerifiedXCore.Tests
             }
             finally { Globals.VaultKeyPairHeight = prior; }
         }
+
+        /// <summary>
+        /// A seat's sign of life as the block found it is kept on its row from SweepAndStepAgreeHeight. Below it the row is
+        /// stored as before, with no new field, so the checkpoint commitment over seat rows reads alike on older binaries.
+        /// </summary>
+        [Fact]
+        public void ASeatsEarlierSignOfLife_IsKeptFromTheHeight_AndBelowItTheRowIsStoredAsBefore()
+        {
+            var prior = Globals.SweepAndStepAgreeHeight;
+            try
+            {
+                var seat = _seats[0];
+                Globals.SweepAndStepAgreeHeight = long.MaxValue;
+                ValidatorSeats.NoteSignOfLife(seat, 960);
+                var raw = DbContext.DB_BtcAttest.GetCollection(ValidatorSeats.Collection).FindById(seat);
+                Assert.False(raw.ContainsKey(nameof(ValidatorSeatRow.PriorSignOfLifeHeight)));
+                Assert.Equal(960, ValidatorSeats.SignOfLifeBefore(ValidatorSeats.Row(seat)!, 961));
+
+                Globals.SweepAndStepAgreeHeight = 970;
+                ValidatorSeats.NoteSignOfLife(seat, 970);
+                var row = ValidatorSeats.Row(seat)!;
+                Assert.Equal(970, row.LastSignOfLifeHeight);
+                Assert.Equal(960, row.PriorSignOfLifeHeight);
+                Assert.Equal(960, ValidatorSeats.SignOfLifeBefore(row, 970));      // the block that raised it reads the earlier one
+                Assert.Equal(970, ValidatorSeats.SignOfLifeBefore(row, 971));
+                ValidatorSeats.NoteSignOfLife(seat, 970);                           // a second sign in the same block keeps it
+                Assert.Equal(960, ValidatorSeats.Row(seat)!.PriorSignOfLifeHeight);
+            }
+            finally { Globals.SweepAndStepAgreeHeight = prior; }
+        }
     }
 }

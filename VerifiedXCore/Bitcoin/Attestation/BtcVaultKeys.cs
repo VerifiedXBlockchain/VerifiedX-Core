@@ -384,14 +384,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 new(0, new HashSet<string>(seats, StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
 
             /// <summary>The rooms' view at <paramref name="height"/>, or null below the roles height or below the floor.</summary>
-            public static SeatRooms? For(long height, LiteDatabase? db)
+            /// <param name="asBeforeBlock">Seats' signs of life as the block at <paramref name="height"/> found them, before its own
+            /// transactions (ValidatorSeats.SignOfLifeBefore): for a rule a transaction is judged by, alike at validation and apply.</param>
+            public static SeatRooms? For(long height, LiteDatabase? db, bool asBeforeBlock = false)
             {
                 if (height < Globals.SeatRolesHeight) return null;
                 var set = VerifiedXCore.Services.ValidatorSeats.SetInForceAt(height, db);
                 if (set == null || set.Members.Count < RoomsFloorSeats) return null;
                 var seats = new HashSet<string>(set.Members, StringComparer.Ordinal);
                 var goneSeats = new HashSet<string>((db ?? BtcAttestStore.Db).GetCollection<VerifiedXCore.Services.ValidatorSeatRow>(VerifiedXCore.Services.ValidatorSeats.Collection).FindAll()
-                    .Where(r => seats.Contains(r.Address) && height - r.LastSignOfLifeHeight > Globals.SeatWatchBlocks)
+                    .Where(r => seats.Contains(r.Address) && (asBeforeBlock
+                        ? VerifiedXCore.Services.ValidatorSeats.SignOfLifeBefore(r, height) is { } signed && height - signed > Globals.SeatWatchBlocks
+                        : height - r.LastSignOfLifeHeight > Globals.SeatWatchBlocks))
                     .Select(r => r.Address), StringComparer.Ordinal);
                 // From Globals.SlashBurnHeight a seat slashed by a block below the height is gone too, before the change point
                 // that ejects it: its share no longer counts. N, b, f and the spare stay those of the set in force until then.
@@ -459,7 +463,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static bool SteppedKeyImproves(VaultDepositScriptRow replaced, IEnumerable<string> newHolders, long height, LiteDatabase? db = null)
         {
-            var rooms = SeatRooms.For(height, db);
+            // As the block before left the seats: a heartbeat earlier in the block must not turn a re-key validation accepted
+            // into one apply refuses (leave requests and slashes are read that way already).
+            var rooms = SeatRooms.For(height, db, asBeforeBlock: true);
             if (rooms == null) return true;
             var holders = newHolders.Distinct(StringComparer.Ordinal).ToList();
             var threshold = FrostDkgAttestation.CeremonyThreshold(holders.Count, FrostDkgAttestation.RekeyThresholdPercentAt(height), replaced.SmartContractUID);

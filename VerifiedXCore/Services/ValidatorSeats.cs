@@ -40,6 +40,13 @@ namespace VerifiedXCore.Services
         public long EnteredAtHeight { get; set; }
         /// <summary>The last block that mined a registration or heartbeat from it.</summary>
         public long LastSignOfLifeHeight { get; set; }
+        /// <summary>
+        /// From Globals.SweepAndStepAgreeHeight: <see cref="LastSignOfLifeHeight"/> as it stood before the block that last raised it
+        /// (-1: there was no row before that block), so a rule judged as the block before left the seats
+        /// (<see cref="ValidatorSeats.SignOfLifeBefore"/>) reads alike at block validation and after the block's earlier
+        /// transactions at apply. Null below the height, and a null field is not stored: rows stay as they were.
+        /// </summary>
+        public long? PriorSignOfLifeHeight { get; set; }
         /// <summary>Whether its last registration or heartbeat that said so declared it an S3C validator.</summary>
         public bool IsS3C { get; set; }
         /// <summary>The change point at which it was last suspended (0 if never).</summary>
@@ -547,17 +554,34 @@ namespace VerifiedXCore.Services
             if (!Active(height) || string.IsNullOrEmpty(address)) return;
             var row = Row(address, db);
             if (row == null || row.LastSignOfLifeHeight >= height) return;
-            row.LastSignOfLifeHeight = height;
+            RaiseSignOfLife(row, height, isNew: false);
             Save(row, db);
         }
+
+        /// <summary>Raises a row's sign of life to <paramref name="height"/>, keeping from Globals.SweepAndStepAgreeHeight what it was before.</summary>
+        private static void RaiseSignOfLife(ValidatorSeatRow row, long height, bool isNew)
+        {
+            if (row.LastSignOfLifeHeight >= height) return;
+            if (height >= Globals.SweepAndStepAgreeHeight) row.PriorSignOfLifeHeight = isNew ? -1 : row.LastSignOfLifeHeight;
+            row.LastSignOfLifeHeight = height;
+        }
+
+        /// <summary>
+        /// A row's last sign of life as the block at <paramref name="height"/> found it, before its own transactions: what
+        /// block validation reads from the parent's state. Null when the address had no row then.
+        /// </summary>
+        public static long? SignOfLifeBefore(ValidatorSeatRow row, long height) =>
+            row.LastSignOfLifeHeight < height ? row.LastSignOfLifeHeight
+            : row.PriorSignOfLifeHeight is { } prior ? (prior < 0 ? null : prior) : row.LastSignOfLifeHeight;
 
         /// <summary>A mined registration or heartbeat is a sign of life, and says whether its sender is S3C.</summary>
         public static void OnTransactionApplied(Transaction tx, long height, LiteDatabase? db = null)
         {
             if (tx == null || !Active(height) || string.IsNullOrEmpty(tx.FromAddress)) return;
             if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER && tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return;
-            var row = Row(tx.FromAddress, db) ?? new ValidatorSeatRow { Address = tx.FromAddress };
-            row.LastSignOfLifeHeight = Math.Max(row.LastSignOfLifeHeight, height);
+            var existing = Row(tx.FromAddress, db);
+            var row = existing ?? new ValidatorSeatRow { Address = tx.FromAddress };
+            RaiseSignOfLife(row, height, isNew: existing == null);
             var isS3C = DeclaredS3C(tx.Data, height);
             Save(row, db);
             if (isS3C == true && !row.IsS3C && (row.State == SeatState.Seat || row.State == SeatState.Suspended))

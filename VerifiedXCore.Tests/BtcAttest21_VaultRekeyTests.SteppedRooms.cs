@@ -6,6 +6,7 @@ using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Services;
 using Xunit;
+using VerifiedXCore.Models;
 using VfxTx = VerifiedXCore.Models.Transaction;
 
 namespace VerifiedXCore.Tests
@@ -79,6 +80,26 @@ namespace VerifiedXCore.Tests
                 KeyWithGone(5);
                 (ok, why) = await Verify(Stepped(), Tip + 1);
                 Assert.True(ok, why);
+
+                // Applied in a block whose earlier heartbeat brings back a silent holder of the old key: the rooms are judged as
+                // the block before left the seats, so apply agrees with validation and the re-key takes effect.
+                var silent = seats.Skip(55).Take(4).ToList();
+                var old = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                old.Holders = seats.Take(51).Concat(silent).Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                old.MinSigners = 31;                                                    // 4 silent: room 55 - 4 - 20 - 31 = 0
+                BtcAttestStore.SaveScript(old);
+                foreach (var s in silent)
+                    Data.DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection)
+                        .Upsert(new ValidatorSeatRow { Address = s.Address, State = SeatState.Seat, LastSignOfLifeHeight = Tip - Globals.SeatWatchBlocks - 10 });
+                Assert.True(BtcVaultKeys.SteppedKeyImproves(old, fiftyThree.Select(s => s.Address), Tip + 1));
+                var rekey = Stepped();
+                (ok, why) = await Verify(rekey, Tip + 1);
+                Assert.True(ok, why);
+                await Apply(Tip + 1, Lifecycle(silent[0], TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, Tip + 1), rekey);
+                Assert.Equal(Tip, ValidatorSeats.Row(silent[0].Address)!.LastSignOfLifeHeight);   // the heartbeat was applied first
+                var current = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                Assert.Equal(1, current.Generation);
+                Assert.Equal(53, current.Holders.Count);
             }
             finally
             {
