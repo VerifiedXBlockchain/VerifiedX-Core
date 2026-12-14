@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Hosting;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Controllers;
@@ -205,7 +206,7 @@ namespace VerifiedXCore.Tests
             BurnAttestations.Claim ClaimOf(string b) => new() { BurnHash = b, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
             async Task<JObject> Ask(object body)
             {
-                var result = await new ValidatorController().SignBurnAttestation(JObject.FromObject(body));
+                var result = await new ValidatorController().SignBurnAttestation(System.Text.Json.JsonDocument.Parse(Newtonsoft.Json.JsonConvert.SerializeObject(body)).RootElement);
                 var text = (string?)((result.Result as Microsoft.AspNetCore.Mvc.ObjectResult)?.Value) ?? result.Value ?? "";
                 return JObject.Parse(text);
             }
@@ -266,6 +267,60 @@ namespace VerifiedXCore.Tests
             {
                 (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests, Globals.BannedIPs) = (priorAddress, priorSeam, priorBans);
                 BurnAttestations.ResetReadsForTests();
+            }
+        }
+
+        /// <summary>
+        /// A caster's ask reaches another seat's route as it is sent: over HTTP, through the validator API's host and its
+        /// binder, and the seat's signature comes back to the asker. The route took a Newtonsoft object, which the host's
+        /// binder cannot build: every ask was answered 400 before it ran, and no seat but the asker itself ever signed.
+        /// </summary>
+        [Fact]
+        public async Task AnAsk_ReachesAnotherSeat_ThroughTheValidatorApiHost_AndItsSignatureComesBack()
+        {
+            await Start();
+            using var seats = new SeatsInForce(Signers, rolesHeight: Tip);
+            var (seat, asker) = (Signers[0], Signers[1]);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = seat.Address, PublicKey = seat.Pub, PrivateKey = seat.Key.secret.ToString("x"), IsValidating = true });
+            AccountData.GetAccounts().InsertSafe(new Account { Address = asker.Address, PublicKey = asker.Pub, PrivateKey = asker.Key.secret.ToString("x") });
+            var (priorAddress, priorSeam, priorHandler) = (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests, NodeHttp.PeerHandlerForTests);
+            Globals.NetworkValidators.TryGetValue(seat.Address, out var priorKnown);
+            var burn = NewBurn();
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => hash == burn && !vfxExit
+                ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, "")
+                : (false, null, "no such burn");
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            try
+            {
+                Globals.ValidatorAddress = asker.Address;
+                Globals.NetworkValidators[seat.Address] = new NetworkValidator { Address = seat.Address, IPAddress = "203.0.113.20" };
+                NodeHttp.PeerHandlerForTests = new AsNode(seat.Address, server.CreateHandler());
+                var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+
+                var signed = await BurnAttestationsAskSeatAsReleased(seat.Address, claim, 1);
+                Assert.NotNull(signed);
+                Assert.Equal(seat.Address, signed!.Signer);
+                Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(seat.Address, BurnAttestations.Message(claim, 1), signed.Signature));
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests, NodeHttp.PeerHandlerForTests) = (priorAddress, priorSeam, priorHandler);
+                if (priorKnown != null) Globals.NetworkValidators[seat.Address] = priorKnown; else Globals.NetworkValidators.TryRemove(seat.Address, out _);
+                BurnAttestations.ResetReadsForTests();
+            }
+        }
+
+        /// <summary>Requests that answer as the node whose address <paramref name="address"/> is: this process is the asker and the seat in turn.</summary>
+        private sealed class AsNode : System.Net.Http.DelegatingHandler
+        {
+            private readonly string _address;
+            public AsNode(string address, System.Net.Http.HttpMessageHandler inner) : base(inner) => _address = address;
+            protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken cancel)
+            {
+                var asker = Globals.ValidatorAddress;
+                Globals.ValidatorAddress = _address;
+                try { return await base.SendAsync(request, cancel); }
+                finally { Globals.ValidatorAddress = asker; }
             }
         }
 

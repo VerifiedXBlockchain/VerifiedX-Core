@@ -538,8 +538,9 @@ namespace VerifiedXCore.Tests
             Assert.True("Success" == accepted["Result"]!.Value<string>(), accepted.ToString());
 
             AccountData.GetAccounts().InsertSafe(new Account { Address = Signers[2].Address, PublicKey = Signers[2].Pub, PrivateKey = Signers[2].Key.secret.ToString("x") });
+            // Sent as the operator sends it: through the validator API's host, its binder included.
             async Task<JObject> Local(JObject evidence) =>
-                JObject.Parse((string)((ObjectResult)(await new ValidatorController().SubmitEvidence(new JObject { ["FromAddress"] = Signers[2].Address, ["Evidence"] = evidence })).Result!).Value!);
+                (await ValidatorApiHost.PostAsync("/valapi/Validator/SubmitEvidence", new JObject { ["FromAddress"] = Signers[2].Address, ["Evidence"] = evidence }, asOperator: true)).Body;
             // Crossing links name no offence: the mempool refuses them before any signature is checked.
             var refused = await Local(SurroundVote(_voter, (F, F + 3), (F + 1, F + 4)));
             Assert.False(refused["Success"]!.Value<bool>());
