@@ -495,5 +495,70 @@ namespace VerifiedXCore.Tests
             Assert.Equal((real, x + 5), (kept.BurnId, kept.BaseBlock));
             Assert.Empty(Cursor.UnreadBlocks);
         }
+
+        // ── A restart with a provider behind the others ───────────────────────────────────────────────────────
+
+        private const long RestartCursor = 2_000_000;
+
+        /// <summary>
+        /// The scan state a caster saved before it stopped: the cursor at <see cref="RestartCursor"/>, a burn it handed on
+        /// that the chain has not redeemed (older than the look-back read on its own), and one the chain has redeemed.
+        /// </summary>
+        private (string Open, string Redeemed) SavedBeforeTheRestart()
+        {
+            var state = Cursor;
+            state.LastScannedBlock = RestartCursor;
+            var open = Burn();
+            var redeemed = Burn();
+            BaseBridgeExitWatchService.NoteOpenBurn(state, open, RestartCursor - 100_000, BurnExitType.BtcExit, 0.0003M,
+                "0x00000000000000000000000000000000000000b1", BtcDestination);
+            BaseBridgeExitWatchService.NoteOpenBurn(state, redeemed, RestartCursor - 50_000, BurnExitType.BtcExit, 0.0003M,
+                "0x00000000000000000000000000000000000000b2", BtcDestination);
+            BridgeExitSyncState.Save(state);
+            Assert.True(VBTCBridgeConsumedBurn.TryMarkConsumed(redeemed, "VBTC_V2_BRIDGE_POOL_UNLOCK", "vfx-tx", 90));
+            BaseBridgeExitWatchService.ResetRewindForTests(); // the restart: only what was saved is known
+            return (open, redeemed);
+        }
+
+        /// <summary>
+        /// Two providers, one far behind the other, when a caster restarts: the finalized block the watch reads to is the
+        /// one behind, below the cursor. The burn it handed on and the chain has not redeemed is kept, and Base is read
+        /// again back to it; the redeemed one is dropped.
+        /// </summary>
+        [Fact]
+        public async Task AProviderFarBehind_DoesNotMakeARestartingCasterDropTheBurnsItHandedOn()
+        {
+            var all = Providers(2);
+            all[0].Head = RestartCursor + 10;
+            all[1].Head = RestartCursor - 100_000 - BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks - 10;
+            var (open, _) = SavedBeforeTheRestart();
+
+            await BaseBridgeExitWatchService.PollOnce();
+
+            var kept = Assert.Single(Cursor.OpenBurns);
+            Assert.Equal((open, RestartCursor - 100_000), (kept.BurnId, kept.BaseBlock));
+            Assert.Equal(RestartCursor - 100_001, Cursor.LastScannedBlock);
+        }
+
+        /// <summary>
+        /// The same restart with both providers at the cursor: the redeemed burn is dropped and the open one kept, as
+        /// before, and a burn kept with a block far beyond the head they agree on is dropped.
+        /// </summary>
+        [Fact]
+        public async Task ProvidersThatAgree_StillDropRedeemedBurns_AndBurnsFarBeyondTheirHead()
+        {
+            var all = Providers(2);
+            all.At(RestartCursor + 10);
+            var (open, _) = SavedBeforeTheRestart();
+            var state = Cursor;
+            var beyond = Burn();
+            BaseBridgeExitWatchService.NoteOpenBurn(state, beyond, RestartCursor + 10 + BaseBridgeExitWatchService.MaxOpenBurnAgeBlocks + 1,
+                BurnExitType.BtcExit, 0.0003M, "0x00000000000000000000000000000000000000b3", BtcDestination);
+            BridgeExitSyncState.Save(state);
+
+            await BaseBridgeExitWatchService.PollOnce();
+
+            Assert.Equal(new[] { open }, Cursor.OpenBurns.Select(b => b.BurnId));
+        }
     }
 }
