@@ -42,10 +42,12 @@ namespace VerifiedXCore.Tests
         {
             private readonly TestServer _server;
             private readonly string _from;
+            public int Asked;
             public ArrivingFrom(TestServer server, string from) { _server = server; _from = from; }
 
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
             {
+                Interlocked.Increment(ref Asked);
                 var context = await _server.SendAsync(c =>
                 {
                     c.Request.Method = request.Method.Method;
@@ -92,6 +94,22 @@ namespace VerifiedXCore.Tests
         private static string? KeptFor(V holder) =>
             FrostHolderEndpoints.OfInactive(new[] { holder.Address }, new List<VBTCValidator>()).SingleOrDefault()?.IPAddress;
 
+        /// <summary>Files a share of <paramref name="vault"/> under <paramref name="holder"/>, as its own node holds it.</summary>
+        private static void FileShareOf(string vault, V holder) =>
+            Assert.True(FrostValidatorKeyStore.SaveKeyPackage(new FrostValidatorKeyStore
+            {
+                SmartContractUID = vault, ValidatorAddress = holder.Address, KeyPackage = $"kp|{vault}|{holder.Address}", PubkeyPackage = "pkp|" + vault,
+                CreatedTimestamp = TimeUtil.GetTime(),
+            }));
+
+        /// <summary>One pass of the holder's node, which holds its share: the share is filed for the pass only, so the rest of the test runs as the leader's node.</summary>
+        private static async Task KeepFoundWithShare(string vault, V holder, string me)
+        {
+            FileShareOf(vault, holder);
+            try { await FrostHolderEndpoints.KeepFoundAsync(me); }
+            finally { FrostValidatorKeyStore.DeleteKeyPackages(vault); }
+        }
+
         [Fact]
         public async Task AHolderThatLeftAndMoved_SaysWhereItIsNow_AndIsAskedForItsShareThere()
         {
@@ -135,7 +153,7 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorAddress = "";
                 Assert.Equal(gone.Address, FrostHolderIdentity.Current);
                 FrostPeerHttp.ShortHandlerForTests = new ArrivingFrom(server, MovedTo);
-                await FrostHolderEndpoints.KeepFoundAsync(FrostHolderIdentity.Current);
+                await KeepFoundWithShare(vault.Uid, gone, FrostHolderIdentity.Current);
 
                 // The leader asks it for its share at the address it said, not where it validated.
                 Globals.ValidatorAddress = me;
@@ -154,14 +172,14 @@ namespace VerifiedXCore.Tests
                 Assert.Null(KeptFor(gone));
                 Globals.ValidatorAddress = "";
                 FrostHolderEndpoints.ForgetFoundForTests();
-                await FrostHolderEndpoints.KeepFoundAsync(FrostHolderIdentity.Current);
+                await KeepFoundWithShare(vault.Uid, gone, FrostHolderIdentity.Current);
                 Assert.Equal(MovedTo, KeptFor(gone));
 
                 // A validator says nothing of itself this way: it is found through the registry.
                 DbContext.DB_vBTC.DropCollection(FrostHolderEndpoints.Collection);
                 Globals.ValidatorAddress = gone.Address;
                 FrostHolderEndpoints.ForgetFoundForTests();
-                await FrostHolderEndpoints.KeepFoundAsync(gone.Address);
+                await KeepFoundWithShare(vault.Uid, gone, gone.Address);
                 Assert.Null(KeptFor(gone));
             }
             finally
@@ -172,6 +190,62 @@ namespace VerifiedXCore.Tests
                 BtcWithdrawalSigner.ForgetWithheld();
                 FrostPeerHttp.ShortHandlerForTests = null;
                 Globals.NetworkValidators.TryRemove(gone.Address, out _);
+                FrostHolderEndpoints.ForgetFoundForTests();
+                FrostHolderIdentity.ForgetForTests(onDisk: true);
+            }
+        }
+
+        [Fact]
+        public async Task AWalletWithTheHoldersAddress_ButNotItsShare_DoesNotSayWhereTheHolderIs()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            var gone = Signers[3];
+            const string otherMachine = "52.66.66.66";
+            var prior = (Globals.ValidatorAddress, Globals.IsChainSynced);
+            Globals.IsChainSynced = true;
+            await ToNextEpoch(Signers.Take(3), leaving: new[] { gone });
+            VBTCValidatorRegistry.InvalidateCache();
+            Globals.NetworkValidators.TryRemove(gone.Address, out _);
+            FrostHolderIdentity.ForgetForTests(onDisk: true);
+            FrostHolderEndpoints.ForgetFoundForTests();
+            DbContext.DB_vBTC.DropCollection(FrostHolderEndpoints.Collection);
+            BtcReportSignatureBudget.Clear();   // earlier tests' words from the same address do not use up this one's minute
+            using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+            try
+            {
+                // A node that is not validating runs a wallet with the exited holder's address, and holds no share under it.
+                AccountData.GetAccounts().InsertSafe(new Account { Address = gone.Address, PublicKey = gone.Pub, PrivateKey = gone.Key.secret.ToString("x") });
+                Globals.ValidatorAddress = "";
+                Assert.Equal(gone.Address, FrostHolderIdentity.Current);
+                Assert.DoesNotContain(FrostValidatorKeyStore.Filings(), f => f.ValidatorAddress == gone.Address);
+
+                // It says nothing to the validators, and nothing is kept for the holder.
+                var fromOther = new ArrivingFrom(server, otherMachine);
+                FrostPeerHttp.ShortHandlerForTests = fromOther;
+                await FrostHolderEndpoints.KeepFoundAsync(FrostHolderIdentity.Current);
+                Assert.Equal(0, fromOther.Asked);
+                Assert.Null(KeptFor(gone));
+
+                // The holder's own node, which holds the share, is kept where it is.
+                FrostHolderEndpoints.ForgetFoundForTests();
+                FrostPeerHttp.ShortHandlerForTests = new ArrivingFrom(server, MovedTo);
+                await KeepFoundWithShare(vault.Uid, gone, FrostHolderIdentity.Current);
+                Assert.Equal(MovedTo, KeptFor(gone));
+
+                // The wallet without the share, asked again later, does not move it.
+                FrostHolderEndpoints.ForgetFoundForTests();
+                fromOther = new ArrivingFrom(server, otherMachine);
+                FrostPeerHttp.ShortHandlerForTests = fromOther;
+                Assert.Equal(0, await FrostHolderEndpoints.AnnounceAsync(gone.Address, VBTCValidatorRegistry.GetActiveValidators().Where(v => v.ValidatorAddress != gone.Address).ToList()));
+                Assert.Equal(0, fromOther.Asked);
+                Assert.Equal(MovedTo, KeptFor(gone));
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.IsChainSynced) = prior;
+                BtcReportSignatureBudget.Clear();
+                FrostPeerHttp.ShortHandlerForTests = null;
                 FrostHolderEndpoints.ForgetFoundForTests();
                 FrostHolderIdentity.ForgetForTests(onDisk: true);
             }
@@ -280,7 +354,7 @@ namespace VerifiedXCore.Tests
 
                 // The validators, on their own machines, keep what it says; so does its own node.
                 FrostPeerHttp.ShortHandlerForTests = new Answering { Answer = JsonConvert.SerializeObject(new { Success = true, Message = "", SeenAt = MovedTo }) };
-                await FrostHolderEndpoints.KeepFoundAsync(gone.Address);
+                await KeepFoundWithShare(vault.Uid, gone, gone.Address);
 
                 // Leading, it asks itself for its share where it is now, as it asks every other holder.
                 await Lead();
@@ -291,7 +365,7 @@ namespace VerifiedXCore.Tests
                 Globals.NetworkValidators.TryRemove(gone.Address, out _);
                 FrostHolderEndpoints.ForgetFoundForTests();
                 FrostPeerHttp.ShortHandlerForTests = new Answering { Answer = JsonConvert.SerializeObject(new { Success = false, Message = "Not kept.", SeenAt = MovedTo }) };
-                await FrostHolderEndpoints.KeepFoundAsync(gone.Address);
+                await KeepFoundWithShare(vault.Uid, gone, gone.Address);
                 Assert.Null(KeptFor(gone));
             }
             finally
