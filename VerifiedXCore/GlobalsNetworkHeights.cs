@@ -178,6 +178,7 @@ namespace VerifiedXCore
             Globals.VaultMadeWithinInputsHeight = Globals.IsTestNet ? Globals.VaultMadeWithinInputsTestnetHeight : Globals.VaultMadeWithinInputsHeight;
             Globals.UnplannableBurnRefundHeight = Globals.IsTestNet ? Globals.UnplannableBurnRefundTestnetHeight : Globals.UnplannableBurnRefundHeight;
             Globals.PrivateTxContractsNamedHeight = Globals.IsTestNet ? Globals.PrivateTxContractsNamedTestnetHeight : Globals.PrivateTxContractsNamedHeight;
+            Globals.NftPurchaseKeyCapHeight = Globals.IsTestNet ? Globals.NftPurchaseKeyCapTestnetHeight : Globals.NftPurchaseKeyCapHeight;
             // END v2 testnet
             // The draw's and finality's clocks: the same on mainnet and the live testnet, whatever a custom testnet set before.
             Globals.CommitteeSeedLagBitcoinBlocks = Globals.CommitteeSeedLagStandardBitcoinBlocks;
@@ -657,6 +658,7 @@ namespace VerifiedXCore
             Globals.VaultMadeWithinInputsHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.UnplannableBurnRefundHeight = CustomTestNetSecondCheckRulesHeight;
             Globals.PrivateTxContractsNamedHeight = CustomTestNetSecondCheckRulesHeight;
+            Globals.NftPurchaseKeyCapHeight = CustomTestNetSecondCheckRulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
             Globals.SeatAgeBlocks = CustomTestNetSeatAgeBlocks;

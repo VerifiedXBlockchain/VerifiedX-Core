@@ -112,6 +112,19 @@ namespace VerifiedXCore.Models
             return h == null ? null : new SmartContractHeader(h.Id, h.SmartContractUID, h.ContractData, h.MinterAddress, h.OwnerAddress, h.NextOwner, h.IsLocked);
         }
 
+        /// <summary>
+        /// How many purchase keys the contract keeps (0 when there is no contract), read from the same document as
+        /// <see cref="GetSmartContractHeader"/> without building its ledger.
+        /// </summary>
+        public static int GetPurchaseKeyCount(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return 0;
+            var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.PurchaseKeys }).FirstOrDefault();
+            return row?.PurchaseKeys?.Count ?? 0;
+        }
+
         public static IEnumerable<SmartContractStateTrei>? GetSmartContractsOwnedByAddress(string address)
         {
             var scs = GetSCST();

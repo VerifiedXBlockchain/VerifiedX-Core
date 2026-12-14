@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
@@ -198,6 +199,59 @@ namespace VerifiedXCore.Tests
                 Assert.Null(BtcVaultLedger.SaleRefusal(Start("2026-12-14T12:00:00Z"), Bound));
             }
             finally { Globals.DataDatesAsTextHeight = priorDates; }
+        }
+
+        private static void KeepPurchaseKeys(int count)
+        {
+            var state = State();
+            state.PurchaseKeys = Enumerable.Range(0, count).Select(i => $"Key{i:D7}").ToList();
+            SmartContractStateTrei.GetSCST().Update(state);
+        }
+
+        /// <summary>From NftPurchaseKeyCapHeight a plain NFT keeping BtcVaultLedger.MaxPurchaseKeys purchase keys takes no new
+        /// sale start, as a watched vault does; below the height, and below the cap, its sales go on as before.</summary>
+        [Fact]
+        public async Task FromThePurchaseKeyCap_APlainNftKeepingTheMostKeys_TakesNoSaleStart_AndBelowItSalesGoOn()
+        {
+            var priorCap = Globals.NftPurchaseKeyCapHeight;
+            try
+            {
+                const long Cap = Bound + 10;
+                Globals.NftPurchaseKeyCapHeight = Cap;
+                KeepPurchaseKeys(BtcVaultLedger.MaxPurchaseKeys);
+
+                // Below the height: a sale start at the cap is judged as before.
+                Globals.LastBlock = new Block { Height = Cap - 2 };
+                var (ok, why) = await Verify(Start(WalletKey), Cap - 1);
+                Assert.True(ok, why);
+
+                // From the height: refused in a block and at admission (tip + 1), with the vault's wording.
+                await Refused(Start(WalletKey), Cap, "can change hands by Transfer()");
+                Assert.Contains("can change hands by Transfer()", BtcVaultLedger.SaleRefusal(Signed(_seller, _buyer.Address,
+                    new { Function = "Sale_Start()", ContractUID = Nft, NextOwner = _buyer.Address, SoldFor = Price, KeySign = WalletKey, BidSignature = "sig" }), Cap));
+                Globals.LastBlock = new Block { Height = Cap - 1 };
+                var (admitted, admittedWhy) = await TransactionValidatorService.VerifyTX(Start(WalletKey));
+                Assert.False(admitted);
+                Assert.Contains($"Contract {Nft} has been sold {BtcVaultLedger.MaxPurchaseKeys} times", admittedWhy);
+                Assert.False(State().IsLocked);
+
+                // The rule holds even where the sale field bound is not yet active.
+                Globals.NftPurchaseKeyCapHeight = Bound - 5;
+                Assert.Contains("can change hands by Transfer()", BtcVaultLedger.SaleRefusal(Start(WalletKey), Bound - 5));
+                Assert.Null(BtcVaultLedger.SaleRefusal(Start(WalletKey), Bound - 6));
+                Globals.NftPurchaseKeyCapHeight = Cap;
+
+                // One place left: a sale starts and completes from the height, and fills the last place.
+                KeepPurchaseKeys(BtcVaultLedger.MaxPurchaseKeys - 1);
+                Globals.LastBlock = new Block { Height = Cap - 1 };
+                await Mine(Start(WalletKey), Cap);
+                await Mine(Complete(WalletKey), Cap + 1);
+                Assert.Equal(_buyer.Address, State().OwnerAddress);
+                Assert.Equal(BtcVaultLedger.MaxPurchaseKeys, State().PurchaseKeys!.Count);
+                Assert.Contains("can change hands by Transfer()", BtcVaultLedger.SaleRefusal(Signed(_buyer, _seller.Address,
+                    new { Function = "M_Sale_Start()", ContractUID = Nft, NextOwner = _seller.Address, SoldFor = Price, KeySign = "ZyXwVuTsRq1797120000", BidSignature = "manual" }), Cap + 2));
+            }
+            finally { Globals.NftPurchaseKeyCapHeight = priorCap; }
         }
 
         [Fact]
