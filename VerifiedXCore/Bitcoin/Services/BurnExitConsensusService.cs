@@ -139,6 +139,14 @@ namespace VerifiedXCore.Bitcoin.Services
             /// the block height it was passed over at.
             /// </summary>
             [Newtonsoft.Json.JsonIgnore] internal ConcurrentDictionary<string, long> PassedOverHandlers { get; } = new(StringComparer.Ordinal);
+
+            /// <summary>
+            /// The kind of the seats' attestation (BurnAttestations.BtcExit, PoolExit or Refund) this caster waits for the chain
+            /// to record before the burn's round (<see cref="WaitsForItsAttestation"/>); empty when it waits for none.
+            /// </summary>
+            [Newtonsoft.Json.JsonIgnore] internal string AwaitedAttestation { get; set; } = "";
+            /// <summary>Times in a row the burn's round waited for its attestation: how long the next wait is (RetryDelaySeconds).</summary>
+            [Newtonsoft.Json.JsonIgnore] internal int AttestationWaits { get; set; }
         }
 
         /// <summary>Backoff after the burn could not be verified on Base (RPC unreachable).</summary>
@@ -588,9 +596,50 @@ namespace VerifiedXCore.Bitcoin.Services
                 "BurnExitConsensusService.ExecuteBtcExit()");
         }
 
-        /// <summary>The burns the sweep takes now: pending, and past their retry time.</summary>
+        /// <summary>
+        /// The burns the sweep takes now: pending, and past their retry time, or waiting for an attestation the chain has
+        /// recorded since (every caster holding the burn takes it to its round at once, together).
+        /// </summary>
         internal static List<ProcessedBurnRecord> DueForARound(IEnumerable<ProcessedBurnRecord> records, long now) =>
-            records.Where(r => r.Status == BurnExitStatus.Pending && r.NextAttemptAt <= now).ToList();
+            records.Where(r => r.Status == BurnExitStatus.Pending && (r.NextAttemptAt <= now || AttestationRecorded(r))).ToList();
+
+        private static bool AttestationRecorded(ProcessedBurnRecord r)
+        {
+            if (r.AwaitedAttestation.Length == 0) return false;
+            try { return BurnAttestations.Row(r.BaseBurnTxHash, r.AwaitedAttestation) != null; }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// From the seats' roles height a burn is attested before its round is held (TM-X2): this caster, holding the burn and
+        /// having read it on Base itself, asks the seats and sends the attestation (BurnAttestations.EnsureAttestedAsync), and
+        /// the round waits until the chain records it. True when it waits: the burn is pending again, asked again after
+        /// <see cref="RetryDelaySeconds"/> or as soon as the attestation is recorded (<see cref="DueForARound"/>).
+        /// The attestation is chain state, so it outlasts a change of committee: whichever casters hold the burn once it is
+        /// mined take it to a round together, and the handler sends the exit at once. Asked for by the elected handler alone,
+        /// after the round, a wait took the burn out of the round's hands: the handler's next round was one no other caster
+        /// joined (they held the burn as agreed), and a committee change in between left no caster to pay it.
+        /// </summary>
+        internal static async Task<bool> WaitsForItsAttestation(ProcessedBurnRecord record)
+        {
+            var next = VBTCService.NextBlockHeight;
+            var claim = BurnAttestations.Active(next) ? ClaimOf(record, RefundReasonFor(record, next) != null) : null;
+            if (claim == null || await BurnAttestations.EnsureAttestedAsync(claim) is not { } waits)
+            {
+                record.AwaitedAttestation = "";
+                record.AttestationWaits = 0;
+                return false;
+            }
+            var wait = RetryDelaySeconds(++record.AttestationWaits);
+            lock (record.Sync)
+            {
+                record.AwaitedAttestation = claim.BurnType;
+                record.NextAttemptAt = TimeUtil.GetTime() + wait;
+                record.Status = BurnExitStatus.Pending;
+            }
+            LogUtility.Log($"[BurnExitConsensus] Burn {record.BaseBurnTxHash} waits for the seats' attestation before its round: {waits}; asked again in {wait} s, or once the attestation is recorded.", "BurnExitConsensusService");
+            return true;
+        }
 
         /// <summary>How many burns one sweep takes (two waves of rounds): the rest wait for the next sweep, so a sweep ends and the stuck-exit check runs.</summary>
         internal const int MaxRoundsPerSweep = 2 * MaxConcurrentRounds;
@@ -1005,6 +1054,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (evidence != null) record.MinPayoutSats = evidence.MinPayoutSats; // the holder's least payout, as Base holds it
             record.FieldsFromBase = true;
 
+            // From the seats' roles height the burn's attestation is recorded before its round.
+            if (await WaitsForItsAttestation(record)) return;
+
             // Step 1: Generate deterministic proposal hash and sign the proposal
             var proposalTimestamp = TimeUtil.GetTime();
             var proposalHash = BridgeCasterConsensus.ComputeProposalHash(Globals.ValidatorAddress, baseBurnTxHash, proposalTimestamp);
@@ -1362,8 +1414,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var next = VBTCService.NextBlockHeight;
                 if (VotesNoLongerFit(record, next)) return;
 
-                // From the seats' roles height two thirds of P attest the burn before it pays out (TM-X2): the handler asks
-                // them, and sends the exit once their attestation is mined.
+                // From the seats' roles height two thirds of P attest the burn before it pays out (TM-X2). Its attestation is
+                // recorded before the round (WaitsForItsAttestation); asked here again for what the round agreed to pay.
                 if (BurnAttestations.Active(next)
                     && await BurnAttestations.EnsureAttestedAsync(ClaimOf(record, RefundReasonFor(record, next) != null)) is { } waits)
                 {
