@@ -532,12 +532,16 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             // No burn is read beyond Base's head: one kept with a block that far beyond it (a block number a provider
             // gave outside the range it was asked for, kept before such logs were refused) is dropped, and so is such a
-            // block among those left out of a full list.
-            state.OpenBurns.RemoveAll(b => b.BaseBlock - latest > MaxOpenBurnAgeBlocks);
-            if (state.LeftOutFromBlock is { } leftFrom && leftFrom - latest > MaxOpenBurnAgeBlocks)
-                state.LeftOutFromBlock = state.LeftOutToBlock = null;
-            else if (state.LeftOutToBlock is { } leftTo && leftTo - latest > MaxOpenBurnAgeBlocks)
-                state.LeftOutToBlock = latest;
+            // block among those left out of a full list. Only while Base's head is at or past the cursor: a head below the
+            // block already read (a provider behind the others) does not say which blocks are beyond Base.
+            if (latest >= state.LastScannedBlock)
+            {
+                state.OpenBurns.RemoveAll(b => b.BaseBlock - latest > MaxOpenBurnAgeBlocks);
+                if (state.LeftOutFromBlock is { } leftFrom && leftFrom - latest > MaxOpenBurnAgeBlocks)
+                    state.LeftOutFromBlock = state.LeftOutToBlock = null;
+                else if (state.LeftOutToBlock is { } leftTo && leftTo - latest > MaxOpenBurnAgeBlocks)
+                    state.LeftOutToBlock = latest;
+            }
             PruneOpenBurns(state, latest);
             return RetakeOpenBurns(state, now);
         }
