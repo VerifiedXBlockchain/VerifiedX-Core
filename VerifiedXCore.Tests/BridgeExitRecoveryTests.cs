@@ -27,6 +27,7 @@ namespace VerifiedXCore.Tests
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
         private readonly Block _priorLastBlock;
+        private readonly bool _priorBlockCaster;
         private readonly long _priorBurnRefundHeight = Globals.BridgeBurnRefundHeight;
         private readonly bool _priorChainSynced = Globals.IsChainSynced;
         private readonly string _priorValidatorAddress = Globals.ValidatorAddress;
@@ -40,6 +41,8 @@ namespace VerifiedXCore.Tests
             _priorCustomPath = Globals.CustomPath;
             Globals.CustomPath = _tempRoot;
             _priorLastBlock = Globals.LastBlock;
+            _priorBlockCaster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = true;                                          // this node is a caster: only a caster takes up a burn's rounds
             DbContext.Initialize();
             Globals.LastBlock = new Block { Height = 1_000 };
         }
@@ -49,6 +52,7 @@ namespace VerifiedXCore.Tests
             foreach (var burn in _burns) Records.TryRemove(burn, out _);
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
+            Globals.IsBlockCaster = _priorBlockCaster;
             Globals.BridgeBurnRefundHeight = _priorBurnRefundHeight;
             Globals.IsChainSynced = _priorChainSynced;
             Globals.ValidatorAddress = _priorValidatorAddress;

@@ -227,13 +227,52 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly Dictionary<string, Queue<DateTime>> _readsByAsker = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// This seat's Base read of a burn, kept for a few minutes: each read costs two providers. A read not kept counts to
-        /// the whole budget and to <paramref name="asker"/>'s own share of it.
+        /// The reads of Base under way, by burn: an ask that comes while one is read waits for that read, and costs no other.
+        /// Every caster that holds a burn asks the seats for it, at about the same time. A read that ends with none made (its
+        /// asker's share of reads was spent) is null: an ask waiting for it then tries for itself.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, Task<BaseBridgeService.BurnRead?>> _readsUnderWay = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// This seat's Base read of a burn, kept for a few minutes: each read costs two providers. One ask reads a burn at a
+        /// time (<see cref="_readsUnderWay"/>), and asks that come meanwhile share its read. The ask that reads is chosen
+        /// first, and the kept reads are looked at again once it is, so only a read made counts: to the whole budget and to
+        /// <paramref name="asker"/>'s own share of it.
         /// </summary>
         private static async Task<BaseBridgeService.BurnRead> ReadAsync(string burnHash, bool vfxExit, string asker)
         {
             var key = $"{Hash(burnHash)}|{vfxExit}";
-            if (_reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < (known.Read.NotYet ? NotYetKept : ReadKept)) return known.Read;
+            while (true)
+            {
+                if (Kept(key) is { } kept) return kept;
+                var reading = new TaskCompletionSource<BaseBridgeService.BurnRead?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var started = _readsUnderWay.GetOrAdd(key, reading.Task);
+                if (started != reading.Task)
+                {
+                    if (await started is { } shared) return shared;
+                    continue;                                     // that ask made no read: this one tries for itself
+                }
+                try
+                {
+                    // Kept by a read that ended between the look above and this ask's turn: no read is made, none is counted.
+                    if (Kept(key) is { } justKept) { reading.SetResult(justKept); return justKept; }
+                    if (Spend(asker) is { } refused) { reading.SetResult(null); return refused; }
+                    var read = await ReadOnceAsync(burnHash, vfxExit, key);
+                    reading.SetResult(read);
+                    return read;
+                }
+                catch (Exception ex) { reading.TrySetException(ex); throw; }
+                finally { _readsUnderWay.TryRemove(new KeyValuePair<string, Task<BaseBridgeService.BurnRead?>>(key, reading.Task)); }
+            }
+        }
+
+        /// <summary>The read of a burn this seat keeps, while it is kept.</summary>
+        private static BaseBridgeService.BurnRead? Kept(string key) =>
+            _reads.TryGetValue(key, out var known) && DateTime.UtcNow - known.At < (known.Read.NotYet ? NotYetKept : ReadKept) ? known.Read : null;
+
+        /// <summary>One read counted to the whole budget and to <paramref name="asker"/>'s share; why not, when either is spent.</summary>
+        private static BaseBridgeService.BurnRead? Spend(string asker)
+        {
             lock (_readsByAsker)
             {
                 var now = DateTime.UtcNow;
@@ -250,7 +289,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 _recentReads.Enqueue(now);
                 if (mine == null) _readsByAsker[asker] = mine = new Queue<DateTime>();
                 mine.Enqueue(now);
+                return null;
             }
+        }
+
+        private static async Task<BaseBridgeService.BurnRead> ReadOnceAsync(string burnHash, bool vfxExit, string key)
+        {
             if (!await _reading.WaitAsync(TimeSpan.FromSeconds(10))) return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
             try
             {
@@ -359,45 +403,72 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── The committee collects ─────────────────────────────────────────────────────────────────
 
         /// <summary>Test hook: no Base read kept, none counted.</summary>
-        internal static void ResetReadsForTests() { _reads.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
+        internal static void ResetReadsForTests() { _reads.Clear(); _readsUnderWay.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
 
-        /// <summary>Asks one seat for its signature (valapi/Validator/SignBurnAttestation). Replaced in tests.</summary>
-        internal static Func<string, Claim, long, Task<SeatSignature?>> AskSeat = AskSeatAsync;
+        /// <summary>
+        /// Asks one seat for its signature (valapi/Validator/SignBurnAttestation): the signature, or why there is none (the
+        /// seat's own refusal, or what kept the ask from being answered). Replaced in tests.
+        /// </summary>
+        internal static Func<string, Claim, long, Task<(SeatSignature? Signature, string? Refusal)>> AskSeat = AskSeatAsync;
 
-        private static async Task<SeatSignature?> AskSeatAsync(string seat, Claim c, long epoch)
+        /// <summary>The longest a seat's refusal is kept as the seat wrote it: it is another node's text, shown in this node's log.</summary>
+        private const int RefusalChars = 160;
+
+        private static async Task<(SeatSignature? Signature, string? Refusal)> AskSeatAsync(string seat, Claim c, long epoch)
         {
             var me = Globals.ValidatorAddress ?? "";
-            if (seat == me) return (await SignAsync(c, epoch, me)).Signature;
-            if (!Globals.NetworkValidators.TryGetValue(seat, out var known) || string.IsNullOrEmpty(known?.IPAddress)) return null;
+            if (seat == me) return await SignAsync(c, epoch, me);
+            if (!Globals.NetworkValidators.TryGetValue(seat, out var known) || string.IsNullOrEmpty(known?.IPAddress)) return (null, "no address is known for the seat");
             var time = TimeUtil.GetTime();
             var askSignature = VerifiedXCore.Services.SignatureService.ValidatorSignature(AskMessage(c, epoch, time, me, seat));
-            if (string.IsNullOrEmpty(askSignature)) return null;
+            if (string.IsNullOrEmpty(askSignature)) return (null, "this node could not sign the ask");
             var body = JsonConvert.SerializeObject(new { Claim = c, Epoch = epoch, Asker = me, Time = time, Signature = askSignature });
-            var text = await NodeHttp.PostForShortReplyAsync($"http://{known.IPAddress.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignBurnAttestation", body);
-            if (string.IsNullOrEmpty(text)) return null;
+            string? text;
+            try { text = await NodeHttp.PostForShortReplyAsync($"http://{known.IPAddress.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignBurnAttestation", body); }
+            catch (OperationCanceledException) { return (null, $"no answer within {NodeHttp.PeerReplyTimeout.TotalSeconds:0} s"); }
+            catch (Exception) { return (null, "the seat could not be reached"); }
+            if (string.IsNullOrEmpty(text)) return (null, "the seat's route did not answer the ask");
             try
             {
                 var reply = BoundedJson.Parse(text, BoundedJson.ValidatorApi);
                 if (reply.Type == JTokenType.String) reply = BoundedJson.Parse(reply.Value<string>() ?? "", BoundedJson.ValidatorApi);
                 var signer = reply["Signer"]?.Type == JTokenType.String ? reply["Signer"]!.Value<string>() : null;
                 var signature = reply["Signature"]?.Type == JTokenType.String ? reply["Signature"]!.Value<string>() : null;
-                return signer == seat && !string.IsNullOrEmpty(signature) ? new SeatSignature { Signer = seat, Signature = signature! } : null;
+                if (signer == seat && !string.IsNullOrEmpty(signature)) return (new SeatSignature { Signer = seat, Signature = signature! }, null);
+                var refusal = reply["Message"]?.Type == JTokenType.String ? reply["Message"]!.Value<string>() : null;
+                return (null, string.IsNullOrWhiteSpace(refusal) ? "the seat answered without its signature" : "the seat refused: " + OneLine(refusal));
             }
-            catch { return null; }
+            catch { return (null, "the seat's answer could not be read"); }
+        }
+
+        /// <summary>Another node's text, its first <see cref="RefusalChars"/> characters on one line: it cannot add lines of its own to this node's log.</summary>
+        private static string OneLine(string text) => new(text.Take(RefusalChars).Select(ch => char.IsControl(ch) ? ' ' : ch).ToArray());
+
+        /// <summary>
+        /// The asks' outcome in a line: how many seats signed of how many needed, then each reason seats gave none, most
+        /// often first, with how many gave it.
+        /// </summary>
+        internal static string Tally(int signed, int need, IEnumerable<string> refusals)
+        {
+            var reasons = refusals.GroupBy(r => r, StringComparer.Ordinal).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal)
+                .Take(5).Select(g => $"{g.Count()}x {g.Key}").ToList();
+            return $"{signed} of the {need} signatures needed" + (reasons.Count > 0 ? "; " + string.Join("; ", reasons) : "");
         }
 
         /// <summary>
         /// The seats' signatures over <paramref name="c"/>, asked of every seat of P in force for the next block, each checked
-        /// here; the attestation's data once two thirds have signed, or null.
+        /// here: the attestation's data once two thirds have signed, or null; and the tally of the asks (<see cref="Tally"/>),
+        /// so a burn that waits shows which seats gave no signature and why.
         /// </summary>
-        public static async Task<string?> CollectAsync(Claim c)
+        public static async Task<(string? Data, string Tally)> CollectAsync(Claim c)
         {
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             var set = ValidatorSeats.SetInForceAt(next);
-            if (!Active(next) || set == null || set.Members.Count == 0) return null;
+            if (!Active(next) || set == null || set.Members.Count == 0) return (null, "no seats are in force");
             var epoch = set.ChangePointHeight;
             var message = Message(c, epoch);
             var signed = new ConcurrentDictionary<string, SeatSignature>(StringComparer.Ordinal);
+            var refusals = new ConcurrentBag<string>();
             // A seat slashed before the next block signs for nothing there (Refusal): it is not asked.
             var slashed = VerifiedXCore.Services.ValidatorBond.SlashedAmong(set.Members, next);
             using var asking = new SemaphoreSlim(32, 32);
@@ -406,13 +477,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 await asking.WaitAsync();
                 try
                 {
-                    var s = await AskSeat(seat, c, epoch);
+                    var (s, refusal) = await AskSeat(seat, c, epoch);
                     if (s != null && s.Signer == seat && VerifiedXCore.Services.SignatureService.VerifySignature(seat, message, s.Signature)) signed[seat] = s;
+                    else refusals.Add(s != null ? "a signature not over this burn" : refusal ?? "no answer");
                 }
-                catch { }
+                catch { refusals.Add("the ask failed"); }
                 finally { asking.Release(); }
             }));
-            return signed.Count >= Need(set.Members.Count) ? ToData(c, epoch, signed.Values) : null;
+            var need = Need(set.Members.Count);
+            return (signed.Count >= need ? ToData(c, epoch, signed.Values) : null, Tally(signed.Count, need, refusals));
         }
 
         /// <summary>
@@ -424,8 +497,8 @@ namespace VerifiedXCore.Bitcoin.Services
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             if (!Active(next) || Row(c.BurnHash, c.BurnType) != null) return null;
             if (BtcAttestTxValidator.BurnAttestationInMempool(c.BurnHash, c.BurnType)) return "the seats' attestation of the burn waits to be mined";
-            var data = await CollectAsync(c);
-            if (data == null) return "too few seats have attested the burn yet";
+            var (data, tally) = await CollectAsync(c);
+            if (data == null) return $"too few seats have attested the burn yet ({tally})";
             var (ok, why) = await BtcReportService.SubmitAsync(BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, data));
             return ok ? "the seats' attestation of the burn was sent; the exit follows once it is mined" : $"the seats' attestation was not taken: {why}";
         }

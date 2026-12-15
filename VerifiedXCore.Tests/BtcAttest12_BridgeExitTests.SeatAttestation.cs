@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Hosting;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Controllers;
@@ -50,7 +51,7 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        private static readonly Func<string, BurnAttestations.Claim, long, Task<BurnAttestations.SeatSignature?>> BurnAttestationsAskSeatAsReleased = BurnAttestations.AskSeat;
+        private static readonly Func<string, BurnAttestations.Claim, long, Task<(BurnAttestations.SeatSignature? Signature, string? Refusal)>> BurnAttestationsAskSeatAsReleased = BurnAttestations.AskSeat;
         private static readonly string SeatBurner = "0x" + new string('b', 40);
 
         private static BurnAttestations.SeatSignature SeatSigns(V seat, BurnAttestations.Claim c, long epoch) => new()
@@ -179,6 +180,56 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Every caster that holds a burn asks each seat about it, at about the same time: the seat reads Base once for all of
+        /// them, and the read counts to no asker but the one whose ask began it.
+        /// </summary>
+        [Fact]
+        public async Task ASeatAskedAboutABurnByManyAtOnce_ReadsBaseOnce()
+        {
+            await Start();
+            using var seats = new SeatsInForce(Signers, rolesHeight: Tip);
+            var me = Signers[0];
+            AccountData.GetAccounts().InsertSafe(new Account { Address = me.Address, PublicKey = me.Pub, PrivateKey = me.Key.secret.ToString("x"), IsValidating = true });
+            var (priorAddress, priorSeam) = (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests);
+            Globals.ValidatorAddress = me.Address;
+            var burn = NewBurn();
+            var reads = 0;
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) =>
+            {
+                System.Threading.Interlocked.Increment(ref reads);
+                System.Threading.Thread.Sleep(300);                              // a read of Base takes a while
+                return hash == burn && !vfxExit ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, "")
+                    : (false, null, "no such burn");
+            };
+            BurnAttestations.ResetReadsForTests();
+            try
+            {
+                var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+                var answers = await Task.WhenAll(Signers.Skip(1).Select(asker => Task.Run(() => BurnAttestations.SignAsync(claim, 1, asker.Address))));
+                Assert.Equal(1, reads);
+                Assert.All(answers, a => Assert.True(a.Signature != null, a.Refusal));
+
+                // An asker whose share of reads is spent reads nothing for another: asking together, the other asker's ask
+                // is read, whichever of the two came first.
+                BurnAttestations.ResetReadsForTests();
+                var spent = Signers[1].Address;
+                for (var i = 0; i < BurnAttestations.ReadsPerAskerPerMinute; i++)
+                    await BurnAttestations.SignAsync(new BurnAttestations.Claim { BurnHash = NewBurn(), BurnType = BurnAttestations.BtcExit, AmountSats = 1, Destination = BtcDest, Burner = SeatBurner }, 1, spent);
+                reads = 0;
+                var together = await Task.WhenAll(Task.Run(() => BurnAttestations.SignAsync(claim, 1, spent)), Task.Run(() => BurnAttestations.SignAsync(claim, 1, Signers[2].Address)));
+                // The spent asker is refused, or shares the other's read when that began first: it costs a read either way.
+                Assert.True(together[0].Signature != null || (together[0].Refusal ?? "").Contains("this asker's requests"), together[0].Refusal);
+                Assert.True(together[1].Signature != null, together[1].Refusal);
+                Assert.Equal(1, reads);
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests) = (priorAddress, priorSeam);
+                BurnAttestations.ResetReadsForTests();
+            }
+        }
+
+        /// <summary>
         /// The route answers only a request its asker signed, at a time near this node's clock, from a seat or a caster of the
         /// committee; a refusal bans nobody. Each asker has its own share of the seat's Base reads, so one asker's requests
         /// cannot use up the reads another's burns need.
@@ -205,7 +256,7 @@ namespace VerifiedXCore.Tests
             BurnAttestations.Claim ClaimOf(string b) => new() { BurnHash = b, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
             async Task<JObject> Ask(object body)
             {
-                var result = await new ValidatorController().SignBurnAttestation(JObject.FromObject(body));
+                var result = await new ValidatorController().SignBurnAttestation(System.Text.Json.JsonDocument.Parse(Newtonsoft.Json.JsonConvert.SerializeObject(body)).RootElement);
                 var text = (string?)((result.Result as Microsoft.AspNetCore.Mvc.ObjectResult)?.Value) ?? result.Value ?? "";
                 return JObject.Parse(text);
             }
@@ -269,7 +320,70 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>The committee asks every seat, keeps the signatures that check, and has an attestation once two thirds sign.</summary>
+        /// <summary>
+        /// A caster's ask reaches another seat's route as it is sent: over HTTP, through the validator API's host and its
+        /// binder, and the seat's signature comes back to the asker. The route took a Newtonsoft object, which the host's
+        /// binder cannot build: every ask was answered 400 before it ran, and no seat but the asker itself ever signed.
+        /// </summary>
+        [Fact]
+        public async Task AnAsk_ReachesAnotherSeat_ThroughTheValidatorApiHost_AndItsSignatureComesBack()
+        {
+            await Start();
+            using var seats = new SeatsInForce(Signers, rolesHeight: Tip);
+            var (seat, asker) = (Signers[0], Signers[1]);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = seat.Address, PublicKey = seat.Pub, PrivateKey = seat.Key.secret.ToString("x"), IsValidating = true });
+            AccountData.GetAccounts().InsertSafe(new Account { Address = asker.Address, PublicKey = asker.Pub, PrivateKey = asker.Key.secret.ToString("x") });
+            var (priorAddress, priorSeam, priorHandler) = (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests, NodeHttp.PeerHandlerForTests);
+            Globals.NetworkValidators.TryGetValue(seat.Address, out var priorKnown);
+            var burn = NewBurn();
+            BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => hash == burn && !vfxExit
+                ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner }, "")
+                : (false, null, "no such burn");
+            using var server = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            try
+            {
+                Globals.ValidatorAddress = asker.Address;
+                Globals.NetworkValidators[seat.Address] = new NetworkValidator { Address = seat.Address, IPAddress = "203.0.113.20" };
+                NodeHttp.PeerHandlerForTests = new AsNode(seat.Address, server.CreateHandler());
+                var claim = new BurnAttestations.Claim { BurnHash = burn, BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+
+                var (signed, refusal) = await BurnAttestationsAskSeatAsReleased(seat.Address, claim, 1);
+                Assert.True(signed != null, refusal);
+                Assert.Equal(seat.Address, signed!.Signer);
+                Assert.True(VerifiedXCore.Services.SignatureService.VerifySignature(seat.Address, BurnAttestations.Message(claim, 1), signed.Signature));
+
+                // A seat that does not sign: the asker has its reason, as the seat gave it.
+                var unseen = new BurnAttestations.Claim { BurnHash = NewBurn(), BurnType = BurnAttestations.BtcExit, AmountSats = 400_000, Destination = BtcDest, Burner = SeatBurner };
+                var (none, why) = await BurnAttestationsAskSeatAsReleased(seat.Address, unseen, 1);
+                Assert.Null(none);
+                Assert.Equal("the seat refused: this seat's read of Base does not show the burn: no such burn", why);
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, BaseBridgeService.BurnEventsForTests, NodeHttp.PeerHandlerForTests) = (priorAddress, priorSeam, priorHandler);
+                if (priorKnown != null) Globals.NetworkValidators[seat.Address] = priorKnown; else Globals.NetworkValidators.TryRemove(seat.Address, out _);
+                BurnAttestations.ResetReadsForTests();
+            }
+        }
+
+        /// <summary>Requests that answer as the node whose address <paramref name="address"/> is: this process is the asker and the seat in turn.</summary>
+        private sealed class AsNode : System.Net.Http.DelegatingHandler
+        {
+            private readonly string _address;
+            public AsNode(string address, System.Net.Http.HttpMessageHandler inner) : base(inner) => _address = address;
+            protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken cancel)
+            {
+                var asker = Globals.ValidatorAddress;
+                Globals.ValidatorAddress = _address;
+                try { return await base.SendAsync(request, cancel); }
+                finally { Globals.ValidatorAddress = asker; }
+            }
+        }
+
+        /// <summary>
+        /// The committee asks every seat, keeps the signatures that check, and has an attestation once two thirds sign. Short of
+        /// that, the wait says how many signed and why each other seat gave none.
+        /// </summary>
         [Fact]
         public async Task TheCommittee_CollectsTheSeatsSignatures_IntoAnAttestationTheChainTakes()
         {
@@ -280,13 +394,17 @@ namespace VerifiedXCore.Tests
             BurnAttestations.AskSeat = (seat, c, epoch) =>
             {
                 var v = Signers.FirstOrDefault(s => s.Address == seat);
-                if (v == null || v == Signers[3]) return Task.FromResult<BurnAttestations.SeatSignature?>(null);   // one seat does not answer
-                if (v == Signers[2]) return Task.FromResult<BurnAttestations.SeatSignature?>(SeatSigns(Signers[0], c, epoch)); // one answers with another's
-                return Task.FromResult<BurnAttestations.SeatSignature?>(SeatSigns(v, c, epoch));
+                if (v == null || v == Signers[3]) return Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((null, "no answer within 10 s"));   // one seat does not answer
+                if (v == Signers[2]) return Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((SeatSigns(Signers[0], c, epoch), null)); // one answers with another's
+                return Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((SeatSigns(v, c, epoch), null));
             };
-            Assert.Null(await BurnAttestations.CollectAsync(claim));                       // two good of four: not enough
-            BurnAttestations.AskSeat = (seat, c, epoch) => Task.FromResult<BurnAttestations.SeatSignature?>(SeatSigns(Signers.First(s => s.Address == seat), c, epoch));
-            var data = await BurnAttestations.CollectAsync(claim);
+            var (none, tally) = await BurnAttestations.CollectAsync(claim);                  // two good of four: not enough
+            Assert.Null(none);
+            Assert.Equal("2 of the 3 signatures needed; 1x a signature not over this burn; 1x no answer within 10 s", tally);
+            Assert.Equal("too few seats have attested the burn yet (2 of the 3 signatures needed; 1x a signature not over this burn; 1x no answer within 10 s)",
+                await BurnAttestations.EnsureAttestedAsync(claim));
+            BurnAttestations.AskSeat = (seat, c, epoch) => Task.FromResult<(BurnAttestations.SeatSignature?, string?)>((SeatSigns(Signers.First(s => s.Address == seat), c, epoch), null));
+            var (data, _) = await BurnAttestations.CollectAsync(claim);
             Assert.NotNull(data);
             var tx = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BURN_ATTESTATION, data!);
             var (ok, why) = await Verify(tx, Tip + 1);

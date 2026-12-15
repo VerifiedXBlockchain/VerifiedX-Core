@@ -164,6 +164,29 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>
+        /// A node that has left the committee does not make its unlock again, whether a lock it draws was drawn by another
+        /// or it was never mined: the new round it would hold could elect no handler, and the burn would stay pending here.
+        /// </summary>
+        [Fact]
+        public async Task AnUnlockOfANodeThatIsNoLongerACaster_IsNotMadeAgain()
+        {
+            await WithTwoLocks(async (vault, first, second, tracked) =>
+            {
+                var (record, stale) = await SentUnlock(tracked);
+                await AnotherUnlockDraws(Assert.Single(AllocationsIn(stale)).LockId, vault, 0.002M);
+                Assert.True(SentPlanLostALock(record));
+                Globals.IsBlockCaster = false;
+
+                await TheStuckExitCheck();
+                await RetryUnminedPoolUnlocks(record.CompletionBroadcastAtBlock + 1_000);   // long past the threshold
+                Assert.Equal(BurnExitStatus.Complete, record.Status);
+                Assert.Equal(stale.Hash, record.CompletionVfxTxHash);
+                Assert.NotNull(Pooled(stale.Hash));
+                Assert.NotEmpty(record.ConsensusVotes);
+            });
+        }
+
         [Fact]
         public async Task AnUnlockWhoseLocksStillHoldItsParts_IsLeftAlone()
         {
