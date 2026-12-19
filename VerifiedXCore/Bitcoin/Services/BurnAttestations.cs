@@ -212,6 +212,21 @@ namespace VerifiedXCore.Bitcoin.Services
         private sealed record ReadVerdict(DateTime At, BaseBridgeService.BurnRead Read);
         private static readonly ConcurrentDictionary<string, ReadVerdict> _reads = new(StringComparer.Ordinal);
         private static readonly SemaphoreSlim _reading = new(4, 4);
+        /// <summary>A reading slot for this node's own asks alone: slow reads others caused never keep its own signature waiting.</summary>
+        private static readonly SemaphoreSlim _readingOwn = new(1, 1);
+        /// <summary>This node's own reads per minute, counted apart: never refused for what others asked.</summary>
+        public const int OwnReadsPerMinute = 30;
+        /// <summary>Misses (a burn id Base shows no burn for) in <see cref="MissWindow"/> from which an asker is held to <see cref="ReadsPerMinuteAfterMisses"/>.</summary>
+        public const int MissesBeforeLimit = 3;
+        public static readonly TimeSpan MissWindow = TimeSpan.FromMinutes(10);
+        public const int ReadsPerMinuteAfterMisses = 1;
+        /// <summary>Reads an asker with no misses gets each minute even when the seat's whole budget for the minute is spent.</summary>
+        public const int ReadsFloorInGoodStanding = 2;
+        /// <summary>Stands in for the clock in tests.</summary>
+        internal static Func<DateTime> Clock = () => DateTime.UtcNow;
+        private static readonly Queue<DateTime> _ownReads = new();
+        /// <summary>By asker: when each of its misses was, once per burn asked.</summary>
+        private static readonly Dictionary<string, Dictionary<string, DateTime>> _missesByAsker = new(StringComparer.Ordinal);
         private static readonly TimeSpan ReadKept = TimeSpan.FromMinutes(5);
         /// <summary>A "not yet" answer is kept this long: a burn Base does not show yet is not asked for again at each request.</summary>
         private static readonly TimeSpan NotYetKept = TimeSpan.FromSeconds(30);
@@ -257,7 +272,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     // Kept by a read that ended between the look above and this ask's turn: no read is made, none is counted.
                     if (Kept(key) is { } justKept) { reading.SetResult(justKept); return justKept; }
                     if (Spend(asker) is { } refused) { reading.SetResult(null); return refused; }
-                    var read = await ReadOnceAsync(burnHash, vfxExit, key);
+                    var read = await ReadOnceAsync(burnHash, vfxExit, key, IsOwn(asker));
                     reading.SetResult(read);
                     return read;
                 }
@@ -275,16 +290,34 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             lock (_readsByAsker)
             {
-                var now = DateTime.UtcNow;
+                var now = Clock();
+                // This node's own asks (its own signature for a burn it holds) are counted apart and never refused for what
+                // others asked: eight askers spending the shared budget no longer stopped this seat's own attestations.
+                if (IsOwn(asker))
+                {
+                    while (_ownReads.Count > 0 && now - _ownReads.Peek() > TimeSpan.FromMinutes(1)) _ownReads.Dequeue();
+                    if (_ownReads.Count >= OwnReadsPerMinute)
+                        return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made its own Base reads for this minute");
+                    _ownReads.Enqueue(now);
+                    return null;
+                }
                 while (_recentReads.TryPeek(out var oldest) && now - oldest > TimeSpan.FromMinutes(1)) _recentReads.TryDequeue(out _);
                 foreach (var (who, times) in _readsByAsker.ToList())
                 {
                     while (times.Count > 0 && now - times.Peek() > TimeSpan.FromMinutes(1)) times.Dequeue();
                     if (times.Count == 0) _readsByAsker.Remove(who);
                 }
-                if (_recentReads.Count >= ReadsPerMinute)
+                _readsByAsker.TryGetValue(asker, out var mine);
+                var used = mine?.Count ?? 0;
+                // An asker whose recent ids were no burns (a read of Base each) is held to one read a minute until those age
+                // out; one with none keeps a floor of reads even when the whole budget is spent by others.
+                var misses = MissesOf(asker, now);
+                if (misses >= MissesBeforeLimit && used >= ReadsPerMinuteAfterMisses)
+                    return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this asker's recent requests named no burn; it is held to one Base read a minute for now");
+                var floor = misses == 0 && used < ReadsFloorInGoodStanding;
+                if (_recentReads.Count >= ReadsPerMinute && !floor)
                     return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made its Base reads for this minute");
-                if (_readsByAsker.TryGetValue(asker, out var mine) && mine.Count >= ReadsPerAskerPerMinute)
+                if (used >= ReadsPerAskerPerMinute)
                     return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat has made the Base reads for this asker's requests this minute");
                 _recentReads.Enqueue(now);
                 if (mine == null) _readsByAsker[asker] = mine = new Queue<DateTime>();
@@ -293,9 +326,45 @@ namespace VerifiedXCore.Bitcoin.Services
             }
         }
 
-        private static async Task<BaseBridgeService.BurnRead> ReadOnceAsync(string burnHash, bool vfxExit, string key)
+        private static bool IsOwn(string asker) =>
+            !string.IsNullOrEmpty(Globals.ValidatorAddress) && string.Equals(asker, Globals.ValidatorAddress, StringComparison.Ordinal);
+
+        /// <summary>The asker's misses in the last <see cref="MissWindow"/>; older ones are let go.</summary>
+        private static int MissesOf(string asker, DateTime now)
         {
-            if (!await _reading.WaitAsync(TimeSpan.FromSeconds(10))) return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
+            if (!_missesByAsker.TryGetValue(asker, out var misses)) return 0;
+            foreach (var old in misses.Where(m => now - m.Value > MissWindow).Select(m => m.Key).ToList()) misses.Remove(old);
+            if (misses.Count == 0) _missesByAsker.Remove(asker);
+            return misses.Count;
+        }
+
+        /// <summary>
+        /// Notes a miss for <paramref name="asker"/> when Base shows no burn for what it asked (not a burn, or no receipt the
+        /// providers agree on), once per burn: honest askers ask only for burns their own watcher saw final on Base.
+        /// </summary>
+        private static void NoteIfMiss(string asker, string key, BaseBridgeService.BurnRead read)
+        {
+            if (IsOwn(asker)) return;
+            var miss = read.Verdict == BaseBridgeService.BurnVerdict.NotABurn
+                || read.NotYet && (read.Reason ?? "").IndexOf(BaseRpc.ReceiptNotFound, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!miss) return;
+            lock (_readsByAsker)
+            {
+                if (!_missesByAsker.TryGetValue(asker, out var misses)) _missesByAsker[asker] = misses = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+                misses.TryAdd(key, Clock());
+            }
+        }
+
+        private static async Task<BaseBridgeService.BurnRead> ReadOnceAsync(string burnHash, bool vfxExit, string key, bool own = false)
+        {
+            // This node's own read takes its reserved slot when the shared ones are held.
+            var slot = _reading;
+            if (!await _reading.WaitAsync(own ? TimeSpan.Zero : TimeSpan.FromSeconds(10)))
+            {
+                if (!own || !await _readingOwn.WaitAsync(TimeSpan.FromSeconds(10)))
+                    return new BaseBridgeService.BurnRead(BaseBridgeService.BurnVerdict.NotYet, null, "this seat is busy reading Base");
+                slot = _readingOwn;
+            }
             try
             {
                 var read = await BaseBridgeService.ReadBurnAsync(burnHash, vfxExit);
@@ -303,7 +372,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 foreach (var old in _reads.Where(kv => DateTime.UtcNow - kv.Value.At > ReadKept).Select(kv => kv.Key).ToList()) _reads.TryRemove(old, out _);
                 return read;
             }
-            finally { _reading.Release(); }
+            finally { slot.Release(); }
         }
 
         /// <summary>How far an ask's time may be from this node's clock, either way, in seconds.</summary>
@@ -398,6 +467,8 @@ namespace VerifiedXCore.Bitcoin.Services
             // small to pay: a burn Base shows is not one to Bitcoin is read as one to VFX.
             if (c.BurnType == Refund && !read.Ok && !read.NotYet)
                 read = await ReadAsync(c.BurnHash, vfxExit: true, asker);
+            // A miss counts once the read the ask ends on shows no burn: a refund's first read, of the other kind, does not.
+            NoteIfMiss(asker, Hash(c.BurnHash), read);
             if (!read.Ok || read.Info == null) return (null, $"this seat's read of Base does not show the burn: {read.Reason}");
             var info = read.Info;
             if (info.AmountSats != c.AmountSats) return (null, $"Base shows {info.AmountSats} sats burned, not {c.AmountSats}");
@@ -412,7 +483,7 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── The committee collects ─────────────────────────────────────────────────────────────────
 
         /// <summary>Test hook: no Base read kept, none counted.</summary>
-        internal static void ResetReadsForTests() { _reads.Clear(); _readsUnderWay.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
+        internal static void ResetReadsForTests() { BaseBridgeService.ForgetBurnReads(); _ownReads.Clear(); _missesByAsker.Clear(); _reads.Clear(); _readsUnderWay.Clear(); while (_recentReads.TryDequeue(out _)) { } lock (_readsByAsker) _readsByAsker.Clear(); lock (_askers) _askers.Clear(); }
 
         /// <summary>
         /// Asks one seat for its signature (valapi/Validator/SignBurnAttestation): the signature, or why there is none (the

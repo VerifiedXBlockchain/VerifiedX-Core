@@ -406,8 +406,10 @@ namespace VerifiedXCore.Tests
             unlock.TransactionRating = TransactionRating.A; // set on receipt; block building skips unrated transactions
             TransactionData.GetPool().InsertSafe(unlock);
 
-            // The provider is behind: for it the burn's block is not final.
+            // The provider is behind: for it the burn's block is not final. (Each change of what the stand-in Base shows forgets
+            // what was read from it before: a final answer from Base is kept.)
             all.Finalize(890);
+            BaseRpc.ForgetChainChecksForTests();
             Assert.Empty(await TransactionData.ProcessTxPool());
             Assert.Single(TransactionData.GetPool().FindAll());
 
@@ -424,6 +426,7 @@ namespace VerifiedXCore.Tests
 
             // A final receipt that is not the burn (the transaction failed on Base) is an answer: the exit is removed.
             foreach (var p in all) p.Receipts[burn] = FakeBaseRpc.Receipt(burn, succeeded: false, log);
+            BaseRpc.ForgetChainChecksForTests();
             Assert.Empty(await TransactionData.ProcessTxPool());
             Assert.Empty(TransactionData.GetPool().FindAll());
         }
