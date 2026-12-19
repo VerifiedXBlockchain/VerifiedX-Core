@@ -931,15 +931,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (proof == null) return "the re-key carries no key ceremony proof";
             // Its owner asked for it, naming the S3C validators to hold it, and led the ceremony among exactly those: the
             // owner's name in the proof is only text its participants sign, so the set the owner signed for is what binds it.
-            if (s3c && (!(replaced.MoveRequestedAtVfxHeight > 0) || replaced.MoveTo == null
-                    || !FrostDkgAttestation.Canonical(proof.Participants).SequenceEqual(replaced.MoveTo, StringComparer.Ordinal)))
+            // The key's replacement here is made by the set named last; a key made on another branch, by any set the owner
+            // named for this move (one replaced since may have made it there, and Bitcoin may be paid to it).
+            if (s3c && (!(replaced.MoveRequestedAtVfxHeight > 0) || !MoveNamed(replaced, proof.Participants, anyNamedBefore: siblingOf != null)))
                 return "An S3C vault's new key is held by exactly the S3C validators its owner's move request names.";
             if (s3c && !string.Equals(proof.Owner, vault.OwnerAddress, StringComparison.Ordinal))
                 return "An S3C vault's new key is made in a ceremony its owner leads.";
             // One text per proof, so a pending re-key cannot be copied with its proof re-spelled or padded under another hash:
             // the text the proof parses to, no key-possession terms (a re-key's ceremony writes none, and nothing reads them),
             // the attestations in the participants' order, each signature as the node writes it.
-            if (vfxHeight >= Globals.CanonicalReadsHeight && FrostDkgAttestation.RekeyProofSpellingRefusal(proof, rekey.DKGProof) is { } spelling)
+            var possession = FrostDkgAttestation.PossessionRequired(s3c, rekey.ContractUID, vfxHeight);
+            if (vfxHeight >= Globals.CanonicalReadsHeight && FrostDkgAttestation.RekeyProofSpellingRefusal(proof, rekey.DKGProof, possession) is { } spelling)
                 return spelling;
             var keyUid = proof.ContractUID ?? "";
             // The new key's UID is one of its own: the ceremony ran under it and its holders file their shares under it.
@@ -993,7 +995,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // unreachable. A key that fell due before the height has nothing saved and is judged as before.
             // An S3C key's set is the one its owner's move named, judged among the S3C validators: a set saved when the key fell
             // due is of public validators, and would refuse every one of them.
-            var saved = asWhenDue && !s3c ? siblingOf!.EligibleWhenDue : null;
+            // An S3C key's saved set is the S3C validators eligible when its owner named each set (BtcVaultKeys.ApplyMoveRequest).
+            var saved = asWhenDue ? siblingOf!.EligibleWhenDue : null;
             var judgedAt = saved != null ? siblingOf!.RekeyDueSinceVfxHeight : vfxHeight;
             // From Globals.RekeyFloorStepHeight a key due for three days is replaced with 80% of the eligible validators: how long
             // it has been due is counted to this block, for a key made on another branch too.
@@ -1007,7 +1010,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ? VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight)
                     : VerifiedXCore.Services.ValidatorBond.CeremonyEligible(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight),
                 rekeyOf: rekey.ContractUID, requireKeyPackageHash: true, rekeyParticipationShare: FrostDkgAttestation.RekeyParticipation(judgedAt),
-                pair: FrostDkgAttestation.PairActive(judgedAt), judgedAt: judgedAt, eligibleAsSaved: saved, rekeySteppedDown: steppedDown);
+                pair: FrostDkgAttestation.PairActive(judgedAt), judgedAt: judgedAt, eligibleAsSaved: saved, rekeySteppedDown: steppedDown,
+                requireKeyPossession: possession);
             if (ceremonyError != null) return ceremonyError;
 
             string scriptHex;
@@ -1126,7 +1130,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// must be due at the tip and the vault not an S3C vault, and the threshold the one every re-key uses for a key
         /// entering the next block (<see cref="FrostDkgAttestation.RekeyThresholdPercentAt"/>).
         /// </summary>
-        public static string? RekeyCeremonyRefusal(string? vaultUid, int requiredThresholdPercent)
+        public static string? RekeyCeremonyRefusal(string? vaultUid, int requiredThresholdPercent, IReadOnlyCollection<string>? participants = null)
         {
             var rekeyPercent = FrostDkgAttestation.RekeyThresholdPercentAt((Globals.LastBlock?.Height ?? -1) + 1);
             var key = BtcAttestStore.ScriptRowForVault(vaultUid);
@@ -1134,8 +1138,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (key.RekeyDueSinceVfxHeight <= 0) return $"vault {vaultUid}'s key is not due for replacement";
             var vault = VBTCChainView.GetVault(vaultUid);
             if (vault == null || (vault.Feature.IsS3C && !MoveActive((Globals.LastBlock?.Height ?? -1) + 1))) return "an S3C vault's key is not replaced by the chain";
-            // An S3C key signs at the re-key share whatever the public pair rule says (FrostDkgAttestation.Validate).
-            if (vault.Feature.IsS3C) rekeyPercent = FrostDkgAttestation.RekeyThresholdPercent;
+            // An S3C key signs at the re-key share whatever the public pair rule says (FrostDkgAttestation.Validate), and is
+            // made by exactly the set its owner named last: a ceremony among any other could only make a key the chain refuses.
+            if (vault.Feature.IsS3C)
+            {
+                rekeyPercent = FrostDkgAttestation.RekeyThresholdPercent;
+                if (!(key.MoveRequestedAtVfxHeight > 0) || !MoveNamed(key, participants, anyNamedBefore: false))
+                    return "an S3C vault's move is made by exactly the S3C validators its owner named";
+            }
             if (requiredThresholdPercent != rekeyPercent)
                 return $"a re-key's ceremony uses a threshold of {rekeyPercent}%";
             return null;

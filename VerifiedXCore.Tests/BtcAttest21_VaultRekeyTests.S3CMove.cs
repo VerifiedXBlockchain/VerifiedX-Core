@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
     {
         private readonly List<V> _pool = Enumerable.Range(0, 3).Select(_ => NewKey()).ToList();
         private readonly List<V> _otherPool = Enumerable.Range(0, 3).Select(_ => NewKey()).ToList();
+        private readonly List<V> _bigPool = Enumerable.Range(0, 5).Select(_ => NewKey()).ToList();
 
         /// <summary>An S3C vault, and three funded S3C validators registered in the blocks the registry reads.</summary>
         private async Task<string> S3CVaultAndANewPool()
@@ -32,10 +33,10 @@ namespace VerifiedXCore.Tests
             await Start();
             // Registered after the epoch's signer set was drawn (as a pool joining later would be): a replay draws the same set.
             for (var i = 0; i < 15; i++) await Apply(Tip + 1);
-            foreach (var v in _pool.Concat(_otherPool))
+            foreach (var v in _pool.Concat(_otherPool).Concat(_bigPool))
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = v.Address, Balance = 5_000M, Nonce = 0 });
             var h = Tip - 10;
-            foreach (var v in _pool.Concat(_otherPool))
+            foreach (var v in _pool.Concat(_otherPool).Concat(_bigPool))
             {
                 BlockchainData.GetBlocks().InsertSafe(new VfxBlock
                 {
@@ -102,11 +103,11 @@ namespace VerifiedXCore.Tests
 
                 var threshold = FrostDkgAttestation.RekeyThreshold(_pool.Count);
                 // Led by anyone but the owner, or held by any set but the one the owner named (S3C validators or not): refused.
-                await Refused(RekeyTx(vault, Ceremony(vault, _pool, threshold, Signers[0].Address).Proof), "its owner leads");
-                await Refused(RekeyTx(vault, Ceremony(vault, _otherPool, threshold, Minter.Address).Proof), "exactly the S3C validators its owner's move request names");
-                await Refused(RekeyTx(vault, Ceremony(vault, Signers.Take(3), FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof), "exactly the S3C validators its owner's move request names");
+                await Refused(RekeyTx(vault, S3C(vault, _pool, threshold, Signers[0].Address).Proof), "its owner leads");
+                await Refused(RekeyTx(vault, S3C(vault, _otherPool, threshold, Minter.Address).Proof), "exactly the S3C validators its owner's move request names");
+                await Refused(RekeyTx(vault, S3C(vault, Signers.Take(3), FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof), "exactly the S3C validators its owner's move request names");
 
-                var ceremony = Ceremony(vault, _pool, threshold, Minter.Address);
+                var ceremony = S3C(vault, _pool, threshold, Minter.Address);
                 var rekey = RekeyTx(vault, ceremony.Proof);
                 (ok, why) = await Verify(rekey, Tip + 1);
                 Assert.True(ok, why);
@@ -138,7 +139,7 @@ namespace VerifiedXCore.Tests
                 key.RekeyDueSinceVfxHeight = Tip;                                         // due by its holders' health
                 BtcAttestStore.SaveScript(key);
 
-                await Refused(RekeyTx(vault, Ceremony(vault, _otherPool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof),
+                await Refused(RekeyTx(vault, S3C(vault, _otherPool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof),
                     "exactly the S3C validators its owner's move request names");
             }
             finally { Globals.S3CVaultMoveHeight = prior; }
@@ -222,18 +223,38 @@ namespace VerifiedXCore.Tests
             finally { (Globals.S3CVaultMoveHeight, Globals.CeremonyStartSignedHeight) = prior; }
         }
 
-        /// <summary>A re-key for <paramref name="replaced"/> (a key of <paramref name="vault"/> that fell due), made by <paramref name="participants"/>.</summary>
-        private static (string KeyUid, string Proof) CeremonyFor(VaultDepositScriptRow replaced, string vault, IEnumerable<V> participants, int threshold, string leader)
+        /// <summary>
+        /// A re-key of <paramref name="vault"/> for <paramref name="replaced"/> (a key of it that fell due), made by
+        /// <paramref name="participants"/> as an S3C ceremony makes it: each participant's Round 1 constant term from a real
+        /// secret, the group key their sum, and (unless <paramref name="possession"/> is false) each term's possession signature
+        /// over this key, its owner and its group key, beside each participant's attestation.
+        /// </summary>
+        private static (string KeyUid, string Proof) CeremonyFor(VaultDepositScriptRow replaced, string vault, IEnumerable<V> participants, int threshold, string leader,
+            bool possession = true, string? possessionUid = null)
         {
             var keyUid = BtcVaultKeys.NewKeyUid(replaced);
-            var groupKey = Convert.ToHexString(new NBitcoin.Key().PubKey.ToBytes()[1..]).ToLowerInvariant();
+            var list = participants.ToList();
+            var secrets = list.Select(_ => new NBitcoin.Key().ToBytes()).ToList();
+            var terms = secrets.Select(b => { NBitcoin.Secp256k1.ECPrivKey.TryCreate(b, out var k); return k!.CreatePubKey(); }).ToList();
+            Assert.True(NBitcoin.Secp256k1.ECPubKey.TryCombine(NBitcoin.Secp256k1.Context.Instance, terms, out var sum));
+            var groupKey = Convert.ToHexString(sum!.ToBytes(true)[1..]).ToLowerInvariant();
             var address = FrostDkgAttestation.DeriveTaprootAddress(groupKey, FrostDkgAttestation.ConsensusNetwork)!;
-            var canonical = FrostDkgAttestation.Canonical(participants.Select(p => p.Address));
+            var canonical = FrostDkgAttestation.Canonical(list.Select(p => p.Address));
             var keyPackageHash = FrostDkgAttestation.KeyPackageHash("pkp|" + keyUid);
             var message = FrostDkgAttestation.Message(keyUid, groupKey, address, leader, threshold, canonical, vault, keyPackageHash);
+            var round1 = possession
+                ? list.Select((p, i) => (p.Address, Proof: FrostDkgAttestation.SignPossession(
+                        Newtonsoft.Json.JsonConvert.SerializeObject(new { coefficients = new[] { Convert.ToHexString(secrets[i]).ToLowerInvariant() } }), possessionUid ?? keyUid, leader, groupKey)!))
+                    .ToDictionary(x => x.Address, x => x.Proof, StringComparer.Ordinal)
+                : null;
             return (keyUid, FrostDkgAttestation.BuildProof(keyUid, groupKey, address, leader, threshold, canonical,
-                participants.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p.Address, Signature = VerifiedXCore.Services.SignatureService.CreateSignature(message, p.Key, p.Pub) }), keyPackageHash));
+                list.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p.Address, Signature = VerifiedXCore.Services.SignatureService.CreateSignature(message, p.Key, p.Pub) }),
+                keyPackageHash, round1));
         }
+
+        /// <summary><see cref="CeremonyFor"/> for the vault's key now.</summary>
+        private static (string KeyUid, string Proof) S3C(string vault, IEnumerable<V> participants, int threshold, string leader, bool possession = true, string? possessionUid = null) =>
+            CeremonyFor(BtcAttestStore.ScriptRowForVault(vault)!, vault, participants, threshold, leader, possession, possessionUid);
 
         private static List<string> SweepsFrom(string vault, string scriptHex) =>
             new[] { VaultWithdrawalState.Waiting, VaultWithdrawalState.Pinned }.SelectMany(st => BtcAttestStore.WithdrawalsOf(vault, st))
@@ -271,22 +292,22 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(dueAt, open.RekeyDueSinceVfxHeight);
                 Assert.Equal(_otherPool.Select(p => p.Address).OrderBy(a => a, StringComparer.Ordinal), open.MoveTo);
                 var threshold = FrostDkgAttestation.RekeyThreshold(3);
-                await Refused(RekeyTx(vault, Ceremony(vault, _pool, threshold, Minter.Address).Proof), "exactly the S3C validators its owner's move request names");
+                await Refused(RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof), "exactly the S3C validators its owner's move request names");
 
-                var rekey = RekeyTx(vault, Ceremony(vault, _otherPool, threshold, Minter.Address).Proof);
+                var rekey = RekeyTx(vault, S3C(vault, _otherPool, threshold, Minter.Address).Proof);
                 (ok, why) = await Verify(rekey, Tip + 1);
                 Assert.True(ok, why);
                 await Apply(Tip + 1, rekey);
                 Assert.NotEmpty(SweepsFrom(vault, before.ScriptHex));                    // the old key's coins go to the new key
 
                 string Keys() => JsonConvert.SerializeObject(BtcAttestStore.ScriptRowsForVault(vault).OrderBy(k => k.ScriptHex, StringComparer.Ordinal)
-                    .Select(k => new { k.ScriptHex, k.Generation, k.RetiredAtVfxHeight, k.MoveRequestedAtVfxHeight, k.MoveTo, k.Holders, k.KeyUID }));
+                    .Select(k => new { k.ScriptHex, k.Generation, k.RetiredAtVfxHeight, k.MoveRequestedAtVfxHeight, k.MoveTo, k.MovedToBefore, k.EligibleWhenDue, k.Holders, k.KeyUID }));
                 var live = (Keys(), string.Join(",", SweepsFrom(vault, before.ScriptHex)));
 
                 var blocks = AppliedBlocks.ToList();
                 VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
                 SeedAccounts();
-                foreach (var v in _pool.Concat(_otherPool))
+                foreach (var v in _pool.Concat(_otherPool).Concat(_bigPool))
                     StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = v.Address, Balance = 5_000M, Nonce = 0 });
                 StateWriteContext.Clear();
                 Globals.LastBlock = new VfxBlock { Height = H1 - 2 };
@@ -308,34 +329,44 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AMovesKeyMadeOnAnotherBranch_IsRecordedRetired_ForTheSetItsOwnerNamed()
         {
-            var prior = (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight);
+            var prior = (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight);
             try
             {
                 var vault = await S3CVaultAndANewPool();
                 Globals.S3CVaultMoveHeight = Tip + 1;
                 Globals.SiblingKeyHeight = 1;
+                Globals.ReplacedKeyCoinsHeight = 1; // a key from another branch is judged against the set saved for the move
                 // The key fell due by its holders' health first, with the public set of the day saved on it.
                 var dueFirst = BtcAttestStore.ScriptRowForVault(vault)!;
                 dueFirst.RekeyDueSinceVfxHeight = Tip;
                 dueFirst.EligibleWhenDue = Signers.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
                 BtcAttestStore.SaveScript(dueFirst);
+                await Apply(Tip + 1, MoveBy(Minter, vault, _otherPool.Select(p => p.Address)));
+                // The public set saved when it fell due is replaced by the S3C validators eligible as the move was named.
+                var saved = BtcAttestStore.ScriptRowForVault(vault)!.EligibleWhenDue!;
+                Assert.Superset(new HashSet<string>(_otherPool.Concat(_pool).Select(p => p.Address)), new HashSet<string>(saved.Intersect(_otherPool.Concat(_pool).Select(p => p.Address))));
+                Assert.DoesNotContain(Signers[0].Address, saved);
+                Assert.Contains(_otherPool[0].Address, saved);
+                // The owner replaces the set with another before any key is made: the first set stays authorised for a key
+                // it made on another branch, the second is the only one for this branch's next key.
                 await Apply(Tip + 1, MoveBy(Minter, vault));
-                Assert.Null(BtcAttestStore.ScriptRowForVault(vault)!.EligibleWhenDue);
+                Assert.Equal(new[] { string.Join(",", FrostDkgAttestation.Canonical(_otherPool.Select(p => p.Address))) }, BtcAttestStore.ScriptRowForVault(vault)!.MovedToBefore);
                 var moved = BtcAttestStore.ScriptRowForVault(vault)!;
                 var threshold = FrostDkgAttestation.RekeyThreshold(3);
-                await Apply(Tip + 1, RekeyTx(vault, Ceremony(vault, _pool, threshold, Minter.Address).Proof));
+                await Apply(Tip + 1, RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof));
                 var replacedKey = BtcAttestStore.ScriptRow(moved.ScriptHex)!;
                 Assert.True(replacedKey.RetiredAtVfxHeight > 0);
 
-                await Refused(RekeyTx(vault, CeremonyFor(replacedKey, vault, _otherPool, threshold, Minter.Address).Proof), "exactly the S3C validators its owner's move request names");
-                var other = RekeyTx(vault, CeremonyFor(replacedKey, vault, _pool, threshold, Minter.Address).Proof);
+                await Refused(RekeyTx(vault, CeremonyFor(replacedKey, vault, _bigPool.Take(3), threshold, Minter.Address).Proof), "exactly the S3C validators its owner's move request names");
+                // Made on the other branch by the set named first and replaced since: still recorded, its coins swept.
+                var other = RekeyTx(vault, CeremonyFor(replacedKey, vault, _otherPool, threshold, Minter.Address).Proof);
                 var (ok, why) = await Verify(other, Tip + 1);
                 Assert.True(ok, why);
                 await Apply(Tip + 1, other);
                 var sibling = Assert.Single(BtcAttestStore.ScriptRowsForVault(vault), k => k.SiblingOfScriptHex == replacedKey.ScriptHex);
                 Assert.True(sibling.RetiredAtVfxHeight > 0);
             }
-            finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight) = prior; }
+            finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = prior; }
         }
 
         /// <summary>A move request and a re-key of one vault never share a block: the first would change what the second was judged on.</summary>
@@ -349,7 +380,7 @@ namespace VerifiedXCore.Tests
                 Globals.S3CVaultMoveHeight = Tip + 1;
                 await Apply(Tip + 1, MoveBy(Minter, vault));
                 var again = MoveBy(Minter, vault, _otherPool.Select(p => p.Address));
-                var rekey = RekeyTx(vault, Ceremony(vault, _pool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof);
+                var rekey = RekeyTx(vault, S3C(vault, _pool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof);
 
                 var state = new BtcAttestBlockRules.State();
                 Assert.True(BtcAttestBlockRules.TryRegister(again, state).Ok);
@@ -358,6 +389,75 @@ namespace VerifiedXCore.Tests
                 state = new BtcAttestBlockRules.State();
                 Assert.True(BtcAttestBlockRules.TryRegister(rekey, state).Ok);
                 Assert.Equal(BtcAttestBlockRules.OneMoveReason, BtcAttestBlockRules.TryRegister(again, state).Reason);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>
+        /// A move's few new holders must show they hold the key, as an S3C creation's must: a proof without the possession
+        /// terms, or with terms signed for another key, is refused; the same ceremony with them is taken.
+        /// </summary>
+        [Fact]
+        public async Task AMovesKey_IsTakenOnlyWithItsHoldersPossessionProofs()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var threshold = FrostDkgAttestation.RekeyThreshold(3);
+
+                await Refused(RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address, possession: false).Proof), "proof that its participants hold the key");
+                await Refused(RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address, possessionUid: vault).Proof), "no valid possession signature");
+                var (ok, why) = await Verify(RekeyTx(vault, S3C(vault, _pool, threshold, Minter.Address).Proof), Tip + 1);
+                Assert.True(ok, why);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>
+        /// With five holders the public pair share and the re-key share differ: an S3C key signs at the re-key share, pair
+        /// rule or not, and a move's ceremony asked at the pair share is refused by the chain.
+        /// </summary>
+        [Fact]
+        public async Task AFiveHolderMove_SignsAtTheRekeyShare_NotThePairShare()
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.VaultKeyPairHeight);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                Globals.VaultKeyPairHeight = 1;                                       // the public pair rule in force
+                Assert.NotEqual(FrostDkgAttestation.RekeyThreshold(5), FrostDkgAttestation.PairThreshold(5));
+                await Apply(Tip + 1, MoveBy(Minter, vault, _bigPool.Select(p => p.Address)));
+
+                await Refused(RekeyTx(vault, S3C(vault, _bigPool, FrostDkgAttestation.PairThreshold(5), Minter.Address).Proof), "signs with");
+                var (ok, why) = await Verify(RekeyTx(vault, S3C(vault, _bigPool, FrostDkgAttestation.RekeyThreshold(5), Minter.Address).Proof), Tip + 1);
+                Assert.True(ok, why);
+                // A participant joins the move's ceremony only at that share and only among exactly the set named.
+                Assert.Null(BtcVaultKeys.RekeyCeremonyRefusal(vault, FrostDkgAttestation.RekeyThresholdPercent, _bigPool.Select(p => p.Address).ToList()));
+                Assert.NotNull(BtcVaultKeys.RekeyCeremonyRefusal(vault, FrostDkgAttestation.PairThresholdPercent, _bigPool.Select(p => p.Address).ToList()));
+                Assert.Contains("exactly the S3C validators its owner named", BtcVaultKeys.RekeyCeremonyRefusal(vault, FrostDkgAttestation.RekeyThresholdPercent, _bigPool.Take(4).Select(p => p.Address).ToList()));
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.VaultKeyPairHeight) = prior; }
+        }
+
+        /// <summary>A block producer keeps one of a move request and a re-key of the same vault, as block validation does.</summary>
+        [Fact]
+        public async Task TheProducer_KeepsOneOfAMoveRequestAndARekeyOfOneVault()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var again = MoveBy(Minter, vault, _otherPool.Select(p => p.Address));
+                var rekey = RekeyTx(vault, S3C(vault, _pool, FrostDkgAttestation.RekeyThreshold(3), Minter.Address).Proof);
+
+                var kept = BtcAttestBlockRules.KeepOnePerBlock(new List<VfxTx> { again, rekey });
+                Assert.Single(kept);
             }
             finally { Globals.S3CVaultMoveHeight = prior; }
         }

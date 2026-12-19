@@ -34,6 +34,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether S3C vaults are moved at <paramref name="vfxHeight"/>.</summary>
         public static bool MoveActive(long vfxHeight) => vfxHeight >= Globals.S3CVaultMoveHeight;
 
+        /// <summary>Most sets an open move is named before the one it names now: a move is replaced a few times, not without end.</summary>
+        public const int MaxMoveSetsReplaced = 8;
+
+        /// <summary>
+        /// Whether <paramref name="participants"/> are exactly the set the owner named for the move of <paramref name="key"/>:
+        /// the set named last, or with <paramref name="anyNamedBefore"/> also one it named before and replaced.
+        /// </summary>
+        public static bool MoveNamed(VaultDepositScriptRow key, IEnumerable<string>? participants, bool anyNamedBefore)
+        {
+            var set = FrostDkgAttestation.Canonical(participants);
+            if (key.MoveTo != null && set.SequenceEqual(key.MoveTo, StringComparer.Ordinal)) return true;
+            return anyNamedBefore && key.MovedToBefore != null && key.MovedToBefore.Contains(string.Join(",", set), StringComparer.Ordinal);
+        }
+
         /// <summary>The vault a move request names, or null when its data is not one.</summary>
         public static string? MoveVaultOf(Transaction tx) => MoveRequestOf(tx)?.Vault;
 
@@ -78,6 +92,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!string.Equals(tx.ToAddress, tx.FromAddress, StringComparison.Ordinal) || tx.Amount != 0M) return "A move request sends nothing: to its owner, for 0.";
             var key = BtcAttestStore.ScriptRowForVault(uid, db);
             if (key == null || !string.Equals(key.SmartContractUID, uid, StringComparison.Ordinal)) return $"no vault {uid} is watched (a move names the vault's UID exactly)";
+            if (key.MoveTo != null && !to.SequenceEqual(key.MoveTo, StringComparer.Ordinal) && (key.MovedToBefore?.Count ?? 0) >= MaxMoveSetsReplaced)
+                return $"This move has had its set replaced {MaxMoveSetsReplaced} times: finish it with the set named last.";
             if (BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned, db).Count > 0)
                 return "A vault with a pinned withdrawal is not moved: its Bitcoin transaction is fixed under the current key. Move it once that settles.";
             // The new pool: enough S3C validators, each one that could take part in a key ceremony now.
@@ -100,11 +116,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // first fell due, so the next key's UID stays the one fixed for it, and only the set named last is taken.
             var (uid, to) = MoveRequestOf(tx)!.Value;
             var key = BtcAttestStore.ScriptRowForVault(uid, db)!;
+            var alreadyOpen = key.MoveRequestedAtVfxHeight > 0;
+            // A set named before and replaced stays authorised for a key it made on another branch (MoveNamed).
+            if (key.MoveTo != null && !to.SequenceEqual(key.MoveTo, StringComparer.Ordinal))
+            {
+                var before = string.Join(",", key.MoveTo);
+                key.MovedToBefore ??= new List<string>();
+                if (!key.MovedToBefore.Contains(before, StringComparer.Ordinal)) key.MovedToBefore.Add(before);
+            }
             key.MoveRequestedAtVfxHeight = vfxHeight;
             key.MoveTo = to;
-            // No public set saved for it: a move is judged among S3C validators (a key that fell due by its holders' health
-            // before the move had one saved).
-            key.EligibleWhenDue = null;
+            // The S3C validators eligible as each set was named, together: what a key made on another branch by any of them is
+            // judged against (BtcVaultKeys.Refusal, from ReplacedKeyCoinsHeight), so one that has since left does not make the
+            // Bitcoin paid to it unreachable. Replaces a public set saved when the key fell due by its holders' health.
+            var eligibleNow = FrostDkgAttestation.EligibleSet(true, vfxHeight,
+                () => VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db));
+            key.EligibleWhenDue = FrostDkgAttestation.Canonical(alreadyOpen && key.EligibleWhenDue != null
+                ? key.EligibleWhenDue.Concat(eligibleNow) : eligibleNow);
             if (key.RekeyDueSinceVfxHeight <= 0)
             {
                 key.RekeyDueSinceVfxHeight = vfxHeight;

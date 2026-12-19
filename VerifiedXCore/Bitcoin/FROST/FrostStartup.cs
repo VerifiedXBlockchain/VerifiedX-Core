@@ -938,7 +938,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // only at the share every re-key uses: a leader chooses neither the vault nor the threshold.
                             if (!string.IsNullOrEmpty(request.RekeyOf))
                             {
-                                var rekeyRefusal = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.RekeyCeremonyRefusal(request.RekeyOf, request.RequiredThreshold);
+                                var rekeyRefusal = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.RekeyCeremonyRefusal(request.RekeyOf, request.RequiredThreshold, request.ParticipantAddresses);
                                 if (rekeyRefusal != null)
                                 {
                                     context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -4709,8 +4709,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                 session.LeaderAddress, FrostDkgAttestation.CeremonyThreshold(session.ParticipantAddresses?.Count ?? 0, session.RequiredThreshold, session.RekeyOf),
                 session.ParticipantAddresses, session.RekeyOf, keyPackageHash);
 
-            // A creation's proof that this validator holds its part of the key, signed for this vault (round 12).
-            var possession = string.IsNullOrEmpty(session.RekeyOf)
+            // A creation's proof that this validator holds its part of the key, signed for this vault (round 12), and an S3C
+            // vault's move's (FrostDkgAttestation.PossessionRequired).
+            var possession = string.IsNullOrEmpty(session.RekeyOf) || VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(session.RekeyOf)?.Feature.IsS3C == true
                 ? FrostDkgAttestation.SignPossession(session.Round1SecretPackage, session.SmartContractUID, session.LeaderAddress, session.GroupPublicKey ?? "") : null;
 
             var answer = JsonConvert.SerializeObject(new
