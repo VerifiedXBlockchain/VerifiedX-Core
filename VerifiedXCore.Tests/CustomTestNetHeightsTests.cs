@@ -554,7 +554,7 @@ namespace VerifiedXCore.Tests
             // Version 11 sets the V2 height on the live testnet: a version 10 peer is still a peer below it, so the testnet
             // upgrades one node at a time, and from it a peer must run 11.
             Assert.Equal(11, Globals.SlashableMessageV2MajorVer);
-            Assert.Equal(10, Globals.MinimumPeerMajorVersion(378_499L));
+            Assert.Equal(10, Globals.MinimumPeerMajorVersion(420_699L));
             Assert.Equal(11, Globals.MinimumPeerMajorVersion(420_700L));
         }
 
