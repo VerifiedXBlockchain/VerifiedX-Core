@@ -201,6 +201,14 @@ namespace VerifiedXCore.Bitcoin.Services
             var row = Row(burnHash ?? "", burnType, db);
             if (row == null) return $"From the seats' roles height an exit needs two thirds of the seats to attest its burn first; burn {burnHash} ({burnType}) is not attested.";
             if (row.AmountSats != amountSats) return $"The seats attested {row.AmountSats} sats for burn {burnHash}, not {amountSats}.";
+            // From BridgeBurnOutcomeHeight a Bitcoin exit is held to every fact the seats attested: no least payout named is
+            // 0 (what its votes and apply use) and no burner names nobody. Optional, a committee could leave the least
+            // payout out and pay a holder below it.
+            if (burnType == BtcExit && height >= Globals.BridgeBurnOutcomeHeight)
+            {
+                minPayoutSats ??= 0;
+                burner ??= "";
+            }
             if (destination != null && !string.Equals(row.Destination, destination.Trim(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} to {row.Destination}, not {destination}.";
             if (minPayoutSats != null && row.MinPayoutSats != minPayoutSats.Value) return $"The seats attested a least payout of {row.MinPayoutSats} sats for burn {burnHash}, not {minPayoutSats}.";
             if (burner != null && !string.Equals(row.Burner, burner.Trim().ToLowerInvariant(), StringComparison.Ordinal)) return $"The seats attested burn {burnHash} by {row.Burner}, not {burner}.";
