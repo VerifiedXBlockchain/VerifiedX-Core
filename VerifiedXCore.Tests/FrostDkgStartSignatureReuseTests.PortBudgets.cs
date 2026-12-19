@@ -61,42 +61,75 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Sends a post with a body of <paramref name="bytes"/> from <paramref name="ip"/>, on a connection placed as the
-        /// running server places it: its status when it was answered at once, null while its body is being read (its route
-        /// holds it until <see cref="_postsServed"/>, as a body sent slowly is held). <paramref name="read"/> says whether the
-        /// route read any of it.
+        /// A request body that sends all but its last byte at once and the last only once <c>release</c> completes, as a
+        /// body sent slowly does; <see cref="Started"/> completes when the route first reads from it.
         /// </summary>
-        private int? Post(FrostConnectionLimits limits, string ip, string path, int bytes, IDictionary<string, string>? headers, out bool[] read, bool hold = true)
+        private sealed class SlowBody : Stream
         {
-            var context = new DefaultHttpContext();
-            var place = limits.TryAdmit(IPAddress.Parse(ip));
-            Assert.NotNull(place);
-            context.Features.Set(place!);
-            context.Connection.RemoteIpAddress = IPAddress.Parse(ip);
-            context.Request.Method = "POST";
-            context.Request.Path = path;
-            context.Request.ContentLength = bytes;
-            context.Request.Body = new MemoryStream(new byte[bytes]);
-            foreach (var h in headers ?? new Dictionary<string, string>()) context.Request.Headers[h.Key] = h.Value;
-            var wasRead = read = new bool[1];
-            var request = FrostRequestBodyLimits.Bound(context, async () =>
+            private readonly int _length;
+            private readonly Task _release;
+            private int _sent;
+            public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public bool WasRead => Started.Task.IsCompleted;
+            public SlowBody(int length, Task release) { _length = length; _release = release; }
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
             {
-                wasRead[0] = true;
-                var buffer = new byte[FrostRequestBodyLimits.SmallBodyBytes];
-                while (await context.Request.Body.ReadAsync(buffer) > 0) { }
-                if (hold) await _postsServed.Task;
-            });
-            if (request.IsCompleted)
-            {
-                place!.Dispose();
-                return context.Response.StatusCode;
+                Started.TrySetResult();
+                if (_sent >= _length) return 0;
+                if (_sent == _length - 1) await _release.WaitAsync(cancellationToken);
+                var n = Math.Min(buffer.Length, _sent < _length - 1 ? _length - 1 - _sent : 1);
+                buffer.Span.Slice(0, n).Fill((byte)' ');
+                _sent += n;
+                return n;
             }
-            _postsInProgress.Add(request.ContinueWith(_ => place!.Dispose()));
-            return null;
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+            public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => _length;
+            public override long Position { get => _sent; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
 
-        private int? Post(FrostConnectionLimits limits, string ip, string path, int bytes, IDictionary<string, string>? headers = null) =>
-            Post(limits, ip, path, bytes, headers, out _);
+        /// <summary>
+        /// Posts a body of <paramref name="bytes"/> from <paramref name="ip"/> to the FROST server: its status when it was
+        /// answered before its route read it to the end, null while the route reads it (its last byte arrives once
+        /// <see cref="ServePosts"/> is called, or at once with <paramref name="hold"/> false). <paramref name="read"/> says
+        /// whether the route read any of it. The connection's place is set by hand: the test server has no connection middleware.
+        /// </summary>
+        private async Task<int?> Post(TestServer server, FrostConnectionLimits limits, string ip, string path, int bytes, IDictionary<string, string>? headers, Action<bool>? read = null, bool hold = true)
+        {
+            var place = limits.TryAdmit(IPAddress.Parse(ip));
+            Assert.NotNull(place);
+            var body = new SlowBody(bytes, hold ? _postsServed.Task : Task.CompletedTask);
+            var sent = server.SendAsync(c =>
+            {
+                c.Features.Set(place!);
+                c.Request.Method = "POST";
+                c.Request.Path = path;
+                c.Connection.RemoteIpAddress = IPAddress.Parse(ip);
+                c.Request.ContentLength = bytes;
+                c.Request.ContentType = "application/json";
+                c.Request.Body = body;
+                foreach (var h in headers ?? new Dictionary<string, string>()) c.Request.Headers[h.Key] = h.Value;
+            });
+            var first = await Task.WhenAny(sent, body.Started.Task);
+            if (first == sent || !hold)
+            {
+                var context = await sent;
+                place!.Dispose();
+                read?.Invoke(body.WasRead);
+                return context.Response.StatusCode;
+            }
+            read?.Invoke(true);
+            _postsInProgress.Add(sent.ContinueWith(_ => place!.Dispose()));
+            return null;
+        }
 
         private void ServePosts()
         {
@@ -112,16 +145,18 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A held ceremony of 160 participants (a commitment set of about 2 MB). Bodies of that size sent slowly from three
-        /// networks, without headers, hold the room every caller that is not a validator shares, as before. A body from anyone
-        /// but the leader whose headers are signed by another key, or by the leader for another validator, is refused before
-        /// any of it is read and counted with its network; the leader's own set, signed in its headers, is read in its
-        /// ceremony's room while that shared room is full. A copy of its headers is refused while the set is read and after.
+        /// A held ceremony of 160 participants (a commitment set of about 2 MB), driven through the FROST server. A body
+        /// without headers, sent slowly from anyone, is read in the ceremony's own room, not in the room callers that are not
+        /// validators share, and a second while it is read is refused unread. A body whose headers are signed by another key,
+        /// or by the leader for another validator, is refused unread. The leader's own signed body is read meanwhile, and a
+        /// copy of its headers is refused unread, while it is read and after. Bodies without headers are taken only while
+        /// the ceremony still needs one beside the leader's own: past that they are refused unread, and the leader's next
+        /// signed body is still read.
         /// </summary>
         [Theory]
-        [InlineData("round2", FrostCeremonyPostAuth.Round2Step)]
-        [InlineData("shares", FrostCeremonyPostAuth.SharesStep)]
-        public async Task TrickledCeremonyBodiesFromANonLeader_AreRefusedUnread_AndTheLeadersSignedBodyIsRead(string route, string step)
+        [InlineData("round2", FrostCeremonyPostAuth.Round2Step, FrostCeremonyPostAuth.Round2BodiesPerSession)]
+        [InlineData("shares", FrostCeremonyPostAuth.SharesStep, FrostCeremonyPostAuth.ShareBatchesPerSession)]
+        public async Task CeremonyBodiesWithOrWithoutHeaders_AreHeldToTheCeremonysNeedAndRoom_AndTheLeadersSignedBodyIsRead(string route, string step, int need)
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
@@ -132,48 +167,52 @@ namespace VerifiedXCore.Tests
             var body = FrostRequestBodyLimits.MaxBytesFor(path);
             Assert.True(body > 4 * FrostRequestBodyLimits.SmallBodyBytes, $"{body}");
             var leaders = PostHeaders(step, session.SessionId, Leader);
+            var wasRead = false;
+            void Read(bool r) => wasRead = r;
             try
             {
-                // Without headers, counted in the room callers that are not validators share, as before: full after a few dozen.
-                int? last = null;
-                for (var n = 0; n < 16 && last != StatusCodes.Status503ServiceUnavailable; n++)
-                    for (var i = 0; i < FrostConnectionLimits.PerOtherSource && last != StatusCodes.Status503ServiceUnavailable; i++)
-                        last = Post(limits, $"203.0.{n}.{i + 1}", path, body);
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, last);
-
-                // Signed by another key: refused before any of it is read, and counted with the sender's network.
-                Assert.Equal(StatusCodes.Status403Forbidden, Post(limits, "203.0.9.1", path, body, PostHeaders(step, session.SessionId, Unfunded), out var junkRead));
-                Assert.False(junkRead[0]);
-                var junkNetwork = new FrostSignatureChecks.Source("net:" + RemoteIp.Group(IPAddress.Parse("203.0.9.1")), Shared: false);
-                for (var i = 1; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
-                    Assert.Equal(StatusCodes.Status403Forbidden, Post(limits, "203.0.9.2", path, body, PostHeaders(step, session.SessionId, Unfunded)));
-                Assert.Null(FrostSignatureChecks.TryReserve(junkNetwork));
-                // The leader's own headers for another validator: refused unread as well.
-                Assert.Equal(StatusCodes.Status403Forbidden, Post(limits, "203.0.10.1", path, body, PostHeaders(step, session.SessionId, Leader, receiver: "xAnotherValidator"), out var elsewhereRead));
-                Assert.False(elsewhereRead[0]);
-
-                // The leader's own set, signed for this validator: read, while the shared room is full.
-                Assert.Null(Post(limits, "192.0.2.7", path, body, leaders, out var leaderRead));
-                Assert.True(leaderRead[0]);
-                // A copy of its headers, from another network, while it is read and after: refused unread.
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, Post(limits, "198.18.0.1", path, body, leaders, out var copyRead));
-                Assert.False(copyRead[0]);
+                // Without headers, from anyone: read in the ceremony's room; nothing in the room outsiders share.
+                Assert.Null(await Post(server, limits, "203.0.0.1", path, body, null));
+                Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, "203.0.1.1", path, body, null, Read));
+                Assert.False(wasRead);
+                // Signed by another key, or by the leader for another validator: refused unread.
+                Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, "203.0.9.1", path, body, PostHeaders(step, session.SessionId, Unfunded), Read));
+                Assert.False(wasRead);
+                Assert.Equal(StatusCodes.Status403Forbidden, await Post(server, limits, "203.0.10.1", path, body, PostHeaders(step, session.SessionId, Leader, receiver: "xAnotherValidator"), Read));
+                Assert.False(wasRead);
+                // The leader's own, signed for this validator: read meanwhile; a copy of its headers is refused unread.
+                Assert.Null(await Post(server, limits, "192.0.2.7", path, body, leaders));
+                Assert.Equal(StatusCodes.Status409Conflict, await Post(server, limits, "198.18.0.1", path, body, leaders, Read));
+                Assert.False(wasRead);
             }
             finally { ServePosts(); }
-            Assert.Equal(StatusCodes.Status409Conflict, Post(limits, "198.18.0.2", path, body, leaders, out var replayRead, hold: false));
-            Assert.False(replayRead[0]);
+            Assert.Equal(StatusCodes.Status409Conflict, await Post(server, limits, "198.18.0.2", path, body, leaders, Read, hold: false));
+            Assert.False(wasRead);
+
+            // Without headers, one after another, until the ceremony has what it needs beside the leader's one: then refused unread.
+            for (var i = 2; i < need; i++)
+            {
+                await Post(server, limits, $"203.0.{20 + i}.1", path, body, null, Read, hold: false);
+                Assert.True(wasRead, $"body {i}");
+            }
+            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, "203.0.50.1", path, body, null, Read, hold: false));
+            Assert.False(wasRead);
+            // The leader's signed bodies are not held to what bodies without headers took.
+            await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false);
+            Assert.True(wasRead);
             Assert.Equal(0, limits.Bodies.Counted());
         }
 
         /// <summary>
         /// A ceremony takes from its leader as many large bodies of a step as it needs and no more: Round 2's three forms
         /// asked three times each, a share batch asked three times. Past them the leader's own posts, found signed, are
-        /// refused before they are read; one at a time is read, and a post sent again with the same nonce is refused.
+        /// refused unread. One signed body is read at a time for a ceremony, and four at a time over a leader's ceremonies.
         /// </summary>
         [Theory]
         [InlineData("round2", FrostCeremonyPostAuth.Round2Step, FrostCeremonyPostAuth.Round2BodiesPerSession)]
         [InlineData("shares", FrostCeremonyPostAuth.SharesStep, FrostCeremonyPostAuth.ShareBatchesPerSession)]
-        public async Task ALeadersOwnBodiesBeyondTheCeremonysNeed_AreRefusedUnread(string route, string step, int need)
+        public async Task ALeadersOwnBodiesBeyondTheCeremonysNeed_AndPastItsBodiesAtOnce_AreRefusedUnread(string route, string step, int need)
         {
             using var server = await ParticipantServer();
             using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
@@ -182,27 +221,62 @@ namespace VerifiedXCore.Tests
             var session = HeldCeremony(160);
             var path = $"/frost/dkg/{route}/{session.SessionId}";
             var body = FrostRequestBodyLimits.MaxBytesFor(path);
+            var wasRead = false;
+            void Read(bool r) => wasRead = r;
 
-            // One at a time: a second while the first is read is answered busy, unread.
+            var others = Enumerable.Range(0, FrostCeremonyPostAuth.SignedBodiesPerLeaderAtOnce).Select(_ => HeldCeremony(160)).ToList();
             try
             {
-                Assert.Null(Post(limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader)));
-                Assert.Equal(StatusCodes.Status503ServiceUnavailable, Post(limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), out var secondRead));
-                Assert.False(secondRead[0]);
+                Assert.Null(await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader)));
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read));
+                Assert.False(wasRead);
+                // The leader's other ceremonies: three more at once, and the next is answered busy, unread.
+                for (var i = 0; i < FrostCeremonyPostAuth.SignedBodiesPerLeaderAtOnce - 1; i++)
+                    Assert.Null(await Post(server, limits, StartedFrom, $"/frost/dkg/{route}/{others[i].SessionId}", body, PostHeaders(step, others[i].SessionId, Leader)));
+                var last = others[^1];
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, StartedFrom, $"/frost/dkg/{route}/{last.SessionId}", body, PostHeaders(step, last.SessionId, Leader), Read));
+                Assert.False(wasRead);
             }
             finally { ServePosts(); }
 
             for (var i = 1; i < need; i++)
             {
-                var status = Post(limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), out var read, hold: false);
-                Assert.True(read[0], $"post {i}: {status}");
+                await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false);
+                Assert.True(wasRead, $"post {i}");
             }
-            Assert.Equal(StatusCodes.Status429TooManyRequests, Post(limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), out var pastRead, hold: false));
-            Assert.False(pastRead[0]);
-            // Another ceremony of the same leader has its own.
-            var other = HeldCeremony(160);
-            Assert.NotEqual(StatusCodes.Status429TooManyRequests, Post(limits, StartedFrom, $"/frost/dkg/{route}/{other.SessionId}", body, PostHeaders(step, other.SessionId, Leader), out var otherRead, hold: false));
-            Assert.True(otherRead[0]);
+            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, StartedFrom, path, body, PostHeaders(step, session.SessionId, Leader), Read, hold: false));
+            Assert.False(wasRead);
+            // Nor one without headers.
+            Assert.Equal(StatusCodes.Status429TooManyRequests, await Post(server, limits, "203.0.7.1", path, body, null, Read, hold: false));
+            Assert.False(wasRead);
+        }
+
+        /// <summary>
+        /// Once this validator has made its Round 2 the route answers with what it made, but the body's shape is still read
+        /// before the route runs: such a body is held as any other, in the ceremony's room and one at a time, and none of it
+        /// is counted in the room outsiders share.
+        /// </summary>
+        [Fact]
+        public async Task ARound2PostAfterRound2WasMadeHere_IsHeldAsAnyOther_OutsideTheSharedRoom()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var limits = OneValidator();
+            var session = HeldCeremony(160);
+            session.Round2Secret = "made";
+            session.GeneratedSharesJson = "{}";
+            var path = $"/frost/dkg/round2/{session.SessionId}";
+            var body = FrostRequestBodyLimits.MaxBytesFor(path);
+            var wasRead = true;
+            try
+            {
+                Assert.Null(await Post(server, limits, "203.0.0.1", path, body, null));
+                Assert.Equal(0, limits.Bodies.CountedInSharedRooms());
+                Assert.Equal(StatusCodes.Status503ServiceUnavailable, await Post(server, limits, "203.0.1.1", path, body, null, r => wasRead = r));
+                Assert.False(wasRead);
+            }
+            finally { ServePosts(); }
         }
 
         /// <summary>
@@ -368,6 +442,48 @@ namespace VerifiedXCore.Tests
                 })).Status);
             for (var i = 0; i < answered; i++)
                 Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{id}", LeadersRead(id, now - answered - 1 - i))).Status);
+        }
+
+        /// <summary>
+        /// One leader's ceremonies held here together: each session's count lets its reads through up to its own minute's
+        /// checks, and over all of them the leader has 240 a minute (FrostSignatureChecks.ChecksPerLeaderAMinute). Past that
+        /// its reads of any of its ceremonies are refused unchecked, however many it keeps here; a participant's read of the
+        /// same ceremony is still answered.
+        /// </summary>
+        [Fact]
+        public async Task ALeadersChecksOverManyOfItsSessions_AreCappedTogether()
+        {
+            using var server = await ParticipantServer();
+            using var gate = new SignedStartsFrom(Globals.LastBlock.Height + 1);
+            using var checks = new CountedChecks();
+            var ids = new List<string>();
+            for (var i = 0; i < 3; i++) ids.Add((await StartedCeremony(server)).SessionId);
+            var now = TimeUtil.GetTime();
+            var t = 0;
+            Action<IHeaderDictionary> Read(V reader, string session) => h =>
+            {
+                var at = now - (t++ % 250);
+                var request = new HttpRequestMessage(HttpMethod.Get, "http://x/");
+                FrostReadAuth.Sign(request, FrostReadAuth.DkgResult, session, reader.Address, m => SignedBy(reader, m), Globals.ValidatorAddress);
+                foreach (var header in request.Headers) h[header.Key] = header.Value.Single();
+                h[FrostReadAuth.TimestampHeader] = at.ToString();
+                h[FrostReadAuth.SignatureHeader] = SignedBy(reader, FrostReadAuth.Message(FrostReadAuth.DkgResult, session, reader.Address, at));
+                h[FrostReadAuth.ReceiverSignatureHeader] = SignedBy(reader, FrostReadAuth.ReceiverMessage(FrostReadAuth.DkgResult, session, reader.Address, at, Globals.ValidatorAddress, h[FrostReadAuth.NonceHeader].ToString()));
+            };
+            var perSession = FrostSignatureChecks.ChecksPerSessionSignerAMinute / 2;
+            var answered = 0;
+            foreach (var id in ids)
+                for (var i = 0; i < perSession; i++)
+                {
+                    var (status, _) = await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{id}", Read(Leader, id));
+                    if (status != HttpStatusCode.Accepted) { Assert.Equal(HttpStatusCode.TooManyRequests, status); goto capped; }
+                    answered++;
+                }
+            capped:
+            Assert.Equal(FrostSignatureChecks.ChecksPerLeaderAMinute / 2, answered);
+            Assert.True(answered < ids.Count * perSession);
+            Assert.Equal(HttpStatusCode.TooManyRequests, (await SendFrom(server, StartedFrom, "GET", $"/frost/dkg/result/{ids[0]}", Read(Leader, ids[0]))).Status);
+            Assert.NotEqual(HttpStatusCode.TooManyRequests, (await SendFrom(server, "198.51.100.40", "GET", $"/frost/dkg/result/{ids[2]}", Read(Holder, ids[2]))).Status);
         }
 
         /// <summary>

@@ -2245,25 +2245,30 @@ namespace VerifiedXCore.Bitcoin.FROST
                         var abortMessage = FrostDKGAbortRequest.Message(request.SessionId, request.LeaderAddress, request.Timestamp);
                         // Checked only while the sender's source has room, and counted there when it does not verify
                         // (FrostSignatureChecks).
+                        // Every check is counted, a completed ceremony's too, and within the leader's count for the session; a copy
+                        // of an abort that verified this minute is not checked again.
                         var dkgAbortSource = FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp);
                         var dkgAbortInDate = Math.Abs(TimeUtil.GetTime() - request.Timestamp) <= FrostSessionStorage.DKG_START_MAX_AGE_SECONDS;
-                        FrostSignatureChecks.Reservation? dkgAbortPlace = null;
-                        if (dkgAbortInDate && (dkgAbortPlace = FrostSignatureChecks.TryReserve(dkgAbortSource)) == null)
+                        var dkgAbortVerified = false;
+                        string dkgAbortRefusal = "";
+                        if (dkgAbortInDate)
+                        {
+                            dkgAbortVerified = FrostSignatureChecks.Checked(dkgAbortSource, request.LeaderAddress, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session);
+                            if (!dkgAbortVerified && dkgAbortRefusal != FrostSignatureChecks.Busy && !string.IsNullOrEmpty(session.ContentSigner) && session.ContentSigner != request.LeaderAddress)
+                                dkgAbortVerified = FrostSignatureChecks.Checked(dkgAbortSource, session.ContentSigner, abortMessage, request.LeaderSignature, out dkgAbortRefusal, "Invalid or old leader signature", session);
+                        }
+                        if (dkgAbortRefusal == FrostSignatureChecks.Busy)
                         {
                             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSignatureChecks.Busy }));
                             return;
                         }
-                        if (!dkgAbortInDate
-                            || !(SignatureService.VerifySignature(request.LeaderAddress, abortMessage, request.LeaderSignature)
-                                 || (!string.IsNullOrEmpty(session.ContentSigner) && session.ContentSigner != request.LeaderAddress
-                                     && SignatureService.VerifySignature(session.ContentSigner, abortMessage, request.LeaderSignature))))
+                        if (!dkgAbortVerified)
                         {
                             context.Response.StatusCode = StatusCodes.Status403Forbidden;
                             await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "Invalid or old leader signature" }));
                             return;
                         }
-                        if (dkgAbortPlace is { } verifiedAbort) FrostSignatureChecks.Release(verifiedAbort);
                         var aborted = FrostSessionStorage.AbortDkg(session);
                         if (aborted) LogUtility.Log($"[FROST] DKG session {request.SessionId} given up by its leader {request.LeaderAddress}.", "FrostStartup.DKGAbort");
                         context.Response.StatusCode = StatusCodes.Status200OK;
@@ -2715,8 +2720,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 && !string.IsNullOrEmpty(request.ContentSignature)
                                 && string.Equals(openSession.StartMessage, FrostDkgLeaderAuth.SigningStartMessage(request), StringComparison.Ordinal)
                                 && FrostSignatureChecks.CheckedOnce(signingStartChecks, openSession.LeaderAddress, openSession.StartMessage, request.ContentSignature,
-                                    request.Timestamp, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS, out _))
+                                    request.Timestamp, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS, out var openCheckBusy) | openCheckBusy)
                             {
+                                if (openCheckBusy)
+                                {
+                                    // Not checked: its sender's source used its checks. Asked again, not refused for good.
+                                    context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                                    await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSignatureChecks.Busy }));
+                                    return;
+                                }
                                 // The leader's own start, arriving after a copy of it opened the session: the same session (round 18).
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Message = "Signing ceremony already started", SessionId = request.SessionId, MessageHash = openSession.MessageHash, NonceGenerated = true }));
@@ -2736,13 +2748,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             // signature names no content, and any signer holding one of the leader's could open a session
                             // under it with content of its own and take the leader's places (fifth review, round 17).
                             // Such signings are led by validators, which sign their starts on their own nodes.
+                            var contentCheckBusy = false;
                             if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(request.SmartContractUID) != null
                                 && (string.IsNullOrEmpty(request.ContentSignature)
                                     || !FrostSignatureChecks.CheckedOnce(signingStartChecks, request.LeaderAddress, FrostDkgLeaderAuth.SigningStartMessage(request), request.ContentSignature,
-                                        request.Timestamp, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS, out _)))
+                                        request.Timestamp, FrostSessionStorage.SIGNING_START_MAX_AGE_SECONDS, out contentCheckBusy)))
                             {
-                                context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "A signing start for this vault is signed in full by its leader." }));
+                                context.Response.StatusCode = contentCheckBusy ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = contentCheckBusy ? FrostSignatureChecks.Busy : "A signing start for this vault is signed in full by its leader." }));
                                 return;
                             }
 

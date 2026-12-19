@@ -334,6 +334,53 @@ namespace VerifiedXCore.Bitcoin.Attestation
             TryTakeOn(ForHolderAddresses, holder, SameAddress(heldAt, caller), caller, placedAsValidator);
 
         /// <summary>
+        /// Words one recorded holder may have checked and kept in a minute from an address that is not the one held for it
+        /// and from a connection not placed as a validator's: a holder says where it is once in ten minutes, and asks a few
+        /// validators again when one answered "too many".
+        /// </summary>
+        public const int HolderWordsAMinute = 4;
+
+        /// <summary>A check of a holder's word taken by <see cref="TryTakeForHolderWord"/>, settled once its signature has been checked.</summary>
+        public sealed class HolderWordCheck
+        {
+            internal string? Holder;
+            internal VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.Reservation? Reserved;
+
+            /// <summary>
+            /// After the check: a word that verified gives its sender's place back and counts as one of the holder's words; one
+            /// that did not stays counted with its sender's source.
+            /// </summary>
+            public void Settle(bool verified)
+            {
+                if (!verified || Holder == null || Reserved is not { } place) return;
+                VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.Release(place);
+                TryTake(ForHolderAddresses.Signers, "word:" + Holder, HolderWordsAMinute, capacity: null);
+            }
+        }
+
+        /// <summary>
+        /// Takes one check of <paramref name="holder"/>'s word of where it is, posted on <paramref name="context"/>, or null when
+        /// it has no room. At the address held for it, or on a connection placed as a bonded validator's, from that address's
+        /// own budget, as before. From anywhere else (a holder that moved, or one whose bond was released): only while the
+        /// holder has words left this minute (<see cref="HolderWordsAMinute"/>, counted only for words that verify, so no
+        /// sender can use them up but the holder), and within its sender's own count of signatures that did not verify
+        /// (FrostSignatureChecks: its network alone, never a budget every sender shares). Words from other networks that do
+        /// not verify never refuse it.
+        /// </summary>
+        public static HolderWordCheck? TryTakeForHolderWord(Microsoft.AspNetCore.Http.HttpContext context, string holder, string? heldAt)
+        {
+            var caller = context.Connection.RemoteIpAddress;
+            var placed = context.Features.Get<VerifiedXCore.Bitcoin.FROST.FrostConnectionLimits.Place>()?.ValidatorAddress;
+            if (SameAddress(heldAt, caller) || !string.IsNullOrEmpty(placed))
+                return TryTakeOn(ForHolderAddresses, holder, SameAddress(heldAt, caller), caller, placed) ? new HolderWordCheck() : null;
+            lock (Used)
+                if (ForHolderAddresses.Signers.TryGetValue("word:" + holder, out var words) && NowMs() - words.WindowStartMs < 60_000 && words.Used >= HolderWordsAMinute)
+                    return null;
+            var reserved = VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.TryReserve(VerifiedXCore.Bitcoin.FROST.FrostSignatureChecks.OfStartOrBackup(context));
+            return reserved == null ? null : new HolderWordCheck { Holder = holder, Reserved = reserved };
+        }
+
+        /// <summary>
         /// Takes one check of <paramref name="asker"/>'s signature on a request for a burn attestation, posted by
         /// <paramref name="caller"/>: from the asker's own budget when it posts from its registered address or a caster's,
         /// otherwise from the caller's source's budget and the budget all such callers share.

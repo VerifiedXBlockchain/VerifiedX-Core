@@ -179,6 +179,62 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         public const int ChecksPerSessionSignerAMinute = 90;
 
+        /// <summary>
+        /// Checks of one leader's signatures (its own, or its coordinator's) over all the sessions this node holds for it, a
+        /// minute, whether they verify or not; and of one participant's over all its sessions. Per session alone, a leader
+        /// keeping many finished sessions here (they are kept for an hour) had 90 checks a minute through each. A leader
+        /// has at most eight ceremonies under way here at once (FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE,
+        /// MAX_SIGNING_SESSIONS_PER_LEADER), and each asks at most once every 2 s (30 a minute): 240, about twice the dozen
+        /// checks an honest ceremony makes a minute for each of the eight. Four checks a second per leader at most.
+        /// </summary>
+        public const int ChecksPerLeaderAMinute = 240;
+
+        /// <summary>The counts over sessions, by leader (or by participant), each in its own minute.</summary>
+        private static readonly Dictionary<string, (long WindowStartMs, int Used)> _acrossSessions = new(StringComparer.Ordinal);
+        /// <summary>Names counted over sessions at once before finished minutes are dropped.</summary>
+        private const int AcrossSessionsBeforePruning = 4096;
+
+        /// <summary>
+        /// Who a check for <paramref name="session"/> by <paramref name="signer"/> is counted against over all sessions: the
+        /// session's leader for its leader's and its coordinator's checks (a coordinator key is made for each ceremony, so
+        /// counting it alone would give a leader a fresh count with each), the signer for anyone else's.
+        /// </summary>
+        private static string AcrossKey(object session, string signer) => session switch
+        {
+            Models.DKGSession d when string.Equals(signer, d.LeaderAddress, StringComparison.Ordinal) || string.Equals(signer, d.ContentSigner, StringComparison.Ordinal)
+                => "leader:" + d.LeaderAddress,
+            Models.SigningSession g when string.Equals(signer, g.LeaderAddress, StringComparison.Ordinal) => "leader:" + g.LeaderAddress,
+            _ => "signer:" + signer,
+        };
+
+        private static bool TryTakeAcross(string key)
+        {
+            lock (_acrossSessions)
+            {
+                var now = NowMs();
+                if (!_acrossSessions.TryGetValue(key, out var entry) || now - entry.WindowStartMs >= 60_000)
+                {
+                    if (!_acrossSessions.ContainsKey(key) && _acrossSessions.Count >= AcrossSessionsBeforePruning)
+                        foreach (var done in _acrossSessions.Where(e => now - e.Value.WindowStartMs >= 60_000).Select(e => e.Key).ToList())
+                            _acrossSessions.Remove(done);
+                    entry = (now, 0);
+                }
+                if (entry.Used >= ChecksPerLeaderAMinute) return false;
+                _acrossSessions[key] = (entry.WindowStartMs, entry.Used + 1);
+                return true;
+            }
+        }
+
+        private static void GiveBackAcross(string key)
+        {
+            lock (_acrossSessions)
+                if (_acrossSessions.TryGetValue(key, out var entry) && entry.Used > 0)
+                {
+                    if (entry.Used == 1) _acrossSessions.Remove(key);
+                    else _acrossSessions[key] = (entry.WindowStartMs, entry.Used - 1);
+                }
+        }
+
         private sealed class SessionChecks
         {
             public readonly Dictionary<string, (long WindowStartMs, int Used)> BySigner = new(StringComparer.Ordinal);
@@ -216,7 +272,8 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Takes one check of <paramref name="signer"/>'s signature for <paramref name="session"/>; false when its minute's
-        /// count (<see cref="ChecksPerSessionSignerAMinute"/>) is used. A caller only names a signer the session allows (its
+        /// count (<see cref="ChecksPerSessionSignerAMinute"/>), or its leader's over all sessions (<see cref="ChecksPerLeaderAMinute"/>),
+        /// is used. A caller only names a signer the session allows (its
         /// leader, its coordinator, a participant), so each session holds a count for a bounded set of names.
         /// </summary>
         public static bool TryTakeForSession(object session, string signer)
@@ -231,6 +288,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     checks.Verified.Remove(signer); // a new minute: what verified in the last is checked again
                 }
                 if (entry.Used >= ChecksPerSessionSignerAMinute) return false;
+                // Within the leader's (or participant's) count over all its sessions too.
+                if (!TryTakeAcross(AcrossKey(session, signer))) return false;
                 checks.BySigner[signer] = (entry.WindowStartMs, entry.Used + 1);
                 return true;
             }
@@ -243,6 +302,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (checks)
                 if (checks.BySigner.TryGetValue(signer, out var entry) && entry.Used > 0)
                 {
+                    GiveBackAcross(AcrossKey(session, signer));
                     // An entry back at nothing is dropped: a name that never verified holds no place in the session.
                     if (entry.Used == 1 && !checks.Verified.ContainsKey(signer)) checks.BySigner.Remove(signer);
                     else checks.BySigner[signer] = (entry.WindowStartMs, entry.Used - 1);
@@ -268,6 +328,6 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>Tests only.</summary>
-        internal static void Clear() { lock (_failed) _failed.Clear(); _bySession.Clear(); }
+        internal static void Clear() { lock (_failed) _failed.Clear(); _bySession.Clear(); lock (_acrossSessions) _acrossSessions.Clear(); }
     }
 }

@@ -309,9 +309,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             FrostCeremonyPostAuth.Outcome post = default;
             if (kind != null && FrostCeremonyPostAuth.StepOf(context.Request.Path) != null)
             {
-                // A key ceremony's Round 2 set or share batch whose leader signed its headers is judged before its body is
-                // read: one that does not verify is refused unread, and one found signed is held to what the ceremony needs
-                // and counted in the ceremony's own room, not in the room its kind of caller shares (FrostCeremonyPostAuth).
+                // A held key ceremony's Round 2 set or share batch is judged before its body is read: headers that do not
+                // verify are refused unread; a body is held to what the ceremony needs, signed by its leader or not, and is
+                // counted in the ceremony's own room, not in the room its kind of caller shares (FrostCeremonyPostAuth).
                 post = FrostCeremonyPostAuth.Check(context, announced ?? max);
                 if (post.Refusal != null)
                 {
@@ -400,6 +400,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal long Counted()
         {
             lock (_gate) return _bySource.Values.Sum();
+        }
+
+        /// <summary>Tests only: the bytes of body counted now in the rooms kinds of caller share.</summary>
+        internal long CountedInSharedRooms()
+        {
+            lock (_gate) return _byKind.Values.Sum();
         }
 
         /// <summary>What one request's body is counted as, given back when the request has been served.</summary>

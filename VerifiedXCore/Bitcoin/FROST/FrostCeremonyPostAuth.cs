@@ -18,16 +18,16 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// wallet's owner delegated to): the same key, and the same headers' form, as a read signed for its receiver
     /// (FrostReadAuth.ReceiverMessage). A copy sent to another validator does not verify there, and a copy sent again here is
     /// refused by its nonce.</item>
-    /// <item>A post found signed is held to the session's need: one body of a step at a time, and at most
-    /// <see cref="Round2BodiesPerSession"/> or <see cref="ShareBatchesPerSession"/> in all. Past them the leader's own posts
-    /// are refused unread too.</item>
-    /// <item>Its body is counted in the session's own memory room (FrostSessionStorage.MakeRoomForDkgState), within what the
-    /// ceremonies of its network and of the node may hold, the room its state takes once the body is read, and not in the
-    /// room other callers' bodies share.</item>
+    /// <item>Every large body for a held ceremony is held to the ceremony's need: at most <see cref="Round2BodiesPerSession"/>
+    /// Round 2 bodies and <see cref="ShareBatchesPerSession"/> share batches. The leader's signed posts count against that
+    /// alone, one at a time for the ceremony and <see cref="SignedBodiesPerLeaderAtOnce"/> over all of a leader's
+    /// ceremonies; a body without the headers (a leader on an earlier build, or one without the content key) only while
+    /// the ceremony still needs one after the leader's own, one at a time. Past that every body is refused unread.</item>
+    /// <item>The body is counted in the session's own memory room (FrostSessionStorage.MakeRoomForDkgState), within what the
+    /// ceremonies of its network and of the node may hold, and not in the room other callers' bodies share.</item>
     /// <item>Headers that do not hold are refused before the body is read; a signature that does not verify is counted with
-    /// the sender's network (FrostSignatureChecks), never another's, and a time far from this node's clock is refused uncounted.
-    /// A post without the headers (a leader on an earlier build), and one whose network or signer has used its checks, are
-    /// counted as before.</item>
+    /// the sender's network (FrostSignatureChecks), never another's. A signed post whose time is far from this node's clock,
+    /// or whose network or signer has used its checks, is held as one without headers.</item>
     /// </list>
     /// Node-local: it decides only what this node reads, and when. A node on an earlier build ignores the headers.
     /// </summary>
@@ -78,46 +78,80 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// What a post's headers make it: found signed and admitted (<see cref="Admitted"/>, given back once its request is
-        /// served), a refusal with its status, or neither (counted as before).
+        /// What a post makes: admitted (<see cref="Admitted"/>, given back once its request is served), a refusal with its
+        /// status, or neither (not a held ceremony's post: counted as before).
         /// </summary>
         public readonly record struct Outcome(int Status, string? Refusal, Admitted? Admitted);
 
         private static readonly Outcome Unverified = default;
 
-        /// <summary>One held ceremony's large posts: the steps being read now, how many of each it has taken, and their nonces.</summary>
+        /// <summary>
+        /// Signed bodies one leader may have being read here at once, over all its ceremonies: a creation and its retry, a
+        /// re-key and its retry (FrostSessionStorage.MAX_REKEY_DKG_SESSIONS_PER_LEADER). A leader's ceremonies are cheap to
+        /// open, and each body being read holds its ceremony's memory and cannot be dropped for room.
+        /// </summary>
+        public const int SignedBodiesPerLeaderAtOnce = 4;
+
+        /// <summary>Signed bodies being read now, by leader.</summary>
+        private static readonly Dictionary<string, int> LeaderReading = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// One held ceremony's large posts: whether a signed one and one without headers are being read now (one of each at a
+        /// time), how many of each step it has taken, and the nonces of the signed posts it admitted.
+        /// </summary>
         internal sealed class PostState
         {
-            public readonly HashSet<string> Reading = new(StringComparer.Ordinal);
+            public bool SignedReading;
+            public bool HeaderlessReading;
             public readonly Dictionary<string, int> Taken = new(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> HeaderlessTaken = new(StringComparer.Ordinal);
             public readonly HashSet<string> Nonces = new(StringComparer.Ordinal);
+
+            public int Signed(string step) => Taken.TryGetValue(step, out var n) ? n : 0;
+            public int Headerless(string step) => HeaderlessTaken.TryGetValue(step, out var n) ? n : 0;
         }
 
         /// <summary>Kept with each session object, and gone with it.</summary>
         private static readonly ConditionalWeakTable<DKGSession, PostState> States = new();
 
-        /// <summary>A post admitted to be read: its step's place in the session and its memory room, given back when disposed.</summary>
+        /// <summary>A post admitted to be read: its place in the session (and its leader's), and its memory room, given back when disposed.</summary>
         public sealed class Admitted : IDisposable
         {
             private readonly PostState _state;
-            private readonly string _step;
+            private readonly string? _leader;
             private FrostSessionStorage.DkgRoom? _room;
             private int _done;
 
-            internal Admitted(PostState state, string step, FrostSessionStorage.DkgRoom? room)
+            /// <param name="leader">The leader of a signed post; null for one without headers.</param>
+            internal Admitted(PostState state, string? leader, FrostSessionStorage.DkgRoom? room)
             {
                 _state = state;
-                _step = step;
+                _leader = leader;
                 _room = room;
             }
 
             public void Dispose()
             {
                 if (Interlocked.Exchange(ref _done, 1) == 1) return;
-                lock (_state) _state.Reading.Remove(_step);
+                lock (_state)
+                {
+                    if (_leader != null) _state.SignedReading = false;
+                    else _state.HeaderlessReading = false;
+                }
+                if (_leader != null) LeaveLeader(_leader);
                 _room?.Dispose();
                 _room = null;
             }
+        }
+
+        private static void LeaveLeader(string leader)
+        {
+            lock (LeaderReading)
+                if (LeaderReading.TryGetValue(leader, out var n))
+                {
+                    if (n <= 1) LeaderReading.Remove(leader);
+                    else LeaderReading[leader] = n - 1;
+                }
         }
 
         /// <summary>The step a path posts and its session id, or null for any other route.</summary>
@@ -128,20 +162,28 @@ namespace VerifiedXCore.Bitcoin.FROST
             return null;
         }
 
+        private const string NeedMet = "This ceremony has taken all the bodies of this step it needs.";
+        private const string BeingRead = "A body for this ceremony is being read; ask again.";
+
         /// <summary>
-        /// Judges the headers of a post to a key ceremony's Round 2 or share route whose body may be over
+        /// Judges a post to a key ceremony's Round 2 or share route whose body may be over
         /// <see cref="FrostRequestBodyLimits.SmallBodyBytes"/>, before any of it is read. <paramref name="bodyBytes"/> is the
-        /// length it announces, or the most its route takes when it announces none.
+        /// length it announces, or the most its route takes when it announces none. Every such body for a held ceremony is
+        /// held to what the ceremony needs and counted in the ceremony's own memory room, signed or not: a signed one by its
+        /// leader's count, one without headers by what the ceremony has left after the leader's own.
         /// </summary>
         public static Outcome Check(HttpContext context, long bodyBytes)
         {
             if (StepOf(context.Request.Path) is not { } post) return Unverified;
-            if (!FrostSessionStorage.DKGSessions.TryGetValue(post.SessionId, out var session) || session.IsAborted || !session.LeaderSigned) return Unverified;
-            // Round 2 made here: the route answers what it made without reading the body, so nothing is read to count.
-            if (post.Step == Round2Step && !string.IsNullOrEmpty(session.Round2Secret) && !string.IsNullOrEmpty(session.GeneratedSharesJson)) return Unverified;
+            if (!FrostSessionStorage.DKGSessions.TryGetValue(post.SessionId, out var session) || session.IsAborted) return Unverified;
+            // Round 2 made here: the route answers what it made, but the body's shape is still read before the route runs
+            // (BoundedJsonBodies), so the body is held like any other.
+            var state = States.GetOrCreateValue(session);
+            var allowed = post.Step == Round2Step ? Round2BodiesPerSession : ShareBatchesPerSession;
             var headers = context.Request.Headers;
             var signature = headers[SignatureHeader].ToString();
-            if (signature.Length == 0) return Unverified;
+            var now = TimeUtil.GetTime();
+            if (signature.Length == 0 || !session.LeaderSigned) return Headerless(session, state, post.Step, allowed, bodyBytes, now);
 
             var source = FrostSignatureChecks.OfHeldSession(context, session.StartRemoteIp);
             var receiver = headers[ForHeader].ToString();
@@ -151,37 +193,40 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return Refused(source, StatusCodes.Status400BadRequest, "The post's leader headers are incomplete.");
             if (string.IsNullOrEmpty(Globals.ValidatorAddress) || !string.Equals(receiver, Globals.ValidatorAddress, StringComparison.Ordinal))
                 return Refused(source, StatusCodes.Status403Forbidden, "The post's leader headers are for another validator.");
-            var now = TimeUtil.GetTime();
             // Compared against bounds: a difference taken from any number a caller sends can overflow. A leader whose clock
-            // is far from this node's is counted as before, unchecked.
-            if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return Unverified;
+            // is far from this node's is held as a post without headers is.
+            if (timestamp < now - MaxSkewSeconds || timestamp > now + MaxSkewSeconds) return Headerless(session, state, post.Step, allowed, bodyBytes, now);
 
-            var state = States.GetOrCreateValue(session);
-            var allowed = post.Step == Round2Step ? Round2BodiesPerSession : ShareBatchesPerSession;
-            // Judged before the signature is checked: neither costs a check, and only the leader's own posts fill them.
+            // Judged before the signature is checked: none of these costs a check, and only the leader's own posts fill them.
+            var leader = session.LeaderAddress ?? "";
             lock (state)
             {
-                if (state.Taken.TryGetValue(post.Step, out var taken) && taken >= allowed)
-                    return new Outcome(StatusCodes.Status429TooManyRequests, "This ceremony has taken all the bodies of this step it needs from its leader.", null);
-                if (state.Reading.Contains(post.Step))
-                    return new Outcome(StatusCodes.Status503ServiceUnavailable, "A body of this step for this ceremony is being read; ask again.", null);
+                if (state.Nonces.Contains(nonce)) return new Outcome(StatusCodes.Status409Conflict, "This post was received before.", null);
+                if (state.Signed(post.Step) >= allowed) return new Outcome(StatusCodes.Status429TooManyRequests, NeedMet, null);
+                if (state.SignedReading) return new Outcome(StatusCodes.Status503ServiceUnavailable, BeingRead, null);
             }
 
             var signer = session.ContentSigner ?? session.LeaderAddress;
             if (string.IsNullOrEmpty(signer)) return Unverified;
             if (!FrostSignatureChecks.Checked(source, signer, Message(post.Step, post.SessionId, receiver, timestamp, nonce), signature,
                     out var reason, "The post's leader signature does not verify.", session))
-                return reason == FrostSignatureChecks.Busy ? Unverified : new Outcome(StatusCodes.Status403Forbidden, reason, null);
+                return reason == FrostSignatureChecks.Busy ? Headerless(session, state, post.Step, allowed, bodyBytes, now) : new Outcome(StatusCodes.Status403Forbidden, reason, null);
 
             lock (state)
             {
-                if (!state.Nonces.Add(nonce))
-                    return new Outcome(StatusCodes.Status409Conflict, "This post was received before.", null);
-                if (state.Taken.TryGetValue(post.Step, out var taken) && taken >= allowed)
-                    return new Outcome(StatusCodes.Status429TooManyRequests, "This ceremony has taken all the bodies of this step it needs from its leader.", null);
-                if (!state.Reading.Add(post.Step))
-                    return new Outcome(StatusCodes.Status503ServiceUnavailable, "A body of this step for this ceremony is being read; ask again.", null);
-                state.Taken[post.Step] = (state.Taken.TryGetValue(post.Step, out var before) ? before : 0) + 1;
+                // Judged again with the place taken: a nonce is kept only for a post admitted, so a refused one keeps nothing.
+                if (state.Nonces.Contains(nonce)) return new Outcome(StatusCodes.Status409Conflict, "This post was received before.", null);
+                if (state.Signed(post.Step) >= allowed) return new Outcome(StatusCodes.Status429TooManyRequests, NeedMet, null);
+                if (state.SignedReading) return new Outcome(StatusCodes.Status503ServiceUnavailable, BeingRead, null);
+                lock (LeaderReading)
+                {
+                    if (LeaderReading.TryGetValue(leader, out var reading) && reading >= SignedBodiesPerLeaderAtOnce)
+                        return new Outcome(StatusCodes.Status503ServiceUnavailable, "This leader's other ceremonies have bodies being read; ask again.", null);
+                    LeaderReading[leader] = reading + 1;
+                }
+                state.SignedReading = true;
+                state.Taken[post.Step] = state.Signed(post.Step) + 1;
+                state.Nonces.Add(nonce);
             }
 
             // The body is counted in the session's own room, with what the ceremony will keep from it: within its network's
@@ -190,12 +235,41 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 lock (state)
                 {
-                    state.Reading.Remove(post.Step);
+                    state.SignedReading = false;
                     state.Taken[post.Step]--; // nothing was read
+                    state.Nonces.Remove(nonce);
+                }
+                LeaveLeader(leader);
+                return new Outcome(StatusCodes.Status503ServiceUnavailable, full, null);
+            }
+            return new Outcome(0, null, new Admitted(state, leader, room));
+        }
+
+        /// <summary>
+        /// A post without the headers (a leader on an earlier build, or one without the key its ceremony's content is signed
+        /// by), or whose headers could not be judged: one at a time for the ceremony, and only while the ceremony has not
+        /// taken all it needs of that step, its leader's signed posts and these counted together; read in the ceremony's own
+        /// room. Anyone may send one, so it never takes the place of the leader's signed posts.
+        /// </summary>
+        private static Outcome Headerless(DKGSession session, PostState state, string step, int allowed, long bodyBytes, long now)
+        {
+            lock (state)
+            {
+                if (state.Signed(step) + state.Headerless(step) >= allowed) return new Outcome(StatusCodes.Status429TooManyRequests, NeedMet, null);
+                if (state.HeaderlessReading) return new Outcome(StatusCodes.Status503ServiceUnavailable, BeingRead, null);
+                state.HeaderlessReading = true;
+                state.HeaderlessTaken[step] = state.Headerless(step) + 1;
+            }
+            if (FrostSessionStorage.MakeRoomForDkgState(session, bodyBytes, now, out var room) is { } full)
+            {
+                lock (state)
+                {
+                    state.HeaderlessReading = false;
+                    state.HeaderlessTaken[step]--;
                 }
                 return new Outcome(StatusCodes.Status503ServiceUnavailable, full, null);
             }
-            return new Outcome(0, null, new Admitted(state, post.Step, room));
+            return new Outcome(0, null, new Admitted(state, null, room));
         }
 
         /// <summary>A refusal before any check, counted with <paramref name="source"/> as a signature that did not verify.</summary>

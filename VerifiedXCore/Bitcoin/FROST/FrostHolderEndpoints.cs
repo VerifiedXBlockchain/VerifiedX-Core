@@ -172,7 +172,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <paramref name="mayCheck"/>, when given, is asked just before the signature would be checked, and a false
         /// answer refuses it unchecked (a caller's budget).
         /// </summary>
-        public static string? Take(string? address, string? ipAddress, long timestamp, string? signature, string? arrivedFrom, Func<bool>? mayCheck = null)
+        public static string? Take(string? address, string? ipAddress, long timestamp, string? signature, string? arrivedFrom, Func<bool>? mayCheck = null,
+            Action<bool>? checkedAs = null)
         {
             var rows = Rows();
             if (rows == null) return "the store is not open";
@@ -189,8 +190,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             if (rows.FindById(address) is { } known && known.AnnouncedAt >= timestamp) return "a word as new is held";
             if (mayCheck != null && !mayCheck()) return NoBudgetReason;
-            if (!VerifiedXCore.Services.SignatureService.VerifySignature(address, Message(address, ipAddress!, timestamp), signature))
-                return "the signature is not the holder's";
+            var verified = VerifiedXCore.Services.SignatureService.VerifySignature(address, Message(address, ipAddress!, timestamp), signature);
+            checkedAs?.Invoke(verified);
+            if (!verified) return "the signature is not the holder's";
             lock (TakeGate)
             {
                 if (rows.FindById(address) is { } newer && newer.AnnouncedAt >= timestamp) return "a word as new is held";
@@ -220,9 +222,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return;
             }
             else
+            {
+                VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.HolderWordCheck? taken = null;
                 refusal = Take(address, ip, long.TryParse(query["timestamp"], out var at) ? at : 0, query["signature"], from,
-                    mayCheck: () => VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForHolderAddress(context.Connection.RemoteIpAddress, address, Rows()?.FindById(address)?.IPAddress,
-                        context.Features.Get<FrostConnectionLimits.Place>()?.ValidatorAddress));
+                    mayCheck: () => (taken = VerifiedXCore.Bitcoin.Attestation.BtcReportSignatureBudget.TryTakeForHolderWord(context, address, Rows()?.FindById(address)?.IPAddress)) != null,
+                    checkedAs: verified => taken?.Settle(verified));
+            }
             context.Response.StatusCode = refusal == null ? StatusCodes.Status200OK
                 : refusal == NoBudgetReason ? StatusCodes.Status429TooManyRequests : StatusCodes.Status403Forbidden;
             await context.Response.WriteAsync(JsonConvert.SerializeObject(refusal == null
@@ -321,7 +326,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var route = $"/frost/holder/address?address={Uri.EscapeDataString(me)}&ip={Uri.EscapeDataString(ip)}&timestamp={timestamp}&signature={Uri.EscapeDataString(signature)}";
                 var answers = await PeerAsk.AskAsync(peers, async (peer, ct) =>
                 {
-                    var text = await NodeHttp.PostForShortReplyAsync(Url(peer, route), "", ct, via: FrostPeerHttp.ForShortRequests(System.Threading.Timeout.InfiniteTimeSpan));
+                    // Asked again on "too many" (429) and "busy" (503), as a ceremony's posts are (FrostMPCService.SendRetryingBusy):
+                    // a validator's count of checks full a moment is no answer about this holder.
+                    using var client = FrostPeerHttp.ForShortRequests(System.Threading.Timeout.InfiniteTimeSpan);
+                    using var response = await VerifiedXCore.Bitcoin.Services.FrostMPCService.SendRetryingBusy(client,
+                        () => new HttpRequestMessage(HttpMethod.Post, Url(peer, route)) { Content = new StringContent("", System.Text.Encoding.UTF8, "application/json") }, cancel: ct);
+                    var text = response.IsSuccessStatusCode ? await VerifiedXCore.Bitcoin.Attestation.Net.BtcValidatorSource.ReadBoundedAsync(response.Content, NodeHttp.MaxPeerReplyBytes, ct) : null;
                     if (text == null) return (Kept: false, SeenAt: "");
                     var answer = BoundedJson.Parse(text, FrostRequestBodyLimits.SmallShape);
                     return (Kept: answer["Success"]?.Type == Newtonsoft.Json.Linq.JTokenType.Boolean && (bool)answer["Success"]!, SeenAt: BoundedJson.TextOf(answer["SeenAt"], NameChars) ?? "");

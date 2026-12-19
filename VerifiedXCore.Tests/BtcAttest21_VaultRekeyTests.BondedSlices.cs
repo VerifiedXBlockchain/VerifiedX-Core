@@ -161,10 +161,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A holder that has just exited says where it is, from the address it last validated at; no word of it is held
-        /// yet. Two senders of forged words keep the budget every other caller shares used, so its word from an unplaced
-        /// connection is refused unchecked; from the connection the FROST server places as a bonded validator's (its bond
-        /// still holds the stake) it is checked within a budget of its own, and kept. Once it has moved, its room is where
-        /// its own newest word says.
+        /// yet. Two networks send forged words naming it until their counts are used: its word from the connection the
+        /// FROST server places as a bonded validator's (its bond still holds the stake) is checked within a budget of its own
+        /// and kept. Once it has moved, its word from its new address is checked through the forgeries in the same minute,
+        /// and its room is where its own newest word says.
         /// </summary>
         [Fact]
         public async Task JunkCanNoLongerEmptyAnExitedHoldersChance_OnTheHolderRoute()
@@ -173,11 +173,14 @@ namespace VerifiedXCore.Tests
             var at = TimeUtil.GetTime();
             var now = 1_000_000L;
             var priorNow = BtcReportSignatureBudget.NowMs;
+            var priorChecksNow = FrostSignatureChecks.NowMs;
             try
             {
                 var (exited, _) = await BondedAndUnbonded();
                 BtcReportSignatureBudget.Clear();
+                FrostSignatureChecks.Clear();
                 BtcReportSignatureBudget.NowMs = () => now;
+                FrostSignatureChecks.NowMs = () => now;
                 FrostHolderIdentity.ForgetForTests(onDisk: true);
                 var limits = new FrostConnectionLimits(FrostConnectionLimits.FundedValidatorAddresses);
                 limits.ReadValidators();
@@ -186,10 +189,10 @@ namespace VerifiedXCore.Tests
                 for (var source = 0; source < 2; source++)
                 {
                     var from = $"52.{source + 2}.0.1";
-                    for (var i = 0; i < BtcReportSignatureBudget.ChecksPerSourceAMinute; i++)
+                    for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++)
                         Assert.Equal(HttpStatusCode.Forbidden, (await AnnouncePlaced(server, AnnounceQuery(exited, from, at, signedBy: Signers[0]), from, null)).Code);
+                    Assert.Equal(HttpStatusCode.TooManyRequests, (await AnnouncePlaced(server, AnnounceQuery(exited, from, at, signedBy: Signers[0]), from, null)).Code);
                 }
-                Assert.Equal(HttpStatusCode.TooManyRequests, (await AnnouncePlaced(server, AnnounceQuery(exited, ExitedAt, at), ExitedAt, null)).Code);
 
                 using var place = limits.TryAdmit(IPAddress.Parse(ExitedAt));
                 Assert.Equal(ExitedAt, place!.ValidatorAddress);
@@ -197,9 +200,8 @@ namespace VerifiedXCore.Tests
                 Assert.True(kept.Code == HttpStatusCode.OK, kept.Body.ToString());
                 Assert.Equal(ExitedAt, KeptFor(exited));
 
-                // A minute on, it moves and says so from its new address: its room follows its own signed word there,
-                // which it keeps for as long as its bond holds, however long ago it last named an address on chain.
-                now += 60_000;
+                // It moves and says so from its new address, in the same minute: checked through the forgeries, and its room
+                // follows its own signed word there, which it keeps for as long as its bond holds.
                 var moved = await AnnouncePlaced(server, AnnounceQuery(exited, MovedTo, at + 1), MovedTo, null);
                 Assert.True(moved.Code == HttpStatusCode.OK, moved.Body.ToString());
                 limits.ReadValidators();
@@ -209,7 +211,9 @@ namespace VerifiedXCore.Tests
             finally
             {
                 BtcReportSignatureBudget.NowMs = priorNow;
+                FrostSignatureChecks.NowMs = priorChecksNow;
                 BtcReportSignatureBudget.Clear();
+                FrostSignatureChecks.Clear();
                 FrostHolderIdentity.ForgetForTests(onDisk: true);
                 PutGlobalsBack();
                 VBTCValidatorRegistry.InvalidateCache();
