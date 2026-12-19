@@ -544,7 +544,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 else
                 {
                     state.CatchUpFromBlock = state.CatchUpToBlock = null;
-                    _leftOutRereadAt = LeftOutClock(); // the next look at the left-out range waits from here (ConsumeLeftOut)
+                    if (!_leftOutPartReading) _leftOutRereadAt = LeftOutClock(); // the next read of the whole left-out range waits from here (ConsumeLeftOut)
+                    _leftOutPartReading = false;
                     LogUtility.Log($"[BaseBridgeExit] Caught up: Base has been read again down to block {lowest}.", "BaseBridgeExitWatchService.CatchUpAsync");
                 }
                 SaveCursorFromPoll(state);
@@ -706,25 +707,36 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// The wait before the range of burns left out of a full list is handed to the catch-up reader while the node handles
-        /// burns (<see cref="ConsumeLeftOut"/>), counted from the end of the catch-up's last read. It doubles each time a
-        /// read of the range leaves it set again (burns in it still open), up to <see cref="RetakeMaxWaitSeconds"/>, as a
-        /// burn handed back waits (<see cref="RetakeWaitSeconds"/>), and starts over once the range is clear.
+        /// burns (<see cref="ConsumeLeftOut"/>), counted from the end of the catch-up's last read of the whole range. It
+        /// doubles each time a read of the range leaves it set again (burns in it still open), up to
+        /// <see cref="RetakeMaxWaitSeconds"/>, as a burn handed back waits (<see cref="RetakeWaitSeconds"/>), and starts over
+        /// once the range is clear. Burns left out since the range was last handed over, at newer blocks, are handed over on
+        /// their own once this base wait has passed.
         /// </summary>
         internal static long LeftOutRereadSeconds = 600;
+        /// <summary>When the catch-up last finished a read of the whole left-out range (the doubled wait counts from here).</summary>
         private static long _leftOutRereadAt;
+        /// <summary>When the left-out range, whole or its newer part, was last handed over (the base wait for a newer part counts from here).</summary>
+        private static long _leftOutHandedAt;
         private static int _leftOutRereads;
-        /// <summary>The newest block of the left-out range when it was last handed to the reader: the range the wait doubled for.</summary>
+        /// <summary>The newest block of the left-out range handed to the reader so far; -1 when it has not been since the range was last clear.</summary>
         private static long _leftOutRereadTo = -1;
-        /// <summary>The clock the wait before the left-out range is read again is counted on, in seconds.</summary>
+        /// <summary>Whether the catch-up under way reads only a newer part of the left-out range: its end does not move <see cref="_leftOutRereadAt"/>.</summary>
+        private static bool _leftOutPartReading;
+        /// <summary>The clock the waits before the left-out range is read again are counted on, in seconds.</summary>
         internal static Func<long> LeftOutClock = () => TimeUtil.GetTime();
 
         /// <summary>
         /// While the node handles burns and the catch-up reader has nothing left to read, hands it the range of burns left
-        /// out of a full list (<see cref="BridgeExitSyncState.LeftOutFromBlock"/>) once <see cref="LeftOutRereadSeconds"/> (doubled
-        /// for each read that left it set again) have passed, and clears the range. Reading it sets it again only for the burns in it still open (not redeemed and not refunded
-        /// on the chain, as <see cref="NoteOpenBurn"/> judges each) and still left out because the list is full; a burn
-        /// still open finds room in the list once there is some. So the range is cleared once no burn in it is open, not
-        /// only at the next restart, and a restart does not read Base back to a range whose burns the chain has paid.
+        /// out of a full list (<see cref="BridgeExitSyncState.LeftOutFromBlock"/>). The whole range goes once
+        /// <see cref="LeftOutRereadSeconds"/>, doubled for each read that left it set again, have passed since its last read,
+        /// and the range is cleared. Burns left out since the whole range was last handed over, at newer blocks, go on
+        /// their own once the base wait has passed since the last hand-over, and the range keeps the older part: they are
+        /// read again soon without the whole range being read again at the base wait. Reading sets the range again only for
+        /// the burns in it still open (not redeemed and not refunded on the chain, as <see cref="NoteOpenBurn"/> judges each)
+        /// and still left out because the list is full; a burn still open finds room in the list once there is some. So the
+        /// range is cleared once no burn in it is open, not only at the next restart, and a restart does not read Base back
+        /// to a range whose burns the chain has paid.
         /// </summary>
         internal static void ConsumeLeftOut(BridgeExitSyncState state, bool handling, long now)
         {
@@ -732,22 +744,39 @@ namespace VerifiedXCore.Bitcoin.Services
             // catch-up is cleared before it is read, and set again by the read while a burn in it is still open.
             if (state.LeftOutFromBlock is not { } from)
             {
-                if (state.CatchUpFromBlock == null) _leftOutRereads = 0;
+                if (state.CatchUpFromBlock == null) { _leftOutRereads = 0; _leftOutRereadTo = -1; }
                 return;
             }
-            // A burn left out after the range was last handed over (a newer block than it then had) starts the wait over:
-            // the wait doubled for the burns then in it, which stayed open, not for this one.
-            if ((state.LeftOutToBlock ?? from) > _leftOutRereadTo) _leftOutRereads = 0;
             if (!handling || state.CatchUpFromBlock != null) return;
+            if (from > state.LastScannedBlock) return; // above the cursor: the cursor reads it
+            var newest = state.LeftOutToBlock ?? from;
             var wait = Math.Min(RetakeMaxWaitSeconds, LeftOutRereadSeconds << Math.Clamp(_leftOutRereads, 0, 10));
-            if (from > state.LastScannedBlock || now - _leftOutRereadAt < wait) return; // above the cursor: the cursor reads it
-            _leftOutRereadAt = now;
-            _leftOutRereads++;
-            _leftOutRereadTo = state.LeftOutToBlock ?? from;
-            var to = Math.Min(state.LeftOutToBlock ?? from, state.LastScannedBlock);
-            state.LeftOutFromBlock = state.LeftOutToBlock = null;
-            AddToCatchUp(state, from, to);
-            LogUtility.Log($"[BaseBridgeExit] Reading Base blocks {from} to {to} again in the background for the burns left out of the full list of open burns.",
+            if (now - _leftOutRereadAt >= wait)
+            {
+                _leftOutHandedAt = now;
+                _leftOutRereads++;
+                _leftOutRereadTo = newest;
+                _leftOutPartReading = false;
+                var to = Math.Min(newest, state.LastScannedBlock);
+                state.LeftOutFromBlock = state.LeftOutToBlock = null;
+                AddToCatchUp(state, from, to);
+                LogUtility.Log($"[BaseBridgeExit] Reading Base blocks {from} to {to} again in the background for the burns left out of the full list of open burns.",
+                    "BaseBridgeExitWatchService.PollOnceInternal");
+                SaveCursorFromPoll(state);
+                return;
+            }
+            // Burns left out since the range was last handed over: only their part, at the base wait.
+            if (_leftOutRereadTo < 0 || newest <= _leftOutRereadTo || now - _leftOutHandedAt < LeftOutRereadSeconds) return;
+            var partFrom = Math.Max(from, _leftOutRereadTo + 1);
+            if (partFrom > state.LastScannedBlock) return;
+            var partTo = Math.Min(newest, state.LastScannedBlock);
+            if (partFrom == from) state.LeftOutFromBlock = state.LeftOutToBlock = null; // all of it is newer
+            else state.LeftOutToBlock = _leftOutRereadTo;                                // the older part stays, on the doubled wait
+            _leftOutHandedAt = now;
+            _leftOutRereadTo = partTo;
+            _leftOutPartReading = true;
+            AddToCatchUp(state, partFrom, partTo);
+            LogUtility.Log($"[BaseBridgeExit] Reading Base blocks {partFrom} to {partTo} again in the background for the burns left out of the full list of open burns since the range was last read.",
                 "BaseBridgeExitWatchService.PollOnceInternal");
             SaveCursorFromPoll(state);
         }
@@ -1043,6 +1072,8 @@ namespace VerifiedXCore.Bitcoin.Services
             _leftOutRereadAt = 0;
             _leftOutRereads = 0;
             _leftOutRereadTo = -1;
+            _leftOutHandedAt = 0;
+            _leftOutPartReading = false;
         }
 
         /// <summary>A burn log's place: its transaction and its index (logs of one transaction share a block).</summary>
