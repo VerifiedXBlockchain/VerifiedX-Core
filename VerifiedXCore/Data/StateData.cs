@@ -378,6 +378,8 @@ namespace VerifiedXCore.Data
                 // transaction's data causes happens on every node alike and flags nothing.
                 using var stateWrites = new Extensions.DbExtensions.FailureScope(IsNodeLocalFault, StateCollections());
                 bool applied;
+                // A vault's figures, read once per vault for the block's apply while the store is not written (VaultFigureReads).
+                using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open();
                 try { applied = await UpdateTreisCore(block); }
                 finally
                 {
